@@ -308,49 +308,153 @@ pub const HEADER_READ_SLOTS_PER_PEER: usize = 8;
 const HEADER_READ_SHARE: usize = HEAD_READ_SLOTS - 8;
 static HEADER_READ_ADMITTED: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(HEADER_READ_SHARE);
+/// Numbered header reads waiting for a slot of the share beyond which
+/// further ones are refused at once.
+const MAX_HEADER_READ_WAITERS: usize = 1024;
+/// How long a numbered header read waits for a slot of the share before the
+/// server answers busy. A node gives one archive 3 s for an anchor, its
+/// connection and the headers above it included: it must hear "busy" with
+/// time left, not give up on a read still queued here.
+pub const HEADER_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+static HEADER_READ_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static HEADER_READ_PEER_SLOTS: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<Vec<u8>, usize>>,
 > = std::sync::LazyLock::new(Default::default);
+/// Header reads refused because their peer was at its own limit.
+static HEADER_READS_PEER_REFUSED: RefusalCount = RefusalCount::new();
+/// Header reads refused because the share stayed taken for the whole wait,
+/// or its queue was full.
+static HEADER_READS_SHARE_REFUSED: RefusalCount = RefusalCount::new();
 
-/// A numbered header read's place in [`HEADER_READ_SHARE`] and, for an
-/// authenticated peer, among its [`HEADER_READ_SLOTS_PER_PEER`]; released
-/// on drop, once the read has finished.
-struct HeaderReadSlot {
-    _share: tokio::sync::SemaphorePermit<'static>,
-    peer: Option<Vec<u8>>,
-}
+/// One of a peer's [`HEADER_READ_SLOTS_PER_PEER`], released on drop. A read
+/// without an authenticated peer counts against none.
+struct HeaderReadPeer(Option<Vec<u8>>);
 
-impl HeaderReadSlot {
-    fn take(peer: Option<Vec<u8>>) -> Result<Self, Box<Status>> {
-        let Ok(share) = HEADER_READ_ADMITTED.try_acquire() else {
-            return Err(Box::new(HEAD_READS.busy()));
-        };
+impl HeaderReadPeer {
+    /// `None` when the peer is at its limit.
+    fn take(peer: Option<Vec<u8>>) -> Option<Self> {
         if let Some(peer) = &peer {
             let mut slots = HEADER_READ_PEER_SLOTS.lock();
             let held = slots.entry(peer.clone()).or_insert(0);
             if *held >= HEADER_READ_SLOTS_PER_PEER {
-                return Err(Box::new(Status::resource_exhausted(
-                    "header reads for this peer at their limit; retry later",
-                )));
+                return None;
             }
             *held += 1;
         }
-        Ok(Self {
-            _share: share,
-            peer,
-        })
+        Some(Self(peer))
     }
 }
 
-impl Drop for HeaderReadSlot {
+impl Drop for HeaderReadPeer {
     fn drop(&mut self) {
-        let Some(peer) = self.peer.take() else { return };
+        let Some(peer) = self.0.take() else { return };
         let mut slots = HEADER_READ_PEER_SLOTS.lock();
         if let Some(held) = slots.get_mut(&peer) {
             *held = held.saturating_sub(1);
             if *held == 0 {
                 slots.remove(&peer);
             }
+        }
+    }
+}
+
+/// A numbered header read's place among its peer's reads and in
+/// [`HEADER_READ_SHARE`]; released on drop, once the read has finished.
+struct HeaderReadSlot {
+    _peer: HeaderReadPeer,
+    _share: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl HeaderReadSlot {
+    /// The peer's own slot first: a peer at its limit is refused at once and
+    /// never queues for the share. Then a slot of the share, waited for in
+    /// turn, so peers that fill it delay the others instead of shutting them
+    /// out. A caller that goes away drops this future, and its places with it.
+    async fn take(peer: Option<Vec<u8>>) -> Result<Self, Status> {
+        let Some(peer) = HeaderReadPeer::take(peer) else {
+            return Err(Self::peer_at_limit());
+        };
+        let share = match HEADER_READ_ADMITTED.try_acquire() {
+            Ok(share) => share,
+            Err(_) => {
+                let Some(place) = crate::queue_place::QueuePlace::take(
+                    &HEADER_READ_WAITERS,
+                    MAX_HEADER_READ_WAITERS,
+                ) else {
+                    return Err(Self::share_busy());
+                };
+                let acquired =
+                    tokio::time::timeout(HEADER_READ_WAIT, HEADER_READ_ADMITTED.acquire()).await;
+                place.leave();
+                match acquired {
+                    Ok(Ok(share)) => share,
+                    _ => return Err(Self::share_busy()),
+                }
+            }
+        };
+        Ok(Self {
+            _peer: peer,
+            _share: share,
+        })
+    }
+
+    fn peer_at_limit() -> Status {
+        HEADER_READS_PEER_REFUSED.count(|refused, refused_total| {
+            info!(
+                refused,
+                refused_total,
+                per_peer = HEADER_READ_SLOTS_PER_PEER,
+                "header reads for peers refused: the asking peer is at its own limit of header reads; it retries once its earlier reads end"
+            );
+        });
+        Status::resource_exhausted("header reads for this peer at their limit; retry later")
+    }
+
+    fn share_busy() -> Status {
+        HEADER_READS_SHARE_REFUSED.count(|refused, refused_total| {
+            info!(
+                refused,
+                refused_total,
+                slots = HEADER_READ_SHARE,
+                max_waiting = MAX_HEADER_READ_WAITERS,
+                wait_ms = HEADER_READ_WAIT.as_millis() as u64,
+                "header reads for peers refused: all slots header reads share stayed busy for the whole wait, or their queue was full; peers retry later or ask another archive"
+            );
+        });
+        Status::resource_exhausted("header reads busy; retry later")
+    }
+}
+
+/// Refusals of one kind, logged at most once per
+/// [`FRAME_READ_REPORT_INTERVAL`], so an operator sees how often peers were
+/// turned away.
+struct RefusalCount {
+    refused: std::sync::atomic::AtomicU64,
+    /// When refusals were last logged, and the count then.
+    reported: std::sync::Mutex<(Option<std::time::Instant>, u64)>,
+}
+
+impl RefusalCount {
+    const fn new() -> Self {
+        Self {
+            refused: std::sync::atomic::AtomicU64::new(0),
+            reported: std::sync::Mutex::new((None, 0)),
+        }
+    }
+
+    /// Count a refusal. When a line is due, `log` gets the refusals since the
+    /// last one and in total.
+    fn count(&self, log: impl FnOnce(u64, u64)) {
+        use std::sync::atomic::Ordering;
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        let mut reported = self.reported.lock().unwrap_or_else(|e| e.into_inner());
+        if reported
+            .0
+            .is_none_or(|at| at.elapsed() >= FRAME_READ_REPORT_INTERVAL)
+        {
+            let refused = self.refused.load(Ordering::Relaxed);
+            log(refused - reported.1, refused);
+            *reported = (Some(std::time::Instant::now()), refused);
         }
     }
 }
@@ -364,9 +468,7 @@ pub(crate) struct FrameReadBound {
     /// Reads running or waiting for a slot.
     admitted: tokio::sync::Semaphore,
     wait: std::time::Duration,
-    refused: std::sync::atomic::AtomicU64,
-    /// When refusals were last logged, and the count then.
-    reported: std::sync::Mutex<(Option<std::time::Instant>, u64)>,
+    refused: RefusalCount,
 }
 
 impl FrameReadBound {
@@ -376,8 +478,7 @@ impl FrameReadBound {
             workers: tokio::sync::Semaphore::const_new(slots),
             admitted: tokio::sync::Semaphore::const_new(slots + waiters),
             wait,
-            refused: std::sync::atomic::AtomicU64::new(0),
-            reported: std::sync::Mutex::new((None, 0)),
+            refused: RefusalCount::new(),
         }
     }
 
@@ -404,25 +505,15 @@ impl FrameReadBound {
         }))
     }
 
-    /// Count a refusal, and log the refusals at most once per interval, so
-    /// an operator sees how often peers were turned away.
     fn busy(&self) -> Status {
-        use std::sync::atomic::Ordering;
-        self.refused.fetch_add(1, Ordering::Relaxed);
-        let mut reported = self.reported.lock().unwrap_or_else(|e| e.into_inner());
-        if reported
-            .0
-            .is_none_or(|at| at.elapsed() >= FRAME_READ_REPORT_INTERVAL)
-        {
-            let refused = self.refused.load(Ordering::Relaxed);
+        self.refused.count(|refused, refused_total| {
             info!(
-                refused = refused - reported.1,
-                refused_total = refused,
+                refused,
+                refused_total,
                 slots = self.slots,
                 "frame reads for peers refused: all frame read slots busy; peers retry later or ask another archive"
             );
-            *reported = (Some(std::time::Instant::now()), refused);
-        }
+        });
         Status::resource_exhausted("frame reads busy; retry later")
     }
 }
@@ -1473,15 +1564,16 @@ impl GlobalService for GlobalRpcServer {
         // anchor and the frames certifying it) asks for the header alone:
         // the bundles are never read or sent, which keeps the answer small
         // enough for its short deadline.
-        // A numbered header takes a head read slot within the share and the
-        // peer's limit; the head's header, a poll, takes one as before.
+        // A numbered header takes a head read slot within the peer's limit
+        // and the share, waiting for the share if it is taken; the head's
+        // header, a poll, takes one as before.
         if req.header_only {
             let frames = self.frames.clone();
             let read = move || frames.get_frame_header(frame_number);
             let task = if own {
                 request_budget::spawn_blocking(read)
             } else if frame_number != 0 {
-                let held = HeaderReadSlot::take(peer).map_err(|s| *s)?;
+                let held = HeaderReadSlot::take(peer).await?;
                 HEAD_READS
                     .spawn(move || {
                         let _held = held;
@@ -4326,9 +4418,10 @@ mod global_anchor_tests {
             });
             request
         };
-        let held: Vec<_> = (0..HEADER_READ_SLOTS_PER_PEER)
-            .map(|_| HeaderReadSlot::take(Some(busy.to_bytes())).unwrap())
-            .collect();
+        let mut held = Vec::new();
+        for _ in 0..HEADER_READ_SLOTS_PER_PEER {
+            held.push(HeaderReadSlot::take(Some(busy.to_bytes())).await.unwrap());
+        }
         let refused = server.get_global_frame(ask(busy, 3, true, 0)).await;
         let code = match refused {
             Ok(_) => panic!("a peer past its header reads is refused another: it was served"),
@@ -4369,9 +4462,10 @@ mod global_anchor_tests {
         );
         let server = GlobalRpcServer::new(Arc::new(lookup));
         let node = quil_p2p::PeerId::random();
-        let _run: Vec<_> = (0..4)
-            .map(|_| HeaderReadSlot::take(Some(node.to_bytes())).unwrap())
-            .collect();
+        let mut run = Vec::new();
+        for _ in 0..4 {
+            run.push(HeaderReadSlot::take(Some(node.to_bytes())).await.unwrap());
+        }
         let mut request = Request::new(global::GetGlobalFrameRequest {
             frame_number: 3,
             historical_anchor: false,
@@ -4681,6 +4775,268 @@ mod retry_after_tests {
             (retry_after(&invalid.status()), retry_after(&garbled)),
             (None, None),
             "RETRY-AFTER-WIRE: a wait for a refusal not to retry, or unreadable"
+        );
+    }
+}
+
+#[cfg(test)]
+mod header_read_wait_tests {
+    use super::*;
+    use crate::peer_auth_middleware::AuthenticatedPeer;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+    /// The frame whose header read lasts until the test ends it; every other
+    /// header is read at once.
+    const HELD_FRAME: u64 = 1;
+
+    fn header(frame_number: u64) -> global::GlobalFrameHeader {
+        global::GlobalFrameHeader {
+            frame_number,
+            ..Default::default()
+        }
+    }
+
+    struct HeldReads {
+        started: UnboundedSender<()>,
+        end: std::sync::Mutex<Receiver<()>>,
+    }
+
+    impl HeldReads {
+        /// The lookup, a message for each held read that started, and the
+        /// sender ending one held read per message (all of them once it is
+        /// dropped).
+        fn new() -> (Self, UnboundedReceiver<()>, Sender<()>) {
+            let (started, starts) = unbounded_channel();
+            let (end_one, end) = channel();
+            let end = std::sync::Mutex::new(end);
+            (Self { started, end }, starts, end_one)
+        }
+    }
+
+    impl FrameLookup for HeldReads {
+        fn get_latest_frame(&self) -> Result<global::GlobalFrame, String> {
+            Err("not asked for".into())
+        }
+        fn get_frame(&self, _: u64) -> Result<global::GlobalFrame, String> {
+            Err("not asked for".into())
+        }
+        fn get_frame_header(&self, n: u64) -> Result<global::GlobalFrameHeader, String> {
+            if n == HELD_FRAME {
+                let _ = self.started.send(());
+                let _ = self.end.lock().unwrap().recv();
+            }
+            Ok(header(n))
+        }
+    }
+
+    fn ask(peer_id: quil_p2p::PeerId, frame_number: u64) -> Request<global::GetGlobalFrameRequest> {
+        let mut request = Request::new(global::GetGlobalFrameRequest {
+            frame_number,
+            header_only: true,
+            ..Default::default()
+        });
+        request.extensions_mut().insert(AuthenticatedPeer {
+            peer_id,
+            falcon_public_key: Vec::new(),
+        });
+        request
+    }
+
+    /// Three peers at their limit hold every slot numbered header reads
+    /// share. A fourth peer's read waits, and is served once one of theirs
+    /// ends. The paused clock stands still while a held read runs, so the
+    /// wait cannot end first.
+    #[tokio::test(start_paused = true)]
+    async fn a_fourth_peers_header_read_is_served_once_a_slot_frees() {
+        const _: () = assert!(3 * HEADER_READ_SLOTS_PER_PEER == HEADER_READ_SHARE);
+        let (reads, mut started, end_one) = HeldReads::new();
+        let server = Arc::new(GlobalRpcServer::new(Arc::new(reads)));
+        for _ in 0..3 {
+            let peer = quil_p2p::PeerId::random();
+            for _ in 0..HEADER_READ_SLOTS_PER_PEER {
+                let server = server.clone();
+                tokio::spawn(async move { server.get_global_frame(ask(peer, HELD_FRAME)).await });
+            }
+        }
+        for _ in 0..HEADER_READ_SHARE {
+            started.recv().await.expect("a held read starts");
+        }
+
+        let mut fourth = server.get_global_frame(ask(quil_p2p::PeerId::random(), 5));
+        if let std::task::Poll::Ready(answer) = futures::poll!(fourth.as_mut()) {
+            panic!(
+                "a fourth peer's header read did not wait for a slot: {:?}",
+                answer.map(|_| "served").map_err(|status| status.code())
+            );
+        }
+        end_one.send(()).unwrap();
+        let served = fourth.await.expect("served once a slot frees");
+        assert_eq!(served.into_inner().frame.unwrap().header, Some(header(5)));
+    }
+
+    /// Peer `n`'s identity, as the slot map keys it.
+    fn peer(n: usize) -> Option<Vec<u8>> {
+        Some(n.to_be_bytes().to_vec())
+    }
+
+    fn waiting() -> usize {
+        HEADER_READ_WAITERS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn peer_holds(n: usize) -> usize {
+        let slots = HEADER_READ_PEER_SLOTS.lock();
+        slots.get(&peer(n).unwrap()).copied().unwrap_or(0)
+    }
+
+    /// Every slot of the share, held by peers 0, 1 and 2 at their limits.
+    async fn full_share() -> Vec<HeaderReadSlot> {
+        let mut held = Vec::new();
+        for n in 0..HEADER_READ_SHARE {
+            let slot = HeaderReadSlot::take(peer(n / HEADER_READ_SLOTS_PER_PEER)).await;
+            held.push(slot.expect("a free slot"));
+        }
+        assert_eq!(HEADER_READ_ADMITTED.available_permits(), 0);
+        held
+    }
+
+    /// The message a read was refused with.
+    fn refusal(answer: Result<HeaderReadSlot, Status>) -> String {
+        let status = answer.err().expect("the read is refused");
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        status.message().to_string()
+    }
+
+    const SHARE_BUSY: &str = "header reads busy; retry later";
+    const PEER_AT_LIMIT: &str = "header reads for this peer at their limit; retry later";
+
+    /// With no slot freed, a waiting read is answered busy at the end of its
+    /// wait and holds nothing after; the next one is served once a slot is
+    /// free.
+    #[tokio::test(start_paused = true)]
+    async fn a_header_reads_wait_ends_at_its_bound() {
+        let mut held = full_share().await;
+        let asked = tokio::time::Instant::now();
+        let answer = tokio::time::timeout(2 * HEADER_READ_WAIT, HeaderReadSlot::take(peer(3)))
+            .await
+            .expect("a header read waits past its bound");
+        assert_eq!(refusal(answer), SHARE_BUSY);
+        assert!(asked.elapsed() >= HEADER_READ_WAIT, "refused before it");
+        assert_eq!((waiting(), peer_holds(3)), (0, 0));
+        held.pop();
+        assert!(HeaderReadSlot::take(peer(3)).await.is_ok());
+    }
+
+    /// A read past a full queue is refused at once. The queue moves on: a
+    /// freed slot serves the read that waited longest, and its place takes
+    /// another read.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_header_read_queue_refuses_at_once() {
+        let mut held = full_share().await;
+        let mut queue = std::collections::VecDeque::new();
+        for n in 0..MAX_HEADER_READ_WAITERS {
+            let asking = peer(3 + n / HEADER_READ_SLOTS_PER_PEER);
+            let mut read = Box::pin(HeaderReadSlot::take(asking));
+            assert!(futures::poll!(read.as_mut()).is_pending(), "read {n} waits");
+            queue.push_back(read);
+        }
+        assert_eq!(waiting(), MAX_HEADER_READ_WAITERS);
+
+        let late = 3 + MAX_HEADER_READ_WAITERS;
+        let mut read = Box::pin(HeaderReadSlot::take(peer(late)));
+        match futures::poll!(read.as_mut()) {
+            std::task::Poll::Ready(answer) => assert_eq!(refusal(answer), SHARE_BUSY),
+            std::task::Poll::Pending => panic!("a header read joined a full queue"),
+        }
+        assert_eq!(peer_holds(late), 0);
+
+        held.pop();
+        let first = queue.pop_front().unwrap().await;
+        assert!(first.is_ok(), "the longest waiting read is served");
+        let mut read = Box::pin(HeaderReadSlot::take(peer(late)));
+        assert!(futures::poll!(read.as_mut()).is_pending(), "a place freed");
+        assert_eq!(waiting(), MAX_HEADER_READ_WAITERS);
+    }
+
+    /// A peer at its limit is refused at once, by its own limit, while the
+    /// share is full, and takes no slot of the share when one is free.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_at_its_header_read_limit_takes_no_share() {
+        let mut held = full_share().await;
+        let mut read = Box::pin(HeaderReadSlot::take(peer(0)));
+        match futures::poll!(read.as_mut()) {
+            std::task::Poll::Ready(answer) => assert_eq!(refusal(answer), PEER_AT_LIMIT),
+            std::task::Poll::Pending => panic!("a peer at its limit waits for the share"),
+        }
+        assert_eq!(waiting(), 0);
+
+        // The last slot is peer 2's.
+        held.pop();
+        assert_eq!(refusal(HeaderReadSlot::take(peer(0)).await), PEER_AT_LIMIT);
+        assert_eq!(HEADER_READ_ADMITTED.available_permits(), 1);
+        assert_eq!(peer_holds(0), HEADER_READ_SLOTS_PER_PEER);
+    }
+
+    /// A caller that goes away while its read waits gives back its place in
+    /// the queue, its peer's slot and its turn for the share.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_header_read_leaves_nothing_held() {
+        let mut held = full_share().await;
+        let mut read = Box::pin(HeaderReadSlot::take(peer(3)));
+        assert!(futures::poll!(read.as_mut()).is_pending());
+        assert_eq!((waiting(), peer_holds(3)), (1, 1), "the read waits");
+        drop(read);
+        assert_eq!(
+            (waiting(), peer_holds(3)),
+            (0, 0),
+            "a cancelled header read still holds a place"
+        );
+        held.pop();
+        assert_eq!(HEADER_READ_ADMITTED.available_permits(), 1);
+    }
+
+    /// Each refusal is counted and logged under its own limit, once for
+    /// several refusals within the interval.
+    #[test]
+    fn header_read_refusals_are_logged_apart_by_their_limit() {
+        let lines = crate::health_conditions::tests::logged(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let _held = full_share().await;
+                for _ in 0..3 {
+                    assert_eq!(refusal(HeaderReadSlot::take(peer(0)).await), PEER_AT_LIMIT);
+                }
+                for _ in 0..2 {
+                    assert_eq!(refusal(HeaderReadSlot::take(peer(3)).await), SHARE_BUSY);
+                }
+            });
+        });
+        let naming = |limit: &str| {
+            lines
+                .iter()
+                .filter(|line| line["message"].contains(limit))
+                .count()
+        };
+        assert_eq!(
+            (
+                naming("the asking peer is at its own limit"),
+                naming("all slots header reads share stayed busy")
+            ),
+            (1, 1),
+            "each limit's refusals have one line of their own: {lines:?}"
+        );
+        let total = |count: &RefusalCount| count.refused.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            (
+                total(&HEADER_READS_PEER_REFUSED),
+                total(&HEADER_READS_SHARE_REFUSED)
+            ),
+            (3, 2),
+            "refusals counted by their limit"
         );
     }
 }

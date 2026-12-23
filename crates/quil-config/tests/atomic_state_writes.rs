@@ -67,6 +67,8 @@ const WRITES: &[&str] = &[
     ".append(true)",
     ".truncate(true)",
     "set_len(",
+    "libc::openat(",
+    "libc::renameat(",
 ];
 
 /// `(source file, function, call, why)` for each write in [`SCANNED`]
@@ -80,15 +82,21 @@ const OTHER_WRITES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "quil-config/src/private_files.rs",
-        "atomic_write",
-        "rename(",
+        "rename_in",
+        "libc::renameat(",
         "the atomic replacement itself",
     ),
     (
         "quil-config/src/private_files.rs",
-        "write_new_file",
+        "atomic_write",
+        "rename(",
+        "the atomic replacement itself, off Unix",
+    ),
+    (
+        "quil-config/src/private_files.rs",
+        "atomic_write",
         "OpenOptions::new(",
-        "the atomic replacement's new temporary file",
+        "the atomic replacement's new temporary file, off Unix",
     ),
     (
         "quil-client/src/release_source.rs",
@@ -169,10 +177,16 @@ const OTHER_WRITES: &[(&str, &str, &str, &str)] = &[
         "a new config backup, never replaced",
     ),
     (
-        "quil-client/src/commands/node/nodeconfig.rs",
-        "copy_dir",
-        "fs::copy(",
-        "an imported config into a new directory",
+        "quil-config/src/private_files.rs",
+        "open_at",
+        "libc::openat(",
+        "opens a directory, a file to restrict, a lock or a log, or creates a new file",
+    ),
+    (
+        "quil-client/src/system.rs",
+        "open_dir_at",
+        "libc::openat(",
+        "the service directories, opened to read",
     ),
     (
         "quil-client/src/release.rs",
@@ -248,12 +262,6 @@ const LINKED_CREATES: &[(&str, &str, &str, &str)] = &[
         "run",
         "fs::write(",
         "a new staging directory beside the output path the operator names",
-    ),
-    (
-        "quil-client/src/commands/node/nodeconfig.rs",
-        "copy_dir",
-        "fs::copy(",
-        "an import into the directory the operator names",
     ),
 ];
 

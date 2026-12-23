@@ -31,8 +31,10 @@
 //! plus labels, so padding left unchecked could be the negated last labels,
 //! a replica of zeros there that answers the frames' openings unkept. From
 //! the same epoch it opens record 0 and requires its value to start at
-//! offset 0, and adds offsets checked: shifting every offset would leave a
-//! gap before the first value, inside the data, that no check opens.
+//! offset 0: shifting every offset would leave a gap before the first value,
+//! inside the data, that no check opens. From that epoch or the local value
+//! epoch ([`quil_types::consensus::local_value_at`]), whichever is first,
+//! offsets are added checked, and a sum past 2^64 refuses the binding.
 
 use quil_crypto::storage_hash::{self, DATA_BYTES_PER_NODE};
 use quil_crypto::storage_proof::{
@@ -870,15 +872,15 @@ fn verify_sampled(claim: &LeafClaim, binding: &LeafBinding) -> Result<Vec<Sample
     };
     let values_start = header_count + RECORD_NODES * entries;
     let bound = quil_types::consensus::storage_padding_bound_at(claim.epoch);
-    // From the bound an offset sum that does not fit refuses the binding;
-    // before it, offsets add as every earlier build adds them.
+    // From either epoch an offset sum that does not fit refuses the binding;
+    // before both, it wraps, as in every earlier release build.
     let add = |offset: u64, bytes: u64| -> Result<u64, String> {
-        if bound {
+        if bound || local {
             offset
                 .checked_add(bytes)
                 .ok_or_else(|| "storage binding: an offset past the values' end".to_string())
         } else {
-            Ok(offset + bytes)
+            Ok(offset.wrapping_add(bytes))
         }
     };
     let exact;
@@ -2240,6 +2242,130 @@ mod unbound_value_tests {
                 );
             }
         }
+    }
+
+    /// [`verify`] of a leaf whose one record places its 100-byte value 10
+    /// bytes before 2^64, everything else as an honest member sends it. The
+    /// offset sums wrap, and every sample draws a byte past the wrap, whose
+    /// node the leaf has. The caller sets the epochs.
+    fn verify_wrapped_leaf() -> Result<(), String> {
+        const OFFSET: u64 = u64::MAX - 9;
+        const LEN: u32 = 100;
+        let filter = [9u8; 32];
+        let value = vec![0x31; LEN as usize];
+        let entry = Entry {
+            phase: 0,
+            address: ADDRESS,
+            value: value.clone(),
+        };
+        let header = header_nodes(&filter, &[]);
+        let mut data = leaf_data(&filter, &[], &[entry]);
+        data[header as usize * DATA_BYTES_PER_NODE..][33..41]
+            .copy_from_slice(&OFFSET.to_be_bytes());
+        let mut nodes = data_nodes(&data);
+        let n =
+            quil_crypto::persistent_storage::capacity((nodes.len() / NODE_BYTES) as u64).unwrap();
+        nodes.resize(n as usize * NODE_BYTES, 0);
+        let tree = MerkleTree::from_nodes(&nodes).unwrap();
+        let proof = state_proof(&value);
+        let root = subtree_root(&proof, &ADDRESS, 0).unwrap();
+        let beacons: [[u8; 1]; 256] = std::array::from_fn(|b| [b as u8]);
+        let claim = beacons
+            .iter()
+            .map(|beacon| LeafClaim {
+                filter: &filter,
+                prefix: &[],
+                leaf_id: b"wrapped",
+                member: &[3; 32],
+                epoch: 1500,
+                beacon,
+                bits: Vec::new(),
+                sources: vec![(Vec::new(), [root, [0; 32], [0; 32], [0; 32]])],
+                comm_d: tree.commitment(Tree::Data),
+                n,
+            })
+            .find(|claim| (0..BINDING_SAMPLES).all(|sample| claim.value_byte(sample, LEN) >= 10))
+            .expect("a beacon whose samples all wrap");
+        let open = |index: u64| Opening {
+            node: nodes[index as usize * NODE_BYTES..][..NODE_BYTES]
+                .try_into()
+                .unwrap(),
+            path: tree.path(index),
+        };
+        let record = || -> Vec<Opening> { (header..header + RECORD_NODES).map(open).collect() };
+        let binding = LeafBinding {
+            header: (0..header).map(open).collect(),
+            last: record(),
+            records: (0..BINDING_SAMPLES)
+                .map(|sample| {
+                    let byte = OFFSET.wrapping_add(claim.value_byte(sample, LEN));
+                    RecordCheck {
+                        records: record(),
+                        proof: proof.clone(),
+                        value: carried(claim.epoch, &value).unwrap(),
+                        value_node: Some(open(
+                            header + RECORD_NODES + byte / DATA_BYTES_PER_NODE as u64,
+                        )),
+                    }
+                })
+                .collect(),
+            coverage: (0..BINDING_SAMPLES)
+                .map(|sample| {
+                    let found = claim.coverage_point(sample).0 == 0;
+                    CoverageCheck {
+                        proof: if found {
+                            proof.clone()
+                        } else {
+                            CompactProof {
+                                leaf: None,
+                                siblings: Vec::new(),
+                            }
+                        },
+                        record: found.then(|| (0, record())),
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        };
+        verify(&claim, &binding)
+    }
+
+    /// [`verify_wrapped_leaf`] with the local value epoch and the storage
+    /// padding bound epoch each reached or never.
+    fn wrapped_leaf_at(local: bool, bound: bool) -> Result<(), String> {
+        let epoch = |reached| Some(if reached { 1500 } else { u64::MAX });
+        quil_types::consensus::set_persistent_storage_epoch_for_thread(Some(1500));
+        quil_types::consensus::set_local_value_epoch_for_thread(epoch(local));
+        quil_types::consensus::set_storage_padding_bound_epoch_for_thread(epoch(bound));
+        let verdict = verify_wrapped_leaf();
+        quil_types::consensus::set_storage_padding_bound_epoch_for_thread(None);
+        quil_types::consensus::set_local_value_epoch_for_thread(None);
+        quil_types::consensus::set_persistent_storage_epoch_for_thread(None);
+        verdict
+    }
+
+    /// From either epoch alone, or both, a record whose value would end past
+    /// 2^64 refuses its binding, and never panics.
+    #[test]
+    fn from_either_epoch_an_offset_that_wraps_refuses_the_binding() {
+        for (local, bound) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                wrapped_leaf_at(local, bound),
+                Err("storage binding: an offset past the values' end".to_string()),
+                "a wrapped offset taken (local value {local}, padding bound {bound})"
+            );
+        }
+    }
+
+    /// Before both epochs offsets wrap, as in every earlier release build,
+    /// which takes this leaf: refusing it would judge an old seal anew.
+    #[test]
+    fn before_both_epochs_an_offset_that_wraps_is_taken_as_before() {
+        assert_eq!(
+            wrapped_leaf_at(false, false),
+            Ok(()),
+            "an earlier epoch's seal judged anew"
+        );
     }
 
     /// A binding whose one header opening has a path `depth` long.

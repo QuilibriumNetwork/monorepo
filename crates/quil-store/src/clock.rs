@@ -10,6 +10,73 @@ use quil_types::thread_probe::{self, Section};
 
 use crate::encoding;
 
+/// Why a GLOBAL frame's record was not stored.
+///
+/// There is no conversion into [`QuilError`] on purpose: a caller says what a
+/// frame without its requests means to it, with [`header_is_enough`] or
+/// [`Self::into_failure`], or by matching.
+#[derive(Debug)]
+pub enum StoreFrameError {
+    /// The frame arrived without the requests its header commits to, at a
+    /// height whose requests this store keeps ([`lacks_its_requests`]). No
+    /// record was written and the height stays a hole, unless one already
+    /// stood there; the header is kept for header reads.
+    HeaderOnly,
+    /// The store failed.
+    Store(QuilError),
+}
+
+impl StoreFrameError {
+    /// The error of a caller to which a frame without its requests is no
+    /// frame at all.
+    pub fn into_failure(self) -> QuilError {
+        match self {
+            Self::HeaderOnly => QuilError::InvalidArgument(self.to_string()),
+            Self::Store(error) => error,
+        }
+    }
+}
+
+impl std::fmt::Display for StoreFrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HeaderOnly => f.write_str(
+                "the GLOBAL frame came without the requests its header commits to: \
+                 its header is kept, its record is not stored",
+            ),
+            Self::Store(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for StoreFrameError {}
+
+impl From<QuilError> for StoreFrameError {
+    fn from(error: QuilError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// The outcome of a store for a caller that needs no more than the header:
+/// a frame kept as its header alone is stored.
+pub fn header_is_enough(stored: std::result::Result<(), StoreFrameError>) -> Result<()> {
+    match stored {
+        Ok(()) | Err(StoreFrameError::HeaderOnly) => Ok(()),
+        Err(StoreFrameError::Store(error)) => Err(error),
+    }
+}
+
+/// Whether `frame` carries no request bundle while its header commits to
+/// some: a `requests_root` with a byte that is not zero (the root of no
+/// request is all zero).
+pub fn lacks_its_requests(frame: &global::GlobalFrame) -> bool {
+    frame.requests.is_empty()
+        && frame
+            .header
+            .as_ref()
+            .is_some_and(|h| h.requests_root.iter().any(|&byte| byte != 0))
+}
+
 /// Finalized global frames retained by an enabled frame cache.
 pub const GLOBAL_FRAME_CACHE_CAPACITY: usize = 720;
 /// Bytes an archive's cache may hold (see [`held_size`]). A frame carries its
@@ -577,7 +644,7 @@ impl RocksClockStore {
         &self,
         frame: &global::GlobalFrame,
         txn: &dyn store::Transaction,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), StoreFrameError> {
         self.put_global_frame(frame, txn.as_any().is::<RocksClockTxn>().then_some(txn))
     }
 
@@ -589,20 +656,25 @@ impl RocksClockStore {
     /// `addCertifiedState`). When called with `None`, a local batch
     /// is used so the 2+N+2 keys (header, N requests, latest index,
     /// earliest index) still land in one atomic Rocks write.
+    ///
+    /// Success means that the whole record was stored: a frame without the
+    /// requests its header commits to is [`StoreFrameError::HeaderOnly`].
     #[track_caller]
     pub fn put_global_frame(
         &self,
         frame: &global::GlobalFrame,
         txn: Option<&dyn store::Transaction>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), StoreFrameError> {
         let header = Self::storable_header(frame)?;
         let frame_number = header.frame_number;
         if self.lacks_kept_body(frame) {
-            return self.put_global_header_apart(header);
+            self.put_global_header_apart(header)?;
+            return Err(StoreFrameError::HeaderOnly);
         }
         let header_bytes = header.encode_to_vec();
         let Some(t) = txn else {
-            return self.put_standalone_global_frame(frame, frame_number, &header_bytes);
+            self.put_standalone_global_frame(frame, frame_number, &header_bytes)?;
+            return Ok(());
         };
         let header_key = encoding::clock_global_frame_key(frame_number);
 
@@ -674,11 +746,17 @@ impl RocksClockStore {
     ///
     /// Success means that the record reads. Where it still does not, as a
     /// damaged table block can hold rows of its neighbours too, the height is
-    /// kept for [`Self::unrepaired_global_frame`].
-    pub fn fill_global_frame(&self, frame: &global::GlobalFrame) -> Result<()> {
+    /// kept for [`Self::unrepaired_global_frame`]. A frame without the
+    /// requests its header commits to fills nothing
+    /// ([`StoreFrameError::HeaderOnly`]).
+    pub fn fill_global_frame(
+        &self,
+        frame: &global::GlobalFrame,
+    ) -> std::result::Result<(), StoreFrameError> {
         let header = Self::storable_header(frame)?;
         if self.lacks_kept_body(frame) {
-            return self.put_global_header_apart(header);
+            self.put_global_header_apart(header)?;
+            return Err(StoreFrameError::HeaderOnly);
         }
         let height = header.frame_number;
         match self.read_global_frame(height) {
@@ -703,10 +781,10 @@ impl RocksClockStore {
             }
             Err(error) => {
                 unrepaired.insert(height);
-                Err(QuilError::Store(format!(
+                Err(StoreFrameError::Store(QuilError::Store(format!(
                     "the record of GLOBAL frame {height} was replaced and still does not read: \
                      {error}"
-                )))
+                ))))
             }
         }
     }
@@ -782,23 +860,18 @@ impl RocksClockStore {
         Ok(header)
     }
 
-    /// Whether `frame` lacks a body this store keeps: it carries no request
-    /// bundle while its header commits to some (a `requests_root` with a
-    /// byte that is not zero; the root of no request is all zero), at a
-    /// height where the store keeps bodies: from the request-retention
-    /// boundary up, or at every height without one. Only a writer that
+    /// Whether `frame` lacks a body this store keeps: it
+    /// [`lacks_its_requests`] at a height where the store keeps bodies: from
+    /// the request-retention boundary up, or at every height without one. Only a writer that
     /// never received the bundles stores such a frame. A body only partly
     /// present is the frame validators' to refuse: the store cannot
     /// recompute the root.
     fn lacks_kept_body(&self, frame: &global::GlobalFrame) -> bool {
-        let Some(header) = frame.header.as_ref() else {
-            return false;
-        };
-        frame.requests.is_empty()
-            && header.requests_root.iter().any(|&byte| byte != 0)
-            && self
-                .global_requests_retained_from()
-                .is_none_or(|from| header.frame_number >= from)
+        lacks_its_requests(frame)
+            && frame.header.as_ref().is_some_and(|header| {
+                self.global_requests_retained_from()
+                    .is_none_or(|from| header.frame_number >= from)
+            })
     }
 
     /// Keep `header`, of a frame whose body this store keeps but never
@@ -2779,7 +2852,7 @@ impl store::ClockStore for RocksClockStore {
         f: &proto::global::GlobalFrame,
         t: &dyn store::Transaction,
     ) -> Result<()> {
-        self.put_global_frame_via_txn(f, t)
+        header_is_enough(self.put_global_frame_via_txn(f, t))
     }
     fn put_global_clock_frame_header(
         &self,
@@ -2790,7 +2863,7 @@ impl store::ClockStore for RocksClockStore {
             header: Some(header.clone()),
             requests: Vec::new(),
         };
-        self.put_global_frame(&frame, None)
+        header_is_enough(self.put_global_frame(&frame, None))
     }
     fn put_global_clock_frame_candidate(
         &self,
@@ -3339,7 +3412,7 @@ impl store::ClockStore for RocksClockStore {
                 }
                 frame_number = header.frame_number;
             }
-            self.put_global_frame(frame, Some(txn))?;
+            header_is_enough(self.put_global_frame(frame, Some(txn)))?;
             if let Some(vote) = state.vote.as_ref() {
                 <Self as store::ClockStore>::put_proposal_vote(self, txn, vote)?;
             }

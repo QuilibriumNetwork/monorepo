@@ -1131,18 +1131,32 @@ fn execution_stalled_behind(previous: u64, executed: u64, canonical: u64) -> boo
     executed == previous && canonical > executed
 }
 
-/// [`archive_header_is_valid`] and, from the GLOBAL sync authentication
-/// frame on ([`quil_types::consensus::global_sync_authenticated_at`]), a
-/// request body that hashes to the header's `requests_root`: the check for
-/// every archive-sourced frame this node stores whole or executes (the
-/// poller, record and hole backfill, the state jump). Archives serve only
-/// whole frames, so a frame of the finalized chain passes.
+/// [`archive_header_is_valid`], the requests the header commits to present
+/// and, from the GLOBAL sync authentication frame on
+/// ([`quil_types::consensus::global_sync_authenticated_at`]), a request body
+/// that hashes to the header's `requests_root`: the check for every
+/// archive-sourced frame this node stores whole or executes (the poller,
+/// record and hole backfill, the state jump). Archives serve only whole
+/// frames, so a frame of the finalized chain passes.
 fn archive_frame_is_valid(
     frame: &quil_types::proto::global::GlobalFrame,
     genesis_prover_addrs: &std::collections::HashSet<Vec<u8>>,
     frame_validator: &quil_engine::frame_validator::GlobalFrameVerifier,
 ) -> bool {
     if !archive_header_is_valid(frame, genesis_prover_addrs, frame_validator) {
+        return false;
+    }
+    if quil_store::lacks_its_requests(frame) {
+        let reason = "archive frame: came without the requests its header commits to";
+        if let Some(attempts) = quil_engine::bounded_warn::due(reason, &[], &[]) {
+            warn!(
+                attempts,
+                frame = frame.header.as_ref().map_or(0, |h| h.frame_number),
+                scope = "the archive that served it",
+                until = "an archive serves the whole frame",
+                "{reason}; refused"
+            );
+        }
         return false;
     }
     if quil_engine::frame_validator::archive_global_body_authenticated(frame) {
@@ -2514,15 +2528,28 @@ async fn run_state_jump(
             // (just frame `target`) forward from the authenticated pre-state. Pinning
             // at `target` instead would mark `target` applied while the state is one
             // frame behind, forking the next produced `prover_tree_commitment`.
-            if let Err(e) = clock_store.put_global_frame(&head, None) {
-                if let Some(attempts) = quil_engine::bounded_warn::due(
-                    "state-jump: store head frame failed — aborting",
-                    &[],
-                    &[],
-                ) {
-                    warn!(attempts, error = %e, target, "state-jump: store head frame failed — aborting");
+            match clock_store.put_global_frame(&head, None) {
+                Ok(()) => {}
+                Err(quil_store::StoreFrameError::HeaderOnly) => {
+                    if let Some(attempts) = quil_engine::bounded_warn::due(
+                        "state-jump: peer head arrived without the requests",
+                        &[],
+                        addr.as_bytes(),
+                    ) {
+                        warn!(attempts, %addr, target, "state-jump: peer head arrived without the requests its header commits to — trying another peer");
+                    }
+                    continue;
                 }
-                return None;
+                Err(quil_store::StoreFrameError::Store(e)) => {
+                    if let Some(attempts) = quil_engine::bounded_warn::due(
+                        "state-jump: store head frame failed — aborting",
+                        &[],
+                        &[],
+                    ) {
+                        warn!(attempts, error = %e, target, "state-jump: store head frame failed — aborting");
+                    }
+                    return None;
+                }
             }
             let cursor_frame = prover_pinned_frame.min(target);
             if let Err(e) = clock_store.put_global_materialized_cursor(cursor_frame) {
@@ -7174,8 +7201,9 @@ const BACKFILL_PROMOTE: &str = "record-only backfill: local candidate promote st
 const BACKFILL_STORE: &str = "record-only backfill: store";
 
 /// Write a backfilled hole's record canonically for `duty`, replacing one that
-/// does not read, and say whether it reads now. The outcome is logged bounded:
-/// a store that refuses writes fails every hole of every round. Each failed
+/// does not read, and say whether it reads now: a frame without the requests
+/// its header commits to fills nothing. The outcome is logged bounded: a store
+/// that refuses writes fails every hole of every round. Each failed
 /// hole stays a hole and is retried, so the condition ends at the write of its
 /// highest failed frame.
 fn put_backfill_frame(
@@ -7350,6 +7378,31 @@ mod validation_tests {
         assert!(
             !archive_frame_is_valid(&frame, &addrs, &any_vdf_verifier()),
             "GLOBAL frame 907920 from an archive was accepted with a request body that does not hash to its requests_root"
+        );
+    }
+
+    /// An archive serves whole frames. One below the sync authentication frame
+    /// that arrives without requests, though its header commits to some, is
+    /// refused; a frame that commits to none passes, and so does the header
+    /// alone where only headers are read.
+    #[test]
+    fn an_archive_frame_without_its_requests_is_refused() {
+        schedule_sync_authentication_at_907920();
+        let (empty, addrs) = allowlisted_frame(907_919, Vec::new());
+        let verifier = any_vdf_verifier();
+        assert!(
+            archive_frame_is_valid(&empty, &addrs, &verifier),
+            "a frame that commits to no requests was refused"
+        );
+        let mut bare = empty;
+        bare.header.as_mut().unwrap().requests_root = vec![7; 64];
+        assert!(
+            archive_header_is_valid(&bare, &addrs, &verifier),
+            "its header alone was refused"
+        );
+        assert!(
+            !archive_frame_is_valid(&bare, &addrs, &verifier),
+            "an archive frame without its requests was accepted"
         );
     }
 

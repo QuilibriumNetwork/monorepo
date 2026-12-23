@@ -2168,7 +2168,8 @@ pub fn set_exact_state_size_epoch_for_thread(epoch: Option<u64>) {
 /// nodes without keeping them. Keyed by the seal's epoch, in its
 /// decoding too, so every build parses and checks a seal of an earlier
 /// epoch alike. Consensus-affecting: every GLOBAL prover and archive must
-/// run a build with it before its seals begin, the epoch before.
+/// run a build with it before its seals begin, the epoch before. Never
+/// later than a scheduled [`MAINNET_LOCAL_VALUE_EPOCH`], asserted below it.
 /// `QUIL_STORAGE_PADDING_BOUND_EPOCH` elsewhere, never by default.
 pub const MAINNET_STORAGE_PADDING_BOUND_EPOCH: Option<u64> = None;
 
@@ -2227,8 +2228,21 @@ pub fn set_storage_padding_bound_epoch_for_thread(epoch: Option<u64>) {
 /// with the values its samples hit. Keyed by the seal's epoch, in its
 /// decoding too. Consensus-affecting: every GLOBAL prover and archive must
 /// run a build with it before its seals begin; an older archive refuses
-/// every seal from it. `QUIL_LOCAL_VALUE_EPOCH` elsewhere, never by default.
+/// every seal from it. Scheduled only with
+/// [`MAINNET_STORAGE_PADDING_BOUND_EPOCH`] no later than it, asserted below;
+/// other networks warn at startup when their settings break that order.
+/// `QUIL_LOCAL_VALUE_EPOCH` elsewhere, never by default.
 pub const MAINNET_LOCAL_VALUE_EPOCH: Option<u64> = None;
+
+// Seals without record values begin only once their padding and the start of
+// their values are bound.
+const _: () = assert!(match MAINNET_LOCAL_VALUE_EPOCH {
+    Some(local) => match MAINNET_STORAGE_PADDING_BOUND_EPOCH {
+        Some(bound) => bound <= local,
+        None => false,
+    },
+    None => true,
+});
 
 static LOCAL_VALUE_EPOCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 

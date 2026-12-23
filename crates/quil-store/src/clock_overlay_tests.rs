@@ -78,7 +78,7 @@ fn a_branch_reads_a_header_kept_apart() {
     let mut lone = frame(3);
     lone.requests.clear();
     lone.header.as_mut().unwrap().requests_root = vec![7; 64];
-    primary.put_global_frame(&lone, None).unwrap();
+    crate::header_is_enough(primary.put_global_frame(&lone, None)).unwrap();
     assert!(primary.get_global_frame(3).is_err(), "premise: kept apart");
 
     let (overlay, store) = branch(db);

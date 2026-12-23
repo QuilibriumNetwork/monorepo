@@ -68,6 +68,9 @@ const ANCHOR_RUN_PARALLEL: usize = 4;
 // An archive serves a run and a committee read (`authenticated_headers`)
 // together from one node.
 const _: () = assert!(ANCHOR_RUN_PARALLEL < quil_rpc::global_service::HEADER_READ_SLOTS_PER_PEER);
+// A busy archive says so before this node gives up on it.
+const _: () =
+    assert!(quil_rpc::global_service::HEADER_READ_WAIT.as_millis() < ANCHOR_FETCH.as_millis());
 /// How often a running anchor backfill is summarized; one with no request
 /// over a whole interval has ended.
 const BACKFILL_SUMMARY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -546,7 +549,7 @@ impl HistoricalCommittees {
                 if n >= head {
                     break;
                 }
-                self.clock_store.put_global_frame(&frame, None)?;
+                quil_store::header_is_enough(self.clock_store.put_global_frame(&frame, None))?;
                 kept += 1;
             }
             self.anchor_warnings.lock().unwrap().recovered(number);

@@ -269,6 +269,7 @@ fn import_in(
             target.display()
         );
     }
+    check_copy(source, &target)?;
     quil_config::create_private_dir_all(&target)?;
     copy_dir(source, &target)?;
 
@@ -287,8 +288,54 @@ fn import_in(
     }
 }
 
+/// Refuse what [`copy_dir`] would stop at, before it copies the first file:
+/// a file or link already in `to` where one is copied, or a source file that
+/// cannot be read. A refused import so leaves nothing behind that a retry
+/// would take for a config.
+fn check_copy(from: &Path, to: &Path) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
+        let entry = entry?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        let is_dir = entry.file_type()?.is_dir();
+        let taken = match std::fs::symlink_metadata(&dst) {
+            // A directory, or a link to one, is copied into.
+            Ok(_) => !(is_dir && dst.is_dir()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e).with_context(|| format!("look at {}", dst.display())),
+        };
+        if taken {
+            anyhow::bail!(
+                "{} already exists and would be overwritten: nothing was imported. Choose \
+                 another name, or move it away first",
+                dst.display()
+            );
+        }
+        if is_dir {
+            check_copy(&src, &dst)?;
+        } else {
+            check_source(&src)
+                .with_context(|| format!("read {}: nothing was imported", src.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Fail unless `path`, a link followed, is a regular file this user can
+/// read. Its type is read first: opening a FIFO waits for a writer.
+fn check_source(path: &Path) -> std::io::Result<()> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the source is not a regular file",
+        ));
+    }
+    std::fs::File::open(path).map(drop)
+}
+
 /// Recursively copy a directory tree. It holds private keys: directories
-/// this creates are accessible by their owner only.
+/// this creates are accessible by their owner only. No file already in `to`
+/// is replaced, and no link in a file's place is followed.
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> {
     quil_config::create_private_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -298,10 +345,33 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> 
         if entry.file_type()?.is_dir() {
             copy_dir(&src, &dst)?;
         } else {
-            std::fs::copy(&src, &dst)?;
+            copy_new_file(&src, &dst).with_context(|| {
+                format!(
+                    "copy {} to {}, which must not exist yet",
+                    src.display(),
+                    dst.display()
+                )
+            })?;
         }
     }
     Ok(())
+}
+
+/// Copy the file `from` (a link is followed) to the new file `to`, with its
+/// mode. In a root run `to` gets its directory's owner. Owner and mode are
+/// set through the open file, the mode last, so nobody else reads it before.
+fn copy_new_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let metadata = source.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the source is not a regular file",
+        ));
+    }
+    let mut file = quil_config::create_private_file(to)?;
+    std::io::copy(&mut source, &mut file)?;
+    file.set_permissions(metadata.permissions())
 }
 
 /// List config dirs under `~/.quilibrium/configs` that have config+keys.
@@ -504,13 +574,8 @@ fn write_backup(
             format!("{name}.bak.{n}")
         });
         match new_private_file(&backup) {
-            Ok(mut file) => {
-                file.write_all(contents.as_bytes())
-                    .and_then(|()| file.sync_all())
-                    .and_then(|()| std::fs::set_permissions(&backup, permissions.clone()))
-                    .with_context(|| {
-                        format!("write backup {}; nothing changed", backup.display())
-                    })?;
+            Ok(file) => {
+                fill_backup(file, &backup, contents, permissions)?;
                 return Ok(backup);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -525,6 +590,21 @@ fn write_backup(
         "no free backup name beside {}; nothing changed",
         path.display()
     )
+}
+
+/// Write `contents` to `file`, the new backup at `path`, and give it
+/// `permissions`: through the open file, as another file or a link may have
+/// taken its place at `path`.
+fn fill_backup(
+    mut file: std::fs::File,
+    path: &Path,
+    contents: &str,
+    permissions: &std::fs::Permissions,
+) -> anyhow::Result<()> {
+    file.write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| file.set_permissions(permissions.clone()))
+        .with_context(|| format!("write backup {}; nothing changed", path.display()))
 }
 
 /// Replace the existing file `path` through [`quil_config::atomic_write`]
@@ -755,6 +835,119 @@ mod tests {
             assert!(outcome.is_err());
         }
 
+        /// A link in the target directory, naming nothing yet or another
+        /// file, is not followed: the import stops at it.
+        #[test]
+        fn import_writes_through_no_link_in_its_target() {
+            let home = tempfile::tempdir().unwrap();
+            let source = tempfile::tempdir().unwrap();
+            node_config(source.path());
+            let elsewhere = home.path().join("elsewhere");
+            let target = configs(home.path()).join("new");
+            std::fs::create_dir_all(&target).unwrap();
+            let link = target.join("keys.yml");
+            std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+
+            let outcome = import_under(home.path(), "new", source.path());
+
+            assert!(!elsewhere.exists(), "import_followed_a_link");
+            let error = format!("{:#}", outcome.unwrap_err());
+            assert!(error.contains(&link.display().to_string()), "{error}");
+
+            std::fs::write(&elsewhere, "other").unwrap();
+            assert!(copy_new_file(&source.path().join("keys.yml"), &link).is_err());
+            assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "other");
+        }
+
+        /// An import refused for a file already in its target, or for a source
+        /// file it cannot copy, leaves the target as it was, so a retry gets
+        /// the same answer, and works once the cause is gone. Whichever file
+        /// is read first, one of the two clashes is met after another file.
+        #[test]
+        fn a_refused_import_copies_nothing() {
+            let home = tempfile::tempdir().unwrap();
+            let source = tempfile::tempdir().unwrap();
+            node_config(source.path());
+            for name in ["one", "two"] {
+                std::fs::write(source.path().join(name), "source").unwrap();
+            }
+            let names = |dir: &Path| -> Vec<_> {
+                std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect()
+            };
+            let import = |name: &str| import_under(home.path(), name, source.path());
+            for clash in ["one", "two"] {
+                let target = configs(home.path()).join(clash);
+                std::fs::create_dir_all(&target).unwrap();
+                std::fs::write(target.join(clash), "target").unwrap();
+
+                let refused = format!("{:#}", import(clash).unwrap_err());
+
+                println!("REACH import refused");
+                assert_eq!(names(&target), [clash], "PARTIAL-IMPORT: {refused}");
+                let named = target.join(clash).display().to_string();
+                assert!(refused.contains(&named), "{refused}");
+                assert_eq!(format!("{:#}", import(clash).unwrap_err()), refused);
+                assert_eq!(
+                    std::fs::read_to_string(target.join(clash)).unwrap(),
+                    "target"
+                );
+
+                std::fs::remove_file(target.join(clash)).unwrap();
+                import(clash).unwrap();
+                assert_eq!(names(&target).len(), names(source.path()).len());
+            }
+
+            let gone = source.path().join("gone");
+            std::os::unix::fs::symlink("nothing", &gone).unwrap();
+            let refused = format!("{:#}", import("new").unwrap_err());
+            assert!(refused.contains(&gone.display().to_string()), "{refused}");
+            assert!(
+                !configs(home.path()).join("new").exists(),
+                "PARTIAL-IMPORT: {refused}"
+            );
+        }
+
+        /// An import copies the whole tree, each file with its contents and
+        /// mode, a linked source file as the file it names.
+        #[test]
+        fn import_copies_files_with_their_modes() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let home = tempfile::tempdir().unwrap();
+            let source = tempfile::tempdir().unwrap();
+            node_config(source.path());
+            std::fs::create_dir(source.path().join("sub")).unwrap();
+            for (name, mode) in [("sub/open", 0o644), ("sub/closed", 0o400)] {
+                let path = source.path().join(name);
+                std::fs::write(&path, name).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            std::os::unix::fs::symlink("open", source.path().join("sub/linked")).unwrap();
+
+            import_under(home.path(), "new", source.path()).unwrap();
+
+            let target = configs(home.path()).join("new");
+            for (name, mode) in [
+                ("config.yml", 0o600),
+                ("keys.yml", 0o600),
+                ("sub/open", 0o644),
+                ("sub/closed", 0o400),
+                ("sub/linked", 0o644),
+            ] {
+                let copy = target.join(name);
+                let kind = std::fs::symlink_metadata(&copy).unwrap();
+                assert!(kind.is_file(), "{name}");
+                assert_eq!(kind.permissions().mode() & 0o7777, mode, "{name}");
+                assert_eq!(
+                    std::fs::read(&copy).unwrap(),
+                    std::fs::read(source.path().join(name)).unwrap(),
+                    "{name}"
+                );
+            }
+        }
+
         #[test]
         fn set_writes_no_config_into_a_directory_without_one() {
             let dir = tempfile::tempdir().unwrap();
@@ -822,6 +1015,32 @@ mod tests {
         );
         let entries = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(entries, 2, "config.yml and its backup only");
+    }
+
+    /// A new backup swapped for a link before it gets its mode: the file the
+    /// link names keeps its own, and the backup gets it.
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_swapped_for_a_link_leaves_its_target_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "other").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let backup = dir.path().join("config.yml.bak");
+        let file = new_private_file(&backup).unwrap();
+        let moved = dir.path().join("moved");
+        std::fs::rename(&backup, &moved).unwrap();
+        std::os::unix::fs::symlink(&target, &backup).unwrap();
+
+        let permissions = std::fs::Permissions::from_mode(0o400);
+        fill_backup(file, &backup, RETIRED, &permissions).unwrap();
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&target), 0o644, "link_target_changed");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "other");
+        assert_eq!(mode(&moved), 0o400);
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), RETIRED);
     }
 
     /// A dry run and a refused config leave the file byte-identical and

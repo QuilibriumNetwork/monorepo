@@ -169,6 +169,15 @@ pub(crate) fn initialize(network: u8) {
             "QUIL_LOCAL_VALUE_EPOCH override active (localnet only)"
         );
     }
+    if network != 0 && local_value_epoch < padding_bound_epoch {
+        tracing::warn!(
+            local_value_epoch,
+            padding_bound_epoch,
+            "the local value epoch begins before the storage padding bound epoch: seals in \
+             between may hold data no check opens; set QUIL_STORAGE_PADDING_BOUND_EPOCH no later \
+             than QUIL_LOCAL_VALUE_EPOCH (localnet only)"
+        );
+    }
 
     let kick_epoch = quil_types::consensus::init_kick_signed_slot_epoch(network);
     if network != 0 && kick_epoch != u64::MAX {
@@ -383,6 +392,36 @@ mod tests {
                 assert!(schedule(invalid).is_err(), "{invalid:?} is refused");
             }
         }
+    }
+
+    /// What a localnet process warns of the order of its local value epoch
+    /// `local` and its storage padding bound epoch `bound`.
+    fn epoch_order_warnings(local: &str, bound: Option<&str>) -> Vec<String> {
+        std::env::set_var("QUIL_LOCAL_VALUE_EPOCH", local);
+        match bound {
+            Some(bound) => std::env::set_var("QUIL_STORAGE_PADDING_BOUND_EPOCH", bound),
+            None => std::env::remove_var("QUIL_STORAGE_PADDING_BOUND_EPOCH"),
+        }
+        let capture = crate::util::log_capture::Capture::default();
+        let guard = capture.install();
+        super::initialize(1);
+        drop(guard);
+        capture.lines_with("begins before the storage padding bound epoch")
+    }
+
+    #[test]
+    fn a_local_value_epoch_before_the_padding_bound_epoch_warns_once() {
+        let lines = epoch_order_warnings("4", None);
+        assert_eq!(lines.len(), 1, "warnings of the epochs' order: {lines:?}");
+        for part in ["WARN", "local_value_epoch=4", "padding_bound_epoch="] {
+            assert!(lines[0].contains(part), "{part} missing from: {}", lines[0]);
+        }
+    }
+
+    #[test]
+    fn a_local_value_epoch_with_the_padding_bound_epoch_does_not_warn() {
+        let lines = epoch_order_warnings("4", Some("4"));
+        assert!(lines.is_empty(), "epochs in order warned of: {lines:?}");
     }
 
     /// A/B reproducer for replayed prover operations: a signed leave is

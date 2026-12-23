@@ -451,7 +451,9 @@ fn store_chain(
         if !taken {
             let _store = probe::section(ProbeSection::GlobalFrameStore);
             if !block_held(clock_store, frame) {
-                clock_store.put_global_frame(frame, None)?;
+                clock_store
+                    .put_global_frame(frame, None)
+                    .map_err(quil_store::StoreFrameError::into_failure)?;
                 timing.written = frame.header.as_ref().map(|h| h.frame_number);
             }
         }
