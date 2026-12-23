@@ -2688,6 +2688,10 @@ fn a_proposal_past_one_frames_write_budget_is_trimmed_and_defers_the_rest() {
     );
 }
 
+/// The most deploys a bundle carries, beside the claim that pays them, and
+/// still rides a proposal in its turn; one of more goes last.
+const IN_TURN: usize = 15;
+
 /// A rig whose genesis pays for each of `bundles`, and those bundles as
 /// its mempool takes them. A bundle is the lengths of its deploys' names.
 fn rig_with_paid_bundles(bundles: &[&[usize]]) -> (Rig, Vec<Vec<u8>>) {
@@ -2924,7 +2928,7 @@ fn a_message_refused_in_the_trial_is_not_weighed_as_light() {
 /// small writes behind one of few large writes: the first is left out.
 #[test]
 fn a_message_past_the_entry_budget_is_left_out_before_one_of_more_bytes() {
-    let many = [0usize; 24];
+    let many = [0usize; IN_TURN];
     let bundles: [&[usize]; 4] = [&[200_000], &many, &[0], &[0]];
     let (rig, raw) = rig_with_paid_bundles(&bundles);
     let parent = rig.deploy();
@@ -3803,7 +3807,7 @@ fn a_branch_leader_takes_a_proof_its_base_applied_from_the_mempool() {
 /// trial could not measure; a frame that ends names none.
 #[test]
 fn a_stopped_execution_names_the_message_that_met_the_cap() {
-    let many = [0usize; 24];
+    let many = [0usize; IN_TURN];
     let bundles: [&[usize]; 3] = [&[200_000], &many, &[0]];
     let (rig, raw) = rig_with_paid_bundles(&bundles);
     let parent = rig.deploy();
