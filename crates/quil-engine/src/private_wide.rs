@@ -23,10 +23,10 @@ use quil_forest::execution_clock;
 use quil_types::error::Result;
 use tracing::{info, warn};
 
-/// Memory one wide execution is charged: an estimate (the largest delta the
-/// scaled limits allow times the measured peak per delta byte of a shield
-/// frame), to be replaced by the measured peak of the costliest request type.
-const WIDE_CHARGE: u64 = 3_865_470_566;
+/// Memory one wide execution is charged: 1.25 times the measured peak of the
+/// costliest chain, rounded up to 1 GiB. That chain, eight frames of 960
+/// deliveries, took 835.1 MB (median of five runs; largest run 836.1 MB).
+const WIDE_CHARGE: u64 = 1 << 30;
 const WIDE_CHARGE_VAR: &str = "QUIL_PRIVATE_WIDE_CHARGE_BYTES";
 
 /// How long an execution waits for a slot: twice a leader's time with a

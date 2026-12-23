@@ -187,6 +187,10 @@ fn a_directory_without_lock_files_gives_base_limits() {
 #[test]
 fn slots_are_a_quarter_of_the_memory_and_at_least_one() {
     assert_eq!(slots_for(None, WIDE_CHARGE), 1);
-    assert_eq!(slots_for(Some(8 << 30), WIDE_CHARGE), 1);
-    assert_eq!(slots_for(Some(256 << 30), WIDE_CHARGE), 17);
+    assert_eq!(slots_for(Some((4 << 30) - 1), WIDE_CHARGE), 1);
+    assert_eq!(slots_for(Some((8 << 30) - 1), WIDE_CHARGE), 1);
+    assert_eq!(slots_for(Some(8 << 30), WIDE_CHARGE), 2);
+    assert_eq!(slots_for(Some(32 << 30), WIDE_CHARGE), 8);
+    assert_eq!(slots_for(Some(64 << 30), WIDE_CHARGE), 16);
+    assert_eq!(slots_for(Some(256 << 30), WIDE_CHARGE), 64);
 }
