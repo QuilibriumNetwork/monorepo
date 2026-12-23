@@ -10,6 +10,7 @@ use tracing::{info, warn};
 
 /// Key used to store the migration version.
 const MIGRATION_KEY: &[u8] = b"MIGRATION";
+const _: () = assert!(MIGRATION_KEY[0] == crate::encoding::SCHEMA_VERSION);
 
 /// A migration function. Receives the DB for read/write access.
 /// All writes should go through the DB directly (each migration

@@ -7,8 +7,9 @@ use quil_types::store::{
     PendingShardChange, RecordMutation, ShardChangeKind, ShardInfo, ShardsStore, Transaction,
 };
 
-/// Store prefix bytes matching the Go constants.
-const SHARD: u8 = 0x0A;
+use crate::encoding::SHARD;
+
+/// Second byte under [`SHARD`], matching the Go constant.
 const APP_SHARD_DATA: u8 = 0x00;
 /// Keyspace for epoch-aligned pending topology changes. Distinct from
 /// `APP_SHARD_DATA` so the Go-byte-compatible shard enumeration is untouched.

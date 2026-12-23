@@ -28,22 +28,22 @@ use std::time::{Duration, Instant};
 use quil_types::error::{QuilError, Result};
 use quil_types::store::{IndexedVertexPage, LargeVertexIndexState, ShardKey, VertexPageLimits};
 
+use crate::encoding::LARGE_VERTEX_INDEX;
 use crate::overlay::{BoundedCursorSource, PageCursor};
 
 /// The smallest row the index names: well under a confidential coin (over
 /// 11 KB) or an escrow, well over a transparent coin (a few hundred bytes).
 pub const LARGE_VERTEX_MIN_BYTES: usize = 4096;
 
-const INDEX: u8 = 0x37;
-/// `[INDEX, STATE]` holds the walk's state (see [`WalkState`]).
+/// `[LARGE_VERTEX_INDEX, STATE]` holds the walk's state (see [`WalkState`]).
 const STATE: u8 = 0x00;
 const LIVE: u8 = 0x01;
 const WALKED: u8 = 0x02;
-const STATE_KEY: [u8; 2] = [INDEX, STATE];
+const STATE_KEY: [u8; 2] = [LARGE_VERTEX_INDEX, STATE];
 /// The store's sequence number when a clean close sealed the index.
-const SEAL_KEY: [u8; 3] = [INDEX, STATE, 0x01];
+const SEAL_KEY: [u8; 3] = [LARGE_VERTEX_INDEX, STATE, 0x01];
 /// The prefixes the background walk writes.
-static WALK_PREFIXES: [[u8; 2]; 2] = [[INDEX, STATE], [INDEX, WALKED]];
+static WALK_PREFIXES: [[u8; 2]; 2] = [[LARGE_VERTEX_INDEX, STATE], [LARGE_VERTEX_INDEX, WALKED]];
 
 /// The vertex-adds row keyspaces, unversioned then versioned:
 /// `prefix(3) ‖ l1(3) ‖ l2(32) ‖ domain(32) ‖ address(32) [‖ version(8)]`.
@@ -69,7 +69,7 @@ pub const MAX_EXAMINED_PER_PAGE: usize = 1024;
 
 fn entry_key(source: u8, vertex_key: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(2 + vertex_key.len());
-    key.extend_from_slice(&[INDEX, source]);
+    key.extend_from_slice(&[LARGE_VERTEX_INDEX, source]);
     key.extend_from_slice(vertex_key);
     key
 }
@@ -801,6 +801,23 @@ mod tests {
             max_entries: 8,
             max_bytes: 240 * 1024,
         }
+    }
+
+    /// The bytes stores hold on disk: a changed one would orphan every
+    /// entry already written.
+    #[test]
+    fn stored_key_bytes_are_pinned() {
+        let vertex_key = vertex_key(7);
+        let entry = |source: u8| [&[0x37, source][..], &vertex_key].concat();
+        assert_eq!(
+            live_entry("vertex", "adds", &vertex_key, LARGE_VERTEX_MIN_BYTES),
+            Some(entry(0x01)),
+            "live entry"
+        );
+        assert_eq!(entry_key(WALKED, &vertex_key), entry(0x02), "walked entry");
+        assert_eq!(state_key(), [0x37, 0x00], "state");
+        assert_eq!(SEAL_KEY, [0x37, 0x00, 0x01], "seal");
+        assert_eq!(WALK_PREFIXES, [[0x37, 0x00], [0x37, 0x02]], "walk writes");
     }
 
     /// Every page of the domain, as a wallet continues a scan.
