@@ -570,6 +570,59 @@ fn a_kept_branch_gives_its_slot_up_after_its_votes() {
     }
 }
 
+/// A branch past its age serves nobody: its slot goes to the shard that waits
+/// for one, and its own shard queues behind.
+#[test]
+fn an_expired_branchs_slot_goes_to_the_shard_that_waits() {
+    ExecutionViewAdmission::process().set_policy(4, secs(60));
+    let chain = delivery_chain(&[1], FILLER);
+    all_wide();
+    let dir = tempfile::tempdir().unwrap();
+    let executor = plain(&chain.rig);
+    let slots = slots_in(&dir, 1);
+    give(&executor, &slots);
+    let (digest, view) = chain.selected();
+    drop(executor.prepare(digest, view).unwrap());
+    let served: Arc<Mutex<Vec<&str>>> = Arc::default();
+    let own = served.clone();
+    at_steps(&executor, move |step| {
+        if step == Step::Capture {
+            own.lock().unwrap().push("the expired branch's shard");
+        }
+    });
+    let over = AtomicBool::new(false);
+    let again = std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let acquired = slots.acquire(&|| {
+                if over.load(Ordering::SeqCst) {
+                    return Err(unavailable("over"));
+                }
+                Ok(())
+            });
+            if acquired.is_ok_and(|acquired| {
+                served.lock().unwrap().push("the shard that waits");
+                acquired.slot.is_some()
+            }) {
+                over.store(true, Ordering::SeqCst);
+            }
+        });
+        let started = std::time::Instant::now();
+        while !slots.waiter_known() && started.elapsed() < secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        advance_execution_clock(secs(61));
+        let again = executor.prepare(digest, view);
+        over.store(true, Ordering::SeqCst);
+        again
+    });
+    assert_eq!(
+        *served.lock().unwrap(),
+        ["the shard that waits", "the expired branch's shard"],
+        "who got the slot of an expired branch, in order"
+    );
+    assert!(holds_slot(&again.unwrap()));
+}
+
 /// A branch no vote used is kept as long as a waiter waits, no longer.
 #[test]
 fn an_unused_branch_gives_its_slot_up_within_a_wait() {
@@ -849,9 +902,13 @@ struct LegacyCoin {
     tree: Vec<u8>,
 }
 
-/// What the worker of [`shields`] answers: the exit code of each run, the last
-/// for every later one.
-fn shields(count: u8, exits: &[u8]) -> Shields {
+/// `count` shields, the coins they spend, which the rig does not hold yet, and
+/// the directory of the rig's proof worker, which answers each run with the
+/// next of `exits` and every later one with the last.
+fn shield_requests(
+    count: u8,
+    exits: &[u8],
+) -> (Rig, Vec<MessageBundle>, Vec<LegacyCoin>, tempfile::TempDir) {
     use quil_execution::token_intrinsic::{legacy_migration, materialize as made};
     use quil_lattice_ct::confidential::{
         relation::membership::IDENTITY_BYTES,
@@ -922,6 +979,12 @@ fn shields(count: u8, exits: &[u8]) -> Shields {
             tree: quil_tries::serialize_go_tree(tree.root.as_ref()).unwrap(),
         });
     }
+    (rig, requests, coins, dir)
+}
+
+/// [`shield_requests`] as the one frame of a chain.
+fn shields(count: u8, exits: &[u8]) -> Shields {
+    let (rig, requests, coins, dir) = shield_requests(count, exits);
     let (mut frame, _) = parent(&rig, cf::ANCHOR);
     frame.requests = requests;
     let selected = offer(&rig, &frame);
@@ -1151,4 +1214,189 @@ fn a_discarded_chain_verifies_no_more_proofs() {
         "{ended:?}"
     );
     assert_eq!(shields.runs(), 0);
+}
+
+/// The selected parent two frames above the tip, over an empty frame, and
+/// what a member holds under its digest.
+struct Deeper {
+    rig: Rig,
+    selected: Digest,
+    /// The leader's body, whose root the header commits to.
+    leaders: AppShardFrame,
+    executor: Arc<AppParentExecutor>,
+    /// Views held and proofs verified at each capture.
+    captures: Arc<Mutex<Vec<(usize, usize)>>>,
+    dir: tempfile::TempDir,
+}
+
+impl Deeper {
+    /// The leader's body carries `leaders`.
+    fn new(rig: Rig, leaders: &[MessageBundle], dir: tempfile::TempDir) -> Self {
+        let (first, below) = parent(&rig, cf::ANCHOR);
+        offer(&rig, &first);
+        let prepared = plain(&rig).prepare(below, RANK).unwrap();
+        let leaders = child_with(&rig, &prepared, below, RANK + 1, cf::ANCHOR + 1, leaders);
+        drop(prepared);
+        let executor = plain(&rig);
+        let captures: Arc<Mutex<Vec<(usize, usize)>>> = Arc::default();
+        let (seen, ran) = (captures.clone(), dir.path().to_path_buf());
+        at_steps(&executor, move |step| {
+            if step == Step::Capture {
+                let views = ExecutionViewAdmission::process().active();
+                seen.lock().unwrap().push((views, runs(&ran)));
+            }
+        });
+        Self {
+            selected: app_frame_digest(&leaders).unwrap(),
+            rig,
+            leaders,
+            executor,
+            captures,
+            dir,
+        }
+    }
+
+    /// The parent above whose digest `count` shields are held, `leaders` of
+    /// them in the leader's body and the others in a member's.
+    fn of_shields(count: u8, leaders: usize) -> (Self, Vec<MessageBundle>) {
+        let (rig, mut requests, coins, dir) = shield_requests(count, &[80]);
+        write_coins(&rig, &coins);
+        let others = requests.split_off(leaders);
+        (Self::new(rig, &requests, dir), others)
+    }
+
+    /// Hold the body with the leader's header and `requests`, sent by `member`.
+    fn hold(&self, requests: Vec<MessageBundle>, member: &[u8]) -> Vec<u8> {
+        let mut body = self.leaders.clone();
+        body.requests = requests;
+        assert_eq!(app_frame_digest(&body), Some(self.selected));
+        let bytes = prost::Message::encode_to_vec(&body);
+        self.rig
+            .blocks
+            .put_from(self.selected, bytes.clone(), member);
+        bytes
+    }
+
+    fn prepare(&self) -> Result<Arc<PrivateAppParent>> {
+        self.executor.prepare(self.selected, RANK + 1)
+    }
+
+    /// Hold a member's body of `others` first and the leader's, of one
+    /// shield, beside it: only the leader's proof is verified, before the
+    /// view, and the leader's body executes.
+    fn assert_only_the_leaders_proof_is_verified(&self, others: Vec<MessageBundle>) {
+        self.hold(others, b"member");
+        let leaders = self.hold(self.leaders.requests.clone(), b"leader");
+        let prepared = self.prepare().expect("the leader's body executes");
+        assert_eq!(cursor(&prepared.crdt, &self.rig.filter), Some(2));
+        assert_eq!(prepared.chain_bodies[1].2, leaders);
+        assert_eq!(
+            *self.captures.lock().unwrap(),
+            [(0, 1)],
+            "views held and proofs verified at each capture"
+        );
+        assert_eq!(runs(self.dir.path()), 1, "proofs verified");
+    }
+}
+
+/// A member's body above the tip's child, with the leader's header and other
+/// proofs, is refused by its requests root: none of its proofs is verified
+/// before that, and the leader's body beside it is the one verified.
+#[test]
+fn a_members_body_under_a_deeper_frame_has_no_proof_verified() {
+    let (deeper, others) = Deeper::of_shields(3, 1);
+    deeper.assert_only_the_leaders_proof_is_verified(others);
+}
+
+/// So is one with more proofs than a frame may carry.
+#[test]
+fn a_members_body_past_the_proof_cap_has_no_proof_verified() {
+    let past = crate::frame_bound::MAX_PROOF_UNITS as u8 + 1;
+    let (deeper, others) = Deeper::of_shields(past + 1, 1);
+    deeper.assert_only_the_leaders_proof_is_verified(others);
+}
+
+/// The proof cap binds the leader's own body, whose requests root passes.
+#[test]
+fn a_leaders_body_past_the_proof_cap_has_no_proof_verified() {
+    let past = crate::frame_bound::MAX_PROOF_UNITS as u8 + 1;
+    let (deeper, _) = Deeper::of_shields(past, past.into());
+    deeper.hold(deeper.leaders.requests.clone(), b"leader");
+    let refused = deeper
+        .prepare()
+        .err()
+        .expect("a body past the cap executed");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains(crate::frame_bound::PAST_PROOF_CAP),
+        "{refused}"
+    );
+    let verified = runs(deeper.dir.path());
+    assert_eq!(verified, 0, "proofs verified of a body past the cap");
+}
+
+/// With no other body held the parent is refused at its execution, by the
+/// requests root, and no proof was verified for it.
+#[test]
+fn a_members_body_held_alone_is_refused_with_no_proof_verified() {
+    let (deeper, others) = Deeper::of_shields(2, 0);
+    deeper.hold(others, b"member");
+    let refused = deeper.prepare().err().expect("another's requests executed");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("requests root differs from the body"),
+        "{refused}"
+    );
+    let verified = runs(deeper.dir.path());
+    assert_eq!(verified, 0, "proofs verified of a body held alone");
+}
+
+/// The leader's body may arrive once the chain was walked: execution, which
+/// judges each body itself, takes it, and verifies only its proof.
+#[test]
+fn a_leaders_body_that_arrives_after_the_walk_executes() {
+    let (deeper, others) = Deeper::of_shields(3, 1);
+    deeper.hold(others, b"member");
+    let (blocks, selected) = (deeper.rig.blocks.clone(), deeper.selected);
+    let leaders = prost::Message::encode_to_vec(&deeper.leaders);
+    let late = leaders.clone();
+    at_steps(&deeper.executor, move |step| {
+        if step == Step::Capture {
+            blocks.put_from(selected, late.clone(), b"leader");
+        }
+    });
+    let prepared = deeper.prepare().expect("the late body executes");
+    assert_eq!(prepared.chain_bodies[1].2, leaders);
+    assert_eq!(runs(deeper.dir.path()), 1, "proofs verified");
+}
+
+/// The deliveries of a member's body do not make its chain a wide one, which
+/// would take a host slot from the shards that need it.
+#[test]
+fn a_members_deliveries_take_no_host_slot() {
+    let fixtures = proven_deliveries(1, FILLER);
+    let dir = tempfile::tempdir().unwrap();
+    let absent = dir.path().join("absent-worker");
+    let rig = token_rig(Some(&fixtures.cited), absent, secs(2));
+    let deeper = Deeper::new(rig, &[], dir);
+    TEST_NARROW_DELTA.store(2 * FRAME_DELTA_BYTES, Ordering::SeqCst);
+    let host = tempfile::tempdir().unwrap();
+    give(&deeper.executor, &slots_in(&host, 1));
+    let free = Arc::new(Mutex::new(Vec::new()));
+    let (seen, other) = (free.clone(), slots_in(&host, 1));
+    at_steps(&deeper.executor, move |step| {
+        if step == Step::Capture {
+            seen.lock().unwrap().push(slot_free(&other));
+        }
+    });
+    deeper.hold(fixtures.bundles, b"member");
+    assert!(deeper.prepare().is_err(), "no body held passes");
+    deeper.hold(Vec::new(), b"leader");
+    let prepared = deeper.prepare().unwrap();
+    assert_eq!(
+        *free.lock().unwrap(),
+        [true, true],
+        "whether the host slot is free at each capture"
+    );
+    assert!(!holds_slot(&prepared));
 }
