@@ -4723,3 +4723,601 @@ async fn a_frame_certified_before_its_session_was_fenced_is_not_applied_after_it
         "the archive serves the successor's frame 2"
     );
 }
+
+// The named storage beacon epoch: a frame's storage root answers for the one
+// beacon its parent's anchor fixes (`storage_seat::named_beacon`).
+
+/// A shard GLOBAL executes in the hash proof epochs, the named storage beacon
+/// rule from `epoch` on. Every member holds a sealed seat for epoch 0, which
+/// all the rig's frames are anchored in.
+struct BeaconRig {
+    fixture: Fixture,
+    intrinsic: GlobalIntrinsic,
+    /// The highest GLOBAL frame stored.
+    head: u64,
+}
+
+impl Drop for BeaconRig {
+    fn drop(&mut self) {
+        quil_types::consensus::set_named_storage_beacon_epoch_for_thread(None);
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        quil_types::consensus::set_late_header_credit_epoch_for_thread(None);
+        quil_types::consensus::set_anchored_issuance_epoch_for_thread(None);
+        handoff::set_seal_drain_frame_for_thread(None);
+    }
+}
+
+/// The address of member `index` of `session`.
+fn beacon_member(session: &Session, index: usize) -> [u8; 32] {
+    quil_crypto::poseidon::hash_bytes_to_32(&session.members[index]).unwrap()
+}
+
+impl BeaconRig {
+    /// `source` authorized at GLOBAL frame 2; the members of `later` are
+    /// known too.
+    fn new(source: &Session, later: &[Vec<u8>], epoch: u64) -> Self {
+        use quil_execution::global_intrinsic::storage_seat;
+        quil_types::consensus::set_anchored_issuance_epoch_for_thread(Some(0));
+        quil_types::consensus::set_late_header_credit_epoch_for_thread(Some(0));
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(0));
+        quil_types::consensus::set_named_storage_beacon_epoch_for_thread(Some(epoch));
+        handoff::set_seal_drain_frame_for_thread(Some(6));
+        let mut everyone = source.clone();
+        everyone.members.extend_from_slice(later);
+        let fixture = Fixture::new(&everyone);
+        handoff::initialize(&fixture.state, 2, source).unwrap();
+        for index in 0..everyone.members.len() {
+            let mut seat =
+                storage_seat::Seat::new(beacon_member(&everyone, index), source.filter.clone());
+            seat.register(0, &[vec![0]], 1);
+            assert!(seat.seal(0, 1));
+            storage_seat::write(&fixture.state, 2, &seat).unwrap();
+        }
+        commit(&fixture.state, 2);
+        let intrinsic = fixture.intrinsic();
+        let mut rig = Self {
+            fixture,
+            intrinsic,
+            head: 1,
+        };
+        rig.advance(4);
+        rig
+    }
+
+    /// Store GLOBAL frames up to `head`.
+    fn advance(&mut self, head: u64) {
+        for number in self.head + 1..=head {
+            store_global_frame_at(&self.fixture, number, &drain_global_output(number), 160_000);
+        }
+        self.head = self.head.max(head);
+    }
+
+    /// GLOBAL frame `number` executes `header`.
+    fn execute(&mut self, number: u64, header: &CanonicalHeader) {
+        self.advance(number - 1);
+        self.intrinsic
+            .invoke_step(
+                number,
+                &header.to_canonical_bytes().unwrap(),
+                &self.fixture.state,
+            )
+            .expect("a certified header executes whatever its storage root names");
+        commit(&self.fixture.state, number);
+    }
+
+    /// GLOBAL frame 15 seals `source` at `last`, which only the seal brings,
+    /// and starts its successor with `next_members`.
+    fn seal(
+        &mut self,
+        source: &Session,
+        keys: &[FalconPrivateKey],
+        last: &CanonicalHeader,
+        next_members: Vec<Vec<u8>>,
+    ) {
+        let request = handoff::schedule(
+            &self.fixture.state,
+            14,
+            vec![source.filter.clone()],
+            vec![DesiredCommittee {
+                filter: source.filter.clone(),
+                members: next_members,
+            }],
+        )
+        .unwrap();
+        commit(&self.fixture.state, 14);
+        let seal = Seal {
+            request: request.id().unwrap(),
+            session: source.id().unwrap(),
+            view: last.rank + 2,
+            checkpoint: Checkpoint {
+                frame: last.frame_number,
+                view: last.rank,
+                digest: quil_crypto::poseidon::hash_bytes_to_32(&last.output).unwrap(),
+                state_roots: [[0; 32]; 4],
+                history_root: [0x66; 32],
+            },
+        };
+        let sealed = handoff::SealSubmission {
+            submission: CertificateSubmission {
+                certificate: sign(source, keys, last.rank + 2, last.rank, seal.digest()),
+                seal,
+            },
+            drain: vec![last.to_canonical_bytes().unwrap()],
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        self.advance(14);
+        self.intrinsic
+            .invoke_step(15, &sealed, &self.fixture.state)
+            .unwrap();
+        commit(&self.fixture.state, 15);
+    }
+
+    /// The app frames of `member` GLOBAL chained, with their beacons.
+    fn chained(&self, session: &Session, member: usize) -> Vec<(u64, u64)> {
+        quil_execution::global_intrinsic::storage_seat::read(
+            &self.fixture.state,
+            &beacon_member(session, member),
+            &session.filter,
+        )
+        .unwrap()
+        .unwrap()
+        .slot(0)
+        .unwrap()
+        .chained
+        .iter()
+        .map(|chained| (chained.frame, chained.beacon))
+        .collect()
+    }
+
+    /// The beacon a proposer with the rig's GLOBAL frames names for a frame
+    /// anchored at `anchor`.
+    fn proposed_beacon(&self, anchor: u64, parent_anchor: Option<u64>) -> u64 {
+        quil_engine::app_engine::storage_beacon_frame(
+            self.fixture.clock.as_ref(),
+            anchor,
+            &drain_global_output(anchor),
+            parent_anchor,
+        )
+        .0
+    }
+}
+
+/// The certified frames of one session, each extending the last.
+struct BeaconChain<'a> {
+    session: &'a Session,
+    keys: &'a [FalconPrivateKey],
+    number: u64,
+    view: u64,
+    parent_view: u64,
+    parent: Vec<u8>,
+}
+
+impl<'a> BeaconChain<'a> {
+    fn new(session: &'a Session, keys: &'a [FalconPrivateKey]) -> Self {
+        Self {
+            session,
+            keys,
+            number: session.base_frame + 1,
+            view: 5,
+            parent_view: 0,
+            parent: session.genesis.to_vec(),
+        }
+    }
+
+    /// The next frame, proposed by `member` and anchored at `anchor`, its
+    /// storage root answering for `beacon`.
+    fn next(&mut self, member: usize, anchor: u64, beacon: u64) -> CanonicalHeader {
+        self.next_with_roots(member, anchor, beacon, vec![vec![0; 32]; 4])
+    }
+
+    /// [`Self::next`] with the state roots `state_roots`.
+    fn next_with_roots(
+        &mut self,
+        member: usize,
+        anchor: u64,
+        beacon: u64,
+        state_roots: Vec<Vec<u8>>,
+    ) -> CanonicalHeader {
+        let mut header = FrameHeader {
+            address: self.session.filter.clone(),
+            frame_number: self.number,
+            rank: self.view,
+            difficulty: 1,
+            timestamp: 1_700_000_000_000,
+            global_frame_number: anchor,
+            prover: beacon_member(self.session, member).to_vec(),
+            parent_selector: self.parent.clone(),
+            requests_root: vec![0; 32],
+            state_roots,
+            storage_attestation_root:
+                quil_execution::global_intrinsic::storage_seat::encode_commitment(
+                    &[0x11; 32],
+                    beacon,
+                ),
+            ..Default::default()
+        };
+        certify_anchored(
+            &mut header,
+            self.session,
+            self.keys,
+            self.parent_view,
+            &drain_global_output(anchor),
+        );
+        self.parent = quil_crypto::poseidon::hash_bytes_to_32(&header.output)
+            .unwrap()
+            .to_vec();
+        self.parent_view = self.view;
+        self.view += 2;
+        self.number += 1;
+        let root = header.storage_attestation_root.clone();
+        let mut header = canonical_anchored(&AppShardFrame {
+            header: Some(header),
+            ..Default::default()
+        });
+        header.storage_attestation_root = root;
+        header
+    }
+}
+
+/// Whether GLOBAL chains the root of a frame anchored at `anchor` and
+/// answering for `beacon`, proposed at GLOBAL head `head`; its parent is
+/// anchored at GLOBAL frame 4.
+fn chains_after_anchor_four(
+    source: &Session,
+    keys: &[FalconPrivateKey],
+    (head, anchor, beacon): (u64, u64, u64),
+) -> bool {
+    let mut rig = BeaconRig::new(source, &[], 0);
+    let mut chain = BeaconChain::new(source, keys);
+    rig.execute(9, &chain.next(0, 4, 8));
+    rig.execute(head + 1, &chain.next(1, anchor, beacon));
+    assert_eq!(
+        handoff::session_tip(&rig.fixture.state, &source.id().unwrap())
+            .unwrap()
+            .unwrap()
+            .frame,
+        2,
+        "the frame executes either way"
+    );
+    match rig.chained(source, 1).as_slice() {
+        [] => false,
+        chained => {
+            assert_eq!(chained, [(2, beacon)]);
+            true
+        }
+    }
+}
+
+/// From the named storage beacon epoch GLOBAL chains a frame's storage root
+/// only at its parent's anchor + 5. A root naming any other beacon, each
+/// acceptable before the epoch, is not chained; its frame executes.
+#[test]
+fn a_storage_root_chains_only_at_the_beacon_its_parent_fixes() {
+    let keys = keys();
+    let source = session(&keys, vec![0x71; 32]);
+    for beacon in [6, 8, 10] {
+        assert!(
+            !chains_after_anchor_four(&source, &keys, (10, 6, beacon)),
+            "other_beacon_chained: beacon {beacon}, the parent's anchor is 4"
+        );
+    }
+    assert!(
+        chains_after_anchor_four(&source, &keys, (10, 6, 9)),
+        "named_beacon_not_chained"
+    );
+}
+
+/// The rule holds for a frame only its session's seal brings to GLOBAL.
+#[test]
+fn a_drained_storage_root_chains_only_at_the_beacon_its_parent_fixes() {
+    let (keys, next_keys) = (keys(), self::keys());
+    let source = session(&keys, vec![0x78; 32]);
+    let next_members = session(&next_keys, source.filter.clone()).members;
+    for (beacon, chained) in [(10, vec![]), (9, vec![(2, 9)])] {
+        let mut rig = BeaconRig::new(&source, &next_members, 0);
+        let mut chain = BeaconChain::new(&source, &keys);
+        rig.execute(9, &chain.next(0, 4, 8));
+        let last = chain.next(1, 6, beacon);
+        rig.seal(&source, &keys, &last, next_members.clone());
+        assert_eq!(
+            rig.chained(&source, 1),
+            chained,
+            "drained_beacon: the parent's anchor is 4, the root names {beacon}"
+        );
+    }
+}
+
+/// A proposer that holds its frame back for later GLOBAL frames gains no
+/// second beacon its root can answer for.
+#[test]
+fn waiting_for_later_global_frames_gives_no_second_beacon() {
+    let keys = keys();
+    let source = session(&keys, vec![0x72; 32]);
+    let mut usable = std::collections::BTreeSet::new();
+    for head in 9..=14u64 {
+        let anchor = head - 4;
+        for beacon in std::collections::BTreeSet::from([anchor, 9.max(anchor), head]) {
+            if chains_after_anchor_four(&source, &keys, (head, anchor, beacon)) {
+                usable.insert(beacon);
+            }
+        }
+    }
+    assert_eq!(
+        usable.into_iter().collect::<Vec<_>>(),
+        [9],
+        "second_beacon_usable: the parent's anchor is 4"
+    );
+}
+
+/// A root whose parent GLOBAL has no anchor of is checked as before the
+/// epoch: a session's first frame, one whose parent GLOBAL never executed,
+/// and one executed after its successor all chain at a fresh beacon.
+#[test]
+fn a_root_without_a_parent_record_still_chains() {
+    let keys = keys();
+    let source = session(&keys, vec![0x73; 32]);
+    let mut rig = BeaconRig::new(&source, &[], 0);
+    let mut chain = BeaconChain::new(&source, &keys);
+    rig.execute(9, &chain.next(0, 4, 8));
+    assert_eq!(
+        rig.chained(&source, 0),
+        [(1, 8)],
+        "root_lost_without_parent: the session's first frame"
+    );
+    let late = chain.next(1, 6, 10);
+    rig.execute(12, &chain.next(2, 7, 11));
+    assert_eq!(
+        rig.chained(&source, 2),
+        [(3, 11)],
+        "root_lost_without_parent: its parent was never executed"
+    );
+    rig.execute(13, &late);
+    assert_eq!(
+        rig.chained(&source, 1),
+        [(2, 10)],
+        "root_lost_without_parent: executed after its successor"
+    );
+    // The late header left the highest one's anchor recorded.
+    rig.execute(14, &chain.next(3, 8, 12));
+    assert_eq!(rig.chained(&source, 3), [(4, 12)]);
+}
+
+/// GLOBAL executes a header whose storage root names another beacon than its
+/// parent fixes, with the state roots `state_roots`, then again as the
+/// session's highest header and below a later one: its root is never chained.
+fn never_chains_on_replay(filter: u8, state_roots: Vec<Vec<u8>>) {
+    let keys = keys();
+    let source = session(&keys, vec![filter; 32]);
+    let mut rig = BeaconRig::new(&source, &[], 0);
+    let mut chain = BeaconChain::new(&source, &keys);
+    rig.execute(9, &chain.next(0, 4, 8));
+    let other = chain.next_with_roots(1, 6, 10, state_roots);
+    rig.execute(11, &other);
+    assert!(
+        rig.chained(&source, 1).is_empty(),
+        "chained_at_first: the parent's anchor is 4, the root names 10"
+    );
+    rig.execute(12, &other);
+    assert!(
+        rig.chained(&source, 1).is_empty(),
+        "chained_on_replay: executed again as the highest header"
+    );
+    rig.execute(13, &chain.next(2, 7, 11));
+    rig.execute(14, &other);
+    assert!(
+        rig.chained(&source, 1).is_empty(),
+        "chained_on_replay: executed again below the highest header"
+    );
+}
+
+/// GLOBAL executes a certified header again whenever a GLOBAL frame includes
+/// it. A root it did not chain is not chained then either: the frame earns
+/// no credit again, and a frame without credit chains no root.
+#[test]
+fn a_root_not_chained_stays_so_when_its_header_executes_again() {
+    never_chains_on_replay(0x74, vec![vec![0; 32]; 4]);
+}
+
+/// A header whose state roots are malformed never becomes its session's
+/// executed tip, so before the strict validation epoch GLOBAL credits it
+/// each time it executes. Only the record of executed headers
+/// (`handoff::ParentAnchor::Decided`) then keeps its root out.
+#[test]
+fn a_root_not_chained_stays_so_when_its_header_is_credited_again() {
+    never_chains_on_replay(0x79, vec![vec![0; 32]; 3]);
+}
+
+/// While the epoch is unset, and in the epochs before it, GLOBAL keeps no
+/// record and chains what it chained before: any beacon from the anchor on.
+/// The changes staged per frame and the state size are those measured on the
+/// code without the rule.
+#[test]
+fn before_the_named_beacon_epoch_nothing_changes() {
+    let keys = keys();
+    let source = session(&keys, vec![0x75; 32]);
+    let mut chain = BeaconChain::new(&source, &keys);
+    let headers = [
+        (9, chain.next(0, 4, 8)),
+        (11, chain.next(1, 6, 10)),
+        (12, chain.next(2, 7, 7)),
+    ];
+    let run = |epoch: u64| {
+        let mut rig = BeaconRig::new(&source, &[], epoch);
+        let mut staged = Vec::new();
+        let mut roots = Vec::new();
+        for (number, header) in &headers {
+            rig.advance(number - 1);
+            rig.intrinsic
+                .invoke_step(
+                    *number,
+                    &header.to_canonical_bytes().unwrap(),
+                    &rig.fixture.state,
+                )
+                .unwrap();
+            staged.push(rig.fixture.state.changeset_len());
+            rig.fixture.state.commit().unwrap();
+            rig.fixture.state.abort();
+            let frame: std::collections::BTreeMap<_, _> = rig
+                .fixture
+                .state
+                .crdt()
+                .commit_with_global_cursor(
+                    *number,
+                    &quil_store::encoding::global_materialized_cursor_key(),
+                )
+                .unwrap()
+                .into_iter()
+                .map(|(shard, roots)| ((shard.l1, shard.l2), roots))
+                .collect();
+            assert!(!frame.is_empty());
+            roots.push(frame);
+        }
+        assert_eq!(
+            handoff::executed_anchor(&rig.fixture.state, &source.id().unwrap()).unwrap(),
+            None,
+            "record_before_epoch: {epoch}"
+        );
+        let chained: Vec<_> = (0..3)
+            .flat_map(|member| rig.chained(&source, member))
+            .collect();
+        assert_eq!(
+            chained,
+            [(1, 8), (2, 10), (3, 7)],
+            "rule_before_epoch: {epoch}"
+        );
+        assert_eq!(rig.proposed_beacon(7, Some(6)), 11, "the freshest frame");
+        (
+            staged,
+            rig.fixture.state.crdt().total_size().to_string(),
+            roots,
+        )
+    };
+    let unset = run(u64::MAX);
+    assert_eq!(
+        (unset.0.as_slice(), unset.1.as_str()),
+        ([9, 8, 8].as_slice(), "0"),
+        "the changes and the state size without the rule"
+    );
+    assert_eq!(run(1), unset, "in the epoch before it");
+}
+
+/// The beacon a proposer names passes GLOBAL's check in every frame: at an
+/// uneven GLOBAL pace, in a closing session's last frame that only its seal
+/// brings, and in the first and second frames of the successor.
+#[test]
+fn the_beacon_a_proposer_names_chains_across_a_handoff() {
+    let (keys, next_keys) = (keys(), self::keys());
+    let source = session(&keys, vec![0x76; 32]);
+    let next_members = session(&next_keys, source.filter.clone()).members;
+    let mut rig = BeaconRig::new(&source, &next_members, 0);
+    let mut chain = BeaconChain::new(&source, &keys);
+    // Each proposer's GLOBAL head; its frame executes one GLOBAL frame later.
+    let mut parent = None;
+    let mut last = None;
+    for (member, head) in [(0, 8u64), (1, 9), (2, 11), (3, 13)] {
+        rig.advance(head);
+        let anchor = head - 4;
+        let beacon = rig.proposed_beacon(anchor, parent);
+        let header = chain.next(member, anchor, beacon);
+        parent = Some(anchor);
+        if member < 3 {
+            rig.execute(head + 1, &header);
+            assert_eq!(
+                rig.chained(&source, member),
+                [(member as u64 + 1, beacon)],
+                "proposed_beacon_not_chained: GLOBAL head {head}"
+            );
+        } else {
+            last = Some((header, beacon));
+        }
+    }
+    let (last, last_beacon) = last.unwrap();
+    rig.seal(&source, &keys, &last, next_members);
+    assert_eq!(
+        rig.chained(&source, 3),
+        [(4, last_beacon)],
+        "proposed_beacon_not_chained: the drained frame"
+    );
+
+    let successor = handoff::head(&rig.fixture.state, &source.filter)
+        .unwrap()
+        .unwrap();
+    assert_eq!((successor.generation, successor.base_frame), (2, 4));
+    let mut chain = BeaconChain::new(&successor, &next_keys);
+    let mut parent = None;
+    for (member, head) in [(0, 16u64), (1, 18)] {
+        rig.advance(head);
+        let anchor = head - 4;
+        let beacon = rig.proposed_beacon(anchor, parent);
+        rig.execute(head + 1, &chain.next(member, anchor, beacon));
+        parent = Some(anchor);
+        assert_eq!(
+            rig.chained(&successor, member),
+            [(member as u64 + 5, beacon)],
+            "proposed_beacon_not_chained: the successor at GLOBAL head {head}"
+        );
+    }
+}
+
+/// The record of a session's executed headers is GLOBAL's committed state: a
+/// frame rolled back leaves it as it was and executes as the first time, and
+/// a restart reads the same record.
+#[test]
+fn the_parent_record_survives_rollback_and_restart() {
+    let keys = keys();
+    let source = session(&keys, vec![0x77; 32]);
+    let id = source.id().unwrap();
+    let mut rig = BeaconRig::new(&source, &[], 0);
+    let mut chain = BeaconChain::new(&source, &keys);
+    rig.execute(9, &chain.next(0, 4, 8));
+    let record = handoff::executed_anchor(&rig.fixture.state, &id).unwrap();
+    assert_eq!(
+        record,
+        Some((handoff::CreditWindow { tip: 1, below: 0 }, 4)),
+        "record_lost"
+    );
+
+    let second = chain.next(1, 5, 9);
+    rig.advance(9);
+    rig.intrinsic
+        .invoke_step(
+            10,
+            &second.to_canonical_bytes().unwrap(),
+            &rig.fixture.state,
+        )
+        .unwrap();
+    assert_ne!(
+        handoff::executed_anchor(&rig.fixture.state, &id).unwrap(),
+        record
+    );
+    rig.fixture.state.abort();
+    assert_eq!(
+        handoff::executed_anchor(&rig.fixture.state, &id).unwrap(),
+        record,
+        "record_lost: a rolled back frame"
+    );
+
+    let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+        rig.fixture.store.clone(),
+        rig.fixture.inclusion.clone(),
+    ));
+    crdt.set_forest(quil_forest::Forest::with_namespace(
+        rig.fixture._db.inner(),
+        quil_store::FOREST_NAMESPACE,
+    ));
+    rig.fixture.state = HypergraphState::new(crdt);
+    rig.intrinsic = rig.fixture.intrinsic();
+    assert_eq!(
+        handoff::executed_anchor(&rig.fixture.state, &id).unwrap(),
+        record,
+        "record_lost: a restart"
+    );
+    rig.execute(10, &second);
+    assert_eq!(rig.chained(&source, 1), [(2, 9)]);
+    rig.execute(11, &chain.next(2, 6, 9));
+    assert!(
+        rig.chained(&source, 2).is_empty(),
+        "record_lost: the parent is anchored at 5, its beacon is 10"
+    );
+}

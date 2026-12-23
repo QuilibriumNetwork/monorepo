@@ -34,11 +34,12 @@
 //! (`kick_forgiven`).
 //!
 //! Response window: a frame commits at the beacon of its proposer's freshest
-//! GLOBAL frame (`encode_commitment`), and its root counts as published only
-//! if GLOBAL executed it within [`RESPONSE_WINDOW_MS`] of that frame, by the
-//! two frames' timestamps (`SeatSlot::response_times`). A member that keeps no
-//! replica must regenerate what a beacon chose inside that time, however
-//! fast or slow GLOBAL frames come.
+//! GLOBAL frame, or from the named storage beacon epoch at the one its parent
+//! fixes ([`named_beacon`]; `encode_commitment`), and its root counts as
+//! published only if GLOBAL executed it within [`RESPONSE_WINDOW_MS`] of that
+//! frame, by the two frames' timestamps (`SeatSlot::response_times`). A member
+//! that keeps no replica must regenerate what a beacon chose inside that time,
+//! however fast or slow GLOBAL frames come.
 
 use quil_types::error::{QuilError, Result};
 use sha3::{Digest as _, Sha3_256};
@@ -109,10 +110,26 @@ pub const PROPOSAL: u64 = 1 << 16;
 /// GLOBAL frames after its beacon (`encode_commitment`).
 pub const RESPONSE_WINDOW_MS: i64 = 60_000;
 
+/// How far past its parent's anchor a frame's named beacon lies. A frame's
+/// anchor is past its parent's and
+/// `token_intrinsic::constants::GLOBAL_ANCHOR_SAFETY_MARGIN` below its
+/// proposer's GLOBAL head, so this is the lowest head at which it can be
+/// proposed. Part of the rule: changing the margin does not change it.
+pub const STORAGE_BEACON_LEAD: u64 = 5;
+
+/// The one GLOBAL frame whose beacon the storage root of a frame answers
+/// for, from the named storage beacon epoch
+/// (`quil_types::consensus::named_storage_beacon_active` at the frame's
+/// anchor): its parent, anchored at `parent_anchor`, fixes it.
+pub fn named_beacon(parent_anchor: u64) -> u64 {
+    parent_anchor.saturating_add(STORAGE_BEACON_LEAD)
+}
+
 /// A hash-epoch frame's `storage_attestation_root`: the openings root, then
 /// the GLOBAL frame whose beacon chose the openings (big-endian). That is the
 /// proposer's freshest GLOBAL frame, at or after the frame's anchor
-/// (`latest − K`), so the response window starts when the beacon is known.
+/// (`latest − K`), so the response window starts when the beacon is known;
+/// from the named storage beacon epoch it is [`named_beacon`].
 pub fn encode_commitment(root: &[u8; 32], beacon_frame: u64) -> Vec<u8> {
     [&root[..], &beacon_frame.to_be_bytes()[..]].concat()
 }
@@ -1189,6 +1206,15 @@ fn unzigzag(value: u64) -> i64 {
 mod tests {
     use super::*;
     use num_bigint::BigInt;
+
+    /// A frame's anchor is past its parent's and the safety margin below its
+    /// proposer's head, so the named beacon is the lowest head it can have.
+    #[test]
+    fn the_named_beacon_is_the_lowest_head_a_frame_can_be_proposed_at() {
+        let margin = crate::token_intrinsic::constants::GLOBAL_ANCHOR_SAFETY_MARGIN;
+        assert_eq!(named_beacon(100), 100 + 1 + margin, "lead_not_lowest_head");
+        assert_eq!(named_beacon(u64::MAX), u64::MAX);
+    }
 
     #[test]
     fn cached_seat_addresses_match_poseidon_across_hits_eviction_and_long_filters() {

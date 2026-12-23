@@ -1013,6 +1013,92 @@ mod late_header_credit_epoch_tests {
     }
 }
 
+/// The epoch from which a frame's storage root answers for one beacon, fixed
+/// by its parent: the parent's anchor plus
+/// `storage_seat::STORAGE_BEACON_LEAD`, the first GLOBAL head at which a
+/// successor may be proposed. GLOBAL then records each session's executed
+/// headers and their anchors, and chains a root only at that beacon; a
+/// proposer names it. Before it, a root may name any beacon from its frame's
+/// anchor on.
+/// Consensus-affecting for archives only (seats and the record are archive
+/// state; voters check the same as before): every archive must run a build
+/// carrying the epoch before it, and a proposer on an older build commits a
+/// root GLOBAL chains only when its head is that beacon. Not scheduled on
+/// mainnet; `QUIL_NAMED_STORAGE_BEACON_EPOCH` elsewhere, never by default.
+pub const MAINNET_NAMED_STORAGE_BEACON_EPOCH: Option<u64> = None;
+
+static NAMED_STORAGE_BEACON_EPOCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+thread_local! {
+    static NAMED_STORAGE_BEACON_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn named_storage_beacon_epoch_for(network: u8, setting: Option<&str>) -> u64 {
+    if network == 0 {
+        return MAINNET_NAMED_STORAGE_BEACON_EPOCH.unwrap_or(u64::MAX);
+    }
+    setting
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(u64::MAX)
+}
+
+/// Fix this process's named storage beacon epoch from its network, and return
+/// it. Called at startup before any frame is processed; the first call
+/// decides.
+pub fn init_named_storage_beacon_epoch(network: u8) -> u64 {
+    *NAMED_STORAGE_BEACON_EPOCH.get_or_init(|| {
+        let setting = std::env::var("QUIL_NAMED_STORAGE_BEACON_EPOCH").ok();
+        named_storage_beacon_epoch_for(network, setting.as_deref())
+    })
+}
+
+/// The epoch fixed by [`init_named_storage_beacon_epoch`]; the mainnet epoch
+/// in a process that never called it, so the setting cannot reach mainnet.
+/// `u64::MAX`: never.
+pub fn named_storage_beacon_epoch() -> u64 {
+    if let Some(epoch) = NAMED_STORAGE_BEACON_OVERRIDE.with(|cell| cell.get()) {
+        return epoch;
+    }
+    *NAMED_STORAGE_BEACON_EPOCH.get_or_init(|| named_storage_beacon_epoch_for(0, None))
+}
+
+/// Whether GLOBAL frame `frame` is in or after the named storage beacon epoch
+/// ([`MAINNET_NAMED_STORAGE_BEACON_EPOCH`]): asked of the executing frame for
+/// the record, of the header's anchor for the beacon its root must name.
+pub fn named_storage_beacon_active(frame: u64) -> bool {
+    epoch_for_frame(frame) >= named_storage_beacon_epoch()
+}
+
+/// Set the named storage beacon epoch for the calling thread only (tests).
+/// `Some(u64::MAX)` disables it; `None` restores the process setting.
+pub fn set_named_storage_beacon_epoch_for_thread(epoch: Option<u64>) {
+    NAMED_STORAGE_BEACON_OVERRIDE.with(|cell| cell.set(epoch));
+}
+
+#[cfg(test)]
+mod named_storage_beacon_epoch_tests {
+    #[test]
+    fn only_a_test_network_reads_the_named_storage_beacon_setting() {
+        assert_eq!(super::MAINNET_NAMED_STORAGE_BEACON_EPOCH, None);
+        for setting in [None, Some("4"), Some("0"), Some("bad")] {
+            assert_eq!(super::named_storage_beacon_epoch_for(0, setting), u64::MAX);
+        }
+        assert_eq!(super::named_storage_beacon_epoch_for(1, Some("4")), 4);
+        assert_eq!(
+            super::named_storage_beacon_epoch_for(1, Some("x")),
+            u64::MAX
+        );
+        assert_eq!(super::named_storage_beacon_epoch_for(1, None), u64::MAX);
+        let length = super::epoch_length_frames();
+        super::set_named_storage_beacon_epoch_for_thread(Some(7));
+        assert!(!super::named_storage_beacon_active(7 * length - 1));
+        assert!(super::named_storage_beacon_active(7 * length));
+        super::set_named_storage_beacon_epoch_for_thread(Some(u64::MAX));
+        assert!(!super::named_storage_beacon_active(u64::MAX));
+        super::set_named_storage_beacon_epoch_for_thread(None);
+    }
+}
+
 /// The epoch from which nodes enforce strict GLOBAL_PEER_INFO validation:
 /// a KeyRegistry must sign its timestamp, and the mesh penalises a peer
 /// that forwards a PeerInfo, KeyRegistry or alert no release accepts.

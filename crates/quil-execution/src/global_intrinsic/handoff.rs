@@ -2294,6 +2294,84 @@ pub fn credit_header(
     Ok(credit)
 }
 
+/// What GLOBAL's record of a session says of the parent of a header it
+/// executes ([`execute_anchor`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParentAnchor {
+    /// The parent is the highest header executed before it, anchored at this
+    /// GLOBAL frame.
+    Recorded(u64),
+    /// No anchor is recorded for the parent: the session's first recorded
+    /// header, one executed before its parent or after its successor, or a
+    /// parent without an anchor.
+    Unrecorded,
+    /// GLOBAL executed this header before, or its frame is more than
+    /// [`LATE_CREDIT_FRAMES`] below the highest one: its root was decided.
+    Decided,
+}
+
+/// The executed headers of session `id` as [`execute_anchor`] recorded them,
+/// and the anchor of the highest.
+pub fn executed_anchor(state: &impl Records, id: &[u8; 32]) -> Result<Option<(CreditWindow, u64)>> {
+    read(state, b"storage-anchor", id)?
+        .map(|bytes| {
+            let corrupt = || QuilError::Store("corrupt session storage anchor".into());
+            let bytes = <[u8; 24]>::try_from(bytes).map_err(|_| corrupt())?;
+            let word = |at: usize| {
+                bytes[at..at + 8]
+                    .try_into()
+                    .map(u64::from_be_bytes)
+                    .map_err(|_| corrupt())
+            };
+            Ok((
+                CreditWindow {
+                    tip: word(0)?,
+                    below: word(8)?,
+                },
+                word(16)?,
+            ))
+        })
+        .transpose()
+}
+
+/// GLOBAL frame `frame` executes session `id`'s header of frame
+/// `header_frame`, anchored at GLOBAL frame `anchor`: record it, and return
+/// what the record said of its parent. One fixed-size record per session, in
+/// GLOBAL's committed state like [`credit_window`], so it follows a restart,
+/// a rollback and a state jump. It is kept when the session closes: a closed
+/// session's headers up to its checkpoint still execute.
+pub fn execute_anchor(
+    state: &HypergraphState,
+    frame: u64,
+    id: &[u8; 32],
+    header_frame: u64,
+    anchor: u64,
+) -> Result<ParentAnchor> {
+    let recorded = executed_anchor(state, id)?;
+    let (first, window) = CreditWindow::execute(recorded.map(|(window, _)| window), header_frame);
+    if !first {
+        return Ok(ParentAnchor::Decided);
+    }
+    let (parent, tip_anchor) = match recorded {
+        None => (ParentAnchor::Unrecorded, anchor),
+        Some((before, tip_anchor)) if header_frame < before.tip => {
+            (ParentAnchor::Unrecorded, tip_anchor)
+        }
+        Some((before, parent_anchor))
+            if before.tip.checked_add(1) == Some(header_frame) && parent_anchor > 0 =>
+        {
+            (ParentAnchor::Recorded(parent_anchor), anchor)
+        }
+        Some(_) => (ParentAnchor::Unrecorded, anchor),
+    };
+    let mut bytes = Vec::with_capacity(24);
+    bytes.extend_from_slice(&window.tip.to_be_bytes());
+    bytes.extend_from_slice(&window.below.to_be_bytes());
+    bytes.extend_from_slice(&tip_anchor.to_be_bytes());
+    write(state, frame, b"storage-anchor", id, &bytes)?;
+    Ok(parent)
+}
+
 /// The reward ring of each of a session's members, in member order, fixed at
 /// the session's first rewarded frame. Every frame the session certified is
 /// rewarded with these rings, whatever the members' allocations became after

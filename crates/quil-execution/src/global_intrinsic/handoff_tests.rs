@@ -3740,3 +3740,47 @@ fn credit_header_records_the_frames_it_credits() {
         })
     );
 }
+
+/// [`execute_anchor`] knows a header's parent only where it executed last
+/// before it, and decides each frame once.
+#[test]
+fn execute_anchor_names_the_parent_executed_last() {
+    let db = quil_store::RocksDb::open_in_memory().unwrap();
+    let (_, state) = make_state(&db);
+    let id = [0x5b; 32];
+    let execute = |frame: u64, anchor: u64| execute_anchor(&state, 3, &id, frame, anchor).unwrap();
+    assert_eq!(execute(1, 10), ParentAnchor::Unrecorded, "the first");
+    assert_eq!(execute(2, 11), ParentAnchor::Recorded(10));
+    assert_eq!(execute(2, 11), ParentAnchor::Decided, "decided_twice");
+    assert_eq!(execute(4, 13), ParentAnchor::Unrecorded, "after a gap");
+    assert_eq!(execute(3, 12), ParentAnchor::Unrecorded, "after frame 4");
+    assert_eq!(execute(3, 12), ParentAnchor::Decided, "decided_twice");
+    assert_eq!(
+        execute(5, 14),
+        ParentAnchor::Recorded(13),
+        "late_header_moved_anchor"
+    );
+    assert_eq!(
+        executed_anchor(&state, &id).unwrap(),
+        Some((
+            CreditWindow {
+                tip: 5,
+                below: 0b1111
+            },
+            14
+        ))
+    );
+    assert_eq!(execute(6, 0), ParentAnchor::Recorded(14));
+    assert_eq!(
+        execute(7, 15),
+        ParentAnchor::Unrecorded,
+        "a parent without an anchor"
+    );
+    execute(100, 90);
+    assert_eq!(
+        execute(99 - LATE_CREDIT_FRAMES, 40),
+        ParentAnchor::Decided,
+        "past the window"
+    );
+    assert_eq!(executed_anchor(&state, &[0x5c; 32]).unwrap(), None);
+}
