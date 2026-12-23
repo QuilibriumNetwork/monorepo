@@ -9088,6 +9088,92 @@ mod tests {
         assert!(mc.collect_and_age(46).1.is_empty(), "reported once");
     }
 
+    /// A collector whose proof lane holds `kept` as accepted.
+    fn with_lane_keeping(kept: &[&[u8]]) -> MessageCollector {
+        use crate::admission_verify::digest;
+        use crate::global_proof_lane::{Class, GlobalProofLane};
+        let lane = GlobalProofLane::new(1, false);
+        for raw in kept {
+            lane.hold_at(digest(raw), Class::O, raw.len(), Instant::now());
+        }
+        let mc = MessageCollector::new();
+        mc.set_proof_lane(lane);
+        mc
+    }
+
+    /// A message the proof lane keeps past its rank is held once, and none of
+    /// its copies is reported as pruned, also when two deliveries at once
+    /// filed it at two ranks: each found no copy held.
+    #[test]
+    fn a_message_the_lane_keeps_is_held_once() {
+        const LAST: u64 = 10;
+        let (both_gone, one_gone) = (b"both ranks go".to_vec(), b"one rank goes".to_vec());
+        let mc = std::sync::Arc::new(with_lane_keeping(&[&both_gone, &one_gone]));
+        for (raw, other_rank) in [(&both_gone, 2), (&one_gone, LAST + 5)] {
+            let (racing, copy) = (mc.clone(), raw.clone());
+            set_file_gap_hook(Box::new(move || {
+                assert!(racing.add_message(other_rank, copy), "LANE SETUP: racing");
+            }));
+            assert!(mc.add_message(1, raw.clone()), "LANE SETUP: raced");
+        }
+        assert_eq!(mc.total_pending(), 4, "LANE SETUP: each is at two ranks");
+        let (_, aged) = mc.collect_and_age(LAST + RETENTION_WINDOW);
+        assert!(
+            mc.holds(&both_gone) && mc.holds(&one_gone) && aged.is_empty(),
+            "LANE KEPT NOTHING: a message the lane holds left with its rank"
+        );
+        assert_eq!(
+            mc.total_pending(),
+            2,
+            "LANE COPY COUNTED TWICE: two messages the lane keeps, counted over all ranks"
+        );
+    }
+
+    /// What the proof lane keeps past its rank takes only free room of the
+    /// carried share its relay has in the rank it moves to: past that it is
+    /// pruned and reported like any message, and no older verified bundle
+    /// leaves for it. Another relay's, whose share has room, is kept.
+    #[test]
+    fn what_the_lane_keeps_puts_out_no_older_verified_bundle() {
+        const LAST: u64 = 10;
+        let (late, other) = (b"late, full share".to_vec(), b"late, free share".to_vec());
+        let mc = with_lane_keeping(&[&late, &other]);
+        let held = hold_from_relays(&mc, 1, 1, CARRIED_MESSAGES_PER_RELAY);
+        for (raw, relay) in [(&late, &[b'r', 0]), (&other, &[b'r', 1])] {
+            assert_eq!(
+                mc.add_message_outcome_by(2, raw.clone(), Provenance::Prover, relay),
+                SubmitOutcome::Accepted,
+                "LANE SETUP: a newer bundle at rank 2"
+            );
+        }
+        mc.carry_forward_proven(3, &[late.clone(), other.clone()], &[vec![[0xfe; 32]]]);
+        let proofs: Vec<Vec<[u8; 32]>> = (0..held.len() as u32)
+            .map(|i| vec![sha256(&i.to_be_bytes())])
+            .collect();
+        mc.carry_forward_proven(LAST, &held, &proofs);
+        assert_eq!(
+            mc.pending_count(LAST),
+            CARRIED_MESSAGES_PER_RELAY,
+            "LANE SETUP: verified bundles fill the relay's carried share"
+        );
+        let (_, aged) = mc.collect_and_age(LAST + RETENTION_WINDOW);
+        assert!(
+            mc.holds(&other),
+            "LANE KEPT NOTHING: a bundle whose relay has carried room left with its rank"
+        );
+        // A rebase holds every rank to the carried caps.
+        mc.rebase_ranks();
+        assert!(
+            mc.holds(&held[0]),
+            "OLDER SHIELD PUT OUT by a bundle the lane kept past its relay's carried share"
+        );
+        assert!(
+            aged == vec![late.clone()] && !mc.holds(&late),
+            "LANE PRUNE UNREPORTED: {} messages reported pruned",
+            aged.len()
+        );
+    }
+
     #[test]
     fn collect_is_idempotent_across_timeouts() {
         // Simulates a proposal collecting at rank R, timing out, then a
