@@ -233,6 +233,9 @@ pub(crate) struct GrpcArgs {
     pub message_collector: Arc<quil_engine::message_collector::MessageCollector>,
     pub current_frame: Arc<quil_engine::current_frame::CurrentFrame>,
     pub last_global_head_frame: Arc<std::sync::atomic::AtomicU64>,
+    /// The GLOBAL executor (archives): the health report reads its last
+    /// executed frame.
+    pub global_executor: Option<Arc<quil_engine::frame_materializer::FrameMaterializer>>,
     pub prover_address: [u8; 32],
     pub prover_registry: Arc<quil_execution::SharedProverRegistry>,
     /// Peer→prover-key registry (KeyRegistry gossip), used to gate submit RPCs to
@@ -2297,6 +2300,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         message_collector,
         current_frame,
         last_global_head_frame,
+        global_executor,
         prover_address,
         prover_registry,
         signer_registry,
@@ -4761,10 +4765,12 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 prover_registry.clone() as Arc<dyn quil_types::consensus::ProverRegistry>;
             let capacity = worker_capacity.clone();
             let health = health.clone();
+            let executor = global_executor.clone();
             let source: quil_rpc::diagnostics_service::HealthSource = Arc::new(move || {
                 let mut inputs =
                     health_inputs(&view, &head, &crdt, registry.as_ref(), &prover_address);
                 inputs.worker_capacity = capacity.load(std::sync::atomic::Ordering::Relaxed);
+                inputs.last_executed_global_frame = executed_global_frame(executor.as_deref());
                 // The expected waits are judged on the head served now: a
                 // client deciding when to sign reads them.
                 let observed = health_global(&head, &crdt);
@@ -5217,6 +5223,16 @@ fn worker_entries(wm: &dyn quil_engine::worker::WorkerManager) -> Vec<quil_rpc::
         .collect()
 }
 
+/// The last GLOBAL frame `executor` executed, as its durable cursor says;
+/// `None` without one (a regular node) or before its first.
+fn executed_global_frame(
+    executor: Option<&quil_engine::frame_materializer::FrameMaterializer>,
+) -> Option<u64> {
+    executor
+        .map(|executor| executor.last_materialized_frame())
+        .filter(|frame| *frame > 0)
+}
+
 /// What a health report reads: the worker view, the GLOBAL head, the
 /// committed session head of each allocated worker's shard and what this
 /// prover's joining allocations wait for in the prover registry.
@@ -5271,6 +5287,8 @@ fn health_inputs(
         workers,
         committee_heads,
         global_head_frame,
+        // The GLOBAL executor's; the source sets it.
+        last_executed_global_frame: None,
         join_waits,
         master_store_write_failed,
         // The configured count is the worker manager's; the source sets it.

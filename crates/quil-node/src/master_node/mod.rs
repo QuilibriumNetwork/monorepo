@@ -2087,6 +2087,7 @@ pub(crate) async fn start(
             message_collector: message_collector.clone(),
             current_frame: current_frame.clone(),
             last_global_head_frame: last_global_head_frame.clone(),
+            global_executor: frame_materializer.clone(),
             prover_address,
             prover_registry: prover_registry.clone(),
             signer_registry: signer_registry.clone(),

@@ -4730,6 +4730,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                      (crash between clock-head and CRDT commit)"
                                 );
                                 let mut catch_up = quil_engine::global_catch_up::CatchUp::default();
+                                use quil_engine::global_catch_up::{ExecutionPath, ExecutionSummary};
+                                // Its own summary: the live worker's starts after it.
+                                let mut summary = ExecutionSummary::default();
                                 let mut record_wait = RecordWait::new(Some(gap_backfill_floor(network as u32)), cs.clone(), records);
                                 for n in (durable_cursor + 1)..=canonical_head {
                                     // The live worker waits for the record, or
@@ -4793,34 +4796,42 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                             break;
                                         }
                                     }
-                                    catch_up.observe_and_log(
-                                        std::time::Instant::now(),
-                                        n - 1,
-                                        canonical_head,
-                                        m.execution_counts(),
-                                    );
+                                    let now = std::time::Instant::now();
+                                    catch_up.observe_and_log(now, n - 1, canonical_head, m.execution_counts());
+                                    summary.observe_and_log(now, n - 1, canonical_head);
                                     // Mirror the live worker: refresh halt
                                     // durations before each materialize so the
                                     // eviction step is gated identically.
                                     m.set_coverage_halt_durations(cov.check(n));
                                     // Crash-safe first, as in the live worker.
+                                    let mut fell_back = false;
                                     if atomic_global_finalization_enabled() {
                                         use quil_engine::frame_materializer::{
                                             CanonicalAttempt,
                                         };
                                         match canonical_atomic_attempts(&m, &frame, catch_up.atomic_attempts()) {
-                                            Some(CanonicalAttempt::Published(_) | CanonicalAttempt::Replayed) => continue,
+                                            Some(CanonicalAttempt::Published(_)) => {
+                                                summary.record(ExecutionPath::Atomic);
+                                                continue;
+                                            }
+                                            Some(CanonicalAttempt::Replayed) => {
+                                                summary.record(ExecutionPath::Replayed);
+                                                continue;
+                                            }
                                             Some(CanonicalAttempt::Unavailable(error)) => match record_wait.holds(&m) {
                                                 Ok(true) => break,
                                                 Err(error) => {
                                                     tracing::error!(frame = n, %error, "startup re-materialize stopped");
                                                     break;
                                                 }
-                                                Ok(false) => info!(
-                                                    frame = n,
-                                                    %error,
-                                                    "startup: canonical GLOBAL frame not executable atomically; executing in place"
-                                                ),
+                                                Ok(false) => {
+                                                    info!(
+                                                        frame = n,
+                                                        %error,
+                                                        "startup: canonical GLOBAL frame not executable atomically; executing in place"
+                                                    );
+                                                    fell_back = true;
+                                                }
                                             },
                                             None => {}
                                         }
@@ -4836,10 +4847,16 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                         break;
                                     }
                                     catch_up.record_in_place();
+                                    summary.record(if fell_back { ExecutionPath::Fallback } else { ExecutionPath::InPlace });
                                 }
+                                let paths = summary.paths();
                                 info!(
                                     cursor = m.last_materialized_frame(),
-                                    "startup: CRDT gap re-materialize complete"
+                                    atomic = paths.atomic,
+                                    fallback = paths.fallback,
+                                    in_place = paths.in_place,
+                                    replayed = paths.replayed,
+                                    "startup: CRDT gap re-materialize complete (path counts since the last summary)"
                                 );
                             } else {
                                 info!(
@@ -5226,6 +5243,10 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             let catch_up = std::sync::Arc::new(std::sync::Mutex::new(
                                 quil_engine::global_catch_up::CatchUp::default(),
                             ));
+                            // Each executed frame's path, summarized per interval.
+                            let summary = std::sync::Arc::new(std::sync::Mutex::new(
+                                quil_engine::global_catch_up::ExecutionSummary::default(),
+                            ));
                             let record_wait = std::sync::Arc::new(std::sync::Mutex::new(RecordWait::new(
                                 sync_archive_mode.then(|| gap_backfill_floor(network as u32)),
                                 cs_for_worker.clone(),
@@ -5262,6 +5283,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 let shards_store_for_merge = shards_store_for_merge.clone();
                                 let registry_for_merge = registry_for_merge.clone();
                                 let catch_up = catch_up.clone();
+                                let summary = summary.clone();
                                 let record_wait = record_wait.clone();
                                 let pass_probe = materializer_probe.clone();
                                 let outcome = tokio::task::spawn_blocking(move || {
@@ -5276,6 +5298,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     }
                                     let _pass_end = PassEnd;
                                     let mut catch_up = catch_up.lock().unwrap_or_else(|p| p.into_inner());
+                                    let mut summary = summary.lock().unwrap_or_else(|p| p.into_inner());
+                                    use quil_engine::global_catch_up::ExecutionPath;
                                     let mut record_wait = record_wait.lock().unwrap_or_else(|p| p.into_inner());
                                     // The freshest GLOBAL frame this node has evidence of.
                                     // An inflated head only starts a catch-up early:
@@ -5378,6 +5402,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                     );
                                                     if let Some(frame) = stored {
                                                         catch_up.record_in_place();
+                                                        summary.record(ExecutionPath::InPlace);
                                                         if let Some(pipeline) = pipeline.as_ref() {
                                                             if pipeline.finish_legacy(&frame) {
                                                                 pipeline.announce(&frame);
@@ -5391,12 +5416,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                         }
                                         let next = m.last_materialized_frame() + 1;
                                         let _on = probe::detail(format_args!("GLOBAL frame {next}"));
-                                        catch_up.observe_and_log(
-                                            std::time::Instant::now(),
-                                            next - 1,
-                                            head(),
-                                            m.execution_counts(),
-                                        );
+                                        let now = std::time::Instant::now();
+                                        catch_up.observe_and_log(now, next - 1, head(), m.execution_counts());
+                                        summary.observe_and_log(now, next - 1, head());
                                         if pipeline.is_none() && next > target {
                                             break Ok(None);
                                         }
@@ -5452,6 +5474,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                             cf.rank_epoch(),
                                                         );
                                                         pipeline.announce(&frame);
+                                                        summary.record(ExecutionPath::Finalized);
                                                         rebalance(&frame, next);
                                                         continue;
                                                     }
@@ -5506,6 +5529,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                         // Crash-safe first: a crash inside the in-place
                                         // path leaves an unfinished-execution marker
                                         // that refuses every retry.
+                                        let mut fell_back = false;
                                         if atomic_global_finalization_enabled() {
                                             use quil_engine::frame_materializer::{
                                                 CanonicalAttempt,
@@ -5532,15 +5556,15 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                             pipeline.announce(&frame);
                                                         }
                                                     }
-                                                    tracing::info!(
-                                                        frame = frame_number,
-                                                        processed = result.processed,
-                                                        "canonical GLOBAL frame executed atomically"
-                                                    );
+                                                    // Counted by the execution summary.
+                                                    summary.record(ExecutionPath::Atomic);
                                                     rebalance(&frame, frame_number);
                                                     continue;
                                                 }
-                                                Some(CanonicalAttempt::Replayed) => continue,
+                                                Some(CanonicalAttempt::Replayed) => {
+                                                    summary.record(ExecutionPath::Replayed);
+                                                    continue;
+                                                }
                                                 Some(CanonicalAttempt::Unavailable(error)) => {
                                                     match record_wait.holds(&m) {
                                                         Ok(false) => {}
@@ -5552,6 +5576,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                         %error,
                                                         "canonical GLOBAL frame not executable atomically; executing in place"
                                                     );
+                                                    fell_back = true;
                                                 }
                                                 // Trailing the head: counted by the
                                                 // catch-up progress line.
@@ -5580,6 +5605,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 );
                                                 if in_place {
                                                     catch_up.record_in_place();
+                                                    summary.record(if fell_back {
+                                                        ExecutionPath::Fallback
+                                                    } else {
+                                                        ExecutionPath::InPlace
+                                                    });
                                                     // A consensus finalization that went
                                                     // through the legacy path is announced
                                                     // once it is materialized.

@@ -351,6 +351,9 @@ pub struct HealthInputs {
     /// Committed GLOBAL session heads, by shard filter.
     pub committee_heads: HashMap<Vec<u8>, GlobalAppFrameHead>,
     pub global_head_frame: u64,
+    /// The last GLOBAL frame this node's GLOBAL executor executed; `None`
+    /// on a node with none (a regular node).
+    pub last_executed_global_frame: Option<u64>,
     /// What this prover's joining or activating allocations wait for, by
     /// shard filter, in this node's prover registry.
     pub join_waits: HashMap<Vec<u8>, JoinWait>,
@@ -432,6 +435,7 @@ pub fn build_report(
         subpatch: own.subpatch,
         build_fingerprint: build_fingerprint.to_vec(),
         global_head_frame: inputs.global_head_frame,
+        last_executed_global_frame: inputs.last_executed_global_frame,
         generated_unix_ms: now_ms,
         master_store_write_failed: inputs.master_store_write_failed,
         worker_capacity: inputs.worker_capacity,
@@ -518,6 +522,7 @@ pub fn withhold_unconsented(report: &mut HealthReport, level: u32) {
         machine,
         build_commit,
         build_dirty,
+        last_executed_global_frame,
         // The grant's own level and the levels known: they say what was
         // withheld, never withheld themselves.
         consent_level: _,
@@ -542,6 +547,8 @@ pub fn withhold_unconsented(report: &mut HealthReport, level: u32) {
     withhold_below(1, level, machine);
     withhold_below(1, level, build_commit);
     withhold_below(1, level, build_dirty);
+    // 3: the executed GLOBAL frame.
+    withhold_below(3, level, last_executed_global_frame);
     for worker in workers.iter_mut() {
         withhold_worker_unconsented(worker, level);
     }
@@ -1431,6 +1438,39 @@ mod tests {
         assert_eq!(builds(listed), served, "worker_build_dropped");
         assert_eq!(shared(Requester::Own), (true, true, true, true, true));
         assert_eq!(builds(Requester::Own), served, "worker_build_dropped");
+    }
+
+    /// The report carries the executed GLOBAL frame its inputs read from
+    /// the GLOBAL executor, to this node and to a grant of level 3; an
+    /// earlier grant gets none, and a node without an executor sends none.
+    #[test]
+    fn the_report_carries_the_executed_global_frame() {
+        let inputs = HealthInputs {
+            global_head_frame: 1_270_084,
+            last_executed_global_frame: Some(1_270_080),
+            ..Default::default()
+        };
+        let executed =
+            |requester| build_report(&inputs, &[], 1, requester).last_executed_global_frame;
+        assert_eq!(
+            executed(Requester::Own),
+            Some(1_270_080),
+            "EXECUTED-CARRIED: the report carries the executed frame"
+        );
+        assert_eq!(executed(Requester::Peer(peer(), 3)), Some(1_270_080));
+        assert_eq!(
+            executed(Requester::Peer(peer(), 2)),
+            None,
+            "EXECUTED-WITHHELD: a level 2 grant never listed it"
+        );
+        let regular = HealthInputs {
+            global_head_frame: 1_270_084,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_report(&regular, &[], 1, Requester::Own).last_executed_global_frame,
+            None
+        );
     }
 
     /// A report that fails to build does not use up the requester's

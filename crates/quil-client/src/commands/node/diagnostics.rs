@@ -1017,9 +1017,18 @@ pub(crate) fn render_report(target: &str, report: &HealthReport) -> String {
         (count, 0) => format!(" of {count} configured"),
         (count, draining) => format!(" of {count} configured, {draining} draining"),
     };
+    // A node that executes GLOBAL frames itself (an archive) says how far
+    // its execution trails the head.
+    let executed = match report.last_executed_global_frame {
+        Some(frame) => format!(
+            ", executed {frame} ({} behind)",
+            report.global_head_frame.saturating_sub(frame)
+        ),
+        None => String::new(),
+    };
     let _ = writeln!(
         out,
-        "Health report of {target}: release {}, build {build}, {}, GLOBAL head frame {}; {} workers{configured}{omitted}.",
+        "Health report of {target}: release {}, build {build}, {}, GLOBAL head frame {}{executed}; {} workers{configured}{omitted}.",
         release(report),
         commit_label(report, withholds("source commit")),
         report.global_head_frame,
@@ -1274,7 +1283,29 @@ mod tests {
             build_dirty: false,
             consent_level: None,
             consent_levels: 0,
+            last_executed_global_frame: None,
         }
+    }
+
+    /// A node that executes GLOBAL frames says its executed frame and how
+    /// far it trails the head; one that executes none says neither.
+    #[test]
+    fn a_report_shows_the_executed_global_frame_and_its_gap() {
+        let archive = HealthReport {
+            last_executed_global_frame: Some(89_960),
+            ..report(Vec::new(), 0)
+        };
+        let text = render_report("…Ab12cd", &archive);
+        assert!(
+            text.contains(", GLOBAL head frame 90001, executed 89960 (41 behind); 0 workers."),
+            "EXECUTED-SHOWN: the head, the executed frame and their gap: {text}"
+        );
+        let regular = render_report("…Ab12cd", &report(Vec::new(), 0));
+        assert!(
+            regular.contains(", GLOBAL head frame 90001; 0 workers.")
+                && !regular.contains("executed"),
+            "EXECUTED-ABSENT: {regular}"
+        );
     }
 
     fn two_workers() -> Vec<WorkerHealth> {
