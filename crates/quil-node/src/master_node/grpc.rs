@@ -3615,6 +3615,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
             };
             let allocated_filters =
                 owned_filters(self.registry.as_ref(), &self.self_address, frame_number);
+            let current = self
+                .lifecycle
+                .current_shards(self.registry.as_ref(), frame_number);
             let local_get_sizes = quil_engine::shard_info::local_app_shard_get_sizes(
                 self.crdt.clone(),
                 self.shards_store.clone(),
@@ -3630,6 +3633,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 frame_number,
                 self.shards_store.as_ref(),
                 self.registry.as_ref(),
+                &current,
                 &local_get_sizes,
             );
             let local_rows = local_result.as_ref().map_or(0, |result| result.0.len());
@@ -3773,6 +3777,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 frame_number,
                 self.shards_store.as_ref(),
                 self.registry.as_ref(),
+                &current,
                 &remote_get_sizes,
             )
             .map(|mut result| {
@@ -4049,12 +4054,13 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         // The expected waits' inputs: the GLOBAL head this node serves and
         // its committed GLOBAL state.
         let global = (last_global_head_frame.clone(), crdt.clone());
+        let lifecycle = prover_pipeline.lifecycle.clone();
         sup.spawn("health-conditions", move |token| async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! { _ = token.cancelled() => break, _ = interval.tick() => {} }
-                let global = global.clone();
+                let (global, lifecycle) = (global.clone(), lifecycle.clone());
                 let (health, cadence, view, registry, head, reachability) = (
                     health.clone(),
                     cadence.clone(),
@@ -4066,7 +4072,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 tokio::task::spawn_blocking(move || {
                     let now = quil_engine::worker_execution::now_ms();
                     let frame = head.effective();
-                    let workers = health_workers(&view, registry.as_ref(), &prover_address, frame);
+                    let current = lifecycle.current_shards(registry.as_ref(), frame);
+                    let workers =
+                        health_workers(&view, registry.as_ref(), &current, &prover_address, frame);
                     let allocations = prover_allocations(registry.as_ref(), &prover_address, frame);
                     let observed = health_global(&global.0, &global.1);
                     let seats = super::seat_certificates::low_episodes()
@@ -4115,6 +4123,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         let committed = crdt.clone();
         let head = current_frame.clone();
         let health = health.clone();
+        let lifecycle = prover_pipeline.lifecycle.clone();
         let read_failures = Arc::new(std::sync::Mutex::new(
             super::frame_observations::ReadFailures::default(),
         ));
@@ -4133,6 +4142,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     health.clone(),
                     read_failures.clone(),
                 );
+                let lifecycle = lifecycle.clone();
                 let path = frame_observations_path.clone();
                 let scope = cadence_scope.clone();
                 tokio::task::spawn_blocking(move || {
@@ -4182,15 +4192,15 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     }
                     let heads = read.ok();
                     if let Some(heads) = heads.as_ref() {
-                        let observed: Vec<_> = filters
-                            .iter()
-                            .zip(heads)
-                            .filter_map(|(filter, head)| Some((filter.clone(), (*head)?)))
-                            .collect();
-                        health
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .observe_committed(&observed, quil_engine::worker_execution::now_ms());
+                        // Read before the health lock is taken.
+                        let current = lifecycle.current_shards(registry.as_ref(), frame);
+                        observe_sampled_heads(
+                            &health,
+                            &current,
+                            &filters,
+                            heads,
+                            quil_engine::worker_execution::now_ms(),
+                        );
                     }
                     let mut cache = state.lock().unwrap_or_else(|e| e.into_inner());
                     cache.observe(&[], Some((head.effective(), 0)), now);
@@ -5374,35 +5384,38 @@ fn observe_global_progress(
 /// Feed one served shard info, with the `details` its rows were built from,
 /// to the health conditions: the head peers report for each shard and the
 /// peer that did, its head in committed GLOBAL state, its provers and a
-/// seat's forecast on it.
+/// seat's forecast on it. A split-away parent, a row only while this prover's
+/// leave of it completes, is no shard to judge: its provers all leave and its
+/// head has ended, as expected after a split.
 fn observe_served_shards(
     health: &std::sync::Mutex<quil_rpc::health_conditions::HealthRegistry>,
     response: &quil_types::proto::node::GetShardInfoResponse,
     details: &[quil_types::consensus::ShardDetail],
     now_ms: u64,
 ) {
-    let peers: Vec<_> = response
-        .shards
-        .iter()
-        .enumerate()
-        .map(|(i, s)| quil_rpc::health_conditions::PeerObservation {
+    let current = move || {
+        response
+            .shards
+            .iter()
+            .enumerate()
+            .map(move |(i, s)| (s, details.get(i)))
+            .filter(|(_, d)| d.is_none_or(|d| !d.split_away))
+    };
+    let peers: Vec<_> = current()
+        .map(|(s, d)| quil_rpc::health_conditions::PeerObservation {
             filter: s.filter.clone(),
             latest_frame: s.latest_frame,
             materialized_frame: s.materialized_frame,
             active_provers: s.active_provers,
             generation: s.global_head.as_ref().map(|h| h.generation),
-            reported_by: details.get(i).and_then(|d| d.reported_by.clone()),
+            reported_by: d.and_then(|d| d.reported_by.clone()),
         })
         .collect();
-    let committed: Vec<_> = response
-        .shards
-        .iter()
-        .filter_map(|s| Some((s.filter.clone(), s.global_head?)))
+    let committed: Vec<_> = current()
+        .filter_map(|(s, _)| Some((s.filter.clone(), s.global_head?)))
         .collect();
-    let shards = response
-        .shards
-        .iter()
-        .map(quil_rpc::health_conditions::ShardObservation::of)
+    let shards = current()
+        .map(|(s, _)| quil_rpc::health_conditions::ShardObservation::of(s))
         .collect();
     let mut health = health.lock().unwrap_or_else(|e| e.into_inner());
     health.observe_peers(&peers, now_ms);
@@ -5410,12 +5423,36 @@ fn observe_served_shards(
     health.observe_shards(shards, now_ms);
 }
 
+/// Feed the committed heads the frame sampler read for `filters` to the
+/// health conditions, without the split-away parents this prover still holds:
+/// their heads have ended.
+fn observe_sampled_heads(
+    health: &std::sync::Mutex<quil_rpc::health_conditions::HealthRegistry>,
+    current: &quil_engine::provers::lifecycle::CurrentShards,
+    filters: &[Vec<u8>],
+    heads: &[Option<quil_types::proto::node::GlobalAppFrameHead>],
+    now_ms: u64,
+) {
+    let observed: Vec<_> = filters
+        .iter()
+        .zip(heads)
+        .filter(|(filter, _)| !current.is_split_away(filter))
+        .filter_map(|(filter, head)| Some((filter.clone(), (*head)?)))
+        .collect();
+    health
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe_committed(&observed, now_ms);
+}
+
 /// The worker view as the health conditions judge it: each allocated
 /// worker with its engine's report, earning while its allocation is active
-/// or leaving in this node's prover registry at `frame`.
+/// or leaving in this node's prover registry at `frame`, on a shard no split
+/// replaced.
 fn health_workers(
     view: &std::sync::RwLock<Vec<quil_rpc::WorkerEntry>>,
     registry: &dyn quil_types::consensus::ProverRegistry,
+    current: &quil_engine::provers::lifecycle::CurrentShards,
     prover_address: &[u8],
     frame: u64,
 ) -> Vec<quil_rpc::health_conditions::WorkerObservation> {
@@ -5449,7 +5486,7 @@ fn health_workers(
             quil_rpc::health_conditions::WorkerObservation {
                 core_id: w.core_id,
                 filter: w.filter.clone(),
-                earning: earning.contains(&w.filter),
+                earning: earning.contains(&w.filter) && !current.is_split_away(&w.filter),
                 state: e.map(|e| e.state.clone()).unwrap_or_default(),
                 blocker: e.map(|e| e.blocker.clone()).unwrap_or_default(),
                 observed_unix_ms: e.map_or(0, |e| e.observed_unix_ms),
@@ -6097,6 +6134,7 @@ mod health_input_tests {
             latest_frame: 200,
             reported_by: Some("…abcdef".into()),
             prover_counts: None,
+            split_away: false,
         }];
         let t0 = 1_800_000_000_000;
         observe_served_shards(&health, &response(10), &details, t0);
@@ -6169,27 +6207,29 @@ mod health_input_tests {
         }
     }
 
-    /// A split leaves this prover's allocation on the parent until its leave
-    /// completes. The parent is then no shard: its provers all leave and its
-    /// head has ended, so no shard condition lists it, though it stays a row
-    /// of the shard info. A current shard in the same state is listed.
-    #[test]
-    fn an_owned_split_parent_being_left_raises_no_shard_condition() {
+    /// This prover's address in the split and merge tests below.
+    const OWNER: [u8; 32] = [0xAA; 32];
+
+    /// This prover holding `status` on each of `filters`, with the other
+    /// shards' live allocations given as `(filter, status, count)`.
+    fn holding(
+        status: quil_types::consensus::ProverStatus,
+        filters: &[&[u8]],
+        others: &[(&[u8], quil_types::consensus::ProverStatus, u32)],
+    ) -> quil_engine::test_support::TestProverRegistry {
         use quil_types::consensus::{
             ProverAllocationInfo, ProverInfo, ProverShardSummary, ProverStatus,
         };
-        use quil_types::proto::diagnostics::ConditionKind;
-        use quil_types::proto::node::{
-            GetShardInfoResponse, GlobalAppFrameHead, ShardProverCounts, ShardRewardInfo,
-        };
-        let (parent, current, address) = ([0x41u8; 32], [0x42u8; 32], vec![0xAA; 32]);
-        let child = quil_forest::encode_shard_bit_path(&parent, &[false]);
-        let leaving = |filter: &[u8; 32]| ProverAllocationInfo {
-            status: ProverStatus::Leaving,
+        let allocation = |filter: &&[u8]| ProverAllocationInfo {
+            status,
             confirmation_filter: filter.to_vec(),
             rejection_filter: Vec::new(),
             join_frame_number: 1,
-            leave_frame_number: 100,
+            leave_frame_number: if status == ProverStatus::Leaving {
+                100
+            } else {
+                0
+            },
             pause_frame_number: 0,
             resume_frame_number: 0,
             kick_frame_number: 0,
@@ -6205,32 +6245,98 @@ mod health_input_tests {
         };
         let registry = quil_engine::test_support::TestProverRegistry::with_prover(ProverInfo {
             public_key: Vec::new(),
-            address: address.clone(),
+            address: OWNER.to_vec(),
             status: ProverStatus::Active,
             kick_frame_number: 0,
             available_storage: 0,
             seniority: 0,
             delegate_address: Vec::new(),
-            allocations: vec![leaving(&parent), leaving(&current)],
+            allocations: filters.iter().map(allocation).collect(),
         });
-        let summary = |filter: Vec<u8>, status, count| ProverShardSummary {
-            filter,
+        let summary = |filter: &[u8], status, count| ProverShardSummary {
+            filter: filter.to_vec(),
             status_counts: std::iter::once((status, count)).collect(),
             total_size: 0,
         };
-        registry.set_summaries(vec![
-            summary(parent.to_vec(), ProverStatus::Leaving, 1),
-            summary(current.to_vec(), ProverStatus::Leaving, 1),
-            summary(child, ProverStatus::Active, 4),
-        ]);
+        let own = filters.iter().map(|filter| summary(filter, status, 1));
+        let others = others.iter().map(|(filter, s, n)| summary(filter, *s, *n));
+        registry.set_summaries(own.chain(others).collect());
+        registry
+    }
+
+    /// A regular node's view of which shards are current: its grid names
+    /// `apps`, and the archives listed `listed` before and after it asked
+    /// about the live shards they lack.
+    fn settled_view(
+        registry: &quil_engine::test_support::TestProverRegistry,
+        apps: [[u8; 32]; 2],
+        listed: &[&[u8]],
+    ) -> quil_engine::provers::lifecycle::CurrentShards {
+        let workers = Arc::new(quil_engine::test_support::TestWorkerManager::new());
+        let frame = quil_engine::current_frame::CurrentFrame::new();
+        frame.observe(1);
+        let lifecycle = quil_engine::provers::lifecycle::ProverLifecycle::new(
+            OWNER.to_vec(),
+            Arc::new(quil_engine::worker_allocator::WorkerAllocator::new(
+                workers.clone(),
+                Arc::new(quil_engine::test_support::TestProverRegistry::new()),
+                OWNER.to_vec(),
+            )),
+            Arc::new(quil_engine::halt_state::HaltState::new()),
+            frame,
+            quil_engine::provers::proposer::Strategy::RewardGreedy,
+        );
+        lifecycle.hold_gone_shard_leaves_for_sync();
+        lifecycle.set_sync_complete();
+        lifecycle.set_prover_root_verified_frame(123);
+        lifecycle.set_shards_store(Arc::new(TwoApps(apps)));
+        let sizes: std::collections::HashMap<Vec<u8>, u64> =
+            listed.iter().map(|f| (f.to_vec(), 4096)).collect();
+        lifecycle.set_remote_shard_sizes(sizes.clone());
+        lifecycle
+            .evaluate(123, 1000, registry, workers.as_ref())
+            .unwrap();
+        lifecycle.set_remote_shard_sizes(sizes);
+        lifecycle.current_shards(registry, 123)
+    }
+
+    /// The conditions `health` raises for `filter`.
+    fn conditions_listing(
+        health: &quil_rpc::health_conditions::HealthRegistry,
+        filter: &[u8],
+    ) -> Vec<quil_types::proto::diagnostics::ConditionKind> {
+        health
+            .snapshot()
+            .conditions
+            .iter()
+            .filter(|c| c.shards.iter().any(|s| s.filter == filter))
+            .map(|c| c.kind())
+            .collect()
+    }
+
+    /// Serve this prover's shard info for `apps`, both of which it holds, to
+    /// the health conditions twice a minute apart. Returns the details and
+    /// the judged conditions.
+    fn judge_served_shards(
+        registry: &quil_engine::test_support::TestProverRegistry,
+        view: &quil_engine::provers::lifecycle::CurrentShards,
+        apps: [[u8; 32]; 2],
+    ) -> (
+        Vec<quil_types::consensus::ShardDetail>,
+        quil_rpc::health_conditions::HealthRegistry,
+    ) {
+        use quil_types::proto::node::{
+            GetShardInfoResponse, GlobalAppFrameHead, ShardProverCounts, ShardRewardInfo,
+        };
         let (details, ..) = quil_engine::shard_info::get_shard_info(
             true,
-            &address,
-            &[parent.to_vec(), current.to_vec()].into_iter().collect(),
+            &OWNER,
+            &apps.iter().map(|app| app.to_vec()).collect(),
             1000,
             123,
-            &TwoApps([parent, current]),
-            &registry,
+            &TwoApps(apps),
+            registry,
+            view,
             &|_: &[u8], _: &quil_types::store::ShardInfo| {
                 Ok(vec![quil_engine::shard_info::ShardSizeEntry {
                     prefix: Vec::new(),
@@ -6243,7 +6349,6 @@ mod health_input_tests {
         )
         .unwrap();
         assert_eq!(details.len(), 2, "both allocated shards are rows");
-
         let response = GetShardInfoResponse {
             shards: details
                 .iter()
@@ -6274,33 +6379,161 @@ mod health_input_tests {
         observe_served_shards(&health, &response, &details, t0 + 60_000);
         let mut health = health.into_inner().unwrap();
         health.evaluate(t0 + 60_000, &|_: &[u8]| None);
-        let raised: Vec<(i32, Vec<Vec<u8>>)> = health
-            .snapshot()
-            .conditions
-            .iter()
-            .map(|c| (c.kind, c.shards.iter().map(|s| s.filter.clone()).collect()))
-            .collect();
-        let listing = |filter: &[u8; 32]| -> Vec<i32> {
-            raised
-                .iter()
-                .filter(|(_, shards)| shards.iter().any(|s| s == filter))
-                .map(|(kind, _)| *kind)
-                .collect()
-        };
+        (details, health)
+    }
+
+    /// A split leaves this prover's allocation on the parent until its leave
+    /// completes. The parent is then no shard: its provers all leave and its
+    /// head has ended, so no shard condition lists it, though it stays a row
+    /// of the shard info. A current shard in the same state is listed.
+    #[test]
+    fn an_owned_split_parent_being_left_raises_no_shard_condition() {
+        use quil_types::consensus::ProverStatus::{Active, Leaving};
+        use quil_types::proto::diagnostics::ConditionKind;
+        let (parent, current) = ([0x41u8; 32], [0x42u8; 32]);
+        let child = quil_forest::encode_shard_bit_path(&parent, &[false]);
+        let registry = holding(Leaving, &[&parent, &current], &[(&child, Active, 4)]);
+        let view = settled_view(&registry, [parent, current], &[&child, &current]);
+        let (_, health) = judge_served_shards(&registry, &view, [parent, current]);
         assert_eq!(
-            listing(&parent),
-            Vec::<i32>::new(),
+            conditions_listing(&health, &parent),
+            [],
             "SPLIT-PARENT-READS-AS-FAULT"
         );
         assert_eq!(
-            listing(&current),
+            conditions_listing(&health, &current),
             [
-                ConditionKind::PeerAppFramesUnchanged as i32,
-                ConditionKind::GlobalAppFramesBehind as i32,
-                ConditionKind::ShardHaltRisk as i32,
-                ConditionKind::PeerMaterializationLag as i32,
+                ConditionKind::PeerAppFramesUnchanged,
+                ConditionKind::GlobalAppFramesBehind,
+                ConditionKind::ShardHaltRisk,
+                ConditionKind::PeerMaterializationLag,
             ],
             "CURRENT-SHARD-NOT-JUDGED"
+        );
+    }
+
+    /// A merge moves only committee members, so a retired child keeps the
+    /// allocations of provers that were joining or paused. They do not make
+    /// the merged parent this prover serves a split-away one: it keeps its
+    /// halt-risk condition, before the first archive list too.
+    #[test]
+    fn a_merged_parent_with_allocations_left_below_it_keeps_its_halt_risk() {
+        use quil_types::consensus::ProverStatus::{Active, Joining, Paused};
+        use quil_types::proto::diagnostics::ConditionKind;
+        let (merged, other) = ([0x43u8; 32], [0x44u8; 32]);
+        let retired = quil_forest::encode_shard_bit_path(&merged, &[false]);
+        for left in [Joining, Paused] {
+            let registry = holding(Active, &[&merged, &other], &[(&retired, left, 1)]);
+            for listed in [&[&merged[..], &other[..]][..], &[]] {
+                let view = settled_view(&registry, [merged, other], listed);
+                let (details, health) = judge_served_shards(&registry, &view, [merged, other]);
+                let row = details.iter().find(|d| d.filter == merged).unwrap();
+                assert!(
+                    !row.split_away
+                        && conditions_listing(&health, &merged)
+                            .contains(&ConditionKind::ShardHaltRisk),
+                    "MERGED-PARENT-NOT-JUDGED: {left:?} left below it, {} shards listed",
+                    listed.len()
+                );
+            }
+        }
+    }
+
+    /// Two workers whose heads stopped 150 frames past the committed ones,
+    /// one on a split-away parent and one on a current shard.
+    struct StoppedWorkers {
+        parent: [u8; 32],
+        current: [u8; 32],
+        view: quil_engine::provers::lifecycle::CurrentShards,
+        health: std::sync::Mutex<quil_rpc::health_conditions::HealthRegistry>,
+        now_ms: u64,
+    }
+
+    fn stopped_workers() -> StoppedWorkers {
+        use quil_types::consensus::ProverStatus::Active;
+        let (parent, current) = ([0x45u8; 32], [0x46u8; 32]);
+        let child = quil_forest::encode_shard_bit_path(&parent, &[false]);
+        let registry = holding(Active, &[&parent, &current], &[(&child, Active, 4)]);
+        let view = settled_view(&registry, [parent, current], &[&child, &current]);
+        let now_ms = 1_800_000_000_000;
+        let workers = quil_engine::test_support::TestWorkerManager::new();
+        for (core, filter) in [(1, parent), (2, current)] {
+            workers.add_with_filter(core, filter.to_vec());
+            workers.set_execution(
+                core,
+                &filter,
+                quil_types::proto::node::WorkerExecution {
+                    state: "serving".into(),
+                    materialized_frame: Some(200),
+                    observed_unix_ms: now_ms,
+                    last_advance_unix_ms: now_ms - 3_600_000,
+                    ..Default::default()
+                },
+            );
+        }
+        let entries = std::sync::RwLock::new(worker_entries(&workers));
+        let mut health = quil_rpc::health_conditions::HealthRegistry::default();
+        health.observe_workers(
+            health_workers(&entries, &registry, &view, &OWNER, 123),
+            now_ms,
+        );
+        StoppedWorkers {
+            parent,
+            current,
+            view,
+            health: std::sync::Mutex::new(health),
+            now_ms,
+        }
+    }
+
+    /// The frame sampler reads the committed head of every shard this prover
+    /// holds. A split-away parent's has ended, so a worker still bound to it
+    /// does not make GLOBAL read as behind.
+    #[test]
+    fn a_sampled_split_parent_head_does_not_read_as_behind() {
+        use quil_types::proto::diagnostics::ConditionKind;
+        let stopped = stopped_workers();
+        let head = Some(quil_types::proto::node::GlobalAppFrameHead {
+            frame: 50,
+            global_frame: 10,
+            generation: 1,
+        });
+        observe_sampled_heads(
+            &stopped.health,
+            &stopped.view,
+            &[stopped.parent.to_vec(), stopped.current.to_vec()],
+            &[head, head],
+            stopped.now_ms,
+        );
+        let mut health = stopped.health.into_inner().unwrap();
+        health.evaluate(stopped.now_ms, &|_: &[u8]| None);
+        let behind = ConditionKind::GlobalAppFramesBehind;
+        assert!(
+            conditions_listing(&health, &stopped.current).contains(&behind),
+            "a current shard's lag is listed"
+        );
+        assert!(
+            !conditions_listing(&health, &stopped.parent).contains(&behind),
+            "SAMPLED-SPLIT-PARENT-BEHIND"
+        );
+    }
+
+    /// A worker still bound to a split-away parent stops advancing because
+    /// the shard ended; one stopped on a current shard is a fault.
+    #[test]
+    fn a_worker_on_a_split_parent_does_not_read_as_stalled() {
+        use quil_types::proto::diagnostics::ConditionKind;
+        let stopped = stopped_workers();
+        let mut health = stopped.health.into_inner().unwrap();
+        health.evaluate(stopped.now_ms, &|_: &[u8]| None);
+        let unchanged = ConditionKind::LocalAppFramesUnchanged;
+        assert!(
+            conditions_listing(&health, &stopped.current).contains(&unchanged),
+            "a stopped worker on a current shard is listed"
+        );
+        assert!(
+            !conditions_listing(&health, &stopped.parent).contains(&unchanged),
+            "SPLIT-PARENT-WORKER-STALLED"
         );
     }
 

@@ -4021,6 +4021,7 @@ mod shard_world_size_tests {
                     latest_frame: 10,
                     reported_by: None,
                     prover_counts: None,
+                    split_away: false,
                 })
                 .collect();
             Ok((details, 10000, BigInt::from(100), 10, BigInt::from(3000)))

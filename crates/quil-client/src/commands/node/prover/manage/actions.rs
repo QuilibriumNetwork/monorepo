@@ -1776,6 +1776,7 @@ mod shield_action_tests {
                     latest_frame: 1,
                     reported_by: None,
                     prover_counts: None,
+                    split_away: false,
                 }],
                 0,
                 0.into(),
