@@ -183,7 +183,7 @@ enum RespawnOutcome {
 
 /// gRPC endpoint for a remote worker.
 /// Store key of the manual workers' record ([`SavedManualWorkers`]).
-const MANUAL_WORKERS_KEY: &[u8] = b"local:remote-workers:manual:v1";
+pub(crate) const MANUAL_WORKERS_KEY: &[u8] = b"local:remote-workers:manual:v1";
 
 /// A remote worker the operator manages by hand, with the seat it serves.
 /// Named by its endpoint: a core id is only its place in

@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+pub(super) const KEY_PREFIX: &[u8] = b"local:lifecycle:renewal-storage:v1:";
+
 /// A seat's storage work for the epoch its renewal registers, as the confirm
 /// pipeline last prepared it (`ProverLifecycle::note_renewal_storage`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +97,7 @@ impl RenewalStorageNotes {
     /// An unreadable journal is warned of and replaced: the shed then spares
     /// a seat once the confirm pipeline prepares it again.
     pub(crate) fn attach(&self, db: Arc<quil_store::RocksDb>, address: &[u8]) {
-        let mut key = b"local:lifecycle:renewal-storage:v1:".to_vec();
+        let mut key = KEY_PREFIX.to_vec();
         key.extend_from_slice(address);
         let notes = load(&db, &key).unwrap_or_else(|error| {
             warn!(%error, scope = "this node",

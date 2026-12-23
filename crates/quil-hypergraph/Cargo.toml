@@ -29,6 +29,8 @@ jmt = { version = "0.11", optional = true }
 borsh = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]
+# The store's prefix table, which declares this crate's text keys' first byte.
+quil-store = { path = "../quil-store" }
 proptest = "1"
 # Open a real DB for the forest in commit_to_forest tests.
 rocksdb = { version = "0.22", default-features = false, features = ["snappy", "lz4"] }

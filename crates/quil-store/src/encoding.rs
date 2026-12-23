@@ -65,6 +65,12 @@ store_prefixes! {
     DISPATCH_HUB_DELETE = 0x42 => "dispatch_hubs",
     /// `M`, of the one text key `MIGRATION` ([`crate::migration`]).
     SCHEMA_VERSION = 0x4D => "schema_version",
+    /// `h`, of the text keys starting `hgsz:` (the hypergraph's live-size
+    /// buckets and the markers of its size index).
+    SIZE_RECORD = 0x68 => "size_records",
+    /// `l`, of the text keys starting `local:` (the engine's node-local
+    /// records: remote workers, allocation reasons and lifecycle journals).
+    LOCAL_RECORD = 0x6C => "local_records",
     /// `q`, of the records under text keys starting `quil/`
     /// ([`crate::coin_changes`] and node-local records).
     NAMED_RECORD = 0x71 => "named_records",
@@ -1422,6 +1428,8 @@ mod tests {
             (vec![WORKER, 0xff, 0xff], "workers"),
             (vec![0x37, 0x01, 9], "large_vertex_index"),
             (b"MIGRATION".to_vec(), "schema_version"),
+            (b"hgsz:buckets".to_vec(), "size_records"),
+            (b"local:remote-workers:".to_vec(), "local_records"),
             (b"quil/local/".to_vec(), "named_records"),
         ] {
             assert_eq!(name(&key), Some(expected), "{key:02x?}");

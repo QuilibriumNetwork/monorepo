@@ -4,6 +4,8 @@ use quil_types::error::{QuilError, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
+pub(super) const KEY_PREFIX: &[u8] = b"local:allocation-reasons:v1:";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Entry {
     filter: Vec<u8>,
@@ -31,7 +33,7 @@ fn valid_reason(reason: &str) -> bool {
 impl AllocationReasons {
     pub fn attach(&self, db: Arc<quil_store::RocksDb>, address: &[u8]) -> Result<()> {
         use quil_types::store::KvDb;
-        let mut key = b"local:allocation-reasons:v1:".to_vec();
+        let mut key = KEY_PREFIX.to_vec();
         key.extend_from_slice(address);
         let entries = match db.get(&key)? {
             None => Vec::new(),
