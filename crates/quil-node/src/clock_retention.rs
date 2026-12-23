@@ -53,7 +53,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use quil_engine::app_handoff::{ended_frames_floor_held, HeldOwnChain};
+use quil_engine::app_handoff::{ended_frames_floor_held, JudgedOwnChain};
 use quil_forest::storage_health::DamageWatch;
 use tracing::{info, warn};
 
@@ -286,9 +286,11 @@ pub(crate) fn served_shards(
     })
 }
 
-/// The cores bound to a shard whose engines run, or may yet run, on the
-/// master's stores ([`quil_engine::worker::WorkerManager::has_own_store`]);
-/// `None` when no worker is bound to it or they cannot be listed.
+/// The cores whose engines run a shard, or may yet run it, on the master's
+/// stores: those without a store of their own
+/// ([`quil_engine::worker::WorkerManager::has_own_store`]) of the cores
+/// bound to it, or, with none bound, of all, as any may take it up. `None`
+/// when they cannot be listed.
 pub(crate) type MastersStoreCores = Arc<dyn Fn(&[u8]) -> Option<Vec<u32>> + Send + Sync>;
 
 /// The [`MastersStoreCores`] of `workers`.
@@ -297,15 +299,17 @@ pub(crate) fn masters_store_cores(
 ) -> MastersStoreCores {
     Arc::new(move |filter| {
         let workers = workers.upgrade()?;
-        let mut bound = workers.range_workers().ok()?;
-        bound.retain(|worker| worker.filter == filter);
-        (!bound.is_empty()).then(|| {
-            bound
-                .into_iter()
-                .map(|worker| worker.core_id)
+        let listed = workers.range_workers().ok()?;
+        let bound = listed.iter().any(|worker| worker.filter == filter);
+        let may_run = listed
+            .into_iter()
+            .filter(|worker| !bound || worker.filter == filter)
+            .map(|worker| worker.core_id);
+        Some(
+            may_run
                 .filter(|core_id| !workers.has_own_store(*core_id))
-                .collect()
-        })
+                .collect(),
+        )
     })
 }
 
@@ -319,8 +323,8 @@ pub(crate) fn masters_store_cores(
 /// master's copy is read by RPC and the explorer, and by an engine whose
 /// worker store could not be built (it runs on the master's stores), so no
 /// frame from the lowest floor any engine pins for its shard on goes, nor
-/// one a later start there rewinds, as `global` has the shard, unless its
-/// workers all run on their own stores (`on_masters`; [`master_plan`]).
+/// one a later start there rewinds, as `global` has the shard, unless no
+/// worker may start it there (`on_masters`; [`master_plan`]).
 pub(crate) fn spawn_unserved_frame_pruner(
     clock: &Arc<quil_store::RocksClockStore>,
     served: ServedShards,
@@ -347,10 +351,11 @@ pub(crate) fn spawn_unserved_frame_pruner(
 /// frame any engine of the node holds ([`engine_hold`]) nor one a later
 /// start of an engine on this store reads ([`ended_hold`]).
 ///
-/// The latter not for a shard whose workers (`on_masters`) all run on their
-/// own stores: an engine that once ran here left its materialized cursor,
-/// which nothing moves again, while the copy gains the frames the workers
-/// produce, so the hold would never end and the copy would only grow. For a
+/// The latter not for a shard no worker may start here (`on_masters`): an
+/// engine that once ran here left its materialized cursor, which nothing
+/// moves again, so the hold would never end, and the copy would only grow
+/// while workers produce frames from their own stores. Workers that cannot
+/// be listed may start here. For a
 /// worker on this store it lasts until its engine pins the shard, at its
 /// first consensus host start: an engine spawned, or bound to a shard not yet
 /// active, has no pin.
@@ -496,9 +501,9 @@ fn journal_hold(core_id: u32, base: Option<std::path::PathBuf>) -> HeldFloors {
 /// whatever session runs: the catch-up replays from there. `global` gives
 /// the GLOBAL state to judge a shard by, `None` for one not to judge; a
 /// shard it cannot judge keeps all its frames. A session's own chain, once
-/// walked, is not walked again while its head stays: the pass reads the hold
-/// before it takes the deletion barrier, and the check under the barrier,
-/// which every pin waits for, reuses that walk.
+/// walked, whole or broken, is not walked again while its head stays: the
+/// pass reads the hold before it takes the deletion barrier, and the check
+/// under the barrier, which every pin waits for, reuses that walk.
 fn ended_hold(
     clock: &Arc<quil_store::RocksClockStore>,
     global: impl Fn(&[u8]) -> Option<Option<Arc<quil_hypergraph::HypergraphCrdt>>>
@@ -508,7 +513,7 @@ fn ended_hold(
 ) -> HeldFloors {
     // The pruner's hold does not keep a closing store open.
     let clock = Arc::downgrade(clock);
-    let walked: Mutex<HashMap<Vec<u8>, HeldOwnChain>> = Mutex::default();
+    let walked: Mutex<HashMap<Vec<u8>, JudgedOwnChain>> = Mutex::default();
     Arc::new(move |filter| {
         let global = global(filter)?;
         let Some(clock) = clock.upgrade() else {
@@ -3625,41 +3630,51 @@ mod unserved_tests {
     }
 
     /// The check of a deletion runs while every pin waits, so it does not
-    /// walk again the chain the pass walked before it. Frame 5 breaks the
-    /// chain in between, which only another walk sees.
+    /// walk again the chain the pass walked before it, whole or broken.
+    /// Frame 5 breaks or mends the chain in between, which only another walk
+    /// sees.
     #[test]
     fn a_chain_walked_before_a_deletion_is_not_walked_again() {
-        let left = left_past_a_fence(6, |head, fenced| {
-            [
-                (0x74, head.genesis, fenced + 1),
-                (0x75, digest(0x74), fenced + 1),
-                (0x76, digest(0x75), fenced + 1),
-            ]
-        });
-        let hold = || {
-            let global = left.global.clone();
-            ended_hold(&left.clock, move |_| Some(Some(global.clone())))
-        };
-        let pass = hold();
-        assert_eq!(pass(&left.filter), None, "the session's own frames");
-        let mut frame = left
-            .clock
-            .get_shard_clock_frame(&left.filter, 5, false)
-            .unwrap();
-        frame.header.as_mut().unwrap().parent_selector = vec![0x99; 32];
-        let selector = [0x15; 32];
-        let txn = left.clock.new_transaction(false).unwrap();
-        left.clock
-            .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
-            .unwrap();
-        txn.commit().unwrap();
-        let txn = left.clock.new_transaction(false).unwrap();
-        left.clock
-            .commit_shard_clock_frame(&left.filter, 5, &selector, txn.as_ref(), false)
-            .unwrap();
-        txn.commit().unwrap();
-        assert_eq!(hold()(&left.filter), Some(3), "a walk sees the break");
-        assert_eq!(pass(&left.filter), None, "chain_walked_again");
+        for (parent, then, held, walked_again) in [
+            (digest(0x74), [0x99; 32], None, Some(3)),
+            ([0x99; 32], digest(0x74), Some(3), None),
+        ] {
+            let left = left_past_a_fence(6, |head, fenced| {
+                [
+                    (0x74, head.genesis, fenced + 1),
+                    (0x75, parent, fenced + 1),
+                    (0x76, digest(0x75), fenced + 1),
+                ]
+            });
+            let hold = || {
+                let global = left.global.clone();
+                ended_hold(&left.clock, move |_| Some(Some(global.clone())))
+            };
+            let pass = hold();
+            assert_eq!(pass(&left.filter), held, "the chain as the pass found it");
+            let mut frame = left
+                .clock
+                .get_shard_clock_frame(&left.filter, 5, false)
+                .unwrap();
+            frame.header.as_mut().unwrap().parent_selector = then.to_vec();
+            let selector = [0x15; 32];
+            let txn = left.clock.new_transaction(false).unwrap();
+            left.clock
+                .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
+                .unwrap();
+            txn.commit().unwrap();
+            let txn = left.clock.new_transaction(false).unwrap();
+            left.clock
+                .commit_shard_clock_frame(&left.filter, 5, &selector, txn.as_ref(), false)
+                .unwrap();
+            txn.commit().unwrap();
+            assert_eq!(hold()(&left.filter), walked_again, "a walk sees frame 5");
+            assert_eq!(
+                pass(&left.filter),
+                held,
+                "chain_walked_again, held {held:?}"
+            );
+        }
     }
 
     /// Without the frames past the checkpoint, only a payload eviction of

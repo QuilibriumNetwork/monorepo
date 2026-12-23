@@ -1040,7 +1040,54 @@ pub enum OwnChain {
 /// materialized cursor and the digest of the frame there: the start's later
 /// check reuses it instead of walking the frames again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct HeldOwnChain(Option<([u8; 32], u64, [u8; 32])>);
+pub struct HeldOwnChain(Option<OwnChainHead>);
+
+/// A session's ID, a materialized cursor and the digest of the frame there.
+type OwnChainHead = ([u8; 32], u64, [u8; 32]);
+
+/// The [`OwnChainHead`] of `session` at `cursor`; `None` without a frame
+/// there.
+fn own_chain_head(
+    clock: &dyn ClockStore,
+    session: &Session,
+    cursor: u64,
+) -> Result<Option<OwnChainHead>> {
+    let head = clock
+        .get_shard_clock_frame(&session.filter, cursor, false)
+        .ok()
+        .and_then(|frame| frame.header)
+        .map(|header| quil_crypto::poseidon::hash_bytes_to_32(&header.output))
+        .transpose()?;
+    head.map(|head| session.id().map(|id| (id, cursor, head)))
+        .transpose()
+}
+
+/// Whether [`ended_frames_floor_held`] found a session's own chain broken at
+/// an [`OwnChainHead`]. Frames mended below that head go unseen until it
+/// moves, and are held until then; a start, which must see them, reuses only
+/// a [`HeldOwnChain`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JudgedOwnChain(Option<(OwnChainHead, bool)>);
+
+/// Whether [`own_session_chain`] is broken, reusing and recording `judged`.
+fn own_session_chain_broken(
+    clock: &dyn ClockStore,
+    session: &Session,
+    checkpoint: &Checkpoint,
+    cursor: u64,
+    judged: &mut JudgedOwnChain,
+) -> Result<bool> {
+    let head = own_chain_head(clock, session, cursor)?;
+    if let Some((_, broken)) = judged.0.filter(|(at, _)| Some(*at) == head) {
+        return Ok(broken);
+    }
+    let chain = own_session_chain(clock, session, checkpoint, cursor)?;
+    let broken = matches!(chain, OwnChain::Broken(_));
+    if let Some(head) = head {
+        judged.0 = Some((head, broken));
+    }
+    Ok(broken)
+}
 
 /// [`own_session_chain`], reusing and recording `held`.
 fn own_session_chain_held(
@@ -1050,15 +1097,7 @@ fn own_session_chain_held(
     cursor: u64,
     held: &mut HeldOwnChain,
 ) -> Result<OwnChain> {
-    let head = clock
-        .get_shard_clock_frame(&session.filter, cursor, false)
-        .ok()
-        .and_then(|frame| frame.header)
-        .map(|header| quil_crypto::poseidon::hash_bytes_to_32(&header.output))
-        .transpose()?;
-    let key = head
-        .map(|head| session.id().map(|id| (id, cursor, head)))
-        .transpose()?;
+    let key = own_chain_head(clock, session, cursor)?;
     if key.is_some() && held.0 == key {
         return Ok(OwnChain::Held);
     }
@@ -1277,19 +1316,23 @@ fn held_ended_session<'a>(
 
 /// The lowest frame a later start of `filter`'s current session needs of
 /// those an engine left in `clock`'s store:
-/// - the checkpoint that session starts from, when the frames past it to the
-///   materialized cursor are not the session's ([`past_checkpoint_not_own`]),
-///   or name its genesis past a fence but break its chain below GLOBAL's
-///   executed tip ([`OwnChain::Broken`]). [`fence_rewind`] reads the frame at
-///   the checkpoint and those past it to rewind or re-anchor them; without
-///   them the start takes the member for one that joined later, which votes
-///   on nothing over that state and links no archive frame to it;
+/// - the checkpoint that session starts from, when the frame after it is not
+///   the session's, or names its genesis past a fence but the frames to the
+///   materialized cursor break its chain ([`OwnChain::Broken`]).
+///   [`fence_rewind`] reads the frame at the checkpoint and those past it to
+///   rewind or re-anchor them; without them the start takes the member for
+///   one that joined later, which votes on nothing over that state and links
+///   no archive frame to it. Not when GLOBAL's executed tip is the frame at
+///   the cursor ([`holds_executed_tip`]): the member goes on from there. A
+///   tip below the cursor vouches for the head too, but only until it has
+///   passed it, so the frames stay;
 /// - the materialized cursor, when the store holds later frames: the next
 ///   frame replayed links to the one there, whichever session runs now.
 ///
 /// `None` when no engine materialized the shard in this store, or neither
-/// holds. The first ends with that start, or once GLOBAL has a later session
-/// based past the cursor: no start rewinds to a checkpoint below that. The
+/// holds. The first ends with that start, with that tip, or once GLOBAL has a
+/// later session based at or past the cursor: no start rewinds to a
+/// checkpoint below that. The
 /// second ends only once the cursor reaches the latest frame: a member behind
 /// a later session's base still replays from its cursor to catch up. Without
 /// a start in this store the cursor stays, and every later frame stored is
@@ -1301,16 +1344,17 @@ pub fn ended_frames_floor(
     clock: &dyn ClockStore,
     filter: &[u8],
 ) -> Result<Option<u64>> {
-    ended_frames_floor_held(global, clock, filter, &mut HeldOwnChain::default())
+    ended_frames_floor_held(global, clock, filter, &mut JudgedOwnChain::default())
 }
 
-/// [`ended_frames_floor`], reusing and recording in `held` the session's own
-/// chain: walking [`MAX_OWN_CHAIN_FRAMES`] frames takes seconds.
+/// [`ended_frames_floor`], reusing and recording in `judged` what the
+/// session's own chain is: walking [`MAX_OWN_CHAIN_FRAMES`] frames takes
+/// seconds.
 pub fn ended_frames_floor_held(
     global: Option<&Arc<HypergraphCrdt>>,
     clock: &dyn ClockStore,
     filter: &[u8],
-    held: &mut HeldOwnChain,
+    judged: &mut JudgedOwnChain,
 ) -> Result<Option<u64>> {
     let txn = clock.new_transaction(false)?;
     let cursor = txn.get(&quil_store::encoding::consensus_materialized_cursor_key(
@@ -1341,18 +1385,19 @@ pub fn ended_frames_floor_held(
             Err(QuilError::NotFound(_)) => continue,
             Err(error) => return Err(error),
         };
-        let tip = executed.as_ref();
-        // At or past the executed tip, the frame there, which no prune
-        // deletes, tells broken frames apart.
+        let tip = executed.as_ref().filter(|tip| tip.frame > checkpoint.frame);
+        if tip.is_some_and(|tip| {
+            tip.frame == cursor && holds_executed_tip(clock, &session, &checkpoint, tip, cursor)
+        }) {
+            continue;
+        }
+        // Without a tip past the checkpoint no prune reaches these frames.
         let mut broken = || -> Result<bool> {
-            Ok(tip.is_some_and(|tip| cursor < tip.frame)
+            Ok(tip.is_some()
                 && handoff::is_fenced(&view, &source.id()?)?
-                && matches!(
-                    own_session_chain_held(clock, &session, &checkpoint, cursor, held)?,
-                    OwnChain::Broken(_)
-                ))
+                && own_session_chain_broken(clock, &session, &checkpoint, cursor, judged)?)
         };
-        if past_checkpoint_not_own(clock, &session, &checkpoint, &first, tip, cursor) || broken()? {
+        if first.parent_selector != session.genesis || broken()? {
             floor = Some(floor.map_or(checkpoint.frame, |low| low.min(checkpoint.frame)));
         }
     }
@@ -6940,10 +6985,54 @@ pub(crate) mod successor_tests {
         }
     }
 
+    // Frames past a fence that break the running session's chain, or are not
+    // its own, are held wherever GLOBAL's executed tip is, below the head
+    // too, though the local frame there is GLOBAL's: the tip moves past the
+    // head. Only the head itself executed ends the hold.
+    #[test]
+    fn frames_past_a_fence_are_held_until_global_executes_the_head() {
+        let floor = |parents: [Option<[u8; 32]>; 2], tip, output| {
+            let past = past_fence();
+            own_frames(&past, 6);
+            for (number, parent) in (4u64..).zip(parents) {
+                let Some(parent) = parent else { continue };
+                store_header(
+                    &past.clock,
+                    quil_types::proto::global::FrameHeader {
+                        address: past.filter.clone(),
+                        frame_number: number,
+                        rank: number,
+                        output: vec![0x50 | number as u8; 32],
+                        parent_selector: parent.to_vec(),
+                        global_frame_number: past.due,
+                        ..Default::default()
+                    },
+                );
+            }
+            execute_successor_through(&past, tip, output);
+            floor_of(&past)
+        };
+        let not_own = [Some(past_fence().fenced_digest), None];
+        for (tip, output, held) in [
+            (4, 0x54, Some(3)),
+            (6, 0x56, None),
+            (6, 0x99, Some(3)),
+            (9, 0x59, Some(3)),
+        ] {
+            let floors = [[None, Some([0x99; 32])], not_own, [None, None]]
+                .map(|parents| floor(parents, tip, output));
+            assert_eq!(
+                floors,
+                [held, held, None],
+                "tip_hold: (broken, not own, whole) at tip {tip}, output {output:#x}"
+            );
+        }
+    }
+
     // The running session's own frames past a fence are not held, whether
     // GLOBAL has executed any of them or its tip lies past them, unless they
-    // break its chain below that tip: then the start re-anchors the shard,
-    // which without them it would take for a joiner's.
+    // break its chain: then the start re-anchors the shard, which without
+    // them it would take for a joiner's.
     #[test]
     fn own_frames_past_a_fence_are_held_only_when_broken() {
         let past = past_fence();
