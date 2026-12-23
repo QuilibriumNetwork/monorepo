@@ -37,9 +37,13 @@ pub enum Reason {
     SealedLate,
     Undelivered,
     Restarted,
-    /// The seal's job waited for memory and neither sent nor was refused
-    /// a seal ([`Notes::note_memory_wait`]).
+    /// The seal's job waited for memory, [`MEMORY_WAIT_MATERIAL`] or
+    /// more or still at conclusion, and neither sent nor was refused a
+    /// seal ([`Notes::note_memory_wait`]).
     MemoryWait,
+    /// As [`Self::MemoryWait`], but it waited longer with every job slot
+    /// held than for memory.
+    SlotWait,
     Other,
 }
 
@@ -78,6 +82,7 @@ impl Reason {
             Reason::Undelivered => "undelivered",
             Reason::Restarted => "node restarted since the send",
             Reason::MemoryWait => "waited for memory",
+            Reason::SlotWait => "waited for a job slot",
             Reason::Other => "other",
         }
     }
@@ -127,11 +132,21 @@ impl Reason {
             }
             Reason::MemoryWait => {
                 "the 'storage job waits to start' lines naming this seal_epoch and filter: the \
-                 seal's job waited memory_wait_secs for memory (summed over its reservations, \
-                 side by side ones each) and sent no seal in its window; \
-                 memory_covered_looks counts looks at which this host had the request available \
-                 while the jobs' reservations, slots or order held it, memory_short_looks those \
-                 at which it had less available than the request"
+                 seal's job waited memory_wait_secs to start (summed over its reservations, side \
+                 by side ones each; memory_waits_open those still waiting), all but \
+                 job_slot_wait_secs of it for memory, and sent no seal in its window; \
+                 memory_over_share_looks counts looks at this host's memory at \
+                 which the jobs' reservations plus the request exceeded the jobs' share, \
+                 memory_within_share_looks those at which it fit and a slot or a job ahead held \
+                 it"
+            }
+            Reason::SlotWait => {
+                "the 'storage job waits to start' lines naming this seal_epoch and filter: the \
+                 seal's job waited memory_wait_secs to start (summed over its reservations, side \
+                 by side ones each; memory_waits_open those still waiting), job_slot_wait_secs of \
+                 it with every storage job slot in use, and sent no seal in its window; if it \
+                 repeats, check the CPUs the node may use (a slot each, less the \
+                 master's) and its other storage jobs"
             }
             Reason::Other => "the 'storage seal part not prepared' warnings for the error",
         }
@@ -278,13 +293,17 @@ impl fmt::Display for SealLine {
         if let Some(memory) = &self.memory {
             write!(
                 f,
-                " memory_waits={} memory_wait_secs={} memory_covered_looks={} \
-                 memory_short_looks={}",
+                " memory_waits={} memory_wait_secs={} job_slot_wait_secs={} \
+                 memory_within_share_looks={} memory_over_share_looks={}",
                 memory.waits,
                 memory.waited.as_secs(),
-                memory.covered_looks,
-                memory.short_looks
+                memory.slot_waited.as_secs(),
+                memory.within_share_looks,
+                memory.over_share_looks
             )?;
+            if memory.open > 0 {
+                write!(f, " memory_waits_open={}", memory.open)?;
+            }
         }
         if self.refusals > 0 {
             write!(f, " refusals={}", self.refusals)?;
@@ -296,18 +315,54 @@ impl fmt::Display for SealLine {
     }
 }
 
-/// A seal job's waits for memory in one epoch, by its reservations
-/// (`storage_jobs::Admission`), each look at the host's memory while one
-/// waits counted by whether what was available covered the request: then
-/// the jobs' reservations, slots or order held it, else the host had less
-/// available than asked. A wait with no look yet counts in neither.
+/// A seal job's waits to start in one epoch, by its reservations
+/// (`storage_jobs::Admission`). Each look at the host's memory taken while
+/// one waits, by any job's admission, counts once, by whether the jobs'
+/// reservations then plus the request exceeded the jobs' share (over) or
+/// fit it, a slot or a job ahead holding it (within). With every slot
+/// held the admission takes no look, so such a wait counts in neither.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryWait {
     pub waits: u32,
+    /// Waits begun and not yet granted or left.
+    pub open: u32,
     /// Summed over its reservations, side by side ones each.
     pub waited: Duration,
-    pub covered_looks: u64,
-    pub short_looks: u64,
+    /// Of [`Self::waited`], with every job slot held; the rest waited for
+    /// memory, or behind a job that did (`storage_jobs::binding_limit`).
+    pub slot_waited: Duration,
+    /// Whether every job slot was held when last noted.
+    pub slots_bound: bool,
+    pub within_share_looks: u64,
+    pub over_share_looks: u64,
+}
+
+/// The least wait for memory, summed, that names memory as why a seal was
+/// not attempted ([`Reason::MemoryWait`]): one GLOBAL frame (18.9 s
+/// measured, as [`CONCLUDE_HOLD`]) rounded up to the admission's looks
+/// (`storage_jobs::RECHECK`, 5 s). A shorter wait put the seal's send off
+/// by less than a frame, so it alone does not explain a missed window:
+/// the line then says "other", still giving the wait. A wait still open
+/// at conclusion names memory whatever its length. Either names the job
+/// slots instead when it waited longer for one ([`Reason::SlotWait`]).
+pub const MEMORY_WAIT_MATERIAL: Duration = Duration::from_secs(20);
+
+impl MemoryWait {
+    /// Whether this wait is why the seal was not attempted.
+    pub fn material(&self) -> bool {
+        self.open > 0 || self.waited >= MEMORY_WAIT_MATERIAL
+    }
+
+    /// The limit it waited under longer; at a tie, as for a wait just
+    /// begun, the latest.
+    fn reason(&self) -> Reason {
+        let memory = self.waited.saturating_sub(self.slot_waited);
+        if self.slot_waited > memory || (self.slot_waited == memory && self.slots_bound) {
+            Reason::SlotWait
+        } else {
+            Reason::MemoryWait
+        }
+    }
 }
 
 /// What this process saw refuse or send seals, by seat and epoch, which
@@ -366,26 +421,35 @@ impl Notes {
     }
 
     /// The seal job for `filter`'s registration of `epoch` waited
-    /// `waited` more for memory, as one more wait if `start`; `short_of_memory`
-    /// whether the look taken meanwhile found less available than the
-    /// request, `None` with no look ([`MemoryWait`]).
+    /// `waited` more under `limit` (`storage_jobs::binding_limit`), as
+    /// `note` says ([`MemoryWait`]).
     pub fn note_memory_wait(
         &mut self,
         filter: &[u8],
         epoch: u64,
-        start: bool,
+        note: WaitNote,
+        limit: &'static str,
         waited: Duration,
-        short_of_memory: Option<bool>,
     ) {
         let wait = self.memory.entry((filter.to_vec(), epoch)).or_default();
-        if start {
-            wait.waits = wait.waits.saturating_add(1);
-        }
         wait.waited = wait.waited.saturating_add(waited);
-        match short_of_memory {
-            Some(true) => wait.short_looks = wait.short_looks.saturating_add(1),
-            Some(false) => wait.covered_looks = wait.covered_looks.saturating_add(1),
-            None => {}
+        wait.slots_bound = limit == crate::storage_jobs::JOB_SLOTS;
+        if wait.slots_bound {
+            wait.slot_waited = wait.slot_waited.saturating_add(waited);
+        }
+        match note {
+            WaitNote::Began => {
+                wait.waits = wait.waits.saturating_add(1);
+                wait.open = wait.open.saturating_add(1);
+            }
+            WaitNote::Looked(Some(true)) => {
+                wait.over_share_looks = wait.over_share_looks.saturating_add(1);
+            }
+            WaitNote::Looked(Some(false)) => {
+                wait.within_share_looks = wait.within_share_looks.saturating_add(1);
+            }
+            WaitNote::Looked(None) => {}
+            WaitNote::Ended => wait.open = wait.open.saturating_sub(1),
         }
     }
 
@@ -492,8 +556,8 @@ impl Notes {
             (Some(_), None, None) if restarted => (Outcome::Unknown, Some(Reason::Restarted)),
             (None, _, None) if disk.is_some() => (Outcome::NotAttempted, Some(Reason::DiskShort)),
             (None, _, None) => (Outcome::NotAttempted, Some(Reason::NotRegistered)),
-            (Some(_), None, None) if memory.is_some() => {
-                (Outcome::NotAttempted, Some(Reason::MemoryWait))
+            (Some(_), None, None) if memory.is_some_and(|memory| memory.material()) => {
+                (Outcome::NotAttempted, memory.map(|memory| memory.reason()))
             }
             (Some(_), None, None) => (Outcome::NotAttempted, Some(Reason::Other)),
         };
@@ -546,16 +610,29 @@ pub fn note_published(filter: &[u8], epoch: u64) {
     notes().note_published(filter, epoch);
 }
 
+/// What a seal job's wait for memory noted ([`MemoryWait`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitNote {
+    /// A reservation began to wait.
+    Began,
+    /// It waited on; whether the latest look at the host's memory since
+    /// its last note found the request over the jobs' share, `None` with
+    /// no new look.
+    Looked(Option<bool>),
+    /// It was granted or left.
+    Ended,
+}
+
 /// The seal job for `filter`'s registration of `epoch` waited for memory
 /// ([`Notes::note_memory_wait`]).
 pub fn note_memory_wait(
     filter: &[u8],
     epoch: u64,
-    start: bool,
+    note: WaitNote,
+    limit: &'static str,
     waited: Duration,
-    short_of_memory: Option<bool>,
 ) {
-    notes().note_memory_wait(filter, epoch, start, waited, short_of_memory);
+    notes().note_memory_wait(filter, epoch, note, limit, waited);
 }
 
 /// The memory waits noted for `filter`'s seal of `epoch`, not yet
@@ -637,6 +714,7 @@ pub fn conclude(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage_jobs::JOB_SLOTS;
 
     /// A frame past epoch 7's first (its window 600..700).
     const PAST: u64 = 701;
@@ -904,17 +982,40 @@ mod tests {
         println!("seal-report reached: {line}");
     }
 
-    /// A seal whose job waited for memory and neither sent nor was refused
-    /// a seal names the wait and both shares of its looks, not an untried
-    /// seal; a refused one keeps its refusal and still shows the wait.
+    /// A seal whose job waited for memory, long enough to matter, and
+    /// neither sent nor was refused a seal names the wait and both shares
+    /// of its looks, not an untried seal; a refused one keeps its refusal
+    /// and still shows the wait.
     #[test]
     fn a_seal_that_waited_for_memory_names_the_wait() {
+        use WaitNote::{Began, Ended, Looked};
         let mut notes = watching(550);
-        notes.note_memory_wait(&[0xab], 7, true, Duration::ZERO, None);
-        notes.note_memory_wait(&[0xab], 7, false, Duration::from_millis(2_500), Some(false));
-        notes.note_memory_wait(&[0xab], 7, false, Duration::from_millis(2_500), Some(true));
-        notes.note_memory_wait(&[0xab], 7, true, Duration::ZERO, None);
-        notes.note_memory_wait(&[0xab], 7, false, Duration::from_secs(5), Some(true));
+        notes.note_memory_wait(&[0xab], 7, Began, "memory", Duration::ZERO);
+        notes.note_memory_wait(
+            &[0xab],
+            7,
+            Looked(Some(false)),
+            "memory",
+            Duration::from_secs(5),
+        );
+        notes.note_memory_wait(
+            &[0xab],
+            7,
+            Looked(Some(true)),
+            "memory",
+            Duration::from_secs(5),
+        );
+        notes.note_memory_wait(&[0xab], 7, Ended, "memory", Duration::ZERO);
+        notes.note_memory_wait(&[0xab], 7, Began, "memory", Duration::ZERO);
+        notes.note_memory_wait(
+            &[0xab],
+            7,
+            Looked(Some(true)),
+            "memory",
+            Duration::from_secs(10),
+        );
+        notes.note_memory_wait(&[0xab], 7, Looked(None), "memory", Duration::from_secs(5));
+        notes.note_memory_wait(&[0xab], 7, Ended, "memory", Duration::ZERO);
         let line = notes.ended(&[0xab], Some(UNSEALED), true).unwrap();
         assert_eq!(
             (line.outcome, line.reason),
@@ -927,7 +1028,8 @@ mod tests {
             format!(
                 "epoch=7 filter=ab outcome=not attempted held=true watching_from=550 \
                  held_secs=600 reason=\"waited for memory\" memory_waits=2 \
-                 memory_wait_secs=10 memory_covered_looks=1 memory_short_looks=2 check=\"{}\"",
+                 memory_wait_secs=25 job_slot_wait_secs=0 memory_within_share_looks=1 \
+                 memory_over_share_looks=2 check=\"{}\"",
                 Reason::MemoryWait.check()
             )
         );
@@ -937,14 +1039,15 @@ mod tests {
             line.check()
         );
         // Another epoch's wait is not this one's.
-        notes.note_memory_wait(&[0xcd], 8, true, Duration::ZERO, None);
+        notes.note_memory_wait(&[0xcd], 8, Began, "memory", Duration::ZERO);
         let line = notes.ended(&[0xcd], Some(UNSEALED), true).unwrap();
         assert_eq!(
             (line.reason, line.memory),
             (Some(Reason::Other), None),
             "{line}"
         );
-        notes.note_memory_wait(&[0xef], 7, true, Duration::from_secs(3), Some(true));
+        notes.note_memory_wait(&[0xef], 7, Began, "memory", Duration::from_secs(3));
+        notes.note_memory_wait(&[0xef], 7, Looked(Some(true)), "memory", Duration::ZERO);
         notes.note_refusal(&[0xef], 7, &window_closed(5));
         let line = notes.ended(&[0xef], Some(UNSEALED), true).unwrap();
         assert_eq!(
@@ -953,6 +1056,109 @@ mod tests {
             "{line}"
         );
         println!("seal-report reached: {line}");
+    }
+
+    /// A wait for memory shorter than [`MEMORY_WAIT_MATERIAL`] that ended
+    /// is not why a seal was not attempted: the line says "other" and
+    /// still gives the wait. One still open at conclusion names memory
+    /// however short.
+    #[test]
+    fn a_short_ended_memory_wait_does_not_name_memory() {
+        use WaitNote::{Began, Ended, Looked};
+        let mut notes = watching(550);
+        notes.note_memory_wait(&[0xab], 7, Began, "memory", Duration::ZERO);
+        notes.note_memory_wait(
+            &[0xab],
+            7,
+            Looked(Some(true)),
+            "memory",
+            Duration::from_secs(5),
+        );
+        notes.note_memory_wait(&[0xab], 7, Ended, "memory", Duration::ZERO);
+        let line = notes.ended(&[0xab], Some(UNSEALED), true).unwrap();
+        assert_eq!(
+            (line.outcome, line.reason, line.memory.map(|m| m.waited)),
+            (
+                Outcome::NotAttempted,
+                Some(Reason::Other),
+                Some(Duration::from_secs(5))
+            ),
+            "short_wait_named_memory: {line}"
+        );
+        assert!(line.to_string().contains(" memory_wait_secs=5 "), "{line}");
+        notes.note_memory_wait(&[0xcd], 7, Began, "memory", Duration::ZERO);
+        notes.note_memory_wait(&[0xcd], 7, Looked(None), "memory", Duration::from_secs(1));
+        let line = notes.ended(&[0xcd], Some(UNSEALED), true).unwrap();
+        assert_eq!(
+            line.reason,
+            Some(Reason::MemoryWait),
+            "open_wait_not_named: {line}"
+        );
+        assert!(line.to_string().contains(" memory_waits_open=1 "), "{line}");
+    }
+
+    /// The one line of a seal never sent whose job waited, under each
+    /// `(limit, secs)` in turn, and `ended` or not.
+    fn waited(waits: &[(&'static str, u64)], ended: bool) -> SealLine {
+        let mut notes = watching(550);
+        notes.note_memory_wait(&[0xab], 7, WaitNote::Began, waits[0].0, Duration::ZERO);
+        for (limit, secs) in waits {
+            let secs = Duration::from_secs(*secs);
+            notes.note_memory_wait(&[0xab], 7, WaitNote::Looked(None), limit, secs);
+        }
+        if ended {
+            let last = waits[waits.len() - 1].0;
+            notes.note_memory_wait(&[0xab], 7, WaitNote::Ended, last, Duration::ZERO);
+        }
+        notes.ended(&[0xab], Some(UNSEALED), true).unwrap()
+    }
+
+    /// A wait with every job slot held names the slots, not memory.
+    #[test]
+    fn a_long_slot_wait_names_the_job_slots() {
+        let line = waited(&[(JOB_SLOTS, 20)], true);
+        assert_eq!(
+            (line.outcome, line.reason),
+            (Outcome::NotAttempted, Some(Reason::SlotWait)),
+            "slot_wait_named_memory: {line}"
+        );
+        let shown = line.to_string();
+        assert!(
+            shown.contains(" reason=\"waited for a job slot\" ")
+                && shown.contains(" memory_wait_secs=20 job_slot_wait_secs=20 "),
+            "{line}"
+        );
+    }
+
+    /// Still open at conclusion, however short, a slot wait names the
+    /// slots; so does one not yet noted past its start.
+    #[test]
+    fn an_open_slot_wait_names_the_job_slots() {
+        for secs in [1, 0] {
+            let line = waited(&[(JOB_SLOTS, secs)], false);
+            assert_eq!(
+                (line.reason, line.memory.map(|wait| wait.open)),
+                (Some(Reason::SlotWait), Some(1)),
+                "open_slot_wait_not_named: {line}"
+            );
+        }
+    }
+
+    /// Waits under both limits are summed by limit and the larger named;
+    /// waiting behind a job that waits for memory is memory's.
+    #[test]
+    fn mixed_waits_name_the_larger_limit() {
+        for (waits, reason) in [
+            ([(JOB_SLOTS, 13), ("memory", 12)], Reason::SlotWait),
+            ([(JOB_SLOTS, 12), ("memory", 13)], Reason::MemoryWait),
+            ([("memory", 13), (JOB_SLOTS, 12)], Reason::MemoryWait),
+            ([(JOB_SLOTS, 12), ("queue_order", 13)], Reason::MemoryWait),
+        ] {
+            let line = waited(&waits, true);
+            assert_eq!(line.reason, Some(reason), "larger_limit_not_named: {line}");
+        }
+        let line = waited(&[(JOB_SLOTS, 10), ("memory", 9)], true);
+        assert_eq!(line.reason, Some(Reason::Other), "19 s in all: {line}");
     }
 
     #[test]
