@@ -1013,6 +1013,8 @@ pub(crate) fn init(
         let worker_paths_cfg = config.db.worker_paths.clone();
         let worker_path_prefix_cfg = config.db.worker_path_prefix.clone();
         let coin_changes_enabled = config.db.coin_changes_enabled;
+        // Where each worker's engines journal: the config they run with.
+        let journal_db_cfg = config.db.clone();
         // For the per-worker step-4 app-shard catch-up syncer: the shared
         // archive pool + this node's Falcon key (the :8340 mTLS identity).
         let archive_pool_for_builder = archive_pool.clone();
@@ -1062,6 +1064,7 @@ pub(crate) fn init(
                 &rocks_clock,
                 core_id,
                 network_for_builder,
+                quil_engine::app_engine::cw_app_storage_base(&journal_db_cfg, core_id),
                 format!("worker-{core_id}"),
             );
             let clock_store: Arc<dyn quil_types::store::ClockStore> = rocks_clock;

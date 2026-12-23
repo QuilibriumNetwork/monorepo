@@ -1414,6 +1414,12 @@ impl RemoteWorkerManager {
 }
 
 impl WorkerManager for RemoteWorkerManager {
+    /// A standalone worker is another process, which never opens the
+    /// master's store.
+    fn has_own_store(&self, _core_id: u32) -> bool {
+        true
+    }
+
     /// Hand the request to the standalone worker over `EvictPayload` without
     /// waiting: the allocator calls this under its locks and repeats it at
     /// its interval, so a worker that is not connected, fails or times out

@@ -149,6 +149,10 @@ struct WorkerState {
     #[allow(dead_code)]
     handle: Option<JoinHandle<()>>,
     execution_handle: Arc<Mutex<Option<crate::app_engine::AppEngineHandle>>>,
+    /// Set by the worker's thread once its own stores are open, before it
+    /// takes a command; unset when it runs on the master's
+    /// ([`WorkerManager::has_own_store`]).
+    own_store: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Shared state that worker threads need for consensus.
@@ -649,6 +653,7 @@ impl ThreadWorkerManager {
             w.tx = fresh.tx;
             w.handle = fresh.handle;
             w.execution_handle = fresh.execution_handle;
+            w.own_store = fresh.own_store;
             if !w.filter.is_empty() {
                 let _ = w.tx.try_send(MasterToWorker::Respawn {
                     filter: w.filter.clone(),
@@ -735,6 +740,8 @@ impl ThreadWorkerManager {
         let recovery_gate = self.recovery_gate.clone();
         let execution_handle = Arc::new(Mutex::new(None::<crate::app_engine::AppEngineHandle>));
         let execution_slot = execution_handle.clone();
+        let own_store = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let own_store_opened = own_store.clone();
         let shard_data = self.shard_data.clone();
         let core = self.layout.core(core_id);
         let numa_node = self.layout.node(core_id);
@@ -801,6 +808,7 @@ impl ThreadWorkerManager {
                     );
                     return;
                 }
+                own_store_opened.store(worker_owned.is_some(), std::sync::atomic::Ordering::SeqCst);
                 if let Some(db) = worker_owned.as_ref().and_then(|owned| owned.kv_db.as_ref()) {
                     crate::storage_snapshot::log_held_replicas(core_id, db);
                 }
@@ -1371,6 +1379,7 @@ impl ThreadWorkerManager {
             tx,
             handle: Some(handle),
             execution_handle,
+            own_store,
         })
     }
 }
@@ -1546,6 +1555,13 @@ impl WorkerManager for ThreadWorkerManager {
         self.shard_data.snapshot()
     }
 
+    fn has_own_store(&self, core_id: u32) -> bool {
+        let workers = self.workers.lock().unwrap();
+        workers
+            .get(&core_id)
+            .is_some_and(|w| w.own_store.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     fn check_workers_connected(&self) -> Result<Vec<u32>> {
         let workers = self.workers.lock().unwrap();
         Ok(workers.keys().copied().collect())
@@ -1635,6 +1651,7 @@ fn snapshot_state(w: &WorkerState) -> WorkerState {
         // worker thread and the snapshot is a read-only view.
         handle: None,
         execution_handle: w.execution_handle.clone(),
+        own_store: w.own_store.clone(),
     }
 }
 
@@ -2183,6 +2200,7 @@ mod tests {
             "the worker starts on its own store"
         );
         assert!(store_open_becomes(true).await);
+        assert!(mgr.has_own_store(1), "own_store: opened");
         assert!(stop(&mgr).await.unwrap());
         assert!(
             store_open_becomes(false).await,
@@ -2196,6 +2214,7 @@ mod tests {
             "restarted on its allocation"
         );
         assert!(store_open_becomes(true).await, "the store is reopened");
+        assert!(mgr.has_own_store(1), "own_store: reopened");
         assert!(mgr.worker_running(1));
         assert!(
             mgr.restart_worker(1).is_err(),
@@ -2223,6 +2242,29 @@ mod tests {
         });
         assert!(running.await.unwrap().is_empty());
         drop(temp);
+    }
+
+    /// A worker whose store cannot be opened at its first start runs on the
+    /// master's, and the manager says so.
+    #[tokio::test]
+    async fn a_worker_whose_store_does_not_open_has_no_own_store() {
+        let dir = std::env::temp_dir().join("quil-worker-never-opened");
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mgr = Arc::new(ThreadWorkerManager::new());
+        mgr.set_consensus_deps(consensus_deps(store_builder(dir, fail)));
+        let mut rx = mgr.take_master_rx().unwrap();
+        assert!(!mgr.has_own_store(1), "own_store: no such worker");
+        mgr.set_worker_filter(1, b"pinned-filter", false).unwrap();
+        assert!(
+            worker_ready(&mgr, &mut rx).await,
+            "it runs on the master's stores"
+        );
+        assert!(!mgr.has_own_store(1), "own_store: fell back");
+        let done = mgr.clone();
+        let running = tokio::task::spawn_blocking(move || {
+            done.shutdown_workers(std::time::Duration::from_secs(5))
+        });
+        assert!(running.await.unwrap().is_empty());
     }
 
     #[test]

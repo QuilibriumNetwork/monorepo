@@ -843,7 +843,8 @@ pub(crate) async fn start(
                 Arc::downgrade(&worker_manager),
                 Arc::downgrade(&shard_engines),
             ),
-            crate::clock_retention::committed_tips(Arc::downgrade(&crdt)),
+            crate::clock_retention::masters_store_cores(Arc::downgrade(&worker_manager)),
+            Arc::downgrade(&crdt),
             network,
             "master".into(),
         );

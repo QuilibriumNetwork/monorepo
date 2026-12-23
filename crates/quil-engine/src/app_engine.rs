@@ -3280,10 +3280,7 @@ pub struct AppEngineDeps {
 /// `db.path`; a worker core `N` uses `worker_paths[N-1]` when present, else
 /// `worker_path_prefix` with `%d` → `N`. An empty resolved path yields `None`
 /// (ephemeral random-temp journal — tests / callers without a data dir).
-pub(crate) fn cw_app_storage_base(
-    db: &quil_config::DbConfig,
-    core_id: u32,
-) -> Option<std::path::PathBuf> {
+pub fn cw_app_storage_base(db: &quil_config::DbConfig, core_id: u32) -> Option<std::path::PathBuf> {
     let path = if core_id > 0 {
         if (db.worker_paths.len() as u32) >= core_id {
             db.worker_paths[(core_id - 1) as usize].clone()
@@ -3529,6 +3526,58 @@ pub fn reset_stale_cw_journal(
 
 const APP_CW_EPOCH: u64 = 0;
 
+/// The version tag of an app journal's session descriptor
+/// (`<partition>.cw-fp`): then its context, genesis anchor and frame.
+const APP_CW_DESCRIPTOR_VERSION: &[u8; 5] = b"QLAS\x01";
+
+/// The genesis frame a journal descriptor records; `None` for the legacy
+/// 32-byte committee hash, which records none and which
+/// [`prepare_app_cw_journal`] replaces. Any other content is refused, as
+/// that start refuses it.
+fn descriptor_genesis_frame(bytes: &[u8]) -> std::io::Result<Option<u64>> {
+    if !bytes.starts_with(APP_CW_DESCRIPTOR_VERSION)
+        && (bytes.len() != 32 || bytes.starts_with(b"QLAS"))
+    {
+        // Only the old 32-byte committee hash is a recognized legacy record.
+        // Corrupt/unknown descriptors must not silently discard vote history.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unknown app consensus session descriptor",
+        ));
+    }
+    if !bytes.starts_with(APP_CW_DESCRIPTOR_VERSION) {
+        return Ok(None);
+    }
+    if bytes.len() != 77 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "truncated or trailing app consensus session descriptor",
+        ));
+    }
+    Ok(Some(u64::from_le_bytes(bytes[69..77].try_into().unwrap())))
+}
+
+/// The frame shard `filter`'s legacy journal under the consensus storage
+/// base `base` ([`cw_app_storage_base`]) starts from, as its descriptor
+/// records it: a host start that continues the journal reads that frame
+/// and is refused without it ([`genesis_frame_missing`]). `None` when there
+/// is no descriptor or it records none; an error when it cannot be read or
+/// is not one.
+pub fn legacy_journal_genesis(
+    base: &std::path::Path,
+    filter: &[u8],
+) -> std::io::Result<Option<u64>> {
+    let path = base
+        .join("cw-app-consensus")
+        .join(format!("app-{}", hex::encode(filter)))
+        .with_extension("cw-fp");
+    match std::fs::read(path) {
+        Ok(bytes) => descriptor_genesis_frame(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Prepare a persistent app journal and return its stable genesis anchor.
 /// Same-session restarts retain BOTH votes and the original genesis, even if
 /// the local finalized head advanced. This is local replay configuration, not
@@ -3548,7 +3597,6 @@ fn prepare_app_cw_journal(
     adopt_candidate: bool,
 ) -> std::io::Result<([u8; 32], u64)> {
     use sha2::{Digest, Sha256};
-    const VERSION: &[u8; 5] = b"QLAS\x01";
     let mut h = Sha256::new();
     h.update(b"quil/app-cw-session/v1");
     h.update(APP_CW_EPOCH.to_le_bytes());
@@ -3568,24 +3616,9 @@ fn prepare_app_cw_journal(
         Err(e) => return Err(e),
     };
     if let Some(bytes) = previous.as_ref() {
-        // Only the old 32-byte committee hash is a recognized legacy record.
-        // Corrupt/unknown descriptors must not silently discard vote history.
-        if !bytes.starts_with(VERSION) && (bytes.len() != 32 || bytes.starts_with(b"QLAS")) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "unknown app consensus session descriptor",
-            ));
-        }
-        if bytes.starts_with(VERSION) {
-            if bytes.len() != 77 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "truncated or trailing app consensus session descriptor",
-                ));
-            }
+        if let Some(frame) = descriptor_genesis_frame(bytes)? {
             if bytes[5..37] == context {
                 let anchor: [u8; 32] = bytes[37..69].try_into().unwrap();
-                let frame = u64::from_le_bytes(bytes[69..77].try_into().unwrap());
                 if candidate_frame < frame
                     || (candidate_frame == frame && candidate_anchor != anchor)
                 {
@@ -3598,7 +3631,7 @@ fn prepare_app_cw_journal(
             }
         }
     }
-    let mut descriptor = VERSION.to_vec();
+    let mut descriptor = APP_CW_DESCRIPTOR_VERSION.to_vec();
     descriptor.extend_from_slice(&context);
     descriptor.extend_from_slice(&candidate_anchor);
     descriptor.extend_from_slice(&candidate_frame.to_le_bytes());
@@ -8964,6 +8997,39 @@ impl AppConsensusEngine {
         });
         self.delivery_sources
             .sweep(&self.filter, collect, fetch, delivers);
+    }
+
+    /// The start of [`Self::run`] up to its restored cursor, then what an
+    /// archive recovery does with the lineage it left
+    /// ([`crate::test_support::take_up_shard`]).
+    pub(crate) async fn take_up<F>(mut self, network: F) -> crate::test_support::TakenUp
+    where
+        F: FnOnce(u64) -> quil_types::proto::global::AppShardFrame,
+    {
+        self.prefetch_start_records().await;
+        let started = self.rewind_past_fence().map_err(|error| error.to_string());
+        let cursor = self.load_materialized_cursor().unwrap_or(0);
+        self.set_materialized_frame(cursor);
+        let reanchors = matches!(self.recorded_reanchor(), Ok(Some(_)));
+        let installs = self.recovery_installs(std::time::Instant::now());
+        let mut next = network(cursor + 1);
+        if let Some(header) = next.header.as_mut() {
+            header.requests_root = self
+                .recompute_requests_root_offloaded(Vec::new(), cursor + 1)
+                .await
+                .unwrap_or_default();
+        }
+        let replayed = self
+            .replay_archive_frame_with(next, None, |_| Ok(true))
+            .await
+            .map_err(|error| error.to_string());
+        crate::test_support::TakenUp {
+            started,
+            cursor,
+            reanchors,
+            installs,
+            replayed,
+        }
     }
 
     /// Start the app shard consensus loop. Runs on the worker thread's
@@ -30556,6 +30622,39 @@ mod tests {
         assert_eq!(error, no_state);
     }
 
+    /// A member whose latest frame, 9, is of a session GLOBAL ended without
+    /// executing it, and whose store no longer holds the frames before it (the
+    /// frame pruners hold them for the start to rewind,
+    /// [`crate::app_handoff::ended_frames_floor`]), does not catch up over
+    /// that state: the network's frame 10 names the network's frame 9, so
+    /// replay refuses it before it writes anything.
+    #[tokio::test]
+    async fn archive_replay_refuses_the_next_frame_over_a_session_global_never_executed() {
+        let (mut engine, _, _, _) = engine_with_session_based_at_seven(0x43);
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let stale = bootstrap_frame(filter.clone(), 9, vec![0x45; 32], vec![0x46; 32]);
+        engine.commit_shard_clock_head(&stale, 9).unwrap();
+        engine.set_materialized_frame(9);
+        engine
+            .clock_store
+            .delete_shard_clock_frame_range(&filter, 7, 8)
+            .unwrap();
+        let network = quil_crypto::poseidon::hash_bytes_to_32(&[0x77; 32]).unwrap();
+        let error = engine
+            .replay_archive_frame_with(uncertified_frame(10, &network), None, |_| Ok(true))
+            .await
+            .map_or_else(|error| error.to_string(), |_| "accepted".to_string());
+        assert!(
+            error.contains("archive replay frame 10: anchor does not link to predecessor"),
+            "replay_refusal: {error}"
+        );
+        let latest = engine
+            .clock_store
+            .get_latest_shard_clock_frame(&filter)
+            .unwrap();
+        assert_eq!(latest.header.map(|header| header.frame_number), Some(9));
+    }
+
     /// Frame 8 of QUIL_TOKEN over the fixtures' frame 7 (output 0x43...),
     /// without a certificate, its output the one its header produces: a
     /// sealed session's last frame. `timestamp` tells two such frames apart.
@@ -32320,6 +32419,56 @@ mod tests {
         assert!(file.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The frame pruners read a shard's journal genesis where a host start
+    /// of it writes it: under the same storage base, from the same
+    /// descriptor.
+    #[test]
+    fn a_legacy_journal_genesis_reads_what_its_start_recorded() {
+        use quil_cw_consensus::falcon_base::FalconPublicKey;
+        let pk = |b: u8| FalconPublicKey::from_bytes(&[b; 897]).unwrap();
+        let committee = vec![pk(0x01), pk(0x02), pk(0x03)];
+        let base = tempfile::tempdir().unwrap();
+        let filter = [0x5au8; 35];
+        let journal_dir = base
+            .path()
+            .join("cw-app-consensus")
+            .join(format!("app-{}", hex::encode(filter)));
+        assert_eq!(
+            legacy_journal_genesis(base.path(), &filter).unwrap(),
+            None,
+            "no descriptor"
+        );
+        prepare_app_cw_journal(
+            &journal_dir,
+            &committee,
+            &filter,
+            b"signer",
+            [7; 32],
+            120,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_journal_genesis(base.path(), &filter).unwrap(),
+            Some(120),
+            "the genesis its start recorded"
+        );
+        assert_eq!(
+            legacy_journal_genesis(base.path(), &[0x5b; 35]).unwrap(),
+            None,
+            "another shard's"
+        );
+        let descriptor = journal_dir.with_extension("cw-fp");
+        std::fs::write(&descriptor, [9u8; 32]).unwrap();
+        assert_eq!(
+            legacy_journal_genesis(base.path(), &filter).unwrap(),
+            None,
+            "the 32-byte committee hash records no genesis"
+        );
+        std::fs::write(&descriptor, [9u8; 20]).unwrap();
+        assert!(legacy_journal_genesis(base.path(), &filter).is_err());
     }
 
     /// Build an Application-mode ExecutionEngineManager backed by an

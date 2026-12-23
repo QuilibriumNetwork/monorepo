@@ -13,9 +13,12 @@
 //! the running session past its base, the engine raises the pin to what
 //! the session still reads ([`crate::app_handoff::executed_session_floor`]),
 //! so a long session holds no more than a short one. The pin goes when the
-//! engine drops or a later start or raise replaces it. On a worker store a shard
-//! without a pin keeps all its frames; on the master's a served shard
-//! keeps its window and an idle unserved one only its latest frame.
+//! engine drops or a later start or raise replaces it. A shard without a
+//! pin keeps, once idle, only its latest frame: on the master's store when
+//! no worker serves it, on a worker's own when none of its engines pins it,
+//! there also its frames from the genesis of the legacy journal the worker
+//! keeps for it, which a later start continuing that journal reads. A
+//! served shard keeps its window on either store.
 //!
 //! A pruner checks a deletion against the pins and writes it under the
 //! read side of [`deletion_barrier`]; [`pin`] takes the write side once its
@@ -207,7 +210,7 @@ mod tests {
     }
 
     /// A pin whose engine dropped its cursor without dropping the pin
-    /// counts as gone, so its shard keeps all its frames.
+    /// counts as gone: its shard is held as one no engine pins.
     #[test]
     fn a_pin_whose_cursor_has_gone_holds_nothing() {
         let core = 90_011;

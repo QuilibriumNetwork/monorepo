@@ -105,10 +105,12 @@ pub(crate) async fn start(
     // Before any thread writes to the store.
     mark_worker_store(&rocks_clock, core_id);
     // Its own shard chain: only frames its engine can no longer read go.
+    // Its engine journals under its own data dir (`data_dir` below).
     crate::clock_retention::spawn_worker_frame_pruner(
         &rocks_clock,
         core_id,
         config.p2p.network,
+        Some(db_path.clone()),
         format!("worker-{core_id}"),
     );
     // Same crypto setup as the master node — bulletproof is real;
