@@ -1294,26 +1294,35 @@ impl GlobalParentExecutor {
 
     /// Wait up to [`INGEST_SETTLE`] for the ingest of a finalized frame that
     /// is running, whoever runs it, or about to run: `Some(frame)` when its
-    /// application frames may still be missing afterwards. The ingest needs no
-    /// execution lease, so it ends while the caller holds one; the ingest
-    /// after it does not start before the frame in between publishes, which
-    /// needs the lease.
+    /// application frames may still be missing afterwards. A frame whose
+    /// ingest started counts until it completes or the frame publishes, also
+    /// when that call failed: a frame written canonically is not always noted
+    /// as finalized. Such a frame is not waited for once its ingest stopped
+    /// running: only a later call or its publication completes it. The ingest
+    /// needs no execution lease, so it ends while the caller holds one; the
+    /// ingest after it does not start before the frame in between publishes,
+    /// which needs the lease.
     fn settle_ingest(&self) -> Option<u64> {
         let marks = self.ingest.get()?;
-        let started = Instant::now();
+        let since = Instant::now();
         loop {
-            // `running` first: an ingest sets `done` before clearing it.
-            // Finalization runs a frame's ingest again on every attempt to
-            // publish it; once complete, that changes nothing.
+            // `started`, then `running`, then `done`: an ingest marks itself
+            // running before started, and sets `done` before clearing
+            // `running`. Finalization runs a frame's ingest again on every
+            // attempt to publish it; once complete, that changes nothing.
+            let started = marks.started();
             let running = marks.running();
             let ingested = marks.done();
             let published = self.source.last_materialized_frame();
-            let pending = self.finalized.load(Ordering::SeqCst).max(running);
-            if pending <= ingested.max(published) {
+            let finalized = self.finalized.load(Ordering::SeqCst);
+            let pending = finalized.max(running).max(started);
+            let settled = ingested.max(published);
+            if pending <= settled {
                 return None;
             }
             let blocked = ingested > published && running <= ingested;
-            if blocked || started.elapsed() >= INGEST_SETTLE {
+            let stopped = running == 0 && finalized <= settled;
+            if blocked || stopped || since.elapsed() >= INGEST_SETTLE {
                 return Some(pending);
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1323,8 +1332,9 @@ impl GlobalParentExecutor {
     /// What makes a private execution over the application state `captured`
     /// differ from the published one: `Some((finalized, why))` once ingest
     /// changed that state, or while a finalized frame's ingest that may change
-    /// it has not finished. A finalization whose ingest changes nothing leaves
-    /// the execution correct.
+    /// it has not finished, nor the frame published ([`Self::settle_ingest`]).
+    /// A finalization whose ingest changes nothing leaves the execution
+    /// correct.
     ///
     /// No change is missed: `captured` was taken from the fork itself, under
     /// the locks every application commit takes, and the live values are read

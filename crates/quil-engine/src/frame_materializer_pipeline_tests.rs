@@ -1520,6 +1520,9 @@ struct RewardedParent {
     pipeline: Arc<GlobalFinalizationPipeline>,
     /// The pipeline's ingest, which the catch-up worker runs itself.
     ingest: SequencedIngest,
+    /// What that ingest finds of frame 1's application frame: [`HELD`] at
+    /// first.
+    app_frame: Arc<std::sync::atomic::AtomicU8>,
     parent: GlobalFrame,
     global: Arc<quil_crypto::FalconSigner>,
     shard: quil_crypto::FalconSigner,
@@ -1599,10 +1602,21 @@ impl RewardedParent {
         certify(&mut parent, &rig.signer, 0);
         rig.put(&parent);
         let (pipeline, _) = pipeline(&rig, prover(&parent), max_queued);
+        let app_frame = Arc::new(std::sync::atomic::AtomicU8::new(HELD));
         let ingest = {
             let crdt = rig.source.hypergraph.clone();
+            let app_frame = app_frame.clone();
             let done = std::sync::atomic::AtomicBool::new(false);
             sequenced(move |_: &GlobalFrame| -> quil_types::error::Result<bool> {
+                match app_frame.load(Ordering::SeqCst) {
+                    MISSING => return Ok(false),
+                    REFUSED => {
+                        return Err(quil_types::error::QuilError::Store(
+                            "the store refused the write".into(),
+                        ))
+                    }
+                    _ => {}
+                }
                 if !done.swap(true, Ordering::SeqCst) {
                     ingest(&crdt)?;
                 }
@@ -1615,6 +1629,7 @@ impl RewardedParent {
             prover: hooked,
             pipeline,
             ingest,
+            app_frame,
             parent,
             global,
             shard,
@@ -2125,6 +2140,115 @@ fn a_vote_made_during_an_uncommitted_catch_up_ingest_is_retried() {
             "once ingested it votes"
         );
     }
+}
+
+/// What a [`RewardedParent`]'s ingest finds ([`RewardedParent::app_frame`]):
+/// the application frame is missing, the store refuses the ingest, or it is
+/// held and the ingest commits it.
+const MISSING: u8 = 0;
+const REFUSED: u8 = 1;
+const HELD: u8 = 2;
+
+/// Frame 1 was written canonically without a note that it is finalized (a
+/// candidate write failed, or a descendant implied it once the clock was
+/// ahead), and the catch-up worker's ingest of it found an application frame
+/// missing, or failed, committing nothing. A proposal or vote executed over
+/// the state before frame 1's application frames is stale until that ingest
+/// completes or frame 1 publishes: nothing it read changed, yet the published
+/// frame 1 differs from it.
+#[test]
+fn a_decision_waits_for_a_canonical_frame_whose_ingest_did_not_complete() {
+    for outcome in [MISSING, REFUSED] {
+        let rewarded = RewardedParent::new();
+        rewarded.app_frame.store(outcome, Ordering::SeqCst);
+        let published_root = declared_root(&rewarded.child(true));
+        let stale_child = rewarded.child(false);
+        let context = rewarded.rig.context(&rewarded.parent);
+        let seam = rewarded.rig.seam(&rewarded.parent);
+        rewarded.prover.while_proving({
+            let (ingest, parent) = (rewarded.ingest.clone(), rewarded.parent.clone());
+            move || {
+                let ingested = ingest(&parent);
+                assert!(!matches!(ingested, Ok(true)), "{ingested:?}");
+            }
+        });
+        if let Some(stale) = proposed(seam.propose_with_context(context)) {
+            panic!(
+                "STALE-UNMARKED-INGEST: outcome {outcome}: proposed on prover root {}, the published parent has {published_root}",
+                declared_root(&stale)
+            );
+        }
+        assert_eq!(rewarded.rig.executor.finalized_frame(), 0, "noted nowhere");
+        assert!(
+            vote_on(&seam, context, &stale_child).is_err(),
+            "STALE-UNMARKED-VOTE: outcome {outcome}: voted on the state before frame 1's ingest"
+        );
+
+        rewarded.app_frame.store(HELD, Ordering::SeqCst);
+        assert!(matches!((rewarded.ingest)(&rewarded.parent), Ok(true)));
+        let frame =
+            proposed(seam.propose_with_context(context)).expect("once ingested it proposes");
+        assert_eq!(declared_root(&frame), published_root);
+        assert_eq!(vote_on(&seam, context, &stale_child), Ok(false));
+    }
+}
+
+/// An ingest that did not complete and is no longer running cannot complete
+/// within the settle wait (2 s): only another call or the frame's publication
+/// ends it. A proposal or vote over the state before it is refused at once,
+/// not after that wait, which cost about 4 s of each 30 s view.
+#[test]
+fn a_decision_after_a_failed_ingest_is_refused_without_waiting() {
+    const WELL_UNDER_SETTLE: Duration = Duration::from_secs(1);
+    for outcome in [MISSING, REFUSED] {
+        let rewarded = RewardedParent::new();
+        rewarded.app_frame.store(outcome, Ordering::SeqCst);
+        let stale_child = rewarded.child(false);
+        let context = rewarded.rig.context(&rewarded.parent);
+        let seam = rewarded.rig.seam(&rewarded.parent);
+        rewarded.prover.while_proving({
+            let (ingest, parent) = (rewarded.ingest.clone(), rewarded.parent.clone());
+            move || {
+                let ingested = ingest(&parent);
+                assert!(!matches!(ingested, Ok(true)), "{ingested:?}");
+            }
+        });
+        let since = std::time::Instant::now();
+        assert!(proposed(seam.propose_with_context(context)).is_none());
+        let proposal = since.elapsed();
+        let since = std::time::Instant::now();
+        assert!(vote_on(&seam, context, &stale_child).is_err());
+        let vote = since.elapsed();
+        assert!(
+            proposal < WELL_UNDER_SETTLE && vote < WELL_UNDER_SETTLE,
+            "WAITED-ON-FAILED-INGEST: outcome {outcome}: proposal refused after {proposal:?}, vote after {vote:?}"
+        );
+    }
+}
+
+/// The mark of an ingest that did not complete ends once its frame publishes
+/// some other way (the legacy materializer executes it in place): it must not
+/// hold the proposals above that frame for ever.
+#[test]
+fn a_published_frame_ends_the_wait_for_its_incomplete_ingest() {
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let hooked = Arc::new(HookedProver::default());
+    let fixture = Fixture::new(Some(signer.public_key()));
+    let rig = Rig::over_with_prover(signer, fixture, None, None, hooked.clone());
+    let frames = three_frames(&rig);
+    let ingest = sequenced(|_: &GlobalFrame| Ok(false));
+    let (pipeline, _) = pipeline(&rig, prover(&frames[0]), 8);
+    let _pipeline = pipeline.with_sequenced_ingest(ingest.clone());
+    assert!(matches!(ingest(&frames[0]), Ok(false)));
+    save(rig.clock.as_ref(), &frames[0]);
+    rig.source.materialize(&frames[0]).unwrap();
+    assert!(
+        rig.seam(&frames[1])
+            .propose_with_context(rig.context(&frames[1]))
+            .is_some(),
+        "HELD-AFTER-PUBLICATION: frame 1 published without its ingest"
+    );
+    assert_eq!(hooked.proofs(), 1, "at the first attempt");
 }
 
 /// The catch-up worker runs before GLOBAL consensus starts, and one ingest can
