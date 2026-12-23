@@ -2959,12 +2959,15 @@ impl RankBuffer {
         )
     }
 
-    /// The carried records that rank as verified: each holds only accepted
-    /// proofs ([`CollectedMessage::proofs`]) and none that another such
-    /// record holds. Proofs are public once sent, so one proven operation
-    /// makes any number of distinct bundles for free; the bundle of the
-    /// fewest operations has each proof, the oldest of those.
-    fn carried_verified(&self) -> HashSet<[u8; 32]> {
+    /// The carried records that rank as verified, each with whether every
+    /// proof it holds is its own. A record ranks by holding only accepted
+    /// proofs ([`CollectedMessage::proofs`]), at least one of them in no
+    /// record ranked before it: those of the fewest operations come first,
+    /// the oldest of those. Proofs are public once sent, so one proven
+    /// operation makes any number of distinct bundles for free; with a new
+    /// proof in each ranked record, they rank no more records than there are
+    /// proofs.
+    fn carried_verified(&self) -> HashMap<[u8; 32], bool> {
         let mut proven: Vec<&CollectedMessage> = self
             .messages
             .values()
@@ -2974,14 +2977,11 @@ impl RankBuffer {
         let mut used: HashSet<[u8; 32]> = HashSet::new();
         proven
             .into_iter()
-            .filter(|m| {
-                let first = m.proofs.iter().all(|proof| !used.contains(proof));
-                if first {
-                    used.extend(&m.proofs);
-                }
-                first
+            .filter_map(|m| {
+                let own = m.proofs.iter().filter(|p| !used.contains(*p)).count();
+                used.extend(&m.proofs);
+                (own > 0).then_some((m.hash, own == m.proofs.len()))
             })
-            .map(|m| m.hash)
             .collect()
     }
 
@@ -2990,7 +2990,10 @@ impl RankBuffer {
     /// relay past the rank's carried total ([`CARRIED_MESSAGES_PER_RANK`]):
     /// the unverified before the verified ([`Self::carried_verified`]), or
     /// junk anyone writes took out a shield only this shard can propose, and
-    /// among each the oldest first, by when the collector first took them
+    /// of the verified, those that replay a proof before those whose every
+    /// proof is their own, or a chain of replays that adds one proof a
+    /// bundle, its bytes growing with each, took it out. Among each the
+    /// oldest leave first, by when the collector first took them
     /// ([`CollectedMessage::admitted`]).
     fn evict_carried_over(&mut self) -> CarriedEvicted {
         let over_share = |held: &(usize, usize)| {
@@ -3016,7 +3019,8 @@ impl RankBuffer {
         let mut rest = Vec::new();
         let mut carried: Vec<&CollectedMessage> =
             self.messages.values().filter(|m| m.carried).collect();
-        carried.sort_unstable_by_key(|m| (verified.contains(&m.hash), m.admitted));
+        // `None`, the unverified, sorts first.
+        carried.sort_unstable_by_key(|m| (verified.get(&m.hash).copied(), m.admitted));
         for message in carried {
             let Some(relay) = message.rank_sender else {
                 continue;
@@ -3051,7 +3055,7 @@ impl RankBuffer {
         };
         for message in evict.iter().filter_map(|hash| self.take(hash)) {
             evicted.bytes += message.data.len();
-            if verified.contains(&message.hash) {
+            if verified.contains_key(&message.hash) {
                 evicted.verified += 1;
                 if evicted.bundles.len() < CARRIED_EVICT_NAMED {
                     use sha3::{Digest, Sha3_256};

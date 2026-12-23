@@ -952,17 +952,23 @@ impl ExecutionEngineManager {
         }
     }
 
-    /// The digest of each confidential operation of a canonical bundle when a
-    /// worker accepted the proof of every one on this node; empty otherwise,
-    /// also when one carries no worker proof. Unlike
-    /// [`Self::verified_to_execute`], a bundle earns this only by proofs,
-    /// which cost their maker, and the digests tell bundles that replay one
-    /// proof apart from bundles with a proof each.
+    /// The digest of each operation of a canonical bundle when every request
+    /// slot holds a confidential operation whose proof a worker accepted on
+    /// this node; empty otherwise, also for another request, which can get
+    /// the whole bundle refused, an empty slot, or an operation without a
+    /// worker proof. Unlike [`Self::verified_to_execute`], a bundle earns
+    /// this only by proofs, which cost their maker, and the digests tell
+    /// bundles that replay one proof apart from bundles with a proof each.
     pub fn accepted_proofs(&self, address: &[u8], bundle_bytes: &[u8]) -> Vec<[u8; 32]> {
         #[cfg(feature = "native-proof")]
         {
+            use crate::message_envelope::CanonicalMessageBundle;
             use sha3::{Digest, Sha3_256};
             self.bundle_operations(address, bundle_bytes)
+                .filter(|(_, operations)| {
+                    CanonicalMessageBundle::from_canonical_bytes(bundle_bytes)
+                        .is_ok_and(|bundle| bundle.requests.len() == operations.len())
+                })
                 .filter(|(policy, operations)| {
                     operations
                         .iter()
