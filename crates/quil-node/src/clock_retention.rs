@@ -3318,6 +3318,55 @@ mod unserved_tests {
         )
     }
 
+    /// A shard whose committed GLOBAL frame cannot be read keeps its frames,
+    /// and both pruners' passes read that as a shard without one. Each pruner
+    /// logs one warning naming the shard, however many passes it runs.
+    #[tokio::test]
+    async fn an_unreadable_committed_frame_is_logged_by_each_pruner() {
+        use quil_execution::global_intrinsic::handoff;
+        let left = left_on_ended_session();
+        let state = quil_execution::hypergraph_state::HypergraphState::new(left.global.clone());
+        let next = handoff::CommittedView::capture(&left.global)
+            .unwrap()
+            .frame()
+            + 1;
+        let id = left.head.id().unwrap();
+        handoff::write_session_tip_bytes(&state, next, &id, &[0xff; 3]).unwrap();
+        state.commit().unwrap();
+        state.abort();
+        let cursor = quil_store::encoding::global_materialized_cursor_key();
+        left.global
+            .commit_with_global_cursor(next, &cursor)
+            .unwrap();
+        let filters = [left.filter.clone()];
+        let held = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let _pin =
+            quil_engine::frame_retention::pin(91_381, &[33; 32], 0, &held, Some(&left.global));
+        let pin = quil_engine::frame_retention::pinned(91_381).remove(0);
+        for pruner in ["worker", "master"] {
+            let logs = crate::util::log_capture::Capture::default();
+            let _installed = logs.install();
+            let (worker, master) = (pin_tips(), committed_tips(Arc::downgrade(&left.global)));
+            for _ in 0..3 {
+                let tips = match pruner {
+                    "worker" => worker(&pin, &filters).map(|tips| tips.len()),
+                    _ => master(&filters).map(|tips| tips.len()),
+                };
+                assert_eq!(tips, Some(0), "{pruner}: the shard has no known frame");
+            }
+            let lines = logs.lines_with("committed GLOBAL tips of shards unreadable");
+            assert_eq!(
+                lines.len(),
+                1,
+                "pruner_tip_read_failure_lines: {pruner} {lines:?}"
+            );
+            assert!(
+                lines[0].contains(&hex::encode(&left.filter)),
+                "{pruner} {lines:?}"
+            );
+        }
+    }
+
     /// Takes the left shard up again: the worker's shard engine starts over
     /// its stores, then replays the running session's frame after its
     /// cursor.

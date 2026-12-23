@@ -5358,6 +5358,43 @@ mod tests {
         (db, global)
     }
 
+    /// GLOBAL state whose committed view cannot be read left binding without
+    /// the shards' committed frames at debug only. It is one warning, however
+    /// often it is read.
+    #[test]
+    fn an_unreadable_committed_view_is_logged_once() {
+        use quil_types::crypto::Signer as _;
+        use quil_types::store::KvDb as _;
+        let filter = vec![3u8; 32];
+        let member = quil_crypto::FalconSigner::generate().public_key().to_vec();
+        let (db, global) = global_with_session(filter.clone(), 7, vec![member]);
+        let allocator = WorkerAllocator::new(
+            Arc::new(MockWorkerManager::new()),
+            Arc::new(TestProverRegistry::new()),
+            vec![0xAA; 32],
+        );
+        allocator.set_session_authority(global);
+        let filters = [filter.clone()];
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        assert_eq!(allocator.committed_tips(&filters).get(&filter), Some(&7));
+
+        let batch = db.new_batch(false).unwrap();
+        let cursor = quil_store::encoding::global_materialized_cursor_key();
+        batch.set(&cursor, &[0; 7]).unwrap();
+        batch.commit().unwrap();
+        for _ in 0..3 {
+            assert!(allocator.committed_tips(&filters).is_empty());
+        }
+        let lines = logs.lines_with("committed GLOBAL tips of shards unreadable");
+        assert_eq!(
+            lines.len(),
+            1,
+            "allocator_tip_read_failure_lines: {lines:?}"
+        );
+        assert!(lines[0].contains("worker allocator"), "{lines:?}");
+    }
+
     /// A departing seat's install that would otherwise be skipped still
     /// runs while the seat's committee session retains this node's worker:
     /// a session counting this prover is not closed, and its seal needs its

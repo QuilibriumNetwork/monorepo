@@ -6047,6 +6047,40 @@ pub(crate) mod tests {
         assert!(ingest.missing_tips.is_empty());
     }
 
+    /// A shard whose committed GLOBAL tip cannot be read was left out of the
+    /// scan without a line, so the archive never asked for its missing
+    /// frames. It is one warning naming the shard, however often it scans.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreadable_committed_tip_is_logged_once() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        registry.set_summaries(vec![quil_types::consensus::ProverShardSummary {
+            filter: filter.clone(),
+            status_counts: HashMap::new(),
+            total_size: 1,
+        }]);
+        let global = sealed_global(&filter, 3, [5; 32]);
+        crate::test_support::write_session_tip(&global, &filter, None);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let (tx, mut asked) = tokio::sync::mpsc::channel(8);
+        let mut ingest = fixture_with_registry(global, Some(clock), registry)
+            .with_gap_fetch(tx)
+            .sequenced();
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        for _ in 0..3 {
+            ingest.last_tip_scan = None;
+            ingest.request_committed_tips();
+        }
+        assert!(asked.try_recv().is_err(), "nothing known to ask for");
+        let lines = logs.lines_with("committed GLOBAL tips of shards unreadable");
+        assert_eq!(lines.len(), 1, "archive_tip_read_failure_lines: {lines:?}");
+        assert!(
+            lines[0].contains("archive ingest") && lines[0].contains(&hex::encode(&filter)),
+            "{lines:?}"
+        );
+    }
+
     /// GLOBAL commits frames above an archive's cursor through a seal's
     /// drain, without sequencing them here. One this archive missed was never
     /// asked for, neither when the committed tip was compared with what it
