@@ -87,6 +87,10 @@ struct Degraded {
     /// Seconds the node's judgement could not be read in this pause,
     /// counting the outage that started it, and the latest read error.
     unread: Option<(u64, String)>,
+    /// The latest read succeeded after a failed one of this pause.
+    answered: bool,
+    /// A read succeeded between two failed ones of this pause.
+    answered_between: bool,
 }
 
 /// The run's pause, from the node's GLOBAL judgement read before each step.
@@ -100,20 +104,43 @@ pub(crate) struct Health {
     /// Since when the node's judgement could not be read, and why it could
     /// not at the latest read.
     unread: Option<(u64, String)>,
-    /// When the latest read was made.
-    read_at: Option<u64>,
+    /// When the latest read ended.
+    read_end: Option<u64>,
+    /// The latest read failed and no proof has run since: the time until
+    /// the next failed read counts whole as unreadable.
+    gap_unread: bool,
 }
 
 impl Health {
-    /// Record the node's judgement read at `now` (seconds on any monotonic
-    /// clock), or why it could not be read.
+    /// [`observe_read`](Self::observe_read) for a read that took no time.
+    #[cfg(test)]
     pub(crate) fn observe(&mut self, now: u64, read: Result<GlobalRead, String>) -> Option<Change> {
-        // A failed read counts the time since the previous read as
-        // unreadable, up to one poll: a longer gap (a proof) is unknown.
-        let step = self
-            .read_at
-            .replace(now)
-            .map_or(0, |at| now.saturating_sub(at).min(POLL_SECS));
+        self.observe_read(now, now, read)
+    }
+
+    /// Record the node's judgement, or why it could not be read, from a
+    /// read made at `now` that ended at `end` (seconds on any monotonic
+    /// clock).
+    fn observe_read(
+        &mut self,
+        now: u64,
+        end: u64,
+        read: Result<GlobalRead, String>,
+    ) -> Option<Change> {
+        // A failed read counts its own time as unreadable, and the time
+        // since the previous read: whole after a failed one, up to one poll
+        // where that time is unknown (after an answer or a proof).
+        let gap = self
+            .read_end
+            .replace(end)
+            .map_or(0, |at| now.saturating_sub(at));
+        let gap = if self.gap_unread {
+            gap
+        } else {
+            gap.min(POLL_SECS)
+        };
+        self.gap_unread = read.is_err();
+        let step = gap + end.saturating_sub(now);
         let failed = read.as_ref().err().cloned();
         // `Some(reason)`: degraded; `None`: healthy; unknown below the
         // unread time.
@@ -144,13 +171,18 @@ impl Health {
                 unread: self
                     .unread
                     .as_ref()
-                    .map(|(since, why)| (now - since, why.clone())),
+                    .map(|(since, why)| (end - since, why.clone())),
+                answered: false,
+                answered_between: false,
             });
             return Some(Change::Paused(reason));
         };
         if let Some(why) = failed {
             let secs = degraded.unread.as_ref().map_or(0, |(secs, _)| *secs);
             degraded.unread = Some((secs + step, why));
+            degraded.answered_between |= degraded.answered;
+        } else {
+            degraded.answered = degraded.unread.is_some();
         }
         // Recovery counts only time the node reports GLOBAL healthy.
         let now_reason = match &state {
@@ -187,6 +219,12 @@ impl Health {
         None
     }
 
+    /// A proof ran since the latest read: whether the node could be read
+    /// meanwhile is unknown.
+    fn proof_ran(&mut self) {
+        self.gap_unread = false;
+    }
+
     /// What started the run's pause, if it is paused.
     pub(crate) fn degraded(&self) -> Option<&str> {
         self.degraded.as_ref().map(|d| d.reason.as_str())
@@ -212,7 +250,7 @@ impl Health {
         let outage = self.unread_for(now);
         let paused = self.degraded.as_ref().and_then(|d| {
             let (secs, why) = d.unread.as_ref()?;
-            Some((*secs, why.as_str(), now - d.since))
+            Some((*secs, why.as_str(), (now - d.since, d.answered_between)))
         });
         let (secs, why, over) = match (outage, paused) {
             (Some((secs, why)), Some((total, ..))) if secs >= total => (secs, why, None),
@@ -220,8 +258,13 @@ impl Health {
             (Some((secs, why)), None) => (secs, why, None),
             (None, None) => return None,
         };
-        let over = over.map_or(String::new(), |pause| {
-            format!(" in all over a {pause} s pause, answering only between failures")
+        let over = over.map_or(String::new(), |(pause, answered_between)| {
+            let answers = if answered_between {
+                ", answering only between failures"
+            } else {
+                ""
+            };
+            format!(" in all over a {pause} s pause{answers}")
         });
         (secs >= UNREAD_GIVE_UP_SECS).then(|| {
             format!(
@@ -520,7 +563,7 @@ fn stopped<I: ShieldIo>(io: &mut I, submitted: usize, total: usize) -> anyhow::R
 async fn sample<I: ShieldIo>(io: &mut I, health: &mut Health, index: usize, total: usize) {
     let now = io.now();
     let read = io.global().await.map_err(|e| format!("{e:#}"));
-    let change = health.observe(now, read);
+    let change = health.observe_read(now, io.now(), read);
     match change {
         None => {}
         Some(Change::Paused(reason)) => io.event(&ShieldEvent::Paused {
@@ -637,7 +680,9 @@ pub(crate) async fn run<I: ShieldIo>(
             left.push((index, shard, None));
             continue;
         }
-        let Some(proof) = io.prove(index).await? else {
+        let proof = io.prove(index).await?;
+        health.proof_ran();
+        let Some(proof) = proof else {
             continue;
         };
         // Gate: GLOBAL healthy and the spacing since the last submission
