@@ -1308,6 +1308,239 @@ mod tests {
         assert_bodies(&s, 33, 40, 40);
     }
 
+    /// A GLOBAL request body's bytes on a regular node, about.
+    const REAL_BODY: usize = 13 << 10;
+
+    /// Bytes of live values that garbage collection moved to new blob files
+    /// in this process's master stores.
+    fn moved_blob_bytes() -> u64 {
+        crate::write_stats::StoreClass::Master
+            .options()
+            .get_ticker_count(rocksdb::statistics::Ticker::BlobDbGcBytesRelocated)
+    }
+
+    fn int(s: &RocksClockStore, name: &str) -> u64 {
+        s.db.property_int_value(name).unwrap().unwrap_or(0)
+    }
+
+    /// Return once RocksDB has no background work left.
+    fn settle(s: &RocksClockStore) {
+        while [
+            "rocksdb.num-running-compactions",
+            "rocksdb.num-running-flushes",
+            "rocksdb.compaction-pending",
+            "rocksdb.mem-table-flush-pending",
+        ]
+        .iter()
+        .any(|name| int(s, name) > 0)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Four frames above `head`, two bodies each, in a blob file of their
+    /// own; the new head.
+    fn write_four(s: &RocksClockStore, head: u64) -> u64 {
+        for n in head + 1..=head + 4 {
+            s.put_global_frame(&frame_with_bodies(n, 2, REAL_BODY), None)
+                .unwrap();
+        }
+        s.db.flush().unwrap();
+        head + 4
+    }
+
+    /// Frames of bodies the steady passes keep: twenty blob files, the
+    /// boundary in the middle of one.
+    const STEADY_KEEP: u64 = 77;
+
+    /// Twenty passes from `head`, each after four new frames and freeing
+    /// four: they move at most a tenth of what they free, and leave blob
+    /// files of `most` bytes at most, and a fiftieth for records' headers.
+    fn assert_steady_passes_move_little(s: &RocksClockStore, mut head: u64, most: u64) {
+        const PASSES: u64 = 20;
+        let four_frames = 4 * 2 * REAL_BODY as u64;
+        settle(s);
+        let before = moved_blob_bytes();
+        let mut largest = 0;
+        // The bytes moved so far and the dead ones left, after each pass.
+        let mut trail = Vec::new();
+        for _ in 0..PASSES {
+            head = write_four(s, head);
+            let pass = s
+                .prune_global_frame_requests_reclaiming_at(STEADY_KEEP, 1)
+                .unwrap();
+            assert!(pass.compacted && pass.frames == 4, "{pass:?}");
+            settle(s);
+            largest = largest.max(int(s, "rocksdb.live-blob-file-size"));
+            let dead = int(s, "rocksdb.live-blob-file-garbage-size");
+            trail.push((moved_blob_bytes() - before, dead));
+        }
+        let moved = moved_blob_bytes() - before;
+        let freed = PASSES * four_frames;
+        eprintln!("KIT-REACH steady moved={moved} freed={freed}");
+        assert!(
+            moved <= freed / 10,
+            "LIVE-BODIES-MOVED: {moved} bytes of live values moved to free {freed}: {trail:?}"
+        );
+        assert!(
+            largest <= most + most / 50,
+            "DEAD-BLOBS-KEPT: {largest} blob bytes after a pass, {most} expected at most"
+        );
+        for n in head - STEADY_KEEP..=head {
+            assert_eq!(
+                s.get_global_frame(n).unwrap(),
+                frame_with_bodies(n, 2, REAL_BODY),
+                "frame {n} reads whole"
+            );
+        }
+    }
+
+    /// At a steady retention the blob files of dead bodies go whole: the
+    /// passes do not move the live bodies whose keys share a table file with
+    /// the dead ones'.
+    #[test]
+    fn steady_request_prunes_do_not_move_the_live_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = master_store(dir.path(), 0);
+        let mut head = 0;
+        while head < STEADY_KEEP + 7 {
+            head = write_four(&s, head);
+        }
+        s.prune_global_frame_requests_reclaiming_at(STEADY_KEEP, 1)
+            .unwrap();
+        // The kept bodies, and the dead ones of the file at the boundary.
+        let most = ((STEADY_KEEP + 1).div_ceil(4) + 1) * 4 * 2 * REAL_BODY as u64;
+        assert_steady_passes_move_little(&s, head, most);
+    }
+
+    /// A collection of mixed blob files ends with the garbage it was for:
+    /// the steady passes after it move no live bodies either.
+    #[test]
+    fn a_collection_of_mixed_blob_files_ends_with_their_garbage() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = master_store(dir.path(), 0);
+        // Table files apart, or one that starts from the oldest blob file
+        // holds the keys of them all, and RocksDB does not start.
+        let table_bytes = |bytes: &str| {
+            s.db.set_options(&[("target_file_size_base", bytes)])
+                .unwrap()
+        };
+        table_bytes("65536");
+        for n in 0..64u8 {
+            s.db.put([0x30, n], noise(n as u64, 7 << 10)).unwrap();
+        }
+        let kept = |n: u64| [&[0x50u8][..], &n.to_be_bytes()].concat();
+        let mut head = 0;
+        while head < 40 {
+            s.db.put(kept(head), noise(head, REAL_BODY)).unwrap();
+            head = write_four(&s, head);
+        }
+        let before = moved_blob_bytes();
+        let pass = s.prune_global_frame_requests_reclaiming_at(7, 1).unwrap();
+        assert!(pass.compacted, "{pass:?}");
+        settle(&s);
+        assert!(
+            moved_blob_bytes() > before,
+            "the control: a collection moved the values beside the dead bodies"
+        );
+        table_bytes("67108864");
+        // The next pass finds them gone; the store then grows without one.
+        head = write_four(&s, head);
+        let pass = s.prune_global_frame_requests_reclaiming_at(10, 1).unwrap();
+        assert!(pass.compacted && pass.frames == 1, "{pass:?}");
+        while head < pass.retained_from.unwrap() + STEADY_KEEP {
+            head = write_four(&s, head);
+        }
+        for _ in 0..4 {
+            head = write_four(&s, head);
+            s.prune_global_frame_requests_reclaiming_at(STEADY_KEEP, 1)
+                .unwrap();
+            settle(&s);
+        }
+        // Bodies moved beside the ten values die there: dead values under a
+        // quarter of the blob bytes stay.
+        let live = ((STEADY_KEEP + 1) * 2 + 10) * REAL_BODY as u64;
+        assert_steady_passes_move_little(&s, head, live * 4 / 3);
+        for n in (0..40).step_by(4) {
+            let value = s.db.get(kept(n)).unwrap();
+            assert_eq!(value, Some(noise(n, REAL_BODY)), "value {n}");
+        }
+    }
+
+    /// The key of value `n`, in a blob file older than any body's.
+    fn old_key(n: u64) -> Vec<u8> {
+        [&[0x60u8][..], &n.to_be_bytes()].concat()
+    }
+
+    /// The key of value `n`, in a blob file it shares with bodies.
+    fn kept_key(n: u64) -> Vec<u8> {
+        [&[0x50u8][..], &n.to_be_bytes()].concat()
+    }
+
+    /// A master store of forty frames of bodies, each blob file with a live
+    /// value beside them, behind an older one of live values alone.
+    fn store_mixed_behind_a_live_file(dir: &std::path::Path) -> RocksClockStore {
+        let s = master_store(dir, 0);
+        // Table files of 64 KiB and 448 KiB of small values between the
+        // kinds of keys, so that no table file holds two kinds.
+        s.db.set_options(&[("target_file_size_base", "65536")])
+            .unwrap();
+        for n in 0..64u8 {
+            s.db.put([0x30, n], noise(n as u64, 7 << 10)).unwrap();
+            s.db.put([0x55, n], noise(n as u64, 7 << 10)).unwrap();
+        }
+        for n in 0..8 {
+            s.db.put(old_key(n), noise(n, REAL_BODY)).unwrap();
+        }
+        s.db.flush().unwrap();
+        // The only blob file, so no cutoff below 1.0 moves its values.
+        let mut options = rocksdb::CompactOptions::default();
+        options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+        s.db.compact_range_opt::<&[u8], &[u8]>(None, None, &options)
+            .unwrap();
+        let mut head = 0;
+        while head < 40 {
+            s.db.put(kept_key(head), noise(head, REAL_BODY)).unwrap();
+            head = write_four(&s, head);
+        }
+        s
+    }
+
+    /// Mixed blob files behind an older one that is all live are freed too,
+    /// though RocksDB, which judges the oldest first, never starts on them.
+    #[test]
+    fn a_request_prune_frees_mixed_blob_files_behind_a_live_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store_mixed_behind_a_live_file(dir.path());
+        let mut head = 40;
+        let dead_share = |s: &RocksClockStore| {
+            let garbage = int(s, "rocksdb.live-blob-file-garbage-size");
+            garbage as f64 / int(s, "rocksdb.live-blob-file-size") as f64
+        };
+        let mut shares = Vec::new();
+        for _ in 0..3 {
+            s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+            settle(&s);
+            shares.push(dead_share(&s));
+            head = write_four(&s, head);
+        }
+        eprintln!("KIT-REACH behind-live shares={shares:?}");
+        assert!(
+            shares[0] >= 0.25,
+            "the control: RocksDB alone leaves the dead values: {shares:?}"
+        );
+        assert!(
+            shares[2] < 0.25,
+            "MIXED-BEHIND-LIVE-KEPT: the dead share of the blob bytes after each pass: {shares:?}"
+        );
+        for n in 0..8 {
+            assert_eq!(s.db.get(old_key(n)).unwrap(), Some(noise(n, REAL_BODY)));
+        }
+        for n in (0..40).step_by(4) {
+            assert_eq!(s.db.get(kept_key(n)).unwrap(), Some(noise(n, REAL_BODY)));
+        }
+    }
+
     /// Below the threshold a master's pass reports the dead bodies and
     /// leaves them, and the next counts them again beside its own.
     #[test]
