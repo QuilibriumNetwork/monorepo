@@ -5,11 +5,13 @@ use super::*;
 use crate::frame_validator::GlobalFrameVerifier;
 use crate::global_finalization::IngestMarks;
 use crate::leader_provider::GlobalLeaderProvider;
+use crate::message_collector::rides_last;
 use quil_consensus::leader_provider::LeaderProvider;
 use quil_cw_consensus::adapters::{digest_from_identity, BlockStore, Digest, ProposalContext};
 use quil_hypergraph::trial_limit::{TrialBudget, TrialClock, TrialLimit, TrialMessage, TrialStop};
 use quil_hypergraph::ApplicationState;
 use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Largest encoded GLOBAL frame a member proposes or accepts (the default
@@ -247,6 +249,15 @@ impl WriteExcess {
                 self.costs[at].stop,
                 Some(TrialStop::Writes | TrialStop::Time)
             )
+        })
+    }
+
+    /// The messages that found no room in the turn, once executed for some of
+    /// it: what each cost is the least it costs.
+    fn ran_out_of_room(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.costs.len()).filter(|&at| {
+            let cost = &self.costs[at];
+            cost.stop == Some(TrialStop::Turn) && (cost.writes > 0 || !cost.time.is_zero())
         })
     }
 
@@ -783,6 +794,11 @@ impl PreparedGlobalParent {
                     );
                 }
             }
+            for at in excess.ran_out_of_room() {
+                if rides_last(frame.requests[at].requests.len()) {
+                    leader.note_least_cost(&messages[at], excess.costs[at]);
+                }
+            }
             let heaviest = excess.heaviest().map(|at| &messages[at]);
             let budget = self.limits.branch.execution.state.overlay;
             tracing::warn!(
@@ -815,6 +831,24 @@ impl PreparedGlobalParent {
         Ok(state)
     }
 
+    /// The messages of `frame` that ride last, by position, and the least
+    /// this node's earlier trials know each to cost.
+    fn riding_last(&self, frame: &GlobalFrame) -> HashMap<usize, TrialMessage> {
+        let (Some(leader), Some(header)) = (&self.leader, &frame.header) else {
+            return HashMap::new();
+        };
+        frame
+            .requests
+            .iter()
+            .enumerate()
+            .filter(|(_, bundle)| rides_last(bundle.requests.len()))
+            .map(|(at, bundle)| {
+                let raw = canonical_request(bundle, header.frame_number);
+                (at, leader.least_cost(&raw))
+            })
+            .collect()
+    }
+
     /// How far `frame`, proved on this parent, exceeds one frame's write
     /// budget, executed in a child of this branch with cached verdicts only:
     /// this runs under the lease. It counts as fitting when the trial could
@@ -827,11 +861,14 @@ impl PreparedGlobalParent {
         let budget = self.limits.branch.execution.state.overlay;
         let before = self.branch.storage_usage();
         let mut trial = self.branch.capture_child(self.limits.ancestry_branch());
-        let limit = Arc::new(TrialLimit::new(
-            self.limits
-                .trial_budget(self.turn, self.trim_halvings.load(Ordering::Relaxed)),
-            self.trial_clock.clone(),
-        ));
+        let limit = Arc::new(
+            TrialLimit::new(
+                self.limits
+                    .trial_budget(self.turn, self.trim_halvings.load(Ordering::Relaxed)),
+                self.trial_clock.clone(),
+            )
+            .riding_last(self.riding_last(frame)),
+        );
         if let Ok(trial) = &trial {
             trial
                 .execution()

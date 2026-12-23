@@ -924,10 +924,30 @@ impl GlobalLeaderProvider {
     /// Leave `raw` out of this node's later proposals while it is pending
     /// ([`MessageCollector::set_aside`]).
     pub(crate) fn set_aside(&self, raw: &[u8]) {
+        self.pending().set_aside(raw);
+    }
+
+    /// Remember what a trial learned `raw` to cost, while it is pending
+    /// ([`MessageCollector::note_least_cost`]).
+    pub(crate) fn note_least_cost(
+        &self,
+        raw: &[u8],
+        cost: quil_hypergraph::trial_limit::TrialMessage,
+    ) {
+        self.pending().note_least_cost(raw, cost);
+    }
+
+    /// The least `raw` is known to cost ([`Self::note_least_cost`]).
+    pub(crate) fn least_cost(&self, raw: &[u8]) -> quil_hypergraph::trial_limit::TrialMessage {
+        self.pending().least_cost(raw)
+    }
+
+    /// The collector that holds the pending messages: the public mempool, or
+    /// this leader's own without one.
+    fn pending(&self) -> &MessageCollector {
         self.mempool
             .as_ref()
             .map_or(&self.message_collector, |(mempool, _)| mempool)
-            .set_aside(raw);
     }
 
     /// `messages`, in order, while the block carrying them reaches every

@@ -13,6 +13,7 @@ use sha3::{Digest, Sha3_256};
 
 use crate::proposal_pool::Intake;
 use quil_execution::manager::ShieldClaim;
+use quil_hypergraph::trial_limit::TrialMessage;
 use quil_types::execution::{SeatPartChange, SeatPartKind};
 
 #[cfg(test)]
@@ -79,6 +80,9 @@ pub(crate) const RETENTION_WINDOW: u64 = 10;
 /// ([`MessageCollector::set_aside`]), 32 bytes each. Past it the oldest is
 /// tried again.
 const SET_ASIDE_HELD: usize = 1024;
+
+/// Keys of messages and the least each is known to cost, oldest first.
+type LeastCosts = VecDeque<([u8; 32], TrialMessage)>;
 
 /// The one shard frame a message carries.
 #[derive(Clone)]
@@ -3641,9 +3645,15 @@ struct Copied<'a> {
 /// a fee claim and its operation); eight times that leaves room for others'.
 const LARGE_BUNDLE_REQUESTS: usize = 16;
 
-/// Whether `m` carries more than [`LARGE_BUNDLE_REQUESTS`].
+/// Whether a bundle of `requests` rides a GLOBAL proposal after every other
+/// message ([`LARGE_BUNDLE_REQUESTS`]).
+pub(crate) fn rides_last(requests: usize) -> bool {
+    requests > LARGE_BUNDLE_REQUESTS
+}
+
+/// Whether `m` is a bundle that [`rides_last`].
 fn large_bundle(m: &CollectedMessage) -> bool {
-    crate::frame_bound::global_message_requests(&m.data) > LARGE_BUNDLE_REQUESTS
+    rides_last(crate::frame_bound::global_message_requests(&m.data))
 }
 
 /// The bundles and requests `candidates` add to a GLOBAL block.
@@ -4084,6 +4094,9 @@ pub struct MessageCollector {
     /// The GLOBAL proof lane ([`Self::set_proof_lane`]): messages pending
     /// there or held accepted stay past the retention window.
     proof_lane: std::sync::OnceLock<std::sync::Arc<crate::global_proof_lane::GlobalProofLane>>,
+    /// What this node's trials learned of held messages that ride last, at
+    /// most [`SET_ASIDE_HELD`] ([`Self::note_least_cost`]).
+    least_costs: std::sync::Mutex<LeastCosts>,
     /// Admission check of shard frames. With one installed, a shard frame is
     /// held only once verified, and a verified frame supersedes its shard's
     /// lower frames: a stall then holds one proof per shard instead of every
@@ -5276,6 +5289,7 @@ impl MessageCollector {
             finalized_ranks: std::sync::Mutex::new(VecDeque::new()),
             set_aside: Default::default(),
             proof_lane: std::sync::OnceLock::new(),
+            least_costs: Default::default(),
             shard_frame_verifier: RwLock::new(None),
             verifications: std::sync::atomic::AtomicUsize::new(0),
             verified_tips: std::sync::Mutex::new(HashMap::new()),
@@ -6674,11 +6688,47 @@ impl MessageCollector {
         self.set_aside.lock().unwrap().len()
     }
 
+    /// Remember that `raw`, which found no room in a trial of this node's
+    /// proposal, costs at least `cost`, for its later trials
+    /// ([`quil_hypergraph::trial_limit::TrialLimit::riding_last`]).
+    pub(crate) fn note_least_cost(&self, raw: &[u8], cost: TrialMessage) {
+        let key = message_key(raw);
+        let mut known = self.least_costs.lock().unwrap();
+        if let Some((_, least)) = known.iter_mut().find(|(held, _)| *held == key) {
+            least.time = least.time.max(cost.time);
+            least.writes = least.writes.max(cost.writes);
+            least.bytes = least.bytes.max(cost.bytes);
+            return;
+        }
+        if known.len() >= SET_ASIDE_HELD {
+            known.pop_front();
+        }
+        known.push_back((key, cost));
+    }
+
+    /// The least `raw` is known to cost ([`Self::note_least_cost`]).
+    pub(crate) fn least_cost(&self, raw: &[u8]) -> TrialMessage {
+        let known = self.least_costs.lock().unwrap();
+        if known.is_empty() {
+            return TrialMessage::default();
+        }
+        let key = message_key(raw);
+        known
+            .iter()
+            .find(|(held, _)| *held == key)
+            .map_or_else(TrialMessage::default, |(_, least)| *least)
+    }
+
     /// The messages set aside ([`Self::set_aside`]) that `buffers` still
-    /// hold; the others are forgotten.
+    /// hold; the others are forgotten, as is what they cost.
     fn still_set_aside(&self, buffers: &HashMap<u64, RankBuffer>) -> HashSet<[u8; 32]> {
+        let held = |key: &[u8; 32]| buffers.values().any(|held| held.contains(key));
+        self.least_costs
+            .lock()
+            .unwrap()
+            .retain(|(key, _)| held(key));
         let mut kept = self.set_aside.lock().unwrap();
-        kept.retain(|key| buffers.values().any(|held| held.contains(key)));
+        kept.retain(held);
         kept.iter().copied().collect()
     }
 
@@ -13096,6 +13146,41 @@ mod tests {
         );
         assert!(mc.add_message(1010, heavy.clone()));
         assert_eq!(proposable(&mc).len(), 2, "sent again, it is tried again");
+    }
+
+    #[test]
+    fn a_messages_least_cost_is_kept_while_it_is_held() {
+        let mc = MessageCollector::new();
+        let heavy = b"heavy".to_vec();
+        assert!(mc.add_message(1, heavy.clone()));
+        let cost = |time, writes, bytes| TrialMessage {
+            time: Duration::from_secs(time),
+            writes,
+            bytes,
+            stop: None,
+        };
+        mc.note_least_cost(&heavy, cost(3, 10, 200));
+        mc.note_least_cost(&heavy, cost(2, 20, 100));
+        assert_eq!(proposable(&mc).len(), 1, "it is still proposed");
+        assert_eq!(
+            mc.least_cost(&heavy),
+            cost(3, 20, 200),
+            "LEAST-COST: not the most known of each"
+        );
+        assert_eq!(mc.least_cost(b"light"), TrialMessage::default());
+        for rank in 1000..1011 {
+            mc.prune_after_finalization(rank);
+        }
+        proposable(&mc);
+        assert_eq!(
+            mc.least_cost(&heavy),
+            TrialMessage::default(),
+            "LEAST-COST-AGED: kept for a message no longer held"
+        );
+        for at in 0..SET_ASIDE_HELD + 5 {
+            mc.note_least_cost(format!("message {at}").as_bytes(), cost(1, 1, 1));
+        }
+        assert_eq!(mc.least_costs.lock().unwrap().len(), SET_ASIDE_HELD);
     }
 
     #[test]

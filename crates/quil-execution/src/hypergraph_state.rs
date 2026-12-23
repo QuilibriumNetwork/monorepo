@@ -479,7 +479,13 @@ impl HypergraphState {
     /// accept vertices for shards it shouldn't store and produce
     /// roots that diverge from any peer that correctly drops them.
     ///
+    /// A leader's trial of its own proposal can refuse it; the pending
+    /// changes are then discarded.
     pub fn commit(&self) -> Result<()> {
+        if let Err(stopped) = self.crdt.admit_trial_commit() {
+            self.abort();
+            return Err(stopped);
+        }
         let va_disc = vertex_adds_discriminator()?;
         let vr_disc = vertex_removes_discriminator()?;
         let ha_disc = hyperedge_adds_discriminator()?;
