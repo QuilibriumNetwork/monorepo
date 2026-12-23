@@ -83,6 +83,13 @@ pub trait WorkerManager: Send + Sync {
     fn shard_data(&self) -> std::collections::HashMap<u32, Vec<(Vec<u8>, u64)>> {
         Default::default()
     }
+    /// Whether worker `core_id`'s engines run on a store of its own, never on
+    /// the master's. `false` while that is not known: its store is still
+    /// opening, or the manager cannot tell.
+    fn has_own_store(&self, core_id: u32) -> bool {
+        let _ = core_id;
+        false
+    }
     fn check_workers_connected(&self) -> Result<Vec<u32>>;
     fn range_workers(&self) -> Result<Vec<WorkerInfo>>;
     /// Filter-bound local execution observations; unsupported managers return none.

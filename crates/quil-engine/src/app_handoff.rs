@@ -1291,9 +1291,11 @@ fn held_ended_session<'a>(
 /// holds. The first ends with that start, or once GLOBAL has a later session
 /// based past the cursor: no start rewinds to a checkpoint below that. The
 /// second ends only once the cursor reaches the latest frame: a member behind
-/// a later session's base still replays from its cursor to catch up. A shard
-/// never taken up again keeps those frames, and gains none. An error when
-/// that cannot be read, or no `global` is there to read it.
+/// a later session's base still replays from its cursor to catch up. Without
+/// a start in this store the cursor stays, and every later frame stored is
+/// held too: a store other engines' frames are copied to must not ask for a
+/// shard those engines run elsewhere. An error when that cannot be read, or
+/// no `global` is there to read it.
 pub fn ended_frames_floor(
     global: Option<&Arc<HypergraphCrdt>>,
     clock: &dyn ClockStore,

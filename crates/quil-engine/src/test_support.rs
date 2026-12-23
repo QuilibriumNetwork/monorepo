@@ -325,6 +325,8 @@ pub struct TestWorkerManager {
     refuse_retirement: Mutex<bool>,
     /// Workers whose eviction requests fail, as when their channel is full.
     failing_evictions: Mutex<Vec<u32>>,
+    /// Workers running on a store of their own.
+    own_stores: Mutex<Vec<u32>>,
 }
 
 impl Default for TestWorkerManager {
@@ -341,6 +343,7 @@ impl TestWorkerManager {
             evictions: Mutex::new(Vec::new()),
             executions: Mutex::new(HashMap::new()),
             unanswered: Mutex::new(HashMap::new()),
+            own_stores: Mutex::new(Vec::new()),
             shard_data: Mutex::new(HashMap::new()),
             drain_above: Mutex::new(None),
             retired: Mutex::new(Vec::new()),
@@ -370,6 +373,11 @@ impl TestWorkerManager {
     /// Workers retired so far, in order.
     pub fn retired(&self) -> Vec<u32> {
         self.retired.lock().unwrap().clone()
+    }
+
+    /// `core_id` runs on a store of its own.
+    pub fn set_own_store(&self, core_id: u32) {
+        self.own_stores.lock().unwrap().push(core_id);
     }
 
     /// The shards whose data `core_id`'s store holds, with their cursors.
@@ -513,6 +521,10 @@ impl WorkerManager for TestWorkerManager {
 
     fn shard_data(&self) -> HashMap<u32, Vec<(Vec<u8>, u64)>> {
         self.shard_data.lock().unwrap().clone()
+    }
+
+    fn has_own_store(&self, core_id: u32) -> bool {
+        self.own_stores.lock().unwrap().contains(&core_id)
     }
 
     fn set_worker_filter(&self, core_id: u32, filter: &[u8], start_consensus: bool) -> Result<()> {

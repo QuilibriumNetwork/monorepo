@@ -27,7 +27,8 @@
 //!   later host start continuing it reads that frame. Every store keeps the
 //!   frames an engine left there of a session GLOBAL ended without
 //!   executing it, from the checkpoint before them on, until a later start
-//!   rewinds them or GLOBAL has a session based past them.
+//!   rewinds them or GLOBAL has a session based past them. The master's
+//!   store does not while workers serve the shard from their own stores.
 //! - `QUIL_PRUNE_SERVED_SHARD_FRAMES` (default `delete`): in the same
 //!   passes, the master's copy of the frames of shards the node serves.
 //!   A frame goes only when it is more than 256 frames below the shard's
@@ -285,6 +286,29 @@ pub(crate) fn served_shards(
     })
 }
 
+/// The cores bound to a shard whose engines run, or may yet run, on the
+/// master's stores ([`quil_engine::worker::WorkerManager::has_own_store`]);
+/// `None` when no worker is bound to it or they cannot be listed.
+pub(crate) type MastersStoreCores = Arc<dyn Fn(&[u8]) -> Option<Vec<u32>> + Send + Sync>;
+
+/// The [`MastersStoreCores`] of `workers`.
+pub(crate) fn masters_store_cores(
+    workers: Weak<dyn quil_engine::worker::WorkerManager>,
+) -> MastersStoreCores {
+    Arc::new(move |filter| {
+        let workers = workers.upgrade()?;
+        let mut bound = workers.range_workers().ok()?;
+        bound.retain(|worker| worker.filter == filter);
+        (!bound.is_empty()).then(|| {
+            bound
+                .into_iter()
+                .map(|worker| worker.core_id)
+                .filter(|core_id| !workers.has_own_store(*core_id))
+                .collect()
+        })
+    })
+}
+
 /// `QUIL_PRUNE_UNSERVED_SHARD_FRAMES` (default on): on a regular master,
 /// every `QUIL_PRUNE_INTERVAL_SECS`, delete the stored frames of shards no
 /// worker or engine of this node serves and whose latest frame is older
@@ -295,11 +319,12 @@ pub(crate) fn served_shards(
 /// master's copy is read by RPC and the explorer, and by an engine whose
 /// worker store could not be built (it runs on the master's stores), so no
 /// frame from the lowest floor any engine pins for its shard on goes, nor
-/// one a later start there rewinds, as `global` has the shard
-/// ([`master_plan`]).
+/// one a later start there rewinds, as `global` has the shard, unless its
+/// workers all run on their own stores (`on_masters`; [`master_plan`]).
 pub(crate) fn spawn_unserved_frame_pruner(
     clock: &Arc<quil_store::RocksClockStore>,
     served: ServedShards,
+    on_masters: MastersStoreCores,
     global: Weak<quil_hypergraph::HypergraphCrdt>,
     network: u8,
     label: String,
@@ -312,7 +337,7 @@ pub(crate) fn spawn_unserved_frame_pruner(
         clock,
         served,
         committed_tips(global.clone()),
-        master_plan(unserved.then_some(idle), clock, global, network),
+        master_plan(unserved.then_some(idle), clock, on_masters, global, network),
         label,
     );
 }
@@ -320,10 +345,19 @@ pub(crate) fn spawn_unserved_frame_pruner(
 /// What the frame pruner of the master's store `clock` prunes: unserved
 /// shards idle for `idle` when set, each served shard's window, and never a
 /// frame any engine of the node holds ([`engine_hold`]) nor one a later
-/// start of an engine on this store rewinds ([`ended_hold`]).
+/// start of an engine on this store reads ([`ended_hold`]).
+///
+/// The latter not for a shard whose workers (`on_masters`) all run on their
+/// own stores: an engine that once ran here left its materialized cursor,
+/// which nothing moves again, while the copy gains the frames the workers
+/// produce, so the hold would never end and the copy would only grow. For a
+/// worker on this store it lasts until its engine pins the shard, at its
+/// first consensus host start: an engine spawned, or bound to a shard not yet
+/// active, has no pin.
 fn master_plan(
     idle: Option<Duration>,
     clock: &Arc<quil_store::RocksClockStore>,
+    on_masters: MastersStoreCores,
     global: Weak<quil_hypergraph::HypergraphCrdt>,
     network: u8,
 ) -> FramePruner {
@@ -333,7 +367,14 @@ fn master_plan(
         network,
         copy: "the master's copy of shard frames",
         hold: LocalHold {
-            ended: ended_hold(clock, move |_| Some(global.upgrade())),
+            ended: ended_hold(clock, move |filter| {
+                let unpinned = |core: &u32| {
+                    let pins = quil_engine::frame_retention::pinned(*core);
+                    pins.iter().all(|pin| pin.filter != filter)
+                };
+                let starts_here = on_masters(filter).is_none_or(|cores| cores.iter().any(unpinned));
+                starts_here.then(|| global.upgrade())
+            }),
             ..engine_hold()
         },
         unlisted_line: true,
@@ -589,8 +630,10 @@ struct LocalHold {
 
 impl LocalHold {
     /// The lowest frame of `filter` hosts, journals or a later start hold.
+    /// The last two leave a pinned shard to its pin, so the pins are read on
+    /// both sides of them: a pin taken or dropped meanwhile still counts.
     fn from(&self, filter: &[u8]) -> Option<u64> {
-        [&self.floors, &self.journals, &self.ended]
+        [&self.floors, &self.journals, &self.ended, &self.floors]
             .into_iter()
             .filter_map(|held| held(filter))
             .min()
@@ -1594,8 +1637,19 @@ mod unserved_tests {
 
     /// Frames `1..=head` of `filter`, all `age` old.
     fn serve(s: &quil_store::RocksClockStore, filter: &[u8], head: u64, age: Duration) {
+        serve_from(s, filter, 1, head, age);
+    }
+
+    /// Frames `first..=head` of `filter`, all `age` old.
+    fn serve_from(
+        s: &quil_store::RocksClockStore,
+        filter: &[u8],
+        first: u64,
+        head: u64,
+        age: Duration,
+    ) {
         let stamp = now_ms() - age.as_millis() as i64;
-        for n in 1..=head {
+        for n in first..=head {
             let frame = global::AppShardFrame {
                 header: Some(global::FrameHeader {
                     address: filter.to_vec(),
@@ -3218,7 +3272,7 @@ mod unserved_tests {
         global: Weak<quil_hypergraph::HypergraphCrdt>,
     ) -> UnservedTotals {
         let idle = Some(Duration::from_secs(UNSERVED_IDLE_DEFAULT_SECS));
-        let plan = master_plan(idle, &left.clock, global, 1);
+        let plan = master_plan(idle, &left.clock, Arc::new(|_| None), global, 1);
         let pass = UnservedPass {
             idle: plan.idle,
             hold: plan.hold,
@@ -3632,7 +3686,7 @@ mod unserved_tests {
         // In one step of all its frames, the dry step's scan and check read
         // the hold first; the deletion's scan reads it third, with the first
         // pin in force. Right after, a new host start replaces it with floor
-        // 60, before the deletion's check.
+        // 60, before the deletion's check. Each reads the pins twice.
         let hold = {
             let (own, successor, replaced, cursor) = (
                 engine_hold(),
@@ -3644,7 +3698,7 @@ mod unserved_tests {
             LocalHold {
                 floors: Arc::new(move |filter| {
                     let floor = (own.floors)(filter);
-                    if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+                    if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 5 {
                         replaced.store(true, std::sync::atomic::Ordering::SeqCst);
                         let lower =
                             quil_engine::frame_retention::pin(core, filter, 60, &cursor, None);
@@ -3836,7 +3890,7 @@ mod unserved_tests {
         let fallback = quil_engine::frame_retention::pin(91_061, &pinned, 100, &cursor, None);
         let own = quil_engine::frame_retention::pin(91_062, &pinned, 200, &cursor, None);
         let idle = Some(Duration::from_secs(UNSERVED_IDLE_DEFAULT_SECS));
-        let plan = master_plan(idle, &s, Weak::new(), 1);
+        let plan = master_plan(idle, &s, Arc::new(|_| None), Weak::new(), 1);
         let pass = UnservedPass {
             idle: plan.idle,
             hold: plan.hold,
@@ -3868,6 +3922,105 @@ mod unserved_tests {
         );
         drop(own);
         drop(fallback);
+    }
+
+    /// The master's copy of a shard one worker serves (`own_store`: from a
+    /// store of its own), where an engine left its materialized cursor at
+    /// frame 5 and the copy goes on to frame 400, all three days old: the
+    /// frames a pass keeps while the worker's engine pins `floor`.
+    fn frames_of_a_masters_copy(own_store: bool, floor: Option<u64>) -> Vec<u64> {
+        let left = left_on_generation(3);
+        let (s, filter) = (&left.clock, &left.filter);
+        let (head, core) = (400, 91_301);
+        serve_from(s, filter, 6, head, 3 * DAY);
+        let workers = Arc::new(quil_engine::test_support::TestWorkerManager::new());
+        workers.add_with_filter(core, filter.clone());
+        if own_store {
+            workers.set_own_store(core);
+        }
+        let manager: Arc<dyn quil_engine::worker::WorkerManager> = workers;
+        let plan = master_plan(
+            Some(Duration::from_secs(UNSERVED_IDLE_DEFAULT_SECS)),
+            s,
+            masters_store_cores(Arc::downgrade(&manager)),
+            Arc::downgrade(&left.global),
+            1,
+        );
+        let pass = UnservedPass {
+            idle: plan.idle,
+            hold: plan.hold,
+            ..served_pass(false)
+        };
+        let cursor = Arc::new(std::sync::atomic::AtomicU64::new(300));
+        let pin = floor
+            .map(|floor| quil_engine::frame_retention::pin(core, filter, floor, &cursor, None));
+        let served = || Some(HashSet::from([filter.clone()]));
+        let tips = |filters: &[Vec<u8>]| {
+            Some(
+                filters
+                    .iter()
+                    .map(|f| (f.clone(), 390))
+                    .collect::<HashMap<_, _>>(),
+            )
+        };
+        prune_unserved(s, &served, &tips, &pass, &mut None, "master");
+        drop(pin);
+        (1..=head)
+            .filter(|&n| s.get_shard_clock_frame(filter, n, false).is_ok())
+            .collect()
+    }
+
+    /// Workers serve a shard from their own stores while the master's holds a
+    /// cursor an engine left there once: nothing moves it, and the copy goes
+    /// on, pruned to its window.
+    #[test]
+    fn a_stale_cursor_on_the_masters_store_leaves_a_served_shard_its_window() {
+        let kept = frames_of_a_masters_copy(true, None);
+        assert_eq!(
+            kept.first(),
+            Some(&(400 - SERVED_KEEP_FRAMES)),
+            "stale_cursor: the copy's window is pruned"
+        );
+    }
+
+    /// An engine on the master's store keeps its frames: from the cursor it
+    /// starts from until its first host start pins the shard, then from its
+    /// pin's floor.
+    #[test]
+    fn an_engine_on_the_masters_store_keeps_its_frames_there() {
+        let pinned = frames_of_a_masters_copy(false, Some(100));
+        assert_eq!(pinned.first(), Some(&100), "fallback_pinned: its floor");
+        let starting = frames_of_a_masters_copy(false, None);
+        assert_eq!(starting.first(), Some(&5), "fallback_starting: its cursor");
+    }
+
+    /// The holds that leave a pinned shard to its pin count a pin taken after
+    /// the first read of the pins, and one dropped before the last.
+    #[test]
+    fn a_pin_taken_or_dropped_while_the_hold_is_read_counts() {
+        for (first, last) in [(None, Some(60)), (Some(60), None)] {
+            let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let change = changed.clone();
+            let hold = LocalHold {
+                floors: Arc::new(move |_| {
+                    if changed.load(std::sync::atomic::Ordering::SeqCst) {
+                        last
+                    } else {
+                        first
+                    }
+                }),
+                ended: Arc::new(move |_| {
+                    change.store(true, std::sync::atomic::Ordering::SeqCst);
+                    None
+                }),
+                ..LocalHold::none()
+            };
+            assert_eq!(
+                hold.from(&[1; 35]),
+                Some(60),
+                "pin_handover: first {first:?}, last {last:?}"
+            );
+        }
     }
 
     /// A shard whose every frame a host holds (its start not done or
