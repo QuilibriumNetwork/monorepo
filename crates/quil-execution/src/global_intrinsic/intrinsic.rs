@@ -3600,7 +3600,8 @@ impl GlobalIntrinsic {
             if execute {
                 handoff::record_session_tip(state, frame_number, &id, &tip)?;
                 if self.reward_issuance.is_some() && self.hypergraph.is_some() {
-                    self.commit_drained_storage(frame_number, &op, state)?;
+                    let parent = record_executed_anchor(state, frame_number, Some(&id), &op)?;
+                    self.commit_drained_storage(frame_number, &op, parent, state)?;
                     super::prover_shard_update::materialize_settlement_records(
                         &op,
                         frame_number,
@@ -3656,6 +3657,7 @@ impl GlobalIntrinsic {
         &self,
         frame_number: u64,
         op: &super::frame_header::FrameHeader,
+        parent: super::handoff::ParentAnchor,
         state: &HypergraphState,
     ) -> Result<()> {
         let epoch = quil_types::consensus::epoch_for_frame(op.global_frame_number);
@@ -3665,7 +3667,7 @@ impl GlobalIntrinsic {
         let Ok(member) = <[u8; 32]>::try_from(op.prover.as_slice()) else {
             return Ok(());
         };
-        let Some(commitment) = self.storage_commitment(frame_number, op)? else {
+        let Some(commitment) = self.storage_commitment(frame_number, op, parent)? else {
             return Ok(());
         };
         let Some(mut seat) = super::storage_seat::read(state, &member, &op.address)? else {
@@ -4299,10 +4301,11 @@ impl GlobalIntrinsic {
         });
 
         timing.mark("sizes");
+        let parent = record_executed_anchor(state, frame_number, session.as_ref(), op)?;
         let mut storage = if hash_storage {
             Some(super::prover_shard_update::StorageFrame {
                 epoch: storage_epoch,
-                commitment: self.storage_commitment(frame_number, op)?,
+                commitment: self.storage_commitment(frame_number, op, parent)?,
                 kicks: Vec::new(),
             })
         } else {
@@ -4408,14 +4411,19 @@ impl GlobalIntrinsic {
 
     /// A hash-epoch frame's commitment as GLOBAL frame `frame_number` chains
     /// it (`storage_seat::decode_commitment`): its beacon frame must be at or
-    /// after the frame's anchor and before `frame_number`. `None` when the
-    /// frame commits nothing GLOBAL can chain; its proposer then published
-    /// nothing in it.
+    /// after the frame's anchor and before `frame_number`, and for a frame
+    /// anchored from the named storage beacon epoch on the one its `parent`
+    /// fixes (`storage_seat::named_beacon`), where GLOBAL recorded the
+    /// parent's anchor. `None` when the frame commits nothing GLOBAL can
+    /// chain; its proposer then published nothing in it.
     fn storage_commitment(
         &self,
         frame_number: u64,
         op: &super::frame_header::FrameHeader,
+        parent: super::handoff::ParentAnchor,
     ) -> Result<Option<super::prover_shard_update::StorageCommitment>> {
+        use super::handoff::ParentAnchor;
+        use super::storage_beacons::{record, Verdict};
         let Some((root, beacon)) =
             super::storage_seat::decode_commitment(&op.storage_attestation_root)
         else {
@@ -4426,6 +4434,26 @@ impl GlobalIntrinsic {
                 anchor = op.global_frame_number, beacon, "storage commitment names a beacon frame outside \
                 [anchor, this frame): not chained");
             return Ok(None);
+        }
+        if quil_types::consensus::named_storage_beacon_active(op.global_frame_number) {
+            match parent {
+                ParentAnchor::Recorded(anchor) => {
+                    let named = super::storage_seat::named_beacon(anchor);
+                    if beacon != named {
+                        let past = op.global_frame_number > named;
+                        record(&op.address, op.frame_number, Verdict::OtherBeacon { past });
+                        return Ok(None);
+                    }
+                }
+                ParentAnchor::Unrecorded => {
+                    record(&op.address, op.frame_number, Verdict::NoParent);
+                }
+                // Most replays earn no credit, and then chain nothing anyway.
+                // One whose malformed state roots kept it from becoming the
+                // executed tip is credited again
+                // (`refuse_malformed_state_roots`): this keeps its root out.
+                ParentAnchor::Decided => return Ok(None),
+            }
         }
         Ok(Some(super::prover_shard_update::StorageCommitment {
             root,
@@ -4775,6 +4803,7 @@ impl GlobalIntrinsic {
         // Logging only: the stale seal-drain copy summary is written once its
         // interval ends, also when no further copy arrives.
         super::handoff::superseded::flush_due(frame_number);
+        super::storage_beacons::flush_due(frame_number);
         #[cfg(feature = "confidential-tokens")]
         super::relay_coverage::flush_due(frame_number);
         #[cfg(feature = "confidential-tokens")]
@@ -7499,6 +7528,31 @@ fn storage_reward_withheld(global_frame_number: u64, state_size: u64, attested: 
         && !attested
         && !quil_types::consensus::hash_storage_proofs_at(epoch)
         && !quil_types::consensus::storage_attestation_paused(epoch)
+}
+
+/// Record that GLOBAL frame `frame_number` executes `op` of `session`, for the
+/// beacons its successor's and its own storage root answer for
+/// (`handoff::execute_anchor`), and return what the record said of its
+/// parent. Before the named storage beacon epoch, and for a header no session
+/// authorized, this writes nothing.
+fn record_executed_anchor(
+    state: &HypergraphState,
+    frame_number: u64,
+    session: Option<&[u8; 32]>,
+    op: &super::frame_header::FrameHeader,
+) -> Result<super::handoff::ParentAnchor> {
+    match session {
+        Some(session) if quil_types::consensus::named_storage_beacon_active(frame_number) => {
+            super::handoff::execute_anchor(
+                state,
+                frame_number,
+                session,
+                op.frame_number,
+                op.global_frame_number,
+            )
+        }
+        _ => Ok(super::handoff::ParentAnchor::Unrecorded),
+    }
 }
 
 /// The header's state roots as the executed tip records them: four of 32
