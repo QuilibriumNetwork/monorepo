@@ -31,8 +31,9 @@ pub(crate) use super::legacy::SUBMITTED_EXCLUSION_SECS;
 pub(crate) const UNREAD_SECS: u64 = 60;
 /// The node's GLOBAL judgement unreadable this long ends the run, before
 /// its next submission or while a batch waits for inclusion: a node that
-/// stays unreachable would otherwise hold it paused for good. A read that
-/// succeeds starts the count again.
+/// stays unreachable would otherwise hold it paused for good. The count
+/// runs over the whole pause, so a read that succeeds now and then does not
+/// start it again; only a resume ([`RECOVERY_SECS`] healthy) clears it.
 pub(crate) const UNREAD_GIVE_UP_SECS: u64 = 1_800;
 /// The node must report GLOBAL healthy this long before a paused run resumes.
 pub(crate) const RECOVERY_SECS: u64 = 600;
@@ -83,6 +84,9 @@ struct Degraded {
     notice_at: u64,
     /// From when the node has reported GLOBAL healthy without a gap.
     healthy_since: Option<u64>,
+    /// Seconds the node's judgement could not be read in this pause,
+    /// counting the outage that started it, and the latest read error.
+    unread: Option<(u64, String)>,
 }
 
 /// The run's pause, from the node's GLOBAL judgement read before each step.
@@ -96,12 +100,21 @@ pub(crate) struct Health {
     /// Since when the node's judgement could not be read, and why it could
     /// not at the latest read.
     unread: Option<(u64, String)>,
+    /// When the latest read was made.
+    read_at: Option<u64>,
 }
 
 impl Health {
     /// Record the node's judgement read at `now` (seconds on any monotonic
     /// clock), or why it could not be read.
     pub(crate) fn observe(&mut self, now: u64, read: Result<GlobalRead, String>) -> Option<Change> {
+        // A failed read counts the time since the previous read as
+        // unreadable, up to one poll: a longer gap (a proof) is unknown.
+        let step = self
+            .read_at
+            .replace(now)
+            .map_or(0, |at| now.saturating_sub(at).min(POLL_SECS));
+        let failed = read.as_ref().err().cloned();
         // `Some(reason)`: degraded; `None`: healthy; unknown below the
         // unread time.
         let state = match read {
@@ -128,9 +141,17 @@ impl Health {
                 since: now,
                 notice_at: now,
                 healthy_since: None,
+                unread: self
+                    .unread
+                    .as_ref()
+                    .map(|(since, why)| (now - since, why.clone())),
             });
             return Some(Change::Paused(reason));
         };
+        if let Some(why) = failed {
+            let secs = degraded.unread.as_ref().map_or(0, |(secs, _)| *secs);
+            degraded.unread = Some((secs + step, why));
+        }
         // Recovery counts only time the node reports GLOBAL healthy.
         let now_reason = match &state {
             Some(None) => {
@@ -185,13 +206,27 @@ impl Health {
     }
 
     /// The clause a run ends with once the node's judgement has been
-    /// unreadable for [`UNREAD_GIVE_UP_SECS`] at `now`.
+    /// unreadable for [`UNREAD_GIVE_UP_SECS`] at `now`: without a break, or
+    /// in all over the current pause.
     fn given_up(&self, now: u64) -> Option<String> {
-        let (secs, why) = self.unread_for(now)?;
+        let outage = self.unread_for(now);
+        let paused = self.degraded.as_ref().and_then(|d| {
+            let (secs, why) = d.unread.as_ref()?;
+            Some((*secs, why.as_str(), now - d.since))
+        });
+        let (secs, why, over) = match (outage, paused) {
+            (Some((secs, why)), Some((total, ..))) if secs >= total => (secs, why, None),
+            (_, Some((total, why, pause))) => (total, why, Some(pause)),
+            (Some((secs, why)), None) => (secs, why, None),
+            (None, None) => return None,
+        };
+        let over = over.map_or(String::new(), |pause| {
+            format!(" in all over a {pause} s pause, answering only between failures")
+        });
         (secs >= UNREAD_GIVE_UP_SECS).then(|| {
             format!(
-                "this node's GLOBAL judgement could not be read for {secs} s ({why}); check \
-                 that the node is running and answers this qclient's RPC"
+                "this node's GLOBAL judgement could not be read for {secs} s{over} ({why}); \
+                 check that the node is running and answers this qclient's RPC"
             )
         })
     }
@@ -568,8 +603,8 @@ fn exclusion(sent_unix: u64, unix: u64) -> String {
 /// batch whose shard has no active prover is left, before its proof or
 /// while it waits for inclusion, and the run goes on with the next; a run
 /// that left any ends with an error naming them. The node's GLOBAL
-/// judgement unreadable for [`UNREAD_GIVE_UP_SECS`] ends the run with an
-/// error.
+/// judgement unreadable for [`UNREAD_GIVE_UP_SECS`], without a break or in
+/// all over one pause, ends the run with an error.
 pub(crate) async fn run<I: ShieldIo>(
     io: &mut I,
     total: usize,
