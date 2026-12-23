@@ -482,13 +482,34 @@ fn write_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
 }
 
 /// The secret key of one request this node made, kept until its fetch.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RequestKey {
     pub target: String,
     pub request_id: String,
     pub kem_secret_key: String,
     pub since_unix: u64,
     pub until_unix: u64,
+}
+
+/// Every field but the secret key, which opens the fetched bundle.
+impl std::fmt::Debug for RequestKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured, so a new field fails to compile until it is listed.
+        let Self {
+            target,
+            request_id,
+            kem_secret_key: _,
+            since_unix,
+            until_unix,
+        } = self;
+        f.debug_struct("RequestKey")
+            .field("target", target)
+            .field("request_id", request_id)
+            .field("kem_secret_key", &"redacted")
+            .field("since_unix", since_unix)
+            .field("until_unix", until_unix)
+            .finish()
+    }
 }
 
 fn requests_dir(config_dir: &Path) -> PathBuf {

@@ -13,7 +13,7 @@ use quil_types::error::{QuilError, Result};
 use crate::KeyManager;
 
 /// A key entry in the YAML keystore file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StoredKey {
     pub id: String,
     /// Key type: 0=Ed448, 1=X448, 2=BLS48581G1, 3=BLS48581G2, 4=Decaf448
@@ -25,6 +25,26 @@ pub struct StoredKey {
     /// Hex-encoded encrypted private key: [12-byte IV][AES-GCM ciphertext].
     #[serde(rename = "privateKey")]
     pub private_key: String,
+}
+
+/// Every field but the private key: with no encryption key configured it is
+/// encrypted under a publicly known one.
+impl std::fmt::Debug for StoredKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured, so a new field fails to compile until it is listed.
+        let Self {
+            id,
+            key_type,
+            public_key,
+            private_key: _,
+        } = self;
+        f.debug_struct("StoredKey")
+            .field("id", id)
+            .field("key_type", key_type)
+            .field("public_key", public_key)
+            .field("private_key", &"redacted")
+            .finish()
+    }
 }
 
 /// The keystore entry that holds the node's Falcon prover identity; it alone
