@@ -5918,3 +5918,7 @@ mod tests {
 #[cfg(all(test, feature = "native-proof"))]
 #[path = "manager_prework_tests.rs"]
 mod prework_tests;
+
+#[cfg(all(test, feature = "native-proof"))]
+#[path = "manager_accepted_proofs_tests.rs"]
+mod accepted_proofs_tests;

@@ -263,6 +263,16 @@ pub(super) fn formed_shield(rig: &Rig) -> Vec<u8> {
 /// [`formed_shield`] of the same coin and key, its statement told apart by
 /// `opening` (its output's opening seed) and its proof by `proof_tail`.
 pub(super) fn formed_shield_with(rig: &Rig, opening: u8, proof_tail: &[u8]) -> Vec<u8> {
+    formed_shield_of(rig, [23; 57], opening, proof_tail)
+}
+
+/// [`formed_shield_with`] of the coin and key derived from `private`.
+pub(super) fn formed_shield_of(
+    rig: &Rig,
+    private: [u8; 57],
+    opening: u8,
+    proof_tail: &[u8],
+) -> Vec<u8> {
     use quil_lattice_ct::confidential::{
         relation::membership::IDENTITY_BYTES,
         shield::{Shield, ShieldStatement},
@@ -271,7 +281,7 @@ pub(super) fn formed_shield_with(rig: &Rig, opening: u8, proof_tail: &[u8]) -> V
     };
     use quil_types::crypto::Signer as _;
     let application = quil_execution::domains::QUIL_TOKEN;
-    let (source, private, public) = legacy_source(rig);
+    let (source, public) = legacy_source(rig, private);
     let context = parameter_context(&network(), &application);
     let key = CommitmentKey::derive(&context);
     let opening = AmountOpening::from_seed(&context, &[opening; 32]);
@@ -328,7 +338,8 @@ pub(super) fn formed_batch_shield_with(
     };
     use quil_types::crypto::Signer as _;
     let application = quil_execution::domains::QUIL_TOKEN;
-    let (source, private, public) = legacy_source(rig);
+    let private = [23; 57];
+    let (source, public) = legacy_source(rig, private);
     let context = parameter_context(&network(), &application);
     let mut proof = vec![0; 40];
     proof[..8].copy_from_slice(b"QPF6\0\0\0\0");
@@ -364,13 +375,12 @@ pub(super) fn formed_batch_shield_with(
     .unwrap()
 }
 
-/// The legacy coin the formed shields spend, of the key derived from
-/// `[23; 57]`, written into the rig's store in the rig's shard: its address
-/// and the key's private and public halves.
-fn legacy_source(rig: &Rig) -> ([u8; 32], [u8; 57], Vec<u8>) {
+/// The legacy coin a formed shield spends, of the key derived from
+/// `private`, written into the rig's store in the rig's shard: its address
+/// and the key's public half.
+fn legacy_source(rig: &Rig, private: [u8; 57]) -> ([u8; 32], Vec<u8>) {
     use quil_execution::token_intrinsic::{legacy_migration, materialize};
     let application = quil_execution::domains::QUIL_TOKEN;
-    let private = [23; 57];
     let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
     let coin = legacy_migration::TransparentCoin {
         owner_address: quil_crypto::poseidon::hash_bytes_to_32(&public).unwrap(),
@@ -400,7 +410,7 @@ fn legacy_source(rig: &Rig) -> ([u8; 32], [u8; 57], Vec<u8>) {
         .unwrap();
     state.commit().unwrap();
     state.abort();
-    (source, private, public)
+    (source, public)
 }
 
 pub(super) fn bundle(requests: Vec<Vec<u8>>) -> Vec<u8> {

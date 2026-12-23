@@ -4,7 +4,9 @@
 //! passed. Only interfaces of the release base, so the same file shows the
 //! lost shield there. The worker is a stand-in accepting every proof: a real
 //! proof takes minutes of CPU and reaches the same cache.
-use super::shield_hold_tests::{bundle, formed_shield_with, half, rig, turn, Proofs, Rig};
+use super::shield_hold_tests::{
+    bundle, formed_shield_of, formed_shield_with, half, rig, turn, Proofs, Rig,
+};
 use super::*;
 
 /// Two hours of 10 s ranks.
@@ -722,5 +724,112 @@ async fn a_lone_copy_of_one_operation_does_not_evict_its_bundle() {
     assert!(
         holds(&rig, &pair),
         "VERIFIED PAIR EVICTED after a lone copy of one of its operations"
+    );
+}
+
+/// A signature of `message` by the Ed448 key of `private` made with the
+/// signer's own choice of `nonce`, where RFC 8032 derives it from the
+/// message: as valid as the derived one, and another for every nonce.
+fn signed_with_nonce(private: [u8; 57], message: &[u8], nonce: u32) -> [u8; 114] {
+    use num_bigint::{BigInt, Sign};
+    use sha3::digest::{ExtendableOutput, Update, XofReader};
+    let shake = |parts: &[&[u8]]| {
+        let mut hasher = sha3::Shake256::default();
+        for part in parts {
+            hasher.update(part);
+        }
+        let mut digest = [0; 114];
+        hasher.finalize_xof().read(&mut digest);
+        digest
+    };
+    // The order of the base point (RFC 8032, 5.2).
+    let order: BigInt = (BigInt::from(1) << 446_u32)
+        - "13818066809895115352007386748515426880336692474882178609894547503885"
+            .parse::<BigInt>()
+            .unwrap();
+    let expanded = shake(&[&private]);
+    let mut secret = [0; 57];
+    secret.copy_from_slice(&expanded[..57]);
+    secret[0] &= 0xfc;
+    secret[55] |= 0x80;
+    secret[56] = 0;
+    let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+    let commitment = ed448_rust::PublicKey::from(BigInt::from(nonce)).as_byte();
+    let challenge = shake(&[b"SigEd448\0\0", &commitment, &public, message]);
+    let challenge = BigInt::from_bytes_le(Sign::Plus, &challenge);
+    let secret = BigInt::from_bytes_le(Sign::Plus, &secret);
+    let response: BigInt = (challenge * secret + nonce) % order;
+    let response = response.to_bytes_le().1;
+    let mut signature = [0; 114];
+    signature[..57].copy_from_slice(&commitment);
+    signature[57..57 + response.len()].copy_from_slice(&response);
+    assert!(
+        quil_crypto::ed448_verify(&public, message, &signature),
+        "setup: the signature of nonce {nonce} is valid"
+    );
+    signature
+}
+
+/// An owner signs one shield any number of times, and each signing is a
+/// bundle of its own with an accepted proof. They execute once, so they
+/// count as one: 17 of them, past the relay's 16 MiB, take out each other,
+/// not an older shield of another owner.
+#[tokio::test]
+async fn one_shield_signed_again_does_not_evict_an_older_shield() {
+    use quil_lattice_ct::confidential::shield::Shield;
+    let mut rig = two_shard_rig();
+    let honest = verified_shield_by(&mut rig, b"SIGNEDONCE", b"relay");
+    turn(&rig.leader, 1);
+    assert!(holds(&rig, &honest), "setup: the shield is carried");
+    let private = [29; 57];
+    let quil = quil_execution::domains::QUIL_TOKEN;
+    let once = formed_shield_of(&rig, private, 2, b"SIGNEDAGAIN");
+    let mut shield = Shield::decode(&once, &token_network(), &quil).unwrap();
+    shield.proof.resize(1_000_000, 0);
+    let message = shield.statement.context_bytes().unwrap();
+    let signings: Vec<Vec<u8>> = (1..=17)
+        .map(|nonce| {
+            shield.signature = signed_with_nonce(private, &message, nonce);
+            bundle(vec![shield.encode().unwrap()])
+        })
+        .collect();
+    // Within 8 MiB of arrivals a rank.
+    for (rank, sent) in (2..).zip(signings.chunks(8)) {
+        deliver(&mut rig, sent, b"relay");
+        verify_all(&rig, sent);
+        turn(&rig.leader, rank);
+    }
+    assert!(
+        rig.collector.total_pending() < 18,
+        "setup: the relay's carried share evicted"
+    );
+    let exec = rig.engine.execution_engine.clone().unwrap();
+    let records: std::collections::HashSet<Vec<[u8; 32]>> = signings
+        .iter()
+        .map(|data| exec.accepted_proofs(&quil, data))
+        .collect();
+    assert!(
+        records.iter().all(|proofs| proofs.len() == 1),
+        "setup: every signing has an accepted proof"
+    );
+    assert!(
+        holds(&rig, &honest),
+        "VERIFIED SHIELD EVICTED by 17 signings of one newer shield, which count as {} proofs",
+        records.len()
+    );
+    assert_eq!(records.len(), 1, "ONE SHIELD SIGNED AGAIN RANKS AS SEVERAL");
+}
+
+/// Two shields with a proof each keep a rank each, alike as they are but for
+/// the coin and its owner.
+#[tokio::test]
+async fn two_shields_with_a_proof_each_rank_two_records() {
+    let mut rig = two_shard_rig();
+    let [older, newer] = [[23; 57], [29; 57]]
+        .map(|private| bundle(vec![formed_shield_of(&rig, private, 2, b"TWOSHIELDS")]));
+    overfill_share_after(&mut rig, &older, &newer);
+    assert!(
+        holds(&rig, &older) && holds(&rig, &newer),
+        "VERIFIED SHIELD EVICTED after another shield took its rank"
     );
 }
