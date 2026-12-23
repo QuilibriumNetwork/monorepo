@@ -1159,8 +1159,8 @@ mod tests {
     /// peer relays into a rank that does not advance, such as a stalled
     /// shard's: the peer's share of the rank keeps room through seven
     /// windows of the flood and fills in the eighth. The flood uses each
-    /// window's whole budget and its reorder and stale allowances: new,
-    /// reordered and stale sequence numbers alike.
+    /// window's whole budget and allowances: numbers far below its highest
+    /// while that is quiet, then new, reordered and stale ones.
     #[test]
     fn one_publishers_flood_through_one_peer_fills_its_share_in_eight_windows() {
         let check = ShardMeshCheck::default();
@@ -1181,6 +1181,9 @@ mod tests {
         for window in 0..8u32 {
             let at = started + PUBLISHER_WINDOW * window;
             let base = (1u64 << 40) + u64::from(window) * 2 * SEEN_SPAN;
+            for n in 0..2 * STALE_MESSAGES {
+                deliver(at, &flooder, (1 << 30) + u64::from(window * 2048 + n));
+            }
             for n in 0..PUBLISHER_MESSAGES + 1 {
                 deliver(at, &flooder, base + 2 * u64::from(n));
             }
@@ -1791,6 +1794,293 @@ mod tests {
         assert!(
             each_window.iter().all(|taken| *taken == expected),
             "SIBLING PROCESSES OF ONE IDENTITY NOT AS DOCUMENTED: taken each window (later on the shared topic, earlier there, earlier alone) {each_window:?}, expected {expected:?}"
+        );
+    }
+
+    /// A publisher whose numbers fall far below its highest, as a process
+    /// restarted with its clock stepped back numbers them, has its shields
+    /// taken once nothing above that highest came for a window, though it
+    /// kept sending meanwhile, and so on in the windows after.
+    #[test]
+    fn a_publisher_restarted_below_its_numbers_has_its_shields_taken_after_a_window() {
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let gateway = quil_p2p::PeerId::random();
+        let t0 = std::time::Instant::now();
+        let deliver = |secs: u64, seqno: u64, n: u32| {
+            let at = t0 + Duration::from_secs(secs);
+            let data = submission_of(n, LIVE_SHIELD);
+            check.verdict_at(at, Some(&gateway), Some(seqno), &topic, &data) == Accept
+        };
+        let restarted = 1_000_000_000u64;
+        let before = deliver(0, 1_000_000_000_000, 0);
+        let within = deliver(5, restarted, 1);
+        let window = PUBLISHER_WINDOW.as_secs();
+        let after: Vec<bool> = (0..4u32)
+            .map(|n| {
+                let secs = window + 1 + u64::from(n) * window / 2;
+                deliver(secs, restarted + 1 + u64::from(n), 2 + n)
+            })
+            .collect();
+        assert!(
+            before && !within,
+            "the shield before the restart is taken ({before}), one numbered far below it within a window is not ({within})"
+        );
+        assert!(
+            after.iter().all(|taken| *taken),
+            "RESTARTED PUBLISHER HELD TO ITS STALE ALLOWANCE: its shields numbered below its last run's, from a window after that run's last, taken {after:?}"
+        );
+    }
+
+    /// A quiet publisher's submissions of long ago, numbered far below its
+    /// highest and replayed after a window, leave its budget whole: its new
+    /// submissions are all taken, and so is a burst of three new shields
+    /// after replayed ones.
+    #[test]
+    fn replays_from_far_below_a_quiet_publishers_highest_leave_its_budget_whole() {
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let old = 1_700_000_000_000_000_000u64;
+        let highest = old + 3_600_000_000_000;
+        let t0 = std::time::Instant::now();
+        let later = t0 + Duration::from_secs(301);
+        let run = |replays: u32, fresh: u32, len: usize| {
+            let mut budgets = PublisherBudgets::default();
+            let gateway = quil_p2p::PeerId::random();
+            assert!(budgets.taken(t0, &gateway, &topic, Some(highest), len));
+            let mut sent = |base: u64, count: u32| {
+                (1..=u64::from(count))
+                    .filter(|n| budgets.taken(later, &gateway, &topic, Some(base + n), len))
+                    .count()
+            };
+            (sent(old, replays), sent(highest, fresh))
+        };
+        let (replayed, small) = run(PUBLISHER_MESSAGES, PUBLISHER_MESSAGES, 1);
+        let (replayed_shields, shields) = run(8, 3, LIVE_SHIELD);
+        assert!(
+            small == PUBLISHER_MESSAGES as usize && shields == 3,
+            "REPLAYS FROM FAR BELOW SPENT A QUIET PUBLISHER'S BUDGET: after {replayed} replays taken, {small} of its {PUBLISHER_MESSAGES} new submissions; after {replayed_shields} replayed shields taken, {shields} of its 3 new ones"
+        );
+    }
+
+    /// Old shields replayed to a publisher quiet for a window take nothing
+    /// from its next burst: three new shields delivered newest first are all
+    /// taken, and so are five in order.
+    #[test]
+    fn replays_to_a_quiet_publisher_leave_its_next_burst_of_shields_taken() {
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let old = 1_700_000_000_000_000_000u64;
+        let highest = old + 3_600_000_000_000;
+        let t0 = std::time::Instant::now();
+        let run = |burst: &[u64]| {
+            let mut budgets = PublisherBudgets::default();
+            let gateway = quil_p2p::PeerId::random();
+            let first = budgets.taken(t0, &gateway, &topic, Some(highest), LIVE_SHIELD);
+            assert!(first, "the publisher's first shield is taken");
+            let at = t0 + PUBLISHER_WINDOW;
+            for n in 1..=2 {
+                budgets.taken(at, &gateway, &topic, Some(old + n), LIVE_SHIELD);
+            }
+            let sent = burst.iter().map(|n| highest + n);
+            sent.map(|seqno| budgets.taken(at, &gateway, &topic, Some(seqno), LIVE_SHIELD))
+                .collect::<Vec<bool>>()
+        };
+        let newest_first = run(&[3, 2, 1]);
+        let in_order = run(&[1, 2, 3, 4, 5]);
+        assert!(
+            newest_first.iter().all(|taken| *taken),
+            "REPLAYS SPENT A PUBLISHER'S REORDER ALLOWANCE: after two replayed shields, its burst of three newest first taken {newest_first:?}"
+        );
+        assert!(
+            in_order.iter().all(|taken| *taken),
+            "REPLAYS SPENT A PUBLISHER'S WINDOW: after two replayed shields, its five in order taken {in_order:?}"
+        );
+    }
+
+    /// An old shield replayed after a publisher restarted far below its
+    /// highest, numbered between the two, does not hold the publisher's next
+    /// ones back: two are taken in the window after.
+    #[test]
+    fn a_replay_above_a_restarted_publishers_numbers_leaves_its_shields_taken() {
+        let mut budgets = PublisherBudgets::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let gateway = quil_p2p::PeerId::random();
+        let t0 = std::time::Instant::now();
+        let mut deliver = |secs: u64, seqno: u64| {
+            let at = t0 + Duration::from_secs(secs);
+            budgets.taken(at, &gateway, &topic, Some(seqno), LIVE_SHIELD)
+        };
+        let (restarted, highest) = (1_000_000_000u64, 1_000_000_000_000u64);
+        let before = deliver(0, highest);
+        let first = deliver(11, restarted);
+        deliver(16, highest / 2);
+        let after = [deliver(21, restarted + 1), deliver(22, restarted + 2)];
+        assert!(before, "the shield before the restart is taken");
+        assert!(
+            first && after == [true; 2],
+            "A REPLAY HELD BACK A RESTARTED PUBLISHER: its first shield after the restart taken {first}, then, after a replay numbered above it, its next two {after:?}"
+        );
+    }
+
+    /// A publisher whose highest rises within every window, its old shields
+    /// replayed ahead of each of its bursts, has every new and reordered
+    /// shield taken; of the replays only two are, before its highest first
+    /// rises again.
+    #[test]
+    fn replays_to_a_live_publisher_are_stale_and_leave_its_shields_taken() {
+        let mut budgets = PublisherBudgets::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let gateway = quil_p2p::PeerId::random();
+        let old = 1_700_000_000_000_000_000u64;
+        let started = old + 3_600_000_000_000;
+        let t0 = std::time::Instant::now();
+        let mut deliver = |secs: u64, seqno: u64| {
+            let at = t0 + Duration::from_secs(secs);
+            budgets.taken(at, &gateway, &topic, Some(seqno), LIVE_SHIELD)
+        };
+        assert!(deliver(0, started), "the publisher's first shield is taken");
+        let (mut own, mut replayed) = (Vec::new(), Vec::new());
+        for step in 0..8u64 {
+            let secs = 10 + 5 * step;
+            let replays = (1..=3).filter(|n| deliver(secs, old + 3 * step + n));
+            replayed.push(replays.count());
+            own.push([2, 1].map(|n| deliver(secs, started + 2 * step + n)));
+        }
+        assert!(
+            own.iter().all(|taken| *taken == [true; 2]),
+            "REPLAYS HELD BACK A LIVE PUBLISHER: its bursts of two shields, each newest first after replays, taken {own:?}"
+        );
+        assert!(
+            replayed[0] <= 2 && replayed[1..].iter().all(|taken| *taken == 0),
+            "REPLAYS TAKEN WHILE A PUBLISHER'S HIGHEST ROSE: old shields taken ahead of each burst {replayed:?}"
+        );
+    }
+
+    /// The log names the allowance that last refused a submission numbered
+    /// far below its publisher's highest: the stale one while the highest
+    /// rises, the restart one, with its caps, once that is quiet.
+    #[test]
+    fn a_refused_far_submission_is_logged_by_the_allowance_that_refused_it() {
+        let capture = crate::util::log_capture::Capture::default();
+        let _guard = capture.install();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let t0 = std::time::Instant::now();
+        let refused_after = |secs: u64| {
+            let check = ShardMeshCheck::default();
+            let publisher = quil_p2p::PeerId::random();
+            let deliver = |secs: u64, seqno: u64, n: u32| {
+                let at = t0 + Duration::from_secs(secs);
+                let data = submission_of(n, LIVE_SHIELD);
+                check.verdict_at(at, Some(&publisher), Some(seqno), &topic, &data) == Accept
+            };
+            assert!(deliver(0, 1 << 40, 0), "the first shield is taken");
+            (1..=3)
+                .filter(|n| !deliver(secs, u64::from(*n), *n))
+                .count()
+        };
+        let refused = [refused_after(5), refused_after(10)];
+        let lines = mesh_lines(&capture, " INFO ", "below its newest");
+        assert!(
+            refused == [3, 1]
+                && lines.len() == 2
+                && lines[0].contains("allowance=\"stale\"")
+                && lines[1].contains("allowance=\"restart\"")
+                && lines[1].contains("max_messages=16 max_bytes=393216"),
+            "A FAR SUBMISSION'S REFUSAL MISNAMED: of three far shields refused while the highest rises and once it is quiet {refused:?}, lines {lines:?}"
+        );
+    }
+
+    /// The end of a stretch of submissions taken without a budget is not
+    /// logged while the publisher table is still full, however long none
+    /// came; it is once the table has room.
+    #[test]
+    fn a_full_publisher_table_is_not_reported_to_have_room() {
+        let capture = crate::util::log_capture::Capture::default();
+        let _guard = capture.install();
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let data = submission(0);
+        let t0 = std::time::Instant::now();
+        let send = |secs: u64, seqno: u64, publisher: &quil_p2p::PeerId| {
+            let at = t0 + Duration::from_secs(secs);
+            check.verdict_at(at, Some(publisher), Some(seqno), &topic, &data) == Accept
+        };
+        let table: Vec<quil_p2p::PeerId> = (0..MAX_PUBLISHERS)
+            .map(|_| quil_p2p::PeerId::random())
+            .collect();
+        let newcomer = |secs: u64| send(secs, 1, &quil_p2p::PeerId::random());
+        let ends = || mesh_lines(&capture, " INFO ", "has room again").len();
+        let taken =
+            table.iter().all(|key| send(0, 1, key)) && newcomer(1) && send(70, 2, &table[0]);
+        let while_full = ends();
+        let taken = taken && newcomer(130);
+        assert!(taken, "every submission is taken");
+        assert!(
+            while_full == 0,
+            "ROOM REPORTED WHILE THE PUBLISHER TABLE IS FULL: {while_full} lines"
+        );
+        assert!(
+            ends() == 1,
+            "NO END REPORTED ONCE THE PUBLISHER TABLE HAS ROOM: {} lines",
+            ends()
+        );
+    }
+
+    /// While the publisher table is full, submissions taken without a budget
+    /// are reported: a line at the start, one a minute with the count since
+    /// the last, and one once the table has had room for a minute.
+    #[test]
+    fn submissions_taken_without_a_budget_are_reported_until_the_table_has_room() {
+        #[derive(Clone, Default)]
+        struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let check = ShardMeshCheck::default();
+        let topic = quil_engine::bitmasks::shard_dispatch_bitmask(&[7u8; 32]);
+        let data = submission(0);
+        let t0 = std::time::Instant::now();
+        let send = |secs: u64, seqno: u64, publisher: &quil_p2p::PeerId| {
+            let at = t0 + Duration::from_secs(secs);
+            check.verdict_at(at, Some(publisher), Some(seqno), &topic, &data) == Accept
+        };
+        let table: Vec<quil_p2p::PeerId> = (0..MAX_PUBLISHERS)
+            .map(|_| quil_p2p::PeerId::random())
+            .collect();
+        let newcomer = |secs: u64| send(secs, 1, &quil_p2p::PeerId::random());
+        let taken = tracing::subscriber::with_default(subscriber, || {
+            table.iter().all(|key| send(0, 1, key))
+                && (0..3).all(|_| newcomer(1))
+                && table.iter().all(|key| send(55, 2, key))
+                && newcomer(61)
+                && newcomer(130)
+        });
+        let logged = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let reported: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains("publisher table"))
+            .collect();
+        assert!(taken, "every submission is taken");
+        assert!(
+            reported.len() == 3
+                && reported[0].contains("WARN")
+                && reported[0].contains(" unbudgeted=1 ")
+                && reported[1].contains("WARN")
+                && reported[1].contains(" unbudgeted=3 ")
+                && reported[2].contains("INFO")
+                && reported[2].contains(" unbudgeted=4 "),
+            "SUBMISSIONS TAKEN WITHOUT A BUDGET UNREPORTED: three at 1 s, one at 61 s and room from 130 s logged {reported:#?}"
         );
     }
 
