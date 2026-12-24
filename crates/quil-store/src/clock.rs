@@ -254,6 +254,13 @@ struct GlobalFrameMemory {
     /// Heights whose record did not read after
     /// [`RocksClockStore::fill_global_frame`] replaced it.
     unrepaired: Mutex<std::collections::BTreeSet<u64>>,
+    /// The dead bytes in blob files at the last request prune pass, while
+    /// it has RocksDB collect them; `None` while it does not.
+    blob_garbage_collecting: Mutex<Option<u64>>,
+    /// What holds back a request prune pass's rewrite of the store.
+    rewrite_wait: Mutex<retention::RewriteWait>,
+    #[cfg(test)]
+    rewrite_test: Mutex<retention::RewriteTest>,
 }
 
 /// A hold of the GLOBAL frame writer lock this long is reported, as it stalls

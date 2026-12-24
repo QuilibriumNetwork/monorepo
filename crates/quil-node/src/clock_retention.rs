@@ -14,8 +14,10 @@
 //!   `QUIL_PRUNE_GLOBAL_REQUESTS_KEEP` (default and minimum two days of
 //!   frames) below the head. Headers are kept. A pass compacts the pruned
 //!   range only once table files of pruned bodies reach
-//!   `RocksClockStore::REQUEST_RECLAIM_BYTES`. A worker's first pass waits
-//!   an extra minute per core (repeating after an hour of cores).
+//!   `RocksClockStore::REQUEST_RECLAIM_BYTES`, and moves live values out of
+//!   blob files only once dead ones take a quarter of the blob bytes. A
+//!   worker's first pass waits an extra minute per core (repeating after an
+//!   hour of cores).
 //! - `QUIL_PRUNE_UNSERVED_SHARD_FRAMES`: on a regular master, every
 //!   `QUIL_PRUNE_INTERVAL_SECS` (first after an hour), delete the stored
 //!   frames of shards no worker or engine of the node serves whose latest
@@ -238,6 +240,7 @@ fn report_request_prune(
             retained_from = pass.retained_from, dead_mib = pass.dead_bytes >> 20,
             reclaim = if pass.compacted { "compacted" } else if pass.withheld { "withheld" }
                 else if pass.compaction_failed.is_some() { "failed" } else { "deferred" },
+            compaction_failed = pass.compaction_failed.as_deref(),
             reclaim_at_mib = quil_store::RocksClockStore::REQUEST_RECLAIM_BYTES >> 20,
             secs = started.elapsed().as_secs(), "pruned GLOBAL request bodies");
     }

@@ -98,11 +98,8 @@ pub(crate) trait Tables {
 
 type Tombstone = (Vec<u8>, Vec<u8>);
 
-/// Read, with checksums and past the block cache, the table files of
-/// `family` (named `name`; `None`: not known, so every family's) of `db`
-/// that a compaction of `[start, end]` would take, and of the values they
-/// keep in blob files those it would move ([`Values`]). The names of the
-/// table files read.
+/// [`read_compaction_files_at`] the cutoff in force.
+#[cfg(test)]
 pub(crate) fn read_compaction_files(
     db: &DB,
     family: Option<&rocksdb::ColumnFamily>,
@@ -110,16 +107,37 @@ pub(crate) fn read_compaction_files(
     start: Option<&[u8]>,
     end: Option<&[u8]>,
 ) -> Result<HashSet<String>, String> {
+    read_compaction_files_at(db, family, name, start, end, None)
+}
+
+/// Read, with checksums and past the block cache, the table files of
+/// `family` (named `name`; `None`: not known, so every family's) of `db`
+/// that a compaction of `[start, end]` would take, and of the values they
+/// keep in blob files those it would move ([`Values`]). The names of the
+/// table files read. The compaction will run at the blob age cutoff
+/// `cutoff` (`None`: the one in force).
+pub(crate) fn read_compaction_files_at(
+    db: &DB,
+    family: Option<&rocksdb::ColumnFamily>,
+    name: Option<&str>,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    cutoff: Option<f64>,
+) -> Result<HashSet<String>, String> {
     let property = |name: &str| super::family_property(db, family, name);
     let range = Span {
         lower: start.map(<[u8]>::to_vec),
         upper: end.map(<[u8]>::to_vec),
     };
+    let mut options = name.and_then(|name| family_options(db.path(), name).ok());
+    if let (Some(options), Some(cutoff)) = (&mut options, cutoff) {
+        options.age_cutoff = cutoff;
+    }
     let mut tables = Files {
         dir: db.path(),
         blobs: name.is_none() || property("rocksdb.num-blob-files") != Some(0),
         read: HashMap::new(),
-        options: name.and_then(|name| family_options(db.path(), name).ok()),
+        options,
     };
     let mut restarts = 0;
     loop {
@@ -450,7 +468,8 @@ impl<'a, 't, T: Tables> Pass<'a, 't, T> {
 ///
 /// RocksDB reads the value of an entry it keeps, where its blob file is
 /// among the oldest ([`oldest_files`]); one it drops, or that stays in a
-/// younger file, it does not (`GarbageCollectBlobIfNeeded`). Damage in
+/// younger file, it does not (`GarbageCollectBlobIfNeeded`). At a cutoff of
+/// 0 no file is old in any step, so it reads none. Damage in
 /// those must not withhold a compaction which never meets it, and they are
 /// most of what an eviction's files name. Where the files do not tell
 /// whether RocksDB reads a value, it is read here:
@@ -488,7 +507,8 @@ impl Values<'_> {
         let mut from = 0;
         loop {
             let to = match self.options {
-                Some(options) if !options.collects => 0,
+                // Of any count of blob files a cutoff of 0 takes none.
+                Some(options) if !options.collects || options.age_cutoff <= 0.0 => 0,
                 Some(options) if self.one_step(whole) => {
                     self.oldest(tables, options.age_cutoff, live)?
                 }

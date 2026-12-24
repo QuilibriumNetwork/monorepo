@@ -16,7 +16,8 @@ const CHUNKS: u32 = 10;
 const CHUNK: usize = 64 << 10;
 /// The age cutoff a store has by default, under which a compaction moves
 /// the values of the oldest quarter of the blob files, and the one that
-/// moves them all.
+/// moves them all. A master's store has [`NONE`], which moves none.
+const NONE: f64 = 0.0;
 const QUARTER: f64 = 0.25;
 const ALL: f64 = 1.0;
 
@@ -111,7 +112,7 @@ fn compact_checked(db: &DB) -> Result<(), super::RangeCompactionError> {
 /// the compaction must not withhold it.
 #[test]
 fn an_eviction_drops_a_damaged_value() {
-    for cutoff in [QUARTER, ALL] {
+    for cutoff in [NONE, QUARTER, ALL] {
         let dir = tempfile::tempdir().unwrap();
         let db = replicas(dir.path(), cutoff, Some((0, 4)));
         evict(&db);
@@ -146,6 +147,7 @@ fn an_eviction_drops_a_damaged_value() {
 #[test]
 fn a_damaged_value_the_eviction_moves_withholds_it() {
     for (cutoff, replica, moved) in [
+        (NONE, 1, false),
         (QUARTER, 1, true),
         (QUARTER, REPLICAS - 1, false),
         (ALL, REPLICAS - 1, true),
@@ -176,6 +178,31 @@ fn a_damaged_value_the_eviction_moves_withholds_it() {
     }
 }
 
+/// The read before a compaction goes by the cutoff in force, not the one
+/// the store opened with: at 1.0 it meets the damaged value the compaction
+/// would move, and at 0 it leaves it, as the compaction does. The value is
+/// where the cutoff at open gives the other answer: in the youngest blob
+/// file for 1.0, in one of the oldest for 0.
+#[test]
+fn the_read_goes_by_the_cutoff_in_force() {
+    for (cutoff, replica, moved) in [("1", REPLICAS - 1, true), ("0", 1, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = replicas(dir.path(), QUARTER, Some((replica, 4)));
+        evict(&db);
+        db.set_options(&[("blob_garbage_collection_age_cutoff", cutoff)])
+            .unwrap();
+        let compacted = compact_checked(&db);
+        // Met by the read, not by a compaction it let start.
+        let followed = match &compacted {
+            Ok(()) => !moved,
+            Err(super::RangeCompactionError::Unread(_)) => moved,
+            Err(_) => false,
+        };
+        assert!(followed, "CUTOFF-NOT-FOLLOWED: at {cutoff}: {compacted:?}");
+        db.put(key(0), b"after").expect("the store still writes");
+    }
+}
+
 /// A damaged value another replaced is dropped too, unless a snapshot older
 /// than the newer value still reads it.
 #[test]
@@ -193,6 +220,62 @@ fn a_damaged_value_a_newer_one_hides_is_read_only_for_a_snapshot() {
             "a snapshot held: {held}; the compaction failed: {compacted:?}"
         );
         drop(snapshot);
+        db.put(key(0), b"after").expect("the store still writes");
+    }
+}
+
+/// Where the compaction goes down several levels, a store that moves no
+/// value in its blob files has none read before it: a damaged one that is
+/// kept does not withhold the space of the evicted. At the default cutoff a
+/// later step may move any of them, so there each one kept is read first.
+#[test]
+fn a_store_that_moves_no_value_reads_none_over_several_levels() {
+    for (cutoff, met) in [(0.0, false), (QUARTER, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        // In the youngest blob file, which no first step at a quarter moves.
+        drop(replicas(dir.path(), cutoff, Some((REPLICAS - 1, 4))));
+        let mut fixed = blob_options(cutoff);
+        fixed.set_level_compaction_dynamic_level_bytes(false);
+        let db = DB::open(&fixed, dir.path()).unwrap();
+        // An ingested table file goes to the level above the last that has a
+        // key among its own: a replica's, at the last level.
+        let end = key(REPLICAS * CHUNKS);
+        let ingested = dir.path().join("between");
+        let mut writer = rocksdb::SstFileWriter::create(&fixed);
+        writer.open(&ingested).unwrap();
+        for n in [2, 1] {
+            let between = [key(REPLICAS * CHUNKS - n), b"-".to_vec()].concat();
+            writer.put(between, b"between").unwrap();
+        }
+        writer.finish().unwrap();
+        db.ingest_external_file(vec![&ingested]).unwrap();
+        evict(&db);
+        let mut levels: Vec<_> = db.live_files().unwrap().iter().map(|f| f.level).collect();
+        levels.sort_unstable();
+        assert_eq!(levels, [0, 5, 6], "the control: files at three levels");
+        let blobs = || db.property_int_value("rocksdb.num-blob-files").unwrap();
+        let before = blobs();
+        let compacted =
+            super::compact_range_checked(&db, None, Some(key(0)), Some(&end), &reclaiming());
+        println!("KIT-REACH levels cutoff={cutoff} {compacted:?}");
+        if met {
+            let withheld = match &compacted {
+                Err(super::RangeCompactionError::Unread(cause)) => cause.contains("Corruption"),
+                _ => false,
+            };
+            assert!(
+                withheld,
+                "KEPT-VALUE-UNREAD: cutoff {cutoff}: {compacted:?}"
+            );
+            assert_eq!(blobs(), before, "nothing compacted");
+        } else {
+            assert_eq!(compacted, Ok(()), "UNMOVED-VALUE-READ: cutoff {cutoff}");
+            assert_eq!(
+                blobs(),
+                before.map(|files| files - 1),
+                "the evicted replica's blob file is gone"
+            );
+        }
         db.put(key(0), b"after").expect("the store still writes");
     }
 }
@@ -272,7 +355,7 @@ fn compact_damaged(seed: u64, dir: &Path) -> (bool, bool) {
         state ^= state << 17;
         (state >> 32) as u32 % below
     };
-    let mut options = blob_options([0.0, QUARTER, 0.5, ALL][random(4) as usize]);
+    let mut options = blob_options([NONE, QUARTER, 0.5, ALL][random(4) as usize]);
     options.set_num_levels([2, 3, 4, 7][random(4) as usize]);
     options.set_level_compaction_dynamic_level_bytes(random(2) == 0);
     options.set_target_file_size_base(1 << 10);

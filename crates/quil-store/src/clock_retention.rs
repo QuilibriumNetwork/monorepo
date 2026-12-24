@@ -2,7 +2,10 @@
 //! only through a [`quil_forest::DisjointBatch`] confined to their own key
 //! family, so they never invalidate an in-flight atomic execution plan, and
 //! both have a dry run that measures what a pass would delete.
+use std::time::{Duration, Instant};
+
 use prost::Message;
+use quil_forest::storage_health;
 use quil_types::error::{QuilError, Result};
 use quil_types::proto::global;
 
@@ -68,10 +71,50 @@ pub struct RequestPrune {
     /// ([`damage_known`](quil_forest::CoordinatedDb::damage_known)), so the
     /// pass did not compact.
     pub withheld: bool,
-    /// Why that compaction failed, which the store's compaction has told:
-    /// the bodies stay removed, and RocksDB's own compaction frees their
-    /// space.
+    /// Why that compaction, or the collection of mixed blob files a pass
+    /// may run after it or alone, failed: the bodies stay removed, and
+    /// RocksDB's own compaction frees their space.
     pub compaction_failed: Option<String>,
+}
+
+/// A rewrite of the store ([`RocksClockStore::rewrite_store`]) still running
+/// after this logs one overrun warning: a request prune interval, so passes
+/// wait for it.
+const REWRITE_BUDGET: Duration = Duration::from_secs(600);
+/// The wait after a failed rewrite, doubled by each failure after it up to
+/// [`REWRITE_RETRY_MAX`]: one that fails late has written most of the store.
+const REWRITE_RETRY: Duration = Duration::from_secs(3600);
+const REWRITE_RETRY_MAX: Duration = Duration::from_secs(24 * 3600);
+/// How often a lack of room for the rewrite is logged while it lasts.
+const NO_ROOM_REPEAT: Duration = Duration::from_secs(6 * 3600);
+
+/// What holds back the rewrite of the store, until one succeeds or the dead
+/// values it is for are gone.
+#[derive(Default)]
+pub(super) struct RewriteWait {
+    /// The rewrites that failed in a row, and when the next may start.
+    failures: u32,
+    until: Option<Instant>,
+    /// When a lack of room was last logged.
+    no_room_logged: Option<Instant>,
+}
+
+/// What a test has the rewrite's checks see.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct RewriteTest {
+    /// The filesystem's free bytes, instead of the real ones.
+    free_bytes: Option<u64>,
+    /// How far ahead of the real time the waits are.
+    ahead: Duration,
+}
+
+/// The most a rewrite of a store of `files` writes before RocksDB deletes
+/// the files it read: every table file and every live value once more. The
+/// dead values are counted too, which leaves room for the values of the
+/// upper levels, few beside the last's, that it moves once per level.
+fn rewrite_bytes(files: quil_forest::FileBytes) -> u64 {
+    files.tables.saturating_add(files.live_blobs)
 }
 
 fn store(error: impl std::fmt::Display) -> QuilError {
@@ -325,26 +368,12 @@ impl RocksClockStore {
         let dead_bytes = self.dead_request_bytes(&start, &end)?;
         let due = dead_bytes >= reclaim_at;
         let withheld = due && self.db.damage_known();
-        let mut compacted = due && !withheld;
-        let mut compaction_failed = None;
-        if compacted {
-            // Bottommost files too: there the bodies usually sit. Dropping
-            // their keys lets RocksDB delete a blob file of dead bodies
-            // alone.
-            let mut options = rocksdb::CompactOptions::default();
-            options.set_bottommost_level_compaction(
-                rocksdb::BottommostLevelCompaction::ForceOptimized,
-            );
-            // The deletion has committed: a failure here keeps its counts.
-            compaction_failed = self
-                .db
-                .compact_range_opt(Some(&start), Some(&end), &options)
-                .map_err(store)
-                .and_then(|()| self.collect_mixed_blob_files())
-                .err()
-                .map(|error| error.to_string());
-            compacted = compaction_failed.is_none();
-        }
+        // The deletion has committed: a failure from here on keeps its counts.
+        let compaction_failed = self
+            .reclaim_request_bodies(&start, &end, due && !withheld)
+            .err()
+            .map(|error| error.to_string());
+        let compacted = due && !withheld && compaction_failed.is_none();
         Ok(RequestPrune {
             retained_from: Some(limit),
             frames: limit - previous,
@@ -355,30 +384,229 @@ impl RocksClockStore {
         })
     }
 
-    /// Let RocksDB free the blob files that hold a live value beside dead
-    /// bodies. It moves the live values out of the oldest files up to its
-    /// age cutoff, on its own threads, but only once the cutoff covers every
-    /// file from the oldest to the next that a table file starts from: one
-    /// old value keeps all the dead files behind it. Bodies die in age
-    /// order, so the garbage sits in the oldest files: a cutoff at its share
-    /// of the blob bytes, and a tenth over, covers them and few of the
-    /// retained bodies, which a cutoff of 1.0 would rewrite. It holds until
-    /// the next pass that compacts sets its own.
+    /// Compact the deleted range `[start, end)` of request bodies where
+    /// `compact`, then collect the store's mixed blob files, unless it is
+    /// known to be damaged.
+    fn reclaim_request_bodies(&self, start: &[u8], end: &[u8], compact: bool) -> Result<()> {
+        let collecting = *self.global_memory.blob_garbage_collecting.lock().unwrap();
+        if collecting.is_some() {
+            // Or the compaction below moves the live bodies too.
+            self.set_blob_gc_age_cutoff(crate::rocksdb_store::MASTER_BLOB_GC_AGE_CUTOFF)?;
+        }
+        if compact {
+            // Bottommost files too: there the bodies usually sit. Dropping
+            // their keys lets RocksDB delete a blob file of dead bodies
+            // alone.
+            let mut options = rocksdb::CompactOptions::default();
+            options.set_bottommost_level_compaction(
+                rocksdb::BottommostLevelCompaction::ForceOptimized,
+            );
+            self.db
+                .compact_range_opt(Some(start), Some(end), &options)
+                .map_err(store)?;
+        }
+        if self.db.damage_known() {
+            return Ok(());
+        }
+        self.collect_mixed_blob_files()
+    }
+
+    /// Free the blob files that hold a live value beside dead ones, once the
+    /// dead take a quarter of the store's blob bytes. Below that nothing
+    /// moves: a file of dead bodies alone is deleted whole, and the few
+    /// mixed ones mostly become such files as the rest of their bodies die.
+    ///
+    /// At a quarter the pass raises RocksDB's age cutoff, and RocksDB moves
+    /// the live values out of the oldest files up to it, on its own threads.
+    /// It starts only if the cutoff covers every file from the oldest to the
+    /// next that a table file starts from, as one old value keeps all the
+    /// dead files behind it. Bodies die in age order, so the dead sit in the
+    /// oldest files: a cutoff at their share of the bytes, and a tenth over,
+    /// covers them and few of the retained bodies. The next pass lowers it
+    /// before its own compaction, and raises it again only while the dead
+    /// still take a quarter.
+    ///
+    /// RocksDB does not start either while the oldest files are mostly live,
+    /// whatever the later ones hold. So when a pass finds the dead bytes not
+    /// down by a quarter since the last, it rewrites the store itself: every
+    /// live value, at most three bytes per byte freed, and every table file.
+    /// The dead bytes in blob files thus stay under a quarter of them, a
+    /// third of the live ones, but for what dies while a collection runs, or
+    /// while the disk has no room for a rewrite or a failed one waits
+    /// ([`Self::rewrite_may_start`]).
     fn collect_mixed_blob_files(&self) -> Result<()> {
         let property = |name: &str| {
             let value = self.db.property_int_value(name).map_err(store)?;
             Ok::<u64, QuilError>(value.unwrap_or(0))
         };
         let total = property("rocksdb.live-blob-file-size")?;
-        if total == 0 {
+        let garbage = property("rocksdb.live-blob-file-garbage-size")?;
+        let (blob_mib, garbage_mib) = (total >> 20, garbage >> 20);
+        let mut collecting = self.global_memory.blob_garbage_collecting.lock().unwrap();
+        if total == 0 || garbage.saturating_mul(4) < total {
+            *self.global_memory.rewrite_wait.lock().unwrap() = RewriteWait::default();
+            if collecting.take().is_some() {
+                tracing::info!(
+                    blob_mib,
+                    garbage_mib,
+                    "collected the dead values in the store's blob files"
+                );
+            }
             return Ok(());
         }
-        let garbage = property("rocksdb.live-blob-file-garbage-size")?;
-        let cutoff = (garbage as f64 / total as f64 + 0.1)
-            .clamp(crate::rocksdb_store::BLOB_GC_AGE_CUTOFF, 1.0);
+        // Noted before the cutoff rises: a pass after an error lowers it.
+        let last = collecting.replace(garbage);
+        if last.is_none_or(|last| garbage <= last - last / 4) {
+            let cutoff = (garbage as f64 / total as f64 + 0.1).min(1.0);
+            tracing::info!(
+                blob_mib,
+                garbage_mib,
+                cutoff,
+                "collecting the dead values in the store's blob files: their live values move"
+            );
+            return self.set_blob_gc_age_cutoff(cutoff);
+        }
+        if !self.rewrite_may_start(garbage_mib) {
+            return Ok(());
+        }
+        tracing::info!(
+            blob_mib,
+            garbage_mib,
+            budget_s = REWRITE_BUDGET.as_secs(),
+            "rewriting the store to free the dead values in its blob files: \
+             RocksDB's own collection does not reach them"
+        );
+        let started = Instant::now();
+        if let Err(error) = self.rewrite_store(garbage_mib) {
+            // A damaged store is not compacted again before a restart.
+            if !self.db.damage_known() {
+                self.put_off_rewrite(garbage_mib, started.elapsed(), &error);
+            }
+            return Err(error);
+        }
+        *self.global_memory.rewrite_wait.lock().unwrap() = RewriteWait::default();
+        *collecting = None;
+        tracing::info!(
+            blob_mib = property("rocksdb.live-blob-file-size")? >> 20,
+            garbage_mib = property("rocksdb.live-blob-file-garbage-size")? >> 20,
+            secs = started.elapsed().as_secs(),
+            "rewrote the store to free the dead values in its blob files"
+        );
+        Ok(())
+    }
+
+    /// Whether the rewrite may start: no failed one is waiting, and the
+    /// filesystem has room for what it writes ([`rewrite_bytes`]) above the
+    /// free space at which the stores stop writing. The room is checked at
+    /// each pass and its lack logged every [`NO_ROOM_REPEAT`].
+    fn rewrite_may_start(&self, garbage_mib: u64) -> bool {
+        let now = self.rewrite_now();
+        let mut wait = self.global_memory.rewrite_wait.lock().unwrap();
+        if wait.until.is_some_and(|until| now < until) {
+            return false;
+        }
+        let needed = self
+            .db
+            .file_bytes()
+            .map(|files| rewrite_bytes(files).saturating_add(storage_health::FLOOR_FREE_BYTES));
+        let free = self.store_free_bytes();
+        if needed
+            .zip(free)
+            .is_some_and(|(needed, free)| free >= needed)
+        {
+            wait.no_room_logged = None;
+            return true;
+        }
+        let repeats = |at| now.saturating_duration_since(at) >= NO_ROOM_REPEAT;
+        if wait.no_room_logged.is_none_or(repeats) {
+            wait.no_room_logged = Some(now);
+            tracing::warn!(
+                needed_mib = needed.map(|bytes| bytes >> 20),
+                free_mib = free.map(|bytes| bytes >> 20),
+                garbage_mib,
+                scope = "this node",
+                action = "free disk space up to needed_mib; each request prune checks again and \
+                          then starts it",
+                "no room to rewrite the store, so the dead values in its blob files keep their \
+                 disk space: a rewrite writes the live ones and the table files before the old \
+                 files go"
+            );
+        }
+        false
+    }
+
+    fn store_free_bytes(&self) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(free) = self.global_memory.rewrite_test.lock().unwrap().free_bytes {
+            return Some(free);
+        }
+        storage_health::fs_usage(self.db.path()).map(|usage| usage.free_bytes)
+    }
+
+    /// The time [`RewriteWait`] goes by.
+    fn rewrite_now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now + self.global_memory.rewrite_test.lock().unwrap().ahead;
+        now
+    }
+
+    /// Have the next rewrite wait after one that failed on `error`.
+    fn put_off_rewrite(&self, garbage_mib: u64, ran: Duration, error: &QuilError) {
+        let mut wait = self.global_memory.rewrite_wait.lock().unwrap();
+        let retry = REWRITE_RETRY
+            .saturating_mul(1 << wait.failures.min(16))
+            .min(REWRITE_RETRY_MAX);
+        wait.failures = wait.failures.saturating_add(1);
+        wait.until = Some(self.rewrite_now() + retry);
+        tracing::warn!(
+            error = %storage_health::redact_paths(&error.to_string()),
+            failures = wait.failures,
+            retry_in_secs = retry.as_secs(),
+            garbage_mib,
+            secs = ran.as_secs(),
+            scope = "this node",
+            action = "check this node's disk; request pruning goes on, and the first pass after \
+                      retry_in_secs tries again",
+            "rewriting the store failed, so the dead values in its blob files keep their disk \
+             space"
+        );
+    }
+
+    /// Compact the whole store, every live value in its blob files moved.
+    fn rewrite_store(&self, garbage_mib: u64) -> Result<()> {
+        let mut options = rocksdb::CompactOptions::default();
+        // RocksDB's own compactions go on beside it, or writes would stall.
+        options.set_exclusive_manual_compaction(false);
+        options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::ForceOptimized);
+        let overrun = || {
+            tracing::warn!(
+                garbage_mib,
+                budget_s = REWRITE_BUDGET.as_secs(),
+                scope = "this node",
+                action = "check this node's disk load; it keeps running and logs its end",
+                "rewriting the store is running past its budget: the next request prune waits \
+                 for it"
+            );
+        };
+        let own = crate::rocksdb_store::MASTER_BLOB_GC_AGE_CUTOFF;
+        crate::overrun::watched("store-rewrite-watch", REWRITE_BUDGET, overrun, || {
+            self.db
+                .compact_moving_blob_values(&options, own)
+                .map_err(store)
+        })
+    }
+
+    /// Have compactions move the live values out of this share of the blob
+    /// files, the oldest.
+    fn set_blob_gc_age_cutoff(&self, cutoff: f64) -> Result<()> {
         self.db
             .set_options(&[("blob_garbage_collection_age_cutoff", &cutoff.to_string())])
-            .map_err(store)
+            .map_err(|error| {
+                store(format!(
+                    "setting blob_garbage_collection_age_cutoff to {cutoff} failed: {error}"
+                ))
+            })
     }
 
     /// Bytes no compaction has reclaimed yet in `[start, end)`, the deleted
@@ -1306,6 +1534,433 @@ mod tests {
             assert_eq!(value, Some(vec![n as u8; BODY]), "value {n}");
         }
         assert_bodies(&s, 33, 40, 40);
+    }
+
+    /// A GLOBAL request body's bytes on a regular node, about.
+    const REAL_BODY: usize = 13 << 10;
+
+    /// Bytes of live values that garbage collection moved to new blob files
+    /// in this process's master stores.
+    fn moved_blob_bytes() -> u64 {
+        crate::write_stats::StoreClass::Master
+            .options()
+            .get_ticker_count(rocksdb::statistics::Ticker::BlobDbGcBytesRelocated)
+    }
+
+    fn int(s: &RocksClockStore, name: &str) -> u64 {
+        s.db.property_int_value(name).unwrap().unwrap_or(0)
+    }
+
+    /// Return once RocksDB has no background work left.
+    fn settle(s: &RocksClockStore) {
+        while [
+            "rocksdb.num-running-compactions",
+            "rocksdb.num-running-flushes",
+            "rocksdb.compaction-pending",
+            "rocksdb.mem-table-flush-pending",
+        ]
+        .iter()
+        .any(|name| int(s, name) > 0)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Four frames above `head`, two bodies each, in a blob file of their
+    /// own; the new head.
+    fn write_four(s: &RocksClockStore, head: u64) -> u64 {
+        for n in head + 1..=head + 4 {
+            s.put_global_frame(&frame_with_bodies(n, 2, REAL_BODY), None)
+                .unwrap();
+        }
+        s.db.flush().unwrap();
+        head + 4
+    }
+
+    /// Frames of bodies the steady passes keep: twenty blob files, the
+    /// boundary in the middle of one.
+    const STEADY_KEEP: u64 = 77;
+
+    /// Twenty passes from `head`, each after four new frames and freeing
+    /// four: they move at most a tenth of what they free, and leave blob
+    /// files of `most` bytes at most, and a fiftieth for records' headers.
+    fn assert_steady_passes_move_little(s: &RocksClockStore, mut head: u64, most: u64) {
+        const PASSES: u64 = 20;
+        let four_frames = 4 * 2 * REAL_BODY as u64;
+        settle(s);
+        let before = moved_blob_bytes();
+        let mut largest = 0;
+        // The bytes moved so far and the dead ones left, after each pass.
+        let mut trail = Vec::new();
+        for _ in 0..PASSES {
+            head = write_four(s, head);
+            let pass = s
+                .prune_global_frame_requests_reclaiming_at(STEADY_KEEP, 1)
+                .unwrap();
+            assert!(pass.compacted && pass.frames == 4, "{pass:?}");
+            settle(s);
+            largest = largest.max(int(s, "rocksdb.live-blob-file-size"));
+            let dead = int(s, "rocksdb.live-blob-file-garbage-size");
+            trail.push((moved_blob_bytes() - before, dead));
+        }
+        let moved = moved_blob_bytes() - before;
+        let freed = PASSES * four_frames;
+        eprintln!("KIT-REACH steady moved={moved} freed={freed}");
+        assert!(
+            moved <= freed / 10,
+            "LIVE-BODIES-MOVED: {moved} bytes of live values moved to free {freed}: {trail:?}"
+        );
+        assert!(
+            largest <= most + most / 50,
+            "DEAD-BLOBS-KEPT: {largest} blob bytes after a pass, {most} expected at most"
+        );
+        for n in head - STEADY_KEEP..=head {
+            assert_eq!(
+                s.get_global_frame(n).unwrap(),
+                frame_with_bodies(n, 2, REAL_BODY),
+                "frame {n} reads whole"
+            );
+        }
+    }
+
+    /// At a steady retention the blob files of dead bodies go whole: the
+    /// passes do not move the live bodies whose keys share a table file with
+    /// the dead ones'.
+    #[test]
+    fn steady_request_prunes_do_not_move_the_live_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = master_store(dir.path(), 0);
+        let mut head = 0;
+        while head < STEADY_KEEP + 7 {
+            head = write_four(&s, head);
+        }
+        s.prune_global_frame_requests_reclaiming_at(STEADY_KEEP, 1)
+            .unwrap();
+        // The kept bodies, and the dead ones of the file at the boundary.
+        let most = ((STEADY_KEEP + 1).div_ceil(4) + 1) * 4 * 2 * REAL_BODY as u64;
+        assert_steady_passes_move_little(&s, head, most);
+    }
+
+    /// A collection of mixed blob files ends with the garbage it was for:
+    /// the steady passes after it move no live bodies either.
+    #[test]
+    fn a_collection_of_mixed_blob_files_ends_with_their_garbage() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = master_store(dir.path(), 0);
+        // Table files apart, or one that starts from the oldest blob file
+        // holds the keys of them all, and RocksDB does not start.
+        let table_bytes = |bytes: &str| {
+            s.db.set_options(&[("target_file_size_base", bytes)])
+                .unwrap()
+        };
+        table_bytes("65536");
+        for n in 0..64u8 {
+            s.db.put([0x30, n], noise(n as u64, 7 << 10)).unwrap();
+        }
+        let kept = |n: u64| [&[0x50u8][..], &n.to_be_bytes()].concat();
+        let mut head = 0;
+        while head < 40 {
+            s.db.put(kept(head), noise(head, REAL_BODY)).unwrap();
+            head = write_four(&s, head);
+        }
+        let before = moved_blob_bytes();
+        let pass = s.prune_global_frame_requests_reclaiming_at(7, 1).unwrap();
+        assert!(pass.compacted, "{pass:?}");
+        settle(&s);
+        assert!(
+            moved_blob_bytes() > before,
+            "the control: a collection moved the values beside the dead bodies"
+        );
+        table_bytes("67108864");
+        // The next pass finds them gone; the store then grows without one.
+        head = write_four(&s, head);
+        let pass = s.prune_global_frame_requests_reclaiming_at(10, 1).unwrap();
+        assert!(pass.compacted && pass.frames == 1, "{pass:?}");
+        while head < pass.retained_from.unwrap() + STEADY_KEEP {
+            head = write_four(&s, head);
+        }
+        for _ in 0..4 {
+            head = write_four(&s, head);
+            s.prune_global_frame_requests_reclaiming_at(STEADY_KEEP, 1)
+                .unwrap();
+            settle(&s);
+        }
+        // Bodies moved beside the ten values die there: dead values under a
+        // quarter of the blob bytes stay.
+        let live = ((STEADY_KEEP + 1) * 2 + 10) * REAL_BODY as u64;
+        assert_steady_passes_move_little(&s, head, live * 4 / 3);
+        for n in (0..40).step_by(4) {
+            let value = s.db.get(kept(n)).unwrap();
+            assert_eq!(value, Some(noise(n, REAL_BODY)), "value {n}");
+        }
+    }
+
+    /// The key of value `n`, in a blob file older than any body's.
+    fn old_key(n: u64) -> Vec<u8> {
+        [&[0x60u8][..], &n.to_be_bytes()].concat()
+    }
+
+    /// The key of value `n`, in a blob file it shares with bodies.
+    fn kept_key(n: u64) -> Vec<u8> {
+        [&[0x50u8][..], &n.to_be_bytes()].concat()
+    }
+
+    /// A master store of forty frames of bodies, each blob file with a live
+    /// value beside them, behind an older one of live values alone.
+    fn store_mixed_behind_a_live_file(dir: &std::path::Path) -> RocksClockStore {
+        let s = master_store(dir, 0);
+        // Table files of 64 KiB and 448 KiB of small values between the
+        // kinds of keys, so that no table file holds two kinds.
+        s.db.set_options(&[("target_file_size_base", "65536")])
+            .unwrap();
+        for n in 0..64u8 {
+            s.db.put([0x30, n], noise(n as u64, 7 << 10)).unwrap();
+            s.db.put([0x55, n], noise(n as u64, 7 << 10)).unwrap();
+        }
+        for n in 0..8 {
+            s.db.put(old_key(n), noise(n, REAL_BODY)).unwrap();
+        }
+        s.db.flush().unwrap();
+        // The only blob file, so no cutoff below 1.0 moves its values.
+        let mut options = rocksdb::CompactOptions::default();
+        options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+        s.db.compact_range_opt::<&[u8], &[u8]>(None, None, &options)
+            .unwrap();
+        let mut head = 0;
+        while head < 40 {
+            s.db.put(kept_key(head), noise(head, REAL_BODY)).unwrap();
+            head = write_four(&s, head);
+        }
+        s
+    }
+
+    /// Mixed blob files behind an older one that is all live are freed too,
+    /// though RocksDB, which judges the oldest first, never starts on them.
+    #[test]
+    fn a_request_prune_frees_mixed_blob_files_behind_a_live_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store_mixed_behind_a_live_file(dir.path());
+        let mut head = 40;
+        let dead_share = |s: &RocksClockStore| {
+            let garbage = int(s, "rocksdb.live-blob-file-garbage-size");
+            garbage as f64 / int(s, "rocksdb.live-blob-file-size") as f64
+        };
+        let mut shares = Vec::new();
+        for _ in 0..3 {
+            s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+            settle(&s);
+            shares.push(dead_share(&s));
+            head = write_four(&s, head);
+        }
+        eprintln!("KIT-REACH behind-live shares={shares:?}");
+        assert!(
+            shares[0] >= 0.25,
+            "the control: RocksDB alone leaves the dead values: {shares:?}"
+        );
+        assert!(
+            shares[2] < 0.25,
+            "MIXED-BEHIND-LIVE-KEPT: the dead share of the blob bytes after each pass: {shares:?}"
+        );
+        let family = rocksdb::DEFAULT_COLUMN_FAMILY_NAME;
+        let cutoff = crate::test_damage::blob_age_cutoff(dir.path(), family);
+        assert_eq!(cutoff, 0.0, "REWRITE-CUTOFF-KEPT: after the rewrite");
+        for n in 0..8 {
+            assert_eq!(s.db.get(old_key(n)).unwrap(), Some(noise(n, REAL_BODY)));
+        }
+        for n in (0..40).step_by(4) {
+            assert_eq!(s.db.get(kept_key(n)).unwrap(), Some(noise(n, REAL_BODY)));
+        }
+    }
+
+    /// A rewrite of the store that meets a damaged value ends the
+    /// collection: the cutoff is a master's 0 again, not the 1.0 of the
+    /// rewrite, and the pass keeps its counts and tells the cause.
+    #[test]
+    fn a_failed_rewrite_leaves_no_raised_cutoff() {
+        use crate::test_damage::{blob_age_cutoff, flip_in_blob_file};
+        let dir = tempfile::tempdir().unwrap();
+        let s = store_mixed_behind_a_live_file(dir.path());
+        let cutoff = || blob_age_cutoff(dir.path(), rocksdb::DEFAULT_COLUMN_FAMILY_NAME);
+        assert_eq!(cutoff(), 0.0, "a master's store opens at 0");
+        flip_in_blob_file(dir.path(), &noise(3, REAL_BODY));
+        let pass = s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        assert!(pass.compacted, "the damaged value is not moved: {pass:?}");
+        assert!(cutoff() > 0.0, "the control: the pass collects");
+        settle(&s);
+        write_four(&s, 40);
+        let pass = s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        assert!(!pass.compacted && pass.frames == 4, "{pass:?}");
+        let cause = pass.compaction_failed.unwrap_or_default();
+        assert!(cause.contains("Corruption"), "the rewrite met it: {cause}");
+        assert_eq!(cutoff(), 0.0, "REWRITE-CUTOFF-LEFT");
+        s.db.put(b"probe", b"1").expect("the store still writes");
+    }
+
+    /// The rewrite raises the cutoff only once it has read what it moves:
+    /// one that the read stops never ran at 1.0, where RocksDB's own
+    /// compactions beside the read would move the values not yet read.
+    /// RocksDB keeps the files of its last two sets of options.
+    #[test]
+    fn a_rewrite_raises_the_cutoff_only_after_its_read() {
+        use crate::test_damage::{blob_age_cutoffs, flip_in_blob_file};
+        let dir = tempfile::tempdir().unwrap();
+        let s = store_mixed_behind_a_live_file(dir.path());
+        flip_in_blob_file(dir.path(), &noise(3, REAL_BODY));
+        s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        settle(&s);
+        write_four(&s, 40);
+        let pass = s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        assert!(
+            pass.compaction_failed.is_some(),
+            "the control: the read stops the rewrite: {pass:?}"
+        );
+        let cutoffs = blob_age_cutoffs(dir.path(), rocksdb::DEFAULT_COLUMN_FAMILY_NAME);
+        eprintln!("KIT-REACH cutoffs={cutoffs:?}");
+        assert!(
+            cutoffs.len() >= 2 && cutoffs.last() == Some(&0.0),
+            "the control: the pass set the cutoff: {cutoffs:?}"
+        );
+        assert!(
+            !cutoffs.contains(&1.0),
+            "RAISED-BEFORE-READ: the cutoffs set: {cutoffs:?}"
+        );
+    }
+
+    /// The events logged on this thread, a line each: `name=value` for the
+    /// message and every field.
+    #[derive(Clone, Default)]
+    struct Lines(std::sync::Arc<std::sync::Mutex<String>>);
+
+    impl tracing::field::Visit for Lines {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            *self.0.lock().unwrap() += &format!("{field}={value:?} ");
+        }
+    }
+
+    impl tracing::Subscriber for Lines {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.is_event()
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut self.clone());
+            self.0.lock().unwrap().push('\n');
+        }
+    }
+
+    /// What `run` logs on this thread.
+    fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+        let lines = Lines::default();
+        let out = tracing::subscriber::with_default(lines.clone(), run);
+        let text = lines.0.lock().unwrap().clone();
+        (out, text)
+    }
+
+    /// Four more frames above `head` and a pass over them, which frees
+    /// their share: the new head, the pass, and whether the dead values
+    /// still take a quarter of the blob bytes after it.
+    fn next_pass(s: &RocksClockStore, head: u64) -> (u64, RequestPrune, bool) {
+        let head = write_four(s, head);
+        let pass = s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        settle(s);
+        let garbage = int(s, "rocksdb.live-blob-file-garbage-size");
+        let kept = garbage * 4 >= int(s, "rocksdb.live-blob-file-size");
+        (head, pass, kept)
+    }
+
+    /// Without room for the table files and the live values once more above
+    /// the floor, the store is not rewritten: the passes prune on and say
+    /// so once. With the room back, the next one rewrites it.
+    #[test]
+    fn the_store_is_rewritten_only_with_room_for_it() {
+        const NO_ROOM: &str = "no room to rewrite the store";
+        let dir = tempfile::tempdir().unwrap();
+        let s = store_mixed_behind_a_live_file(dir.path());
+        let free = |bytes: u64| {
+            let free = storage_health::FLOOR_FREE_BYTES + bytes;
+            s.global_memory.rewrite_test.lock().unwrap().free_bytes = Some(free);
+        };
+        s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        settle(&s);
+        let files = s.db.file_bytes().unwrap();
+        let mut head = 40;
+        // Room for the live values, those of the two passes' frames too,
+        // but not for the table files beside them.
+        let room = files.live_blobs + files.tables / 2;
+        free(room);
+        let ((), lines) = logged(|| {
+            for _ in 0..2 {
+                let (at, pass, kept) = next_pass(&s, head);
+                head = at;
+                let files = s.db.file_bytes().unwrap();
+                eprintln!("KIT-REACH room={room} {files:?}");
+                assert!(
+                    kept,
+                    "REWRITTEN-WITHOUT-ROOM: {room} and the floor, {files:?}, {pass:?}"
+                );
+                // The pass wrote no more after its check of the room.
+                assert!(
+                    files.live_blobs <= room && room < files.tables + files.live_blobs,
+                    "the control: room for the values alone: {room}, {files:?}"
+                );
+                assert!(
+                    pass.frames == 4 && pass.compacted && pass.compaction_failed.is_none(),
+                    "the pass prunes on: {pass:?}"
+                );
+            }
+        });
+        eprintln!("KIT-REACH no-room {files:?} {lines}");
+        assert_eq!(lines.matches(NO_ROOM).count(), 1, "NO-ROOM-LINES: {lines}");
+        assert!(
+            lines.contains("needed_mib=") && lines.contains("free_mib="),
+            "{lines}"
+        );
+        free(2 * files.total());
+        let (_, pass, kept) = next_pass(&s, head);
+        assert!(!kept, "ROOM-BACK-UNUSED: {pass:?}");
+        assert!(pass.compaction_failed.is_none(), "{pass:?}");
+    }
+
+    /// A rewrite that fails on anything but damage is not tried again on
+    /// the next pass, only once its wait is over, though its cause is gone.
+    #[test]
+    fn a_failed_rewrite_waits_before_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store_mixed_behind_a_live_file(dir.path());
+        s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        settle(&s);
+        // The oldest blob file, of live values alone, out of the read's
+        // reach.
+        let blob = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "blob"))
+            .min()
+            .unwrap();
+        let aside = blob.with_extension("aside");
+        std::fs::rename(&blob, &aside).unwrap();
+        let (head, pass, _) = next_pass(&s, 40);
+        std::fs::rename(&aside, &blob).unwrap();
+        eprintln!("KIT-REACH failed-rewrite {pass:?}");
+        assert!(
+            pass.compaction_failed.is_some() && !s.db.damage_known(),
+            "the control: the rewrite fails without damage: {pass:?}"
+        );
+        let (head, pass, kept) = next_pass(&s, head);
+        assert!(kept, "RETRIED-AT-ONCE: {pass:?}");
+        assert!(pass.frames == 4 && pass.compacted, "{pass:?}");
+        s.global_memory.rewrite_test.lock().unwrap().ahead = REWRITE_RETRY;
+        let (_, pass, kept) = next_pass(&s, head);
+        assert!(!kept, "NEVER-RETRIED: {pass:?}");
+        for n in 0..8 {
+            assert_eq!(s.db.get(old_key(n)).unwrap(), Some(noise(n, REAL_BODY)));
+        }
     }
 
     /// Below the threshold a master's pass reports the dead bodies and

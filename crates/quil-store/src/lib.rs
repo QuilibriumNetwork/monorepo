@@ -13,6 +13,7 @@ mod live_view;
 pub mod migration;
 pub mod open_files;
 mod overlay;
+mod overrun;
 pub mod replica_store;
 mod retention;
 mod rocksdb_store;
