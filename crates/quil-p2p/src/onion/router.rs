@@ -20,7 +20,7 @@ use super::CircuitId;
 const CIRCUIT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// A hop in an onion circuit.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CircuitHop {
     /// Peer ID of the relay node.
     pub peer_id: Vec<u8>,
@@ -35,6 +35,27 @@ pub struct CircuitHop {
     pub create_ciphertext: Vec<u8>,
     /// Multiaddr of the relay.
     pub addr: String,
+}
+
+/// Every field but the shared secret, which keys the hop's layer.
+impl std::fmt::Debug for CircuitHop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured, so a new field fails to compile until it is listed.
+        let Self {
+            peer_id,
+            kem_public_key,
+            shared_secret: _,
+            create_ciphertext,
+            addr,
+        } = self;
+        f.debug_struct("CircuitHop")
+            .field("peer_id", peer_id)
+            .field("kem_public_key", kem_public_key)
+            .field("shared_secret", &"redacted")
+            .field("create_ciphertext", create_ciphertext)
+            .field("addr", addr)
+            .finish()
+    }
 }
 
 /// Per-circuit byte counters.
@@ -343,6 +364,21 @@ mod tests {
             addr: "127.0.0.1:9000".to_string(),
             ..Default::default()
         }
+    }
+
+    /// A hop's shared secret, which keys its layer of the circuit, is never
+    /// printed.
+    #[test]
+    fn a_hop_secret_never_reaches_debug_output() {
+        let hop = make_hop(b"relay", &[0x5e; 32]);
+        let shown = format!("{hop:?}");
+        if shown.contains("94, 94") {
+            panic!("VULNERABLE: an onion hop's shared secret is printed by Debug");
+        }
+        assert!(
+            shown.contains("127.0.0.1:9000"),
+            "Debug no longer shows the other fields: {shown}"
+        );
     }
 
     #[tokio::test]

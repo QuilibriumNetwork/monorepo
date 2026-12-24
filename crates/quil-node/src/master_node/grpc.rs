@@ -4509,25 +4509,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         // `PROTOCOL_ROUTING`; the lookup returns its stream multiaddrs (as Go's
         // `validatePeer` + `ConnectToPeer` do). The circuit crypto is the PQ
         // sntrup761 KEM + AES-GCM stack in `quil_p2p::onion`.
-        let pic_for_onion = peer_info_cache.clone();
-        let onion_peer_lookup: quil_rpc::onion_service::PeerRoutingLookup =
-            Arc::new(move |peer_id: &[u8]| {
-                let map = pic_for_onion.read();
-                let info = map.get(peer_id)?;
-                let has_routing = info
-                    .capabilities
-                    .iter()
-                    .any(|c| c.protocol_identifier == quil_rpc::onion_service::PROTOCOL_ROUTING);
-                if !has_routing {
-                    return None;
-                }
-                Some(
-                    info.reachability
-                        .first()
-                        .map(|r| r.stream_multiaddrs.clone())
-                        .unwrap_or_default(),
-                )
-            });
+        let onion_peer_lookup = onion_peer_lookup(peer_info_cache.clone());
         // With the node's ed448 seed the transport gains an OUTBOUND dialer
         // (`ensure_connected` opens pqnoise client streams to peers), so this node
         // can proactively build circuits and forward to hops that haven't dialed
@@ -4573,17 +4555,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     // PROTOCOL_ROUTING. Circuits therefore stay inside the network;
                     // an open-web address is never a hop. (Self-connection is
                     // rejected separately by OnionNode + the transport.)
-                    let pic_for_validator = peer_info_cache.clone();
-                    let onion_peer_validator: quil_p2p::onion::PeerValidator =
-                        Arc::new(move |peer_id: &[u8]| {
-                            let map = pic_for_validator.read();
-                            map.get(peer_id).is_some_and(|info| {
-                                info.capabilities.iter().any(|c| {
-                                    c.protocol_identifier
-                                        == quil_rpc::onion_service::PROTOCOL_ROUTING
-                                })
-                            })
-                        });
+                    let onion_peer_validator = onion_peer_validator(peer_info_cache.clone());
                     // Exit consumer: when a circuit terminates here, proxy its
                     // payload to another peer's gRPC and relay the response back.
                     // AUTHORIZATION allow-list — only these methods may be reached
@@ -5165,6 +5137,41 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     Ok(())
 }
 
+/// The stream addresses of a peer onion circuits may traverse: one whose
+/// PeerInfo is in `peers` and advertises
+/// [`PROTOCOL_ROUTING`](quil_rpc::onion_service::PROTOCOL_ROUTING). `None`
+/// for any other peer.
+fn onion_peer_lookup(
+    peers: super::peer_info_file::PeerInfoCache,
+) -> quil_rpc::onion_service::PeerRoutingLookup {
+    Arc::new(move |peer_id: &[u8]| {
+        let map = peers.read();
+        let info = map.get(peer_id)?;
+        let has_routing = info
+            .capabilities
+            .iter()
+            .any(|c| c.protocol_identifier == quil_rpc::onion_service::PROTOCOL_ROUTING);
+        if !has_routing {
+            return None;
+        }
+        Some(
+            info.reachability
+                .first()
+                .map(|r| r.stream_multiaddrs.clone())
+                .unwrap_or_default(),
+        )
+    })
+}
+
+/// Whether a circuit may extend to a peer: only one [`onion_peer_lookup`]
+/// knows, so circuits stay inside the network.
+fn onion_peer_validator(
+    peers: super::peer_info_file::PeerInfoCache,
+) -> quil_p2p::onion::PeerValidator {
+    let lookup = onion_peer_lookup(peers);
+    Arc::new(move |peer_id: &[u8]| lookup(peer_id).is_some())
+}
+
 /// This node's onion link transport, dialing peers only with `dialer`. On
 /// mainnet a link is dialed only at a peer's public address: its PeerInfo
 /// names the address, so a loopback or private one would point this node
@@ -5710,6 +5717,45 @@ mod onion_exit_tests {
                 "network {network}: [dialing link, server-only link, exit]"
             );
         }
+    }
+
+    /// Circuits reach only peers whose cached PeerInfo advertises routing, at
+    /// the stream addresses it names; the cache is read at each call.
+    #[test]
+    fn onion_circuits_reach_only_cached_peers_that_advertise_routing() {
+        const ADDR: &str = "/ip4/203.0.113.7/tcp/8340";
+        let peer = |capability: u32| quil_p2p::CanonicalPeerInfo {
+            reachability: vec![quil_p2p::CanonicalReachability {
+                stream_multiaddrs: vec![ADDR.into()],
+                ..Default::default()
+            }],
+            capabilities: vec![quil_p2p::CanonicalCapability {
+                protocol_identifier: capability,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let routing = quil_rpc::onion_service::PROTOCOL_ROUTING;
+        let peers = super::super::peer_info_file::PeerInfoCache::default();
+        let lookup = super::onion_peer_lookup(peers.clone());
+        let validator = super::onion_peer_validator(peers.clone());
+        assert!(!validator(b"router"), "a hop outside the cache is taken");
+        peers.write().extend([
+            (b"router".to_vec(), peer(routing)),
+            (b"other".to_vec(), peer(routing + 1)),
+        ]);
+        assert_eq!(lookup(b"router"), Some(vec![ADDR.to_string()]));
+        assert!(validator(b"router"), "a routing peer is refused as a hop");
+        assert!(
+            !validator(b"other"),
+            "a peer that does not route is taken as a hop"
+        );
+        assert_eq!(
+            lookup(b"other"),
+            None,
+            "a peer that does not route is dialed"
+        );
+        assert_eq!(lookup(b"unknown"), None, "an unknown peer is dialed");
     }
 
     /// Anonymous circuits leave through the exit under this node's

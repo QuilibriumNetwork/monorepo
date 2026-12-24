@@ -13,7 +13,7 @@ use quil_types::error::{QuilError, Result};
 use crate::KeyManager;
 
 /// A key entry in the YAML keystore file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StoredKey {
     pub id: String,
     /// Key type: 0=Ed448, 1=X448, 2=BLS48581G1, 3=BLS48581G2, 4=Decaf448
@@ -25,6 +25,26 @@ pub struct StoredKey {
     /// Hex-encoded encrypted private key: [12-byte IV][AES-GCM ciphertext].
     #[serde(rename = "privateKey")]
     pub private_key: String,
+}
+
+/// Every field but the private key: with no encryption key configured it is
+/// encrypted under a publicly known one.
+impl std::fmt::Debug for StoredKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured, so a new field fails to compile until it is listed.
+        let Self {
+            id,
+            key_type,
+            public_key,
+            private_key: _,
+        } = self;
+        f.debug_struct("StoredKey")
+            .field("id", id)
+            .field("key_type", key_type)
+            .field("public_key", public_key)
+            .field("private_key", &"redacted")
+            .finish()
+    }
 }
 
 /// The keystore entry that holds the node's Falcon prover identity; it alone
@@ -2547,6 +2567,26 @@ pub(crate) mod tests {
         assert_eq!(parsed.key_type, original.key_type);
         assert_eq!(parsed.public_key, original.public_key);
         assert_eq!(parsed.private_key, original.private_key);
+    }
+
+    /// A stored private key is never printed: without a configured
+    /// encryption key it is encrypted under a publicly known one.
+    #[test]
+    fn a_stored_private_key_never_reaches_debug_output() {
+        let key = StoredKey {
+            id: "q-prover-key".into(),
+            key_type: 8,
+            public_key: "deadbeef".into(),
+            private_key: "5eed".repeat(16),
+        };
+        let shown = format!("{key:?}");
+        if shown.contains(&key.private_key) {
+            panic!("VULNERABLE: a stored private key is printed by Debug");
+        }
+        assert!(
+            shown.contains("q-prover-key") && shown.contains("deadbeef"),
+            "Debug no longer shows the other fields: {shown}"
+        );
     }
 
     #[test]
