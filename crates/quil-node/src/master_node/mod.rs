@@ -2,6 +2,8 @@ mod activation_wait;
 mod archive_ingest_queue;
 #[cfg(test)]
 mod archive_verify_tests;
+#[cfg(test)]
+mod engine_start_tests;
 mod frame_observations;
 pub(crate) mod gossip_frame_store;
 mod peer_info_bounds;

@@ -10603,6 +10603,29 @@ mod synced_size_tests {
         );
     }
 
+    /// A stored size record that does not decode is left for the next start to
+    /// rebuild: a sync must not write it back as the few sizes it could read.
+    #[test]
+    fn a_sync_leaves_a_record_that_does_not_decode() {
+        let app = [0x76; 32];
+        let source = node(Arc::new(MemStore::new()), app);
+        source
+            .add_vertex(&location(app, 0x10), &[0x10; 48])
+            .unwrap();
+        source.commit(1).unwrap();
+        let store = Arc::new(MemStore::new());
+        let target = node(store.clone(), app);
+        let txn = store.new_transaction(false).unwrap();
+        txn.set(SIZE_BUCKETS_KEY, b"cut").unwrap();
+        txn.commit().unwrap();
+        sync_adds(&source, &target, app);
+        let txn = store.new_transaction(false).unwrap();
+        assert_eq!(
+            txn.get(SIZE_BUCKETS_KEY).unwrap().as_deref(),
+            Some(&b"cut"[..])
+        );
+    }
+
     /// Buckets persisted under the first exact rule may lack synced state,
     /// so a store carrying them rebuilds once from the committed leaves.
     #[test]
