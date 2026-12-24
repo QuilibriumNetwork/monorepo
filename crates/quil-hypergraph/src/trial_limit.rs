@@ -7,7 +7,7 @@
 //!
 //! [`HypergraphCrdt::limit_trial`]: crate::HypergraphCrdt::limit_trial
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -66,14 +66,29 @@ const LATE_PART: u32 = 4;
 /// less. Left pending, it would cost every turn behind a busy parent as much.
 const NEARLY: f64 = 0.9;
 
+/// A message that rides last and ran out of time is executed again only in
+/// this much more: however slowly the room for it grows, all its attempts
+/// together take no more than a few of its last.
+const MORE_TIME: f64 = 1.25;
+
 /// Stops a message of a trial once it passes the [`TrialBudget`]. Stopped, a
 /// message fails its every later write, so it is refused and rolled back
 /// like any other and the messages after it are still measured. Checked
 /// between messages and at each write: a proof that verifies for longer is
 /// not interrupted.
+///
+/// A message that rides last ([`Self::riding_last`]) meets little room in
+/// every proposal while lighter ones keep coming, so it is judged by its own
+/// cost: it executes past what the messages kept leave of the budget until
+/// its own ends it or it is done, and is refused then
+/// ([`Self::admit_commit`]). What an earlier trial learned of its cost keeps
+/// it from being executed again where that does not fit.
 pub struct TrialLimit {
     budget: TrialBudget,
     clock: TrialClock,
+    /// By position in the trial, the least each message that rides last is
+    /// known to cost.
+    last: HashMap<usize, TrialMessage>,
     progress: Mutex<Progress>,
 }
 
@@ -97,8 +112,16 @@ impl TrialLimit {
         Self {
             budget,
             clock,
+            last: HashMap::new(),
             progress: Default::default(),
         }
+    }
+
+    /// The messages at these positions ride last, each known to cost at least
+    /// this much: nothing, before a trial stopped it.
+    pub fn riding_last(mut self, last: HashMap<usize, TrialMessage>) -> Self {
+        self.last = last;
+        self
     }
 
     fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
@@ -116,6 +139,51 @@ impl TrialLimit {
         progress.rows.clear();
         progress.messages.push(TrialMessage::default());
         self.stop_late(&mut progress, now);
+        if let Some(least) = self.last.get(&(progress.messages.len() - 1)) {
+            let room = progress.until.saturating_sub(now);
+            if self.crowded(progress.kept, least) || room < self.time_to_try(least) {
+                if let Some(message) = progress.messages.last_mut() {
+                    message.stop.get_or_insert(TrialStop::Turn);
+                }
+            }
+        }
+        refusal(&progress)
+    }
+
+    /// The time a message of this `least` cost is worth executing again in.
+    /// One that has nearly all a message may take is always tried: it is
+    /// then done or [`TrialStop::Time`].
+    fn time_to_try(&self, least: &TrialMessage) -> Duration {
+        least
+            .time
+            .mul_f64(MORE_TIME)
+            .min(self.budget.time.mul_f64(NEARLY))
+    }
+
+    /// Whether `message` does not fit beside the writes `kept`.
+    fn crowded(&self, kept: Option<(u64, u64)>, message: &TrialMessage) -> bool {
+        kept.is_some_and(|(writes, bytes)| {
+            writes.saturating_add(message.writes) > self.budget.summed_writes
+                || bytes.saturating_add(message.bytes) > self.budget.summed_bytes
+        })
+    }
+
+    /// The current message's writes are about to stay: refuse them if it is
+    /// stopped, which one of its steps can have taken for its own refusal,
+    /// or if they do not fit beside those kept, which no write of one that
+    /// rides last was refused for. Its cost is then known whole. The clock
+    /// is not read: its last write was checked against it.
+    pub(crate) fn admit_commit(&self) -> Result<()> {
+        let mut progress = self.progress();
+        if progress.done {
+            return Ok(());
+        }
+        let kept = progress.kept;
+        if let Some(message) = progress.messages.last_mut() {
+            if self.crowded(kept, message) {
+                message.stop.get_or_insert(TrialStop::Turn);
+            }
+        }
         refusal(&progress)
     }
 
@@ -154,16 +222,15 @@ impl TrialLimit {
     }
 
     /// Stop the current message if its turn has ended or its writes do not
-    /// fit beside those kept. Not for one that is done, which the proposal
-    /// can carry.
+    /// fit beside those kept; for the writes, not one that rides last. Not
+    /// for one that is done, which the proposal can carry.
     fn stop_late(&self, progress: &mut Progress, now: Duration) {
         let late = now >= progress.until;
         let kept = progress.kept;
+        let at = progress.messages.len().wrapping_sub(1);
+        let last = self.last.contains_key(&at);
         if let Some(message) = progress.messages.last_mut() {
-            let crowded = kept.is_some_and(|(writes, bytes)| {
-                writes.saturating_add(message.writes) > self.budget.summed_writes
-                    || bytes.saturating_add(message.bytes) > self.budget.summed_bytes
-            });
+            let crowded = !last && self.crowded(kept, message);
             if late && message.time >= self.budget.time.mul_f64(NEARLY) {
                 message.stop.get_or_insert(TrialStop::Time);
             } else if late || crowded {
@@ -312,6 +379,94 @@ mod tests {
         limit.keep();
         limit.finish();
         assert_eq!(stops(&limit), [None, None, Some(TrialStop::Turn), None]);
+    }
+
+    /// [`limit`] with a message that rides last, at the second position.
+    fn limit_with_last(least: TrialMessage) -> (TrialLimit, Arc<Mutex<u64>>) {
+        let (limit, now) = limit();
+        (limit.riding_last(HashMap::from([(1, least)])), now)
+    }
+
+    fn keep_one_of(limit: &TrialLimit, bytes: usize) {
+        limit.begin_message().unwrap();
+        limit.admit_write([&[1], &[0], &[2]], bytes).unwrap();
+        limit.admit_commit().unwrap();
+        limit.keep();
+    }
+
+    #[test]
+    fn a_message_riding_last_is_judged_by_its_own_writes() {
+        for (own, stop) in [(901, TrialStop::Writes), (500, TrialStop::Turn)] {
+            let (limit, _) = limit_with_last(TrialMessage::default());
+            keep_one_of(&limit, 500);
+            limit.begin_message().unwrap();
+            let written = limit.admit_write([&[1], &[1], &[2]], own);
+            assert_eq!(
+                written.is_err(),
+                stop == TrialStop::Writes,
+                "OWN-COST: stopped for the writes before it"
+            );
+            assert!(limit.admit_commit().is_err(), "COMMIT: it was let stay");
+            limit.finish();
+            assert_eq!(stops(&limit), [None, Some(stop)]);
+            assert_eq!(limit.messages()[1].bytes, own as u64 + 100);
+        }
+        let (limit, _) = limit_with_last(TrialMessage::default());
+        keep_one_of(&limit, 500);
+        keep_one_of(&limit, 300);
+        limit.finish();
+        assert_eq!(stops(&limit), [None, None], "one that fits stays");
+    }
+
+    /// Alone in the trial, it is past nothing kept.
+    #[test]
+    fn a_stopped_message_never_commits() {
+        let (limit, _) = limit();
+        limit.begin_message().unwrap();
+        assert!(limit.admit_write([&[1], &[1], &[2]], 1000).is_err());
+        assert!(
+            limit.admit_commit().is_err(),
+            "STOPPED-STAYS: a stopped message's writes were let stay"
+        );
+    }
+
+    #[test]
+    fn a_message_riding_last_is_not_begun_where_its_writes_do_not_fit() {
+        for (least, begun) in [((1, 400), true), ((1, 401), false), ((4, 0), false)] {
+            let (limit, _) = limit_with_last(TrialMessage {
+                writes: least.0,
+                bytes: least.1,
+                ..Default::default()
+            });
+            keep_one_of(&limit, 500);
+            assert_eq!(limit.begin_message().is_ok(), begun, "LEAST-WRITES");
+        }
+    }
+
+    /// Its turn ends 10.5 s after the trial starts.
+    #[test]
+    fn a_message_riding_last_is_begun_again_only_in_more_time() {
+        // Seconds the first message takes and the second is known to need.
+        for (first, least, begun) in [
+            (4, 5, true),
+            (4, 6, false),
+            // Nearly all a message may take is enough for any.
+            (1, 9, true),
+            (2, 9, false),
+        ] {
+            let (limit, now) = limit_with_last(TrialMessage {
+                time: Duration::from_secs(least),
+                ..Default::default()
+            });
+            limit.begin_message().unwrap();
+            *now.lock().unwrap() += first;
+            assert_eq!(
+                limit.begin_message().is_ok(),
+                begun,
+                "LEAST-TIME: {least} s known after {first} s"
+            );
+            limit.begin_message().expect("one behind it is begun");
+        }
     }
 
     /// Both started behind a parent and were cut at the same reading.

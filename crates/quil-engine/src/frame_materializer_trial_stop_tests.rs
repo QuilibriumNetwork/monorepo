@@ -234,7 +234,7 @@ fn a_message_that_did_not_get_its_turn_is_not_set_aside() {
 /// left the next trial no time, and every proposal went out empty.
 #[test]
 fn two_messages_that_do_not_fit_together_empty_no_proposal() {
-    let many = [0usize; 96];
+    let many = [0usize; IN_TURN];
     let (rig, raw) = rig_with_paid_bundles(&[&many, &many, &[0], &[0]]);
     let parent = rig.deploy();
     rig.put(&parent);
@@ -336,7 +336,8 @@ fn a_proposal_still_past_the_budget_when_trimmed_aims_lower_the_next_time() {
 /// The time a leader spends on its parent is taken from its trial. Counted
 /// from the trial's start, a slow parent and a message that fits alone
 /// together passed the leader timeout. The message rides once the parent is
-/// kept; nothing rides where the parent leaves no time.
+/// kept, behind the light one, as a large bundle does; nothing rides where
+/// the parent leaves no time.
 #[test]
 fn a_slow_parent_leaves_its_messages_less_time() {
     let (parents, many) = ([0usize; 96], [0usize; 800]);
@@ -390,7 +391,8 @@ fn a_slow_parent_leaves_its_messages_less_time() {
     };
 
     let clock = Arc::new(WorkClock::default());
-    assert_eq!(propose(&leader(&clock, Duration::ZERO, 0.0), 74), raw[1..]);
+    let both = [raw[2].clone(), raw[1].clone()];
+    assert_eq!(propose(&leader(&clock, Duration::ZERO, 0.0), 74), both);
     let work = clock.taken();
     // The parent takes half of the timeout, and so do the messages.
     let step = LEADER_TIMEOUT.mul_f64(0.5) / u32::try_from(work).unwrap();
@@ -408,7 +410,7 @@ fn a_slow_parent_leaves_its_messages_less_time() {
     );
     assert_eq!(rig.collector.set_aside_held(), 0, "it fits a quick parent");
     let second = propose(&slow, 75);
-    assert_eq!(second, raw[1..].to_vec(), "QUICK-PARENT: it was left out");
+    assert_eq!(second, both, "QUICK-PARENT: it was left out");
 
     let none = propose(&leader(&Default::default(), step, 0.8), 74);
     assert!(none.is_empty(), "NO-TIME: {} carried", none.len());
@@ -419,7 +421,7 @@ fn a_slow_parent_leaves_its_messages_less_time() {
 /// node's leader would have left out of it.
 #[test]
 fn a_members_execution_reads_no_trial_limit() {
-    let many = [0usize; 16];
+    let many = [0usize; IN_TURN];
     let (rig, raw) = rig_with_paid_bundles(&[&many, &[0]]);
     let parent = rig.deploy();
     rig.put(&parent);
@@ -446,7 +448,7 @@ fn a_members_execution_reads_no_trial_limit() {
     let child = crate::consensus_wire::decode_global_frame(&child).unwrap();
     let lease = late
         .prepare(context, 2, &rig.blocks, &rig.verifier, false)
-        .expect("a member executes the frame");
+        .expect("MEMBER-LIMIT: a member executes the frame");
     assert!(
         lease.matches_child(child.header.as_ref().unwrap()),
         "MEMBER-LIMIT: a member's execution depends on its leader's limit"
@@ -455,4 +457,434 @@ fn a_members_execution_reads_no_trial_limit() {
     drop(lease);
     let trimmed = proposed_frame(&rig, &late, &parent);
     assert!(trimmed.requests.is_empty(), "the leader's own trial does");
+}
+
+/// The part of the leader timeout `readings` of `step` are.
+fn part_of_timeout(readings: u64, step: Duration) -> f64 {
+    (step * u32::try_from(readings).unwrap()).as_secs_f64() / LEADER_TIMEOUT.as_secs_f64()
+}
+
+/// Light messages keep coming, and a large bundle, which rides behind them,
+/// writes more than a frame holds. The first leader to meet it sets it aside;
+/// stopped where it no longer fitted beside the light ones, it was executed
+/// up to there again in every turn.
+#[test]
+fn a_large_bundle_past_the_write_budget_costs_one_turn_behind_light_ones() {
+    let many = [0usize; 96];
+    let (rig, raw) =
+        rig_with_paid_bundles(&[&many, &[0], &[0], &[0], &[0], &[0], &[0], &[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    assert!(rig.collector.add_message(1, raw[0].clone()));
+    let one = proposed_frame(&rig, &rig.executor, &parent);
+    let (bytes, _) = writes_of(&rig, &parent, &one);
+    let work = work_of_proposal(&rig, &parent);
+    // Too long for one turn; what a frame holds of it is not.
+    let step = LEADER_TIMEOUT.mul_f64(1.2) / u32::try_from(work).unwrap();
+    let clock = Arc::new(WorkClock::default());
+    let capped =
+        Arc::new(capped_executor(&rig, bytes / 4).with_trial_clock(clock.trial_clock(step)));
+    let mut turns = Vec::new();
+    for light in raw[1..].chunks(2) {
+        for message in light {
+            assert!(rig.collector.add_message(1, message.clone()));
+        }
+        let frame = proposed_frame(&rig, &capped, &parent);
+        assert_eq!(carried(&frame.requests), light, "the light ones ride");
+        turns.push(part_of_timeout(clock.taken(), step));
+        rig.collector.mark_finalized(light);
+    }
+    eprintln!("REACH parts of the leader timeout each turn took: {turns:.3?}");
+    assert!(turns[0] > 0.3, "the first turn executed it: {turns:?}");
+    assert_eq!(
+        rig.collector.set_aside_held(),
+        1,
+        "OWN-WRITES: a message past the budget alone was not set aside behind light ones"
+    );
+    assert!(
+        turns[1..].iter().all(|turn| *turn < turns[0] * 0.6),
+        "OWN-WRITES: later turns executed it again: {turns:?}"
+    );
+}
+
+/// The light messages of each turn take a fifth of the leader timeout, and
+/// the large bundle behind them more than one message may. It is executed
+/// once in the time they leave, not again in no more, and set aside for its
+/// time by the first turn that gives it one message's.
+#[test]
+fn a_large_bundle_past_the_leaders_time_costs_one_turn_behind_light_ones() {
+    let (many, light) = ([0usize; 400], [0usize; IN_TURN]);
+    let (rig, raw) = rig_with_paid_bundles(&[&many, &light, &light, &light, &light]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw[1..] {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let light_work = work_of_proposal(&rig, &parent);
+    assert!(rig.collector.add_message(1, raw[0].clone()));
+    let work = work_of_proposal(&rig, &parent);
+    let step = LEADER_TIMEOUT.mul_f64(0.2) / u32::try_from(light_work).unwrap();
+    assert!(part_of_timeout(work - light_work, step) > TRIAL_MESSAGE_SHARE * 1.2);
+    let clock = Arc::new(WorkClock::default());
+    let executor = timed_executor(&rig, &clock, step);
+    let turns: Vec<f64> = (0..4)
+        .map(|_| {
+            let frame = proposed_frame(&rig, &executor, &parent);
+            assert_eq!(carried(&frame.requests), raw[1..], "the light ones ride");
+            part_of_timeout(clock.taken(), step)
+        })
+        .collect();
+    eprintln!("REACH parts of the leader timeout each turn took: {turns:.3?}");
+    assert!(turns[0] > 0.5, "the first turn executed it: {turns:?}");
+    assert!(turns.iter().all(|turn| *turn < TRIAL_SHARE), "{turns:?}");
+    assert!(
+        turns[1..].iter().all(|turn| *turn < 0.3),
+        "NO-MORE-TIME: later turns executed it again in no more time: {turns:?}"
+    );
+    assert_eq!(rig.collector.set_aside_held(), 0, "none gave it its time");
+
+    rig.collector.mark_finalized(&raw[1..]);
+    let alone = proposed_frame(&rig, &executor, &parent);
+    assert!(alone.requests.is_empty());
+    assert_eq!(
+        rig.collector.set_aside_held(),
+        1,
+        "MORE-TIME: a turn with one message's time did not execute it"
+    );
+}
+
+/// A large bundle that fits a frame, but not beside the light messages of
+/// each turn, waits for a turn of fewer: it is not set aside, costs the turns
+/// between nothing, and rides the first that has room for it.
+#[test]
+fn a_large_bundle_that_fits_alone_waits_at_no_cost_and_rides_once_there_is_room() {
+    let (many, light) = ([0usize; 96], [0usize; IN_TURN]);
+    let (rig, raw) =
+        rig_with_paid_bundles(&[&many, &light, &light, &light, &light, &light, &light]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    assert!(rig.collector.add_message(1, raw[0].clone()));
+    let one = proposed_frame(&rig, &rig.executor, &parent);
+    let (bytes, _) = writes_of(&rig, &parent, &one);
+    for message in &raw[1..] {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let roomy = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(
+        carried(&roomy.requests),
+        [&raw[1..], &raw[..1]].concat(),
+        "with room for all, it rides the first turn, last"
+    );
+    let work = work_of_proposal(&rig, &parent);
+    let step = LEADER_TIMEOUT.mul_f64(TRIAL_MESSAGE_SHARE * 0.9) / u32::try_from(work).unwrap();
+    let clock = Arc::new(WorkClock::default());
+    let capped =
+        Arc::new(capped_executor(&rig, bytes * 3 / 2).with_trial_clock(clock.trial_clock(step)));
+    let turns: Vec<f64> = (0..4)
+        .map(|_| {
+            let frame = proposed_frame(&rig, &capped, &parent);
+            assert_eq!(carried(&frame.requests), raw[1..], "the light ones ride");
+            part_of_timeout(clock.taken(), step)
+        })
+        .collect();
+    eprintln!("REACH bytes {bytes}, parts of the leader timeout: {turns:.3?}");
+    assert_eq!(rig.collector.set_aside_held(), 0, "FITS-ALONE: set aside");
+
+    rig.collector.mark_finalized(&raw[1..6]);
+    let frame = proposed_frame(&rig, &capped, &parent);
+    assert_eq!(
+        carried(&frame.requests),
+        [&raw[6..], &raw[..1]].concat(),
+        "ROOM-AGAIN: a turn with room for it did not carry it"
+    );
+    executes_as_parent(&rig, &capped, &frame).expect("members execute it as a parent");
+    assert!(
+        turns[1..].iter().all(|turn| *turn < turns[0] * 0.7),
+        "NO-MORE-ROOM: later turns executed it again in no more room: {turns:?}"
+    );
+}
+
+/// [`two_messages_that_do_not_fit_together_empty_no_proposal`] for large
+/// bundles, which ride last: the light ones and the first are proposed within
+/// the trial's part of the turn, and the second rides the next proposal.
+#[test]
+fn two_large_bundles_that_do_not_fit_together_ride_one_after_the_other() {
+    let many = [0usize; 96];
+    let (rig, raw) = rig_with_paid_bundles(&[&many, &many, &[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    assert!(rig.collector.add_message(1, raw[0].clone()));
+    let one = proposed_frame(&rig, &rig.executor, &parent);
+    let (bytes, _) = writes_of(&rig, &parent, &one);
+    for message in &raw[1..] {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let work = work_of_proposal(&rig, &parent);
+    let step = LEADER_TIMEOUT.mul_f64(TRIAL_MESSAGE_SHARE * 0.97) / u32::try_from(work).unwrap();
+    let clock = Arc::new(WorkClock::default());
+    let capped =
+        Arc::new(capped_executor(&rig, bytes * 3 / 2).with_trial_clock(clock.trial_clock(step)));
+    let frame = proposed_frame(&rig, &capped, &parent);
+    let took = part_of_timeout(clock.taken(), step);
+    eprintln!("REACH bytes {bytes}, part of the leader timeout {took:.3}");
+    assert_eq!(
+        carried(&frame.requests),
+        [&raw[2..], &raw[..1]].concat(),
+        "TOGETHER-LARGE: the light ones and the first were not proposed"
+    );
+    assert!(took < TRIAL_SHARE);
+    assert_eq!(rig.collector.set_aside_held(), 0, "each fits alone");
+    executes_as_parent(&rig, &capped, &frame).expect("members execute it as a parent");
+
+    rig.collector
+        .mark_finalized(&[&raw[2..], &raw[..1]].concat());
+    let next = proposed_frame(&rig, &capped, &parent);
+    assert_eq!(
+        carried(&next.requests),
+        raw[1..2],
+        "TOGETHER-LARGE: the second did not ride the next"
+    );
+}
+
+/// Light messages, a large bundle refused for its own reason (one of them
+/// spends the settlement record it cites) and a large one that has no room
+/// beside them.
+struct Refused {
+    rig: Rig,
+    parent: GlobalFrame,
+    /// The light ones, the refused one, the waiting one.
+    raw: Vec<Vec<u8>>,
+    capped: Arc<GlobalParentExecutor>,
+    clock: Arc<WorkClock>,
+}
+
+fn refused_beside_a_waiting_one() -> Refused {
+    let (many, light) = ([0usize; 96], [0usize; IN_TURN]);
+    let bundles: [&[usize]; 8] = [&light, &light, &light, &light, &light, &light, &many, &many];
+    let build = || {
+        let (rig, raw) = rig_with_bundles_paid_by(&bundles, &[0, 1, 2, 3, 4, 5, 0, 6]);
+        let parent = rig.deploy();
+        rig.put(&parent);
+        (rig, parent, raw)
+    };
+    let (rig, parent, raw) = build();
+    assert!(rig.collector.add_message(1, raw[7].clone()));
+    let one = proposed_frame(&rig, &rig.executor, &parent);
+    let (bytes, _) = writes_of(&rig, &parent, &one);
+    let (rig, parent, raw) = build();
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let clock = Arc::new(WorkClock::default());
+    let capped = Arc::new(
+        capped_executor(&rig, bytes * 3 / 2).with_trial_clock(clock.trial_clock(Duration::ZERO)),
+    );
+    Refused {
+        rig,
+        parent,
+        raw,
+        capped,
+        clock,
+    }
+}
+
+/// A message refused for its own reason, beside one the trial stopped, rides
+/// as it does in a frame proved without a trim: members refuse it too, and it
+/// is consumed. Left out, it was executed again in every turn.
+#[test]
+fn a_message_refused_beside_a_stopped_one_is_carried_and_consumed() {
+    let Refused {
+        rig,
+        parent,
+        raw,
+        capped,
+        clock,
+    } = refused_beside_a_waiting_one();
+    let turns: Vec<(Vec<Vec<u8>>, u64)> = (0..3)
+        .map(|_| {
+            let frame = proposed_frame(&rig, &capped, &parent);
+            (carried(&frame.requests), clock.taken())
+        })
+        .collect();
+    let counts: Vec<_> = turns.iter().map(|(c, work)| (c.len(), work)).collect();
+    eprintln!("REACH each turn carried and read the clock: {counts:?}");
+    for (carried, _) in &turns {
+        assert_eq!(carried[..6], raw[..6], "the light ones keep their place");
+        assert_eq!(
+            carried[6..],
+            raw[6..7],
+            "REFUSED-LEFT-OUT: a refused message was not carried, so no frame consumes it"
+        );
+    }
+    assert_eq!(rig.collector.set_aside_held(), 0);
+    rig.collector.mark_finalized(&raw[..7]);
+    let next = proposed_frame(&rig, &capped, &parent);
+    assert_eq!(carried(&next.requests), raw[7..], "the waiting one rides");
+}
+
+/// Members execute such a frame to the state a leader without any limit
+/// builds on, and refuse the same message.
+#[test]
+fn members_refuse_what_the_trial_refused_to_the_same_state() {
+    let Refused {
+        rig,
+        parent,
+        capped,
+        ..
+    } = refused_beside_a_waiting_one();
+    let frame = proposed_frame(&rig, &capped, &parent);
+    let mut branch = rig.source.capture_execution_branch(limits()).unwrap();
+    for frame in [&parent, &frame] {
+        let clock = branch.execution().clock_store().clone();
+        let txn = clock.new_transaction(false).unwrap();
+        clock.put_global_clock_frame(frame, txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+        branch.materialize(frame).unwrap();
+    }
+    let writes = branch.bundle_writes();
+    let refused: Vec<_> = (0..writes.len())
+        .filter(|&at| writes[at].is_none())
+        .collect();
+    eprintln!("REACH members execute {}, refuse {refused:?}", writes.len());
+    assert_eq!(refused, [6], "MEMBER-REFUSES: not what the trial refused");
+    drop(branch);
+
+    rig.put(&frame);
+    let context = ProposalContext {
+        epoch: 0,
+        view: 74,
+        parent_view: frame.header.as_ref().unwrap().rank,
+        parent: id(&frame),
+        leader: None,
+    };
+    let (_, child) = rig
+        .seam(&frame)
+        .propose_with_context(context)
+        .expect("a leader without the cap proves on it");
+    let child = crate::consensus_wire::decode_global_frame(&child).unwrap();
+    let lease = capped
+        .prepare(context, 2, &rig.blocks, &rig.verifier, false)
+        .expect("a member executes it as a parent");
+    assert!(
+        lease.matches_child(child.header.as_ref().unwrap()),
+        "MEMBER-STATE: a member's state differs"
+    );
+}
+
+/// What a large bundle writes passes the budget only as measured, with no
+/// other message in the frame: no estimate stops it. It costs one turn. With
+/// nothing recorded it was executed in every one, each proposed empty.
+#[test]
+fn a_large_bundle_measured_past_the_budget_alone_costs_one_turn() {
+    let many = [0usize; 96];
+    let (rig, raw) = rig_with_paid_bundles(&[&many, &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    assert!(rig.collector.add_message(1, raw[0].clone()));
+    let one = proposed_frame(&rig, &rig.executor, &parent);
+    let (bytes, _) = writes_of(&rig, &parent, &one);
+    let clock = Arc::new(WorkClock::default());
+    let capped = Arc::new(
+        capped_executor(&rig, bytes - 1).with_trial_clock(clock.trial_clock(Duration::ZERO)),
+    );
+    let mut turns = Vec::new();
+    let lines = logged(|| {
+        for _ in 0..3 {
+            let frame = proposed_frame(&rig, &capped, &parent);
+            assert!(frame.requests.is_empty(), "no frame holds it");
+            turns.push(clock.taken());
+        }
+    });
+    eprintln!("REACH bytes {bytes}, readings of each turn {turns:?}");
+    assert!(
+        !lines.contains("stopped_for=Some"),
+        "no estimate stopped it: {lines}"
+    );
+    assert!(turns[0] > many.len() as u64, "the first executed it");
+    assert!(
+        turns[1..].iter().all(|turn| *turn < turns[0] / 4),
+        "MEASURED-ALONE: later turns executed it again: {turns:?}"
+    );
+    assert_eq!(rig.collector.set_aside_held(), 1);
+    assert_eq!(rig.collector.collect_for_rank(1), raw[..1], "it is pending");
+    assert!(rig.collector.add_message(1, raw[1].clone()));
+    let light = proposed_frame(&rig, &capped, &parent);
+    assert_eq!(carried(&light.requests), raw[1..], "a light one rides");
+}
+
+/// The same beside light messages, with a large bundle that fits alone: it
+/// is executed again only once there is more room, and then rides.
+#[test]
+fn a_large_bundle_measured_past_the_budget_beside_light_ones_waits_for_room() {
+    let (many, light) = ([0usize; 96], [0usize; IN_TURN]);
+    let (rig, raw) = rig_with_paid_bundles(&[&many, &light, &light, &light, &light]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let full = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(full.requests.len(), raw.len());
+    let (bytes, _) = writes_of(&rig, &parent, &full);
+    let clock = Arc::new(WorkClock::default());
+    let capped = Arc::new(
+        capped_executor(&rig, bytes - 1).with_trial_clock(clock.trial_clock(Duration::ZERO)),
+    );
+    let mut turns = Vec::new();
+    let lines = logged(|| {
+        for _ in 0..3 {
+            let frame = proposed_frame(&rig, &capped, &parent);
+            assert_eq!(carried(&frame.requests), raw[1..], "the light ones ride");
+            turns.push(clock.taken());
+        }
+    });
+    eprintln!("REACH bytes {bytes}, readings of each turn {turns:?}");
+    assert!(
+        lines.contains("stopped=0"),
+        "no estimate stopped it: {lines}"
+    );
+    assert!(
+        turns[1..].iter().all(|turn| *turn < turns[0] * 2 / 3),
+        "MEASURED-BESIDE: later turns executed it again in no more room: {turns:?}"
+    );
+    assert_eq!(rig.collector.set_aside_held(), 0, "it fits a frame alone");
+    rig.collector.mark_finalized(&raw[1..3]);
+    let frame = proposed_frame(&rig, &capped, &parent);
+    assert_eq!(
+        carried(&frame.requests),
+        [&raw[3..], &raw[..1]].concat(),
+        "MEASURED-ROOM: a turn with room for it did not carry it"
+    );
+    executes_as_parent(&rig, &capped, &frame).expect("members execute it as a parent");
+}
+
+/// After a proposal that did not fit when trimmed, what a trial's messages
+/// may write together is halved until one fits as collected. A large bundle
+/// that waits only for the other half must not keep it halved: with light
+/// messages in every turn it would age out, though a frame holds them all.
+#[test]
+fn a_waiting_large_bundle_does_not_keep_the_budget_halved() {
+    let (many, light) = ([0usize; 96], [0usize; IN_TURN]);
+    let (rig, raw) = rig_with_paid_bundles(&[&many, &light]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let all = [raw[1].clone(), raw[0].clone()];
+    let full = proposed_frame(&rig, &rig.executor, &parent);
+    assert_eq!(carried(&full.requests), all);
+    let (bytes, _) = writes_of(&rig, &parent, &full);
+    let capped = Arc::new(capped_executor(&rig, bytes * 11 / 10));
+    capped.halve_trims(1);
+    let turns: Vec<_> = (0..4)
+        .map(|_| carried(&proposed_frame(&rig, &capped, &parent).requests))
+        .collect();
+    let counts: Vec<_> = turns.iter().map(Vec::len).collect();
+    eprintln!("REACH bytes {bytes}, each turn carried {counts:?}");
+    assert_eq!(turns[0], raw[1..], "half the budget holds the light one");
+    assert_eq!(
+        turns[3], all,
+        "HALVED-WAIT: a waiting message kept the budget halved, and waits for ever"
+    );
 }

@@ -194,6 +194,15 @@ impl FrameItems {
     pub fn total(&self) -> usize {
         self.bundles.saturating_add(self.requests)
     }
+
+    /// These and `other` together.
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            bundles: self.bundles.saturating_add(other.bundles),
+            requests: self.requests.saturating_add(other.requests),
+            openings: self.openings.saturating_add(other.openings),
+        }
+    }
 }
 
 /// Why a frame or bundle is refused before it is decoded.
@@ -440,6 +449,102 @@ pub const MAX_GLOBAL_FRAME_ITEMS: usize = 100_000;
 /// requests together, which no committee can finalize.
 pub fn check_global_block(data: &[u8]) -> Result<FrameItems, FrameRefusal> {
     count_global_frame(data, |items| items.total() > MAX_GLOBAL_FRAME_ITEMS)
+}
+
+/// A GLOBAL block's running count of bundles and requests, which keeps it
+/// within what reaches every node: what its members admit
+/// ([`check_global_block`]), what its followers take over gossip
+/// ([`check_global_frame`]), and the 65,536 bundles every node stores
+/// (quil-store). A leader proposes only such a block; its message and byte
+/// limits bound neither: an empty request is four bytes of a bundle.
+#[derive(Debug, Default, Clone)]
+pub struct GlobalBlockBudget {
+    items: FrameItems,
+}
+
+impl GlobalBlockBudget {
+    /// Takes room for a bundle of `requests`, if the block has it.
+    pub fn take(&mut self, requests: usize) -> bool {
+        self.take_leaving(requests, FrameItems::default())
+    }
+
+    /// [`Self::take`], if the block then still has room for `reserve`.
+    pub fn take_leaving(&mut self, requests: usize, reserve: FrameItems) -> bool {
+        let next = FrameItems {
+            bundles: self.items.bundles.saturating_add(1),
+            requests: self.items.requests.saturating_add(requests),
+            openings: 0,
+        };
+        let held = next.plus(reserve);
+        let fits = held.total() <= MAX_GLOBAL_FRAME_ITEMS
+            && held.bundles <= MAX_GOSSIP_GLOBAL_BUNDLES
+            && held.requests <= MAX_GOSSIP_GLOBAL_REQUESTS;
+        if fits {
+            self.items = next;
+        }
+        fits
+    }
+
+    /// Whether a block carries a bundle of `requests` at all, alone.
+    pub fn carries(requests: usize) -> bool {
+        Self::default().take(requests)
+    }
+
+    /// The room a block keeps for one kind of duty message (shard proofs,
+    /// storage epoch proofs) needing `need`: up to a quarter of its bundles
+    /// and of its requests, so the other messages keep half of each.
+    pub fn reserve(need: FrameItems) -> FrameItems {
+        FrameItems {
+            bundles: need.bundles.min(MAX_GOSSIP_GLOBAL_BUNDLES / 4),
+            requests: need.requests.min(MAX_GOSSIP_GLOBAL_REQUESTS / 4),
+            openings: 0,
+        }
+    }
+}
+
+/// The requests the canonical GLOBAL message `data` adds to a block: a
+/// message bundle's declared count, each empty one too (the frame carries
+/// it as a default request); none for anything else, which no block
+/// carries as a bundle.
+pub fn global_message_requests(data: &[u8]) -> usize {
+    let mut at = 0;
+    match read_u32(data, &mut at) {
+        Some(quil_execution::message_envelope::TYPE_MESSAGE_BUNDLE) => {
+            read_u32(data, &mut at).map_or(0, |requests| requests as usize)
+        }
+        _ => 0,
+    }
+}
+
+/// Whether the GLOBAL collector refuses the canonical message `data` for
+/// good: a message bundle carrying an empty request, which GLOBAL executes
+/// as nothing (no sender builds one: it is how a request of a type no
+/// converter reads is re-encoded, `consensus_wire`), or one carrying more
+/// requests than any block carries ([`GlobalBlockBudget::carries`]).
+pub fn unproposable_global_message(data: &[u8]) -> bool {
+    let mut at = 0;
+    if read_u32(data, &mut at) != Some(quil_execution::message_envelope::TYPE_MESSAGE_BUNDLE) {
+        return false;
+    }
+    let Some(declared) = read_u32(data, &mut at) else {
+        return false;
+    };
+    if !GlobalBlockBudget::carries(declared as usize) {
+        return true;
+    }
+    for _ in 0..declared {
+        let Some(len) = read_u32(data, &mut at) else {
+            return false;
+        };
+        if len == 0 {
+            return true;
+        }
+        let Ok(next) = skip(data, at, len as usize) else {
+            return false;
+        };
+        at = next;
+    }
+    false
 }
 
 /// [`check_global_block`] for a block received from the committee member
@@ -1424,6 +1529,33 @@ mod tests {
                 "{len}"
             );
         }
+    }
+
+    /// A block keeps room for a kind of duty message as it needs, up to a
+    /// quarter: with both kinds' room kept, the other messages still get
+    /// half the requests.
+    #[test]
+    fn a_block_keeps_at_most_a_quarter_for_each_duty() {
+        let items = |n: usize| FrameItems {
+            bundles: n,
+            requests: n,
+            openings: 0,
+        };
+        assert_eq!(GlobalBlockBudget::reserve(items(3)), items(3));
+        let most = GlobalBlockBudget::reserve(items(MAX_GLOBAL_FRAME_ITEMS));
+        assert_eq!(
+            most,
+            items(16_384),
+            "RESERVE-PAST-QUARTER: one duty kept more than a quarter of the block"
+        );
+        let mut block = GlobalBlockBudget::default();
+        let both = most.plus(most);
+        assert!(block.take_leaving(MAX_GOSSIP_GLOBAL_REQUESTS / 2, both));
+        assert!(
+            !block.take_leaving(1, both),
+            "RESERVE-TAKEN: room kept for a duty was taken"
+        );
+        assert!(block.take(1), "what is kept is free once nothing needs it");
     }
 
     /// A committee member's GLOBAL block is bounded by its bundles and

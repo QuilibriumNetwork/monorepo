@@ -2510,6 +2510,14 @@ impl HypergraphCrdt {
             .map_or(Ok(()), |trial| trial.admit_write(row, bytes))
     }
 
+    /// Whether the writes of the message executing here may stay, for the
+    /// trial executing here, if one is.
+    pub fn admit_trial_commit(&self) -> Result<()> {
+        self.trial
+            .get()
+            .map_or(Ok(()), |trial| trial.admit_commit())
+    }
+
     /// The deterministic global-prover-shard root as of the END of `frame`
     /// (post-materialization). `None` if that frame hasn't been recorded yet
     /// (fresh node / pruned). The leader binds `prover_root_at(N-1)` into frame

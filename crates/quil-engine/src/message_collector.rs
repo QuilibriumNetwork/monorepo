@@ -13,11 +13,14 @@ use sha3::{Digest, Sha3_256};
 
 use crate::proposal_pool::Intake;
 use quil_execution::manager::ShieldClaim;
+use quil_hypergraph::trial_limit::TrialMessage;
 use quil_types::execution::{SeatPartChange, SeatPartKind};
 
 #[cfg(test)]
 mod capacity_share_tests;
 mod cert_union;
+#[cfg(test)]
+mod global_block_items_tests;
 mod held_carry;
 #[cfg(test)]
 mod held_carry_tests;
@@ -77,6 +80,9 @@ pub(crate) const RETENTION_WINDOW: u64 = 10;
 /// ([`MessageCollector::set_aside`]), 32 bytes each. Past it the oldest is
 /// tried again.
 const SET_ASIDE_HELD: usize = 1024;
+
+/// Keys of messages and the least each is known to cost, oldest first.
+type LeastCosts = VecDeque<([u8; 32], TrialMessage)>;
 
 /// The one shard frame a message carries.
 #[derive(Clone)]
@@ -3471,6 +3477,10 @@ pub enum Refusal {
     /// two, from a sender with no check left until the next frame finalizes
     /// ([`precommit_copy`]).
     PrecommitUnchecked,
+    /// A GLOBAL message bundle no GLOBAL frame carries: one with an empty
+    /// request or more requests than a frame holds
+    /// ([`crate::frame_bound::unproposable_global_message`]).
+    UnproposableBundle,
 }
 
 impl Refusal {
@@ -3521,6 +3531,7 @@ impl Refusal {
             Self::VerifierBusy => "shard frame not verifiable now: every verification slot is busy, and this node holds frames unverified only from active provers",
             Self::NotCanonical => "message bundle not in its canonical encoding: bytes after its timestamp or inside a request",
             Self::PrecommitUnchecked => "another copy of this precommit is held, and this sender has no signature check left until the next GLOBAL frame finalizes",
+            Self::UnproposableBundle => "message bundle no GLOBAL frame carries: an empty request, or more requests than a frame holds",
         }
     }
 
@@ -3710,15 +3721,70 @@ struct Copied<'a> {
     taken: Vec<Candidate<'a>>,
     bytes: usize,
     max_items: usize,
+    /// For a GLOBAL proposal, the bundles and requests its block carries
+    /// so far: neither `max_items` messages nor the bytes bound them.
+    block: Option<crate::frame_bound::GlobalBlockBudget>,
+}
+
+/// The most requests a bundle carries and still rides a GLOBAL proposal in
+/// its turn. One with more goes after every other message, in the room they
+/// leave: one bundle may carry every request a block has room for. No sender
+/// in this tree bundles more than two (`quil-client`'s `send_claimed_bundle`:
+/// a fee claim and its operation); eight times that leaves room for others'.
+const LARGE_BUNDLE_REQUESTS: usize = 16;
+
+/// Whether a bundle of `requests` rides a GLOBAL proposal after every other
+/// message ([`LARGE_BUNDLE_REQUESTS`]).
+pub(crate) fn rides_last(requests: usize) -> bool {
+    requests > LARGE_BUNDLE_REQUESTS
+}
+
+/// Whether `m` is a bundle that [`rides_last`].
+fn large_bundle(m: &CollectedMessage) -> bool {
+    rides_last(crate::frame_bound::global_message_requests(&m.data))
+}
+
+/// The bundles and requests `candidates` add to a GLOBAL block.
+fn block_items<'a>(
+    candidates: impl Iterator<Item = &'a Candidate<'a>>,
+) -> crate::frame_bound::FrameItems {
+    candidates.fold(Default::default(), |items, c| {
+        items.plus(crate::frame_bound::FrameItems {
+            bundles: 1,
+            requests: crate::frame_bound::global_message_requests(&c.2.data),
+            openings: 0,
+        })
+    })
 }
 
 impl<'a> Copied<'a> {
-    /// Take all of `candidates` if together they fit under `cap` bytes.
+    /// Take all of `candidates` if together they fit under `cap` bytes,
+    /// and a GLOBAL proposal's block carries them.
     fn take(&mut self, candidates: Vec<Candidate<'a>>, cap: usize) -> bool {
+        self.take_leaving(candidates, cap, Default::default())
+    }
+
+    /// [`Self::take`], if a GLOBAL proposal's block then still has room for
+    /// `reserve`.
+    fn take_leaving(
+        &mut self,
+        candidates: Vec<Candidate<'a>>,
+        cap: usize,
+        reserve: crate::frame_bound::FrameItems,
+    ) -> bool {
         let bytes: usize = candidates.iter().map(|c| c.2.data.len()).sum();
-        let fits = self.taken.len() + candidates.len() <= self.max_items
+        let mut block = self.block.clone();
+        let carried = block.as_mut().is_none_or(|block| {
+            candidates.iter().all(|c| {
+                let requests = crate::frame_bound::global_message_requests(&c.2.data);
+                block.take_leaving(requests, reserve)
+            })
+        });
+        let fits = carried
+            && self.taken.len() + candidates.len() <= self.max_items
             && self.bytes.saturating_add(bytes) <= cap;
         if fits {
+            self.block = block;
             self.bytes += bytes;
             self.taken.extend(candidates);
         }
@@ -4116,6 +4182,9 @@ pub struct MessageCollector {
     /// The GLOBAL proof lane ([`Self::set_proof_lane`]): messages pending
     /// there or held accepted stay past the retention window.
     proof_lane: std::sync::OnceLock<std::sync::Arc<crate::global_proof_lane::GlobalProofLane>>,
+    /// What this node's trials learned of held messages that ride last, at
+    /// most [`SET_ASIDE_HELD`] ([`Self::note_least_cost`]).
+    least_costs: std::sync::Mutex<LeastCosts>,
     /// Admission check of shard frames. With one installed, a shard frame is
     /// held only once verified, and a verified frame supersedes its shard's
     /// lower frames: a stall then holds one proof per shard instead of every
@@ -5324,6 +5393,7 @@ impl MessageCollector {
             finalized_ranks: std::sync::Mutex::new(VecDeque::new()),
             set_aside: Default::default(),
             proof_lane: std::sync::OnceLock::new(),
+            least_costs: Default::default(),
             shard_frame_verifier: RwLock::new(None),
             verifications: std::sync::atomic::AtomicUsize::new(0),
             verified_tips: std::sync::Mutex::new(HashMap::new()),
@@ -5907,6 +5977,13 @@ impl MessageCollector {
             );
             return SubmitOutcome::Filtered(Refusal::NotCanonical);
         };
+
+        // Held, a bundle no GLOBAL block carries took room until it aged
+        // out, and one past a block's items, copied whole, made a block
+        // every member refused. Its sender gains nothing by sending it again.
+        if self.class_shares() && crate::frame_bound::unproposable_global_message(&data) {
+            return SubmitOutcome::Filtered(Refusal::UnproposableBundle);
+        }
 
         // Execution does not verify this op: only a message nothing else may
         // carry stops here. No duty, frame or reader waits on one, so refusing
@@ -6740,11 +6817,47 @@ impl MessageCollector {
         self.set_aside.lock().unwrap().len()
     }
 
+    /// Remember that `raw`, which found no room in a trial of this node's
+    /// proposal, costs at least `cost`, for its later trials
+    /// ([`quil_hypergraph::trial_limit::TrialLimit::riding_last`]).
+    pub(crate) fn note_least_cost(&self, raw: &[u8], cost: TrialMessage) {
+        let key = message_key(raw);
+        let mut known = self.least_costs.lock().unwrap();
+        if let Some((_, least)) = known.iter_mut().find(|(held, _)| *held == key) {
+            least.time = least.time.max(cost.time);
+            least.writes = least.writes.max(cost.writes);
+            least.bytes = least.bytes.max(cost.bytes);
+            return;
+        }
+        if known.len() >= SET_ASIDE_HELD {
+            known.pop_front();
+        }
+        known.push_back((key, cost));
+    }
+
+    /// The least `raw` is known to cost ([`Self::note_least_cost`]).
+    pub(crate) fn least_cost(&self, raw: &[u8]) -> TrialMessage {
+        let known = self.least_costs.lock().unwrap();
+        if known.is_empty() {
+            return TrialMessage::default();
+        }
+        let key = message_key(raw);
+        known
+            .iter()
+            .find(|(held, _)| *held == key)
+            .map_or_else(TrialMessage::default, |(_, least)| *least)
+    }
+
     /// The messages set aside ([`Self::set_aside`]) that `buffers` still
-    /// hold; the others are forgotten.
+    /// hold; the others are forgotten, as is what they cost.
     fn still_set_aside(&self, buffers: &HashMap<u64, RankBuffer>) -> HashSet<[u8; 32]> {
+        let held = |key: &[u8; 32]| buffers.values().any(|held| held.contains(key));
+        self.least_costs
+            .lock()
+            .unwrap()
+            .retain(|(key, _)| held(key));
         let mut kept = self.set_aside.lock().unwrap();
-        kept.retain(|key| buffers.values().any(|held| held.contains(key)));
+        kept.retain(held);
         kept.iter().copied().collect()
     }
 
@@ -6823,10 +6936,17 @@ impl MessageCollector {
     /// budget: the shards whose proofs arrived late were left out of every
     /// frame, and no message from an older view was reached.
     ///
+    /// Of a GLOBAL block's bundles and requests, shard proofs and storage
+    /// epoch proofs each keep what they need up to a quarter
+    /// ([`GlobalBlockBudget::reserve`]), and a bundle of many requests,
+    /// whatever it carries, goes last ([`LARGE_BUNDLE_REQUESTS`]): one such
+    /// bundle, copied first, left every one of them out of the block.
+    ///
     /// Nothing `consumed` by an executed ancestor is copied, nor a shard proof
     /// `frame` cannot carry ([`anchor_in_lockstep`]).
     ///
     /// [`select_shard_tips`]: crate::leader_provider::select_shard_tips
+    /// [`GlobalBlockBudget::reserve`]: crate::frame_bound::GlobalBlockBudget::reserve
     pub(crate) fn snapshot_for_proposal(
         &self,
         rank: u64,
@@ -6875,6 +6995,9 @@ impl MessageCollector {
         let (mut others, mut bundles, mut capacity, mut seals) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut shards: HashMap<&[u8], Vec<Candidate>> = HashMap::new();
+        // A GLOBAL proposal's bundles of many requests, of any kind but
+        // capacity messages ([`LARGE_BUNDLE_REQUESTS`]).
+        let mut large: Vec<Candidate> = Vec::new();
         let mut applied_skipped = 0usize;
         // A GLOBAL proposal's held storage epoch proofs, for its line.
         let mut held = held_carry::HeldCarry::default();
@@ -6914,6 +7037,7 @@ impl MessageCollector {
                     tally(m, Some(held_carry::Left::Applied));
                     continue;
                 }
+                let many = frame.is_some() && large_bundle(m);
                 if m.class == Class::Capacity && !m.proof {
                     capacity.push((rank, arrival, m));
                 } else if m.held_seal() {
@@ -6923,12 +7047,15 @@ impl MessageCollector {
                         tally(m, Some(held_carry::Left::Closed));
                     } else {
                         tally(m, None);
-                        seals.push((rank, arrival, m));
+                        let to = if many { &mut large } else { &mut seals };
+                        to.push((rank, arrival, m));
                     }
                 } else if !m.proof {
-                    others.push((rank, arrival, m));
+                    let to = if many { &mut large } else { &mut others };
+                    to.push((rank, arrival, m));
                 } else if carried(m) {
                     match &m.shard {
+                        _ if many => large.push((rank, arrival, m)),
                         Some(shard) => shards
                             .entry(shard.address.as_slice())
                             .or_default()
@@ -7084,10 +7211,20 @@ impl MessageCollector {
             max_bytes / 2
         };
         let others_cap = max_bytes - proof_bytes.min(proof_floor);
+        // They and the storage epoch proofs keep a share of a GLOBAL block's
+        // bundles and requests too; those left over go to whatever waits.
+        let reserve = crate::frame_bound::GlobalBlockBudget::reserve;
+        let proof_items = reserve(block_items(
+            bundles
+                .iter()
+                .chain(groups.iter().flat_map(|(_, picks)| picks)),
+        ));
+        let seal_items = reserve(block_items(others.iter().filter(|c| c.2.held_seal())));
         let mut copied = Copied {
             taken: Vec::new(),
             bytes: 0,
             max_items,
+            block: frame.map(|_| crate::frame_bound::GlobalBlockBudget::default()),
         };
         let mut waiting = Vec::new();
         // Storage epoch proofs are large (about 0.5–0.75 MB each) and cluster
@@ -7115,9 +7252,14 @@ impl MessageCollector {
         };
         for (order, candidate) in others.into_iter().enumerate() {
             let len = seal_len(&candidate);
+            let kept = if candidate.2.held_seal() {
+                proof_items
+            } else {
+                proof_items.plus(seal_items)
+            };
             if seal_bytes + len > seal_budget {
                 beyond.push((order, candidate));
-            } else if copied.take(vec![candidate], others_cap) {
+            } else if copied.take_leaving(vec![candidate], others_cap, kept) {
                 seal_bytes += len;
             } else {
                 waiting.push((order, candidate));
@@ -7157,7 +7299,10 @@ impl MessageCollector {
             .map(|(place, c)| ((c.0, c.1), place))
             .collect();
         let (mut capacity_taken, mut capacity_bytes, mut capacity_left) = (0usize, 0usize, 0usize);
-        for candidate in capacity {
+        let (in_turn, many): (Vec<_>, Vec<_>) = capacity
+            .into_iter()
+            .partition(|c| frame.is_none() || !large_bundle(c.2));
+        for candidate in in_turn {
             let len = candidate.2.data.len();
             if capacity_taken >= CAPACITY_MESSAGES_PER_PROPOSAL
                 || capacity_bytes + len > CAPACITY_BYTES_PER_PROPOSAL
@@ -7181,6 +7326,29 @@ impl MessageCollector {
             } else {
                 others_left += 1;
                 pass(&candidate, Skip::SealBudget);
+            }
+        }
+        large.sort_by_key(|c| c.2.deferred);
+        for candidate in large.into_iter().chain(many) {
+            let len = candidate.2.data.len();
+            let in_capacity = place.contains_key(&(candidate.0, candidate.1));
+            let fits = !in_capacity
+                || (capacity_taken < CAPACITY_MESSAGES_PER_PROPOSAL
+                    && capacity_bytes + len <= CAPACITY_BYTES_PER_PROPOSAL
+                    && seal_bytes + len <= seal_budget);
+            if fits && copied.take(vec![candidate], max_bytes) {
+                if in_capacity {
+                    capacity_taken += 1;
+                    capacity_bytes += len;
+                }
+                if in_capacity || candidate.2.seal {
+                    seal_bytes += len;
+                }
+            } else if in_capacity {
+                capacity_left += 1;
+            } else {
+                others_left += 1;
+                pass(&candidate, Skip::ProposalFull);
             }
         }
         if proofs_left + others_left + capacity_left > 0 {
@@ -7236,8 +7404,12 @@ impl MessageCollector {
             }
         }
         // Capacity messages last, as a leader validates them, and in the
-        // order taken: its validation may stop before the last.
-        taken.sort_unstable_by_key(|c| (place.get(&(c.0, c.1)).copied(), c.0, c.1));
+        // order taken: its validation may stop before the last. A GLOBAL
+        // proposal's bundles of many requests go behind them.
+        taken.sort_unstable_by_key(|c| {
+            let many = frame.is_some() && large_bundle(c.2);
+            (many, place.get(&(c.0, c.1)).copied(), c.0, c.1)
+        });
         let taken: Vec<(Vec<u8>, bool)> = taken
             .into_iter()
             .map(|(_, _, m)| (m.data.clone(), m.verified))
@@ -13356,6 +13528,41 @@ mod tests {
         );
         assert!(mc.add_message(1010, heavy.clone()));
         assert_eq!(proposable(&mc).len(), 2, "sent again, it is tried again");
+    }
+
+    #[test]
+    fn a_messages_least_cost_is_kept_while_it_is_held() {
+        let mc = MessageCollector::new();
+        let heavy = b"heavy".to_vec();
+        assert!(mc.add_message(1, heavy.clone()));
+        let cost = |time, writes, bytes| TrialMessage {
+            time: Duration::from_secs(time),
+            writes,
+            bytes,
+            stop: None,
+        };
+        mc.note_least_cost(&heavy, cost(3, 10, 200));
+        mc.note_least_cost(&heavy, cost(2, 20, 100));
+        assert_eq!(proposable(&mc).len(), 1, "it is still proposed");
+        assert_eq!(
+            mc.least_cost(&heavy),
+            cost(3, 20, 200),
+            "LEAST-COST: not the most known of each"
+        );
+        assert_eq!(mc.least_cost(b"light"), TrialMessage::default());
+        for rank in 1000..1011 {
+            mc.prune_after_finalization(rank);
+        }
+        proposable(&mc);
+        assert_eq!(
+            mc.least_cost(&heavy),
+            TrialMessage::default(),
+            "LEAST-COST-AGED: kept for a message no longer held"
+        );
+        for at in 0..SET_ASIDE_HELD + 5 {
+            mc.note_least_cost(format!("message {at}").as_bytes(), cost(1, 1, 1));
+        }
+        assert_eq!(mc.least_costs.lock().unwrap().len(), SET_ASIDE_HELD);
     }
 
     #[test]

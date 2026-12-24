@@ -924,10 +924,82 @@ impl GlobalLeaderProvider {
     /// Leave `raw` out of this node's later proposals while it is pending
     /// ([`MessageCollector::set_aside`]).
     pub(crate) fn set_aside(&self, raw: &[u8]) {
+        self.pending().set_aside(raw);
+    }
+
+    /// Remember what a trial learned `raw` to cost, while it is pending
+    /// ([`MessageCollector::note_least_cost`]).
+    pub(crate) fn note_least_cost(
+        &self,
+        raw: &[u8],
+        cost: quil_hypergraph::trial_limit::TrialMessage,
+    ) {
+        self.pending().note_least_cost(raw, cost);
+    }
+
+    /// The least `raw` is known to cost ([`Self::note_least_cost`]).
+    pub(crate) fn least_cost(&self, raw: &[u8]) -> quil_hypergraph::trial_limit::TrialMessage {
+        self.pending().least_cost(raw)
+    }
+
+    /// The collector that holds the pending messages: the public mempool, or
+    /// this leader's own without one.
+    fn pending(&self) -> &MessageCollector {
         self.mempool
             .as_ref()
             .map_or(&self.message_collector, |(mempool, _)| mempool)
-            .set_aside(raw);
+    }
+
+    /// `messages`, in order, while the block carrying them reaches every
+    /// node ([`crate::frame_bound::GlobalBlockBudget`]): its members refuse
+    /// a block past their bound before decoding it, and the view times out.
+    /// A message no block carries leaves the mempool for good: kept, every
+    /// later leader met it again. One the block has no room for beside
+    /// those before it stays pending for a later frame.
+    fn within_global_block(&self, frame: u64, rank: u64, messages: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        let mut block = crate::frame_bound::GlobalBlockBudget::default();
+        let (mut carried, mut never, mut deferred) = (Vec::new(), Vec::new(), 0usize);
+        for raw in messages {
+            let requests = crate::frame_bound::global_message_requests(&raw);
+            if !crate::frame_bound::GlobalBlockBudget::carries(requests) {
+                never.push(raw);
+            } else if block.take(requests) {
+                carried.push(raw);
+            } else {
+                deferred += 1;
+            }
+        }
+        if deferred > 0 {
+            tracing::debug!(
+                frame,
+                rank,
+                carried = carried.len(),
+                deferred,
+                "GLOBAL proposal trimmed to the bundles and requests a block carries; the rest stay pending",
+            );
+        }
+        if !never.is_empty() {
+            self.drop_messages(&never);
+            if let Some(attempts) =
+                crate::bounded_warn::due("GLOBAL message no block carries dropped", &[], &[])
+            {
+                tracing::warn!(
+                    attempts,
+                    frame,
+                    rank,
+                    dropped = never.len(),
+                    most_requests = never
+                        .iter()
+                        .map(|raw| crate::frame_bound::global_message_requests(raw))
+                        .max()
+                        .unwrap_or(0),
+                    limit = crate::frame_bound::MAX_GOSSIP_GLOBAL_REQUESTS,
+                    check = "this node's build: its GLOBAL collector refuses such a bundle on arrival",
+                    "GLOBAL message with more requests than any block carries dropped from the mempool",
+                );
+            }
+        }
+        carried
     }
 
     pub(crate) fn matches_execution_source(
@@ -2477,6 +2549,7 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                 "GLOBAL proposal trimmed to its write budget; the rest stay pending",
             );
         }
+        let messages = self.within_global_block(frame_number, rank, messages);
 
         match &self.pool {
             // One line per own proposal; the pool fields describe the public
