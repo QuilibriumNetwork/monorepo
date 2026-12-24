@@ -78,11 +78,11 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
         Commands::Compute(args) => runtime()?.block_on(commands::compute::run(global, args)),
         Commands::Update {
             version,
-            allow_downgrade,
+            overrides,
             source,
         } => runtime()?.block_on(commands::release_cmds::update(
             version.as_deref(),
-            *allow_downgrade,
+            *overrides,
             source,
         )),
         Commands::Download(args) => runtime()?.block_on(commands::release_cmds::download(

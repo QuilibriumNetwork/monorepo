@@ -33,12 +33,23 @@ impl std::fmt::Display for Missing {
     }
 }
 
-/// Parse `ldd`'s output for one binary (its stdout, then its stderr) into
-/// what the loader could not find: empty when every library resolves or
-/// the binary is not dynamically linked. Errs on output it does not know,
-/// so a misread report never passes as complete.
-pub fn parse_ldd(output: &str) -> anyhow::Result<Vec<Missing>> {
+/// What `ldd` told of one binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// What the loader could not find: empty when every library resolves
+    /// or the binary is not dynamically linked.
+    pub missing: Vec<Missing>,
+    /// Why `missing` may not be all: the first line qclient does not know,
+    /// or that there was none.
+    pub unknown: Option<String>,
+}
+
+/// Parse `ldd`'s output for one binary (its stdout, then its stderr).
+/// Output it does not know is reported as such, so a misread report never
+/// passes as complete.
+pub fn parse_ldd(output: &str) -> Report {
     let mut missing = Vec::new();
+    let mut unknown = None;
     let mut reported = false;
     for line in output.lines().map(str::trim).filter(|l| !l.is_empty()) {
         // A binary without the execute bit, which the loader still reads.
@@ -72,12 +83,12 @@ pub fn parse_ldd(output: &str) -> anyhow::Result<Vec<Missing>> {
             reported = true;
             continue;
         }
-        anyhow::bail!("unexpected loader output: {line:?}");
+        unknown.get_or_insert_with(|| format!("unexpected ldd output: {line:?}"));
     }
-    if !reported {
-        anyhow::bail!("the loader reported nothing");
+    if !reported && unknown.is_none() {
+        unknown = Some("ldd reported nothing".to_string());
     }
-    Ok(missing)
+    Report { missing, unknown }
 }
 
 /// Whether `text` is a load address: `(0x7f...)`.
@@ -187,38 +198,47 @@ pub fn refuse_missing(
             packages.join(" ")
         ));
     }
+    error.push_str("; to link it anyway, pass --skip-library-check");
     Err(anyhow::anyhow!(error))
 }
 
-/// Fail, naming what is missing ([`refuse_missing`]), unless the loader
-/// finds every shared library the verified release binary `bin` needs.
-/// Without `ldd` on the host the check is skipped with a warning, as
-/// releases linked before it.
+/// Fail, naming what is missing ([`refuse_missing`]), if the loader does
+/// not find a shared library the verified release binary `bin` needs.
+/// Only a library `ldd` reports missing refuses the release: with no `ldd`
+/// on the host, one that fails or does not end, or a report qclient cannot
+/// read, the check warns and passes, as an unusual loader must not end the
+/// host's updates.
 #[cfg(target_os = "linux")]
 pub fn check(bin: &Path) -> anyhow::Result<()> {
-    let output = match std::process::Command::new("ldd")
-        .arg(bin)
-        .env("LC_ALL", "C")
-        .output()
-    {
-        Ok(output) => output,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!(
-                "warning: ldd not found: the shared libraries of {} are not checked",
-                bin.display()
-            );
-            return Ok(());
-        }
-        Err(e) => anyhow::bail!("run ldd on {}: {e}", bin.display()),
-    };
-    let report = format!(
+    let report = loader_report(bin).unwrap_or_else(|why| Report {
+        missing: Vec::new(),
+        unknown: Some(why),
+    });
+    if let Some(why) = &report.unknown {
+        eprintln!(
+            "warning: the shared libraries of {} are not all checked: {why}; if it does not \
+             start, run 'ldd {}'",
+            bin.display(),
+            crate::install_tree::shell_word(bin)
+        );
+    }
+    refuse_missing(bin, &report.missing, PackageManager::detect())
+}
+
+/// What `ldd` reports of `bin`, or why it reports nothing.
+#[cfg(target_os = "linux")]
+fn loader_report(bin: &Path) -> Result<Report, String> {
+    use crate::bounded_command::{output_within, COMMAND_LIMIT};
+    let mut ldd = std::process::Command::new("ldd");
+    ldd.arg(bin).env("LC_ALL", "C");
+    let output = output_within(&mut ldd, COMMAND_LIMIT)
+        .map_err(|e| format!("ldd does not run ({e})"))?
+        .ok_or_else(|| format!("ldd did not end within {} s", COMMAND_LIMIT.as_secs()))?;
+    Ok(parse_ldd(&format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
-    );
-    let missing = parse_ldd(&report)
-        .map_err(|e| anyhow::anyhow!("check the shared libraries of {}: {e}", bin.display()))?;
-    refuse_missing(bin, &missing, PackageManager::detect())
+    )))
 }
 
 /// The loader check: Linux only.
@@ -238,6 +258,13 @@ mod tests {
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     }
 
+    /// [`parse_ldd`] of the fixture `name`, each line of which it knows.
+    fn missing_in(name: &str) -> Vec<Missing> {
+        let report = parse_ldd(&fixture(name));
+        assert_eq!(report.unknown, None, "ldd_line_unknown: {name}");
+        report.missing
+    }
+
     fn libraries(names: &[&str]) -> Vec<Missing> {
         names
             .iter()
@@ -249,7 +276,7 @@ mod tests {
     /// the loader, vDSO and an execute-bit warning read as such.
     #[test]
     fn a_release_whose_libraries_all_resolve_misses_none() {
-        let missing = parse_ldd(&fixture("none-missing.txt")).unwrap();
+        let missing = missing_in("none-missing.txt");
         assert!(missing.is_empty(), "ldd_misread_resolved: {missing:?}");
     }
 
@@ -257,7 +284,7 @@ mod tests {
     /// 24.04: the one library named.
     #[test]
     fn a_release_missing_one_library_names_it() {
-        let missing = parse_ldd(&fixture("one-missing.txt")).unwrap();
+        let missing = missing_in("one-missing.txt");
         assert_eq!(missing, libraries(&["libmpfr.so.6"]), "ldd_missing_unread");
     }
 
@@ -265,7 +292,7 @@ mod tests {
     /// named, in the loader's order.
     #[test]
     fn a_release_missing_several_libraries_names_each() {
-        let missing = parse_ldd(&fixture("several-missing.txt")).unwrap();
+        let missing = missing_in("several-missing.txt");
         assert_eq!(
             missing,
             libraries(&["libstdc++.so.6", "libmpfr.so.6", "libgcc_s.so.1"]),
@@ -277,7 +304,7 @@ mod tests {
     /// the version and its library named, though every file resolves.
     #[test]
     fn a_release_needing_a_newer_c_library_names_the_version() {
-        let missing = parse_ldd(&fixture("old-glibc.txt")).unwrap();
+        let missing = missing_in("old-glibc.txt");
         let version = Missing::Version {
             library: "libc.so.6".to_string(),
             version: "GLIBC_2.99".to_string(),
@@ -290,18 +317,19 @@ mod tests {
     #[test]
     fn a_binary_not_dynamically_linked_misses_none() {
         for name in ["static-pie.txt", "not-dynamic.txt"] {
-            let missing = parse_ldd(&fixture(name));
+            let missing = missing_in(name);
             assert!(
-                missing.as_ref().is_ok_and(Vec::is_empty),
+                missing.is_empty(),
                 "ldd_static_refused: {name}: {missing:?}"
             );
         }
     }
 
-    /// Output the parser does not know is an error, never a pass: an
-    /// unknown line among known ones, an ldd error, and nothing at all.
+    /// Output the parser does not know is reported as such, never as a
+    /// complete report: an unknown line among known ones, an ldd error,
+    /// and nothing at all.
     #[test]
-    fn unexpected_loader_output_is_an_error() {
+    fn unexpected_loader_output_is_reported() {
         let known = fixture("none-missing.txt");
         for output in [
             format!("{known}\tlibfoo.so.1 => maybe later\n"),
@@ -313,10 +341,26 @@ mod tests {
         ] {
             let parsed = parse_ldd(&output);
             assert!(
-                parsed.is_err(),
+                parsed.unknown.is_some() && parsed.missing.is_empty(),
                 "ldd_malformed_passed: {output:?}: {parsed:?}"
             );
         }
+    }
+
+    /// A library `ldd` reports missing refuses the release, whatever else
+    /// it prints; the refusal names the flag that links it anyway.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_missing_library_is_refused_beside_unknown_output() {
+        let report = "echo 'loader: prelinked'; echo 'libmpfr.so.6 => not found'";
+        let checked = crate::test_binaries::with_command("ldd", report, || {
+            check(Path::new("/opt/node-2.1.0.25-linux-amd64"))
+        });
+        let err = checked
+            .expect_err("missing_library_passed_beside_unknown")
+            .to_string();
+        assert!(err.contains("libmpfr.so.6"), "{err}");
+        assert!(err.contains("pass --skip-library-check"), "{err}");
     }
 
     /// A loader whose `ldd` prints a line qclient does not know: the

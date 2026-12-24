@@ -8,6 +8,7 @@ use std::path::Path;
 
 use quil_config::release_source::{owner_and_mode, Stat};
 
+use crate::bounded_command::{output_within, COMMAND_LIMIT};
 use crate::install_tree::{self, Access};
 use crate::release_source::{self, ReleaseSource, ReleaseSourceArgs};
 use crate::{release, system};
@@ -106,10 +107,10 @@ pub(crate) fn lock_host_tree() -> anyhow::Result<std::fs::File> {
 /// `node install [version]` — download+verify+install the node binary from
 /// the release source `source` names (else the stored or official one),
 /// then install the system service. An older version than the linked one
-/// needs `allow_downgrade`.
+/// needs `--allow-downgrade` in `overrides`.
 pub async fn install(
     version: Option<&str>,
-    allow_downgrade: bool,
+    overrides: release::Overrides,
     source: &ReleaseSourceArgs,
 ) -> anyhow::Result<()> {
     source.named()?; // refuse flags that name no source before the tree is touched
@@ -123,7 +124,7 @@ pub async fn install(
         system::RELEASE_TYPE_NODE,
         &version,
         &system::default_node_symlink_path(),
-        allow_downgrade,
+        overrides,
     )
     .await?;
     println!("Installed node to {}", installed.path.display());
@@ -131,22 +132,27 @@ pub async fn install(
     Ok(())
 }
 
-/// `node update [version] [--restart] [--allow-downgrade]` — install a newer
+/// `node update [version] [--restart]` — install a newer
 /// node version from the release source `source` names (else the stored or
 /// official one) and optionally restart the service if it runs; a stopped
 /// service stays stopped. An older version than the linked one needs
-/// `allow_downgrade`.
+/// `--allow-downgrade` in `overrides`.
 pub async fn update(
     version: Option<&str>,
     restart: bool,
-    allow_downgrade: bool,
+    overrides: release::Overrides,
     source: &ReleaseSourceArgs,
 ) -> anyhow::Result<()> {
     source.named()?; // refuse flags that name no source before the tree is touched
     let _lock = lock_host_tree()?;
     if system::is_root() {
-        if let Some(warning) = cron_warning(&current_crontab(), &owner_and_mode) {
-            eprintln!("{warning}");
+        match current_crontab() {
+            Ok(crontab) => {
+                if let Some(warning) = cron_warning(&crontab, &owner_and_mode) {
+                    eprintln!("{warning}");
+                }
+            }
+            Err(e) => eprintln!("warning: root's auto-update job is not checked: {e}"),
         }
     }
     let source = release_source::active(source)?;
@@ -157,7 +163,7 @@ pub async fn update(
         system::RELEASE_TYPE_NODE,
         &version,
         &system::default_node_symlink_path(),
-        allow_downgrade,
+        overrides,
     )
     .await?;
     finish_update(installed.fresh, &installed.path, restart, &version)
@@ -226,8 +232,9 @@ fn restart_after_update(
 /// `node link [version]` — point `/usr/local/bin/quilibrium-node` at an
 /// installed version (latest if unspecified) that the node's startup check
 /// starts: signed by the official signatories, or by the release source
-/// stored in its install root.
-pub fn link(version: Option<&str>) -> anyhow::Result<()> {
+/// stored in its install root. `skip_library_check` links it whatever
+/// shared library the host seems to lack.
+pub fn link(version: Option<&str>, skip_library_check: bool) -> anyhow::Result<()> {
     drop(lock_host_tree()?); // root's from here on; link_startable locks again
     let version = match version {
         Some(v) if !v.is_empty() && v != "latest" => v.to_string(),
@@ -241,11 +248,17 @@ pub fn link(version: Option<&str>) -> anyhow::Result<()> {
         &version,
         &link,
         &system::update_lock_path(),
+        skip_library_check,
         &owner_and_mode,
     )?;
     println!("Linked {} → {}", link.display(), bin_path.display());
-    if let Some(note) = auto_update_note(&current_crontab(), &version) {
-        println!("{note}");
+    match current_crontab() {
+        Ok(crontab) => {
+            if let Some(note) = auto_update_note(&crontab, &version) {
+                println!("{note}");
+            }
+        }
+        Err(e) => eprintln!("warning: cannot tell whether auto-update will undo this: {e}"),
     }
     Ok(())
 }
@@ -266,8 +279,9 @@ fn auto_update_note(crontab: &str, version: &str) -> Option<String> {
 /// Point `link` at the installed release `bin_path` (of `version`) only if
 /// the node's and qclient's startup check ([`release::check_starts`])
 /// starts it, reading its install root's stored release source with
-/// `stat`, no other account can write it, and the host has each shared
-/// library it needs ([`crate::runtime_libs::check`]). All run under the
+/// `stat`, no other account can write it, and, unless
+/// `skip_library_check`, the host lacks no shared library it needs
+/// ([`crate::runtime_libs::check`]). All run under the
 /// update lock at `lock`, so no install, update or source change runs
 /// between the check and the link: linked, a release the check refuses
 /// stops the node at its next start.
@@ -276,6 +290,7 @@ fn link_startable(
     version: &str,
     link: &Path,
     lock: &Path,
+    skip_library_check: bool,
     stat: Stat,
 ) -> anyhow::Result<()> {
     let _lock = lock_node_updates(lock)?;
@@ -293,7 +308,9 @@ fn link_startable(
     }
     release::check_starts(bin_path, stat)
         .map_err(|e| anyhow::anyhow!("{e}; or reinstall it with {reinstall}"))?;
-    crate::runtime_libs::check(bin_path)?;
+    if !skip_library_check {
+        crate::runtime_libs::check(bin_path)?;
+    }
     release::switch_symlink(bin_path, link)
 }
 
@@ -377,13 +394,20 @@ fn require_root(action: &str, is_root: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn current_crontab() -> String {
-    std::process::Command::new("crontab")
-        .arg("-l")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+/// The invoking user's crontab, empty when there is none or no `crontab`
+/// command. One that does not end is an error, never an empty crontab,
+/// which `auto-update` would write back over the user's.
+fn current_crontab() -> anyhow::Result<String> {
+    let mut list = std::process::Command::new("crontab");
+    list.arg("-l");
+    match output_within(&mut list, COMMAND_LIMIT) {
+        Ok(Some(output)) => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+        Ok(None) => anyhow::bail!(
+            "'crontab -l' did not end within {} s",
+            COMMAND_LIMIT.as_secs()
+        ),
+        Err(_) => Ok(String::new()),
+    }
 }
 
 /// A/B reproducer of the auto-update finding; it calls only functions whose
@@ -567,7 +591,7 @@ fn cron_enable(named: Option<ReleaseSource>) -> anyhow::Result<()> {
         install_tree::clear_foreign_lock(&system::update_lock_path(), access)?;
         install_tree::take_bin(root, true, access)?;
     }
-    let current = current_crontab();
+    let current = current_crontab()?;
     let line = cron_line()?;
     let source = store_locked(&system::update_lock_path(), named, release_source::store)?;
     println!("Auto-update release source: {}", source.describe());
@@ -585,7 +609,7 @@ fn cron_enable(named: Option<ReleaseSource>) -> anyhow::Result<()> {
 }
 
 fn cron_disable() -> anyhow::Result<()> {
-    let current = current_crontab();
+    let current = current_crontab()?;
     let (ours, kept) = split_crontab(&current);
     if ours.is_empty() {
         println!("Auto-update is not enabled");
@@ -681,7 +705,7 @@ fn cron_status() -> anyhow::Result<()> {
     println!(
         "{}",
         cron_state(
-            &current_crontab(),
+            &current_crontab()?,
             &system::client_data_path(),
             &owner_and_mode
         )
@@ -1214,7 +1238,7 @@ mod tests {
             assert_eq!(checked.is_ok(), starts, "{sep:?}: {checked:?}");
             let link = root.join("quilibrium-node");
             let lock = root.join(".auto-update.lock");
-            let result = link_startable(&bin, "2.1.0.25", &link, &lock, &root_only);
+            let result = link_startable(&bin, "2.1.0.25", &link, &lock, false, &root_only);
             let linked = std::fs::read_link(&link).ok();
             assert_eq!(
                 linked.is_some(),
@@ -1239,11 +1263,62 @@ mod tests {
         let bin = custom_release_of(&root, " ", crate::test_binaries::elf_missing_a_library());
         let link = root.join("quilibrium-node");
         let lock = root.join(".auto-update.lock");
-        let result = link_startable(&bin, "2.1.0.25", &link, &lock, &root_only);
+        let result = link_startable(&bin, "2.1.0.25", &link, &lock, false, &root_only);
         let linked = std::fs::read_link(&link).ok();
         assert_eq!(linked, None, "linked_missing_library: {result:?}");
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains("libQ.so.6"), "{err}");
+    }
+
+    /// With the library check skipped, `node link` links a release
+    /// reported to miss a library.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn link_skipping_the_library_check_links_the_release() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let bin = custom_release_of(&root, " ", crate::test_binaries::elf_missing_a_library());
+        let link = root.join("quilibrium-node");
+        let lock = root.join(".auto-update.lock");
+        let result = link_startable(&bin, "2.1.0.25", &link, &lock, true, &root_only);
+        assert!(result.is_ok(), "link_check_not_skipped: {result:?}");
+        assert_eq!(std::fs::read_link(&link).unwrap(), bin);
+    }
+
+    /// An `ldd` that never ends: the release is linked and the update lock
+    /// is free again for the next install or update.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hung_ldd_frees_the_update_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let bin = custom_release_in(&root, " ");
+        let link = root.join("quilibrium-node");
+        let lock = root.join(".auto-update.lock");
+        let result = crate::test_binaries::with_command("ldd", crate::test_binaries::HUNG, || {
+            link_startable(&bin, "2.1.0.25", &link, &lock, false, &root_only)
+        });
+        assert!(result.is_ok(), "hung_ldd_refused_link: {result:?}");
+        assert_eq!(std::fs::read_link(&link).unwrap(), bin);
+        lock_node_updates(&lock).expect("hung_ldd_kept_lock");
+    }
+
+    /// `node update` reads root's crontab under the update lock: a
+    /// `crontab` that never ends is given up on, and is an error, since
+    /// `auto-update` would write an empty crontab back.
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_crontab_is_an_error() {
+        let hung = crate::test_binaries::HUNG;
+        let read = crate::test_binaries::with_command("crontab", hung, current_crontab);
+        let err = read.expect_err("hung_crontab_read_as_empty").to_string();
+        assert!(err.contains("did not end within"), "{err}");
+        let job = "echo '0 0 * * * job'";
+        let read = crate::test_binaries::with_command("crontab", job, current_crontab);
+        assert_eq!(read.unwrap(), "0 0 * * * job\n");
+        let none = "echo 'no crontab for root' >&2; exit 1";
+        let read = crate::test_binaries::with_command("crontab", none, current_crontab);
+        assert_eq!(read.unwrap(), "");
     }
 
     /// `node link` does not link while an install, update or source change
@@ -1258,7 +1333,7 @@ mod tests {
         let link = root.join("quilibrium-node");
         let lock = root.join(".auto-update.lock");
         let held = lock_node_updates(&lock).unwrap();
-        let result = link_startable(&bin, "2.1.0.25", &link, &lock, &root_only);
+        let result = link_startable(&bin, "2.1.0.25", &link, &lock, false, &root_only);
         assert!(
             std::fs::symlink_metadata(&link).is_err(),
             "link_during_update: linked under a run: {result:?}"
@@ -1266,7 +1341,7 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(err.contains("release source change is running"), "{err}");
         drop(held);
-        link_startable(&bin, "2.1.0.25", &link, &lock, &root_only).unwrap();
+        link_startable(&bin, "2.1.0.25", &link, &lock, false, &root_only).unwrap();
         assert_eq!(std::fs::read_link(&link).unwrap(), bin);
     }
 
@@ -1361,7 +1436,7 @@ mod tests {
                 root_only(path)
             }
         };
-        let result = link_startable(&bin, "2.1.0.25", &link, &lock, &stat);
+        let result = link_startable(&bin, "2.1.0.25", &link, &lock, false, &stat);
         assert!(
             std::fs::symlink_metadata(&link).is_err(),
             "linked_foreign_release: {result:?}"

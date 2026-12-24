@@ -113,9 +113,8 @@ pub enum Commands {
     /// links /usr/local/bin/qclient to it.
     Update {
         version: Option<String>,
-        /// Install a version older than the linked one.
-        #[arg(long)]
-        allow_downgrade: bool,
+        #[command(flatten)]
+        overrides: crate::release::Overrides,
         #[command(flatten)]
         source: crate::release_source::ReleaseSourceArgs,
     },
