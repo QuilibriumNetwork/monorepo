@@ -7525,11 +7525,10 @@ fn header_state_roots(op: &super::frame_header::FrameHeader) -> Option<[[u8; 32]
 /// frame between them that this node lacks stays unavailable: a local gap.
 fn refuse_drain_anchor(frame_number: u64, op: &super::frame_header::FrameHeader) -> Result<()> {
     let anchor = op.global_frame_number;
-    let floor = super::handoff::drain_anchor_floor_at(frame_number);
-    let unanchored = anchor == 0 && !super::handoff::drain_anchor_required_at(frame_number);
-    if unanchored || (floor..frame_number).contains(&anchor) {
+    if super::handoff::drain_anchor_admitted(frame_number, anchor) {
         return Ok(());
     }
+    let floor = super::handoff::drain_anchor_floor_at(frame_number);
     note_drain_anchor_refusal(frame_number, op, floor);
     let why = if anchor == 0 {
         "which names no frame"

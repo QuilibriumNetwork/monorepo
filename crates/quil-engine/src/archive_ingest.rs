@@ -3282,6 +3282,156 @@ impl ArchiveAppShardIngest {
         Ok(reached)
     }
 
+    /// [`Self::materialize_through_vouched`] through the highest of `headers`,
+    /// which may hold several of one number. Once GLOBAL frames move shards
+    /// through the headers they executed (`follow_executed_tip_frame`), only
+    /// those on the parent chain of the highest are followed
+    /// ([`Self::headers_on_chain`]); before, the last of each number.
+    pub fn materialize_through_carried(
+        &mut self,
+        address: &[u8],
+        headers: Vec<quil_types::proto::global::FrameHeader>,
+        global_frame: u64,
+    ) -> quil_types::error::Result<bool> {
+        let Some(through) = headers.iter().map(|header| header.frame_number).max() else {
+            return Ok(true);
+        };
+        let follows =
+            global_frame > quil_execution::global_intrinsic::handoff::follow_executed_tip_frame();
+        let chosen = if follows {
+            self.note_sequencing(global_frame);
+            let last = self.materialized_height(address)?;
+            self.headers_on_chain(address, last, headers, global_frame)
+        } else {
+            headers.into_iter().map(|h| (h.frame_number, h)).collect()
+        };
+        self.materialize_through_vouched(address, through, &chosen, global_frame)
+    }
+
+    /// Of `headers` of `address` above `last`, by frame number, those on the
+    /// parent chain of the highest, read down the headers and the copies held
+    /// between them; a number whose headers are all others has none. Below a
+    /// session's first frame the chain goes on at the frame sealed there
+    /// ([`Self::classify_link`]). The headers through `last`, which no longer
+    /// move the shard, are kept, the last of each number.
+    ///
+    /// This alone decides which of several headers of a number is followed:
+    /// [`Self::carried_chain`] gets one at most, on the chain it walks. Where
+    /// the chain is not known (a frame it names is not held, or GLOBAL's
+    /// records cannot settle a link yet) none is chosen further down, and
+    /// that walk waits there and asks for the frame.
+    fn headers_on_chain(
+        &mut self,
+        address: &[u8],
+        last: u64,
+        headers: Vec<quil_types::proto::global::FrameHeader>,
+        global_frame: u64,
+    ) -> HashMap<u64, quil_types::proto::global::FrameHeader> {
+        let mut chosen = HashMap::new();
+        let mut above = BTreeMap::<u64, Vec<_>>::new();
+        for header in headers {
+            if header.frame_number <= last {
+                chosen.insert(header.frame_number, header);
+            } else if header.address == address {
+                above.entry(header.frame_number).or_default().push(header);
+            }
+        }
+        let committed = self.committed_once();
+        let mut named: Option<[u8; 32]> = None;
+        let mut next = above.keys().next_back().copied();
+        while let Some(number) = next {
+            let header = above
+                .remove(&number)
+                .unwrap_or_default()
+                .into_iter()
+                .rfind(|header| named.is_none() || frame_identity(header) == named);
+            let parent = match (&header, named) {
+                (Some(header), _) => <[u8; 32]>::try_from(header.parent_selector.as_slice()).ok(),
+                (None, Some(identity)) => {
+                    let held = self.held_parent(address, number, identity).or_else(|| {
+                        self.restore_dropped(address, number, identity)
+                            .then(|| self.held_parent(address, number, identity))
+                            .flatten()
+                    });
+                    if held.is_none() {
+                        break;
+                    }
+                    held
+                }
+                (None, None) => None,
+            };
+            chosen.extend(header.map(|header| (number, header)));
+            let Some((&highest, _)) = above.last_key_value() else {
+                break;
+            };
+            let below = number - 1;
+            named = match parent {
+                Some(parent)
+                    if self.held_parent(address, below, parent).is_some()
+                        || above.get(&below).is_some_and(|headers| {
+                            headers.iter().any(|h| frame_identity(h) == Some(parent))
+                        }) =>
+                {
+                    Some(parent)
+                }
+                // Not a frame known there: a session's first frame names
+                // its genesis.
+                Some(parent) => {
+                    let link = self.classify_link(address, below, parent, &committed);
+                    match Links::verdict(link, global_frame) {
+                        Verdict::Opener(sealed) => Some(sealed),
+                        Verdict::Sibling => Some(parent),
+                        Verdict::OpenerFirst | Verdict::Pending(_) => break,
+                    }
+                }
+                None => None,
+            };
+            next = Some(if named.is_some() { below } else { highest });
+        }
+        chosen
+    }
+
+    /// The parent named by the copy of frame `number` of `address` with
+    /// `identity`, when one is held: buffered, without a certificate, or in
+    /// the store.
+    fn held_parent(&self, address: &[u8], number: u64, identity: [u8; 32]) -> Option<[u8; 32]> {
+        let parent = |header: &quil_types::proto::global::FrameHeader| {
+            (frame_identity(header) == Some(identity))
+                .then(|| <[u8; 32]>::try_from(header.parent_selector.as_slice()).ok())
+                .flatten()
+        };
+        let buffered = self
+            .buffered
+            .get(address)
+            .and_then(|frames| frames.get(&number));
+        let held = || {
+            self.held
+                .get(address)
+                .and_then(|held| held.get(&(number, identity)))
+        };
+        buffered
+            .and_then(|frame| frame.header.as_ref().and_then(parent))
+            .or_else(|| held().and_then(|frame| frame.header.as_ref().and_then(parent)))
+            .or_else(|| {
+                let stored = self
+                    .clock_store
+                    .get_shard_clock_frame_header(address, number);
+                stored.ok().as_ref().and_then(parent)
+            })
+    }
+
+    /// Before a carried chain is read for GLOBAL frame `g`: a GLOBAL sync
+    /// installing during the read is seen at the next call, which reads the
+    /// session records again.
+    fn note_sequencing(&mut self, g: u64) {
+        let installs = self.hypergraph.global_sync_installs();
+        let cleared = self
+            .links
+            .note_sequencing(installs.load(Ordering::Acquire), g);
+        self.held_bodies
+            .note_sequencing(&self.hypergraph, g, cleared);
+    }
+
     /// `global_frame`: the GLOBAL frame whose execution sequences these
     /// frames, if any; named by the slow-frame line.
     fn materialize_in_order(
@@ -3292,14 +3442,7 @@ impl ArchiveAppShardIngest {
         global_frame: Option<u64>,
     ) -> quil_types::error::Result<bool> {
         if let Some(g) = global_frame {
-            // Read before the walk: a GLOBAL sync installing during it is
-            // seen at the next call, which reads the records again.
-            let installs = self.hypergraph.global_sync_installs();
-            let cleared = self
-                .links
-                .note_sequencing(installs.load(Ordering::Acquire), g);
-            self.held_bodies
-                .note_sequencing(&self.hypergraph, g, cleared);
+            self.note_sequencing(g);
         }
         let CarriedChain {
             carried,
