@@ -4347,6 +4347,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     }
     let node_rpc = node_rpc_builder;
 
+    sup.run_until_cancelled("rpc-traffic-log", |_token| crate::rpc_traffic_log::run());
+
     let stream_addr = match crate::util::multiaddr::stream_listen_host_port(
         &config.p2p.stream_listen_multiaddr,
     ) {
@@ -4387,13 +4389,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         );
         sup.spawn("node-grpc-server", move |node_grpc_token| async move {
             info!(addr = %addr, "starting NodeService gRPC (plaintext, qclient-facing)");
-            tonic::transport::Server::builder()
-                // h2 PING-based reaping of dead clients. Without it a
-                // peer that vanishes without FIN holds its fd forever
-                // and the fd count grows monotonically.
-                .http2_keepalive_interval(Some(std::time::Duration::from_secs(20)))
-                .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
-                .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
+            node_service_server()
                 .add_service(node_rpc_service)
                 .serve_with_shutdown(addr, async move {
                     node_grpc_token.cancelled().await;
@@ -5105,10 +5101,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 // Bound what one connection and one request may hold.
                 .max_concurrent_streams(PEER_MAX_STREAMS_PER_CONNECTION)
                 .timeout(PEER_REQUEST_TIMEOUT)
-                // Count every inbound RPC by method path
-                // (`rpc_requests_total{path=...}`) — cheap counter bump, no
+                // Count every inbound RPC and its bytes by method; no
                 // request buffering.
-                .layer(crate::rpc_metrics::RpcMetricsLayer)
+                .layer(crate::rpc_metrics::RpcMetricsLayer::peer_listener())
                 .add_service(global_service)
                 .add_service(app_shard_service)
                 .add_service(key_registry_service)
@@ -5145,6 +5140,20 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     }
 
     Ok(())
+}
+
+/// The NodeService listener's server, which counts the calls it serves.
+fn node_service_server() -> tonic::transport::Server<
+    tower::layer::util::Stack<crate::rpc_metrics::RpcMetricsLayer, tower::layer::util::Identity>,
+> {
+    tonic::transport::Server::builder()
+        // h2 PING-based reaping of dead clients. Without it a peer that
+        // vanishes without FIN holds its fd forever and the fd count grows
+        // monotonically.
+        .http2_keepalive_interval(Some(std::time::Duration::from_secs(20)))
+        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
+        .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
+        .layer(crate::rpc_metrics::RpcMetricsLayer::node_service())
 }
 
 /// The stream addresses of a peer onion circuits may traverse: one whose
@@ -9995,5 +10004,44 @@ mod worker_stream_limit_tests {
             sized.is_some_and(|bytes| bytes > limit as u64),
             "refused size unnamed: {sized:?} from {status}"
         );
+    }
+}
+
+#[cfg(test)]
+mod node_service_traffic_tests {
+    use quil_types::proto::node::node_service_client::NodeServiceClient;
+    use quil_types::proto::node::node_service_server::NodeServiceServer;
+    use quil_types::proto::node::GetNodeInfoRequest;
+
+    /// The NodeService listener counts the calls it serves, as its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_node_service_listener_counts_its_calls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            super::node_service_server()
+                .add_service(NodeServiceServer::new(quil_rpc::NodeRpcServer::default()))
+                .serve_with_incoming(incoming),
+        );
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = NodeServiceClient::new(channel);
+        client.get_node_info(GetNodeInfoRequest {}).await.unwrap();
+        let counted: Vec<_> = quil_rpc::rpc_traffic::node_service()
+            .take()
+            .into_iter()
+            .map(|method| (method.method, method.calls, method.callers))
+            .collect();
+        assert_eq!(
+            counted,
+            [("NodeService/GetNodeInfo", 1, 1)],
+            "the listener's calls"
+        );
+        assert_eq!(quil_rpc::rpc_traffic::peer_listener().take(), []);
     }
 }

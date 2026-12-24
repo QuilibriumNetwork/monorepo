@@ -26,6 +26,7 @@ pub mod quil_tls;
 pub mod reachability;
 pub mod request_budget;
 pub mod request_limits;
+pub mod rpc_traffic;
 pub mod shard_info_refresh;
 pub mod stub_services;
 pub mod sync_pace;

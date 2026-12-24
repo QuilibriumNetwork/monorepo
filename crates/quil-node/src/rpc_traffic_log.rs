@@ -1,0 +1,291 @@
+//! Every ten minutes, the bytes this node's gRPC listeners served and its
+//! own calls moved, by method, beside what its network interface carried.
+//!
+//! A line names methods the services define, and counts callers: it never
+//! names a peer, an address, a shard or a path a caller sent.
+
+use std::time::{Duration, Instant};
+
+use quil_rpc::rpc_traffic::{self, MethodTraffic};
+use tracing::{info, warn};
+
+const EVERY: Duration = Duration::from_secs(600);
+
+/// Method lines per interval, at most.
+const MAX_METHOD_LINES: usize = 12;
+
+/// A method that moved less in one direction gets no line of its own.
+const OWN_LINE_BYTES: u64 = 1_000_000;
+
+/// Bytes into and out of this node.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Moved {
+    received: u64,
+    sent: u64,
+}
+
+impl Moved {
+    fn add(&mut self, received: u64, sent: u64) {
+        self.received += received;
+        self.sent += sent;
+    }
+}
+
+/// One method in one direction.
+#[derive(Debug)]
+struct MethodLine {
+    calls_on: &'static str,
+    method: &'static str,
+    direction: &'static str,
+    bytes: u64,
+    calls: u64,
+    /// Of a listener's method; this node's own calls have none.
+    callers: Option<u64>,
+    /// Present when more callers came than are told apart.
+    more_callers: Option<bool>,
+    /// Of the bytes sent to a listener's callers.
+    busiest_caller_percent: Option<u64>,
+}
+
+/// One interval's lines.
+#[derive(Debug, Default)]
+struct Report {
+    peer_listener: Moved,
+    node_service: Moved,
+    own_calls: Moved,
+    lines: Vec<MethodLine>,
+    /// Methods without a line, once per direction, and their bytes.
+    left_out: usize,
+    left_out_bytes: Moved,
+}
+
+impl Report {
+    fn new(
+        peer_listener: &[MethodTraffic],
+        node_service: &[MethodTraffic],
+        own_calls: &[MethodTraffic],
+    ) -> Self {
+        let mut report = Self::default();
+        for method in peer_listener {
+            report
+                .peer_listener
+                .add(method.request_bytes, method.response_bytes);
+            report.serve("peer listener", method);
+        }
+        for method in node_service {
+            report
+                .node_service
+                .add(method.request_bytes, method.response_bytes);
+            report.serve("NodeService listener", method);
+        }
+        for method in own_calls {
+            report
+                .own_calls
+                .add(method.response_bytes, method.request_bytes);
+            for (direction, bytes) in [
+                ("received", method.response_bytes),
+                ("sent", method.request_bytes),
+            ] {
+                report.lines.push(MethodLine {
+                    calls_on: "this node's own calls",
+                    method: method.method,
+                    direction,
+                    bytes,
+                    calls: method.calls,
+                    callers: None,
+                    more_callers: None,
+                    busiest_caller_percent: None,
+                });
+            }
+        }
+        report.lines.retain(|line| line.bytes > 0);
+        report
+            .lines
+            .sort_by_key(|line| std::cmp::Reverse(line.bytes));
+        let own_lines = report
+            .lines
+            .iter()
+            .take(MAX_METHOD_LINES)
+            .take_while(|line| line.bytes >= OWN_LINE_BYTES)
+            .count();
+        for line in report.lines.split_off(own_lines) {
+            report.left_out += 1;
+            match line.direction {
+                "sent" => report.left_out_bytes.sent += line.bytes,
+                _ => report.left_out_bytes.received += line.bytes,
+            }
+        }
+        report
+    }
+
+    /// The lines of a listener's method.
+    fn serve(&mut self, calls_on: &'static str, method: &MethodTraffic) {
+        let line = |direction, bytes, busiest_caller_percent| MethodLine {
+            calls_on,
+            method: method.method,
+            direction,
+            bytes,
+            calls: method.calls,
+            callers: Some(method.callers),
+            more_callers: method.more_callers.then_some(true),
+            busiest_caller_percent,
+        };
+        let busiest = (method.busiest_response_bytes * 100).checked_div(method.response_bytes);
+        self.lines
+            .push(line("received", method.request_bytes, None));
+        self.lines
+            .push(line("sent", method.response_bytes, busiest));
+    }
+
+    fn log(&self, interval: Duration, interface: Option<Moved>) {
+        info!(
+            interval_s = interval.as_secs(),
+            peer_listener_received_bytes = self.peer_listener.received,
+            peer_listener_sent_bytes = self.peer_listener.sent,
+            node_service_received_bytes = self.node_service.received,
+            node_service_sent_bytes = self.node_service.sent,
+            own_calls_received_bytes = self.own_calls.received,
+            own_calls_sent_bytes = self.own_calls.sent,
+            interface_received_bytes = interface.map(|moved| moved.received),
+            interface_sent_bytes = interface.map(|moved| moved.sent),
+            methods_left_out = self.left_out,
+            "gRPC traffic: message bytes before TLS, so they come to less than the interface \
+             bytes, which are all this host's default-route interface carried; \
+             methods_left_out have no line of their own, counted once per direction"
+        );
+        for line in &self.lines {
+            info!(
+                calls_on = line.calls_on,
+                method = line.method,
+                direction = line.direction,
+                bytes = line.bytes,
+                calls_begun = line.calls,
+                callers = line.callers,
+                more_callers = line.more_callers,
+                busiest_caller_percent = line.busiest_caller_percent,
+                "gRPC traffic of one method; with more_callers, callers past the number shown \
+                 were counted together and the busiest is of those told apart"
+            );
+        }
+        if self.left_out > 0 && !self.lines.is_empty() {
+            info!(
+                methods = self.left_out,
+                received_bytes = self.left_out_bytes.received,
+                sent_bytes = self.left_out_bytes.sent,
+                "gRPC traffic of the methods left out, together"
+            );
+        }
+    }
+}
+
+/// The default-route interface's byte counters since it came up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Interface {
+    name: String,
+    counted: Moved,
+}
+
+impl Interface {
+    /// `None` off Linux, without a default route, or when a table is
+    /// unreadable.
+    fn read() -> Option<Self> {
+        let table = |name: &str| std::fs::read_to_string(format!("/proc/net/{name}"));
+        let name = default_route(
+            &table("route").unwrap_or_default(),
+            &table("ipv6_route").unwrap_or_default(),
+        )?;
+        let counted = interface_bytes(&table("dev").ok()?, &name)?;
+        Some(Self { name, counted })
+    }
+
+    /// What it carried since `before`; `None` when the default route moved
+    /// to another interface or the counters restarted.
+    fn since(&self, before: &Self) -> Option<Moved> {
+        if self.name != before.name {
+            return None;
+        }
+        Some(Moved {
+            received: self.counted.received.checked_sub(before.counted.received)?,
+            sent: self.counted.sent.checked_sub(before.counted.sent)?,
+        })
+    }
+}
+
+/// The interface of the default route with the lowest metric in
+/// `/proc/net/route`, else in `/proc/net/ipv6_route`.
+fn default_route(ipv4: &str, ipv6: &str) -> Option<String> {
+    const UP: u32 = 0x1;
+    const REJECT: u32 = 0x200;
+    let usable =
+        |flags: &str| u32::from_str_radix(flags, 16).is_ok_and(|flags| flags & (UP | REJECT) == UP);
+    let ipv4 = ipv4.lines().filter_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [name, "00000000", _, flags, _, _, metric, "00000000", ..] = fields[..] else {
+            return None;
+        };
+        usable(flags).then_some((metric.parse::<u32>().ok()?, name))
+    });
+    let ipv6 = ipv6.lines().filter_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [to, "00", _, "00", _, metric, _, _, flags, name] = fields[..] else {
+            return None;
+        };
+        let everywhere = to.len() == 32 && to.bytes().all(|digit| digit == b'0');
+        (everywhere && usable(flags)).then_some((u32::from_str_radix(metric, 16).ok()?, name))
+    });
+    ipv4.min()
+        .or_else(|| ipv6.min())
+        .map(|(_, name)| name.to_string())
+}
+
+/// `name`'s received and sent bytes in `/proc/net/dev`: the first of its
+/// eight receive columns and the first of its eight transmit columns.
+fn interface_bytes(dev: &str, name: &str) -> Option<Moved> {
+    let columns = dev.lines().find_map(|line| {
+        let (interface, columns) = line.split_once(':')?;
+        (interface.trim() == name).then_some(columns)
+    })?;
+    let columns: Vec<u64> = columns
+        .split_whitespace()
+        .map(|column| column.parse().ok())
+        .collect::<Option<_>>()?;
+    (columns.len() == 16).then(|| Moved {
+        received: columns[0],
+        sent: columns[8],
+    })
+}
+
+/// Logs each interval's traffic until dropped.
+pub async fn run() -> anyhow::Result<()> {
+    let mut before = read_interface().await;
+    let mut since = Instant::now();
+    loop {
+        tokio::time::sleep(EVERY).await;
+        let report = Report::new(
+            &rpc_traffic::peer_listener().take(),
+            &rpc_traffic::node_service().take(),
+            &rpc_traffic::own_calls().take(),
+        );
+        let now = read_interface().await;
+        let carried = now
+            .as_ref()
+            .zip(before.as_ref())
+            .and_then(|(now, before)| now.since(before));
+        report.log(since.elapsed(), carried);
+        since = Instant::now();
+        before = now;
+    }
+}
+
+async fn read_interface() -> Option<Interface> {
+    tokio::task::spawn_blocking(Interface::read)
+        .await
+        .unwrap_or_else(|error| {
+            warn!(%error, "reading the network interface's byte counters failed; \
+                           this interval's traffic line has none");
+            None
+        })
+}
+
+#[cfg(test)]
+mod tests;

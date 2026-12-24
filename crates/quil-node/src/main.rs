@@ -76,6 +76,7 @@ mod storage_watch;
 
 mod metrics_tui;
 mod rpc_metrics;
+mod rpc_traffic_log;
 
 #[cfg(test)]
 mod required_anchor_tests;
