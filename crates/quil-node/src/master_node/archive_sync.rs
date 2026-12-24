@@ -2774,7 +2774,7 @@ fn sequenced_ingest_hook(
         let sequencing = std::time::Instant::now();
         let state = quil_execution::hypergraph_state::HypergraphState::new(crdt.clone());
         let VouchedHeaders {
-            shards: mut vouched,
+            shards,
             mut unheld_anchors,
         } = vouched_shard_headers(
             frame,
@@ -2784,6 +2784,12 @@ fn sequenced_ingest_hook(
             frame_prover.as_ref(),
             prover_registry.as_ref(),
         )?;
+        // Per shard, every header it may move through: two sessions' or two
+        // of one number, of which the ingest takes the one the chain names.
+        let mut vouched: std::collections::BTreeMap<Vec<u8>, Vec<_>> = shards
+            .into_iter()
+            .map(|(address, headers)| (address, headers.into_values().collect()))
+            .collect();
         // Execution has judged the previous frame's session headers: the ones
         // it went through move their shards now. Read from the stored frame
         // and committed state, so a restart in between changes nothing.
@@ -2806,7 +2812,7 @@ fn sequenced_ingest_hook(
                         vouched
                             .entry(header.address.clone())
                             .or_default()
-                            .insert(header.frame_number, header);
+                            .push(header);
                     }
                 }
                 // Which headers it carried is unknown without the record:
@@ -2831,9 +2837,10 @@ fn sequenced_ingest_hook(
             .iter()
             .filter_map(|(address, headers)| {
                 headers
-                    .keys()
+                    .iter()
+                    .map(|header| header.frame_number)
                     .max()
-                    .map(|&through| (address.clone(), through))
+                    .map(|through| (address.clone(), through))
             })
             .collect();
         quil_engine::archive_preverify::preverify_through(ingest, frame_number, &targets);
@@ -2850,23 +2857,22 @@ fn sequenced_ingest_hook(
         // Anchors of parked frames: unverified, so fetched last.
         let mut parked_anchors = std::collections::BTreeSet::new();
         for (address, headers) in vouched {
-            let Some(&through) = headers.keys().max() else {
+            let Some(through) = headers.iter().map(|header| header.frame_number).max() else {
                 continue;
             };
-            let reached =
-                match ingest.materialize_through_vouched(&address, through, &headers, frame_number)
-                {
-                    // A record this archive lacks is waited for, like a header's
-                    // anchor, not reported as an ingest failure.
-                    Err(error) => match error.missing_global_record_frame() {
-                        Some(record) if clock.get_global_clock_frame(record).is_err() => {
-                            unheld_anchors.insert(record);
-                            continue;
-                        }
-                        _ => return Err(error),
-                    },
-                    Ok(reached) => reached,
-                };
+            let reached = match ingest.materialize_through_carried(&address, headers, frame_number)
+            {
+                // A record this archive lacks is waited for, like a header's
+                // anchor, not reported as an ingest failure.
+                Err(error) => match error.missing_global_record_frame() {
+                    Some(record) if clock.get_global_clock_frame(record).is_err() => {
+                        unheld_anchors.insert(record);
+                        continue;
+                    }
+                    _ => return Err(error),
+                },
+                Ok(reached) => reached,
+            };
             if !reached {
                 parked_anchors.extend(
                     ingest
@@ -3143,11 +3149,15 @@ struct CarriedSeals {
     /// The sessions whose seal carries drain headers, which advance the
     /// session's executed tip as a shard header does.
     drained: std::collections::BTreeSet<[u8; 32]>,
+    /// Those drain headers.
+    drain: Vec<quil_execution::global_intrinsic::frame_header::FrameHeader>,
 }
 
 impl CarriedSeals {
     fn of(frame: &quil_types::proto::global::GlobalFrame) -> Self {
-        use quil_execution::global_intrinsic::handoff::SealSubmission;
+        use quil_execution::global_intrinsic::{
+            frame_header::FrameHeader, handoff::SealSubmission,
+        };
         use quil_types::proto::global::message_request::Request;
         let mut seals = Self::default();
         for request in frame.requests.iter().flat_map(|bundle| &bundle.requests) {
@@ -3163,6 +3173,13 @@ impl CarriedSeals {
             if !carried.drain.is_empty() {
                 seals.drained.insert(seal.session);
             }
+            // Execution refuses a drain with one that does not decode.
+            seals.drain.extend(
+                carried
+                    .drain
+                    .iter()
+                    .filter_map(|bytes| FrameHeader::from_canonical_bytes(bytes).ok()),
+            );
         }
         seals
     }
@@ -3176,15 +3193,16 @@ struct ExecutedHeaders {
     /// Anchors this archive lacks (it took its state from a peer): without
     /// one a header cannot be told from a rewritten copy.
     unheld_anchors: std::collections::BTreeSet<u64>,
-    /// Shard and frame of the executed headers that do not
-    /// ([`Followed::PassedOver`]).
+    /// Shard and frame of the headers that do not though execution may have
+    /// gone through them ([`Followed::PassedOver`], [`ChainTop::Unnamed`]).
     passed_over: std::collections::BTreeSet<(Vec<u8>, u64)>,
 }
 
 /// How a shard follows one header of an executed GLOBAL frame.
 enum Followed {
-    /// The shard moves through it.
-    Taken,
+    /// The shard moves through it, if it is on the parent chain of this
+    /// executed tip ([`chain_top`]).
+    Taken(ExecutedTip),
     /// The clock lacks its anchor: not judged yet.
     UnheldAnchor(u64),
     /// Execution went through it, but whether the frame's voters could check
@@ -3195,10 +3213,19 @@ enum Followed {
     No,
 }
 
+/// The executed tip of a session, at or above a header of its.
+#[derive(Clone, Copy)]
+struct ExecutedTip {
+    session: [u8; 32],
+    frame: u64,
+    digest: [u8; 32],
+}
+
 /// Which session headers of `executed`, the GLOBAL frame `state` was last
 /// committed at, move their shards above the height each has (`height`).
 /// Every archive answers alike: from the stored frame and committed state.
-/// Each header is judged by [`follow_executed_header`]. An error is this
+/// Each header is judged by [`follow_executed_header`], then a session's by
+/// the parent chain of its executed tip ([`chain_top`]). An error is this
 /// node's and ends the pass until a retry.
 fn executed_shard_headers(
     executed: &quil_types::proto::global::GlobalFrame,
@@ -3222,13 +3249,17 @@ fn executed_shard_headers(
         .map(|header| follow_executed_header(header, number, &seals, clock, state))
         .collect();
     let mut followed = ExecutedHeaders::default();
-    let mut through = std::collections::BTreeMap::<&[u8], u64>::new();
+    let mut taken = Vec::new();
+    let mut sessions = std::collections::BTreeMap::<[u8; 32], (ExecutedTip, Vec<_>)>::new();
     for (header, answer) in above.into_iter().zip(answers) {
         match answer? {
-            Followed::Taken => {
-                let highest = through.entry(&header.address).or_default();
-                *highest = header.frame_number.max(*highest);
-                followed.taken.push(header.clone());
+            Followed::Taken(tip) => {
+                let digest = quil_crypto::poseidon::hash_bytes_to_32(&header.output)?;
+                taken.push((header, digest, tip.session));
+                let (_, headers) = sessions
+                    .entry(tip.session)
+                    .or_insert_with(|| (tip, Vec::new()));
+                headers.push((header.frame_number, digest));
             }
             Followed::UnheldAnchor(anchor) => {
                 followed.unheld_anchors.insert(anchor);
@@ -3241,6 +3272,34 @@ fn executed_shard_headers(
             Followed::No => {}
         }
     }
+    let mut tops = std::collections::BTreeMap::new();
+    for (session, (tip, headers)) in sessions {
+        let top = chain_top(executed, &seals, tip, &headers, clock, state)?;
+        tops.insert(session, top);
+    }
+    let mut through = std::collections::BTreeMap::<&[u8], u64>::new();
+    for (header, digest, session) in taken {
+        match &tops[&session] {
+            ChainTop::Named(frame, _) if header.frame_number > *frame => continue,
+            ChainTop::Named(frame, named) if header.frame_number == *frame && digest != *named => {
+                continue
+            }
+            ChainTop::Named(..) | ChainTop::Unrecorded => {}
+            ChainTop::UnheldAnchors(anchors) => {
+                followed.unheld_anchors.extend(anchors);
+                continue;
+            }
+            ChainTop::Unnamed => {
+                followed
+                    .passed_over
+                    .insert((header.address.clone(), header.frame_number));
+                continue;
+            }
+        }
+        let highest = through.entry(&header.address).or_default();
+        *highest = header.frame_number.max(*highest);
+        followed.taken.push(header.clone());
+    }
     followed.passed_over.retain(|(address, frame)| {
         through
             .get(address.as_slice())
@@ -3249,11 +3308,137 @@ fn executed_shard_headers(
     Ok(followed)
 }
 
+/// Where the parent chain of a session's executed tip meets the headers of
+/// the session a GLOBAL frame carries at or below it ([`chain_top`]).
+enum ChainTop {
+    /// At this frame number, in the header of this identity: execution
+    /// refused a header above it, or another one at it. Below it the ingest
+    /// follows the chain down
+    /// ([`quil_engine::archive_ingest::ArchiveAppShardIngest::materialize_through_carried`]).
+    Named(u64, [u8; 32]),
+    /// A link's anchor is not in the clock: not judged yet.
+    UnheldAnchors(Vec<u64>),
+    /// Nowhere the frame shows, and no record says which GLOBAL frame reached
+    /// the tip, but the session has one header of each number: they are
+    /// followed, as the only frames named there.
+    Unrecorded,
+    /// Nowhere the frame shows: the headers are passed over, not waited for.
+    /// Either an earlier GLOBAL frame reached the tip, so this one's execution
+    /// refused them all, or which of them it went through is not known.
+    Unnamed,
+}
+
+/// The header of a session, among `headers` (number and identity) which the
+/// GLOBAL frame `executed` carried at or below the session's executed `tip`,
+/// that the tip's parent chain names highest. A number at or below the
+/// tip does not tell a header execution went through from one it refused: a
+/// session may certify two of a number.
+///
+/// The chain is read down the headers the frame carries and its seals drain,
+/// each of which names its parent, bound by its output. A header above the
+/// highest one named was refused. Every archive reads the same frame and
+/// records, so they answer alike. Only a missing anchor is waited for, and
+/// only one execution would read: it refuses a carried header anchored outside
+/// the frame's window, and a drained one whose anchor
+/// [`handoff::drain_anchor_admitted`] refuses, so such a copy, whose anchor no
+/// archive may serve, names nothing.
+///
+/// [`handoff::drain_anchor_admitted`]: quil_execution::global_intrinsic::handoff::drain_anchor_admitted
+fn chain_top(
+    executed: &quil_types::proto::global::GlobalFrame,
+    seals: &CarriedSeals,
+    tip: ExecutedTip,
+    headers: &[(u64, [u8; 32])],
+    clock: &dyn quil_types::store::ClockStore,
+    state: &quil_execution::hypergraph_state::HypergraphState,
+) -> quil_types::error::Result<ChainTop> {
+    use quil_execution::global_intrinsic::{conversions, frame_header::anchor_in_window, handoff};
+    let number = executed.header.as_ref().map_or(0, |h| h.frame_number);
+    let mut links = None;
+    let (mut frame, mut named) = (tip.frame, tip.digest);
+    loop {
+        if headers.contains(&(frame, named)) {
+            return Ok(ChainTop::Named(frame, named));
+        }
+        if headers.iter().all(|&(below, _)| below >= frame) {
+            break;
+        }
+        let links = links.get_or_insert_with(|| {
+            let carried = shard_headers(executed)
+                .map(conversions::frame_header_from_proto)
+                .filter(|op| match op.global_frame_number {
+                    0 => true,
+                    anchor => anchor_in_window(anchor, number),
+                });
+            let drained = seals.drain.iter().cloned();
+            let drained =
+                drained.filter(|op| handoff::drain_anchor_admitted(number, op.global_frame_number));
+            let mut links = std::collections::HashMap::<_, Vec<_>>::new();
+            for op in carried.chain(drained) {
+                if let Ok(digest) = quil_crypto::poseidon::hash_bytes_to_32(&op.output) {
+                    links.entry((op.frame_number, digest)).or_default().push(op);
+                }
+            }
+            links
+        });
+        let copies = links.get(&(frame, named)).map_or(&[][..], Vec::as_slice);
+        match parent_named(copies, clock) {
+            Ok(Some(parent)) => (frame, named) = (frame - 1, parent),
+            Ok(None) => break,
+            Err(anchors) => return Ok(ChainTop::UnheldAnchors(anchors)),
+        }
+    }
+    let contested = headers
+        .iter()
+        .any(|&(at, one)| headers.iter().any(|&(n, other)| n == at && other != one));
+    let unrecorded = !contested
+        && !seals.drained.contains(&tip.session)
+        && handoff::session_tip_frame(state, &tip.session)?.is_none();
+    Ok(if unrecorded {
+        ChainTop::Unrecorded
+    } else {
+        ChainTop::Unnamed
+    })
+}
+
+/// The parent the first of `copies`, headers of one output, names whose fields
+/// reproduce that output; `None` when none does. `Err` with the anchors the
+/// clock lacks while the genuine copy may be one of those: a copy that names
+/// an anchor no node holds then does not outlast the genuine one's.
+fn parent_named(
+    copies: &[quil_execution::global_intrinsic::frame_header::FrameHeader],
+    clock: &dyn quil_types::store::ClockStore,
+) -> Result<Option<[u8; 32]>, Vec<u64>> {
+    use quil_execution::global_intrinsic::prover_shard_update::verify_app_frame_output;
+    let mut unheld = Vec::new();
+    for op in copies {
+        let anchor = match op.global_frame_number {
+            0 => Vec::new(),
+            anchor => match clock.get_global_clock_frame_header(anchor) {
+                Ok(header) => header.output,
+                Err(_) => {
+                    unheld.push(anchor);
+                    continue;
+                }
+            },
+        };
+        if verify_app_frame_output(op, &anchor).is_ok() {
+            return Ok(<[u8; 32]>::try_from(op.parent_selector.as_slice()).ok());
+        }
+    }
+    if unheld.is_empty() {
+        Ok(None)
+    } else {
+        Err(unheld)
+    }
+}
+
 /// Whether `header`, which GLOBAL frame `number` carried, moves its shard now
 /// that `state` holds what the frame's execution left. It does when
 ///
-/// 1. the session's executed tip is that very frame or a later one: a session
-///    finalizes one frame of each number, so a later one is built on it;
+/// 1. the session's executed tip is that very frame or a later one, built on
+///    it: of the headers below the tip that meet the rest, only those on the
+///    tip's parent chain are followed ([`chain_top`]);
 /// 2. the certificate check of execution ([`frames::verify`]) still accepts
 ///    it; and
 /// 3. no seal in the frame names the request that authorized its session.
@@ -3352,7 +3537,11 @@ fn follow_executed_header(
             return Ok(Followed::PassedOver);
         }
     }
-    Ok(Followed::Taken)
+    Ok(Followed::Taken(ExecutedTip {
+        session: id,
+        frame: tip.frame,
+        digest: tip.digest,
+    }))
 }
 
 /// One line for the headers of GLOBAL frame `frame` that
@@ -3371,8 +3560,9 @@ fn log_passed_over(frame: u64, passed_over: &std::collections::BTreeSet<(Vec<u8>
         scope = "every archive alike",
         until = "the shard's next header GLOBAL executes brings the frame too; none comes for a \
                  shard closing for a split or merge, whose stored state then stays without it",
-        "archive ingest: shard frames executed by this GLOBAL frame are passed over, their \
-         sessions authorized or sealed in the same frame"
+        "archive ingest: shard frames this GLOBAL frame carried are passed over: their sessions \
+         were authorized or sealed in the same frame, or it does not show that the executed tip \
+         is built on them"
     );
 }
 

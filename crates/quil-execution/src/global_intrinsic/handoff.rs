@@ -650,6 +650,14 @@ pub fn drain_anchor_required_at(frame_number: u64) -> bool {
     frame_number >= drain_anchor_raise().0
 }
 
+/// Whether a drain header checked at GLOBAL frame `frame_number` may name
+/// `anchor`: a frame before it, no older than [`drain_anchor_floor_at`], or
+/// none (0) before [`drain_anchor_required_at`].
+pub fn drain_anchor_admitted(frame_number: u64, anchor: u64) -> bool {
+    (anchor == 0 && !drain_anchor_required_at(frame_number))
+        || (drain_anchor_floor_at(frame_number)..frame_number).contains(&anchor)
+}
+
 /// What is wrong with another network's drain anchor settings: a mistyped one
 /// would otherwise read as unset, and a run would report a false pass. Mainnet
 /// ignores them.

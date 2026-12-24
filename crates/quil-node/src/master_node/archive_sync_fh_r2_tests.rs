@@ -308,7 +308,7 @@ fn attestation_bytes_are_not_read_from_the_hash_storage_epoch() {
     let followed = follow();
     quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     assert!(
-        matches!(followed, Followed::Taken),
+        matches!(followed, Followed::Taken(_)),
         "hash epoch: execution ignores the attestation bytes"
     );
 }
