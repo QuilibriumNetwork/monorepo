@@ -5,6 +5,7 @@ use super::*;
 #[path = "frame_materializer_live_publication.rs"]
 mod publication;
 use crate::execution_summary::ExecutionRole;
+use crate::global_frame_size::GlobalFrameForm;
 pub use publication::CanonicalAttempt;
 use quil_execution::{ExecutionBranch, ExecutionBranchLimits};
 
@@ -17,7 +18,8 @@ pub struct MaterializerBranchLimits {
     pub execution: ExecutionBranchLimits,
     pub max_metadata_entries: usize,
     pub max_metadata_bytes: usize,
-    /// Protobuf encoded size, checked before canonical encoding/preverification.
+    /// Canonical size without the certificate, as members voted on it
+    /// ([`crate::global_frame_size`]), checked before preverification.
     /// This bounds accepted input, not allocator/RSS or proof-worker memory.
     pub max_frame_bytes: usize,
     /// Bundles plus their request slots, including empty bundles/absent slots.
@@ -250,7 +252,7 @@ impl MaterializerBranch {
                     .filter(|next| *next <= self.limits.max_frame_items)
             })
             .filter(|count| *count <= self.limits.max_frame_items);
-        if items.is_none() || prost::Message::encoded_len(frame) > self.limits.max_frame_bytes {
+        if items.is_none() || !GlobalFrameForm::Decoded(frame).fits(self.limits.max_frame_bytes) {
             return Err(unavailable("tentative frame input budget exceeded"));
         }
         let header = frame

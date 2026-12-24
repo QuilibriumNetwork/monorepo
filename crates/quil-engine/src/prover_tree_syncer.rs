@@ -1751,9 +1751,6 @@ async fn reanchor_shard_at_fence(
 const TIP_PROBES: usize = 3;
 const FRAME_ATTEMPTS: usize = 3;
 
-/// The largest frame archive replay takes.
-const MAX_REPLAY_FRAME_BYTES: usize = 16 * 1024 * 1024;
-
 /// How long a replay batch goes on rebuilding frames from their carried
 /// headers (each a search of GLOBAL frames, up to a minute and a half with
 /// the engine's answer) before it ends with what it materialized: well
@@ -2090,6 +2087,45 @@ where
     .map(|(replay, _)| replay)
 }
 
+/// The frame a replay batch runs up to at most: the highest an archive
+/// answered with, or the worker's own.
+struct ReplayTip {
+    height: u64,
+    /// The GLOBAL frame it is anchored to.
+    anchor: Option<u64>,
+    /// `None` for one an archive served that takes more memory than
+    /// `MAX_REPLAY_CHAIN_BYTES`: it would be held beside each frame of the
+    /// batch, and is fetched again where the batch reaches it.
+    frame: Option<AppShardFrame>,
+}
+
+impl ReplayTip {
+    fn whole(frame: AppShardFrame) -> Self {
+        let header = frame.header.as_ref();
+        Self {
+            height: header.map_or(0, |header| header.frame_number),
+            anchor: header.map(|header| header.global_frame_number),
+            frame: Some(frame),
+        }
+    }
+
+    fn served(frame: AppShardFrame) -> Self {
+        let room = crate::frame_validator::MAX_REPLAY_CHAIN_BYTES as u64;
+        let fits = crate::frame_bound::decoded_within(&frame, room).is_some();
+        let mut tip = Self::whole(frame);
+        tip.frame = tip.frame.filter(|_| fits);
+        tip
+    }
+
+    /// The tip, when it is frame `number` and held.
+    fn at(&self, number: u64) -> Option<AppShardFrame> {
+        self.frame
+            .as_ref()
+            .filter(|_| self.height == number)
+            .cloned()
+    }
+}
+
 /// Repair a materialized worker by replaying a bounded number of certified
 /// frames through its owning engine. Tree-only fast-forward loses fee, spend,
 /// settlement and accumulator history and can race normal materialization.
@@ -2130,12 +2166,12 @@ where
     F: FnMut(AppShardFrame, Vec<AppShardFrame>) -> Fut,
     Fut: std::future::Future<Output = Result<u64>>,
 {
-    use prost::Message;
+    use crate::frame_validator::{app_frame_links_to_child, has_certificate, hold_linked};
     use quil_types::error::QuilError;
     let batch_started = tokio::time::Instant::now();
     let height = |frame: &AppShardFrame| frame.header.as_ref().map_or(0, |h| h.frame_number);
     let committed = committed.unwrap_or(0);
-    let mut remote: Option<AppShardFrame> = None;
+    let mut remote: Option<ReplayTip> = None;
     let mut failure = None;
     for probe in 0..TIP_PROBES {
         // The local head satisfying GLOBAL is not evidence that this archive
@@ -2144,7 +2180,7 @@ where
         if probe > 0
             && remote
                 .as_ref()
-                .is_some_and(|frame| height(frame) >= height(&local).max(committed))
+                .is_some_and(|tip| tip.height >= height(&local).max(committed))
         {
             break;
         }
@@ -2152,9 +2188,9 @@ where
             Ok(Some(frame)) if frame.header.as_ref().is_some_and(|h| h.address == filter) => {
                 if remote
                     .as_ref()
-                    .is_none_or(|best| height(&frame) > height(best))
+                    .is_none_or(|best| height(&frame) > best.height)
                 {
-                    remote = Some(frame);
+                    remote = Some(ReplayTip::served(frame));
                 }
             }
             Ok(Some(_)) if probe == 0 && committed == 0 => {
@@ -2185,21 +2221,24 @@ where
             .filter(|&(frame, _)| frame == materialized)
             .map(|(_, anchor)| anchor),
     };
-    let archive_tip = remote.as_ref().map(height);
+    let archive_tip = remote.as_ref().map(|tip| tip.height);
     let tip = match remote {
-        Some(remote) if height(&remote) >= height(&local) => remote,
-        _ => local,
+        Some(remote) if remote.height >= height(&local) => {
+            drop(local);
+            remote
+        }
+        _ if local.header.as_ref().is_none_or(|h| h.address != filter) => {
+            return Err(QuilError::InvalidArgument(
+                "wrong-shard archive replay tip".into(),
+            ));
+        }
+        _ => ReplayTip::whole(local),
     };
-    if tip.header.as_ref().is_none_or(|h| h.address != filter) {
-        return Err(QuilError::InvalidArgument(
-            "wrong-shard archive replay tip".into(),
-        ));
-    }
-    let tip_height = height(&tip);
+    let tip_height = tip.height;
     // The GLOBAL frame the archive's tip is anchored to, which bounds the
     // search for a frame below the tip: a frame above it (GLOBAL committed
     // beyond the archive) has no such bound.
-    let ceiling = anchor_of(&tip).filter(|&anchor| anchor > 0);
+    let ceiling = tip.anchor.filter(|&anchor| anchor > 0);
     let target = tip_height.max(committed);
     if archive_tip.unwrap_or(0) < committed && materialized < committed {
         tracing::info!(filter = %hex::encode(filter), materialized, ?archive_tip, committed_tip = committed,
@@ -2212,8 +2251,8 @@ where
         let next = materialized + 1;
         // Frames of this batch rebuilt from carried headers, and the copies used.
         let mut rebuilt = Vec::new();
-        let frame = if next == tip_height {
-            tip.clone()
+        let frame = if let Some(tip) = tip.at(next) {
+            tip
         } else {
             match fetch_shard_frame(syncer, filter, next, FRAME_ATTEMPTS).await? {
                 Some(frame) => frame,
@@ -2246,27 +2285,23 @@ where
             .header
             .as_ref()
             .is_none_or(|h| h.address != filter || h.frame_number != next)
-            || frame.encoded_len() > MAX_REPLAY_FRAME_BYTES
+            || !crate::frame_validator::fits_replay(&frame)
         {
             reject_rebuilt(&rebuilt, next);
             return Err(QuilError::InvalidArgument(
                 "invalid or oversized archive replay frame".into(),
             ));
         }
-        let certified = |frame: &AppShardFrame| {
-            frame
-                .header
-                .as_ref()
-                .and_then(|header| header.public_key_signature_bls48581.as_ref())
-                .is_some_and(|signature| !signature.signature.is_empty())
-        };
+        // The frames above `frame` up to the certified one. Those below that
+        // one are kept without their bodies (`hold_linked`), so that a
+        // peer's word for how long the run is costs headers, not frames.
         let mut descendants = Vec::new();
-        let mut bytes = frame.encoded_len();
+        let mut header_bytes = 0;
         // GLOBAL's committed tip has no certified frame after it within the
         // target when a seal made it final (a sealed session's last frame):
         // `replay` authenticates it alone, by the digest GLOBAL committed.
         let sealed_tip = next == committed && next == target;
-        if !certified(&frame) && !sealed_tip {
+        if !has_certificate(&frame) && !sealed_tip {
             for offset in 1..=crate::frame_validator::MAX_REPLAY_DESCENDANTS {
                 let number = next
                     .checked_add(offset as u64)
@@ -2276,8 +2311,8 @@ where
                             "archive replay has no certified descendant within its target".into(),
                         )
                     })?;
-                let child = if number == tip_height {
-                    tip.clone()
+                let child = if let Some(tip) = tip.at(number) {
+                    tip
                 } else {
                     match fetch_shard_frame(syncer, filter, number, FRAME_ATTEMPTS).await? {
                         Some(child) => child,
@@ -2301,27 +2336,39 @@ where
                         }
                     }
                 };
-                bytes = bytes.saturating_add(child.encoded_len());
                 let invalid = child
                     .header
                     .as_ref()
                     .is_none_or(|h| h.address != filter || h.frame_number != number)
-                    || child.encoded_len() > MAX_REPLAY_FRAME_BYTES;
-                if invalid || bytes > crate::frame_validator::MAX_REPLAY_CHAIN_BYTES {
-                    if invalid {
-                        reject_rebuilt(&rebuilt, number);
-                    }
+                    || !crate::frame_validator::fits_replay(&child);
+                if invalid {
+                    reject_rebuilt(&rebuilt, number);
                     return Err(QuilError::InvalidArgument(
                         "invalid or oversized archive replay chain".into(),
                     ));
                 }
-                let terminal = certified(&child);
-                descendants.push(child);
-                if terminal {
+                // Ends the run: replay checks its certificate, then its link.
+                if has_certificate(&child) {
+                    descendants.push(child);
                     break;
                 }
+                let below = descendants.last().unwrap_or(&frame);
+                if !below
+                    .header
+                    .as_ref()
+                    .zip(child.header.as_ref())
+                    .is_some_and(|(below, child)| app_frame_links_to_child(below, child))
+                {
+                    return Err(QuilError::InvalidSignature(format!(
+                        "archive replay ancestor chain rejected: frame {number} does not name \
+                         the one below it as its parent"
+                    )));
+                }
+                descendants.push(hold_linked(child, &mut header_bytes).ok_or_else(|| {
+                    QuilError::InvalidArgument("invalid or oversized archive replay chain".into())
+                })?);
             }
-            if !descendants.last().is_some_and(certified) {
+            if !descendants.last().is_some_and(has_certificate) {
                 return Err(QuilError::ExecutionUnavailable(
                     "archive replay certified descendant limit reached".into(),
                 ));
@@ -3678,12 +3725,21 @@ mod tests {
         calls: Arc<Mutex<Vec<String>>>,
     }
 
-    /// A certified frame (its certificate is not checked here).
+    /// A certified frame (its certificate is not checked here), which names
+    /// the frame below it as its parent.
     fn frame(number: u64) -> AppShardFrame {
+        let output = |number: u64| number.to_be_bytes().to_vec();
         AppShardFrame {
             header: Some(quil_types::proto::global::FrameHeader {
                 address: vec![5; 32],
                 frame_number: number,
+                rank: number,
+                output: output(number),
+                parent_selector: quil_crypto::poseidon::hash_bytes_to_32(&output(
+                    number.wrapping_sub(1),
+                ))
+                .unwrap()
+                .to_vec(),
                 state_roots: vec![vec![number as u8; 32]; 4],
                 public_key_signature_bls48581: Some(
                     quil_types::proto::keys::Bls48581AggregateSignature {
@@ -3943,6 +3999,301 @@ mod tests {
         assert_eq!(calls[0], (131, vec![132, 133]));
         assert_eq!(calls[1], (132, vec![133]));
         assert_eq!(calls[2], (133, vec![]));
+    }
+
+    /// An archive whose frames 131 and 132 carry 9 MiB and no certificate,
+    /// below its latest, a certified 133.
+    struct LargeArchive;
+
+    #[async_trait]
+    impl ProverTreeSyncer for LargeArchive {
+        async fn sync_prover_tree(&self, _: &[Vec<u8>]) -> Result<bool> {
+            unreachable!()
+        }
+        async fn get_app_shard_frame(
+            &self,
+            _: &[u8],
+            number: u64,
+        ) -> Result<Option<AppShardFrame>> {
+            let number = if number == 0 { 133 } else { number };
+            let mut served = frame(number);
+            if number < 133 {
+                let header = served.header.as_mut().unwrap();
+                header.settlements = vec![1; 9 << 20];
+                header.public_key_signature_bls48581 = None;
+            }
+            Ok(Some(served))
+        }
+        async fn sync_shard_tree(&self, _: &[u8], _: &[Vec<u8>]) -> Result<bool> {
+            unreachable!()
+        }
+    }
+
+    /// The frames of a chain are bounded one by one, each as its members
+    /// voted on it, not by what they weigh together.
+    #[tokio::test]
+    async fn archive_replay_takes_large_frames_up_to_a_certified_descendant() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let result = replay_shard_from_latest(
+            &LargeArchive,
+            &[5; 32],
+            frame(130),
+            130,
+            None,
+            &CarriedVerifierSource::default(),
+            move |frame, descendants| {
+                let height = frame.header.unwrap().frame_number;
+                seen.lock().unwrap().push((height, descendants.len()));
+                async move { Ok(height) }
+            },
+        )
+        .await;
+        assert_eq!(
+            result.map(|replayed| replayed.materialized).ok(),
+            Some(133),
+            "REPLAY-LARGE"
+        );
+        assert_eq!(*calls.lock().unwrap(), [(131, 2), (132, 1), (133, 0)]);
+    }
+
+    type Shape = fn(&mut AppShardFrame);
+
+    /// An archive whose frames from 131 up are made by `shape`, uncertified
+    /// below `certified`; its latest is `tip`. Keeps the numbers asked for.
+    struct ShapedArchive {
+        shape: Shape,
+        certified: u64,
+        tip: u64,
+        asked: Mutex<Vec<u64>>,
+    }
+
+    impl ShapedArchive {
+        fn new(certified: u64, tip: u64, shape: Shape) -> Self {
+            Self {
+                shape,
+                certified,
+                tip,
+                // Room for every request: what a test measures is the replay.
+                asked: Mutex::new(Vec::with_capacity(256)),
+            }
+        }
+
+        /// Replay one frame from 130; what `replay` was handed, as each
+        /// frame's body bytes, and the most memory the replay held.
+        fn replayed(&self) -> (Result<ShardReplay>, Vec<Vec<usize>>, isize) {
+            let handed = Arc::new(Mutex::new(Vec::new()));
+            let seen = handed.clone();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let verify = CarriedVerifierSource::default();
+            let (result, peak) = crate::test_alloc::peak_by(|| {
+                runtime.block_on(replay_shard_from_latest(
+                    self,
+                    &[5; 32],
+                    frame(130),
+                    130,
+                    None,
+                    &verify,
+                    move |frame, descendants| {
+                        let height = frame.header.as_ref().unwrap().frame_number;
+                        let body = |frame: &AppShardFrame| {
+                            let mut frame = frame.clone();
+                            frame.header = None;
+                            prost::Message::encoded_len(&frame)
+                        };
+                        seen.lock().unwrap().push(
+                            std::iter::once(&frame)
+                                .chain(&descendants)
+                                .map(body)
+                                .collect(),
+                        );
+                        async move { Ok(height) }
+                    },
+                ))
+            });
+            let handed = std::mem::take(&mut *handed.lock().unwrap());
+            (result, handed, peak)
+        }
+    }
+
+    #[async_trait]
+    impl ProverTreeSyncer for ShapedArchive {
+        async fn sync_prover_tree(&self, _: &[Vec<u8>]) -> Result<bool> {
+            unreachable!()
+        }
+        async fn get_app_shard_frame(
+            &self,
+            _: &[u8],
+            number: u64,
+        ) -> Result<Option<AppShardFrame>> {
+            self.asked.lock().unwrap().push(number);
+            let mut served = frame(if number == 0 { self.tip } else { number });
+            let header = served.header.as_mut().unwrap();
+            if header.frame_number < self.certified {
+                header.public_key_signature_bls48581 = None;
+            }
+            (self.shape)(&mut served);
+            Ok(Some(served))
+        }
+        async fn sync_shard_tree(&self, _: &[u8], _: &[Vec<u8>]) -> Result<bool> {
+            unreachable!()
+        }
+    }
+
+    const MIB: usize = 1 << 20;
+
+    /// A body of 4 MiB.
+    fn with_body(frame: &mut AppShardFrame) {
+        use quil_types::proto::global::{message_request::Request, MessageBundle, MessageRequest};
+        frame.requests = vec![MessageBundle {
+            requests: vec![MessageRequest {
+                request: Some(Request::CommitteeHandoff(vec![0x5f; 4 * MIB])),
+                ..Default::default()
+            }],
+            timestamp: 0,
+        }];
+    }
+
+    /// A peer decides how many frames without a certificate a replay reads
+    /// above the one it wants. It holds the body of that one, of the latest
+    /// and of the one arriving, not of each it read.
+    #[test]
+    fn a_replay_holds_one_descendants_body_at_a_time() {
+        let endless = ShapedArchive::new(u64::MAX, 200, with_body);
+        let (result, handed, peak) = endless.replayed();
+        assert!(result.is_err() && handed.is_empty());
+        assert!(
+            peak <= 18 * MIB as isize,
+            "REPLAY-HELD: {} MiB held of frames of 4 MiB",
+            peak as usize / MIB
+        );
+        assert_eq!(
+            endless.asked.lock().unwrap().len(),
+            34,
+            "latest, 131, 32 above"
+        );
+    }
+
+    /// The certified frame a run ends at keeps its body, which replay checks.
+    #[test]
+    fn a_replay_is_handed_the_bodies_of_its_frame_and_the_certified_one() {
+        let (result, handed, _) = ShapedArchive::new(134, 134, with_body).replayed();
+        assert_eq!(result.unwrap().materialized, 134);
+        let whole: Vec<Vec<bool>> = handed
+            .iter()
+            .map(|run| run.iter().map(|body| *body > 4 * MIB).collect())
+            .collect();
+        assert_eq!(
+            whole,
+            [
+                vec![true, false, false, true],
+                vec![true, false, true],
+                vec![true, true],
+                vec![true],
+            ],
+            "REPLAY-BODIES"
+        );
+    }
+
+    /// A frame that does not name the one below it ends the run where it
+    /// arrives.
+    #[test]
+    fn a_replay_stops_at_the_first_descendant_that_does_not_link() {
+        let archive = ShapedArchive::new(160, 200, |frame| {
+            let header = frame.header.as_mut().unwrap();
+            if header.frame_number == 133 {
+                header.parent_selector = vec![9; 32];
+            }
+        });
+        let (result, handed, _) = archive.replayed();
+        assert_eq!(
+            *archive.asked.lock().unwrap(),
+            [0, 131, 132, 133],
+            "REPLAY-LINK"
+        );
+        let error = result.map(|replayed| replayed.materialized).unwrap_err();
+        assert!(
+            matches!(error, quil_types::error::QuilError::InvalidSignature(_)),
+            "{error}"
+        );
+        assert!(handed.is_empty());
+    }
+
+    /// The headers of a run are bounded together by what members can have
+    /// voted on, without the part no output binds; within that they replay.
+    #[test]
+    fn a_replay_holds_a_bounded_amount_of_headers() {
+        fn settlements(frame: &mut AppShardFrame, bytes: usize) {
+            let header = frame.header.as_mut().unwrap();
+            if header.public_key_signature_bls48581.is_none() {
+                header.settlements = vec![1; bytes];
+            }
+        }
+        // 31 headers between 131 and the certified 163.
+        let genuine = ShapedArchive::new(163, 163, |frame| settlements(frame, 2_500_000));
+        let (result, handed, _) = genuine.replayed();
+        assert_eq!(
+            result.map(|replayed| replayed.materialized).ok(),
+            Some(162),
+            "REPLAY-GENUINE"
+        );
+        assert_eq!(handed[0].len(), 33);
+        let shapes: [(&str, Shape); 2] = [
+            ("of 4 MiB", |frame| settlements(frame, 4 * MIB)),
+            ("with 1,000,000 empty roots", |frame| {
+                frame.header.as_mut().unwrap().state_roots = vec![Vec::new(); 1_000_000]
+            }),
+        ];
+        for (at, shape) in shapes {
+            let (result, handed, peak) = ShapedArchive::new(163, 163, shape).replayed();
+            assert!(
+                result.is_err() && handed.is_empty(),
+                "REPLAY-HEADERS: a run of headers {at} was taken"
+            );
+            assert!(
+                peak <= 96 * MIB as isize,
+                "{} MiB held of headers {at}",
+                peak as usize / MIB
+            );
+        }
+        let (result, _, peak) = ShapedArchive::new(u64::MAX, 200, |frame| {
+            frame.header.as_mut().unwrap().storage_attestation = vec![1; 4 * MIB]
+        })
+        .replayed();
+        assert!(result.is_err());
+        assert!(
+            peak <= 18 * MIB as isize,
+            "REPLAY-UNBOUND: {} MiB held of what no output binds",
+            peak as usize / MIB
+        );
+    }
+
+    /// The latest frame is held through the batch only when it is small in
+    /// memory; a larger one is read again where the batch reaches it.
+    #[test]
+    fn a_replay_reads_a_large_latest_frame_again() {
+        let small = ShapedArchive::new(0, 133, with_body);
+        assert_eq!(small.replayed().0.unwrap().materialized, 133);
+        assert_eq!(*small.asked.lock().unwrap(), [0, 131, 132]);
+        let large = ShapedArchive::new(0, 133, |frame| {
+            use quil_types::proto::global::{StorageAttestation, StorageOpening};
+            let opening = StorageOpening {
+                path_commits: vec![Vec::new(); 1025],
+                ..Default::default()
+            };
+            frame.storage_attestation = Some(StorageAttestation {
+                openings: vec![opening; 1000],
+            });
+        });
+        assert_eq!(large.replayed().0.unwrap().materialized, 133);
+        assert_eq!(
+            *large.asked.lock().unwrap(),
+            [0, 131, 132, 133],
+            "REPLAY-LATEST: a large latest frame was held"
+        );
     }
 
     #[tokio::test]
@@ -4780,7 +5131,7 @@ mod tests {
     #[tokio::test]
     async fn a_copy_rebuilding_an_oversized_frame_is_passed_over() {
         let mut huge = carried_header(140);
-        huge.settlements = vec![0; MAX_REPLAY_FRAME_BYTES + 1];
+        huge.settlements = vec![0; crate::frame_validator::MAX_REPLAY_FRAME_BYTES + 1];
         let archive = CarryingArchive::new(140, vec![(9146, huge.clone())]);
         let (result, _) = replay_carrying(&archive, 130, 130, |_| false).await;
         assert!(result.unwrap_err().to_string().contains("oversized"));

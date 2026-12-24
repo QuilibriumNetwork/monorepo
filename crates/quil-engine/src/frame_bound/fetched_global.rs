@@ -3,22 +3,26 @@
 //! authenticated yet, and a valid certificate does not cover the header's
 //! other signature fields, so a peer can pad those of a genuine frame.
 
-use std::sync::LazyLock;
 use std::time::Instant;
 
 use quil_cw_consensus::app_cert::unwrap_cert_from_header;
 use quil_cw_consensus::handoff::MAX_RECORD_BYTES;
-use quil_types::decode_cost::DecodeCost;
 use quil_types::proto::global::GlobalFrame;
 use tracing::warn;
 
 use super::{FrameItems, FrameRefusal, RefusalLine, WireReader, MAX_GLOBAL_FRAME_ITEMS};
 use crate::frame_materializer::MAX_GLOBAL_FRAME_BYTES;
+use crate::global_frame_size::{encoded_frame_bytes, GLOBAL_FRAME_COST};
 
-/// Bytes a fetched GLOBAL frame may take beside its certificate: the 16 MiB
-/// members hold a proposal to, and every node holds the whole frame to when
-/// it builds a child on it (`check_input_budget`) and executes it. A frame
-/// past that finalizes nowhere, so no node needs it.
+/// Bytes the proposal of a fetched GLOBAL frame may have taken, at the least
+/// its encoding admits ([`encoded_frame_bytes`]): the 16 MiB members hold a
+/// proposal to. A frame past that finalizes nowhere, so no node needs it.
+///
+/// The answer itself may be longer. Text that is not UTF-8 decodes to up to
+/// three times its bytes, so a finalized frame can take close to 48 MiB
+/// encoded, beside its certificate. What bounds the raw answer is the
+/// transport, which refuses one past `quil_p2p::protocol::MAX_GRPC_MESSAGE_SIZE`
+/// (64 MiB) at its length prefix; this check then reads it in place.
 ///
 /// Nothing tighter is safe. Members check a proposal's encoded size alone: a
 /// kick's traversal proof decodes to about 70 times its encoding, so a frame
@@ -37,12 +41,6 @@ pub const MAX_GLOBAL_CERTIFICATE_BYTES: usize = MAX_RECORD_BYTES;
 /// members bound them by the frame's size alone.
 pub const MAX_GLOBAL_SIGNER_BYTES: usize = 64 << 10;
 
-/// What decoding a GLOBAL frame takes.
-static GLOBAL_FRAME_COST: LazyLock<DecodeCost> = LazyLock::new(|| {
-    DecodeCost::of("quilibrium.node.global.pb.GlobalFrame")
-        .expect("the embedded descriptors hold the GLOBAL frame")
-});
-
 static FETCHED_GLOBAL_REFUSED: RefusalLine = RefusalLine::new();
 
 /// Why a fetched GLOBAL frame is refused before it is decoded.
@@ -55,7 +53,7 @@ pub enum FetchedGlobalRefusal {
     /// A certificate past [`MAX_GLOBAL_CERTIFICATE_BYTES`], or signer fields
     /// past [`MAX_GLOBAL_SIGNER_BYTES`] beside one.
     Signature { certificate: usize, signer: usize },
-    /// This many bytes beside its certificate, past
+    /// The proposal took at least this many bytes, past
     /// [`MAX_FETCHED_GLOBAL_BYTES`].
     TooLarge(usize),
 }
@@ -87,7 +85,7 @@ impl std::fmt::Display for FetchedGlobalRefusal {
             ),
             Self::TooLarge(bytes) => write!(
                 f,
-                "{bytes} bytes beside its certificate, past the {MAX_FETCHED_GLOBAL_BYTES} a \
+                "a proposal of at least {bytes} bytes, past the {MAX_FETCHED_GLOBAL_BYTES} a \
                  GLOBAL frame takes"
             ),
         }
@@ -139,7 +137,7 @@ pub fn check_fetched_global_frame(data: &[u8]) -> Result<FrameItems, FetchedGlob
             signer,
         });
     }
-    let bytes = data.len() - certificate;
+    let bytes = encoded_frame_bytes(data, certificate).ok_or(FetchedGlobalRefusal::Malformed)?;
     if bytes > MAX_FETCHED_GLOBAL_BYTES {
         return Err(FetchedGlobalRefusal::TooLarge(bytes));
     }
@@ -264,7 +262,7 @@ mod tests {
         })
     }
 
-    /// A frame of 100,000 bundles and requests taking `bytes` beside its
+    /// A frame of 100,000 bundles and requests measuring `bytes`, with a
     /// certificate of 4,096 members, under the largest header.
     fn largest(bytes: usize) -> Vec<u8> {
         const CERTIFICATE: usize = 4096 * 700;
@@ -274,8 +272,9 @@ mod tests {
             encoded(header(CERTIFICATE, 897), requests)
         };
         let near = bytes - (1 << 20);
-        let data = of(near + bytes - (of(near).len() - CERTIFICATE));
-        assert_eq!(data.len() - CERTIFICATE, bytes);
+        let measure = |data: &[u8]| encoded_frame_bytes(data, CERTIFICATE).unwrap();
+        let data = of(near + bytes - measure(&of(near)));
+        assert_eq!(measure(&data), bytes);
         data
     }
 
@@ -320,7 +319,7 @@ mod tests {
 
     /// The protobuf encoding of a frame of `header` carrying each bundle as
     /// often as named, as members decode it from a proposal, checked to be
-    /// within what members and materializers hold a frame to.
+    /// within what members hold a proposal to.
     fn votable(header: GlobalFrameHeader, parts: &[(MessageBundle, usize)]) -> Vec<u8> {
         let mut frame = GlobalFrame {
             header: Some(header),
@@ -337,9 +336,7 @@ mod tests {
             frame.requests = vec![decoded];
             data.extend(prost::Message::encode_to_vec(&frame).repeat(*count));
         }
-        for bytes in [canonical, data.len()] {
-            assert!(bytes <= MAX_GLOBAL_FRAME_BYTES, "{bytes} bytes");
-        }
+        assert!(canonical <= MAX_GLOBAL_FRAME_BYTES, "{canonical} bytes");
         data
     }
 

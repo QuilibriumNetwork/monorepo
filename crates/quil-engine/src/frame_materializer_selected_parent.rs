@@ -4,6 +4,7 @@
 use super::*;
 use crate::frame_validator::GlobalFrameVerifier;
 use crate::global_finalization::IngestMarks;
+use crate::global_frame_size::GlobalFrameForm;
 use crate::leader_provider::GlobalLeaderProvider;
 use crate::message_collector::rides_last;
 use quil_consensus::leader_provider::LeaderProvider;
@@ -14,8 +15,9 @@ use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// Largest encoded GLOBAL frame a member proposes or accepts (the default
-/// `max_frame_bytes` of [`GlobalParentLimits`]).
+/// Largest encoded GLOBAL frame a member proposes, accepts or executes (the
+/// default `max_frame_bytes` of [`GlobalParentLimits`]), by the one measure of
+/// [`GlobalFrameForm`].
 pub const MAX_GLOBAL_FRAME_BYTES: usize = 16 << 20;
 
 /// Proofs of one proposal: as collected, with the messages whose writes
@@ -64,8 +66,9 @@ pub struct GlobalParentLimits {
     /// writes fit it ([`PreparedGlobalParent::prove`]); an unpublished
     /// ancestry executes under [`Self::ancestry_branch`].
     pub branch: MaterializerBranchLimits,
+    /// Unpublished frames a parent is executed over at most. With the frame
+    /// limit it bounds their bytes ([`Self::ancestry_bytes`]).
     pub max_ancestors: usize,
-    pub max_ancestry_bytes: usize,
     pub max_proposal_message_bytes: usize,
     /// Messages a proposal copies. Their bundles and requests are bounded
     /// apart, by what a block carries
@@ -103,7 +106,11 @@ impl Default for GlobalParentLimits {
                         overlay: quil_forest::OverlayLimits {
                             max_delta_bytes: 64 << 20,
                             max_delta_entries: 500_000,
-                            max_record_bytes: 16 << 20,
+                            // A frame is stored as one record a bundle, in
+                            // protobuf, where text that is not UTF-8 takes
+                            // three times its bytes on the wire: no frame
+                            // members voted for may pass this.
+                            max_record_bytes: 4 * MAX_GLOBAL_FRAME_BYTES,
                             // Work caps, not memory: the 60 s deadline bounds
                             // a hostile proposal, and a legitimate frame must
                             // fit, since one nobody can execute cannot be built
@@ -131,7 +138,6 @@ impl Default for GlobalParentLimits {
                 max_frame_items: crate::frame_bound::MAX_GLOBAL_FRAME_ITEMS,
             },
             max_ancestors: 32,
-            max_ancestry_bytes: 64 << 20,
             // The seal share (8 MiB, `SEAL_BYTES_PER_PROPOSAL`) beside a
             // third for shard proofs; under the 15 MiB finalized-frame gossip
             // ceiling and `MAX_GLOBAL_FRAME_BYTES` with room for the rest.
@@ -154,6 +160,34 @@ impl GlobalParentLimits {
     /// a child of it and it finalizes only through one.
     pub fn ancestry_branch(&self) -> MaterializerBranchLimits {
         self.branch.for_frames(self.max_ancestors)
+    }
+
+    /// The bytes a selected parent's executed base and unpublished ancestry
+    /// may weigh together, by the measure each is voted with: all that
+    /// `max_ancestors` frames at the frame limit and the base may. A lower
+    /// total would refuse a chain of certified frames, and nobody could then
+    /// vote on a child of it, the only way it finalizes.
+    ///
+    /// At the defaults 33 frames of 16 MiB, 528 MiB; decoded, the text in a
+    /// frame may take three times its share of that. Each preparation holds
+    /// these bodies until its proposal or vote is done, and the kept
+    /// execution holds a second copy ([`ExecutedAncestry`]). They are linked
+    /// from the newest down and executed from the oldest up, so only their
+    /// identities are needed together: a body could be read again when its
+    /// turn comes, at the cost of a second read and check of each.
+    pub fn ancestry_bytes(&self) -> usize {
+        self.max_ancestors
+            .saturating_add(1)
+            .saturating_mul(self.branch.max_frame_bytes)
+    }
+
+    /// What publishing a final frame executes under: the write caps its
+    /// voters executed it as a parent under ([`Self::ancestry_branch`]), and
+    /// no read caps. Its record and its state writes share one total, and
+    /// only its leader held that to one frame's budget, so a lower cap here
+    /// could refuse a frame that is final.
+    pub fn finalized_branch(&self) -> MaterializerBranchLimits {
+        self.ancestry_branch().for_finalized_frame()
     }
 
     /// `0` leaves the default, as the consensus engine reads it.
@@ -570,8 +604,12 @@ struct AuthenticatedAncestors {
     bytes: usize,
 }
 
-/// Twice the ancestor window, so a full window survives its successor.
+/// Twice the ancestor window, so a full window of frames up to 1 MiB survives
+/// its successor.
 const AUTHENTICATED_ANCESTORS_KEPT: usize = 64;
+/// Past these bytes the oldest go, and a frame larger than all of them is not
+/// kept: either is read and authenticated again when next needed, never
+/// refused.
 const AUTHENTICATED_ANCESTOR_BYTES: usize = 64 << 20;
 
 impl AuthenticatedAncestors {
@@ -652,6 +690,7 @@ pub(crate) struct PreparedGlobalParent {
     leader: Option<GlobalLeaderProvider>,
     parent: GlobalFrame,
     ancestry: Vec<GlobalFrame>,
+    ancestry_bytes: usize,
     state: ParentState,
     context: ProposalContext,
     started: Instant,
@@ -678,6 +717,10 @@ pub(crate) struct PreparedGlobalParent {
 impl PreparedGlobalParent {
     pub(crate) fn ancestors(&self) -> &[GlobalFrame] {
         &self.ancestry
+    }
+    /// The bytes of [`Self::ancestors`], as their voters measured them.
+    pub(crate) fn ancestor_bytes(&self) -> usize {
+        self.ancestry_bytes
     }
     #[cfg(test)]
     pub(crate) fn kept_ancestors(&self) -> usize {
@@ -899,11 +942,31 @@ impl PreparedGlobalParent {
             hash = %hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(raw)[..8]),
             since_last,
             check = match cost.stop {
-                Some(TrialStop::Writes) | None => "no action: this node's proposals leave this message out until it ages out; no frame can hold its writes, so its sender must split it",
+                Some(TrialStop::Writes) | None => "no action: this node's proposals leave this message out until it ages out; no frame can hold it or its writes, so its sender must split it",
                 _ => "this node's proposals leave this message out until it ages out, others may carry it; if it is small, this host stalled: check its load",
             },
             "GLOBAL message set aside: alone it costs more than one proposal may",
         );
+    }
+
+    /// Set aside the messages of `frame` that pass the frame byte limit with
+    /// its header alone. The trial executes nothing of such a frame, so it
+    /// learns no cost of them, and each later proposal would be proved with
+    /// them first.
+    fn set_aside_oversized(&self, frame: &GlobalFrame) {
+        let (Some(leader), Some(header)) = (&self.leader, &frame.header) else {
+            return;
+        };
+        // A field of a frame: its tag, its length and its bytes.
+        let field = |bytes: usize| 1 + prost::encoding::encoded_len_varint(bytes as u64) + bytes;
+        let header_bytes = field(prost::Message::encoded_len(header));
+        for bundle in &frame.requests {
+            let alone = header_bytes + field(prost::Message::encoded_len(bundle));
+            if alone > self.limits.branch.max_frame_bytes {
+                let raw = canonical_request(bundle, header.frame_number);
+                self.set_aside(leader, &raw, TrialMessage::default());
+            }
+        }
     }
 
     /// The messages of `frame` that ride last, by position, and the least
@@ -951,8 +1014,20 @@ impl PreparedGlobalParent {
                 .crdt()
                 .limit_trial(limit.clone());
         }
+        // Known without executing the frame, unlike what passes another cap.
+        let (size, most) = (
+            prost::Message::encoded_len(frame),
+            self.limits.branch.max_frame_bytes,
+        );
         let mut unverified = false;
         let outcome = trial.as_mut().map_err(|e| e.to_string()).and_then(|trial| {
+            // Its bytes on the wire are about these: past the limit they are
+            // not proposed at all, and members of older builds execute no
+            // parent whose protobuf passes it.
+            if size > most {
+                self.set_aside_oversized(frame);
+                return Err("GLOBAL proposal is over the frame byte limit".into());
+            }
             let clock = trial.execution().clock_store().clone();
             let txn = clock.new_transaction(false).map_err(|e| e.to_string())?;
             clock
@@ -1038,7 +1113,7 @@ impl PreparedGlobalParent {
         WriteTrial::Excess(WriteExcess {
             delta_bytes,
             delta_entries,
-            fits,
+            fits: fits.or((size > most).then(|| most as f64 / size as f64)),
             refused_by,
             weights,
             stopped_at,
@@ -1329,7 +1404,7 @@ impl GlobalParentExecutor {
             .ok_or_else(|| unavailable("finalized GLOBAL frame has no header"))?;
         let published = self.source.materialize_atomically(
             frame,
-            self.limits.branch.for_finalized_frame(),
+            self.limits.finalized_branch(),
             |branch| {
                 let cursor = branch.cursor()?;
                 let base = self.executed_base(branch, verifier)?;
@@ -1743,8 +1818,10 @@ impl GlobalParentExecutor {
         timing.mark("executed base");
 
         let mut ancestry = Vec::new();
-        let mut bytes = prost::Message::encoded_len(&base);
-        if bytes > self.limits.max_ancestry_bytes {
+        let mut bytes = GlobalFrameForm::Decoded(&base).bytes();
+        let base_bytes = bytes;
+        let max_ancestry_bytes = self.limits.ancestry_bytes();
+        if bytes > max_ancestry_bytes {
             return Err(unavailable("GLOBAL ancestry byte limit"));
         }
         let mut wanted = context.parent;
@@ -1763,8 +1840,8 @@ impl GlobalParentExecutor {
             )?;
             self.check_input_budget(&frame)?;
             bytes = bytes
-                .checked_add(prost::Message::encoded_len(&frame))
-                .filter(|n| *n <= self.limits.max_ancestry_bytes)
+                .checked_add(GlobalFrameForm::Decoded(&frame).bytes())
+                .filter(|n| *n <= max_ancestry_bytes)
                 .ok_or_else(|| unavailable("GLOBAL ancestry byte limit"))?;
             let h = frame
                 .header
@@ -1932,6 +2009,7 @@ impl GlobalParentExecutor {
             leader,
             parent,
             ancestry,
+            ancestry_bytes: bytes - base_bytes,
             state,
             context,
             started,
@@ -2007,7 +2085,7 @@ impl GlobalParentExecutor {
             .requests
             .iter()
             .try_fold(frame.requests.len(), |n, b| n.checked_add(b.requests.len()));
-        if prost::Message::encoded_len(frame) > self.limits.branch.max_frame_bytes
+        if !GlobalFrameForm::Decoded(frame).fits(self.limits.branch.max_frame_bytes)
             || items.is_none_or(|n| n > self.limits.branch.max_frame_items)
         {
             return Err(unavailable("selected GLOBAL frame input limit"));

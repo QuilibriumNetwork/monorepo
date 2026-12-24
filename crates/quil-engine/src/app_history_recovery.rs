@@ -31,8 +31,8 @@ use std::{
 use crate::{
     app_engine::DeliveryFrameSource,
     frame_validator::{
-        app_frame_links_to_child, validate_archive_replay_chain, BlsAppFrameValidator,
-        MAX_REPLAY_DESCENDANTS,
+        app_frame_links_to_child, hold_linked, validate_archive_replay_chain, without_body,
+        BlsAppFrameValidator, MAX_REPLAY_DESCENDANTS,
     },
 };
 
@@ -705,7 +705,8 @@ impl<'a> Headers<'a> {
     /// parent, up to the nearest frame authenticated by itself or earlier
     /// in this batch, at most `MAX_REPLAY_DESCENDANTS` frames up. A local
     /// frame that breaks the run is read once more from a peer: the store
-    /// can hold a frame of another chain at that height.
+    /// can hold a frame of another chain at that height. The headers read
+    /// without being authenticated are bounded together ([`hold_linked`]).
     async fn linked(&self, header: FrameHeader, stored: bool) -> Result<FrameHeader> {
         let number = header.frame_number;
         // The run's frames, and whether the local store supplied each.
@@ -740,8 +741,11 @@ impl<'a> Headers<'a> {
                 && run.last().is_some_and(|(_, stored)| *stored)
                 && self.source.is_some()
             {
-                if let Ok((fetched, _)) = self.fetch(next - 1, true).await {
-                    let parent = fetched.header.expect("fetch checked the header");
+                let fetched = self.fetch(next - 1, true).await.ok();
+                if let Some(parent) = fetched
+                    .and_then(|(fetched, _)| hold_linked(fetched, &mut 0))
+                    .and_then(|fetched| fetched.header)
+                {
                     let below = run.len().checked_sub(2).map(|i| &run[i].0);
                     if below.is_none_or(|below| app_frame_links_to_child(below, &parent)) {
                         *run.last_mut().expect("the run holds the frame") = (parent, false);
@@ -754,20 +758,36 @@ impl<'a> Headers<'a> {
                     next - 1,
                 )));
             }
-            let child_header = child.header.clone().expect("fetch checked the header");
-            if cached.is_some() {
-                run.push((child_header.clone(), false));
-                break child_header;
-            }
-            let authenticated = self.authenticate(&child).await?;
-            run.push((child_header.clone(), child_stored));
+            let authenticated = cached.is_some() || self.authenticate(&child).await?;
+            let child = if authenticated {
+                without_body(child)
+            } else {
+                // Those above the frame asked for.
+                let mut held = run[1..].iter().map(|(h, _)| h.encoded_len()).sum();
+                hold_linked(child, &mut held).ok_or_else(|| {
+                    self.unlinked(
+                        number,
+                        format!("the headers up to frame {next} pass what a run may hold"),
+                    )
+                })?
+            };
+            let child_header = child.header.expect("fetch checked the header");
             if authenticated {
-                self.remember(child_header.clone());
+                if cached.is_none() {
+                    self.remember(child_header.clone());
+                }
+                run.push((child_header.clone(), child_stored));
                 break child_header;
             }
+            run.push((child_header, child_stored));
         };
-        let frames: Vec<AppShardFrame> =
-            run.iter().map(|(header, _)| header_only(header)).collect();
+        let frames: Vec<AppShardFrame> = run
+            .into_iter()
+            .map(|(header, _)| AppShardFrame {
+                header: Some(header),
+                ..Default::default()
+            })
+            .collect();
         for frame in frames[..frames.len() - 1].iter().rev() {
             self.prepare(frame, false).await?;
         }
@@ -781,10 +801,13 @@ impl<'a> Headers<'a> {
         );
         spent_since(&self.validate_us, began);
         valid?;
-        for (header, _) in &run[..run.len() - 1] {
-            self.remember(header.clone());
+        let mut linked = frames.into_iter().filter_map(|frame| frame.header);
+        let header = linked.next().expect("the run holds the frame");
+        self.remember(header.clone());
+        for above in linked.filter(|above| above.frame_number != terminal.frame_number) {
+            self.remember(above);
         }
-        Ok(run.swap_remove(0).0)
+        Ok(header)
     }
 }
 
@@ -2391,6 +2414,26 @@ mod tests {
         quil_crypto::poseidon::hash_bytes_to_32(&header.output).unwrap()
     }
 
+    fn output_of(h: &FrameHeader) -> Vec<u8> {
+        quil_crypto::porep::deterministic_app_frame_output(
+            &h.parent_selector,
+            &h.requests_root,
+            &h.state_roots,
+            &quil_crypto::porep::derive_storage_beacon(0, &[]),
+            h.frame_number,
+            h.rank,
+            &h.prover,
+            h.difficulty,
+            h.fee_multiplier_vote,
+            h.timestamp,
+            &h.storage_attestation_root,
+            quil_execution::global_intrinsic::frame_header::fee_total_from_bytes(&h.fee_total),
+            &h.settlements,
+            &h.accumulator,
+            &h.spends,
+        )
+    }
+
     /// Frames `from..=to` of one shard with no certificate of their own,
     /// each naming the one below as its parent at a later rank, with the
     /// output the validator recomputes.
@@ -2401,25 +2444,7 @@ mod tests {
                 let mut h = header(session, n, roots);
                 h.rank = n;
                 h.parent_selector = parent.clone();
-                h.output = quil_crypto::porep::deterministic_app_frame_output(
-                    &h.parent_selector,
-                    &h.requests_root,
-                    &h.state_roots,
-                    &quil_crypto::porep::derive_storage_beacon(0, &[]),
-                    h.frame_number,
-                    h.rank,
-                    &h.prover,
-                    h.difficulty,
-                    h.fee_multiplier_vote,
-                    h.timestamp,
-                    &h.storage_attestation_root,
-                    quil_execution::global_intrinsic::frame_header::fee_total_from_bytes(
-                        &h.fee_total,
-                    ),
-                    &h.settlements,
-                    &h.accumulator,
-                    &h.spends,
-                );
+                h.output = output_of(&h);
                 parent = digest(&h).to_vec();
                 h
             })
@@ -2718,6 +2743,67 @@ mod tests {
                 .unwrap(),
             chain[0]
         );
+    }
+
+    /// The headers read above a frame before one authenticates them take a
+    /// bounded amount of memory, however large a peer makes them, and leave
+    /// out what their outputs do not bind.
+    #[test]
+    fn unauthenticated_headers_are_held_within_a_bound() {
+        const MIB: usize = 1 << 20;
+        let session = session();
+        // The bytes of each header, whether its output binds them, and
+        // whether the frame is recovered.
+        for (bytes, bound, recovered) in [
+            (2 * MIB, true, true),
+            (4 * MIB, true, false),
+            (4 * MIB, false, true),
+        ] {
+            let mut chain = uncertified_chain(&session, 95, 127, [[0; 32]; 4]);
+            let mut parent = chain[0].parent_selector.clone();
+            for h in &mut chain {
+                h.parent_selector = parent;
+                match bound {
+                    true => h.settlements = vec![1; bytes],
+                    false => h.storage_attestation = vec![1; bytes],
+                }
+                h.output = output_of(h);
+                parent = digest(h).to_vec();
+            }
+            let top = digest(&chain[32]);
+            let committed =
+                move |n: u64| -> Result<Option<[u8; 32]>> { Ok((n == 127).then_some(top)) };
+            let (_directory, db) = opened();
+            let clock = quil_store::RocksClockStore::new(db.inner());
+            let validator = validator();
+            let source = serving(&chain, Arc::new(AtomicUsize::new(0)));
+            let headers = Headers::new(
+                &session.filter,
+                Some(session.generation),
+                &clock,
+                &validator,
+                Some(&source),
+                &committed,
+            );
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (got, peak) = crate::test_alloc::peak_by(|| runtime.block_on(headers.get(95)));
+            let error = got.as_ref().err().map(|error| error.to_string());
+            assert_eq!(
+                got.is_ok(),
+                recovered,
+                "HISTORY-HEADERS: {bytes} bytes, bound {bound}: {error:?}"
+            );
+            assert!(recovered || error.unwrap().contains("pass what a run may hold"));
+            let most = if bound { 180 * MIB } else { 24 * MIB };
+            assert!(
+                peak <= most as isize,
+                "HISTORY-HELD: {} MiB held of headers of {bytes} bytes, bound {bound}",
+                peak as usize / MIB
+            );
+        }
     }
 
     #[tokio::test]

@@ -35,6 +35,7 @@ use crate::consensus_types::GlobalState;
 use crate::consensus_wire::{decode_global_frame, encode_global_frame};
 use crate::cw_app_seams::timed_write;
 use crate::frame_validator::GlobalFrameVerifier;
+use crate::global_frame_size::GlobalFrameForm;
 
 /// No-op transaction for the non-batched clock-store writes on the consensus
 /// path (mirrors the local `NoTxn` in `archive_sync.rs`).
@@ -1118,7 +1119,9 @@ impl GlobalProposer for GlobalSeamProposer {
         }
         let digest = frame_digest(header)?;
         let bytes = encode_global_frame(&frame).ok()?;
-        if bytes.len() > executor.max_frame_bytes() || prepared.check().is_err() {
+        if !GlobalFrameForm::Wire(&bytes).fits(executor.max_frame_bytes())
+            || prepared.check().is_err()
+        {
             return None;
         }
         for ancestor in prepared.ancestors() {
@@ -1135,6 +1138,9 @@ impl GlobalProposer for GlobalSeamProposer {
         tracing::info!(
             view = context.view,
             frame = header.frame_number,
+            bytes = bytes.len(),
+            unfinalized_ancestors = prepared.ancestors().len(),
+            unfinalized_bytes = prepared.ancestor_bytes(),
             "cw propose: proposed GLOBAL frame as leader"
         );
         Some((digest, bytes))
@@ -1170,7 +1176,9 @@ impl GlobalProposer for GlobalSeamProposer {
         if executor.busy() {
             return Err(self.defer_vote(context.view, Deferral::OwnExecution).into());
         }
-        let Some(bytes) = bytes.filter(|b| b.len() <= executor.max_frame_bytes()) else {
+        let Some(bytes) =
+            bytes.filter(|b| GlobalFrameForm::Wire(b).fits(executor.max_frame_bytes()))
+        else {
             return Ok(false);
         };
         let Ok(frame) = decode_global_frame(&bytes) else {

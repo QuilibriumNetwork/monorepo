@@ -101,6 +101,12 @@ impl Bls48581G2PublicKey {
     /// is retained as the wrapper tag on the Rust-only network.
     pub const KEY_VALUE_LEN: usize = 897;
 
+    /// Whether a key of `len` bytes can be written: a positive multiple of
+    /// [`Self::KEY_VALUE_LEN`].
+    pub const fn valid_len(len: usize) -> bool {
+        len != 0 && len.is_multiple_of(Self::KEY_VALUE_LEN)
+    }
+
     /// Serialize. Go equivalent: `BLS48581G2PublicKey::ToCanonicalBytes`.
     ///
     /// Falcon does not aggregate, so an app-shard frame's "aggregate" pubkey is
@@ -108,7 +114,7 @@ impl Bls48581G2PublicKey {
     /// therefore accept any positive multiple of [`Self::KEY_VALUE_LEN`]; a
     /// single key (M = 1) is the common case.
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>> {
-        if self.key_value.is_empty() || !self.key_value.len().is_multiple_of(Self::KEY_VALUE_LEN) {
+        if !Self::valid_len(self.key_value.len()) {
             return Err(QuilError::InvalidArgument(
                 "BLS48581G2PublicKey: invalid key length".into(),
             ));
@@ -135,7 +141,7 @@ impl Bls48581G2PublicKey {
             "BLS48581G2PublicKey",
         )?;
         let key_value = data[cursor..].to_vec();
-        if key_value.is_empty() || !key_value.len().is_multiple_of(Self::KEY_VALUE_LEN) {
+        if !Self::valid_len(key_value.len()) {
             return Err(QuilError::InvalidArgument(
                 "BLS48581G2PublicKey: invalid key length".into(),
             ));
