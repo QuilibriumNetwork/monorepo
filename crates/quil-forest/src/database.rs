@@ -117,13 +117,58 @@ pub fn compact_range_checked<S: AsRef<[u8]>, E: AsRef<[u8]>>(
     end: Option<E>,
     options: &rocksdb::CompactOptions,
 ) -> Result<(), RangeCompactionError> {
+    compact_read_first(db, family, start, end, options, None)
+}
+
+/// [`compact_range_checked`]; with `moving`, the blob age cutoff `family`
+/// runs at, the compaction moves every value it keeps out of the blob files,
+/// however young. The cutoff is 1.0 for that only once the read before it is
+/// done, a long one where the store is large: an automatic compaction beside
+/// that read would move values it has not come to.
+fn compact_read_first<S: AsRef<[u8]>, E: AsRef<[u8]>>(
+    db: &DB,
+    family: Option<&rocksdb::ColumnFamily>,
+    start: Option<S>,
+    end: Option<E>,
+    options: &rocksdb::CompactOptions,
+    moving: Option<f64>,
+) -> Result<(), RangeCompactionError> {
     let start: Option<&[u8]> = start.as_ref().map(|key| key.as_ref());
     let end: Option<&[u8]> = end.as_ref().map(|key| key.as_ref());
     flush_before_compaction(db, family).map_err(RangeCompactionError::Failed)?;
     let name = family_name(db, family);
-    compaction_read::read_compaction_files(db, family, name, start, end)
+    let cutoff = moving.map(|_| 1.0);
+    compaction_read::read_compaction_files_at(db, family, name, start, end, cutoff)
         .map_err(RangeCompactionError::Unread)?;
-    compact_unread(db, family, start, end, options).map_err(RangeCompactionError::Failed)
+    let compact = || compact_unread(db, family, start, end, options);
+    let compacted = match moving {
+        None => compact(),
+        Some(own) => {
+            let compacted = set_blob_age_cutoff(db, family, 1.0).and_then(|()| compact());
+            // After a failure too, or every compaction moves live values.
+            match (compacted, set_blob_age_cutoff(db, family, own)) {
+                (compacted, Ok(())) => compacted,
+                (Ok(()), Err(left)) => Err(left),
+                (Err(cause), Err(left)) => Err(format!("{cause}; {left}")),
+            }
+        }
+    };
+    compacted.map_err(RangeCompactionError::Failed)
+}
+
+fn set_blob_age_cutoff(
+    db: &DB,
+    family: Option<&rocksdb::ColumnFamily>,
+    cutoff: f64,
+) -> Result<(), String> {
+    const OPTION: &str = "blob_garbage_collection_age_cutoff";
+    let value = cutoff.to_string();
+    let option = [(OPTION, value.as_str())];
+    match family {
+        Some(family) => db.set_options_cf(family, &option),
+        None => db.set_options(&option),
+    }
+    .map_err(|error| format!("setting {OPTION} to {cutoff} failed: {error}"))
 }
 
 /// The name of `family` of `db`; `None` where it is not in [`FAMILIES`].
@@ -1543,9 +1588,9 @@ impl CoordinatedDb {
         end: Option<E>,
         opts: &rocksdb::CompactOptions,
     ) -> Result<(), DatabaseCommitError> {
-        self.compact_checked(Some(family), start, end, opts)
+        self.compact_checked(Some(family), start, end, opts, None)
     }
-    /// Compact `[start, end]` of `family` ([`compact_range_checked`]); none
+    /// Compact `[start, end]` of `family` ([`compact_read_first`]); none
     /// starts while the store is known to be damaged ([`Self::damage_known`]).
     /// A damaged block met by the read before it, which then skips it, or by
     /// the compaction is told as a pass's that runs once
@@ -1558,11 +1603,13 @@ impl CoordinatedDb {
         start: Option<S>,
         end: Option<E>,
         opts: &rocksdb::CompactOptions,
+        moving: Option<f64>,
     ) -> Result<(), DatabaseCommitError> {
         if self.damage_known() {
             return Err(DatabaseCommitError::CompactionWithheld);
         }
-        let (cause, skipped) = match compact_range_checked(&self.0.db, family, start, end, opts) {
+        let compacted = compact_read_first(&self.0.db, family, start, end, opts, moving);
+        let (cause, skipped) = match compacted {
             Ok(()) => return Ok(()),
             Err(RangeCompactionError::Unread(cause)) => (cause, true),
             Err(RangeCompactionError::Failed(cause)) => (cause, false),
@@ -1634,7 +1681,7 @@ impl CoordinatedDb {
         start: Option<S>,
         end: Option<E>,
     ) -> Result<(), DatabaseCommitError> {
-        self.compact_checked(None, start, end, &rocksdb::CompactOptions::default())
+        self.compact_checked(None, start, end, &rocksdb::CompactOptions::default(), None)
     }
     pub fn compact_range_opt<S: AsRef<[u8]>, E: AsRef<[u8]>>(
         &self,
@@ -1642,7 +1689,18 @@ impl CoordinatedDb {
         end: Option<E>,
         opts: &rocksdb::CompactOptions,
     ) -> Result<(), DatabaseCommitError> {
-        self.compact_checked(None, start, end, opts)
+        self.compact_checked(None, start, end, opts, None)
+    }
+    /// Compact the whole default family and move every live value in its
+    /// blob files to new ones, which frees all their dead ones. `own` is the
+    /// blob age cutoff the family runs at, in force again when this returns,
+    /// unless the error tells that restoring it failed.
+    pub fn compact_moving_blob_values(
+        &self,
+        opts: &rocksdb::CompactOptions,
+        own: f64,
+    ) -> Result<(), DatabaseCommitError> {
+        self.compact_checked(None, None::<&[u8]>, None::<&[u8]>, opts, Some(own))
     }
     #[track_caller]
     pub fn try_catch_up_with_primary(&self) -> Result<(), DatabaseCommitError> {

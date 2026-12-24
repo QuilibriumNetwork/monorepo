@@ -16,7 +16,8 @@ const CHUNKS: u32 = 10;
 const CHUNK: usize = 64 << 10;
 /// The age cutoff a store has by default, under which a compaction moves
 /// the values of the oldest quarter of the blob files, and the one that
-/// moves them all.
+/// moves them all. A master's store has [`NONE`], which moves none.
+const NONE: f64 = 0.0;
 const QUARTER: f64 = 0.25;
 const ALL: f64 = 1.0;
 
@@ -111,7 +112,7 @@ fn compact_checked(db: &DB) -> Result<(), super::RangeCompactionError> {
 /// the compaction must not withhold it.
 #[test]
 fn an_eviction_drops_a_damaged_value() {
-    for cutoff in [QUARTER, ALL] {
+    for cutoff in [NONE, QUARTER, ALL] {
         let dir = tempfile::tempdir().unwrap();
         let db = replicas(dir.path(), cutoff, Some((0, 4)));
         evict(&db);
@@ -146,6 +147,7 @@ fn an_eviction_drops_a_damaged_value() {
 #[test]
 fn a_damaged_value_the_eviction_moves_withholds_it() {
     for (cutoff, replica, moved) in [
+        (NONE, 1, false),
         (QUARTER, 1, true),
         (QUARTER, REPLICAS - 1, false),
         (ALL, REPLICAS - 1, true),
@@ -173,6 +175,31 @@ fn a_damaged_value_the_eviction_moves_withholds_it() {
             );
             assert!(alone.is_err() && write.is_err(), "RocksDB alone meets it");
         }
+    }
+}
+
+/// The read before a compaction goes by the cutoff in force, not the one
+/// the store opened with: at 1.0 it meets the damaged value the compaction
+/// would move, and at 0 it leaves it, as the compaction does. The value is
+/// where the cutoff at open gives the other answer: in the youngest blob
+/// file for 1.0, in one of the oldest for 0.
+#[test]
+fn the_read_goes_by_the_cutoff_in_force() {
+    for (cutoff, replica, moved) in [("1", REPLICAS - 1, true), ("0", 1, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = replicas(dir.path(), QUARTER, Some((replica, 4)));
+        evict(&db);
+        db.set_options(&[("blob_garbage_collection_age_cutoff", cutoff)])
+            .unwrap();
+        let compacted = compact_checked(&db);
+        // Met by the read, not by a compaction it let start.
+        let followed = match &compacted {
+            Ok(()) => !moved,
+            Err(super::RangeCompactionError::Unread(_)) => moved,
+            Err(_) => false,
+        };
+        assert!(followed, "CUTOFF-NOT-FOLLOWED: at {cutoff}: {compacted:?}");
+        db.put(key(0), b"after").expect("the store still writes");
     }
 }
 
@@ -328,7 +355,7 @@ fn compact_damaged(seed: u64, dir: &Path) -> (bool, bool) {
         state ^= state << 17;
         (state >> 32) as u32 % below
     };
-    let mut options = blob_options([0.0, QUARTER, 0.5, ALL][random(4) as usize]);
+    let mut options = blob_options([NONE, QUARTER, 0.5, ALL][random(4) as usize]);
     options.set_num_levels([2, 3, 4, 7][random(4) as usize]);
     options.set_level_compaction_dynamic_level_bytes(random(2) == 0);
     options.set_target_file_size_base(1 << 10);

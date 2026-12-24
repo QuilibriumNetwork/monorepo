@@ -1,4 +1,44 @@
-//! Test support: damaged blocks and values of a store's files.
+//! Test support: damaged blocks and values of a store's files, and an
+//! option it runs with.
+
+/// The blob garbage collection age cutoff in force in the column family
+/// `family` of the store at `dir`: RocksDB writes its options to a new file
+/// at each change.
+pub(crate) fn blob_age_cutoff(dir: &std::path::Path, family: &str) -> f64 {
+    *blob_age_cutoffs(dir, family)
+        .last()
+        .expect("an options file")
+}
+
+/// That cutoff in each of the option files still there, the newest last.
+pub(crate) fn blob_age_cutoffs(dir: &std::path::Path, family: &str) -> Vec<f64> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("OPTIONS-") && !name.ends_with(".dbtmp")
+        })
+        .collect();
+    files.sort();
+    files.iter().map(|file| cutoff_in(file, family)).collect()
+}
+
+fn cutoff_in(options: &std::path::Path, family: &str) -> f64 {
+    let text = std::fs::read_to_string(options).unwrap();
+    let section = format!("[CFOptions \"{family}\"]");
+    text.lines()
+        .skip_while(|line| line.trim() != section)
+        .skip(1)
+        .take_while(|line| !line.trim().starts_with('['))
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("blob_garbage_collection_age_cutoff=")
+        })
+        .expect("the family's cutoff")
+        .parse()
+        .unwrap()
+}
 
 /// Flip a byte of `needle`, stored once in the table files of the store at
 /// `dir`, so reads of its block fail their checksum; again repairs it.

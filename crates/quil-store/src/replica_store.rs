@@ -823,28 +823,20 @@ fn compact_evicted(
         })
     };
     let started = std::time::Instant::now();
-    let (finished, finishing) = std::sync::mpsc::channel::<()>();
-    let compacted = std::thread::scope(|scope| {
-        // Only a warning: a compaction cannot be cut short.
-        let _ = std::thread::Builder::new()
-            .name("replica-reclaim-watch".into())
-            .spawn_scoped(scope, move || {
-                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                    finishing.recv_timeout(EVICTED_COMPACTION_BUDGET)
-                {
-                    tracing::warn!(
-                        store,
-                        below_epoch = keep_from,
-                        budget_s = EVICTED_COMPACTION_BUDGET.as_secs(),
-                        scope = "this node",
-                        action = "check this node's disk load; it keeps running and logs its \
-                                  end",
-                        "compacting evicted storage replicas is running past its budget: \
-                         their disk space returns when it ends"
-                    );
-                }
-            });
-        let compacted = db.compact_reclaiming(lo, hi, 0).and_then(|_| {
+    // Only a warning: a compaction cannot be cut short.
+    let overrun = || {
+        tracing::warn!(
+            store,
+            below_epoch = keep_from,
+            budget_s = EVICTED_COMPACTION_BUDGET.as_secs(),
+            scope = "this node",
+            action = "check this node's disk load; it keeps running and logs its end",
+            "compacting evicted storage replicas is running past its budget: their disk space \
+             returns when it ends"
+        );
+    };
+    let compact = || {
+        db.compact_reclaiming(lo, hi, 0).and_then(|_| {
             // What the keys' compaction left, by the measure that
             // decided it (the last compaction's residuals out).
             let left =
@@ -853,10 +845,14 @@ fn compact_evicted(
                 Some(at) if left.total() >= at => db.compact_collecting_blobs(lo, hi),
                 _ => Ok(false),
             }
-        });
-        drop(finished);
-        compacted
-    });
+        })
+    };
+    let compacted = crate::overrun::watched(
+        "replica-reclaim-watch",
+        EVICTED_COMPACTION_BUDGET,
+        overrun,
+        compact,
+    );
     let ms = started.elapsed().as_millis() as u64;
     let measured = compacted.and_then(|collected| {
         let (in_range, store) = measure()?;
