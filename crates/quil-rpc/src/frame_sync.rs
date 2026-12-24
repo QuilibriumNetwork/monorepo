@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use quil_engine::frame_validator::GlobalFrameVerifier;
+use quil_engine::outage::{Outage, OutageEvent, OUTAGE_LOG_EVERY};
 use quil_store::RocksClockStore;
 use quil_types::proto::global::GlobalFrame;
 use quil_types::thread_probe::{self as probe, Section as ProbeSection};
@@ -141,6 +142,10 @@ struct ArchiveEndpointPoolInner {
     /// archive list names every archive, this one included. They stay in
     /// `endpoints` (the directory names this node too); `next` skips them.
     own: std::collections::HashSet<String>,
+    /// Endpoints that failed since an archive last answered this node.
+    unanswered: std::collections::HashSet<String>,
+    /// Every endpoint but `own` in `unanswered`: no archive answers.
+    unreachable: Outage,
 }
 
 /// [`ArchiveEndpointPool::archives`] over `endpoints`.
@@ -186,6 +191,8 @@ impl ArchiveEndpointPool {
                 endpoints: Vec::new(),
                 blacklist: HashMap::new(),
                 own: std::collections::HashSet::new(),
+                unanswered: std::collections::HashSet::new(),
+                unreachable: Outage::default(),
             }),
             cursor: Mutex::new(0),
             notify: Notify::new(),
@@ -322,6 +329,65 @@ impl ArchiveEndpointPool {
         // committee member from consensus delivery.
         inner.blacklist.insert(endpoint.to_string(), Instant::now());
         debug!(%endpoint, "blacklisted archive endpoint");
+    }
+
+    /// `endpoint` could not be dialed or did not serve its head: `error`, or
+    /// `None` for no answer in time. Once each known endpoint but this
+    /// node's own has failed since an archive last answered, the node reaches
+    /// none: logged when that begins and at most every [`OUTAGE_LOG_EVERY`]
+    /// while it lasts. One archive's failures are logged where it is dialed.
+    pub fn note_unanswered(&self, endpoint: &str, error: Option<&ArchiveClientError>) {
+        let (endpoints, event) = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.unanswered.insert(endpoint.to_string());
+            let others = inner.endpoints.iter().filter(|e| !inner.own.contains(*e));
+            let (mut known, mut failed) = (0usize, 0usize);
+            for other in others {
+                known += 1;
+                failed += usize::from(inner.unanswered.contains(other));
+            }
+            if failed < known {
+                return;
+            }
+            (known, inner.unreachable.observe(Instant::now(), false))
+        };
+        let (secs, failures) = match event {
+            Some(OutageEvent::Began) => (0, 1),
+            Some(OutageEvent::Continues { secs, failures }) => (secs, failures),
+            Some(OutageEvent::Ended { .. }) | None => return,
+        };
+        let (error, cause) = error.map_or_else(
+            || ("no answer in time".to_string(), String::new()),
+            |e| (e.to_string(), error_chain(e)),
+        );
+        warn!(
+            endpoints,
+            secs,
+            failures,
+            %endpoint,
+            error,
+            cause,
+            repeats_every_s = OUTAGE_LOG_EVERY.as_secs(),
+            action = "if other nodes reach the archives, check this node's outbound TCP \
+                      connections (port 8340 unless an endpoint names another), firewall, DNS \
+                      and route; expected for a moment while the host's network starts. \
+                      Retried until an archive answers, which is logged",
+            "no known archive answers this node: each one failed when last tried"
+        );
+    }
+
+    /// An archive answered this node: the end of what
+    /// [`Self::note_unanswered`] logs.
+    pub fn note_answered(&self, endpoint: &str) {
+        let event = {
+            let mut inner = self.lock();
+            inner.unanswered.clear();
+            inner.unreachable.observe(Instant::now(), true)
+        };
+        if let Some(OutageEvent::Ended { secs, failures }) = event {
+            info!(%endpoint, secs, failures, "an archive answers this node again");
+        }
     }
 
     /// Wait until at least one endpoint is available. Used at startup so the
@@ -1134,6 +1200,7 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                     Err(e) => {
                         debug!(%addr, error = %e, "poller connect failed");
                         pool.blacklist(&addr).await;
+                        pool.note_unanswered(&addr, Some(&e));
                         continue;
                     }
                 }
@@ -1165,7 +1232,10 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
         )
         .await
         {
-            Ok(Ok(frame)) => frame,
+            Ok(Ok(frame)) => {
+                pool.note_answered(&addr);
+                frame
+            }
             Ok(Err(ArchiveClientError::Rpc(s)))
                 if s.message().contains("not currently syncable") =>
             {
@@ -1174,6 +1244,7 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                 // next endpoint, but don't blacklist — leave it for
                 // future polls.
                 debug!(%addr, "endpoint not currently syncable, rotating");
+                pool.note_answered(&addr);
                 current_client = None;
                 continue;
             }
@@ -1189,6 +1260,7 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                     "archive head fetch failed"
                 );
                 pool.blacklist(&addr).await;
+                pool.note_unanswered(&addr, Some(&e));
                 current_client = None;
                 continue;
             }
@@ -1200,6 +1272,7 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                     "archive head fetch timed out"
                 );
                 pool.blacklist(&addr).await;
+                pool.note_unanswered(&addr, None);
                 current_client = None;
                 continue;
             }
@@ -1832,6 +1905,25 @@ mod pool_tests {
             "retried after TTL"
         );
         assert_eq!(pool.get_all().await, vec!["a:1"]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_restarts_the_count_of_unanswering_archives() {
+        let pool = pool();
+        for ep in ["a:1", "b:1", "own:1"] {
+            pool.add(ep.into()).await;
+        }
+        pool.mark_own("own:1").await;
+        let warned = |failing: &[&str]| {
+            crate::health_conditions::tests::logged(|| {
+                failing.iter().for_each(|ep| pool.note_unanswered(ep, None));
+            })
+            .len()
+        };
+        assert_eq!(warned(&["a:1", "a:1"]), 0, "warned_with_an_archive_untried");
+        pool.note_answered("b:1");
+        assert_eq!(warned(&["b:1"]), 0, "counted_a_failure_before_the_answer");
+        assert_eq!(warned(&["a:1", "b:1"]), 1, "own_endpoint_awaited");
     }
 
     #[tokio::test]
@@ -2522,6 +2614,119 @@ mod forward_fill_tests {
             1,
             "an application status must not reconnect or bypass endpoint rotation"
         );
+    }
+
+    /// What the poller logs over `secs` of paused time on a pool of
+    /// `endpoints`: `connects(endpoint, attempt)` says whether attempt number
+    /// `attempt` (from 1, over all endpoints) connects, to an archive serving
+    /// frames 1 to 5. With the lines, each attempt's endpoint.
+    fn polled_lines(
+        endpoints: &[&str],
+        secs: u64,
+        connects: impl Fn(&str, usize) -> bool + Send + Sync + 'static,
+    ) -> (Vec<BTreeMap<String, String>>, Vec<String>) {
+        let attempts: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let tried = attempts.clone();
+        let lines = crate::health_conditions::tests::logged(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let db = quil_store::RocksDb::open(tmp.path()).unwrap();
+                // No time out of the rotation: every tick tries an endpoint.
+                let pool = Arc::new(ArchiveEndpointPool::new(Duration::ZERO));
+                for endpoint in endpoints {
+                    pool.add(endpoint.to_string()).await;
+                }
+                let cancel = CancellationToken::new();
+                let poller = tokio::spawn(run_archive_poller_with_connector(
+                    pool,
+                    Arc::new(RocksClockStore::new(db.inner())),
+                    ArchivePollerConfig {
+                        forward_fill: true,
+                        ..Default::default()
+                    },
+                    Arc::new(|_: &RocksClockStore, _: &GlobalFrame| false),
+                    cancel.clone(),
+                    move |addr: String| {
+                        let attempt = {
+                            let mut tried = tried.lock().unwrap();
+                            tried.push(addr.clone());
+                            tried.len()
+                        };
+                        let answer = if connects(&addr, attempt) {
+                            Ok(FakeArchive::serving(1..=5))
+                        } else {
+                            Err(ArchiveClientError::Rpc(tonic::Status::unavailable(
+                                "connection refused",
+                            )))
+                        };
+                        async move { answer }
+                    },
+                ));
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                cancel.cancel();
+                poller.await.unwrap();
+            });
+        });
+        let attempts = attempts.lock().unwrap().clone();
+        (lines, attempts)
+    }
+
+    /// The places in `lines` of those whose message contains `text`.
+    fn places(lines: &[BTreeMap<String, String>], text: &str) -> Vec<usize> {
+        (0..lines.len())
+            .filter(|&i| lines[i].get("message").is_some_and(|m| m.contains(text)))
+            .collect()
+    }
+
+    /// A node that reaches no archive warns once, when the last of them has
+    /// failed, not at each retry, and says when one answers again.
+    #[test]
+    fn a_node_reaching_no_archive_warns_once_and_logs_the_end() {
+        const FAILING: usize = 10;
+        let (lines, attempts) = polled_lines(
+            &["192.0.2.1:8340", "192.0.2.2:8340", "192.0.2.3:8340"],
+            600,
+            |_, attempt| attempt > FAILING,
+        );
+        assert!(attempts.len() > FAILING, "setup: {} tries", attempts.len());
+        let warned = places(&lines, "no known archive answers this node");
+        assert_eq!(warned.len(), 1, "all_archives_unreachable_lines");
+        let warning = &lines[warned[0]];
+        assert_eq!(warning["level"], "WARN");
+        assert_eq!(warning["endpoints"], "3");
+        assert!(warning["error"].contains("connection refused"));
+        assert!(warning["action"].contains("firewall"));
+        assert_eq!(
+            places(&lines[..warned[0]], "blacklisted archive endpoint").len(),
+            3,
+            "warned_before_each_archive_failed"
+        );
+        let ended = places(&lines, "an archive answers this node again");
+        assert_eq!(ended.len(), 1, "archives_answer_again_lines");
+        assert!(ended[0] > warned[0]);
+        assert_eq!(lines[ended[0]]["level"], "INFO");
+    }
+
+    /// Archives that stay down while another answers are no such outage.
+    #[test]
+    fn a_node_reaching_one_archive_does_not_warn_of_all() {
+        let (lines, attempts) = polled_lines(
+            &["192.0.2.1:8340", "192.0.2.2:8340", "192.0.2.3:8340"],
+            600,
+            |addr, _| addr == "192.0.2.3:8340",
+        );
+        let down = |addr: &str| attempts.iter().filter(|a| *a == addr).count();
+        assert!(
+            down("192.0.2.1:8340") > 1 && down("192.0.2.2:8340") > 1,
+            "setup: {attempts:?}"
+        );
+        let warned = places(&lines, "no known archive answers this node");
+        assert!(warned.is_empty(), "warned_while_an_archive_answers");
     }
 
     struct Rig {
