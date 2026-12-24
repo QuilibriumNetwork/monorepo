@@ -293,3 +293,22 @@ async fn a_leader_never_proposes_an_oversize_delivery_bundle() {
     proposed(&rig, 40);
     assert_eq!(rig.collector.total_pending(), 0, "it never aged out");
 }
+
+/// On mainnet the delivery cap frame is not scheduled, so a voter judges any
+/// proposal as every earlier build does.
+#[test]
+fn a_voter_takes_any_deliveries_while_the_cap_is_unscheduled() {
+    assert_eq!(
+        crate::frame_bound::init_delivery_cap_frame(0),
+        u64::MAX,
+        "VOTER-INERT: scheduled on mainnet"
+    );
+    let voter = busy_voter();
+    for bundles in [alone(65), vec![deliveries(0..65)]] {
+        assert_eq!(
+            verdict(&voter, 10_000_000, &bundles),
+            Ok(()),
+            "VOTER-INERT: refused while unscheduled"
+        );
+    }
+}

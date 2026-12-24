@@ -2573,6 +2573,49 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 &mut origins,
             );
         }
+        // Members refuse a proposal past `MAX_DELIVERIES_PER_FRAME` from the
+        // delivery cap frame: collected deliveries take the room first, and
+        // the shard's own pending ones, added below, what they leave. A
+        // bundle past the limit by itself fits no frame, so it is not
+        // carried forward and ages out.
+        let deliveries: Vec<usize> = canonical_requests
+            .iter()
+            .map(|bundle| crate::frame_bound::bundle_deliveries(bundle))
+            .collect();
+        let mut delivery_budget = crate::frame_bound::DeliveryBudget::default();
+        let fits = delivery_budget.fit(deliveries.iter().copied());
+        if fits.contains(&false) {
+            let limit = quil_execution::token_intrinsic::constants::MAX_DELIVERIES_PER_FRAME;
+            for (bundle, count) in canonical_requests.iter().zip(&deliveries) {
+                if *count > limit {
+                    crate::frame_bound::note_unproposable_deliveries(&self.filter, bundle, *count);
+                }
+            }
+            let later: Vec<bool> = fits
+                .iter()
+                .zip(&deliveries)
+                .map(|(fits, count)| *fits || *count > limit)
+                .collect();
+            let deferred = later.iter().filter(|kept| !**kept).count();
+            if deferred > 0 {
+                info!(
+                    filter = %hex::encode(&self.filter),
+                    frame = frame_number,
+                    rank,
+                    deferred,
+                    limit,
+                    action = "an expected wait: a later frame proposes them",
+                    "deferring bundles past the coin deliveries a proposal may carry"
+                );
+                held_back.extend(left_out(&later, &origins));
+            }
+            retain_kept(
+                &fits,
+                &mut request_bundles,
+                &mut canonical_requests,
+                &mut origins,
+            );
+        }
         // One call, in collection order: each call puts its messages ahead of
         // those already at the rank, so a second would pass the first's.
         // Carried, they never age out between this shard's turns. Past the
@@ -2648,6 +2691,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 self.global_anchor_store.as_ref(),
                 &self.filter,
                 anchor_gfn,
+                delivery_budget.room(),
                 &operation,
             ) {
                 Ok(deliveries) if !deliveries.is_empty() => {
@@ -15904,8 +15948,8 @@ pub(crate) fn compute_requests_root(
     Ok(out)
 }
 
-/// The checks of a proposal's body alone: the shard's drain, the proof cap and
-/// the requests root its header commits to. The body's canonical bundles, or
+/// The checks of a proposal's body alone: the shard's drain, the proof cap, the
+/// delivery cap and the requests root its header commits to. The body's canonical bundles, or
 /// why it is refused. Of `exec`'s state only the metadata of a deployed
 /// application enters, through its requests' locks: read before the frame that
 /// creates or changes it, it refuses an honest body.
@@ -15918,8 +15962,10 @@ pub(crate) fn check_requests_body(
     drain: Option<&crate::shard_drain::ShardDrain>,
 ) -> std::result::Result<Vec<Vec<u8>>, crate::cw_app_seams::CheckRefusal> {
     use crate::frame_bound::{
-        bundle_proof_units, proof_cap_binds_at, MAX_PROOF_UNITS, PAST_PROOF_CAP,
+        bundle_deliveries, bundle_proof_units, delivery_cap_binds_at, proof_cap_binds_at,
+        MAX_PROOF_UNITS, PAST_DELIVERY_CAP, PAST_PROOF_CAP,
     };
+    use quil_execution::token_intrinsic::constants::MAX_DELIVERIES_PER_FRAME;
     let Some(header) = frame.header.as_ref() else {
         return Err(("block has no header", String::new()));
     };
@@ -15954,6 +16000,17 @@ pub(crate) fn check_requests_body(
                 "frame {number}, anchor {anchor}: {units} proof units, limit {MAX_PROOF_UNITS}"
             );
             return Err((PAST_PROOF_CAP, detail));
+        }
+    }
+    // Likewise, over the whole frame however its deliveries are bundled.
+    if delivery_cap_binds_at(anchor) {
+        let deliveries: usize = canonical.iter().map(|b| bundle_deliveries(b)).sum();
+        if deliveries > MAX_DELIVERIES_PER_FRAME {
+            let detail = format!(
+                "frame {number}, anchor {anchor}: {deliveries} coin deliveries, limit \
+                 {MAX_DELIVERIES_PER_FRAME}"
+            );
+            return Err((PAST_DELIVERY_CAP, detail));
         }
     }
     let (exec, incl) = (Some(exec), Some(incl));

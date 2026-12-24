@@ -2133,20 +2133,27 @@ fn submission_undelivered(domain: &[u8], reason: String) -> quil_rpc::SubmitRefu
 }
 
 /// Refuse a shard submission no leader can propose any more, with the reason
-/// its sender needs: `payload` is a canonical bundle past the proofs a
-/// proposal may carry, and at GLOBAL frame `frame` a leader as far along as
-/// this node only anchors where voters refuse it
-/// (`never_proposable_proof_units`, the rule shards refuse arrivals by).
-/// No resend can make it fit.
+/// its sender needs: `payload` is a canonical bundle past the proofs or the
+/// coin deliveries a proposal may carry, and at GLOBAL frame `frame` a leader
+/// as far along as this node only anchors where voters refuse it
+/// (`never_proposable_proof_units`, the rule shards refuse arrivals by, and
+/// `never_proposable_deliveries`). No resend can make it fit.
 fn refuse_unproposable(payload: &[u8], frame: u64) -> Result<(), quil_rpc::SubmitRefusal> {
-    match quil_engine::frame_bound::never_proposable_proof_units(payload, || frame) {
-        None => Ok(()),
-        Some(units) => Err(quil_rpc::SubmitRefusal::invalid(format!(
+    use quil_engine::frame_bound;
+    if let Some(units) = frame_bound::never_proposable_proof_units(payload, || frame) {
+        return Err(quil_rpc::SubmitRefusal::invalid(format!(
             "the bundle carries {units} proof units, past the {} a proposal may carry; \
              split its operations over more bundles",
-            quil_engine::frame_bound::MAX_PROOF_UNITS
-        ))),
+            frame_bound::MAX_PROOF_UNITS
+        )));
     }
+    if let Some(deliveries) = frame_bound::never_proposable_deliveries(payload, || frame) {
+        return Err(quil_rpc::SubmitRefusal::invalid(format!(
+            "the bundle carries {deliveries} coin deliveries, past the {} a proposal may carry",
+            quil_execution::token_intrinsic::constants::MAX_DELIVERIES_PER_FRAME
+        )));
+    }
+    Ok(())
 }
 
 /// Shard-domain message (token / app intrinsic). App engines collect request

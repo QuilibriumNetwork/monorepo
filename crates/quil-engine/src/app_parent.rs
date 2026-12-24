@@ -147,19 +147,6 @@ fn within_one_frame(before: &quil_forest::OverlayStats, after: &quil_forest::Ove
             <= limits.max_read_operations
 }
 
-/// Coin deliveries in canonical bundles.
-fn bundle_deliveries(bundles: &[(Vec<u8>, Vec<u8>)]) -> usize {
-    use quil_execution::message_envelope::CanonicalMessageBundle;
-    use quil_execution::token_intrinsic::constants::TYPE_COIN_DELIVERY;
-    bundles
-        .iter()
-        .filter_map(|(_, bytes)| CanonicalMessageBundle::from_canonical_bytes(bytes).ok())
-        .flat_map(|bundle| bundle.requests)
-        .flatten()
-        .filter(|request| request.inner_type_prefix == TYPE_COIN_DELIVERY)
-        .count()
-}
-
 pub(crate) fn private_branch_limits() -> quil_execution::ExecutionBranchLimits {
     #[allow(unused_mut)] // A test bounds it lower.
     let mut limits = quil_execution::ExecutionBranchLimits {
@@ -1009,13 +996,18 @@ impl AppParentExecutor {
         };
         walked.deliveries = walked
             .judged_frames()
-            .map(|frame| bundle_deliveries(&self.canonical_bundles(frame)))
+            .map(|frame| {
+                self.canonical_bundles(frame)
+                    .iter()
+                    .map(|(_, bytes)| crate::frame_bound::bundle_deliveries(bytes))
+                    .sum::<usize>()
+            })
             .sum();
         Ok(walked)
     }
 
     /// Check a walked body above the tip's child as far as it can be without
-    /// the branch below it: its requests root and proof cap. The walk may have
+    /// the branch below it: its requests root, proof cap and delivery cap. The walk may have
     /// taken another member's body, with the leader's header and other
     /// requests: a body held beside it that passes takes its place. `false`
     /// when none does, as when a frame below creates or changes the deployed
