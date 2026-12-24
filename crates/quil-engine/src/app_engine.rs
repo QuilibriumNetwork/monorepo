@@ -4157,6 +4157,9 @@ pub struct AppConsensusEngine {
     /// Which members of the running session were heard, to name those that
     /// never voted while it lacks a quorum ([`Self::log_silent_members`]).
     session_silent: SilentMembers,
+    /// The seat and generation last named by
+    /// [`Self::log_committee_identities`].
+    identities_logged: IdentitiesLogged,
     /// When the running session host last finalized a view, to log a
     /// stall ([`Self::watch_view_stall`]).
     view_stall: crate::app_stall::ViewStall,
@@ -4423,6 +4426,7 @@ impl AppConsensusEngine {
             ancestor_sync: AncestorSyncPacing::default(),
             lagging_voter: LaggingVoter::default(),
             session_silent: SilentMembers::default(),
+            identities_logged: IdentitiesLogged::default(),
             view_stall: crate::app_stall::ViewStall::default(),
             own_votes: Default::default(),
             private_parents: None,
@@ -11043,6 +11047,45 @@ impl AppConsensusEngine {
             "app session below voting quorum: members never voted");
     }
 
+    /// Link the prover prefixes that vote, nullify and silence lines name
+    /// to peer IDs: this worker's own prover and peer at its first committee
+    /// and whenever its seat changes, and each committee's members once per
+    /// generation or membership change. Both derive from a member's key, so
+    /// nothing is queried.
+    fn log_committee_identities(
+        &mut self,
+        members: &[Vec<u8>],
+        my_pk: &[u8],
+        generation: Option<u64>,
+    ) {
+        let me = members
+            .binary_search_by(|key| key.as_slice().cmp(my_pk))
+            .ok();
+        let filter = hex::encode(&self.filter);
+        let generation_label = generation.map_or_else(|| "none".to_string(), |g| g.to_string());
+        if self.identities_logged.seat != Some(me) {
+            let (prover, peer) = member_identity(my_pk);
+            info!(core_id = self.core_id, %filter, generation = %generation_label,
+                seat = %me.map_or_else(|| "none".to_string(), |me| me.to_string()),
+                previous_seat = %match self.identities_logged.seat {
+                    None => "start".to_string(),
+                    Some(None) => "none".to_string(),
+                    Some(Some(seat)) => seat.to_string(),
+                },
+                members = members.len(), %prover, %peer,
+                "app committee seat: this worker's prover and peer");
+            self.identities_logged.seat = Some(me);
+        }
+        if self.identities_logged.generation != Some(generation)
+            || self.cw_members.as_slice() != members
+        {
+            info!(core_id = self.core_id, %filter, generation = %generation_label,
+                members = members.len(), member_peers = %committee_peer_map(members, me),
+                "app committee members: index, prover and peer");
+            self.identities_logged.generation = Some(generation);
+        }
+    }
+
     /// Republish this member's unrecorded closing certificate when due.
     ///
     /// Every member of the closing committee submits the seal; a copy
@@ -12850,6 +12893,11 @@ impl AppConsensusEngine {
         self.log_own_votes(ended);
         let mut members = member_pubkeys;
         members.sort_unstable();
+        self.log_committee_identities(
+            &members,
+            &my_pk,
+            session.as_ref().map(|session| session.generation),
+        );
         self.cw_members = members;
         // Every frame pruner (its worker store's and the master's) keeps
         // what this host may still read: its journal genesis, the frames a handoff reads of its
@@ -21461,18 +21509,68 @@ fn list_missing(
         .join("; ")
 }
 
-/// A session member as `index address` (the prover address's first 8
-/// bytes, as the below-quorum warnings name members).
+/// A session member as `index address peer prefix` (the prover address's
+/// first 8 bytes, as the below-quorum warnings name members, and its peer
+/// ID's first [`PEER_PREFIX_CHARS`]); `index unknown` past the committee.
 fn member_label(members: &[Vec<u8>], member: usize) -> String {
+    match members.get(member) {
+        Some(key) => {
+            let (prover, peer) = member_identity(key);
+            format!("{member} {prover} peer {peer}")
+        }
+        None => format!("{member} unknown"),
+    }
+}
+
+/// Characters of a peer ID that member lists name: every member's ID
+/// starts `Qm` (a SHA2-256 multihash), so ten more tell members apart and
+/// match the full ID by prefix.
+const PEER_PREFIX_CHARS: usize = 12;
+
+/// A member key's prover address prefix (first 8 bytes, `unknown` if the
+/// key yields none) and peer ID prefix, both derived from the key alone.
+fn member_identity(key: &[u8]) -> (String, String) {
     use quil_execution::global_intrinsic::materialize::prover_address_from_pubkey;
-    let address = members
-        .get(member)
-        .and_then(|key| prover_address_from_pubkey(key).ok())
-        .map_or_else(
-            || "unknown".to_string(),
-            |address| hex::encode(&address[..8]),
-        );
-    format!("{member} {address}")
+    let prover = prover_address_from_pubkey(key).map_or_else(
+        |_| "unknown".to_string(),
+        |address| hex::encode(&address[..8]),
+    );
+    let mut peer = bs58::encode(quil_p2p::peer_id_from_falcon_pubkey(key)).into_string();
+    peer.truncate(PEER_PREFIX_CHARS);
+    (prover, peer)
+}
+
+/// The committee as [`member_label`]s: the first [`SILENT_LISTED`], then
+/// this node if it sits past them, marked, and the rest counted as `+N`.
+fn committee_peer_map(members: &[Vec<u8>], me: Option<usize>) -> String {
+    let mut named: Vec<usize> = (0..members.len().min(SILENT_LISTED)).collect();
+    if let Some(me) = me.filter(|&me| me >= SILENT_LISTED && me < members.len()) {
+        named.push(me);
+    }
+    let unlisted = members.len() - named.len();
+    let mut listed: Vec<String> = named
+        .into_iter()
+        .map(|member| {
+            let label = member_label(members, member);
+            if Some(member) == me {
+                format!("{label}, this node")
+            } else {
+                label
+            }
+        })
+        .collect();
+    if unlisted > 0 {
+        listed.push(format!("+{unlisted}"));
+    }
+    listed.join("; ")
+}
+
+/// What [`AppConsensusEngine::log_committee_identities`] last named:
+/// `None` before its first line.
+#[derive(Default)]
+struct IdentitiesLogged {
+    seat: Option<Option<usize>>,
+    generation: Option<Option<u64>>,
 }
 
 #[cfg(test)]
@@ -21681,6 +21779,39 @@ mod silent_member_tests {
         assert_eq!(
             list_missing(&[vec![1; 585]], &[(3, "nullified")], None),
             "3 unknown nullified"
+        );
+    }
+
+    /// The committee map names at most [`SILENT_LISTED`] members plus this
+    /// node, counts the rest, and names this node even past the listed
+    /// ones; each entry's peer prefix starts that member's peer ID.
+    #[test]
+    fn committee_peer_map_is_bounded_and_names_this_node() {
+        let members: Vec<Vec<u8>> = (0..40u8).map(|i| vec![i; 897]).collect();
+        let map = committee_peer_map(&members, Some(35));
+        let entries: Vec<&str> = map.split("; ").collect();
+        let (prover, peer) = member_identity(&members[35]);
+        let me = format!("35 {prover} peer {peer}, this node");
+        assert!(entries.contains(&me.as_str()), "self entry missing: {map}");
+        assert_eq!(entries.len(), SILENT_LISTED + 2, "bounded map: {map}");
+        assert_eq!(entries[SILENT_LISTED], me, "{map}");
+        assert_eq!(entries.last(), Some(&"+7"), "{map}");
+        assert_eq!(map.matches("this node").count(), 1, "{map}");
+        let full = bs58::encode(quil_p2p::peer_id_from_falcon_pubkey(&members[35])).into_string();
+        assert!(
+            peer.len() == PEER_PREFIX_CHARS && full.starts_with(&peer) && prover != "unknown",
+            "{prover} {peer} {full}"
+        );
+        // A small committee is named whole, this node in place.
+        let small = committee_peer_map(&members[..3], Some(1));
+        let entries: Vec<&str> = small.split("; ").collect();
+        assert_eq!(entries.len(), 3, "{small}");
+        assert!(entries[1].ends_with(", this node"), "{small}");
+        assert_eq!(
+            committee_peer_map(&members[..2], None)
+                .matches("this node")
+                .count(),
+            0
         );
     }
 }
