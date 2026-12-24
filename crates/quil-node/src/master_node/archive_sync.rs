@@ -7758,6 +7758,41 @@ mod validation_tests {
         );
     }
 
+    /// A committee's certificate covers neither the signer key beside it nor
+    /// its size, so the header check accepts a finalized header padded with
+    /// 1 MiB there: a fetched header's size is bounded by the client instead
+    /// ([`quil_engine::frame_bound`]).
+    #[test]
+    fn a_certified_header_with_a_padded_signer_key_passes_the_header_check() {
+        use quil_engine::test_support::{global_committee_verifier, global_frame_finalized_at};
+        let member = quil_crypto::FalconSigner::generate();
+        let key = quil_types::crypto::Signer::public_key(&member).to_vec();
+        let verifier = global_committee_verifier(vec![key]);
+        let mut frame = global_frame_finalized_at(&member, 9, 9);
+        let header = frame.header.as_mut().unwrap();
+        header.prover = vec![0xAA; 32];
+        let addrs = HashSet::from([header.prover.clone()]);
+        assert!(archive_header_is_valid(&frame, &addrs, &verifier));
+        let signature = frame.header.as_mut().unwrap();
+        let signature = signature.public_key_signature_bls48581.as_mut().unwrap();
+        signature.public_key = Some(quil_types::proto::keys::Bls48581g2PublicKey {
+            key_value: vec![1; 1 << 20],
+        });
+        assert!(archive_header_is_valid(&frame, &addrs, &verifier));
+        signature_cut(&mut frame);
+        assert!(
+            !archive_header_is_valid(&frame, &addrs, &verifier),
+            "premise: the certificate is what the check verifies"
+        );
+    }
+
+    /// Drops the last byte of `frame`'s certificate.
+    fn signature_cut(frame: &mut quil_types::proto::global::GlobalFrame) {
+        let header = frame.header.as_mut().unwrap();
+        let signature = header.public_key_signature_bls48581.as_mut().unwrap();
+        signature.signature.pop();
+    }
+
     /// R112-D-2: an archive's head header sets a join's frame only with a
     /// certificate of its own. One that passes the header check on an
     /// allowlisted prover and a VDF alone (whose difficulty the header

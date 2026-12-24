@@ -1917,6 +1917,23 @@ pub(crate) async fn start(
                                         awaiting_execution += 1;
                                         continue;
                                     }
+                                    // Any endpoint can make up a frame without a
+                                    // certificate: answering first, its copy ended
+                                    // every round and no other was asked. One whose
+                                    // certified descendant checked out is the shard's.
+                                    Ok(FetchedFrames::Held) if prepare_error.is_some() => {
+                                        failures.push(format!("{source}: served a frame without a certificate, \
+                                            and no certified frame that links to it"));
+                                        continue;
+                                    }
+                                    // Whatever preparing it found: another endpoint
+                                    // may serve the run whole.
+                                    Ok(FetchedFrames::RunRefused) => {
+                                        failures.push(format!("{source}: served a frame without a certificate, \
+                                            and a frame above it that failed verification"));
+                                        continue;
+                                    }
+                                    Ok(FetchedFrames::Held) => {}
                                     Err(error) => tracing::warn!(filter = %hex::encode(&filter), frame = frame_number, %error,
                                         "app-shard gap fetch: admitting the recovered frames failed"),
                                 }

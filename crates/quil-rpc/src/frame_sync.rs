@@ -450,6 +450,69 @@ pub(crate) type BlockHeld = Arc<dyn Fn(&RocksClockStore, &GlobalFrame) -> bool +
 /// Uncertified frames held per poller at most; the lowest go first.
 const MAX_HELD_UNCERTIFIED: usize = 256;
 
+/// Bytes the uncertified frames a poller holds may take decoded: 128 MiB,
+/// eight times the largest encoding a committee proposes. The lowest go
+/// first; the highest is kept whatever it takes, as a certified frame links to
+/// it next and it would else never be stored. One frame can take more alone:
+/// a fetched one is bounded by its encoding, not by what it takes decoded.
+const MAX_HELD_UNCERTIFIED_BYTES: u64 = 128 << 20;
+
+/// The validated frames without a certificate a poller holds until a
+/// certified frame links down to them. A frame let go leaves a gap in the
+/// record, which the backfill fills.
+#[derive(Default)]
+struct HeldUncertified {
+    /// Each frame with the bytes it takes decoded.
+    frames: std::collections::BTreeMap<u64, (GlobalFrame, u64)>,
+    bytes: u64,
+}
+
+impl HeldUncertified {
+    /// Holds `frame`, letting the lowest go past either bound.
+    fn hold(&mut self, number: u64, frame: GlobalFrame) {
+        self.remove(number);
+        let bytes = quil_engine::frame_bound::decoded_global_frame(&frame);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.frames.insert(number, (frame, bytes));
+        while self.frames.len() > MAX_HELD_UNCERTIFIED
+            || (self.bytes > MAX_HELD_UNCERTIFIED_BYTES && self.frames.len() > 1)
+        {
+            let Some((dropped, (_, bytes))) = self.frames.pop_first() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(bytes);
+            let reason = "uncertified GLOBAL frames past what the poller holds";
+            if let Some(attempts) = quil_engine::bounded_warn::due(reason, &[], &[]) {
+                warn!(
+                    attempts,
+                    dropped,
+                    held = self.frames.len(),
+                    held_bytes = self.bytes,
+                    until = "a certified frame links to the held ones; the backfill \
+                             fetches the dropped",
+                    "{reason}; the lowest is dropped"
+                );
+            }
+        }
+    }
+
+    fn get(&self, number: u64) -> Option<&GlobalFrame> {
+        self.frames.get(&number).map(|(frame, _)| frame)
+    }
+
+    fn remove(&mut self, number: u64) -> Option<GlobalFrame> {
+        let (frame, bytes) = self.frames.remove(&number)?;
+        self.bytes = self.bytes.saturating_sub(bytes);
+        Some(frame)
+    }
+
+    /// Drops the frames at or below `number`.
+    fn drop_through(&mut self, number: u64) {
+        self.frames.retain(|&held, _| held > number);
+        self.bytes = self.frames.values().map(|(_, bytes)| bytes).sum();
+    }
+}
+
 /// Time [`store_chain`] spent persisting frames and in `on_frame`.
 #[derive(Default)]
 struct StoreTiming {
@@ -654,7 +717,7 @@ fn frame_identity(frame: &GlobalFrame) -> Option<[u8; 32]> {
 /// certification predicate every frame is stored as before.
 fn admit_frame(
     certified: Option<&FrameCertified>,
-    held: &mut std::collections::BTreeMap<u64, GlobalFrame>,
+    held: &mut HeldUncertified,
     frame: GlobalFrame,
 ) -> Vec<GlobalFrame> {
     let Some(certified) = certified else {
@@ -664,10 +727,7 @@ fn admit_frame(
         return Vec::new();
     };
     if !certified(&frame) {
-        held.insert(number, frame);
-        while held.len() > MAX_HELD_UNCERTIFIED {
-            held.pop_first();
-        }
+        held.hold(number, frame);
         return Vec::new();
     }
     let mut chain = Vec::new();
@@ -679,13 +739,13 @@ fn admit_frame(
     let mut below = number;
     while let Some(parent_number) = below.checked_sub(1) {
         let links = held
-            .get(&parent_number)
+            .get(parent_number)
             .and_then(frame_identity)
             .is_some_and(|identity| identity.as_slice() == selector.as_slice());
         if !links {
             break;
         }
-        let parent = held.remove(&parent_number).expect("checked above");
+        let parent = held.remove(parent_number).expect("checked above");
         selector = parent
             .header
             .as_ref()
@@ -694,7 +754,7 @@ fn admit_frame(
         chain.push(parent);
         below = parent_number;
     }
-    held.retain(|&held_number, _| held_number > number);
+    held.drop_through(number);
     chain.reverse();
     chain.push(frame);
     chain
@@ -1052,11 +1112,12 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
     let mut stall_frame: Option<u64> = None;
     // Validated frames with no certificate of their own, until a certified frame
     // links down to them (see `FrameCertified`).
-    let mut held: std::collections::BTreeMap<u64, GlobalFrame> = std::collections::BTreeMap::new();
+    let mut held = HeldUncertified::default();
     let mut stall_endpoints: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Distinct archives that served a frame at the stuck height which FAILED
     // validation (forged, or — the real case — a legacy pre-migration frame
-    // whose VDF/allowlist can never pass under the new chain). Tracked apart
+    // whose VDF/allowlist can never pass under the new chain) or was refused
+    // before its decode (`ArchiveClientError::FrameRefused`). Tracked apart
     // from `stall_endpoints` (NotFound) because it's a different failure mode,
     // but it trips the same skip: if enough distinct honest archives all serve
     // an unvalidatable frame at the same height with the head far past, no peer
@@ -1407,9 +1468,9 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
             // transport error / timeout. Only NotFound counts toward
             // declaring a frame permanently unfillable.
             let mut failed_not_found = false;
-            // Whether the failure was a served-but-unvalidatable frame (as
-            // opposed to NotFound / transport). Counts toward the same skip via
-            // its own distinct-endpoint tally.
+            // Whether the failure was a served-but-unvalidatable frame, or one
+            // refused before its decode (as opposed to NotFound / transport).
+            // Counts toward the same skip via its own distinct-endpoint tally.
             let mut failed_validation = false;
             let mut head_stale = false;
             for fn_ in (last_frame + 1)..fill_end {
@@ -1528,6 +1589,7 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                             &e,
                             ArchiveClientError::Rpc(s) if s.code() == tonic::Code::NotFound
                         );
+                        failed_validation = matches!(&e, ArchiveClientError::FrameRefused(_));
                         failed_frame = Some(fn_);
                         break;
                     }
@@ -1548,8 +1610,8 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
             }
             if let Some(bad) = failed_frame {
                 // Track distinct archives that report this exact frame as a
-                // genuine NotFound OR serve an unvalidatable frame at it. A new
-                // stuck frame resets both tallies.
+                // genuine NotFound OR serve an unvalidatable or refused frame at
+                // it. A new stuck frame resets both tallies.
                 if stall_frame != Some(bad) {
                     stall_frame = Some(bad);
                     stall_endpoints.clear();
@@ -2167,10 +2229,10 @@ mod admit_tests {
     /// Without a predicate every validated frame is stored, as before.
     #[test]
     fn without_a_predicate_every_frame_is_stored() {
-        let mut held = std::collections::BTreeMap::new();
+        let mut held = HeldUncertified::default();
         let one = frame(1, 1, None, false);
         assert_eq!(numbers(&admit_frame(None, &mut held, one)), vec![1]);
-        assert!(held.is_empty());
+        assert!(held.frames.is_empty());
     }
 
     /// An uncertified frame waits, and is stored with the certified frame that
@@ -2178,7 +2240,7 @@ mod admit_tests {
     #[test]
     fn an_uncertified_frame_waits_for_a_certified_descendant_that_links_to_it() {
         let predicate = certified();
-        let mut held = std::collections::BTreeMap::new();
+        let mut held = HeldUncertified::default();
         let four = frame(4, 4, None, true);
         let five = frame(5, 5, Some(&four), false);
         let six = frame(6, 6, Some(&five), false);
@@ -2193,7 +2255,7 @@ mod admit_tests {
             numbers(&admit_frame(Some(&predicate), &mut held, seven)),
             vec![5, 6, 7]
         );
-        assert!(held.is_empty());
+        assert!(held.frames.is_empty());
     }
 
     /// A validated frame from another view (a nullified proposal) that no
@@ -2201,7 +2263,7 @@ mod admit_tests {
     #[test]
     fn an_uncertified_frame_off_the_certified_chain_is_dropped() {
         let predicate = certified();
-        let mut held = std::collections::BTreeMap::new();
+        let mut held = HeldUncertified::default();
         let four = frame(4, 4, None, true);
         let honest = frame(5, 5, Some(&four), false);
         let nullified = frame(5, 9, Some(&four), false);
@@ -2214,7 +2276,7 @@ mod admit_tests {
             "the certified frame does not link to the held one"
         );
         assert!(
-            held.is_empty(),
+            held.frames.is_empty(),
             "held frames at or below a certified frame are dropped"
         );
     }
@@ -2480,11 +2542,71 @@ mod admit_tests {
         }
     }
 
+    /// `frame` carrying empty requests of `bytes` decoded, two bytes each
+    /// encoded.
+    fn filled(mut frame: GlobalFrame, bytes: usize) -> GlobalFrame {
+        use quil_types::proto::global::{MessageBundle, MessageRequest};
+        frame.requests = vec![MessageBundle {
+            requests: vec![
+                MessageRequest::default();
+                bytes / std::mem::size_of::<MessageRequest>() + 1
+            ],
+            timestamp: 0,
+        }];
+        frame
+    }
+
+    /// Held frames are bounded by what they take decoded, not by their count
+    /// alone; the lowest go first, and the rest is stored with the certified
+    /// frame above.
+    #[test]
+    fn held_frames_are_bounded_by_their_decoded_bytes() {
+        const EACH: usize = 32 << 20;
+        let predicate = certified();
+        let mut held = Default::default();
+        let mut below = frame(1, 1, None, true);
+        for number in 2..=7 {
+            let next = frame(number, number as u8, Some(&below), false);
+            below = next.clone();
+            assert!(admit_frame(Some(&predicate), &mut held, filled(next, EACH)).is_empty());
+        }
+        let top = frame(8, 8, Some(&below), true);
+        let chain = numbers(&admit_frame(Some(&predicate), &mut held, top));
+        eprintln!("MEASURE held frames of 32 MiB kept: {chain:?}");
+        assert!(
+            (chain.len() - 1) * EACH <= 128 << 20,
+            "HELD-BYTES: frames {chain:?} of {EACH} bytes each were held"
+        );
+        assert!(
+            chain.ends_with(&[7, 8]),
+            "HELD-LOWEST: the lowest go first, kept {chain:?}"
+        );
+    }
+
+    /// One frame past the byte bound alone is held until the certified frame
+    /// above links to it: letting it go would leave it unstored each time it
+    /// is fetched.
+    #[test]
+    fn a_held_frame_past_the_byte_bound_alone_is_kept() {
+        let predicate = certified();
+        let mut held = Default::default();
+        let one = frame(1, 1, None, false);
+        let two = frame(2, 2, Some(&one), false);
+        let three = frame(3, 3, Some(&two), true);
+        assert!(admit_frame(Some(&predicate), &mut held, one).is_empty());
+        assert!(admit_frame(Some(&predicate), &mut held, filled(two, 129 << 20)).is_empty());
+        let chain = numbers(&admit_frame(Some(&predicate), &mut held, three));
+        assert!(
+            chain.ends_with(&[2, 3]),
+            "HELD-ALONE: the frame past the bound was let go, stored {chain:?}"
+        );
+    }
+
     /// The held set is bounded; the lowest go first.
     #[test]
     fn held_frames_are_bounded() {
         let predicate = certified();
-        let mut held = std::collections::BTreeMap::new();
+        let mut held = HeldUncertified::default();
         for number in 1..=(MAX_HELD_UNCERTIFIED as u64 + 10) {
             assert!(admit_frame(
                 Some(&predicate),
@@ -2493,8 +2615,22 @@ mod admit_tests {
             )
             .is_empty());
         }
-        assert_eq!(held.len(), MAX_HELD_UNCERTIFIED);
-        assert_eq!(*held.keys().next().unwrap(), 11);
+        assert_eq!(held.frames.len(), MAX_HELD_UNCERTIFIED);
+        assert_eq!(*held.frames.keys().next().unwrap(), 11);
+
+        // What is held is counted, whatever way a frame leaves.
+        let counted = |held: &HeldUncertified| {
+            let bytes: u64 = held.frames.values().map(|(_, bytes)| bytes).sum();
+            assert_eq!(held.bytes, bytes, "HELD-COUNT");
+        };
+        counted(&held);
+        held.hold(20, frame(20, 21, None, false));
+        counted(&held);
+        held.remove(20);
+        counted(&held);
+        held.drop_through(100);
+        counted(&held);
+        assert_eq!(*held.frames.keys().next().unwrap(), 101);
     }
 }
 
@@ -2526,6 +2662,8 @@ mod forward_fill_tests {
         frames: Arc<std::sync::Mutex<BTreeMap<u64, GlobalFrame>>>,
         requests: Arc<std::sync::Mutex<Vec<u64>>>,
         block_at: Option<u64>,
+        /// Answer this frame with this error.
+        fail_at: Option<(u64, fn() -> ArchiveClientError)>,
         /// Each head request's `newer_than`, and whether the head went whole.
         head_answers: Arc<std::sync::Mutex<Vec<(u64, bool)>>>,
         /// Answer every head request whole, as a server predating
@@ -2546,6 +2684,7 @@ mod forward_fill_tests {
                 frames: Arc::new(std::sync::Mutex::new(frames)),
                 requests: Arc::new(std::sync::Mutex::new(Vec::new())),
                 block_at: None,
+                fail_at: None,
                 head_answers: Arc::new(std::sync::Mutex::new(Vec::new())),
                 legacy: false,
                 on_fetch: None,
@@ -2570,6 +2709,9 @@ mod forward_fill_tests {
             }
             if self.block_at == Some(frame_number) {
                 std::future::pending::<()>().await;
+            }
+            if let Some((_, error)) = self.fail_at.filter(|(at, _)| *at == frame_number) {
+                return Err(error());
             }
             let frames = self.frames.lock().unwrap();
             let found = if frame_number == 0 {
@@ -2814,6 +2956,18 @@ mod forward_fill_tests {
         gossip: Option<Arc<GossipFreshness>>,
         far_behind_jump: Option<FarBehindJump>,
     ) -> Rig {
+        let archives = ["fake-archive:8340"];
+        spawn_poller_over(&archives, fake, seed_frames, gossip, far_behind_jump).await
+    }
+
+    /// As `spawn_poller_with_jump`, over several `archives` answering alike.
+    async fn spawn_poller_over(
+        archives: &[&str],
+        fake: FakeArchive,
+        seed_frames: &[u64],
+        gossip: Option<Arc<GossipFreshness>>,
+        far_behind_jump: Option<FarBehindJump>,
+    ) -> Rig {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = quil_store::RocksDb::open(tmp.path()).unwrap();
         let store = Arc::new(RocksClockStore::new(db.inner()));
@@ -2822,7 +2976,9 @@ mod forward_fill_tests {
         }
 
         let pool = Arc::new(ArchiveEndpointPool::new(Duration::from_secs(60)));
-        pool.add("fake-archive:8340".into()).await;
+        for archive in archives {
+            pool.add((*archive).into()).await;
+        }
 
         let seen: Arc<std::sync::Mutex<Vec<u64>>> = Arc::new(std::sync::Mutex::new(vec![]));
         let seen_cb = seen.clone();
@@ -2945,6 +3101,70 @@ mod forward_fill_tests {
         assert!(await_head_then_stop(&rig, 5).await);
         rig.poller.await.unwrap();
         assert_eq!(*rig.seen.lock().unwrap(), vec![1, 2, 3, 4, 5]);
+    }
+
+    /// The frames an archive poller replays over `archives`, all answering
+    /// alike and failing at frame 5 of 30: once it reaches the head, or has
+    /// asked for frame 5 eight times.
+    async fn filled_past_frame_five(archives: &[&str], fake: FakeArchive) -> Vec<u64> {
+        let requests = fake.requests.clone();
+        let rig = spawn_poller_over(archives, fake, &[0], None, None).await;
+        tokio::time::timeout(Duration::from_secs(600), async {
+            while rig.store.get_latest_frame_number() != Some(30)
+                && requests.lock().unwrap().iter().filter(|n| **n == 5).count() < 8
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the poller fills to the head or keeps asking");
+        rig.cancel.cancel();
+        rig.poller.await.unwrap();
+        let seen = rig.seen.lock().unwrap().clone();
+        seen
+    }
+
+    const THREE_ARCHIVES: [&str; 3] = ["archive-1:8340", "archive-2:8340", "archive-3:8340"];
+
+    /// A frame each archive's answer for is refused before its decode is
+    /// passed over as one that fails validation is: no archive will serve
+    /// another, and the frames past it would never be fetched. One archive
+    /// refused again and again does not end the wait: another may serve the
+    /// genuine frame.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_refused_from_three_archives_is_passed_over() {
+        let mut fake = FakeArchive::serving(1..=30);
+        fake.fail_at = Some((5, || ArchiveClientError::FrameRefused("too large".into())));
+        let seen = filled_past_frame_five(&THREE_ARCHIVES, fake.clone()).await;
+        assert_eq!(
+            seen,
+            (1..=30).filter(|n| *n != 5).collect::<Vec<u64>>(),
+            "FILL-REFUSED: a frame every archive's answer for is refused holds the fill"
+        );
+
+        fake.requests.lock().unwrap().clear();
+        let seen = filled_past_frame_five(&THREE_ARCHIVES[..1], fake).await;
+        assert_eq!(
+            seen,
+            [1, 2, 3, 4],
+            "FILL-REFUSED-ALONE: one archive ended the wait"
+        );
+    }
+
+    /// An archive that cannot be asked says nothing about the frame: neither
+    /// a transport error nor a timeout from three archives ends the wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_no_archive_could_be_asked_for_is_not_passed_over() {
+        let mut broken = FakeArchive::serving(1..=30);
+        broken.fail_at = Some((5, || {
+            ArchiveClientError::Rpc(tonic::Status::unavailable("connection closed"))
+        }));
+        let mut silent = FakeArchive::serving(1..=30);
+        silent.block_at = Some(5);
+        for (name, fake) in [("transport errors", broken), ("timeouts", silent)] {
+            let seen = filled_past_frame_five(&THREE_ARCHIVES, fake).await;
+            assert_eq!(seen, [1, 2, 3, 4], "FILL-UNASKED: {name} ended the wait");
+        }
     }
 
     /// Each frame a tick replays sees the head the tick catches up to, so

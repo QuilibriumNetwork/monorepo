@@ -1129,12 +1129,7 @@ impl ArchiveAppShardIngest {
         cursor: u64,
         committed: &CommittedOnce,
     ) {
-        let mut numbers: Vec<u64> = self
-            .held
-            .get(address)
-            .map(|held| held.keys().map(|&(number, _)| number).collect())
-            .unwrap_or_default();
-        numbers.dedup();
+        let mut numbers = self.held.numbers(address);
         numbers.retain(|&number| number > cursor.saturating_add(1));
         for number in numbers.into_iter().rev() {
             let below = number - 1;

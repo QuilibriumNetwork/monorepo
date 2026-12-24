@@ -31,6 +31,13 @@ use quil_types::decode_cost::{CostRefusal, DecodeCost};
 use quil_types::proto::global::AppShardFrame;
 use tracing::warn;
 
+mod fetched_global;
+pub use fetched_global::{
+    admit_fetched_global_frame, check_fetched_global_frame, decoded_global_frame,
+    FetchedGlobalRefusal, MAX_FETCHED_GLOBAL_BYTES, MAX_GLOBAL_CERTIFICATE_BYTES,
+    MAX_GLOBAL_SIGNER_BYTES,
+};
+
 /// Request bundles and requests one application shard frame may carry,
 /// counted together. A frame's size does not bound them: a request of a
 /// type no converter reads is carried as an empty request, two bytes of a
@@ -179,6 +186,18 @@ static APP_FRAME_COST: LazyLock<DecodeCost> = LazyLock::new(|| {
     DecodeCost::of("quilibrium.node.global.pb.AppShardFrame")
         .expect("the embedded descriptors hold the application shard frame")
 });
+
+/// The heap decoding `frame` took, when that is at most `limit`. Its encoding
+/// can be a twelfth of it: an empty element of a repeated field is two bytes
+/// encoded and a `Vec` decoded. Encodes the frame to count it, but not one
+/// whose encoding alone is past `limit`.
+pub(crate) fn decoded_within(frame: &AppShardFrame, limit: u64) -> Option<u64> {
+    use prost::Message as _;
+    if frame.encoded_len() as u64 > limit {
+        return None;
+    }
+    APP_FRAME_COST.bytes(&frame.encode_to_vec(), limit).ok()
+}
 
 /// What a frame or bundle carries, counted from its encoding.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

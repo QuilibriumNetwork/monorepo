@@ -690,6 +690,353 @@ async fn an_archive_gap_fetch_prepares_a_frame_final_through_its_certified_child
     assert_eq!(frames, vec![child]);
 }
 
+/// Frame 95, whose registration aged out, and the frames above it up to a
+/// certified frame 100, together past what a gap fetch keeps of a run.
+struct LargeRun {
+    aged: AgedOutRegistration,
+    frames: Vec<AppShardFrame>,
+    ingest: crate::archive_ingest::ArchiveAppShardIngest,
+    /// Registrations asked of a peer.
+    calls: Arc<AtomicUsize>,
+}
+
+/// Path commitments of a frame of about 6 MiB decoded: three are past what a
+/// gap fetch keeps.
+const PAST_A_FETCH: usize = 250_000;
+
+/// Each frame above 95 has `path_commits` empty path commitments, about 24
+/// bytes each decoded. `alter` changes a frame's header before its output is
+/// computed.
+fn large_run(path_commits: usize, alter: impl Fn(&mut FrameHeader)) -> LargeRun {
+    let store = Arc::new(quil_hypergraph::testing::MemStore::new());
+    let inclusion = Arc::new(quil_types::crypto::NoopInclusionProver);
+    let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+        store,
+        inclusion.clone(),
+    ));
+    let crypto = quil_execution::testing::NoopExecutionCrypto::new();
+    let manager = Arc::new(quil_execution::ExecutionEngineManager::new(
+        inclusion.clone(),
+        crypto.key_manager,
+        crdt.clone(),
+        crypto.circuit_compiler,
+        crypto.clock_store.clone(),
+        Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
+        false,
+    ));
+    let filter = [8; 32];
+    let requests_root = |number| {
+        crate::app_engine::compute_requests_root(
+            &[],
+            &filter,
+            number,
+            Some(manager.as_ref()),
+            Some(inclusion.as_ref()),
+            crdt.has_forest(),
+        )
+        .unwrap()
+    };
+    let aged = aged_out_registration_attested(requests_root(95), &[]);
+    let mut frames = vec![aged.frame.clone()];
+    frames[0]
+        .header
+        .as_mut()
+        .unwrap()
+        .public_key_signature_bls48581 = None;
+    for number in 96..=100 {
+        let below = frames.last().unwrap().header.as_ref().unwrap();
+        let mut header = FrameHeader {
+            address: filter.to_vec(),
+            frame_number: number,
+            rank: number,
+            global_frame_number: aged.global_frame,
+            timestamp: 2,
+            state_roots: vec![vec![0; 32]; 4],
+            prover: aged.member.to_vec(),
+            parent_selector: quil_crypto::poseidon::hash_bytes_to_32(&below.output)
+                .unwrap()
+                .to_vec(),
+            requests_root: requests_root(number),
+            ..Default::default()
+        };
+        alter(&mut header);
+        // The header commits to no attestation, so the openings are neither
+        // fetched for nor verified.
+        let mut frame = AppShardFrame {
+            header: Some(header),
+            requests: vec![],
+            storage_attestation: Some(StorageAttestation {
+                openings: vec![quil_types::proto::global::StorageOpening {
+                    path_commits: vec![Vec::new(); path_commits],
+                    ..Default::default()
+                }],
+            }),
+        };
+        certify(&mut frame, &aged.signer, &aged.output);
+        if number < 100 {
+            frame.header.as_mut().unwrap().public_key_signature_bls48581 = None;
+        }
+        frames.push(frame);
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ingest = crate::archive_ingest::ArchiveAppShardIngest::new(
+        aged.registry.clone(),
+        Arc::new(quil_crypto::FalconKeyConstructor),
+        Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+        manager,
+        inclusion,
+        crdt,
+        aged.clock.clone(),
+    )
+    .with_storage_history_source(serving(
+        aged.root,
+        aged.archive.address,
+        aged.proof.clone(),
+        calls.clone(),
+    ))
+    .sequenced()
+    .rebuilding_at_once_from(&filter, 94);
+    LargeRun {
+        aged,
+        frames,
+        ingest,
+        calls,
+    }
+}
+
+/// An honest run larger than a gap fetch keeps still reaches its certified
+/// frame: the frame asked for is prepared, and the frames whose bodies were
+/// dropped on the way are asked for on their own, so the archive executes
+/// and serves them all. Refused at the budget, the frame would never be
+/// prepared, and the archive would stay below it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_advances_through_a_run_larger_than_a_gap_fetch_keeps() {
+    use crate::archive_ingest::{admit_fetched, prepare_gap_fetched};
+    use quil_types::store::ClockStore as _;
+    let LargeRun {
+        aged,
+        frames,
+        ingest,
+        calls,
+    } = large_run(PAST_A_FETCH, |_| {});
+    let filter = [8; 32];
+    let (asks, mut asked) = tokio::sync::mpsc::channel(64);
+    let ingest = std::sync::Mutex::new(ingest.with_gap_fetch(asks));
+    let (validator, verifier) = {
+        let ingest = ingest.lock().unwrap();
+        (ingest.validator(), ingest.verifier())
+    };
+    let offered = |number: u64| frames.get((number - 95) as usize).cloned();
+
+    let mut reached = false;
+    let mut dropped = 0;
+    for _ in 0..frames.len() {
+        reached = ingest
+            .lock()
+            .unwrap()
+            .materialize_through(&filter, 100)
+            .unwrap();
+        if reached {
+            break;
+        }
+        while let Ok((address, number)) = asked.try_recv() {
+            let frame = offered(number).expect("only frames of the run are missing");
+            let (run, prepared) = prepare_gap_fetched(&validator, frame.clone(), |number| {
+                let child = offered(number);
+                async move { child }
+            })
+            .await;
+            assert!(
+                prepared.is_ok(),
+                "frame {number} was not prepared: {prepared:?}"
+            );
+            assert_eq!(run[0], frame, "the frame asked for is handed over");
+            assert!(
+                run.iter().all(|frame| frames.contains(frame)),
+                "only whole frames are handed over"
+            );
+            dropped += (101 - number) as usize - run.len();
+            admit_fetched(&ingest, &verifier, &address, run);
+        }
+    }
+    assert!(reached, "the archive executes the whole run");
+    assert!(dropped > 0, "the run is larger than a gap fetch keeps");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for (number, frame) in (95..).zip(&frames) {
+        assert_eq!(
+            aged.clock
+                .get_shard_clock_frame(&filter, number, false)
+                .ok()
+                .as_ref(),
+            Some(frame),
+            "frame {number} is served"
+        );
+    }
+}
+
+/// An honest run past what an archive holds of a shard without a certificate
+/// still reaches its certified frame. The frames nearest the cursor are held
+/// and the farther ones let go; those are asked for again, and the first one
+/// back links to the certified frame, by then buffered, as each below it then
+/// does.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_advances_through_a_run_larger_than_it_holds() {
+    use crate::archive_ingest::tests::held::{forget_asks, held_of};
+    use crate::archive_ingest::{admit_fetched, prepare_gap_fetched};
+    // About 24 MiB decoded a frame, counted as 36 while its `Vec` grows.
+    let LargeRun { frames, ingest, .. } = large_run(1_000_000, |_| {});
+    let filter = [8; 32];
+    let (asks, mut asked) = tokio::sync::mpsc::channel(64);
+    let ingest = std::sync::Mutex::new(ingest.with_gap_fetch(asks));
+    let (validator, verifier) = {
+        let ingest = ingest.lock().unwrap();
+        (ingest.validator(), ingest.verifier())
+    };
+    let offered = |number: u64| frames.get((number - 95) as usize).cloned();
+
+    let mut held = Vec::new();
+    let mut reached = false;
+    for _ in 0..frames.len() {
+        {
+            let mut ingest = ingest.lock().unwrap();
+            forget_asks(&mut ingest);
+            reached = ingest.materialize_through(&filter, 100).unwrap();
+        }
+        if reached {
+            break;
+        }
+        while let Ok((address, number)) = asked.try_recv() {
+            let frame = offered(number).expect("only frames of the run are missing");
+            let (run, prepared) = prepare_gap_fetched(&validator, frame, |number| {
+                let child = offered(number);
+                async move { child }
+            })
+            .await;
+            prepared.unwrap();
+            admit_fetched(&ingest, &verifier, &address, run);
+        }
+        held.push(held_of(&ingest.lock().unwrap(), &filter, 95..=100));
+    }
+    assert!(reached, "the archive executes the whole run, held {held:?}");
+    assert_eq!(
+        held[0],
+        vec![95, 96, 97],
+        "the run is larger than the archive holds"
+    );
+}
+
+/// A frame without a certificate counts as recovered from an endpoint only
+/// with the certified frame that makes it final. On its own the endpoint may
+/// have made it up, so the fetch asks the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_frame_without_a_certificate_is_not_recovered() {
+    use crate::archive_ingest::{admit_fetched, prepare_gap_fetched, FetchedFrames};
+    let LargeRun { frames, ingest, .. } = large_run(10, |_| {});
+    let (validator, verifier) = (ingest.validator(), ingest.verifier());
+    let ingest = std::sync::Mutex::new(ingest);
+    let offered = |number: u64| frames.get((number - 95) as usize).cloned();
+    let (run, prepared) = prepare_gap_fetched(&validator, frames[0].clone(), |number| {
+        let child = offered(number);
+        async move { child }
+    })
+    .await;
+    prepared.unwrap();
+    assert_eq!(run, frames);
+    let admit = |run| admit_fetched(&ingest, &verifier, &[8; 32], run);
+    assert_eq!(admit(run[..1].to_vec()), FetchedFrames::Held);
+    assert_eq!(
+        admit(run),
+        FetchedFrames::Admitted,
+        "its certified descendant came with it"
+    );
+}
+
+/// The frames an endpoint serves above the one asked for prepare as a run,
+/// but one between fails verification: the frame waits for its certified
+/// descendant, and another endpoint may serve the run whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_broken_by_a_refused_frame_is_not_recovered() {
+    use crate::archive_ingest::{admit_fetched, prepare_gap_fetched, FrameCheck};
+    let LargeRun {
+        mut frames, ingest, ..
+    } = large_run(10, |_| {});
+    // Only the output binds the timestamp: the links above and below frame 97
+    // hold, and without openings nothing is prepared for it.
+    frames[2].header.as_mut().unwrap().timestamp += 1;
+    frames[2].storage_attestation = None;
+    let (validator, verifier) = (ingest.validator(), ingest.verifier());
+    let ingest = std::sync::Mutex::new(ingest);
+    let (run, prepared) = prepare_gap_fetched(&validator, frames[0].clone(), |number| {
+        let child = frames.get((number - 95) as usize).cloned();
+        async move { child }
+    })
+    .await;
+    eprintln!(
+        "MEASURE broken run: {} frames, prepared {prepared:?}",
+        run.len()
+    );
+    assert!(
+        matches!(verifier.check(&run[2]), FrameCheck::Refused),
+        "premise: frame 97 is refused"
+    );
+    let outcome = format!("{:?}", admit_fetched(&ingest, &verifier, &[8; 32], run));
+    assert!(
+        !["Admitted", "Held"].contains(&outcome.as_str()),
+        "RUN-REFUSED: {outcome} does not make the fetch ask the next endpoint"
+    );
+}
+
+/// A frame whose body a gap fetch drops still authenticates the run below
+/// it: with an output that is not its own, or an anchor this node lacks, no
+/// registration is asked of a peer. A missing anchor ends the round, since
+/// no other endpoint can supply it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_frame_that_does_not_authenticate_prepares_nothing() {
+    use crate::archive_ingest::{gap_fetch_asks_next_source, prepare_gap_fetched};
+    for (anchored, asks_next) in [(true, true), (false, false)] {
+        let LargeRun {
+            mut frames,
+            calls,
+            ingest,
+            ..
+        } = large_run(PAST_A_FETCH, |header| {
+            if !anchored && header.frame_number == 99 {
+                header.global_frame_number += 1;
+            }
+        });
+        if anchored {
+            // Only the output binds the timestamp: the links above and below
+            // frame 99 hold, and the certificate of frame 100 is valid.
+            frames[4].header.as_mut().unwrap().timestamp += 1;
+        }
+        let (run, prepared) = prepare_gap_fetched(&ingest.validator(), frames[0].clone(), |n| {
+            let child = frames.get((n - 95) as usize).cloned();
+            async move { child }
+        })
+        .await;
+        assert_eq!(run[0], frames[0]);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "authenticate before remote reads"
+        );
+        let error = prepared.expect_err("frame 99 does not authenticate");
+        assert_eq!(
+            gap_fetch_asks_next_source(Some(&error)),
+            asks_next,
+            "{error}"
+        );
+        if anchored {
+            assert!(
+                error
+                    .to_string()
+                    .contains("deterministic output does not match header"),
+                "refused for another reason: {error}"
+            );
+        }
+    }
+}
+
 /// The header a GLOBAL frame carries for an app frame holds its committee's
 /// storage attestation (`app_handoff::canonical_header`). An archive that
 /// materializes an empty frame from that header, its body unserved, rebuilds
