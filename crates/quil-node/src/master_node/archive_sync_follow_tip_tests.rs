@@ -1570,3 +1570,619 @@ fn a_session_a_stalled_fence_authorizes_has_no_header_in_its_frame() {
     quil_types::consensus::set_epoch_length_frames(epoch);
     quil_types::consensus::set_committee_handoff_policy(None);
 }
+
+/// Two headers its committee certified for the session's frame 1, and the
+/// frame over the first: GLOBAL execution accepts `executed`, whose body holds
+/// [`Claim`], and `child`, and refuses `refused`, whose own bytes are valid, for
+/// its report: GLOBAL state records another context for the application.
+struct SharedNumber {
+    archive: Archive,
+    body: MessageBundle,
+    executed: FrameHeader,
+    refused: FrameHeader,
+    child: FrameHeader,
+}
+
+impl SharedNumber {
+    /// The refused header's body is empty and held, or `withheld`.
+    fn new(withheld: bool) -> Self {
+        Self::on(Rig::on(hypergraph_base_domain().to_vec()), withheld)
+    }
+
+    /// The same, with the session closing for a membership successor.
+    fn closing(withheld: bool) -> (Self, handoff::Request) {
+        let rig = Rig::on(hypergraph_base_domain().to_vec());
+        let request = committed(&rig, 0, |state| closing(state, &rig, 1, false));
+        (Self::on(rig, withheld), request)
+    }
+
+    fn on(rig: Rig, withheld: bool) -> Self {
+        use quil_execution::token_intrinsic::global_accumulator::materialize_report;
+        let claim = claim();
+        committed(&rig, 0, |state| {
+            materialize_report(state, 0, &rig.session.filter, &report(0x11, 5, 1)).unwrap()
+        });
+        let archive = Archive::citing(rig, &claim);
+        let rig = &archive.rig;
+        let executed = claiming(rig, &claim, |_| {});
+        rig.admit_body_of(&executed, vec![claim.body.clone()]);
+        let refused = rig.certified_as(1, 2, vec![0x33; 32], |header| {
+            header.requests_root = requests_root(withheld);
+            header.accumulator = report(0x22, 5, 1);
+        });
+        if !withheld {
+            rig.admit_body(&refused);
+        }
+        let child = rig.certified_over(2, 2, named(&executed).to_vec());
+        rig.admit_body(&child);
+        Self {
+            archive,
+            body: claim.body,
+            executed,
+            refused,
+            child,
+        }
+    }
+
+    /// Before the next GLOBAL frame, carrying `headers`, executes: peers serve
+    /// the executed frame's body if it waits. An archive keeps one copy of a
+    /// number, the refused one's here unless `withheld`, which no peer has.
+    fn served(&self, headers: &[FrameHeader]) {
+        let rig = &self.archive.rig;
+        if !(rig.hook)(&self.archive.next(headers)).unwrap() {
+            rig.admit_body_of(&self.executed, vec![self.body.clone()]);
+        }
+    }
+
+    /// Publish a GLOBAL frame for each of `frames`, whose letters name the
+    /// headers it carries in order (`e`xecuted, `r`efused, `c`hild), and
+    /// expect the next one to find the shard at `height`, moved through the
+    /// executed frame 1.
+    fn expect(mut self, case: &str, frames: &[&str], height: u64) {
+        for frame in frames {
+            let headers: Vec<_> = frame
+                .chars()
+                .map(|header| match header {
+                    'e' => self.executed.clone(),
+                    'r' => self.refused.clone(),
+                    'c' => self.child.clone(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            self.served(&headers);
+            self.archive.publish(&headers);
+        }
+        assert_eq!(
+            executed_tip(&self.archive.rig),
+            Some(height),
+            "setup: {case}: execution went through the executed headers"
+        );
+        self.moves(case, height);
+    }
+
+    /// Expect the next GLOBAL frame to find the shard at `height`, moved
+    /// through the executed frame 1.
+    fn moves(&self, case: &str, height: u64) {
+        let archive = &self.archive;
+        self.served(&[]);
+        assert!(
+            archive.ready(),
+            "{case}: nothing but the executed frames may be waited for"
+        );
+        assert_eq!(
+            (archive.rig.height(), archive.shard_root().as_str()),
+            (height, ROOT),
+            "{case}: the executed frame's body must move the shard"
+        );
+        let stored = archive
+            .rig
+            .clock
+            .get_shard_clock_frame_header(&self.executed.address, 1)
+            .unwrap();
+        assert_eq!(
+            named(&stored),
+            named(&self.executed),
+            "{case}: the executed header must be stored"
+        );
+    }
+}
+
+/// Two headers of one number in a GLOBAL frame, the executed one first: the
+/// shard moves through the frame the next header was built over.
+#[test]
+fn of_two_headers_of_a_number_the_childs_parent_is_followed() {
+    let _follow = FollowTip::from(0);
+    for withheld in [false, true] {
+        let case = format!("executed, refused, child; withheld {withheld}");
+        SharedNumber::new(withheld).expect(&case, &["erc"], 2);
+    }
+}
+
+/// The same with the refused header first.
+#[test]
+fn a_refused_header_before_the_executed_one_is_not_followed() {
+    let _follow = FollowTip::from(0);
+    for withheld in [false, true] {
+        let case = format!("refused, executed, child; withheld {withheld}");
+        SharedNumber::new(withheld).expect(&case, &["rec"], 2);
+    }
+}
+
+/// The same with no child: the executed tip names the frame.
+#[test]
+fn a_refused_header_beside_the_executed_tip_is_not_followed() {
+    let _follow = FollowTip::from(0);
+    for withheld in [false, true] {
+        for frame in ["er", "re"] {
+            let case = format!("{frame} alone; withheld {withheld}");
+            SharedNumber::new(withheld).expect(&case, &[frame], 1);
+        }
+    }
+}
+
+/// The executed header in one GLOBAL frame, the refused one and the child in
+/// the next: the shard is already past the number.
+#[test]
+fn a_refused_header_a_frame_after_the_executed_one_is_not_followed() {
+    let _follow = FollowTip::from(0);
+    for withheld in [false, true] {
+        for frame in ["rc", "cr"] {
+            let case = format!("executed, then {frame}; withheld {withheld}");
+            SharedNumber::new(withheld).expect(&case, &["e", frame], 2);
+        }
+    }
+}
+
+/// The child ahead of one of the two headers, or of both.
+#[test]
+fn the_childs_parent_is_followed_in_any_order() {
+    let _follow = FollowTip::from(0);
+    for withheld in [false, true] {
+        for frame in ["cer", "cre", "ecr", "rce"] {
+            let case = format!("{frame}; withheld {withheld}");
+            SharedNumber::new(withheld).expect(&case, &[frame], 2);
+        }
+    }
+}
+
+/// Epochs of four GLOBAL frames from the second of which a header's proposer
+/// and signers need a storage seat sealed before its anchor's epoch, on this
+/// thread until dropped.
+struct SealedSeats(u64);
+
+impl SealedSeats {
+    fn start() -> Self {
+        use quil_types::consensus as rules;
+        let length = rules::epoch_length_frames();
+        rules::set_epoch_length_frames(4);
+        rules::set_hash_storage_proof_epoch_for_thread(Some(1));
+        rules::set_sealed_storage_epoch_for_thread(Some(1));
+        rules::set_seal_gate_recovery_epoch_for_thread(Some(u64::MAX));
+        Self(length)
+    }
+}
+
+impl Drop for SealedSeats {
+    fn drop(&mut self) {
+        use quil_types::consensus as rules;
+        rules::set_epoch_length_frames(self.0);
+        rules::set_hash_storage_proof_epoch_for_thread(None);
+        rules::set_sealed_storage_epoch_for_thread(None);
+        rules::set_seal_gate_recovery_epoch_for_thread(None);
+    }
+}
+
+/// Execution refuses a certified header one of whose signers has no sealed
+/// storage seat: it moves no shard, not even where the state its GLOBAL frame
+/// left holds the seat. The same frame certified by sealed members does.
+#[test]
+fn a_header_signed_without_a_sealed_seat_is_not_followed() {
+    use quil_cw_consensus::_crypto::Signer as _;
+    use quil_execution::global_intrinsic::storage_seat::{self, Seat};
+    let _follow = FollowTip::from(0);
+    let address = |rig: &Rig, key: usize| {
+        quil_crypto::poseidon::hash_bytes_to_32(rig.keys[key].public_key().as_ref()).unwrap()
+    };
+    let seal = |rig: &Rig, state: &HypergraphState, key: usize, frame: u64| {
+        let mut seat = Seat::new(address(rig, key), rig.session.filter.clone());
+        seat.register(1, &[vec![]], 1);
+        assert!(seat.seal(1, 1), "setup: the seat must seal");
+        storage_seat::write(state, frame, &seat).unwrap();
+    };
+    for sealed_later in [false, true] {
+        let case = format!("seat: written later in the frame {sealed_later}");
+        let rig = Rig::new();
+        // After the rig, which fixes the network's epoch length.
+        let _sealed = SealedSeats::start();
+        committed(&rig, 0, |state| {
+            for key in [0, 1, 3] {
+                seal(&rig, state, key, 0);
+            }
+        });
+        let mut archive = Archive::of(rig);
+        archive.publish(&[]);
+        archive.publish(&[]);
+        let header = |rig: &Rig| {
+            let header = rig.certified_as(1, 4, vec![0x33; 32], |header| {
+                header.prover = address(rig, 0).to_vec();
+            });
+            rig.admit_body(&header);
+            header
+        };
+        let refused = header(&archive.rig);
+        archive.publish(std::slice::from_ref(&refused));
+        assert_eq!(
+            executed_tip(&archive.rig),
+            None,
+            "{case}: execution must refuse the header"
+        );
+        if sealed_later {
+            committed(&archive.rig, 5, |state| seal(&archive.rig, state, 2, 5));
+        }
+        assert!(archive.ready(), "{case}: nothing is waited for");
+        assert_eq!(
+            archive.rig.height(),
+            0,
+            "{case}: the refused header must not move the shard"
+        );
+        if sealed_later {
+            continue;
+        }
+        archive.rig.keys.swap(2, 3);
+        let sealed = header(&archive.rig);
+        assert_eq!(named(&sealed), named(&refused), "setup: one frame");
+        archive.publish(&[sealed]);
+        assert_eq!(
+            executed_tip(&archive.rig),
+            Some(1),
+            "{case}: execution must accept sealed signers"
+        );
+        archive.publish(&[]);
+        assert_eq!(archive.rig.height(), 1, "{case}: and the shard moves");
+    }
+}
+
+/// The relay of a spend `tx` executed in shard frame 1 under `context`,
+/// consuming `markers`.
+fn spend(tx: u8, context: u8, markers: &[u8]) -> Vec<u8> {
+    use quil_execution::token_intrinsic::{constants, global_commit::SpendEntry};
+    let mut output = [tx; 32];
+    output[0] = 0b0000_0100;
+    SpendEntry {
+        kind: constants::TYPE_LATTICE_TRANSACTION,
+        tx_id: [tx; 32],
+        source_frame: 1,
+        context: [context; 32],
+        root_digest: None,
+        consumptions: markers.iter().map(|marker| [*marker; 32]).collect(),
+        outputs: vec![output],
+        escrow_create: None,
+        escrow_claim: None,
+        fee: 5,
+        settlement: None,
+    }
+    .encode()
+    .unwrap()
+}
+
+/// The session's frame 2 over `first`, relaying `spends` of frame 1 and
+/// carrying `accumulator`, its body held.
+fn relaying(
+    rig: &Rig,
+    first: &FrameHeader,
+    spends: Vec<Vec<u8>>,
+    accumulator: Vec<u8>,
+) -> FrameHeader {
+    use quil_execution::token_intrinsic::spend_relay::encode_relay;
+    let header = rig.certified_as(2, 2, named(first).to_vec(), |header| {
+        header.spends = encode_relay(&[(1, spends)]).unwrap();
+        header.accumulator = accumulator;
+    });
+    rig.admit_body(&header);
+    header
+}
+
+/// Whether GLOBAL state decided spend `tx` of the rig's application, and
+/// whether it consumed `marker`.
+fn spent(rig: &Rig, tx: u8, marker: u8) -> (bool, bool) {
+    use quil_execution::token_intrinsic::global_commit::{is_consumed, is_decided};
+    let state = HypergraphState::new(rig.crdt.clone());
+    let application = rig.session.filter[..32].try_into().unwrap();
+    (
+        is_decided(&state, &application, &[tx; 32]).unwrap(),
+        is_consumed(&state, &application, &[marker; 32]).unwrap(),
+    )
+}
+
+/// Two shards of one application in one GLOBAL frame. The first relays a spend
+/// and may report under the same context; the second reports under another
+/// one. Execution refuses the second for the first's report, and not for its
+/// relay, whose context is another record: each shard moves exactly where
+/// execution went through its headers.
+#[test]
+fn a_header_refused_for_a_sibling_shards_header_is_not_followed() {
+    let _follow = FollowTip::from(0);
+    for reported in [true, false] {
+        let case = format!("sibling: context reported {reported}");
+        let (mut archive, request) = closing_archive(true);
+        let submission = sealed(&archive.rig, &request, None);
+        let [first, second] = [0, 1].map(|half| {
+            let filter = &request.targets[half].committee.filter;
+            successor(&archive.rig, &submission, filter)
+        });
+        let sealing = archive.carrying(vec![seal_bundle(submission, &[])]);
+        archive.execute(&sealing);
+
+        archive.rig.session = first.clone();
+        let opening = archive.rig.certified(1, 2);
+        archive.rig.admit_body(&opening);
+        let accumulator = if reported {
+            report(0x11, 5, 1)
+        } else {
+            Vec::new()
+        };
+        let relay = relaying(
+            &archive.rig,
+            &opening,
+            vec![spend(1, 0x11, &[1])],
+            accumulator,
+        );
+        archive.rig.session = second.clone();
+        let other = reporting(&archive.rig, 1, &[0x33; 32], report(0x22, 5, 2));
+        archive.publish(&[opening, relay, other]);
+        assert_eq!(spent(&archive.rig, 1, 1), (true, true), "setup: {case}");
+        let executed = [Some(2), (!reported).then_some(1)];
+        let tips = [&first, &second].map(|session| {
+            archive.rig.session = session.clone();
+            executed_tip(&archive.rig)
+        });
+        assert_eq!(tips, executed, "{case}: what execution went through");
+        assert!(archive.ready(), "{case}: nothing is waited for");
+        let heights = [first, second].map(|session| {
+            archive.rig.session = session;
+            archive.rig.height()
+        });
+        assert_eq!(
+            heights,
+            executed.map(|tip| tip.unwrap_or(0)),
+            "{case}: a shard must move exactly where execution did"
+        );
+    }
+}
+
+/// A relayed spend the global commit rejects decides that spend alone: the
+/// header that relayed it is executed, and moves its shard one GLOBAL frame
+/// later.
+#[test]
+fn a_header_relaying_a_rejected_spend_is_followed() {
+    let _follow = FollowTip::from(0);
+    let mut archive = Archive::of(Rig::new());
+    let first = archive.rig.certified(1, 2);
+    archive.rig.admit_body(&first);
+    let spends = vec![spend(1, 0x11, &[1]), spend(2, 0x11, &[1, 2])];
+    let relay = relaying(&archive.rig, &first, spends, Vec::new());
+    archive.publish(&[first, relay]);
+    assert_eq!(
+        (executed_tip(&archive.rig), archive.rig.height()),
+        (Some(2), 0),
+        "rejected spend: execution must accept the header that relayed it"
+    );
+    assert_eq!(
+        (spent(&archive.rig, 1, 1), spent(&archive.rig, 2, 2)),
+        ((true, true), (true, false)),
+        "setup: the second spend must be rejected"
+    );
+    archive.publish(&[]);
+    assert_eq!(
+        archive.rig.height(),
+        2,
+        "rejected spend: the header must move the shard"
+    );
+}
+
+/// Below the frame, and while it is unset, the last header of a number is the
+/// one followed, as on the release base, whatever its body.
+#[test]
+fn below_the_frame_the_last_header_of_a_number_is_followed() {
+    for frame in [None, Some(4)] {
+        let _follow = FollowTip;
+        set_frame(frame);
+        for refused_last in [true, false] {
+            let shared = SharedNumber::new(true);
+            let mut headers = [shared.refused.clone(), shared.executed.clone()];
+            if refused_last {
+                headers.reverse();
+            }
+            let ready = (shared.archive.rig.hook)(&shared.archive.next(&headers));
+            assert_eq!(
+                (ready.unwrap(), shared.archive.rig.height()),
+                (!refused_last, u64::from(!refused_last)),
+                "below: follow frame {frame:?}, refused last {refused_last}: the last is followed"
+            );
+        }
+    }
+}
+
+/// The frame between the shared number and the next header is carried by no
+/// GLOBAL frame: its held copy names the parent.
+#[test]
+fn a_held_frame_between_names_the_header_followed() {
+    let _follow = FollowTip::from(0);
+    for withheld in [false, true] {
+        let mut shared = SharedNumber::new(withheld);
+        let rig = &shared.archive.rig;
+        let third = rig.certified_over(3, 2, named(&shared.child).to_vec());
+        rig.admit_body(&third);
+        let headers = [shared.executed.clone(), third, shared.refused.clone()];
+        shared.archive.publish(&headers);
+        shared.moves(&format!("between; withheld {withheld}"), 3);
+    }
+}
+
+/// The same with the frame between not held, or another copy of it: which header
+/// of the shared number the chain names is not known, so neither moves the shard.
+/// The GLOBAL frame waits for the frame between, and its arrival ends the wait.
+#[test]
+fn a_missing_frame_between_is_waited_for_until_it_arrives() {
+    let _follow = FollowTip::from(0);
+    for (withheld, copy) in [(false, true), (true, true), (false, false), (true, false)] {
+        let case = format!("missing between; withheld {withheld}, another copy held {copy}");
+        let mut shared = SharedNumber::new(withheld);
+        let mut asked = shared.archive.rig.gap_requests();
+        let rig = &shared.archive.rig;
+        // The archive holds the child, frame 2.
+        let (missing, below) = if copy {
+            (2, &shared.executed)
+        } else {
+            (3, &shared.child)
+        };
+        let between = rig.certified_as(missing, 2, named(below).to_vec(), |header| {
+            header.requests_root = requests_root(false);
+            header.fee_multiplier_vote = 100;
+        });
+        assert_ne!(named(&between), named(&shared.child), "setup: another copy");
+        let top = rig.certified_over(missing + 1, 2, named(&between).to_vec());
+        rig.admit_body(&top);
+        let headers = [shared.executed.clone(), top, shared.refused.clone()];
+        shared.archive.publish(&headers);
+        while asked.try_recv().is_ok() {}
+        assert!(!shared.archive.ready(), "{case}: it must be waited for");
+        assert_eq!(
+            shared.archive.rig.height(),
+            0,
+            "{case}: neither header may move the shard meanwhile"
+        );
+        let mut frames = Vec::new();
+        while let Ok((_, frame)) = asked.try_recv() {
+            frames.push(frame);
+        }
+        assert!(
+            frames.contains(&missing),
+            "{case}: and asked for: {frames:?}"
+        );
+        shared.archive.rig.admit_body(&between);
+        shared.moves(&case, missing + 1);
+    }
+}
+
+/// A seal's drain takes the tip past both headers of the number, in their own
+/// GLOBAL frame: the drained header names the executed one.
+#[test]
+fn a_drained_child_names_the_header_followed() {
+    let _recording = Recording::start();
+    let _follow = FollowTip::from(0);
+    for withheld in [false, true] {
+        let case = format!("drained child; withheld {withheld}");
+        let (mut shared, request) = SharedNumber::closing(withheld);
+        let submission = sealed(&shared.archive.rig, &request, Some(&shared.child));
+        let frame = shared.archive.carrying(vec![
+            single(shared.executed.clone()),
+            single(shared.refused.clone()),
+            seal_bundle(submission, &[&shared.child]),
+        ]);
+        shared.archive.execute(&frame);
+        assert_eq!(executed_tip(&shared.archive.rig), Some(2), "setup: {case}");
+        shared.moves(&case, 1);
+    }
+}
+
+/// A seal's drain took the tip past the number in an earlier GLOBAL frame, so
+/// execution refuses a header of it carried later: it moves nothing and is not
+/// waited for, not even where the frame also carries a copy of the drained
+/// header rewritten to name an anchor no node holds. The successor's first
+/// header brings the drained frames.
+#[test]
+fn a_refused_header_below_an_earlier_tip_is_passed_over() {
+    let _recording = Recording::start();
+    let _follow = FollowTip::from(0);
+    for (withheld, rewritten) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("earlier tip; withheld {withheld}, rewritten copy {rewritten}");
+        let (mut shared, request) = SharedNumber::closing(withheld);
+        let submission = sealed(&shared.archive.rig, &request, Some(&shared.child));
+        let drain = [&shared.executed, &shared.child];
+        let frame = shared
+            .archive
+            .carrying(vec![seal_bundle(submission, &drain)]);
+        shared.archive.execute(&frame);
+        assert_eq!(executed_tip(&shared.archive.rig), Some(2), "setup: {case}");
+        let mut headers = vec![shared.refused.clone()];
+        if rewritten {
+            let mut copy = shared.child.clone();
+            copy.global_frame_number = 1 << 40;
+            headers.push(copy);
+        }
+        shared.archive.publish(&headers);
+        assert!(shared.archive.ready(), "{case}: it must not be waited for");
+        assert_eq!(shared.archive.rig.height(), 0, "{case}: nor followed");
+        let state = HypergraphState::new(shared.archive.rig.crdt.clone());
+        let filter = shared.archive.rig.session.filter.clone();
+        let next = handoff::head(&state, &filter).unwrap().unwrap();
+        assert_eq!(next.generation, 2, "setup: {case}: succeeded");
+        shared.archive.rig.session = next;
+        let first = frame_of(&shared.archive.rig, 3, [0; 32], false);
+        shared.archive.publish(&[shared.refused.clone(), first]);
+        assert_eq!(executed_tip(&shared.archive.rig), Some(3), "setup: {case}");
+        shared.moves(&case, 3);
+    }
+}
+
+/// The oldest GLOBAL frame a drained header may be anchored at, on this thread
+/// until dropped.
+struct RaisedDrainAnchor;
+
+impl RaisedDrainAnchor {
+    fn at(floor: u64) -> Self {
+        handoff::set_drain_anchor_raise_for_thread(Some((0, floor)));
+        Self
+    }
+}
+
+impl Drop for RaisedDrainAnchor {
+    fn drop(&mut self) {
+        handoff::set_drain_anchor_raise_for_thread(None);
+    }
+}
+
+/// The same with a refused seal that drains a copy of the child rewritten to
+/// name a GLOBAL frame in a hole of the history, below the oldest anchor
+/// execution admits: no archive serves that record, so a wait for it would
+/// never end.
+#[test]
+fn a_drained_copy_anchored_in_a_history_hole_is_not_waited_for() {
+    let _recording = Recording::start();
+    let _follow = FollowTip::from(0);
+    let _raised = RaisedDrainAnchor::at(2);
+    let (mut shared, request) = SharedNumber::closing(true);
+    let submission = sealed(&shared.archive.rig, &request, Some(&shared.child));
+    let drain = [&shared.executed, &shared.child];
+    let frame = shared
+        .archive
+        .carrying(vec![seal_bundle(submission.clone(), &drain)]);
+    shared.archive.execute(&frame);
+    assert_eq!(executed_tip(&shared.archive.rig), Some(2), "setup: drained");
+    let mut copy = shared.child.clone();
+    copy.global_frame_number = 1;
+    let frame = shared.archive.carrying(vec![
+        single(shared.refused.clone()),
+        seal_bundle(submission, &[&copy]),
+    ]);
+    shared.archive.execute(&frame);
+    let rig = &shared.archive.rig;
+    rig.db
+        .inner()
+        .delete(quil_store::encoding::clock_global_frame_key(1))
+        .unwrap();
+    assert!(
+        rig.clock.get_global_clock_frame_header(1).is_err(),
+        "setup: the hole"
+    );
+    assert!(
+        shared.archive.ready(),
+        "hole: a record no archive serves must not be waited for"
+    );
+    assert_eq!(
+        shared.archive.rig.height(),
+        0,
+        "hole: nor the header followed"
+    );
+}
