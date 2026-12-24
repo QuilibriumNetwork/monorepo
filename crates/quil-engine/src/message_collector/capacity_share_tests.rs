@@ -3,6 +3,7 @@
 //! messages name ([`capacity_share`]), the half senders that are no known
 //! active prover hold, and the order a proposal takes them in.
 
+use super::seat_density_tests::encoded;
 use super::*;
 use quil_crypto::persistent_storage::{Certificate, Profile};
 use quil_execution::global_intrinsic::persistent_storage::CapacityMessage;
@@ -37,7 +38,7 @@ fn capacity(member: u32, sector: u8, proof_len: usize) -> Vec<u8> {
     CanonicalMessageBundle {
         requests: vec![Some(CanonicalMessageRequest {
             inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
-            inner_bytes: message.envelope().to_canonical_bytes(),
+            inner_bytes: encoded(&message.envelope()),
         })],
         timestamp: 0,
     }

@@ -7,6 +7,7 @@
 //! more before its window ends.
 
 use super::seal_starvation_tests::{archive, fill, settlement};
+use super::seat_density_tests::encoded;
 use super::*;
 use quil_execution::global_intrinsic::storage_epoch_proof::{
     CommittedFrame, SeatProof, StorageEpochProof, MAX_PROOF_LEN, TYPE_STORAGE_EPOCH_PROOF,
@@ -53,7 +54,7 @@ fn settlement_of(id: u32, epoch: u64, len: usize, frames: usize) -> Vec<u8> {
     CanonicalMessageBundle {
         requests: vec![Some(CanonicalMessageRequest {
             inner_type_prefix: TYPE_STORAGE_EPOCH_PROOF,
-            inner_bytes: proof.to_canonical_bytes(),
+            inner_bytes: encoded(&proof),
         })],
         timestamp: 0,
     }
