@@ -28,6 +28,7 @@ use crate::frame_materializer::{
     GlobalFinalizationAttempt, GlobalParentExecutor, TentativeFrameResult,
 };
 use crate::frame_validator::GlobalFrameVerifier;
+use crate::legacy_publications::{LegacyFrame, LegacyPublications};
 
 /// Gossip is skipped for a finalized frame whose encoding exceeds this. The
 /// p2p `MAX_MESSAGE_SIZE` is 16 MiB; stay under it for framing overhead.
@@ -194,6 +195,8 @@ struct State {
     episode: Option<Episode>,
     /// Inputs that failed authentication, by height and VDF output.
     rejected: BTreeSet<(u64, Vec<u8>)>,
+    /// The run of frames published through the legacy materializer.
+    legacy: LegacyPublications,
 }
 
 /// Which GLOBAL frame's application frames an archive is ingesting, for the
@@ -501,7 +504,13 @@ impl GlobalFinalizationPipeline {
 
     /// Forget every height at or below the executed cursor.
     pub fn prune_through(&self, cursor: u64) {
+        self.prune_through_at(cursor, Instant::now());
+    }
+
+    /// [`Self::prune_through`] at `now`.
+    pub(crate) fn prune_through_at(&self, cursor: u64, now: Instant) {
         let mut state = self.lock();
+        state.legacy.passed(cursor, now);
         state.queued.retain(|number, _| *number > cursor);
         state.rejected.retain(|(number, _)| *number > cursor);
         let passed = state.episode.take_if(|episode| episode.frame <= cursor);
@@ -717,19 +726,27 @@ impl GlobalFinalizationPipeline {
     fn legacy(&self, next: u64, frame: &GlobalFrame, reason: &str) -> FinalizationStep {
         let step = self.write_canonical(next, frame);
         if matches!(step, FinalizationStep::Legacy) {
-            let (attempts, waited_ms) = match &self.lock().episode {
-                Some(episode) if episode.frame == next => (episode.attempts, episode.waited_ms()),
-                _ => (0, 0),
-            };
-            tracing::warn!(
-                frame = next,
-                attempts,
-                waited_ms,
-                reason,
-                "publishing finalized GLOBAL frame through the legacy materializer"
-            );
+            self.note_legacy(next, reason, Instant::now());
         }
         step
+    }
+
+    /// Log that `next` goes through the legacy materializer at `now`, bounded
+    /// by [`LegacyPublications`]: below a canonical clock written ahead by
+    /// sync every frame does.
+    pub(crate) fn note_legacy(&self, next: u64, reason: &str, now: Instant) {
+        let mut state = self.lock();
+        let (attempts, waited_ms) = match &state.episode {
+            Some(episode) if episode.frame == next => (episode.attempts, episode.waited_ms()),
+            _ => (0, 0),
+        };
+        let legacy = LegacyFrame {
+            frame: next,
+            attempts,
+            waited_ms,
+            reason,
+        };
+        state.legacy.note(legacy, now);
     }
 
     /// [`Self::legacy`] for a frame not attempted while execution catches up:

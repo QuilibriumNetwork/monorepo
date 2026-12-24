@@ -79,6 +79,9 @@ pub struct TentativeFrameResult {
     pub seat_parts: Vec<quil_types::execution::SeatPartChange>,
     pub checkpoint: GlobalExecutionCheckpoint,
     pub prover_ops: crate::prover_op_tally::ProverOpTally,
+    /// A publication's storage epoch proofs by outcome, logged once its batch
+    /// commits.
+    pub(crate) proof_outcomes: Option<crate::proof_outcome_tally::ProofOutcomeTally>,
     /// A publication's execution, recorded once its batch commits.
     pub(crate) execution: Option<crate::execution_summary::PendingExecution>,
 }
@@ -298,6 +301,7 @@ impl MaterializerBranch {
             seat_parts: result.seat_parts,
             checkpoint,
             prover_ops: result.prover_ops,
+            proof_outcomes: result.proof_outcomes,
             execution: result.execution,
         })
     }

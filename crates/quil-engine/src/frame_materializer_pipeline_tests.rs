@@ -306,6 +306,104 @@ fn a_canonical_clock_written_ahead_by_sync_uses_the_legacy_order() {
     assert_eq!(rig.source.last_materialized_frame(), 0);
 }
 
+/// An archive filling holes below a canonical clock that sync wrote ahead
+/// publishes every one through the legacy materializer: only the first warns.
+#[test]
+fn many_frames_below_a_canonical_clock_ahead_warn_once() {
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rig = Rig::new();
+    let at = |number: u64| {
+        let mut frame = certified_deploy(&rig);
+        frame.header.as_mut().unwrap().frame_number = number;
+        frame
+    };
+    save(rig.clock.as_ref(), &at(1000));
+    let (pipeline, _) = pipeline(&rig, vec![], 8);
+    for number in 1..=20 {
+        pipeline.prune_through(number - 1);
+        assert!(pipeline.offer(at(number)));
+        assert!(matches!(pipeline.step(number), FinalizationStep::Legacy));
+    }
+    let warned = logs.lines_with("through the legacy materializer");
+    assert_eq!(warned.len(), 1, "legacy_frame_spew: {warned:?}");
+    assert!(
+        warned[0].contains(" WARN ")
+            && warned[0].contains("frame=1 ")
+            && warned[0].contains("canonical clock is ahead of execution"),
+        "{}",
+        warned[0]
+    );
+}
+
+/// A run of legacy publications warns at its start, gives one summary once
+/// an interval has passed, and one end once execution is well past the last.
+#[test]
+fn a_run_of_legacy_publications_logs_a_start_a_summary_and_an_end() {
+    use crate::legacy_publications::{RUN_GAP, SUMMARY_INTERVAL};
+    use crate::outage::test_logs::CapturedLogs;
+    const START: &str = "through the legacy materializer";
+    const SUMMARY: &str = "still go through the legacy path";
+    const END: &str = "no longer go through the legacy path";
+    const AHEAD: &str = "canonical clock is ahead of execution";
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rig = Rig::new();
+    let (pipeline, _) = pipeline(&rig, vec![], 8);
+    let t0 = std::time::Instant::now();
+    for number in 1..=20 {
+        pipeline.prune_through_at(number - 1, t0);
+        pipeline.note_legacy(number, AHEAD, t0);
+    }
+    // The last one written again before it executed is no new frame.
+    pipeline.note_legacy(20, AHEAD, t0);
+    assert_eq!(logs.lines_with(START).len(), 1, "legacy_frame_spew");
+    assert!(logs.lines_with(SUMMARY).is_empty(), "legacy_summary_early");
+
+    // The interval passes; later frames fall inside the next one. Canonical
+    // records between the holes do not end the run.
+    let due = t0 + SUMMARY_INTERVAL;
+    for number in 21..=60 {
+        pipeline.prune_through_at(number - 1, due);
+        if number % 2 == 0 {
+            pipeline.note_legacy(number, AHEAD, due);
+        }
+    }
+    let summary = logs.lines_with(SUMMARY);
+    assert_eq!(summary.len(), 1, "legacy_summary: {summary:?}");
+    assert!(
+        summary[0].contains(" WARN ")
+            && summary[0].contains("frames=19 ")
+            && summary[0].contains("first_frame=2 ")
+            && summary[0].contains("last_frame=20 ")
+            && summary[0].contains(AHEAD),
+        "{}",
+        summary[0]
+    );
+
+    pipeline.prune_through_at(60 + RUN_GAP - 1, due);
+    assert!(logs.lines_with(END).is_empty(), "legacy_end_early");
+    for cursor in 60 + RUN_GAP..100 {
+        pipeline.prune_through_at(cursor, due);
+    }
+    let ended = logs.lines_with(END);
+    assert_eq!(ended.len(), 1, "legacy_end: {ended:?}");
+    assert!(
+        ended[0].contains("frames=40 ")
+            && ended[0].contains("first_frame=1 ")
+            && ended[0].contains("last_frame=60 "),
+        "{}",
+        ended[0]
+    );
+    assert_eq!(logs.lines_with(START).len(), 1);
+    assert_eq!(logs.lines_with(SUMMARY).len(), 1);
+
+    // A later run starts anew.
+    pipeline.note_legacy(200, AHEAD, due);
+    assert_eq!(logs.lines_with(START).len(), 2, "legacy_restart");
+}
+
 /// A store that refuses writes fails the canonical clock write at every
 /// retry (an archive peer logged it two or three times a second for
 /// hours): the failures warn once, not once per retry.

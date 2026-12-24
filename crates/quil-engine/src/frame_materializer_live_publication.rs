@@ -141,6 +141,9 @@ impl FrameMaterializer {
         let mut result = result?;
         if let Some(published) = &mut result {
             published.prover_ops.log(number);
+            if let Some(tally) = &published.proof_outcomes {
+                tally.log(number);
+            }
             // Committed: an attempt that failed before here counted only
             // as abandoned.
             if let Some(execution) = published.execution.take() {
