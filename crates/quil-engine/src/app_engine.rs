@@ -37531,6 +37531,10 @@ mod anchor_wait_repro_tests;
 mod anchor_wait_tests;
 
 #[cfg(test)]
+#[path = "app_engine_tip_restart_tests.rs"]
+mod tip_restart_tests;
+
+#[cfg(test)]
 #[path = "app_engine_moved_delivery_tests.rs"]
 mod moved_delivery_tests;
 

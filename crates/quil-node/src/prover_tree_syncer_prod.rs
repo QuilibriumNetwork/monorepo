@@ -2772,6 +2772,94 @@ mod archive_routing_tests {
         silent.abort();
     }
 
+    /// An archive's peer listener serving `source`'s trees.
+    async fn archive_of(source: Arc<quil_hypergraph::HypergraphCrdt>) -> String {
+        use quil_types::proto::global::{global_service_server::GlobalServiceServer, GlobalFrame};
+        struct NoFrames;
+        impl quil_rpc::FrameLookup for NoFrames {
+            fn get_latest_frame(&self) -> std::result::Result<GlobalFrame, String> {
+                Err("no frames".into())
+            }
+            fn get_frame(&self, _: u64) -> std::result::Result<GlobalFrame, String> {
+                Err("no frames".into())
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let key = quil_p2p::generate_falcon_signing_key();
+        let incoming = futures::stream::unfold((listener, key), |(listener, key)| async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let stream = quil_rpc::pqnoise_channel::pq_server_handshake(tcp, &key).await;
+            Some((stream, (listener, key)))
+        });
+        let service = quil_rpc::GlobalRpcServer::new(Arc::new(NoFrames))
+            .with_forest_server(Arc::new(crate::master_node::grpc::CrdtForestServer(source)));
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(GlobalServiceServer::new(service))
+                .serve_with_incoming(incoming),
+        );
+        addr
+    }
+
+    /// A download from an archive ends the listing of an interrupted one of
+    /// a phase the frame names empty, for which it downloads nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_download_ends_an_interrupted_one_of_an_empty_phase() {
+        use quil_types::store::HypergraphStore as _;
+        let app = [6u8; 32];
+        let tree = || {
+            let db = quil_store::RocksDb::open_in_memory().unwrap();
+            let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+            let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+                store.clone(),
+                Arc::new(quil_types::crypto::NoopInclusionProver),
+            ));
+            crdt.set_forest(quil_forest::Forest::with_namespace(
+                db.inner(),
+                quil_store::FOREST_NAMESPACE,
+            ));
+            crdt.set_unified_tree(true);
+            (db, store, crdt)
+        };
+        let (_source_db, _, source) = tree();
+        let at = quil_hypergraph::Location {
+            app_address: app,
+            data_address: [1; 32],
+        };
+        source.add_vertex(&at, b"one").unwrap();
+        source.commit(1).unwrap();
+        let roots = source.capture_committed_shard(&app).unwrap().roots;
+        let roots = roots.map(|root| root.to_vec()).to_vec();
+
+        let (_db, hg_store, crdt) = tree();
+        // One hyperedge adds download of half the application, interrupted.
+        let mut listed = b"quil/forest-sync/incomplete/v1/".to_vec();
+        listed.extend_from_slice(&32u16.to_be_bytes());
+        listed.extend_from_slice(&app);
+        let txn = hg_store.new_transaction(false).unwrap();
+        txn.set(&listed, &[2, 0, 1, 0x80]).unwrap();
+        txn.commit().unwrap();
+        assert!(crdt.sync_incomplete(&app, &[]).unwrap());
+        let syncer = ProdProverTreeSyncer {
+            master_stream_addr: archive_of(source).await,
+            hg_store,
+            crdt: crdt.clone(),
+            falcon_signing_key: quil_p2p::generate_falcon_signing_key(),
+            archive_pool: None,
+            discover_archives_from_master: false,
+        };
+        assert!(syncer.sync_shard_tree(&app, &roots).await.unwrap());
+        assert_eq!(
+            crdt.get_vertex_data_checked(&at).unwrap(),
+            Some(b"one".to_vec())
+        );
+        assert!(
+            !crdt.sync_incomplete(&app, &[]).unwrap(),
+            "a_download_ends_the_listing_of_an_empty_phase"
+        );
+    }
+
     /// A failed GLOBAL prover-tree sync passes its archive over, as a failed
     /// shard read does, so the next attempt asks another archive.
     #[tokio::test]

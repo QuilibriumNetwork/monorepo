@@ -364,7 +364,7 @@ async fn a_wait_summary_warns_only_once_a_frame_waited_a_minute_or_was_dropped()
 }
 
 /// Puts back the committee-handoff policy a test installed.
-struct RestorePolicy(Option<quil_types::consensus::CommitteeHandoffPolicy>);
+pub(super) struct RestorePolicy(Option<quil_types::consensus::CommitteeHandoffPolicy>);
 
 impl Drop for RestorePolicy {
     fn drop(&mut self) {
@@ -372,7 +372,9 @@ impl Drop for RestorePolicy {
     }
 }
 
-fn install_policy(legacy_history: quil_types::consensus::LegacyHistory) -> RestorePolicy {
+pub(super) fn install_policy(
+    legacy_history: quil_types::consensus::LegacyHistory,
+) -> RestorePolicy {
     let restore = RestorePolicy(quil_types::consensus::committee_handoff_policy());
     quil_types::consensus::set_committee_handoff_policy(Some(
         quil_types::consensus::CommitteeHandoffPolicy {
@@ -451,7 +453,7 @@ fn engine_on(
 
 /// An engine on the past-fence fixture's stores over shard `shard`
 /// ([`engine_on`]).
-fn fence_engine(
+pub(super) fn fence_engine(
     past: &crate::app_handoff::successor_tests::PastFence,
     shard: Arc<quil_hypergraph::HypergraphCrdt>,
     buffered: u64,
