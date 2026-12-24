@@ -1594,6 +1594,40 @@ impl Forest {
         }
     }
 
+    /// The id of every shard a phase tree was committed for, from the trees'
+    /// head markers: one key read per shard and phase, no tree node. It also
+    /// lists the synthetic ids of the Level-1 global buckets, which are
+    /// shorter than an application's 32-byte address.
+    pub fn committed_shard_ids(&self) -> Result<std::collections::BTreeSet<Vec<u8>>> {
+        const SHARD_LEVEL: u8 = 3;
+        // After the level byte: the id's length, its phase, the shard id.
+        let shard_id = |tree: &[u8]| tree.get(2..).map(<[u8]>::to_vec);
+        let mut ids = std::collections::BTreeSet::new();
+        match &self.backend {
+            Backend::Rocks { db, namespace } => {
+                let mut lower = namespace.clone();
+                lower.extend_from_slice(&[0xFE, SHARD_LEVEL]);
+                let mut upper = namespace.clone();
+                upper.extend_from_slice(&[0xFE, SHARD_LEVEL + 1]);
+                let mut heads = db.iterator(&lower, &upper, rocksdb::ReadOptions::default())?;
+                heads.seek(&lower)?;
+                while heads.valid() {
+                    ids.extend(heads.key().and_then(|key| shard_id(&key[lower.len()..])));
+                    heads.next()?;
+                }
+            }
+            Backend::Mem(stores) => {
+                let stores = stores.lock().unwrap();
+                ids.extend(
+                    stores
+                        .keys()
+                        .filter_map(|prefix| shard_id(prefix.strip_prefix(&[SHARD_LEVEL])?)),
+                );
+            }
+        }
+        Ok(ids)
+    }
+
     // ---- Level 1: global bucket head-version tracking --------------------
 
     /// Synthetic shard id under which a Level-1 global bucket tree's head

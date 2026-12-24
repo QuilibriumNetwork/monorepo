@@ -340,14 +340,6 @@ const UNIFIED_PHASES: [(&str, &str, quil_forest::Phase); 4] = [
 /// means NO durable materialized state — `RocksDb::open`'s schema marker and any
 /// Simplex liveness/consensus metadata written before the first app write don't
 /// count.
-/// Mark a worker CRDT's persisted size buckets as its initialized size
-/// accounting, without a forest scan. A worker's buckets are local: its frames
-/// commit only their phase roots, so nothing members agree on reads them. But
-/// an uninitialized CRDT refuses every execution fork ("execution capture
-/// requires initialized size accounting"), so the private-parent executor
-/// never ran on a worker: a selected parent that was notarized but not
-/// finalized then made every member abstain, and the shard wedged. The master
-/// warms its own CRDT at boot with its committed apps.
 /// The gossip topics a registered shard engine subscribes.
 pub(super) fn shard_topics(filter: &[u8]) -> [Vec<u8>; 4] {
     [
@@ -377,14 +369,24 @@ fn releasable_shard_topics<'a>(
         .collect()
 }
 
+/// Mark a worker CRDT's persisted size buckets as its initialized size
+/// accounting; only a store without a readable record is counted from its
+/// tree. A worker's buckets are local: its frames
+/// commit only their phase roots, so nothing members agree on reads them. But
+/// an uninitialized CRDT refuses every execution fork ("execution capture
+/// requires initialized size accounting"), so the private-parent executor
+/// never ran on a worker: a selected parent that was notarized but not
+/// finalized then made every member abstain, and the shard wedged. The master
+/// warms its own CRDT at boot with its committed apps.
+/// An error leaves the stored sizes as they were.
 pub(crate) fn initialize_worker_size_accounting(
     crdt: &quil_hypergraph::HypergraphCrdt,
     label: &str,
-) {
-    if let Err(error) = crdt.warm_sizes(&[]) {
-        tracing::warn!(store = label, %error,
-            "worker size accounting not initialized; selected parents cannot be executed privately");
-    }
+) -> quil_types::error::Result<()> {
+    crdt.warm_sizes(&[]).inspect_err(|error| {
+        tracing::error!(store = label, %error,
+            "worker application sizes not loaded; its stored sizes are unchanged and it cannot execute selected parents privately. Check the disk, its free space and earlier store errors, then restart the worker");
+    })
 }
 
 pub(crate) fn build_thread_worker_hypergraph(
@@ -425,7 +427,9 @@ pub(crate) fn build_thread_worker_hypergraph(
             "Phase-3 JMT forest installed on thread-worker CRDT — state commitments are persistent"
         );
     }
-    initialize_worker_size_accounting(&crdt, &db.inner().path().display().to_string());
+    // A failure is logged and the worker runs without private execution: a
+    // builder that failed would hand the worker the master's stores instead.
+    let _ = initialize_worker_size_accounting(&crdt, &db.inner().path().display().to_string());
     // A worker store serves no history.
     if let (true, Some(policy)) = (
         crdt.forest_is_persistent(),
