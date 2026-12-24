@@ -19,7 +19,7 @@
 //! travel out-of-band via [`FrameSink`]; simplex only gossips digests + certs.
 //! A shared [`BlockStore`] maps digest → frame bytes across the three adapters.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use commonware_actor::Feedback;
@@ -160,6 +160,15 @@ impl WeakBlockStore {
         self.inner.upgrade().map(|inner| BlockStore { inner })
     }
 }
+
+/// How often a vote looks for its proposal's body, and how many times.
+const BODY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+const BODY_POLLS: u32 = 60;
+/// How long a vote waits for its proposal's body before it is refused.
+pub const BODY_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(BODY_POLL.as_millis() as u64 * BODY_POLLS as u64);
+/// Digests [`BlockStore::first_arrival`] remembers votes gave up on.
+const MAX_UNDELIVERED: usize = 64;
 
 /// How long a [`BlockStore`] keeps blocks, and how many it holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +421,9 @@ struct Blocks {
     next_seq: u64,
     /// Names the next body stored ([`Origin::body`]).
     next_body: u64,
+    /// The latest digests a vote gave up on without a body, oldest first
+    /// ([`BlockStore::first_arrival`]); at most [`MAX_UNDELIVERED`].
+    undelivered: VecDeque<Digest>,
     evicted: Evicted,
     trimmed: Trimmed,
     pressure: Pressure,
@@ -610,6 +622,7 @@ impl Blocks {
             hold: None,
             next_seq: 0,
             next_body: 0,
+            undelivered: VecDeque::new(),
             evicted: Evicted::default(),
             trimmed: Trimmed::default(),
             pressure: Pressure::default(),
@@ -1286,6 +1299,31 @@ impl BlockStore {
         }
     }
 
+    /// A vote for `digest` ended without a body to check.
+    fn note_undelivered(&self, digest: Digest) {
+        let mut inner = self.inner.lock();
+        if !inner.undelivered.contains(&digest) {
+            if inner.undelivered.len() == MAX_UNDELIVERED {
+                inner.undelivered.pop_front();
+            }
+            inner.undelivered.push_back(digest);
+        }
+    }
+
+    /// Whether the body about to be stored under `digest` comes after a vote
+    /// gave up on it; `None` when a body is held already. Reported once.
+    pub fn first_arrival(&self, digest: &Digest) -> Option<bool> {
+        let mut inner = self.inner.lock();
+        if inner.map.contains_key(digest) {
+            return None;
+        }
+        let gave_up = inner.undelivered.iter().position(|missed| missed == digest);
+        if let Some(index) = gave_up {
+            inner.undelivered.remove(index);
+        }
+        Some(gave_up.is_some())
+    }
+
     /// Every body held under `digest`: the first that arrived (or the one
     /// sealed), then the alternates in arrival order.
     pub fn candidates(&self, digest: &Digest) -> Vec<Vec<u8>> {
@@ -1944,7 +1982,7 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
             // bounded number of times before giving up, so an ordinary delivery
             // reorder nullifies a view only when the block is genuinely missing
             // (which the resolver/catch-up then backfills).
-            // Up to ~6s: the block travels over :8340 out-of-band and, under CPU
+            // Up to [`BODY_WAIT`]: the block travels over :8340 out-of-band and, under CPU
             // load (co-located localnet, mTLS handshake + decode), can lag the
             // vote-request by seconds. Bounded well under `leader_timeout` (30s).
             //
@@ -1969,14 +2007,17 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
                             checked.push(body);
                             (Some(bytes), from_leader)
                         }
-                        None if waited < 60 && !tx.is_closed() => {
-                            ctx.sleep(std::time::Duration::from_millis(100)).await;
+                        None if waited < BODY_POLLS && !tx.is_closed() => {
+                            ctx.sleep(BODY_POLL).await;
                             waited += 1;
                             continue;
                         }
                         // No body arrived: the proposer judges the proposal
                         // without one, as before.
-                        None if checked.is_empty() => (None, false),
+                        None if checked.is_empty() => {
+                            store.note_undelivered(payload);
+                            (None, false)
+                        }
                         None => break,
                     };
                 ok = loop {

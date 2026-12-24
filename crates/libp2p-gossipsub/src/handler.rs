@@ -56,6 +56,8 @@ pub enum HandlerEvent {
         /// Any invalid messages that were received in the RPC, along with the associated
         /// validation error.
         invalid_messages: Vec<(RawMessage, ValidationError)>,
+        /// QUILIBRIUM: when the RPC's last byte was read off its connection.
+        received: Instant,
     },
     /// An inbound or outbound substream has been established with the peer and this informs over
     /// which protocol. This message only occurs once per connection.

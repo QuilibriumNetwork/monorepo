@@ -146,6 +146,8 @@ pub enum Event {
         message_id: MessageId,
         /// The decompressed message itself.
         message: Message,
+        /// QUILIBRIUM: when the RPC that carried it was read off its connection.
+        received: Option<Instant>,
     },
     /// A remote subscribed to a topic.
     Subscribed {
@@ -365,6 +367,9 @@ pub struct Behaviour<D = IdentityTransform, F = AllowAllSubscriptionFilter> {
     /// Tracks recently sent `IWANT` messages and checks if peers respond to them.
     gossip_promises: GossipPromises,
 
+    /// QUILIBRIUM: when the RPC being handled was read off its connection.
+    rpc_received: Option<Instant>,
+
     /// QUILIBRIUM: inbound RPCs dropped before decoding.
     rejected_rpcs: RejectedRpcStats,
 
@@ -583,6 +588,7 @@ where
             failed_messages: Default::default(),
             slow_since: HashMap::new(),
             gossip_promises: Default::default(),
+            rpc_received: None,
             rejected_rpcs: RejectedRpcStats::default(),
             unsent_rpcs: UnsentRpcStats::default(),
             legacy_id_answers: HashMap::new(),
@@ -2275,6 +2281,7 @@ where
                 propagation_source: *propagation_source,
                 message_id: msg_id.clone(),
                 message,
+                received: self.rpc_received,
             }));
 
         if let Some(raw_message) = forward {
@@ -3984,7 +3991,9 @@ where
             HandlerEvent::Message {
                 rpc,
                 invalid_messages,
+                received,
             } => {
+                self.rpc_received = Some(received);
                 // Handle the gossipsub RPC
 
                 // Handle subscriptions

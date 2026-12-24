@@ -40,6 +40,9 @@ pub struct ReceivedMessage {
     /// ([`ReceivedMessage::taken`]); dropped, it answers "not taken" and the
     /// sender gossips it instead.
     pub ack: Option<crate::direct::DirectAck>,
+    /// When its last byte was read off its connection. `None` when it did
+    /// not come from the network.
+    pub received: Option<std::time::Instant>,
 }
 
 impl ReceivedMessage {
@@ -1593,6 +1596,7 @@ impl P2PNode {
                                                     via: peer.to_bytes(),
                                                     direct: true,
                                                     ack: Some(ack),
+                                                    received: request.received,
                                                 }).is_ok();
                                             let counter = if accepted { &direct_stats.received } else { &direct_stats.received_refused };
                                             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1644,7 +1648,7 @@ impl P2PNode {
                                 }
                                 NodeBehaviourEvent::Blossomsub(bss_event) => match bss_event {
                                     BlossomSubEvent::Message {
-                                        propagation_source, message, ..
+                                        propagation_source, message, received, ..
                                     } => {
                                         // Moved, not copied: the event owns the message.
                                         let result = msg_tx.try_send(ReceivedMessage {
@@ -1654,6 +1658,7 @@ impl P2PNode {
                                             via: propagation_source.to_bytes(),
                                             direct: false,
                                             ack: None,
+                                            received,
                                         });
                                         direct_stats.note_gossip_receive(&result);
                                     }
@@ -1771,7 +1776,7 @@ impl P2PNode {
                                     None => {
                                         let id = swarm.behaviour_mut().direct.send_request(
                                             &peer,
-                                            crate::direct::DirectRequest { bitmask: bitmask.clone(), data },
+                                            crate::direct::DirectRequest { bitmask: bitmask.clone(), data, received: None },
                                         );
                                         direct_pending.insert(id, (bitmask, needs_taken, std::time::Instant::now(), ack));
                                     }

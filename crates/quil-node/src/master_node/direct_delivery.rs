@@ -1752,6 +1752,7 @@ mod tests {
             _: u64,
             _: Vec<u8>,
             _: Vec<u8>,
+            _: Option<std::time::Instant>,
         ) -> quil_engine::remote_worker::RemoteDelivery {
             quil_engine::remote_worker::RemoteDelivery::answered(&self.0)
         }
@@ -1769,6 +1770,7 @@ mod tests {
             0,
             b"vote".to_vec(),
             vec![5; 897],
+            None,
             Some(ack),
         )
         .await;

@@ -1161,6 +1161,7 @@ impl AppShardHarness {
                                             channel: CW_APP_BLOCK_CHANNEL,
                                             from: from.clone(),
                                             data: data.clone(),
+                                            received: None,
                                         },
                                     );
                                 }
@@ -1193,6 +1194,7 @@ impl AppShardHarness {
                                     channel: *channel,
                                     from: my_pubkey.clone(),
                                     data: bytes.clone(),
+                                    received: None,
                                 });
                             }
                         }

@@ -1893,6 +1893,7 @@ pub(crate) fn gap_fetched_frame_message(
         via: Vec::new(),
         direct: false,
         ack: None,
+        received: None,
     }
 }
 
@@ -2114,6 +2115,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                     );
                     let data = cw_bytes.to_vec();
                     let topic = received.bitmask.clone();
+                    let received_at = received.received;
                     let mut ack = received.ack.take();
                     // Bounded like the other tasks remote input spawns: a
                     // stalled worker would otherwise hold one per message.
@@ -2128,7 +2130,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                         use quil_engine::remote_worker::RemoteDelivery;
                         let _place = place;
                         let delivery = super::shard_cw_lane::forward_to_worker(
-                            remote.as_ref(), &filter, channel, data, from_key, ack,
+                            remote.as_ref(), &filter, channel, data, from_key, received_at, ack,
                         )
                         .await;
                         if delivery == RemoteDelivery::Unsupported {
@@ -5699,6 +5701,7 @@ mod tests {
                 via: via.to_vec(),
                 direct: false,
                 ack: None,
+                received: None,
             };
             let data = std::mem::take(&mut received.data);
             assert!(unrouted_shard_message(
@@ -5761,6 +5764,7 @@ mod tests {
                 via: b"relay".to_vec(),
                 direct: false,
                 ack: None,
+                received: None,
             };
             assert!(unrouted_shard_message(
                 &topic,

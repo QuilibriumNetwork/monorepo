@@ -349,6 +349,44 @@ fn one_member_cannot_crowd_out_the_leaders_body() {
     });
 }
 
+/// A vote that ends without its proposal's body marks it: the body that
+/// comes later is told to be late, once; one no vote waited for is not, and a
+/// held one has arrived already.
+#[test]
+fn a_body_after_a_vote_gave_up_on_it_is_told_late_once() {
+    use commonware_consensus::{simplex::types::Context, Automaton as _};
+    let leader = FalconPrivateKey::random(commonware_utils::test_rng()).public_key();
+    deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
+        let store = BlockStore::new();
+        let payload = Sha256Digest([11; 32]);
+        let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+            context.child("automaton"),
+            Arc::new(LeaderOnlyVerifier),
+            store.clone(),
+        );
+        let pending = automaton
+            .verify(
+                Context {
+                    round: Round::new(Epoch::new(1), View::new(5)),
+                    leader,
+                    parent: (View::new(4), Sha256Digest([1; 32])),
+                },
+                payload,
+            )
+            .await;
+        assert_eq!(pending.await.ok(), Some(false));
+        assert_eq!(store.first_arrival(&Sha256Digest([12; 32])), Some(false));
+        assert_eq!(
+            store.first_arrival(&payload),
+            Some(true),
+            "a vote gave up on this body"
+        );
+        assert_eq!(store.first_arrival(&payload), Some(false));
+        store.put(payload, b"leader body".to_vec());
+        assert_eq!(store.first_arrival(&payload), None);
+    });
+}
+
 /// Builds at once when asked, but paces itself first.
 struct PacingProposer {
     calls: std::sync::atomic::AtomicU32,

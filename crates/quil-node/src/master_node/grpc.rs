@@ -2265,6 +2265,7 @@ async fn publish_shard_submission<H>(
         via: Vec::new(),
         direct: false,
         ack: None,
+        received: None,
     }) {
         Ok(()) if no_peer => {
             if let Some((attempts, ongoing_secs)) = submission_undelivered_report(domain) {
@@ -8734,6 +8735,7 @@ mod submit_sender_tests {
             via: PeerId::random().to_bytes(),
             direct: false,
             ack: None,
+            received: None,
         }
     }
 
@@ -9874,6 +9876,7 @@ mod shard_submission_tests {
                 via: Vec::new(),
                 direct: false,
                 ack: None,
+                received: None,
             })
             .unwrap();
         let server = node_rpc(node.p2p.clone(), loopback, engines_of(&[app]));
