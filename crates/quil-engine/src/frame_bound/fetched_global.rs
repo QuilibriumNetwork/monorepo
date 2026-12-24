@@ -186,8 +186,15 @@ pub fn decoded_global_frame(frame: &GlobalFrame) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consensus_wire::{
+        decode_global_frame, decode_message_bundle_at, encode_global_frame,
+        proto_message_bundle_to_canonical_bytes_at,
+    };
+    use crate::frame_materializer::MAX_GLOBAL_FRAME_BYTES;
+    use quil_types::proto::application::{TraversalProof, TraversalSubProof};
+    use quil_types::proto::compute::{CodeExecute, ExecuteOperation};
     use quil_types::proto::global::message_request::Request;
-    use quil_types::proto::global::{GlobalFrameHeader, MessageBundle, MessageRequest};
+    use quil_types::proto::global::{GlobalFrameHeader, MessageBundle, MessageRequest, ProverKick};
     use quil_types::proto::keys::{Bls48581AggregateSignature, Bls48581g2PublicKey};
 
     /// The largest header a release writes, with a certificate of
@@ -248,6 +255,136 @@ mod tests {
             Ok(MAX_GLOBAL_FRAME_ITEMS),
             "GLOBAL-FETCH-HONEST: the largest genuine frame was refused"
         );
+    }
+
+    /// The bytes `bundle` takes in a proposal, its length included, and what
+    /// members decode it to.
+    fn voted(bundle: &MessageBundle) -> (usize, MessageBundle) {
+        let canonical = |bundle: &MessageBundle| {
+            proto_message_bundle_to_canonical_bytes_at(bundle, Some(9)).unwrap()
+        };
+        let bytes = canonical(bundle);
+        let decoded = decode_message_bundle_at(&bytes, Some(9)).unwrap();
+        assert_eq!(canonical(&decoded), bytes, "members recompute the body");
+        (bytes.len() + 4, decoded)
+    }
+
+    /// The largest header a release's leader proposes: unsigned.
+    fn proposed() -> GlobalFrameHeader {
+        GlobalFrameHeader {
+            public_key_signature_bls48581: None,
+            ..header(0, 0)
+        }
+    }
+
+    /// The protobuf encoding of a frame of `header` carrying each bundle as
+    /// often as named, as members decode it from a proposal, checked to be
+    /// within what members and materializers hold a frame to.
+    fn votable(header: GlobalFrameHeader, parts: &[(MessageBundle, usize)]) -> Vec<u8> {
+        let mut frame = GlobalFrame {
+            header: Some(header),
+            requests: Vec::new(),
+        };
+        let proposal = encode_global_frame(&frame).unwrap();
+        frame = decode_global_frame(&proposal).unwrap();
+        let mut canonical = proposal.len();
+        let mut data = prost::Message::encode_to_vec(&frame);
+        frame.header = None;
+        for (bundle, count) in parts {
+            let (bytes, decoded) = voted(bundle);
+            canonical += bytes * count;
+            frame.requests = vec![decoded];
+            data.extend(prost::Message::encode_to_vec(&frame).repeat(*count));
+        }
+        for bytes in [canonical, data.len()] {
+            assert!(bytes <= MAX_GLOBAL_FRAME_BYTES, "{bytes} bytes");
+        }
+        data
+    }
+
+    fn bundle(request: Option<Request>) -> MessageBundle {
+        MessageBundle {
+            requests: vec![MessageRequest {
+                request,
+                timestamp: 0,
+            }],
+            timestamp: 5,
+        }
+    }
+
+    /// Members check a proposal's size and items, not what it takes decoded,
+    /// so whatever frame passes them can finalize and must be admitted from a
+    /// fetch: one of empty operations, and one of kicks whose traversal
+    /// proofs are empty sub-proofs, one past a doubling of their `Vec`.
+    #[test]
+    fn a_frame_members_can_finalize_is_admitted_whatever_it_takes_decoded() {
+        const ROOM: usize = MAX_GLOBAL_FRAME_BYTES - (64 << 10);
+        let execute = |operations: usize| {
+            bundle(Some(Request::CodeExecute(CodeExecute {
+                domain: vec![1; 32],
+                rendezvous: vec![2; 32],
+                execute_operations: vec![
+                    ExecuteOperation {
+                        dependencies: vec![Vec::new()],
+                        ..Default::default()
+                    };
+                    operations
+                ],
+                ..Default::default()
+            })))
+        };
+        let empties = MAX_GLOBAL_FRAME_ITEMS / 2 - 1;
+        let room = ROOM - empties * voted(&bundle(None)).0;
+        let each = voted(&execute(2)).0 - voted(&execute(1)).0;
+        let operations = (room - voted(&execute(0)).0) / each;
+        let kick = bundle(Some(Request::Kick(ProverKick {
+            traversal_proof: Some(TraversalProof {
+                sub_proofs: vec![TraversalSubProof::default(); 1025],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })));
+        let kicks = ROOM / voted(&kick).0;
+        for (name, parts) in [
+            ("kicks", vec![(kick, kicks)]),
+            (
+                "operations",
+                vec![(bundle(None), empties), (execute(operations), 1)],
+            ),
+        ] {
+            let data = votable(proposed(), &parts);
+            let counted = GLOBAL_FRAME_COST.bytes(&data, u64::MAX).unwrap();
+            eprintln!(
+                "MEASURE votable GLOBAL frame of {name}: {} bytes encoded, {counted} counted \
+                 decoded",
+                data.len()
+            );
+            assert!(
+                check_fetched_global_frame(&data).is_ok(),
+                "GLOBAL-FETCH-VOTED: a frame of {name} members can finalize was refused, \
+                 {counted} bytes decoded"
+            );
+        }
+    }
+
+    /// Nor do members check how many commitments a header carries, or the
+    /// signer key of a proposal without a signature, which a frame finalized
+    /// through its descendant keeps: the leader chooses both.
+    #[test]
+    fn a_header_members_can_finalize_is_admitted_whatever_it_carries() {
+        let commitments = GlobalFrameHeader {
+            global_commitments: vec![Vec::new(); 4_000_000],
+            ..proposed()
+        };
+        for (name, header) in [
+            ("4,000,000 empty commitments", commitments),
+            ("a signer key of 15 MiB", header(0, 15 << 20)),
+        ] {
+            assert!(
+                check_fetched_global_frame(&votable(header, &[])).is_ok(),
+                "GLOBAL-FETCH-HEADER: a header of {name} members can finalize was refused"
+            );
+        }
     }
 
     /// One item past the bound, a header padded in any field beside its

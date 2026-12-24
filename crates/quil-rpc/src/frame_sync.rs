@@ -2659,6 +2659,8 @@ mod forward_fill_tests {
         frames: Arc<std::sync::Mutex<BTreeMap<u64, GlobalFrame>>>,
         requests: Arc<std::sync::Mutex<Vec<u64>>>,
         block_at: Option<u64>,
+        /// Answer this frame with this error.
+        fail_at: Option<(u64, fn() -> ArchiveClientError)>,
         /// Each head request's `newer_than`, and whether the head went whole.
         head_answers: Arc<std::sync::Mutex<Vec<(u64, bool)>>>,
         /// Answer every head request whole, as a server predating
@@ -2679,6 +2681,7 @@ mod forward_fill_tests {
                 frames: Arc::new(std::sync::Mutex::new(frames)),
                 requests: Arc::new(std::sync::Mutex::new(Vec::new())),
                 block_at: None,
+                fail_at: None,
                 head_answers: Arc::new(std::sync::Mutex::new(Vec::new())),
                 legacy: false,
                 on_fetch: None,
@@ -2703,6 +2706,9 @@ mod forward_fill_tests {
             }
             if self.block_at == Some(frame_number) {
                 std::future::pending::<()>().await;
+            }
+            if let Some((_, error)) = self.fail_at.filter(|(at, _)| *at == frame_number) {
+                return Err(error());
             }
             let frames = self.frames.lock().unwrap();
             let found = if frame_number == 0 {
@@ -2947,6 +2953,18 @@ mod forward_fill_tests {
         gossip: Option<Arc<GossipFreshness>>,
         far_behind_jump: Option<FarBehindJump>,
     ) -> Rig {
+        let archives = ["fake-archive:8340"];
+        spawn_poller_over(&archives, fake, seed_frames, gossip, far_behind_jump).await
+    }
+
+    /// As `spawn_poller_with_jump`, over several `archives` answering alike.
+    async fn spawn_poller_over(
+        archives: &[&str],
+        fake: FakeArchive,
+        seed_frames: &[u64],
+        gossip: Option<Arc<GossipFreshness>>,
+        far_behind_jump: Option<FarBehindJump>,
+    ) -> Rig {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = quil_store::RocksDb::open(tmp.path()).unwrap();
         let store = Arc::new(RocksClockStore::new(db.inner()));
@@ -2955,7 +2973,9 @@ mod forward_fill_tests {
         }
 
         let pool = Arc::new(ArchiveEndpointPool::new(Duration::from_secs(60)));
-        pool.add("fake-archive:8340".into()).await;
+        for archive in archives {
+            pool.add((*archive).into()).await;
+        }
 
         let seen: Arc<std::sync::Mutex<Vec<u64>>> = Arc::new(std::sync::Mutex::new(vec![]));
         let seen_cb = seen.clone();
@@ -3078,6 +3098,70 @@ mod forward_fill_tests {
         assert!(await_head_then_stop(&rig, 5).await);
         rig.poller.await.unwrap();
         assert_eq!(*rig.seen.lock().unwrap(), vec![1, 2, 3, 4, 5]);
+    }
+
+    /// The frames an archive poller replays over `archives`, all answering
+    /// alike and failing at frame 5 of 30: once it reaches the head, or has
+    /// asked for frame 5 eight times.
+    async fn filled_past_frame_five(archives: &[&str], fake: FakeArchive) -> Vec<u64> {
+        let requests = fake.requests.clone();
+        let rig = spawn_poller_over(archives, fake, &[0], None, None).await;
+        tokio::time::timeout(Duration::from_secs(600), async {
+            while rig.store.get_latest_frame_number() != Some(30)
+                && requests.lock().unwrap().iter().filter(|n| **n == 5).count() < 8
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the poller fills to the head or keeps asking");
+        rig.cancel.cancel();
+        rig.poller.await.unwrap();
+        let seen = rig.seen.lock().unwrap().clone();
+        seen
+    }
+
+    const THREE_ARCHIVES: [&str; 3] = ["archive-1:8340", "archive-2:8340", "archive-3:8340"];
+
+    /// A frame each archive's answer for is refused before its decode is
+    /// passed over as one that fails validation is: no archive will serve
+    /// another, and the frames past it would never be fetched. One archive
+    /// refused again and again does not end the wait: another may serve the
+    /// genuine frame.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_refused_from_three_archives_is_passed_over() {
+        let mut fake = FakeArchive::serving(1..=30);
+        fake.fail_at = Some((5, || ArchiveClientError::FrameRefused("too large".into())));
+        let seen = filled_past_frame_five(&THREE_ARCHIVES, fake.clone()).await;
+        assert_eq!(
+            seen,
+            (1..=30).filter(|n| *n != 5).collect::<Vec<u64>>(),
+            "FILL-REFUSED: a frame every archive's answer for is refused holds the fill"
+        );
+
+        fake.requests.lock().unwrap().clear();
+        let seen = filled_past_frame_five(&THREE_ARCHIVES[..1], fake).await;
+        assert_eq!(
+            seen,
+            [1, 2, 3, 4],
+            "FILL-REFUSED-ALONE: one archive ended the wait"
+        );
+    }
+
+    /// An archive that cannot be asked says nothing about the frame: neither
+    /// a transport error nor a timeout from three archives ends the wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_no_archive_could_be_asked_for_is_not_passed_over() {
+        let mut broken = FakeArchive::serving(1..=30);
+        broken.fail_at = Some((5, || {
+            ArchiveClientError::Rpc(tonic::Status::unavailable("connection closed"))
+        }));
+        let mut silent = FakeArchive::serving(1..=30);
+        silent.block_at = Some(5);
+        for (name, fake) in [("transport errors", broken), ("timeouts", silent)] {
+            let seen = filled_past_frame_five(&THREE_ARCHIVES, fake).await;
+            assert_eq!(seen, [1, 2, 3, 4], "FILL-UNASKED: {name} ended the wait");
+        }
     }
 
     /// Each frame a tick replays sees the head the tick catches up to, so
