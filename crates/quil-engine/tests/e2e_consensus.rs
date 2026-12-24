@@ -1216,16 +1216,14 @@ async fn tier2_archive_rig_constructs_with_genesis_provers() {
 
     // After genesis seeding, the registry should know about every
     // prover with seniority=1000, Status=Active.
-    let count = rig.prover_registry.read(|r| r.distinct_provers());
+    let count = rig.prover_registry.distinct_provers();
     assert_eq!(
         count, 3,
         "expected 3 provers in registry after genesis seeding; got {count}"
     );
 
     // Self-prover should be discoverable.
-    let my_info = rig
-        .prover_registry
-        .read(|r| r.get_prover_info(&me.address).cloned());
+    let my_info = rig.prover_registry.get_prover_info(&me.address).unwrap();
     assert!(
         my_info.is_some(),
         "self prover {} not in registry after genesis seed",
@@ -1391,7 +1389,8 @@ async fn tier2_non_archive_join_lands_in_archive_registry() {
 
     let joiner_info = archive
         .prover_registry
-        .read(|r| r.get_prover_info(&joiner.address).cloned());
+        .get_prover_info(&joiner.address)
+        .unwrap();
     assert!(
         joiner_info.is_some(),
         "joiner {} not in registry after materialize. processed={} skipped={}",
@@ -1401,9 +1400,7 @@ async fn tier2_non_archive_join_lands_in_archive_registry() {
     );
 
     // The joining allocation should exist for the filter we chose.
-    let provers_on_filter = archive
-        .prover_registry
-        .read(|r| r.get_provers(&filter).len());
+    let provers_on_filter = archive.prover_registry.get_provers(&filter).unwrap().len();
     assert!(
         provers_on_filter >= 1,
         "expected ≥1 prover on filter {} after join (joiner should be Joining); got {}",
@@ -1633,7 +1630,8 @@ async fn tier2_adversarial_forged_join_signature_rejected() {
             // Verify the registry is still untouched and return early.
             let info = archive
                 .prover_registry
-                .read(|r| r.get_prover_info(&joiner.address).cloned());
+                .get_prover_info(&joiner.address)
+                .unwrap();
             assert!(
                 info.is_none(),
                 "tampered bundle pre-rejected by parser; joiner must not be in registry"
@@ -1669,7 +1667,8 @@ async fn tier2_adversarial_forged_join_signature_rejected() {
         .unwrap();
     let joiner_info = archive
         .prover_registry
-        .read(|r| r.get_prover_info(&joiner.address).cloned());
+        .get_prover_info(&joiner.address)
+        .unwrap();
     assert!(
         joiner_info.is_none(),
         "real BLS verifier accepted a tampered ProverJoin — registry now contains the attacker's prover; \
@@ -1767,13 +1766,17 @@ async fn tier2_adversarial_premature_confirm_rejected() {
         .prover_registry
         .refresh_from_store(archive.hg_store.as_ref())
         .unwrap();
-    let pre_status = archive.prover_registry.read(|r| {
-        let info = r.get_prover_info(&joiner.address).expect("joiner").clone();
+    let pre_status = {
+        let info = archive
+            .prover_registry
+            .get_prover_info(&joiner.address)
+            .unwrap()
+            .expect("joiner");
         info.allocations
             .iter()
             .find(|a| a.confirmation_filter == filter)
             .map(|a| a.status)
-    });
+    };
     assert_eq!(
         pre_status,
         Some(quil_types::consensus::ProverStatus::Joining),
@@ -1844,13 +1847,17 @@ async fn tier2_adversarial_premature_confirm_rejected() {
         .prover_registry
         .refresh_from_store(archive.hg_store.as_ref())
         .unwrap();
-    let post_status = archive.prover_registry.read(|r| {
-        let info = r.get_prover_info(&joiner.address).expect("joiner").clone();
+    let post_status = {
+        let info = archive
+            .prover_registry
+            .get_prover_info(&joiner.address)
+            .unwrap()
+            .expect("joiner");
         info.allocations
             .iter()
             .find(|a| a.confirmation_filter == filter)
             .map(|a| a.status)
-    });
+    };
     assert_eq!(
         post_status,
         Some(quil_types::consensus::ProverStatus::Joining),
@@ -1956,13 +1963,17 @@ async fn tier2_adversarial_wrong_signer_confirm_does_not_steal_allocation() {
         .unwrap();
 
     // Confirm victim's allocation is Joining.
-    let pre_status = archive.prover_registry.read(|r| {
-        let info = r.get_prover_info(&victim.address).expect("victim").clone();
+    let pre_status = {
+        let info = archive
+            .prover_registry
+            .get_prover_info(&victim.address)
+            .unwrap()
+            .expect("victim");
         info.allocations
             .iter()
             .find(|a| a.confirmation_filter == filter)
             .map(|a| a.status)
-    });
+    };
     assert_eq!(
         pre_status,
         Some(quil_types::consensus::ProverStatus::Joining),
@@ -2036,13 +2047,17 @@ async fn tier2_adversarial_wrong_signer_confirm_does_not_steal_allocation() {
         .prover_registry
         .refresh_from_store(archive.hg_store.as_ref())
         .unwrap();
-    let post_status = archive.prover_registry.read(|r| {
-        let info = r.get_prover_info(&victim.address).expect("victim").clone();
+    let post_status = {
+        let info = archive
+            .prover_registry
+            .get_prover_info(&victim.address)
+            .unwrap()
+            .expect("victim");
         info.allocations
             .iter()
             .find(|a| a.confirmation_filter == filter)
             .map(|a| a.status)
-    });
+    };
     assert_eq!(
         post_status,
         Some(quil_types::consensus::ProverStatus::Joining),
@@ -2056,7 +2071,8 @@ async fn tier2_adversarial_wrong_signer_confirm_does_not_steal_allocation() {
     // 4. And the attacker should NOT have appeared in the registry.
     let attacker_info = archive
         .prover_registry
-        .read(|r| r.get_prover_info(&attacker.address).cloned());
+        .get_prover_info(&attacker.address)
+        .unwrap();
     assert!(
         attacker_info.is_none(),
         "attacker leaked into prover registry — they had no pending join but their confirm \
@@ -2599,7 +2615,8 @@ async fn tier2_storage_audit_evicts_cheating_member() {
 
     let before = archive
         .prover_registry
-        .read(|r| r.get_prover_info(&prover.address).cloned())
+        .get_prover_info(&prover.address)
+        .unwrap()
         .expect("prover present before audit");
     assert_eq!(
         before.seniority, 1,
@@ -2629,7 +2646,8 @@ async fn tier2_storage_audit_evicts_cheating_member() {
         .unwrap();
     let after = archive
         .prover_registry
-        .read(|r| r.get_prover_info(&prover.address).cloned())
+        .get_prover_info(&prover.address)
+        .unwrap()
         .expect("prover present after audit");
     // Eviction signature: the kick zeroes the prover's seniority and stamps the
     // allocation with the kick frame (the same `materialize_prover_kick` path a

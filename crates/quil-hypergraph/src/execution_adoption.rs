@@ -30,7 +30,10 @@ pub struct PreparedCrdtAdoption<'a> {
     bit_paths: RwLockWriteGuard<'a, HashMap<[u8; 32], Vec<Vec<bool>>>>,
     shard_metadata: RwLockWriteGuard<'a, HashMap<ShardKey, ShardMetadata>>,
     sizes: RwLockWriteGuard<'a, HashMap<Vec<u8>, (u64, i128)>>,
-    covered: RwLockWriteGuard<'a, Vec<i32>>,
+    /// Kept so that the coverage policy checked below cannot change before
+    /// the commit. For reading: async tasks read it, and must not wait for
+    /// the disk.
+    _covered: RwLockReadGuard<'a, Vec<i32>>,
     state: Option<Metadata>,
     notifications: Vec<PreparedVertexNotification>,
     /// The prover-shard rows the branch's commits wrote, for the source's
@@ -232,7 +235,9 @@ impl ExecutionCapture<'_> {
         let bit_paths = write(&patience, &source.app_shard_bit_paths, "shard bit paths")?;
         let shard_metadata = write(&patience, &source.shard_metadata, "shard metadata")?;
         let sizes = write(&patience, &source.sub_meta, "shard sizes")?;
-        let covered = write(&patience, &source.covered_prefix, "covered prefix")?;
+        let covered = patience.read(&source.covered_prefix).ok_or_else(|| {
+            unavailable("execution adoption metadata is busy or poisoned: covered prefix")
+        })?;
         if *covered != state.covered {
             return Err(unavailable(
                 "private execution changed node coverage policy",
@@ -249,7 +254,7 @@ impl ExecutionCapture<'_> {
             bit_paths,
             shard_metadata,
             sizes,
-            covered,
+            _covered: covered,
             state: Some(state),
             notifications,
             rows,
@@ -289,7 +294,6 @@ impl PreparedCrdtAdoption<'_> {
         *self.bit_paths = state.bit_paths;
         *self.shard_metadata = state.shard_metadata;
         *self.sizes = state.sizes;
-        *self.covered = state.covered;
         self.source
             .forest_version
             .store(state.forest_version, Ordering::Release);

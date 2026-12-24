@@ -4960,6 +4960,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     .map_err(anyhow::Error::from)?;
                 let res = rt.block_on(async move {
             info!(addr = %addr, "starting peer gRPC (mTLS) on dedicated runtime");
+            crate::runtime_heartbeat::watch("peer-grpc");
             let listener = crate::util::stream_listener::bind_planned(stream_plan).await.map_err(|e| {
                 anyhow::anyhow!("binding the peer gRPC listener on {addr} failed: {e}")
             })?;
@@ -7720,6 +7721,10 @@ mod composite_scan_tests {
 }
 
 #[cfg(test)]
+#[path = "peer_standing_tests.rs"]
+mod peer_standing_tests;
+
+#[cfg(test)]
 mod active_prover_tests {
     use super::peer_is_active_prover;
     use quil_engine::test_support::TestProverRegistry;
@@ -7730,6 +7735,16 @@ mod active_prover_tests {
     /// valid cross-signatures, and that key.
     fn binding(seed_byte: u8) -> (quil_p2p::CanonicalKeyRegistry, Vec<u8>) {
         quil_crypto::init();
+        let (prover, prover_key) = quil_crypto::FalconKeyConstructor.new_key().unwrap();
+        (binding_of(seed_byte, prover.as_ref()), prover_key)
+    }
+
+    /// The binding of the identity `seed_byte` to `prover`'s key.
+    pub(super) fn binding_of(
+        seed_byte: u8,
+        prover: &dyn quil_types::crypto::Signer,
+    ) -> quil_p2p::CanonicalKeyRegistry {
+        let prover_key = prover.public_key();
         let seed = [seed_byte; 57];
         let identity = quil_crypto::Ed448Signer::from_bytes(
             &seed,
@@ -7737,19 +7752,17 @@ mod active_prover_tests {
         )
         .unwrap();
         let ed448 = identity.public_key().to_vec();
-        let (prover, prover_key) = quil_crypto::FalconKeyConstructor.new_key().unwrap();
         let domain = quil_p2p::signer_registry::KEY_REGISTRY_DOMAIN;
         let mut identity_msg = domain.to_vec();
-        identity_msg.extend_from_slice(&prover_key);
-        let reg = quil_p2p::CanonicalKeyRegistry {
+        identity_msg.extend_from_slice(prover_key);
+        quil_p2p::CanonicalKeyRegistry {
             ed448_pubkey: ed448.clone(),
-            bls_pubkey: prover_key.clone(),
+            bls_pubkey: prover_key.to_vec(),
             identity_to_prover_sig: identity.sign(&identity_msg).unwrap(),
             prover_to_identity_sig: prover.sign_with_domain(&ed448, domain).unwrap(),
             last_updated_ms: 1,
             ..Default::default()
-        };
-        (reg, prover_key)
+        }
     }
 
     fn allocation(status: ProverStatus) -> ProverAllocationInfo {

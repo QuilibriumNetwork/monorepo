@@ -3,9 +3,13 @@
 //! threw away a whole executed frame (three times per frame, then in-place
 //! execution, on one archive that never caught up).
 //!
-//! A wait never deadlocks: whatever holds a lock is never waited on past the
-//! deadline, after which the caller fails exactly as an immediate try would.
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockWriteGuard, TryLockError};
+//! These waits end before the publication's commit: whatever holds a lock is
+//! never waited on past the deadline, after which the caller fails exactly as
+//! an immediate try would. After the commit nothing may fail, so the two locks
+//! a publication takes then, the prover registry's and the GLOBAL frame
+//! cache's, are waited for without a deadline. Their readers only copy from
+//! memory, and take no lock that the publication holds.
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 /// How long one publication step keeps trying the locks it needs.
@@ -30,6 +34,12 @@ impl Patience {
         Self {
             deadline: Instant::now() + patience,
         }
+    }
+
+    /// `None` when poisoned, or still held for writing when the deadline
+    /// passes.
+    pub fn read<'a, T>(&self, lock: &'a RwLock<T>) -> Option<RwLockReadGuard<'a, T>> {
+        self.retry(|| lock.try_read())
     }
 
     /// `None` when poisoned, or still held when the deadline passes.

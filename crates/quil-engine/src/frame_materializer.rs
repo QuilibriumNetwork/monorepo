@@ -7,10 +7,9 @@
 //! 3. Triggers HyperSync on mismatch
 //! 4. Processes all frame requests through the execution manager
 //! 5. Applies state transitions to the prover registry
-//! 6. Prunes orphan joins
-//! 7. Evicts inactive provers (archive mode only)
-//! 8. Persists alt shard updates
-//! 9. Publishes snapshot for worker sync
+//! 6. Evicts inactive provers (archive mode only)
+//! 7. Persists alt shard updates
+//! 8. Publishes snapshot for worker sync
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -57,7 +56,6 @@ const COMMITTED_ROWS_DEFAULT_MB: usize = 512;
 const REQUEST_OUTCOMES: &str = "record of a GLOBAL frame's request outcomes";
 const ADMISSION_REFRESH: &str = "shard admission refresh after a GLOBAL commit";
 const REGISTRY_REFRESH: &str = "prover registry refresh (eviction waits for it)";
-const ORPHAN_JOINS: &str = "prune of orphan joins";
 const ALT_SHARD_UPDATES: &str = "record of alt shard updates";
 const PROVER_SNAPSHOT: &str = "prover root snapshot for sync clients";
 
@@ -1698,7 +1696,7 @@ impl FrameMaterializer {
         // the on-disk backing store. `commit_frame` flushes the
         // in-memory trees to RocksDB so the next `refresh_from_store`
         // sees fresh `LastActiveFrameNumber` values. Without this,
-        // eviction (step 7) runs against a stale cache and evicts
+        // eviction (step 6) runs against a stale cache and evicts
         // provers that are actually still active (shard proof arrived
         // this frame but the cache never saw it). Mirrors Go's
         // `ProcessStateTransition(st, frameNumber)` at
@@ -1916,10 +1914,6 @@ impl FrameMaterializer {
             }
         }
 
-        // 6. Prune orphan joins from prover registry
-        let pruned = self.prover_registry.prune_orphan_joins(frame_number);
-        self.settle_duty(ORPHAN_JOINS, frame_number, pruned)?;
-
         // Seniority penalties (#976), before inactivity eviction so a
         // departure is counted against the census it left. Unlike eviction,
         // every node that executes GLOBAL frames applies them, from the
@@ -1939,7 +1933,7 @@ impl FrameMaterializer {
             }
         }
 
-        // 7. Evict inactive provers (archive mode only, no active halt).
+        // 6. Evict inactive provers (archive mode only, no active halt).
         //
         // Route through the *mutating* helper so prover and
         // allocation vertices actually get marked Status=4 +
@@ -5287,7 +5281,7 @@ mod tests {
             u64::MAX,
             "failed registry read must not suppress the next refresh in this epoch"
         );
-        assert_eq!(registry.read(|r| r.distinct_provers()), 0);
+        assert_eq!(registry.distinct_provers(), 0);
 
         let tree = quil_execution::global_intrinsic::materialize::create_prover_vertex_tree(
             &[0xcd; 57],
@@ -5309,7 +5303,7 @@ mod tests {
             quil_types::consensus::epoch_for_frame(2)
         );
         assert!(
-            registry.read(|r| r.get_prover_info(&[7; 32]).is_some()),
+            registry.get_prover_info(&[7; 32]).unwrap().is_some(),
             "registry reads the committed branch instead of the empty primary store"
         );
         use quil_types::store::ClockStore;

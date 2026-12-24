@@ -115,6 +115,7 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 tikv-jemalloc-sys = { version = "0.6", default-features = false }
 
 [dev-dependencies]
+quil-forest = { path = "../quil-forest", features = ["test-utils"] }
 quil-hypergraph = { path = "../quil-hypergraph", features = ["test-utils"] }
 toml = "0.9"
 tempfile = "3"

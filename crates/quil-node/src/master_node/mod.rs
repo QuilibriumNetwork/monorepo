@@ -3,6 +3,7 @@ mod archive_ingest_queue;
 #[cfg(test)]
 mod archive_verify_tests;
 mod frame_observations;
+pub(crate) mod gossip_frame_store;
 mod peer_info_bounds;
 mod peer_info_file;
 mod seat_certificates;

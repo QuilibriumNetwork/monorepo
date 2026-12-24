@@ -421,6 +421,9 @@ pub(crate) struct StoreState {
     /// Run by [`Self::latch`] once the flag is set, before the record.
     #[cfg(test)]
     on_flag: Mutex<Option<FlagHook>>,
+    /// Where the next execution commit waits, for tests of what reads on.
+    #[cfg(any(test, feature = "test-utils"))]
+    gate: Mutex<Option<crate::commit_gate::GatedCommit>>,
 }
 
 #[cfg(test)]
@@ -437,7 +440,27 @@ impl StoreState {
             fault: Mutex::new(None),
             #[cfg(test)]
             on_flag: Mutex::new(None),
+            #[cfg(any(test, feature = "test-utils"))]
+            gate: Mutex::new(None),
         }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn arm_gate(&self) -> crate::commit_gate::CommitGate {
+        let (gate, commit) = crate::commit_gate::CommitGate::armed();
+        *self.gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(commit);
+        gate
+    }
+
+    /// Wait at the armed gate, if one is; whether the commit may write.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn pass_gate(&self) -> bool {
+        let gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        gate.is_none_or(|gate| gate.pass())
     }
 
     pub(crate) fn role(&self) -> Option<StoreRole> {

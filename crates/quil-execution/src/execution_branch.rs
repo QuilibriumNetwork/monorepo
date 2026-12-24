@@ -83,7 +83,7 @@ impl ExecutionBranch {
         self.metadata
     }
     pub fn registry_usage(&self) -> RegistryUsage {
-        self.registry.read(|r| r.resource_usage())
+        self.registry.resource_usage()
     }
 }
 
@@ -450,11 +450,12 @@ impl ExecutionPublicationGuard<'_> {
             .summary_rebuilds
             .into_inner()
             .map_err(|_| unavailable_engine("prepared summary"))?;
-        // Before the first lock below: registry readers (leader selection, RPC)
-        // would wait with it.
+        // Before the first lock below, so that nothing waits with it.
         self.capture.await_forest_readers();
         timing.mark("wait for forest readers");
-        let mut registry = registry.prepare_adoption(&branch.registry, &self.overlay)?;
+        // Readers of the registry and of the clock's cache go on until the
+        // commit is done: these two take only the writers' locks.
+        let registry = registry.prepare_adoption(&branch.registry, &self.overlay)?;
         let mut clock_cache = clock.prepare_execution_publication()?;
         let mut global_clock_cache = if Arc::ptr_eq(&clock, &global_clock) {
             None
@@ -493,19 +494,22 @@ impl ExecutionPublicationGuard<'_> {
         let snapshot = Arc::new(quil_store::RocksHypergraphSnapshot::from_database(
             db.clone(),
         ));
+        // The frame is stored: nothing below may fail or give up. What needs
+        // no wait comes first, and its locks are released, so that no reader
+        // awaited below can itself wait for this publication.
         crdt.adopt();
+        drop(crdt);
         *self.engines = engines;
         *self.global_quil_fee = fee;
         *self.global_venue_fee = venue_fee;
         *self.summary_rebuilds = summaries;
-        registry.adopt();
-        if registry_rows_published {
-            registry.published_at(quil_types::store::ScanPoint {
+        registry.adopt(
+            registry_rows_published.then(|| quil_types::store::ScanPoint {
                 database: db.instance(),
                 from: published,
                 to: published,
-            });
-        }
+            }),
+        );
         clock_cache.adopt();
         if let Some(cache) = global_clock_cache.as_mut() {
             cache.adopt();

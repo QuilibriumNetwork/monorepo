@@ -1041,9 +1041,8 @@ impl StructuralSources {
         archive_peers_seen_len: usize,
         peer_info_digest_cache_len: usize,
     ) -> StructuralSizes {
-        let (prover_addresses, prover_filters) = self
-            .prover_registry
-            .read(|r| (r.distinct_provers(), r.distinct_filters()));
+        let prover_addresses = self.prover_registry.distinct_provers();
+        let prover_filters = self.prover_registry.distinct_filters();
         let (tr_nodes, tr_pending, tr_eq) = self
             .time_reel
             .as_ref()

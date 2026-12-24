@@ -3,7 +3,7 @@
 use super::*;
 
 #[test]
-fn busy_publication_readers_refuse_the_batch_without_advancing_public_state() {
+fn busy_publication_locks_refuse_the_batch_without_advancing_public_state() {
     for busy in ["snapshot", "clock", "registry"] {
         let rig = Rig::new();
         let mut frame = rig.deploy();
@@ -23,12 +23,16 @@ fn busy_publication_readers_refuse_the_batch_without_advancing_public_state() {
                 let _held = rig.clock.prepare_execution_publication().unwrap();
                 run()
             }
-            "registry" => rig
-                .source
-                .eviction_registry
-                .as_ref()
-                .unwrap()
-                .read(|_| run()),
+            // Its readers are waited for after the commit instead.
+            "registry" => {
+                let _held = rig
+                    .source
+                    .eviction_registry
+                    .as_ref()
+                    .unwrap()
+                    .hold_writer_for_tests();
+                run()
+            }
             _ => unreachable!(),
         };
         assert!(result.is_err(), "accepted while {busy} was busy");
@@ -43,6 +47,46 @@ fn busy_publication_readers_refuse_the_batch_without_advancing_public_state() {
             .is_none());
         assert!(run().unwrap().is_some());
     }
+}
+
+/// The commit is done and its prover root readable, but a reader still holds
+/// the registry of the frame before.
+#[test]
+fn a_vote_waits_until_a_committed_frame_is_wholly_published() {
+    let rig = Rig::new();
+    let mut parent = rig.deploy();
+    certify(&mut parent, &rig.signer, 0);
+    let expected = Fixture::new(Some(rig.signer.public_key()));
+    expected.source.materialize(&parent).unwrap();
+    let context = rig.context(&parent);
+    let child = state_frame(&expected.source, 2, context.view, context.parent);
+    rig.put(&parent);
+    let seam = rig.seam(&parent);
+    let vote = || {
+        let bytes = crate::consensus_wire::encode_global_frame(&child).unwrap();
+        seam.verify_or_defer(context, id(&child), Some(bytes))
+    };
+    let registry = rig.source.eviction_registry.as_ref().unwrap().clone();
+    let (executor, verifier) = (rig.executor.clone(), rig.verifier.clone());
+    std::thread::scope(|scope| {
+        let reader = registry.hold_reader_for_tests();
+        let publication = scope.spawn(|| executor.finalize_frame(&parent, &verifier));
+        while rig.source.hypergraph.prover_root_at(1).is_none() {
+            assert!(
+                !publication.is_finished(),
+                "a reader of the registry stopped the commit"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            vote().is_err(),
+            "voted on a frame whose publication is under way"
+        );
+        assert!(!publication.is_finished(), "premise: the registry is held");
+        drop(reader);
+        assert!(publication.join().unwrap().unwrap().is_some());
+    });
+    assert_eq!(vote(), Ok(true), "then it votes on the published state");
 }
 
 #[test]

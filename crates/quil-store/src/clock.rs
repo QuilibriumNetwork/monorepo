@@ -416,14 +416,23 @@ pub struct RocksClockStore {
     global_memory: Arc<GlobalFrameMemory>,
 }
 
+/// Keeps the GLOBAL frame writers out of an execution publication. Readers of
+/// the cache go on until its commit is done.
 struct ClockPublication<'a> {
+    memory: &'a GlobalFrameMemory,
     _writes: WriterHold<'a>,
-    cache: std::sync::RwLockWriteGuard<'a, GlobalFrameCache>,
 }
 
 impl store::ExecutionPublicationObserver for ClockPublication<'_> {
+    /// The frame is stored, so this cannot give up: it waits for the readers,
+    /// who only copy from the cache, and empties a cache left half changed.
     fn adopt(&mut self) {
-        self.cache.invalidate();
+        self.memory
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate();
+        self.memory.cache.clear_poison();
     }
 }
 
@@ -455,6 +464,7 @@ impl RocksClockStore {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map_or(default, |mb| mb.saturating_mul(1024 * 1024));
+        let _writes = self.global_memory.lock_writes("GLOBAL frame cache setup");
         self.global_memory.write_cache().max_bytes = Some(budget);
         budget
     }
@@ -474,7 +484,10 @@ impl RocksClockStore {
     /// Run on a blocking worker at startup. Live commits populate the same
     /// cache; candidates and aborted transactions never enter it.
     pub fn warm_global_frame_cache(&self) -> Result<usize> {
-        self.global_memory.write_cache().enabled = true;
+        {
+            let _writes = self.global_memory.lock_writes("GLOBAL frame cache setup");
+            self.global_memory.write_cache().enabled = true;
+        }
         let Some(head) = self.get_latest_frame_number() else {
             return Ok(0);
         };
@@ -543,10 +556,15 @@ impl RocksClockStore {
         if !admits {
             return Ok(frame);
         }
-        let cached = Arc::new(frame.clone());
-        let mut cache = self.global_memory.write_cache();
-        if cache.generation == generation {
-            cache.insert(cached);
+        // Only writers change the cache. One at work now may take as long as
+        // the disk, and its commit can end this generation: leave the frame
+        // uncached rather than wait.
+        if let Ok(_writes) = self.global_memory.writes.try_lock() {
+            let cached = Arc::new(frame.clone());
+            let mut cache = self.global_memory.write_cache();
+            if cache.generation == generation {
+                cache.insert(cached);
+            }
         }
         Ok(frame)
     }
@@ -2818,20 +2836,22 @@ impl store::ClockStore for RocksClockStore {
     fn prepare_execution_publication(
         &self,
     ) -> Result<Box<dyn store::ExecutionPublicationObserver + '_>> {
-        // Clock writers and readers hold these briefly; a conflict here
-        // discards an executed frame, so wait them out within a deadline.
+        // Clock writers hold this briefly; a conflict here discards an
+        // executed frame, so wait them out within a deadline.
         let patience = quil_types::lock_patience::Patience::new();
         let writes = patience.lock(&self.global_memory.writes).ok_or_else(|| {
             QuilError::ExecutionUnavailable("clock publication writer is busy or poisoned".into())
         })?;
-        let cache = patience.write(&self.global_memory.cache).ok_or_else(|| {
-            QuilError::ExecutionUnavailable("clock publication cache is busy or poisoned".into())
-        })?;
+        if self.global_memory.cache.is_poisoned() {
+            return Err(QuilError::ExecutionUnavailable(
+                "clock publication cache is poisoned".into(),
+            ));
+        }
         Ok(Box::new(ClockPublication {
+            memory: &self.global_memory,
             _writes: self
                 .global_memory
                 .hold_writes(writes, "execution publication"),
-            cache,
         }))
     }
     fn new_transaction(&self, _: bool) -> Result<Box<dyn store::Transaction>> {

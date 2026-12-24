@@ -426,10 +426,9 @@ impl SharedProverRegistry {
             );
         }
         if !pass.penalties.is_empty() {
-            let mut guard = self.inner.write().map_err(|_| {
+            let mut guard = self.inner.edit().map_err(|_| {
                 QuilError::ExecutionUnavailable("prover registry lock poisoned".into())
             })?;
-            self.refresh.note_edit();
             for penalty in &pass.penalties {
                 if let Some(info) = guard.prover_cache.get_mut(&penalty.prover_address) {
                     info.seniority = info.seniority.saturating_sub(penalty.amount);

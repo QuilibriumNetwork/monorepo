@@ -87,7 +87,7 @@ impl Fixture {
         let snapshot = store.capture_tree_snapshot().unwrap().unwrap();
         registry
             .inner
-            .write()
+            .edit()
             .unwrap()
             .refresh_rows(snapshot.as_ref(), RegistryLimits::UNBOUNDED, true, None)
             .unwrap();
@@ -278,7 +278,7 @@ fn archive_committee_matches_full_scan_with_several_exits_in_one_frame() {
     let snapshot = f.store.capture_tree_snapshot().unwrap().unwrap();
     f.registry
         .inner
-        .write()
+        .edit()
         .unwrap()
         .refresh_rows(snapshot.as_ref(), RegistryLimits::UNBOUNDED, true, None)
         .unwrap();
@@ -556,7 +556,7 @@ fn archive_epoch_census_matches_a_full_registry_after_branch_edits() {
     let base = f.store.capture_tree_snapshot().unwrap().unwrap();
     f.registry
         .inner
-        .write()
+        .edit()
         .unwrap()
         .refresh_rows(base.as_ref(), RegistryLimits::UNBOUNDED, true, None)
         .unwrap();
@@ -623,7 +623,7 @@ fn archive_epoch_census_matches_a_full_registry_after_branch_edits() {
     assert_eq!(
         registry
             .inner
-            .write()
+            .edit()
             .unwrap()
             .update_prover_activity(&[0x11; 32], FILTER, frame),
         1
@@ -697,7 +697,7 @@ fn archive_capture_after_blob_retention_reads_changed_rows_only() {
             .unwrap();
         full
     };
-    *f.registry.inner.write().unwrap() = refresh();
+    *f.registry.inner.edit().unwrap() = refresh();
     let before = f.registry.read(InMemoryProverRegistry::content);
     let (initial, _, _) = f.branch(None);
     assert_eq!(initial.stats().read_operations, 0);

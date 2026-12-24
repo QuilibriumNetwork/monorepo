@@ -67,6 +67,8 @@ pub struct RetentionPass {
     /// The longest hold, and all of them together.
     pub max_hold: Duration,
     pub held: Duration,
+    /// What the longest hold spent its time on.
+    pub longest: HoldSteps,
     /// Holds of [`LONG_HOLD`] or longer.
     pub long_holds: usize,
     /// Holds that ended with another thread waiting for the lock.
@@ -89,7 +91,39 @@ pub struct RetentionPass {
     pub abandoned: bool,
 }
 
+/// The time of one hold of the commit lock, by step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoldSteps {
+    /// Planning again from the live index.
+    pub replan: Duration,
+    /// Waiting for the database's write barrier, which other writers hold.
+    pub barrier: Duration,
+    /// Writing the deletions.
+    pub write: Duration,
+}
+
+impl HoldSteps {
+    /// The rest of a hold that took `hold`: finding and reading the versions
+    /// to delete.
+    pub fn seek(&self, hold: Duration) -> Duration {
+        hold.saturating_sub(self.replan + self.barrier + self.write)
+    }
+}
+
 impl RetentionPass {
+    /// Count one hold of the commit lock.
+    pub(crate) fn held(&mut self, hold: Duration, steps: HoldSteps) {
+        self.holds += 1;
+        self.held += hold;
+        if hold >= LONG_HOLD {
+            self.long_holds += 1;
+        }
+        if hold > self.max_hold {
+            self.max_hold = hold;
+            self.longest = steps;
+        }
+    }
+
     /// Whether the pass deleted nothing.
     fn reclaimed_nothing(&self) -> bool {
         self.trees == 0 && self.nodes == 0 && self.values == 0 && self.blobs == 0 && self.roots == 0
@@ -596,7 +630,11 @@ pub fn spawn_retention_pruner(crdt: &Arc<HypergraphCrdt>, policy: RetentionPolic
                         scan_ms = pass.scan.as_millis() as u64, abandoned, ms, "pruned retained versions");
                 }
                 if pass.long_holds > 0 {
-                    tracing::warn!(store = %label, max_hold_ms, long_holds = pass.long_holds, holds = pass.holds, ms,
+                    // The steps of the longest hold.
+                    let ms_of = |step: Duration| step.as_millis() as u64;
+                    tracing::warn!(store = %label, max_hold_ms, max_replan_ms = ms_of(pass.longest.replan),
+                        max_seek_ms = ms_of(pass.longest.seek(pass.max_hold)), max_write_ms = ms_of(pass.longest.write),
+                        max_barrier_ms = ms_of(pass.longest.barrier), long_holds = pass.long_holds, holds = pass.holds, ms,
                         scope = "local", action = "report",
                         "retained-version pruning held this store's commit lock for seconds at once; this store's \
                          commits and execution-record reads waited for it; a slow disk lengthens it, otherwise \
@@ -626,6 +664,24 @@ pub fn spawn_retention_pruner(crdt: &Arc<HypergraphCrdt>, policy: RetentionPolic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_steps_kept_are_those_of_the_longest_hold() {
+        let steps = |secs| HoldSteps {
+            replan: Duration::from_secs(secs),
+            barrier: Duration::from_secs(1),
+            write: Duration::from_secs(2),
+        };
+        let mut pass = RetentionPass::default();
+        for (hold, replan) in [(4, 1), (9, 2), (8, 5)] {
+            pass.held(Duration::from_secs(hold), steps(replan));
+        }
+        assert_eq!(pass.max_hold, Duration::from_secs(9));
+        assert_eq!(pass.longest, steps(2));
+        assert_eq!(pass.longest.seek(pass.max_hold), Duration::from_secs(4));
+        assert_eq!((pass.holds, pass.long_holds), (3, 2));
+        assert_eq!(pass.held, Duration::from_secs(21));
+    }
 
     /// Archiving frames must not implicitly retain every materialized state
     /// version. Only an explicit operator setting disables state pruning.

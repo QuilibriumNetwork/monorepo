@@ -2,6 +2,9 @@ use super::*;
 use quil_types::consensus::{ProverRegistry, ProverStatus};
 use quil_types::store::{ClockStore, ShardInfo, ShardKey};
 
+#[path = "publication_lock_tests.rs"]
+mod publication_locks;
+
 fn publication_context(f: &Fixture, registry: &SharedProverRegistry) -> ExecutionForkContext {
     ExecutionForkContext {
         crdt: f.source.crdt(),
