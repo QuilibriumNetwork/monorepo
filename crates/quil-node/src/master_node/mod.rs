@@ -175,6 +175,71 @@ pub(crate) fn pin_genesis_archive_endpoints() -> Vec<String> {
     endpoints
 }
 
+/// The archive endpoints this process dials before it learns others: the
+/// `configured` ones (`engine.archiveEndpoints`) and, on mainnet, every
+/// genesis archive's static endpoint after them. The configured list adds
+/// to the built-in one, never replaces it: a node whose own archives fail or
+/// lag still reaches the archives the network relies on. An endpoint whose
+/// peer is known is pinned to it, the genesis ones first, so no configured
+/// entry repoints a genesis archive's endpoint to another peer.
+pub(crate) fn seed_archive_endpoints(configured: &[String], network: u8) -> Vec<String> {
+    let built_in = if network == 0 {
+        pin_genesis_archive_endpoints()
+    } else {
+        Vec::new()
+    };
+    let mut endpoints: Vec<String> = Vec::new();
+    for raw in configured {
+        let Some(endpoint) = crate::util::multiaddr::archive_multiaddr_to_host_port(raw, network)
+        else {
+            tracing::warn!(
+                multiaddr = %raw,
+                "skipping invalid engine.archiveEndpoints entry (expected /ip4|ip6|dns4|dns6|dns/.../tcp/PORT)"
+            );
+            continue;
+        };
+        // An endpoint that names its peer must answer as that peer.
+        if let Some(peer) = crate::util::multiaddr::archive_multiaddr_peer(raw) {
+            if let Err(held) = quil_rpc::archive_client::pin_archive_peer(&endpoint, peer) {
+                tracing::warn!(
+                    multiaddr = %raw,
+                    %endpoint,
+                    pinned_to = %held,
+                    "engine.archiveEndpoints names another peer for an endpoint a built-in archive or an earlier entry pinned; the earlier pin stays"
+                );
+            }
+        }
+        if !endpoints.contains(&endpoint) {
+            endpoints.push(endpoint);
+        }
+    }
+    let configured_endpoints = endpoints.len();
+    for endpoint in built_in {
+        if !endpoints.contains(&endpoint) {
+            endpoints.push(endpoint);
+        }
+    }
+    if !configured.is_empty() {
+        info!(
+            configured = configured_endpoints,
+            built_in = endpoints.len() - configured_endpoints,
+            "archive endpoints: engine.archiveEndpoints first, then the network's built-in ones"
+        );
+    }
+    endpoints
+}
+
+/// Fill `pool` with [`seed_archive_endpoints`], in that order.
+async fn seed_archive_pool(
+    pool: &quil_rpc::ArchiveEndpointPool,
+    configured: &[String],
+    network: u8,
+) {
+    for endpoint in seed_archive_endpoints(configured, network) {
+        pool.add(endpoint).await;
+    }
+}
+
 pub(crate) async fn start(
     mut sup: Supervisor<anyhow::Error>,
     config: &quil_config::Config,
@@ -922,59 +987,15 @@ pub(crate) async fn start(
     // `archive_pool` + `blacklist_ttl` are created earlier (before worker_manager)
     // so the pool Arc can be shared with thread-mode workers' step-4 syncer.
 
-    // Pre-seed the archive pool. Precedence matches the Go node
-    // (`node/main.go:737-741`):
-    //   1. If `engine.archiveEndpoints` is non-empty, use those.
-    //   2. Else, on mainnet (network == 0), fall back to the hardcoded
-    //      genesis-archive static IPs.
-    //   3. Else, nothing — PeerInfo gossip will populate the pool once
-    //      the libp2p mesh converges.
+    // Pre-seed the archive pool with the archives `engine.archiveEndpoints`
+    // names and, on mainnet, the genesis archives' static endpoints. On
+    // another network with none configured, PeerInfo gossip populates the
+    // pool once the libp2p mesh converges.
     // The pool needs at least one reachable endpoint before the mesh
     // converges so the shard-info remote fallback (and any other
     // archive-pool consumer) has somewhere to dial. mTLS gRPC
     // convention is TCP/8340.
-    if !config.engine.archive_endpoints.is_empty() {
-        for raw in &config.engine.archive_endpoints {
-            match crate::util::multiaddr::archive_multiaddr_to_host_port(raw, network) {
-                Some(endpoint) => {
-                    // An endpoint that names its peer must answer as that peer.
-                    if let Some(peer) = crate::util::multiaddr::archive_multiaddr_peer(raw) {
-                        if let Err(held) =
-                            quil_rpc::archive_client::pin_archive_peer(&endpoint, peer)
-                        {
-                            tracing::warn!(
-                                multiaddr = %raw,
-                                %endpoint,
-                                pinned_to = %held,
-                                "engine.archiveEndpoints names another peer for an endpoint an earlier entry pinned; the earlier pin stays"
-                            );
-                        }
-                    }
-                    archive_pool.add(endpoint.clone()).await;
-                    tracing::debug!(
-                        multiaddr = %raw,
-                        endpoint = %endpoint,
-                        "seeded archive pool from engine.archiveEndpoints"
-                    );
-                }
-                None => {
-                    tracing::warn!(
-                        multiaddr = %raw,
-                        "skipping invalid engine.archiveEndpoints entry (expected /ip4|ip6|dns4|dns6|dns/.../tcp/PORT)"
-                    );
-                }
-            }
-        }
-    } else if network == 0 {
-        let pool = archive_pool.clone();
-        for endpoint in pin_genesis_archive_endpoints() {
-            pool.add(endpoint.clone()).await;
-            tracing::debug!(
-                endpoint = %endpoint,
-                "seeded archive pool with static genesis-archive mTLS endpoint"
-            );
-        }
-    }
+    seed_archive_pool(&archive_pool, &config.engine.archive_endpoints, network).await;
 
     // Load genesis archive peer IDs for validation (5 archives + beacon)
     let genesis_archive_peer_ids: std::collections::HashSet<Vec<u8>> = {
@@ -2487,5 +2508,50 @@ mod genesis_archive_pool_tests {
             (4, 4),
             "archive pool endpoints and their archives"
         );
+    }
+
+    /// A mainnet node starts with its configured archives first and every
+    /// genesis archive after them. A genesis archive configured at another
+    /// address stays one archive, and an entry naming another peer for a
+    /// genesis archive's endpoint does not repoint it.
+    #[tokio::test]
+    async fn configured_archives_add_to_the_genesis_pool() {
+        let (genesis_peer, genesis_ip) = quil_engine::genesis::genesis_archive_static_ips()
+            .into_iter()
+            .next()
+            .unwrap();
+        let genesis = format!("{genesis_ip}:8340");
+        let other = quil_p2p::PeerId::random();
+        let configured = [
+            "/ip4/8.8.8.8/tcp/8340".to_string(),
+            format!("/dns6/archive.example.com/tcp/8340/p2p/{genesis_peer}"),
+            format!("/ip4/{genesis_ip}/tcp/8340/p2p/{other}"),
+        ];
+        let pool = quil_rpc::ArchiveEndpointPool::new(std::time::Duration::from_secs(30));
+        super::seed_archive_pool(&pool, &configured, 0).await;
+
+        let pooled = pool.get_all().await;
+        assert_eq!(
+            pooled[..3],
+            [
+                "8.8.8.8:8340".to_string(),
+                "archive.example.com:8340".to_string(),
+                genesis.clone(),
+            ],
+            "configured_archives_not_first"
+        );
+        for endpoint in super::pin_genesis_archive_endpoints() {
+            assert!(
+                pooled.contains(&endpoint),
+                "genesis_archive_left_the_pool: {endpoint}"
+            );
+        }
+        assert_eq!(
+            quil_rpc::archive_client::pinned_archive_peer(&genesis).map(|peer| peer.to_string()),
+            Some(genesis_peer),
+            "configured_entry_repointed_a_genesis_archive"
+        );
+        // Four genesis archives and the operator's own.
+        assert_eq!(pool.archives().await.len(), 5, "archives in the pool");
     }
 }

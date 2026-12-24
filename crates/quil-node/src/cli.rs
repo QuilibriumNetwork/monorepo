@@ -163,7 +163,7 @@ pub struct Args {
     /// global frame, and run the root-addressed prover-tree sync against it into a
     /// fresh in-memory forest — verifying the synced root == the frame's
     /// prover_tree_commitment. Pass `ip:8340` for a specific archive, or the flag
-    /// alone to use engine.archiveEndpoints / the embedded genesis archives.
+    /// alone to use engine.archiveEndpoints and, on mainnet, the genesis archives.
     /// Read-only against the archive; then exit.
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub test_prover_sync: Option<String>,
@@ -171,7 +171,7 @@ pub struct Args {
     /// LIVE GetAppShards query of the QUIL grid from an archive over :8340 (remote
     /// equivalent of --dump-shard-state's grid view: per-shard prefix, size,
     /// data_shards, materialized/latest frame). Pass `ip:8340`, or the flag alone
-    /// for engine.archiveEndpoints / embedded genesis archives. Read-only; then exit.
+    /// for engine.archiveEndpoints and, on mainnet, the genesis archives. Read-only; then exit.
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub query_shards: Option<String>,
 

@@ -61,30 +61,21 @@ pub async fn run_query_prover_root(
     Ok(())
 }
 
-/// The archives a shard query asks: `archive_arg`, else the configured
-/// endpoints, else on mainnet the genesis archives' static endpoints. An
+/// The archives a read-only query tool asks: `archive_arg`, else those the
+/// node starts with, the configured ones and, on mainnet, the genesis
+/// archives after them ([`crate::master_node::seed_archive_endpoints`]). An
 /// endpoint whose peer is known (a genesis archive's, a configured one
 /// naming `/p2p/`) is pinned to it in this process, so the dial must reach
 /// that archive.
-fn query_endpoints(archive_arg: &str, configured: &[String], network: u8) -> Vec<String> {
+pub(crate) fn query_endpoints(
+    archive_arg: &str,
+    configured: &[String],
+    network: u8,
+) -> Vec<String> {
     if !archive_arg.is_empty() {
         vec![archive_arg.to_string()]
-    } else if !configured.is_empty() {
-        configured
-            .iter()
-            .filter_map(|ma| {
-                let endpoint = crate::util::multiaddr::archive_multiaddr_to_host_port(ma, network)?;
-                if let Some(peer) = crate::util::multiaddr::archive_multiaddr_peer(ma) {
-                    // A conflicting entry keeps the first pin: its dial fails.
-                    let _ = quil_rpc::archive_client::pin_archive_peer(&endpoint, peer);
-                }
-                Some(endpoint)
-            })
-            .collect()
-    } else if network == 0 {
-        crate::master_node::pin_genesis_archive_endpoints()
     } else {
-        Vec::new()
+        crate::master_node::seed_archive_endpoints(configured, network)
     }
 }
 
@@ -325,5 +316,39 @@ mod r112_d2_tests {
                 "R112-D-2: a shard query dials the genesis archive endpoint {endpoint} unpinned"
             );
         }
+    }
+
+    /// On mainnet the archives the operator configures come first and every
+    /// built-in archive stays, also when no configured entry parses.
+    #[test]
+    fn configured_archives_add_to_the_mainnet_built_in_ones() {
+        let built_in = query_endpoints("", &[], 0);
+        assert!(!built_in.is_empty());
+        for (configured, own) in [
+            ("/ip4/8.8.8.8/tcp/8340", Some("8.8.8.8:8340")),
+            (
+                "/dns6/archive.example.com/tcp/8340",
+                Some("archive.example.com:8340"),
+            ),
+            ("not an address", None),
+        ] {
+            let mut expected: Vec<String> = own.into_iter().map(String::from).collect();
+            expected.extend(built_in.iter().cloned());
+            assert_eq!(
+                query_endpoints("", &[configured.to_string()], 0),
+                expected,
+                "configured_archives_replaced_the_built_in_ones: {configured}"
+            );
+        }
+    }
+
+    /// Another network has no built-in archives: the configured list is all.
+    #[test]
+    fn configured_archives_are_the_whole_list_off_mainnet() {
+        assert_eq!(
+            query_endpoints("", &["/ip4/127.0.0.1/tcp/8340".to_string()], 1),
+            ["127.0.0.1:8340"],
+            "built_in_archives_off_mainnet"
+        );
     }
 }

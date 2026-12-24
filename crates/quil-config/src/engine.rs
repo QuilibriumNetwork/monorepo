@@ -39,11 +39,14 @@ pub struct EngineConfig {
     #[serde(default)]
     pub delegate_address: String,
     /// Libp2p multiaddrs of archive nodes to seed the archive endpoint
-    /// pool with at startup. Accepted shapes: `/ip4/.../tcp/PORT`,
-    /// `/ip6/.../tcp/PORT`, `/dns4/host/tcp/PORT`, `/dns6/host/tcp/PORT`,
-    /// `/dns/host/tcp/PORT`. The archive mTLS port convention is 8340.
-    /// Plain `host:port` is NOT accepted — this matches the Go node
-    /// (`node/main.go:736-795`) so configs round-trip between Go and Rust.
+    /// pool with at startup. On mainnet they add to the built-in archives,
+    /// ahead of them, and never replace them. Accepted shapes:
+    /// `/ip4/.../tcp/PORT`, `/ip6/.../tcp/PORT`, `/dns4/host/tcp/PORT`,
+    /// `/dns6/host/tcp/PORT`, `/dns/host/tcp/PORT`, each with an optional
+    /// `/p2p/PEER_ID` the archive must then answer as; name it for another
+    /// address of a built-in archive, which otherwise counts as one more
+    /// archive. The archive mTLS port convention is 8340. Plain `host:port`
+    /// is NOT accepted, so configs round-trip between Go and Rust.
     #[serde(default)]
     pub archive_endpoints: Vec<String>,
     #[serde(default)]

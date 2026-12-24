@@ -47,24 +47,12 @@ pub async fn run_test_prover_sync(
         .map_err(|e| crate::query_shards::falcon_key_unavailable(&keys_path, e))?;
 
     // 2. Resolve archive endpoint(s): explicit `ip:port` arg, else config's
-    //    `engine.archiveEndpoints`, else (network 0) the embedded genesis archives.
-    let endpoints: Vec<String> = if !archive_arg.is_empty() {
-        vec![archive_arg.to_string()]
-    } else if !config.engine.archive_endpoints.is_empty() {
-        config
-            .engine
-            .archive_endpoints
-            .iter()
-            .filter_map(|ma| crate::util::multiaddr::archive_multiaddr_to_host_port(ma, network))
-            .collect()
-    } else if network == 0 {
-        quil_engine::genesis::genesis_archive_static_ips()
-            .into_iter()
-            .map(|(_pid, ip)| format!("{ip}:8340"))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    //    `engine.archiveEndpoints` and, on network 0, the genesis archives.
+    let endpoints = crate::query_shards::query_endpoints(
+        archive_arg,
+        &config.engine.archive_endpoints,
+        network,
+    );
     if endpoints.is_empty() {
         anyhow::bail!(
             "no archive endpoint — pass `ip:8340`, or set engine.archiveEndpoints, or use network 0"
