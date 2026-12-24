@@ -37,7 +37,7 @@ pub(crate) use wallet::{
 #[cfg(all(test, feature = "native-proof"))]
 pub(crate) use wallet::{
     consumed_store, saved_mint, scans_begin_ago, serve_left_out, serve_left_out_expiring,
-    serve_left_out_with,
+    serve_left_out_with, spend_elsewhere,
 };
 
 /// A scan's page count when `--max-pages` sets none: no cap. A scan reads
@@ -58,8 +58,8 @@ pub(crate) const SCAN_MAX_COINS: usize = 1024;
 pub(crate) use wallet::{
     execute_mint, execute_mint_claim, execute_shield_all, merge_preview, mint_claim_witness,
     plan_mint, plan_shield_all, receipt_status, reward_mint_fee, run_claim, run_merge,
-    run_pending_create, run_transfer, shield_batch_fee, transfer_fee, MintEvent, MintPlan,
-    ReceiptStatus, ShieldAllPlan, ShieldEvent, ShieldReport,
+    run_pending_create, run_split, run_transfer, shield_batch_fee, transfer_fee, MintEvent,
+    MintPlan, NamedPending, ReceiptStatus, ShieldAllPlan, ShieldEvent, ShieldReport,
 };
 
 /// The input limit of one confidential spend on this network.
@@ -112,6 +112,27 @@ pub(crate) async fn claim_fee(
 ) -> anyhow::Result<u128> {
     let shape = quil_execution::token_intrinsic::cost::Shape {
         coins: 1,
+        markers: 1,
+        escrow: false,
+    };
+    operation_fee(tc, application, explicit, shape).await
+}
+
+/// The fee `token split` pays: `explicit`, or a quote for the output
+/// limit's coins and one marker. The remainder is a coin of its own, so a
+/// split into one amount creates two.
+#[cfg(feature = "native-proof")]
+pub(crate) async fn split_fee(
+    tc: &TokenCtx,
+    application: &str,
+    explicit: Option<u128>,
+) -> anyhow::Result<u128> {
+    let limits = quil_execution::token_intrinsic::dispatch::TokenPolicy::for_network(
+        tc.node_config.p2p.network,
+    )
+    .limits;
+    let shape = quil_execution::token_intrinsic::cost::Shape {
+        coins: limits.max_outputs,
         markers: 1,
         escrow: false,
     };
@@ -1274,6 +1295,8 @@ async fn run_with_context(tc: &TokenCtx, args: &TokenArgs) -> anyhow::Result<()>
                     wallet::run_transfer(
                         &tc,
                         &application,
+                        &[],
+                        NamedPending::Take,
                         recipient,
                         parse_amount(amount)?,
                         *fee,
@@ -1316,6 +1339,8 @@ async fn run_with_context(tc: &TokenCtx, args: &TokenArgs) -> anyhow::Result<()>
                         &tc,
                         &application,
                         coins,
+                        // The user named them: a pending spend stops none.
+                        NamedPending::Take,
                         merge_fee(&tc, &application, *fee).await?,
                         args.page_cap(),
                         args.max_coins,
@@ -1353,18 +1378,10 @@ async fn run_with_context(tc: &TokenCtx, args: &TokenArgs) -> anyhow::Result<()>
                     &tc,
                     &application,
                     coin,
+                    // The user named it: a pending spend does not stop it.
+                    NamedPending::Take,
                     &pieces,
-                    operation_fee(
-                        &tc,
-                        &application,
-                        *fee,
-                        Shape {
-                            coins: pieces.len().max(1),
-                            markers: 1,
-                            escrow: false,
-                        },
-                    )
-                    .await?,
+                    split_fee(tc, &application, *fee).await?,
                     args.page_cap(),
                     args.max_coins,
                     secs(*wait),

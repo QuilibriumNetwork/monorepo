@@ -56,7 +56,7 @@ pub enum Middle {
     Claim,
     /// `token shield-all`'s batches of the legacy coins.
     ShieldPlan,
-    /// The pending transfers of the shielded coins, and the transfer
+    /// The pending transfers and the shielded coins, and the transfer
     /// actions.
     Transfers,
     /// The wallet actions the private action log recorded, on `H`.
@@ -69,7 +69,7 @@ impl Middle {
         match self {
             Self::Claim => "Claim status",
             Self::ShieldPlan => "Shield plan",
-            Self::Transfers => "Transfers",
+            Self::Transfers => "Shielded",
             Self::History => "History",
         }
     }
@@ -112,7 +112,7 @@ pub enum Selection {
     /// The Claim status panel: the claimable reward and the saved
     /// authorizations.
     Claim,
-    /// The Transfers panel: the pending transfers of the shielded coins.
+    /// The Shielded panel: the pending transfers and the shielded coins.
     Transfers,
     /// The History panel: the wallet actions recorded.
     History,
@@ -258,7 +258,7 @@ fn cursor_rows(m: &Model) -> (usize, usize, &'static str) {
             Middle::ShieldPlan => (m.coins.plan_cursor, plan_rows(m), "Shield plan"),
             Middle::Transfers => (
                 m.coins.transfer.cursor,
-                super::transfer::escrows(m).len().max(1),
+                super::transfer::rows(m).max(1),
                 Middle::Transfers.title(),
             ),
             Middle::History => (
@@ -351,7 +351,7 @@ pub fn key_refusal(m: &Model, key: &str) -> Option<String> {
             }
             Some(_) => None,
         },
-        "E" | "T" | "P" | "J"
+        "E" | "T" | "P" | "J" | "X"
             if !matches!(selection(m), Selection::Shielded | Selection::Transfers) =>
         {
             Some(format!(
@@ -359,11 +359,16 @@ pub fn key_refusal(m: &Model, key: &str) -> Option<String> {
                 transfers_panel(m)
             ))
         }
+        "space" if selection(m) != Selection::Transfers => Some(format!(
+            "Mark: ‹space› marks the coin under the cursor; select it in {}.",
+            transfers_panel(m)
+        )),
+        "space" => super::transfer::refusal(m, ' '),
         "A" | "R" if selection(m) != Selection::Transfers => Some(format!(
             "Transfers: ‹{key}› acts on the pending transfer under the cursor; select it in {}.",
             transfers_panel(m)
         )),
-        "E" | "T" | "P" | "A" | "R" | "J" => {
+        "E" | "T" | "P" | "A" | "R" | "J" | "X" => {
             super::transfer::refusal(m, key.chars().next().unwrap_or(' '))
         }
         "H" if m.coins.shield.dialog.is_some()
@@ -380,13 +385,13 @@ pub fn key_refusal(m: &Model, key: &str) -> Option<String> {
     }
 }
 
-/// The Transfers panel as a refusal names it: History, while open, holds
+/// The Shielded panel as a refusal names it: History, while open, holds
 /// its place until ‹H› closes it.
 fn transfers_panel(m: &Model) -> &'static str {
     if m.coins.history.open {
-        "the Transfers panel, once ‹H› closes History"
+        "the Shielded panel, once ‹H› closes History"
     } else {
-        "the Transfers panel"
+        "the Shielded panel"
     }
 }
 
@@ -632,6 +637,8 @@ pub fn handle_key(m: &mut Model, ev: KeyEvent) -> Vec<Cmd> {
         KeyCode::Char('A') => Some("A"),
         KeyCode::Char('R') => Some("R"),
         KeyCode::Char('J') => Some("J"),
+        KeyCode::Char('X') => Some("X"),
+        KeyCode::Char(' ') => Some("space"),
         KeyCode::Char('H') => Some("H"),
         _ => None,
     };
@@ -652,8 +659,8 @@ pub fn handle_key(m: &mut Model, ev: KeyEvent) -> Vec<Cmd> {
         KeyCode::Char('H') => return toggle_history(m),
         KeyCode::Char('S') => return super::shield::request(m),
         KeyCode::Char('E') => return super::transfer::request_read(m),
-        KeyCode::Char('T') => return super::transfer::request_form(m, false),
-        KeyCode::Char('P') => return super::transfer::request_form(m, true),
+        KeyCode::Char(' ') => super::transfer::toggle_mark(m),
+        KeyCode::Char(key @ ('T' | 'P' | 'X')) => return super::transfer::request_form(m, key),
         KeyCode::Char(key @ ('A' | 'R' | 'J')) => return super::transfer::request(m, key),
         KeyCode::Esc if m.coins.transfer.dialog.is_some() => {
             m.coins.transfer.dialog = None;
@@ -699,7 +706,7 @@ pub fn handle_key(m: &mut Model, ev: KeyEvent) -> Vec<Cmd> {
             m.coins.transfer.cursor = m.coins.transfer.cursor.saturating_sub(1);
         }
         KeyCode::Down | KeyCode::Char('j') if transfers => {
-            let rows = super::transfer::escrows(m).len();
+            let rows = super::transfer::rows(m);
             m.coins.transfer.cursor = (m.coins.transfer.cursor + 1).min(rows.saturating_sub(1));
         }
         KeyCode::Up | KeyCode::Char('k') if history => {
@@ -1133,7 +1140,7 @@ mod coins_tests {
         assert_eq!((m.coins.cursor, middle(&m)), (1, Middle::Claim));
         m.coins.mint.dialog = None;
         assert_eq!(middle(&m), Middle::ShieldPlan);
-        // The shielded row shows the Transfers panel, and so does an open
+        // The shielded row shows the Shielded panel, and so does an open
         // transfer form whichever row is selected.
         handle_key(&mut m, key('j'));
         assert_eq!(
@@ -1267,10 +1274,11 @@ mod coins_tests {
         assert_eq!(place_edges(&mut m, [2, 2, 2]), [2, 2, 2]);
     }
 
-    /// `E`, `T`, `P` and `J` act with the shielded row or the Transfers
+    /// `E`, `T`, `P`, `J` and `X` act with the shielded row or the Shielded
     /// panel selected, `A` and `R` in the panel on the row under its
     /// cursor: `A` an incoming transfer, `R` an outgoing one past its refund
-    /// frame. Elsewhere each does nothing but say why.
+    /// frame; ‹space› marks in the panel. Elsewhere each does nothing but
+    /// say why.
     #[test]
     fn transfer_keys_act_only_on_shielded_coins() {
         use super::super::transfer::{Escrow, Read};
@@ -1288,12 +1296,13 @@ mod coins_tests {
             &mut m,
             Ok(Read {
                 coins: Some((2, 90)),
+                list: Vec::new(),
                 skipped: Default::default(),
                 escrows_failed: None,
                 escrows: vec![escrow(false, 0), escrow(true, 400), escrow(true, 900)],
             }),
         );
-        for c in ['E', 'T', 'P', 'A', 'R', 'J'] {
+        for c in ['E', 'T', 'P', 'A', 'R', 'J', 'X', ' '] {
             for (focus, cursor) in [
                 (CoinsFocus::Balances, 0),
                 (CoinsFocus::Balances, 1),
@@ -1307,12 +1316,16 @@ mod coins_tests {
                 let why = if matches!(c, 'A' | 'R') {
                     format!(
                         "Transfers: ‹{c}› acts on the pending transfer under the cursor; select \
-                         it in the Transfers panel."
+                         it in the Shielded panel."
                     )
+                } else if c == ' ' {
+                    "Mark: ‹space› marks the coin under the cursor; select it in the Shielded \
+                     panel."
+                        .to_string()
                 } else {
                     format!(
                         "Transfers: ‹{c}› acts on shielded coins; select the shielded row or \
-                         the Transfers panel."
+                         the Shielded panel."
                     )
                 };
                 assert_eq!(m.status_msg, why, "{c} {focus:?} {cursor}");
@@ -1323,7 +1336,7 @@ mod coins_tests {
         m.coins.focus = CoinsFocus::Balances;
         m.coins.cursor = 2;
         assert!(handle_key(&mut m, key('A')).is_empty());
-        assert!(m.status_msg.contains("select it in the Transfers panel"));
+        assert!(m.status_msg.contains("select it in the Shielded panel"));
         assert!(matches!(
             handle_key(&mut m, key('J')).as_slice(),
             [Cmd::TransferPrepare(_)]
@@ -1363,7 +1376,7 @@ mod coins_tests {
         handle_key(&mut m, key('j'));
         assert_eq!((m.coins.cursor, m.coins.transfer.cursor), (2, 2));
         assert!(handle_key(&mut m, key('j')).is_empty());
-        assert_eq!(m.status_msg, "Transfers: already at the last row.");
+        assert_eq!(m.status_msg, "Shielded: already at the last row.");
         assert!(row(&mut m, 2, 'T').is_empty());
         assert!(matches!(
             m.coins.transfer.dialog,
@@ -1629,7 +1642,7 @@ mod coins_tests {
     }
 
     /// While History holds the middle panel, a transfer key's refusal says
-    /// ‹H› closes it, as the Transfers panel shows only then.
+    /// ‹H› closes it, as the Shielded panel shows only then.
     #[test]
     fn transfer_refusals_under_history_name_its_key() {
         let mut m = Model::new();
@@ -1638,13 +1651,13 @@ mod coins_tests {
         for c in ["E", "T", "P", "J", "A", "R"] {
             let why = key_refusal(&m, c).unwrap();
             assert!(
-                why.ends_with("the Transfers panel, once ‹H› closes History."),
+                why.ends_with("the Shielded panel, once ‹H› closes History."),
                 "h_unnamed: {why}"
             );
         }
         handle_key(&mut m, key('H'));
         let why = key_refusal(&m, "A").unwrap();
-        assert!(why.ends_with("select it in the Transfers panel."), "{why}");
+        assert!(why.ends_with("select it in the Shielded panel."), "{why}");
     }
 
     /// ‹H› opens History in the middle panel, focused on its newest row,

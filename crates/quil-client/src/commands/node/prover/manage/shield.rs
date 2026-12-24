@@ -1091,6 +1091,10 @@ pub(crate) mod shield_tests {
                 "shard_no_provers",
             ),
             ("proving: budget", "proving"),
+            (
+                "coin 0xab has a pending spend this wallet submitted at 2026-01-01 00:00:00Z",
+                "coin_pending",
+            ),
             ("something new", "other"),
         ] {
             assert_eq!(error_class(error).0, class, "{error}");

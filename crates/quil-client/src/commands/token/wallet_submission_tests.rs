@@ -887,6 +887,36 @@ pub(crate) fn serve_left_out(
     serve_left_out_with(tc, listener, 0, false)
 }
 
+/// Journals a spend of the coin at `address`, submitted at unix second `at`,
+/// as another process of `tc`'s wallet does: its node still lists the coin.
+/// A later call for the coin replaces the entry.
+#[cfg(feature = "native-proof")]
+pub(crate) async fn spend_elsewhere(tc: &TokenCtx, address: [u8; 32], at: u64) {
+    let application = quil_execution::domains::QUIL_TOKEN;
+    let network =
+        quil_lattice_ct::confidential::transfer::network_identifier(tc.node_config.p2p.network);
+    let wallet = Arc::new(RecipientWallet::load(tc, &network, &application).unwrap());
+    let client = tc.connect().await.unwrap();
+    let (notes, _lines) = tokio::sync::mpsc::unbounded_channel();
+    let coins = crate::commands::token::output::capture(notes, wallet.scan_unspent(&client, 4, 16))
+        .await
+        .unwrap();
+    let coin = coins.iter().find(|coin| coin.address == address).unwrap();
+    let marker =
+        quil_execution::token_intrinsic::spent::marker_address(&network, &application, &coin.image)
+            .unwrap();
+    pending::PendingSpends::at(&tc.config_dir).record(pending::PendingSpend {
+        application,
+        operation: address,
+        receipt: None,
+        at,
+        inputs: vec![pending::SpentInput {
+            marker,
+            coin: Some(address),
+        }],
+    });
+}
+
 /// [`serve_left_out`]'s node, each listing followed by `tail` empty pages
 /// (other users' records, read in pages of eight), and with `broken` an
 /// escrow record the wallet cannot decode, which fails its escrow scan.
@@ -973,7 +1003,7 @@ fn serve_left_out_failing(
         expired_coins: expired == Some(false),
         expired_escrows: expired == Some(true),
     };
-    let server = quil_rpc::node_service::NodeRpcServer::new()
+    let server = quoting_node()
         .with_hypergraph_store(store)
         .with_coin_witness_provider(Arc::new(failing));
     serve_node(listener, server)
@@ -8207,6 +8237,124 @@ async fn a_coin_this_wallet_just_spent_is_not_selected_again() {
         after.len(),
         before.len() - addresses.len(),
         "only the spent coins are held"
+    );
+    node.stop().await;
+}
+
+/// The balance lists every coin it counts, one this wallet just spent as
+/// held; its count and total stay the node's, as `token balance` gives
+/// them.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn the_balance_lists_its_coins_and_marks_the_held() {
+    crate::retry::NO_WAIT.store(true, std::sync::atomic::Ordering::SeqCst);
+    let directory = tempfile::tempdir().unwrap();
+    let mut tc = paid_mint_ctx(directory.path(), "/ip4/127.0.0.1/tcp/1".into());
+    let network =
+        quil_lattice_ct::confidential::transfer::network_identifier(tc.node_config.p2p.network);
+    let wallet = Arc::new(
+        RecipientWallet::load(&tc, &network, &quil_execution::domains::QUIL_TOKEN).unwrap(),
+    );
+    let node = ServedCoins::start(&wallet, recording_node(Ok(())).0).await;
+    tc.connect_opts.listen_grpc_multiaddr = node.multiaddr.clone();
+    tc.submit_opts.listen_grpc_multiaddr = node.multiaddr.clone();
+    let total = |balance: &ConfidentialBalance| {
+        let list = &balance.list;
+        (
+            list.len(),
+            list.iter().map(|coin| coin.amount).sum::<u128>(),
+        )
+    };
+    let before = confidential_balance(&tc, 64, 16).await.unwrap();
+    assert!(before.list.len() > 1 && before.list.iter().all(|coin| !coin.held));
+    assert_eq!(before.coins, Some(total(&before)));
+    let (operations, spent) = cited_root_operations(&wallet, &node).await;
+    submit_checked(&wallet, &tc, &node, operations[0].1.clone()).await;
+    let after = confidential_balance(&tc, 64, 16).await.unwrap();
+    eprintln!("REACH balance after a spend");
+    let held: std::collections::BTreeSet<[u8; 32]> = after
+        .list
+        .iter()
+        .filter(|coin| coin.held)
+        .map(|coin| coin.address)
+        .collect();
+    assert_eq!(
+        held,
+        spent.iter().copied().collect(),
+        "held_unmarked: the coins just spent are not the held ones"
+    );
+    assert_eq!(
+        (after.coins, total(&after)),
+        (before.coins, total(&before)),
+        "a held coin left the balance"
+    );
+    node.stop().await;
+}
+
+/// `token split <coin> <amount>` creates the named coin and the remainder, so
+/// its automatic fee covers both: the quote equals the price of the growth
+/// admission counts in the split it builds.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_split_is_quoted_for_every_coin_it_creates() {
+    use quil_lattice_ct::confidential::transfer::Transfer;
+    let directory = tempfile::tempdir().unwrap();
+    let mut tc = paid_mint_ctx(directory.path(), "/ip4/127.0.0.1/tcp/1".into());
+    let wallet = Arc::new(
+        RecipientWallet::load(&tc, &[31; 32], &quil_execution::domains::QUIL_TOKEN).unwrap(),
+    );
+    let node = ServedCoins::start(&wallet, quoting_node()).await;
+    tc.connect_opts.listen_grpc_multiaddr = node.multiaddr.clone();
+    tc.submit_opts.listen_grpc_multiaddr = node.multiaddr.clone();
+    let owned = wallet
+        .clone()
+        .scan_spendable(&node.client, 64, 16)
+        .await
+        .unwrap();
+    let coin = owned.iter().max_by_key(|coin| *coin.amount).unwrap();
+    let outputs = split_amounts(*coin.amount, &[1], 1, compile_limits().max_outputs).unwrap();
+    assert_eq!(outputs.len(), 2, "the fixture's coin leaves a remainder");
+    let (root, paths) = wallet
+        .witnesses(&node.client, &[(coin.address, &coin.output)])
+        .await
+        .unwrap();
+    let spend = Spend {
+        coins: vec![(coin.address, coin.output.clone())],
+        root,
+        paths,
+    };
+    let recipients: Vec<_> = outputs
+        .into_iter()
+        .map(|amount| (wallet.address().clone(), amount))
+        .collect();
+    let split = Transfer {
+        statement: spend_statement(&wallet, &spend, &recipients, 1),
+        proof: placeholder_proof(),
+    }
+    .encode()
+    .unwrap();
+    let growth = quil_execution::token_intrinsic::cost::state_growth(&split).unwrap();
+    let needed = quoted_quil_fee_for_cost(&tc, None, growth, false)
+        .await
+        .unwrap();
+    // No automatic fee is allowed, so the command stops at its quote and
+    // names it.
+    tc.max_fee = 0;
+    let error = run_token_command(&tc, &["token", "split", &hex::encode(coin.address), "1"])
+        .await
+        .unwrap_err()
+        .to_string();
+    let quoted: u128 = error
+        .strip_prefix("the estimated fee of ")
+        .and_then(|rest| rest.split_once(" base units exceeds"))
+        .unwrap_or_else(|| panic!("no quote in: {error}"))
+        .0
+        .parse()
+        .unwrap();
+    eprintln!("REACH split quote {quoted}, admission {needed}");
+    assert_eq!(
+        quoted, needed,
+        "split_underquoted: the split's quote does not cover what admission charges"
     );
     node.stop().await;
 }

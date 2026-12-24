@@ -31,7 +31,9 @@ mod linkage_tests;
 #[path = "wallet_submission_tests.rs"]
 mod submission_tests;
 #[cfg(all(test, feature = "native-proof"))]
-pub(crate) use submission_tests::{serve_left_out, serve_left_out_expiring, serve_left_out_with};
+pub(crate) use submission_tests::{
+    serve_left_out, serve_left_out_expiring, serve_left_out_with, spend_elsewhere,
+};
 
 #[cfg(feature = "native-proof")]
 #[path = "wallet_mint_status.rs"]
@@ -50,6 +52,8 @@ mod paid_bundle;
 mod pending;
 #[cfg(feature = "native-proof")]
 pub(super) use paid_bundle::run_custom_mint_resume;
+#[cfg(feature = "native-proof")]
+pub(crate) use pending::NamedPending;
 #[path = "wallet_inclusion.rs"]
 pub(super) mod inclusion;
 #[cfg(feature = "native-proof")]
@@ -328,6 +332,44 @@ fn select_coins(
         }
     }
     anyhow::bail!("insufficient node-reported unspent funds")
+}
+
+/// All the `named` coins, in their order, and the change they leave after
+/// `amount` and `fee`; an error when they do not cover both.
+#[cfg(feature = "native-proof")]
+fn take_named(
+    mut coins: Vec<OwnedCoin>,
+    named: &[[u8; 32]],
+    amount: u128,
+    fee: u128,
+    max_inputs: usize,
+) -> anyhow::Result<(Vec<OwnedCoin>, Zeroizing<u128>)> {
+    anyhow::ensure!(
+        named.len() <= max_inputs,
+        "a transfer spends at most {max_inputs} coins"
+    );
+    let selected = named
+        .iter()
+        .map(|address| {
+            coins
+                .iter()
+                .position(|coin| coin.address == *address)
+                .map(|index| coins.swap_remove(index))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "coin 0x{} is not an unspent coin of this wallet",
+                        hex::encode(address)
+                    )
+                })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let change = selected
+        .iter()
+        .try_fold(0u128, |sum, coin| sum.checked_add(*coin.amount))
+        .zip(amount.checked_add(fee))
+        .and_then(|(total, spent)| total.checked_sub(spent))
+        .ok_or_else(|| anyhow::anyhow!("the named coins do not cover the amount and the fee"))?;
+    Ok((selected, Zeroizing::new(change)))
 }
 
 /// Coins or escrows a scan page asks for: the most a node serves, so a
@@ -3563,7 +3605,7 @@ impl RecipientWallet {
             .clone()
             .scan_spendable_with(client, max_pages, max_owned, &mut ScanReport::default())
             .await?;
-        // A command naming its coins takes them as named.
+        // Named coins go by the action's `NamedPending` instead.
         #[cfg(feature = "native-proof")]
         let coins = self.hold_pending(coins)?;
         Ok(coins)
@@ -3603,6 +3645,63 @@ impl RecipientWallet {
             Some(missing) => Err(report.not_kept(missing)),
             None => Ok(coins),
         }
+    }
+
+    /// [`Self::scan_spendable_named`] for an action that submits from this
+    /// scan: `pending` says what it does with a named coin whose spend is
+    /// pending.
+    #[cfg(feature = "native-proof")]
+    async fn scan_named(
+        self: std::sync::Arc<Self>,
+        client: &quil_types::proto::node::node_service_client::NodeServiceClient<
+            tonic::transport::Channel,
+        >,
+        max_pages: usize,
+        max_owned: usize,
+        named: &[[u8; 32]],
+        pending: NamedPending,
+    ) -> anyhow::Result<Vec<OwnedCoin>> {
+        let coins = self
+            .clone()
+            .scan_spendable_named(client, max_pages, max_owned, named)
+            .await?;
+        if pending == NamedPending::Refuse {
+            self.refuse_pending(&coins, named)?;
+        }
+        Ok(coins)
+    }
+
+    /// The coins a merge that names none takes, and their total: the largest
+    /// without a pending spend, for the merge and its preview alike.
+    #[cfg(feature = "native-proof")]
+    async fn scan_unnamed_merge(
+        self: std::sync::Arc<Self>,
+        client: &quil_types::proto::node::node_service_client::NodeServiceClient<
+            tonic::transport::Channel,
+        >,
+        max_pages: usize,
+        max_owned: usize,
+        max_inputs: usize,
+    ) -> anyhow::Result<(Vec<OwnedCoin>, u128)> {
+        let coins = self
+            .clone()
+            .scan_spendable_with(client, max_pages, max_owned, &mut ScanReport::default())
+            .await?;
+        let (free, left) = self.split_pending(coins)?;
+        let until = left
+            .iter()
+            .map(|(_, at)| at + pending::HOLD.as_secs())
+            .max();
+        if let Some(until) = until {
+            anyhow::ensure!(
+                free.iter().filter(|coin| *coin.amount > 0).count() >= 2,
+                "merging requires at least two unspent coins without a pending spend; {} more \
+                 of this wallet's have one and are free again if it is refused, else after {}",
+                left.len(),
+                super::shield_pacing::utc(until)
+            );
+        }
+        merge_selection(free, &[], max_inputs)
     }
 
     async fn scan_spendable_with(
@@ -6320,8 +6419,8 @@ pub(crate) fn check_recipient(tc: &TokenCtx, recipient: &str, escrow: bool) -> a
     }
 }
 
-/// The coins `token merge all` would merge and their total: a wallet scan
-/// with `token`'s default bounds.
+/// The coins `token merge all` would merge and their total, picked by the
+/// same scan with `token`'s default bounds.
 #[cfg(feature = "native-proof")]
 pub(crate) async fn merge_preview(tc: &TokenCtx) -> anyhow::Result<(usize, u128)> {
     let network =
@@ -6332,10 +6431,14 @@ pub(crate) async fn merge_preview(tc: &TokenCtx) -> anyhow::Result<(usize, u128)
         &quil_execution::domains::QUIL_TOKEN,
     )?);
     let client = tc.connect().await?;
-    let owned = wallet
-        .scan_unspent(&client, super::SCAN_PAGES_UNCAPPED, super::SCAN_MAX_COINS)
+    let (selected, total) = wallet
+        .scan_unnamed_merge(
+            &client,
+            super::SCAN_PAGES_UNCAPPED,
+            super::SCAN_MAX_COINS,
+            compile_limits().max_inputs,
+        )
         .await?;
-    let (selected, total) = merge_selection(owned, &[], compile_limits().max_inputs)?;
     Ok((selected.len(), total))
 }
 
@@ -6398,16 +6501,36 @@ pub(crate) async fn list_escrows(
     Ok((escrows, skipped))
 }
 
+/// A coin of [`ConfidentialBalance`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BalanceCoin {
+    pub address: [u8; 32],
+    pub amount: u128,
+    /// This wallet spent it lately and the node still lists it unspent: a
+    /// command that picks its own coins leaves it out.
+    pub held: bool,
+}
+
+/// What [`confidential_balance`] read.
+pub(crate) struct ConfidentialBalance {
+    /// The unspent coins' count and total; `None` while the application
+    /// holds no coin at all.
+    pub coins: Option<(usize, u128)>,
+    /// Those coins, in scan order.
+    pub list: Vec<BalanceCoin>,
+    /// The coins the scan left out of the balance.
+    pub skipped: SkippedCoins,
+}
+
 /// This wallet's unspent confidential QUIL coins and their total, as
 /// `token balance` counts them: a full scan of the coins, recovered here,
 /// each recovered coin's spent marker read from the configured node's
-/// GLOBAL state. `None` while the application holds no coin at all. With
-/// them, the coins the scan left out of the balance.
+/// GLOBAL state. A held coin is counted, and listed as held.
 pub(crate) async fn confidential_balance(
     tc: &TokenCtx,
     max_pages: usize,
     max_coins: usize,
-) -> anyhow::Result<(Option<(usize, u128)>, SkippedCoins)> {
+) -> anyhow::Result<ConfidentialBalance> {
     let network =
         quil_lattice_ct::confidential::transfer::network_identifier(tc.node_config.p2p.network);
     let wallet = std::sync::Arc::new(RecipientWallet::load(
@@ -6417,10 +6540,12 @@ pub(crate) async fn confidential_balance(
     )?);
     let client = tc.connect().await?;
     let mut report = ScanReport::default();
-    let coins = wallet
+    let scanned = wallet
+        .clone()
         .scan_unspent_or_rootless(&client, max_pages, max_coins, &mut report)
         .await?;
-    let balance = coins
+    let coins = scanned
+        .as_ref()
         .map(|coins| {
             let total = coins
                 .iter()
@@ -6429,7 +6554,25 @@ pub(crate) async fn confidential_balance(
             anyhow::Ok((coins.len(), total))
         })
         .transpose()?;
-    Ok((balance, report.skipped()))
+    let scanned = scanned.unwrap_or_default();
+    #[cfg(feature = "native-proof")]
+    let held = wallet.held_since(&scanned)?;
+    #[cfg(not(feature = "native-proof"))]
+    let held = vec![None::<u64>; scanned.len()];
+    let list = scanned
+        .iter()
+        .zip(held)
+        .map(|(coin, held)| BalanceCoin {
+            address: coin.address,
+            amount: *coin.amount,
+            held: held.is_some(),
+        })
+        .collect();
+    Ok(ConfidentialBalance {
+        coins,
+        list,
+        skipped: report.skipped(),
+    })
 }
 
 pub(super) async fn run_escrows(
@@ -6514,9 +6657,16 @@ fn coins_header(amounts: &[u128], quil: bool, verbose: bool) -> anyhow::Result<S
 /// headroom covers a small move; a larger one is answered with the price the
 /// refresh just reported, by re-quoting and rebuilding rather than making the
 /// caller retry by hand. An explicit fee is exact by contract, never re-quoted.
+///
+/// `named` coins are all spent, the rest of them returned as change, and
+/// `pending` says whether one with a pending spend is; with none named the
+/// transfer picks its own.
+#[allow(clippy::too_many_arguments)] // the transfer's parts, as its callers name them
 pub(crate) async fn run_transfer(
     tc: &TokenCtx,
     application: &str,
+    named: &[[u8; 32]],
+    pending: NamedPending,
     recipient: &str,
     amount: u128,
     requested_fee: Option<u128>,
@@ -6541,11 +6691,16 @@ pub(crate) async fn run_transfer(
         loop {
             attempt += 1;
             let fee = transfer_fee(tc, &application, requested_fee, limits.max_inputs).await?;
-            let coins = wallet
-                .clone()
-                .scan_spendable(&client, max_pages, max_coins)
-                .await?;
-            let (selected, change) = select_coins(coins, amount, fee, limits.max_inputs)?;
+            let scan = wallet.clone();
+            let (selected, change) = if named.is_empty() {
+                let coins = scan.scan_spendable(&client, max_pages, max_coins).await?;
+                select_coins(coins, amount, fee, limits.max_inputs)?
+            } else {
+                let coins = scan
+                    .scan_named(&client, max_pages, max_coins, named, pending)
+                    .await?;
+                take_named(coins, named, amount, fee, limits.max_inputs)?
+            };
             let mut destinations = vec![(recipient.clone(), amount)];
             if *change != 0 {
                 destinations.push((wallet.address().clone(), *change));
@@ -7768,10 +7923,12 @@ pub(super) async fn settlement_claim(
 /// Split one unspent coin into the requested pieces plus remainder, all owned
 /// by this wallet. One transaction yields at most the circuit's output count.
 #[cfg(feature = "native-proof")]
-pub(super) async fn run_split(
+#[allow(clippy::too_many_arguments)] // the split's parts, as its callers name them
+pub(crate) async fn run_split(
     tc: &TokenCtx,
     application: &str,
     coin: &str,
+    pending: NamedPending,
     pieces: &[u128],
     fee: u128,
     max_pages: usize,
@@ -7791,7 +7948,7 @@ pub(super) async fn run_split(
     let mut client = tc.connect().await?;
     let coins = wallet
         .clone()
-        .scan_spendable_named(&client, max_pages, max_coins, &[coin_address])
+        .scan_named(&client, max_pages, max_coins, &[coin_address], pending)
         .await?;
     let source = coins
         .into_iter()
@@ -7818,13 +7975,16 @@ pub(super) async fn run_split(
     inclusion::follow(tc, &wallet, "split", submitted, follow).await
 }
 
-/// Merge the named coins (or the largest unspent coins) into one coin owned by
-/// this wallet. One transaction consumes at most the circuit's input count.
+/// Merge the named coins (or the largest unspent coins without a pending
+/// spend) into one coin owned by this wallet. One transaction consumes at most
+/// the circuit's input count.
 #[cfg(feature = "native-proof")]
+#[allow(clippy::too_many_arguments)] // the merge's parts, as its callers name them
 pub(crate) async fn run_merge(
     tc: &TokenCtx,
     application: &str,
     coins: &[String],
+    pending: NamedPending,
     fee: u128,
     max_pages: usize,
     max_coins: usize,
@@ -7845,11 +8005,17 @@ pub(crate) async fn run_merge(
     let wallet = std::sync::Arc::new(RecipientWallet::load(tc, &network, &application)?);
     let limits = compile_limits();
     let mut client = tc.connect().await?;
-    let owned = wallet
-        .clone()
-        .scan_spendable_named(&client, max_pages, max_coins, &requested)
-        .await?;
-    let (selected, total) = merge_selection(owned, &requested, limits.max_inputs)?;
+    let scan = wallet.clone();
+    let (selected, total) = if requested.is_empty() {
+        // Boxed: polled inline it overflows a 2 MiB thread stack in a debug
+        // build.
+        Box::pin(scan.scan_unnamed_merge(&client, max_pages, max_coins, limits.max_inputs)).await?
+    } else {
+        let owned = scan
+            .scan_named(&client, max_pages, max_coins, &requested, pending)
+            .await?;
+        merge_selection(owned, &requested, limits.max_inputs)?
+    };
     let merged = total
         .checked_sub(fee)
         .filter(|merged| *merged > 0)
@@ -10489,6 +10655,54 @@ mod tests {
             .0;
         assert!(select_coins(duplicate, 10, 0, 2).is_err());
     }
+
+    /// A transfer that names its coins spends all of them and no other: the
+    /// change is what they leave, and a larger coin never stands in.
+    #[cfg(feature = "native-proof")]
+    #[test]
+    fn a_transfer_takes_exactly_its_named_coins() {
+        let keys = sntrup761::Sntrup761KeyPair::generate();
+        let wallet = RecipientWallet::from_keys(
+            &[61; 32],
+            &[62; 32],
+            &keys.public,
+            Zeroizing::new(keys.secret),
+        )
+        .unwrap();
+        let coins = |amounts: &[u128]| {
+            let outputs = amounts
+                .iter()
+                .enumerate()
+                .map(|(i, amount)| {
+                    let created =
+                        create_output(&wallet.context, wallet.address(), *amount).unwrap();
+                    ([i as u8 + 1; 32], created.output)
+                })
+                .collect();
+            wallet.recover_page(outputs).unwrap().0
+        };
+        let named = |addresses: &[[u8; 32]], amount| {
+            take_named(coins(&[1, 20, 3, 4]), addresses, amount, 2, 3).map(|(selected, change)| {
+                let selected: Vec<u8> = selected.iter().map(|coin| coin.address[0]).collect();
+                (selected, *change)
+            })
+        };
+        assert_eq!(
+            named(&[[4; 32], [1; 32], [3; 32]], 1).unwrap(),
+            (vec![4, 1, 3], 5),
+            "named_taken: other coins than the named were taken"
+        );
+        assert_eq!(named(&[[4; 32]], 2).unwrap(), (vec![4], 0));
+        let short = named(&[[4; 32], [1; 32]], 4).unwrap_err().to_string();
+        assert_eq!(short, "the named coins do not cover the amount and the fee");
+        assert!(named(&[[2; 32]], u128::MAX).is_err());
+        assert!(named(&[[9; 32]], 1)
+            .unwrap_err()
+            .to_string()
+            .contains(&hex::encode([9; 32])));
+        assert!(named(&[[1; 32], [2; 32], [3; 32], [4; 32]], 1).is_err());
+    }
+
     #[test]
     fn wallet_prepares_pending_claims_from_authenticated_recovery_and_selected_authority() {
         use quil_execution::token_intrinsic::escrow::{create_escrow, StoredEscrow};
