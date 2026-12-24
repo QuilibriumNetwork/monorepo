@@ -3427,6 +3427,8 @@ pub fn activate_app_consensus_cw(
 fn refusal_text(reason: &str) -> &'static str {
     if reason == crate::frame_bound::PAST_PROOF_CAP {
         "it carries more proofs than a proposal may"
+    } else if reason == crate::frame_bound::PAST_DELIVERY_CAP {
+        "it carries more coin deliveries than a proposal may"
     } else {
         "its contents do not match its declared roots"
     }
@@ -3437,9 +3439,11 @@ mod tests {
     use super::*;
     use quil_types::crypto::Signer as _;
 
-    /// A proposal past the proof cap is not reported as a root mismatch.
+    /// A proposal past the proof cap or the delivery cap is not reported as a
+    /// root mismatch.
     #[test]
-    fn a_refusal_past_the_proof_cap_names_its_cause() {
+    fn a_refusal_past_a_cap_names_its_cause() {
+        assert!(refusal_text(crate::frame_bound::PAST_DELIVERY_CAP).contains("coin deliveries"));
         assert!(refusal_text(crate::frame_bound::PAST_PROOF_CAP).contains("more proofs"));
         assert!(refusal_text("fee total differs").contains("declared roots"));
     }

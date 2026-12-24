@@ -171,7 +171,7 @@ fn ordinary(n: u8) -> Vec<u8> {
 
 /// A delivery into `block` at `seq`: an escrow's, or with `coin` the coin
 /// envelope, whose header differs in its version only.
-fn delivery(block: u64, seq: u64, coin: bool) -> Vec<u8> {
+pub(super) fn delivery(block: u64, seq: u64, coin: bool) -> Vec<u8> {
     let mut inner = CoinDelivery {
         network: TokenPolicy::for_network(0).network,
         application: QUIL_TOKEN,

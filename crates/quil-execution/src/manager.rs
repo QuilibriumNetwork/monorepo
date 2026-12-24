@@ -3157,8 +3157,9 @@ impl ExecutionEngineManager {
     }
 
     /// Deliveries (`0x051A` operation bytes) of committed outputs the shard
-    /// `filter` owns and has not yet taken, at most
-    /// [`MAX_DELIVERIES_PER_FRAME`]. `global` holds GLOBAL state and `clock`
+    /// `filter` owns and has not yet taken, at most `room`, what the
+    /// proposal's other bundles leave of [`MAX_DELIVERIES_PER_FRAME`].
+    /// `global` holds GLOBAL state and `clock`
     /// canonical global frames; each record is proven at the newest global
     /// root retained at or before `anchor`. `operation(executing filter,
     /// source frame, tx id)` supplies the bytes of the committed operation,
@@ -3175,11 +3176,12 @@ impl ExecutionEngineManager {
         clock: &dyn quil_types::store::ClockStore,
         filter: &[u8],
         anchor: u64,
+        room: usize,
         operation: &dyn Fn(&[u8], u64, &[u8; 32]) -> Option<(u32, Vec<u8>)>,
     ) -> Result<Vec<Vec<u8>>> {
         #[cfg(not(feature = "native-proof"))]
         {
-            let _ = (global, clock, filter, anchor, operation);
+            let _ = (global, clock, filter, anchor, room, operation);
             Ok(Vec::new())
         }
         #[cfg(feature = "native-proof")]
@@ -3196,7 +3198,8 @@ impl ExecutionEngineManager {
                 quil_lattice_ct::confidential::transfer::network_identifier(self.pricing_network());
             let pending = self.pending_census(global.clone(), filter)?.items;
             let global = crate::hypergraph_state::HypergraphState::new(global);
-            take_deliverable(pending, delivery::MAX_DELIVERIES_PER_FRAME, |item| {
+            let room = room.min(delivery::MAX_DELIVERIES_PER_FRAME);
+            take_deliverable(pending, room, |item| {
                 // Where it ran is where its bytes are: the commit recorded it.
                 let Some(source) = item.source_shard.bits() else {
                     return Ok(None);

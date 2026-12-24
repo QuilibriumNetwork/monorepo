@@ -2133,20 +2133,27 @@ fn submission_undelivered(domain: &[u8], reason: String) -> quil_rpc::SubmitRefu
 }
 
 /// Refuse a shard submission no leader can propose any more, with the reason
-/// its sender needs: `payload` is a canonical bundle past the proofs a
-/// proposal may carry, and at GLOBAL frame `frame` a leader as far along as
-/// this node only anchors where voters refuse it
-/// (`never_proposable_proof_units`, the rule shards refuse arrivals by).
-/// No resend can make it fit.
+/// its sender needs: `payload` is a canonical bundle past the proofs or the
+/// coin deliveries a proposal may carry, and at GLOBAL frame `frame` a leader
+/// as far along as this node only anchors where voters refuse it
+/// (`never_proposable_proof_units`, the rule shards refuse arrivals by, and
+/// `never_proposable_deliveries`). No resend can make it fit.
 fn refuse_unproposable(payload: &[u8], frame: u64) -> Result<(), quil_rpc::SubmitRefusal> {
-    match quil_engine::frame_bound::never_proposable_proof_units(payload, || frame) {
-        None => Ok(()),
-        Some(units) => Err(quil_rpc::SubmitRefusal::invalid(format!(
+    use quil_engine::frame_bound;
+    if let Some(units) = frame_bound::never_proposable_proof_units(payload, || frame) {
+        return Err(quil_rpc::SubmitRefusal::invalid(format!(
             "the bundle carries {units} proof units, past the {} a proposal may carry; \
              split its operations over more bundles",
-            quil_engine::frame_bound::MAX_PROOF_UNITS
-        ))),
+            frame_bound::MAX_PROOF_UNITS
+        )));
     }
+    if let Some(deliveries) = frame_bound::never_proposable_deliveries(payload, || frame) {
+        return Err(quil_rpc::SubmitRefusal::invalid(format!(
+            "the bundle carries {deliveries} coin deliveries, past the {} a proposal may carry",
+            quil_execution::token_intrinsic::constants::MAX_DELIVERIES_PER_FRAME
+        )));
+    }
+    Ok(())
 }
 
 /// Shard-domain message (token / app intrinsic). App engines collect request
@@ -9579,6 +9586,37 @@ mod shard_submission_tests {
         );
         assert!(refuse_unproposable(&transfers(65), 103).is_ok());
         assert!(refuse_unproposable(&transfers(64), 104).is_ok());
+    }
+
+    /// From the delivery cap frame a bundle past that cap is refused the same
+    /// way, and before it admitted.
+    #[test]
+    fn a_bundle_past_the_delivery_cap_is_refused_with_its_reason() {
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        std::env::set_var("QUIL_DELIVERY_CAP_FRAME", "100");
+        let deliveries = |count: usize| {
+            let tp = quil_execution::token_intrinsic::constants::TYPE_COIN_DELIVERY;
+            let request = Some(CanonicalMessageRequest {
+                inner_type_prefix: tp,
+                inner_bytes: tp.to_be_bytes().to_vec(),
+            });
+            CanonicalMessageBundle {
+                requests: vec![request; count],
+                timestamp: 1,
+            }
+            .to_canonical_bytes()
+            .unwrap()
+        };
+        let refusal = refuse_unproposable(&deliveries(65), 104)
+            .expect_err("a bundle of 65 deliveries is refused once the cap binds");
+        assert!(!refusal.retry);
+        assert!(
+            refusal.reason.contains("65 coin deliveries, past the 64"),
+            "{}",
+            refusal.reason
+        );
+        assert!(refuse_unproposable(&deliveries(65), 103).is_ok());
+        assert!(refuse_unproposable(&deliveries(64), 104).is_ok());
     }
 
     async fn start_node(config: &quil_config::P2PConfig) -> LoneNode {

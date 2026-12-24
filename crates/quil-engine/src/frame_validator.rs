@@ -17,15 +17,7 @@ pub(crate) mod history_tests;
 /// Whether the bundle `canonical` carries a delivery, which only the proposer
 /// of a shard frame builds.
 pub(crate) fn carries_delivery(canonical: &[u8]) -> bool {
-    use quil_execution::message_envelope::CanonicalMessageBundle;
-    use quil_execution::token_intrinsic::constants::TYPE_COIN_DELIVERY;
-    CanonicalMessageBundle::from_canonical_bytes(canonical).is_ok_and(|bundle| {
-        bundle
-            .requests
-            .iter()
-            .flatten()
-            .any(|request| request.inner_type_prefix == TYPE_COIN_DELIVERY)
-    })
+    crate::frame_bound::bundle_deliveries(canonical) > 0
 }
 
 /// Judges the deliveries of bundles by the orphan records of one GLOBAL

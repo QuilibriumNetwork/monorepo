@@ -591,6 +591,12 @@ async fn node_main() -> anyhow::Result<ExitCode> {
         limit = quil_engine::frame_bound::MAX_PROOF_UNITS,
         "proposals past the proofs one may carry refused"
     );
+    let delivery_cap_from = quil_engine::frame_bound::init_delivery_cap_frame(args.network);
+    info!(
+        delivery_cap_frame = %if delivery_cap_from == u64::MAX { "never".to_string() } else { delivery_cap_from.to_string() },
+        limit = quil_execution::token_intrinsic::constants::MAX_DELIVERIES_PER_FRAME,
+        "proposals past the coin deliveries one may carry refused"
+    );
     let seal_drain_from =
         quil_execution::global_intrinsic::handoff::init_seal_drain_frame(args.network);
     info!(
