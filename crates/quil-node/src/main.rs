@@ -72,11 +72,11 @@ mod master_node;
 mod jemalloc_purge;
 mod jemalloc_retained;
 mod mem_stats;
+mod rpc_traffic_log;
 mod storage_watch;
 
 mod metrics_tui;
 mod rpc_metrics;
-mod rpc_traffic_log;
 
 #[cfg(test)]
 mod required_anchor_tests;

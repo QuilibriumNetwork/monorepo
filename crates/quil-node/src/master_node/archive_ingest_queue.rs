@@ -334,8 +334,10 @@ fn run(
 mod tests {
     use super::*;
 
+    /// The bound only ends a test that hangs: printing a caught panic's
+    /// backtrace alone can take over ten seconds on a loaded runner.
     fn wait_until(what: &str, done: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !done() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(5));
