@@ -13,6 +13,8 @@ use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
 mod fh_anchor_repro_tests;
 #[path = "frame_materializer_finalization_tests.rs"]
 mod finalization_tests;
+#[path = "frame_materializer_held_state_tests.rs"]
+mod held_state_tests;
 #[path = "frame_materializer_lease_verify_tests.rs"]
 mod lease_verify_tests;
 #[path = "frame_materializer_pipeline_tests.rs"]

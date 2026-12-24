@@ -188,6 +188,19 @@ impl GlobalParentLimits {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What each ancestor executed on this thread takes, beside the time it
+    /// does take.
+    pub(super) static ANCESTOR_TIME: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
+    /// What each capture between two ancestors takes, likewise.
+    pub(super) static CAPTURE_TIME: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
+    /// The captures made to keep executed ancestors on this thread.
+    pub(super) static CAPTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What a leader's trial of its own proved frame found.
 #[derive(Clone, Debug)]
 enum WriteTrial {
@@ -1698,14 +1711,14 @@ impl GlobalParentExecutor {
             number,
             crate::stage_clock::SLOW_EXECUTION,
         );
-        let started = Instant::now();
+        let started = std::cell::Cell::new(Instant::now());
         let turn = if for_proposal {
             (self.trial_clock)()
         } else {
             Duration::ZERO
         };
         let deadline = || {
-            if started.elapsed() > self.limits.max_elapsed {
+            if started.get().elapsed() > self.limits.max_elapsed {
                 Err(unavailable("selected GLOBAL execution deadline exceeded"))
             } else {
                 Ok(())
@@ -1870,6 +1883,8 @@ impl GlobalParentExecutor {
             };
             #[cfg(test)]
             let result = self.with_planted(result, header.frame_number);
+            #[cfg(test)]
+            started.set(started.get() - ANCESTOR_TIME.get());
             consumed.extend(result.consumed_bundles);
             seat_parts.extend(result.seat_parts);
         }
@@ -1934,7 +1949,7 @@ impl GlobalParentExecutor {
             ancestry,
             state,
             context,
-            started,
+            started: started.get(),
             turn,
             max_elapsed: self.limits.max_elapsed,
             limits: self.limits,

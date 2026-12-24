@@ -100,6 +100,64 @@ impl Fixture {
     }
 }
 
+/// The metadata a GLOBAL node lets a branch add.
+fn node_limits() -> ExecutionForkLimits {
+    let mut limits = limits();
+    limits.overlay.max_read_operations = 10_000_000;
+    limits.max_metadata_entries = 100_000;
+    limits.max_metadata_bytes = 64 << 20;
+    limits
+}
+
+fn node_capture(crdt: &HypergraphCrdt) -> Result<ExecutionFork> {
+    crdt.lock_execution_capture()?
+        .fork(node_limits(), record_store)
+}
+
+/// Application `n` of those [`deploy`] writes.
+fn deployed(n: u32) -> Location {
+    let mut app_address = [0x11; 32];
+    // The first byte spreads them over the GLOBAL trees.
+    app_address[0] = n as u8 & 0x7f;
+    app_address[1..5].copy_from_slice(&n.to_be_bytes());
+    Location {
+        app_address,
+        data_address: [1; 32],
+    }
+}
+
+/// Commit `applications`, of one vertex each, as `frame`.
+fn deploy(crdt: &HypergraphCrdt, applications: std::ops::Range<u32>, frame: u64) {
+    for n in applications {
+        crdt.add_vertex(&deployed(n), b"deployed").unwrap();
+    }
+    crdt.commit_with_global_cursor(frame, &crate::encoding::global_materialized_cursor_key())
+        .unwrap();
+}
+
+/// Applications only ever add up. A state holding more of them than a branch
+/// may add is captured, executed on and captured again.
+#[test]
+fn a_state_of_more_applications_than_a_branch_may_add_is_captured() {
+    const LIVE: u32 = 12_000;
+    let fixture = Fixture::new(true, true);
+    deploy(&fixture.crdt, 0..LIVE, 1);
+    let branch = node_capture(&fixture.crdt)
+        .unwrap_or_else(|error| panic!("CAPTURE-LIVE: a held state was refused: {error}"));
+    assert_eq!(branch.crdt.total_size(), fixture.crdt.total_size());
+    deploy(&branch.crdt, LIVE..LIVE + 10, 2);
+    let child = node_capture(&branch.crdt)
+        .unwrap_or_else(|error| panic!("CAPTURE-LIVE: a branch over it was refused: {error}"));
+    for n in [0, LIVE - 1, LIVE + 9] {
+        assert_eq!(
+            child.crdt.get_vertex_data_checked(&deployed(n)).unwrap(),
+            Some(b"deployed".to_vec())
+        );
+    }
+    branch.overlay.close();
+    child.overlay.close();
+}
+
 struct Observer(AtomicUsize);
 impl quil_types::store::LocalVertexCommitObserver for Observer {
     fn committed<'a>(&self, _: &mut dyn Iterator<Item = (&'a [u8], &'a [u8])>) {
