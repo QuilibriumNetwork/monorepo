@@ -806,15 +806,7 @@ mod tests {
 
         /// Run `step` with the stubs on PATH.
         fn run<T>(&self, step: impl FnOnce() -> T) -> T {
-            static PATH: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _one = PATH.lock().unwrap_or_else(|e| e.into_inner());
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let mut dirs = vec![self.0.path().to_path_buf()];
-            dirs.extend(std::env::split_paths(&path));
-            std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
-            let done = step();
-            std::env::set_var("PATH", path);
-            done
+            crate::test_binaries::with_path(self.0.path(), step)
         }
 
         /// The commands run so far, one per line.

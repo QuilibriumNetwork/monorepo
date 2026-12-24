@@ -319,6 +319,36 @@ mod tests {
         }
     }
 
+    /// A loader whose `ldd` prints a line qclient does not know: the
+    /// release is linked. Refused, no install, update or auto-update
+    /// passed on that host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_release_with_an_unknown_ldd_report_is_not_refused() {
+        let report = "echo '\tlibc.so.6 => /lib/libc.so.6 (0x7f00)'; echo 'loader: prelinked'";
+        let checked = crate::test_binaries::with_command("ldd", report, || {
+            check(Path::new("/opt/node-2.1.0.25-linux-amd64"))
+        });
+        assert!(checked.is_ok(), "unknown_ldd_refused: {checked:?}");
+    }
+
+    /// An `ldd` that never ends, its child holding its output open: the
+    /// check gives up on it and the release is linked. Waited on, it held
+    /// the update lock, so every later update was refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hung_ldd_does_not_hold_the_check() {
+        let (ended, end) = std::sync::mpsc::channel();
+        let checked = crate::test_binaries::with_command("ldd", crate::test_binaries::HUNG, || {
+            std::thread::spawn(move || {
+                ended.send(check(Path::new("/opt/node-2.1.0.25-linux-amd64")))
+            });
+            end.recv_timeout(std::time::Duration::from_secs(60))
+        });
+        let checked = checked.expect("hung_ldd_waited_on");
+        assert!(checked.is_ok(), "hung_ldd_refused: {checked:?}");
+    }
+
     /// The refusal names each missing library with its package under the
     /// host's package manager and the command installing them once each;
     /// a library no package lists and a version still named; nothing
