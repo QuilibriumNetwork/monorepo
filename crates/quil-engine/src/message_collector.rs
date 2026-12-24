@@ -34,6 +34,8 @@ mod precommit_copy;
 #[cfg(test)]
 mod precommit_copy_tests;
 #[cfg(test)]
+mod proposal_share_tests;
+#[cfg(test)]
 mod seal_claim_tests;
 #[cfg(test)]
 mod seal_deadline_tests;
