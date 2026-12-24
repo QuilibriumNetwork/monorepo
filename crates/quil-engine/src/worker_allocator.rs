@@ -2568,6 +2568,14 @@ impl WorkerAllocator {
         PriorityState::Fresh(snapshot.entries.clone())
     }
 
+    /// Whether the published ranking puts `filter` in the halt-risk tier;
+    /// `None` when it does not rank it.
+    #[cfg(test)]
+    pub(crate) fn published_halt_risk(&self, filter: &[u8]) -> Option<bool> {
+        let guard = self.allocation_priority.read().unwrap();
+        Some(guard.as_ref()?.entries.get(filter)?.halt_risk)
+    }
+
     /// Emit a rebind-path telemetry line, rate-limited.
     ///
     /// A node under allocation surplus reconciles every frame, so an

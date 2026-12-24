@@ -1349,6 +1349,101 @@ impl ProverLifecycle {
         }
     }
 
+    /// Which shards are current by `registry` at `frame_number` and this
+    /// node's views of the grid. Takes the lifecycle's locks one at a time
+    /// and holds none on return, so call it before taking any other lock.
+    pub fn current_shards(
+        &self,
+        registry: &dyn ProverRegistry,
+        frame_number: u64,
+    ) -> CurrentShards {
+        // Without the summaries no shard is known split away.
+        let summaries = registry
+            .get_prover_shard_summaries(frame_number)
+            .unwrap_or_default();
+        self.current_shards_of(&summaries)
+    }
+
+    fn current_shards_of(&self, summaries: &[ProverShardSummary]) -> CurrentShards {
+        let store = self.shards_store.read().ok().and_then(|g| g.clone());
+        let grid: Vec<Vec<u8>> = store
+            .as_ref()
+            .and_then(|ss| ss.range_app_shards().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| {
+                // Wire filter = L2 || prefix.byte() per Go
+                // (`worker_allocator.go:758`). The shards-store returns
+                // shard_key = L1(3) || L2(32); strip the leading 3 bytes of
+                // L1. Canonical prefix → filter (sentinel-aware).
+                let l2_start = if s.shard_key.len() >= 3 { 3 } else { 0 };
+                quil_forest::shard_prefix_to_filter(&s.shard_key[l2_start..], &s.prefix)
+            })
+            .filter(|f| !f.is_empty())
+            .collect();
+        let arriving: std::collections::HashSet<Vec<u8>> = store
+            .and_then(|ss| ss.all_pending_shard_changes().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|change| match change.kind {
+                quil_types::store::ShardChangeKind::Merge => vec![change.parent],
+                quil_types::store::ShardChangeKind::Split => change.children,
+            })
+            .collect();
+        let settled = self
+            .settled_unsized_shards
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let (remote, awaiting_refresh) = self
+            .remote_shard_sizes
+            .read()
+            .map(|sizes| {
+                let mut lacking = unsized_live_filters(summaries, &sizes);
+                lacking.retain(|f| !settled.contains(f));
+                (sizes.keys().cloned().collect(), lacking)
+            })
+            .unwrap_or_default();
+        // A filter under a shard the archives report frozen is a split child
+        // they have not executed yet, not a retired shard. Nor is one another
+        // archive reported within the last hour: archives can disagree about
+        // a split.
+        let frozen_parents = self
+            .frozen_shards
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let reported_at = self
+            .remote_reported_at
+            .lock()
+            .map(|r| r.clone())
+            .unwrap_or_default();
+        let now = std::time::Instant::now();
+        let retired: std::collections::HashSet<Vec<u8>> = settled
+            .into_iter()
+            .filter(|f| !grid.contains(f) && !arriving.contains(f))
+            .filter(|f| {
+                !frozen_parents
+                    .iter()
+                    .any(|parent| is_split_parent(parent, std::iter::once(f)))
+            })
+            .filter(|f| !reported_recently(&reported_at, f, now))
+            .collect();
+        CurrentShards {
+            live: summaries
+                .iter()
+                .filter(|s| has_live_allocation(s) && !retired.contains(&s.filter))
+                .map(|s| s.filter.clone())
+                .collect(),
+            retired,
+            grid_follows_chain: !self.gone_shard_leaves_await_sync.load(Ordering::SeqCst),
+            grid,
+            remote,
+            arriving,
+            awaiting_refresh,
+        }
+    }
+
     /// Merged read of the two size caches. Remote entries form the
     /// base map (authoritative for shards we're not on); a local row
     /// with data shards overrides it (authoritative for shards we hold
@@ -3181,44 +3276,18 @@ impl ProverLifecycle {
         // at least one allocation. The filter for each entry is
         // `shard_key || prefix.byte()` (Go: `shardInfo.L2 ||
         // byte(p)` for each `p` in `shard.Prefix`).
-        let shards_store_filters: Vec<Vec<u8>> =
-            match self.shards_store.read().ok().and_then(|g| g.clone()) {
-                Some(ss) => match ss.range_app_shards() {
-                    Ok(shards) => shards
-                        .into_iter()
-                        .map(|s| {
-                            // Wire filter = L2 || prefix.byte() per Go
-                            // (`worker_allocator.go:758`). The shards-store
-                            // returns shard_key = L1(3) || L2(32); strip
-                            // the leading 3 bytes of L1.
-                            let l2_start = if s.shard_key.len() >= 3 { 3 } else { 0 };
-                            // Canonical prefix → filter (sentinel-aware).
-                            quil_forest::shard_prefix_to_filter(&s.shard_key[l2_start..], &s.prefix)
-                        })
-                        .filter(|f| !f.is_empty())
-                        .collect(),
-                    Err(_) => Vec::new(),
-                },
-                None => Vec::new(),
-            };
-        // Shards that topology changes this node has recorded but not applied
-        // yet will create: merge targets and split children. The synced
-        // registry shows the moved allocations a few frames before the local
-        // grid flips, while the grid and the archive sizes still name the old
-        // shards.
-        let arriving_shards: std::collections::HashSet<Vec<u8>> = self
-            .shards_store
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .and_then(|ss| ss.all_pending_shard_changes().ok())
-            .unwrap_or_default()
-            .into_iter()
-            .flat_map(|change| match change.kind {
-                quil_types::store::ShardChangeKind::Merge => vec![change.parent],
-                quil_types::store::ShardChangeKind::Split => change.children,
-            })
-            .collect();
+        //
+        // The same read tells which shards are current; see `CurrentShards`.
+        if let (Ok(remote), Ok(mut lacking)) = (
+            self.remote_shard_sizes.read(),
+            self.unsized_live_shards.write(),
+        ) {
+            *lacking = unsized_live_filters(&summaries, &remote);
+        }
+        let current = self.current_shards_of(&summaries);
+        let shards_store_filters = &current.grid;
+        let remote_shards = &current.remote;
+        let retired = &current.retired;
 
         // Joining / Leaving allocations past the 720-frame grace are
         // implicitly rejected on-chain. The buckets helper filters
@@ -3392,42 +3461,8 @@ impl ProverLifecycle {
             .iter()
             .map(|(f, (bytes, _))| (f.clone(), *bytes))
             .collect();
-        // Live allocations on a filter an archive refresh has already come
-        // back without, and that neither the local grid nor a recorded change
-        // names, are left on a retired shard (a legacy merge moves only
-        // committee members). They neither make the filter a shard nor its
-        // ancestors split parents, and our own are left. A filter under a
-        // shard the archives report frozen is a split child they have not
-        // executed yet, not a retired shard. Nor is one another archive
-        // reported within the last hour: archives can disagree about a split.
-        let frozen_parents: Vec<Vec<u8>> = self
-            .frozen_shards
-            .read()
-            .map(|g| g.iter().cloned().collect())
-            .unwrap_or_default();
-        let reported_at: HashMap<Vec<u8>, std::time::Instant> = self
-            .remote_reported_at
-            .lock()
-            .map(|r| r.clone())
-            .unwrap_or_default();
-        let now = std::time::Instant::now();
-        let retired: std::collections::HashSet<Vec<u8>> = self
-            .settled_unsized_shards
-            .read()
-            .map(|settled| {
-                settled
-                    .iter()
-                    .filter(|f| !shards_store_filters.contains(*f) && !arriving_shards.contains(*f))
-                    .filter(|f| {
-                        !frozen_parents
-                            .iter()
-                            .any(|parent| is_split_parent(parent, std::iter::once(*f)))
-                    })
-                    .filter(|f| !reported_recently(&reported_at, f, now))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Allocations left on a retired shard neither make it a shard nor its
+        // ancestors split parents, and our own are left.
         let current_summaries: Vec<ProverShardSummary> = summaries
             .iter()
             .filter(|s| !retired.contains(&s.filter))
@@ -3436,41 +3471,23 @@ impl ProverLifecycle {
         let known_shards = known_shard_filters(
             &current_summaries,
             &shard_sizes_snapshot,
-            &shards_store_filters,
+            shards_store_filters,
         );
-        let remote_shards: std::collections::HashSet<Vec<u8>> = match self.remote_shard_sizes.read()
-        {
-            Ok(remote) => {
-                if let Ok(mut lacking) = self.unsized_live_shards.write() {
-                    *lacking = unsized_live_filters(&summaries, &remote);
-                }
-                remote.keys().cloned().collect()
-            }
-            Err(_) => std::collections::HashSet::new(),
-        };
-        // Live shards the sizes lack, awaiting the refresh they asked for.
-        let awaiting_refresh: std::collections::HashSet<Vec<u8>> = match (
-            self.unsized_live_shards.read(),
-            self.settled_unsized_shards.read(),
-        ) {
-            (Ok(lacking), Ok(settled)) => lacking.difference(&settled).cloned().collect(),
-            _ => std::collections::HashSet::new(),
-        };
         // A leave cannot be undone, so proposing one off a split-away parent,
         // or confirming one regardless of score, needs every view to agree
         // the parent is split away.
         let settled_split_away = |filter: &Vec<u8>| {
-            !awaiting_refresh.contains(filter)
+            !current.awaiting_refresh.contains(filter)
                 && is_settled_split_parent(
                     filter,
                     &known_shards,
-                    &shards_store_filters,
-                    &remote_shards,
-                    &arriving_shards,
+                    shards_store_filters,
+                    remote_shards,
+                    &current.arriving,
                 )
         };
         let proposal_grid =
-            proposal_grid_filters(&shards_store_filters, &current_summaries, &remote_shards);
+            proposal_grid_filters(shards_store_filters, &current_summaries, remote_shards);
         let mut candidate_drops = CandidateDrops::default();
         let mut proposal_descriptors = build_proposal_descriptors_counted(
             &current_summaries,
@@ -4042,7 +4059,9 @@ impl ProverLifecycle {
                 .map(|d| {
                     (
                         d.filter.clone(),
-                        d.size > 0 && d.active_count <= proposer::HALT_RISK_PROVER_COUNT,
+                        d.size > 0
+                            && d.active_count <= proposer::HALT_RISK_PROVER_COUNT
+                            && !current.is_split_away(&d.filter),
                     )
                 })
                 .collect();
@@ -4528,6 +4547,7 @@ impl ProverLifecycle {
                         .copied()
                         .unwrap_or(0);
                     active as u64 <= proposer::HALT_RISK_PROVER_COUNT
+                        && !current.is_split_away(&s.filter)
                 })
                 .count();
             let no_size_count = summaries
@@ -6341,6 +6361,58 @@ pub(crate) fn is_settled_split_parent(
         && !remote_shards.contains(filter)
         && !arriving_shards.contains(filter)
         && is_split_parent(filter, known)
+}
+
+/// This node's views of the shard grid at one registry read, for telling a
+/// current shard from one a split or merge replaced. Built by
+/// [`ProverLifecycle::current_shards`].
+#[derive(Debug, Clone, Default)]
+pub struct CurrentShards {
+    /// Shards holding live allocations, without the retired ones.
+    pub(crate) live: Vec<Vec<u8>>,
+    /// Shards with live allocations left on them that an archive refresh has
+    /// come back without and no other view names. A legacy merge moves only
+    /// committee members, so its retired children keep such allocations.
+    pub(crate) retired: std::collections::HashSet<Vec<u8>>,
+    /// The local shards store's shards.
+    pub(crate) grid: Vec<Vec<u8>>,
+    /// Whether the local grid follows the chain's splits and merges: a
+    /// regular node's keeps naming a split parent.
+    pub(crate) grid_follows_chain: bool,
+    /// The latest archive refresh's shards; empty before the first.
+    pub(crate) remote: std::collections::HashSet<Vec<u8>>,
+    /// Shards that topology changes this node has recorded but not applied
+    /// yet will create: merge targets and split children. The synced registry
+    /// shows the moved allocations a few frames before the local grid flips,
+    /// while the grid and the archive sizes still name the old shards.
+    pub(crate) arriving: std::collections::HashSet<Vec<u8>>,
+    /// Live shards the archive sizes lack, awaiting the refresh they asked
+    /// for.
+    pub(crate) awaiting_refresh: std::collections::HashSet<Vec<u8>>,
+}
+
+impl CurrentShards {
+    /// A shard not retired holds live allocations below `filter`.
+    pub fn has_live_descendant(&self, filter: &[u8]) -> bool {
+        is_split_parent(filter, &self.live)
+    }
+
+    /// A split replaced `filter`, so no shard condition applies to it: the
+    /// archives list a live shard below it, and no view that follows the
+    /// chain still names it. In any doubt (no refresh yet, a refresh
+    /// pending, a change recorded, allocations only on children the archives
+    /// do not list) it is not split away and stays judged.
+    pub fn is_split_away(&self, filter: &[u8]) -> bool {
+        let may_be_current = self.remote.contains(filter)
+            || self.arriving.contains(filter)
+            || self.awaiting_refresh.contains(filter)
+            || (self.grid_follows_chain && self.grid.iter().any(|f| f == filter));
+        !may_be_current
+            && is_split_parent(
+                filter,
+                self.live.iter().filter(|f| self.remote.contains(*f)),
+            )
+    }
 }
 
 /// A departed seat this node's planner stays off for now.
@@ -18774,6 +18846,152 @@ mod proposal_loop_tests {
         );
     }
 
+    /// A split-away parent this prover still holds is no shard at halt risk:
+    /// the worker ranking and the count over our shards leave it out, though
+    /// this node still has a size for it. Our current shard with as few
+    /// provers is in both.
+    #[test]
+    fn a_held_split_parent_ranks_and_counts_as_no_halt_risk() {
+        let address = vec![0xCDu8; 32];
+        let (app, other) = ([0x2Au8; 32], [0x2Bu8; 32]);
+        let parent = quil_forest::encode_shard_bit_path(&app, &[true]);
+        let child = quil_forest::encode_shard_bit_path(&app, &[true, false]);
+        let current = quil_forest::encode_shard_bit_path(&other, &[true]);
+        let wm = Arc::new(ConfigurableWorkerManager::new());
+        let reg = Arc::new(ConfigurableRegistry::new());
+        wm.add(allocated_worker(1, parent.clone()));
+        wm.add(allocated_worker(2, current.clone()));
+        wm.add(idle_worker(3));
+        reg.set_prover(prover(
+            address.clone(),
+            vec![
+                alloc(parent.clone(), ProverStatus::Active, 4),
+                alloc(current.clone(), ProverStatus::Active, 4),
+            ],
+        ));
+        reg.set_summaries(vec![
+            shard_summary(parent.clone(), 1),
+            shard_summary(child.clone(), 8),
+            shard_summary(current.clone(), 1),
+        ]);
+        let lifecycle = make_lifecycle(
+            address,
+            wm.clone() as Arc<dyn WorkerManager>,
+            reg.clone() as Arc<dyn ProverRegistry>,
+        );
+        lifecycle.hold_gone_shard_leaves_for_sync();
+        lifecycle.set_prover_root_verified_frame(900);
+        lifecycle.set_shards_store(put_grid(&app, &[&[true]], None));
+        lifecycle.set_local_shard_sizes(HashMap::from([(parent.clone(), 1_000_000u64)]));
+        let refreshed = HashMap::from([(child, 1_000_000u64), (current.clone(), 1_000_000u64)]);
+        lifecycle.set_remote_shard_sizes(refreshed.clone());
+        let evaluate = || {
+            let logs = crate::outage::test_logs::CapturedLogs::default();
+            let guard = logs.install();
+            lifecycle
+                .evaluate(900, 1, reg.as_ref(), wm.as_ref())
+                .unwrap();
+            drop(guard);
+            let counts = logs.lines_with("auto-allocation candidate snapshot");
+            assert_eq!(counts.len(), 1, "one candidate snapshot an evaluation");
+            (
+                lifecycle.allocator.published_halt_risk(&parent),
+                lifecycle.allocator.published_halt_risk(&current),
+                counts[0].clone(),
+            )
+        };
+
+        let (parent_risk, _, counts) = evaluate();
+        assert_eq!(
+            parent_risk,
+            Some(true),
+            "UNSETTLED-PARENT-NOT-JUDGED: the refresh it asked for is pending"
+        );
+        assert!(
+            counts.contains("halt_risk_among_our_shards=2 "),
+            "UNSETTLED-PARENT-NOT-COUNTED: {counts}"
+        );
+        lifecycle.set_remote_shard_sizes(refreshed);
+        let (parent_risk, current_risk, counts) = evaluate();
+        assert_eq!(parent_risk, Some(false), "SPLIT-PARENT-RANKED-HALT-RISK");
+        assert_eq!(current_risk, Some(true), "a current shard keeps its tier");
+        assert!(
+            counts.contains("halt_risk_among_our_shards=1 "),
+            "SPLIT-PARENT-COUNTED-HALT-RISK: {counts}"
+        );
+    }
+
+    /// Only a parent every view shows split away reads as one; each view
+    /// that is unsettled or still names it keeps it a shard to judge.
+    #[test]
+    fn a_doubted_split_parent_stays_a_shard_to_judge() {
+        let app = [0x2Cu8; 32];
+        let parent = quil_forest::encode_shard_bit_path(&app, &[true]);
+        let child = quil_forest::encode_shard_bit_path(&app, &[true, false]);
+        let split = CurrentShards {
+            live: vec![child.clone()],
+            remote: [child.clone()].into(),
+            grid: vec![parent.clone()],
+            ..Default::default()
+        };
+        assert!(
+            split.is_split_away(&parent),
+            "a regular node's grid keeps naming a split parent"
+        );
+        assert!(!split.is_split_away(&child));
+        let doubts = [
+            (
+                "no refresh yet",
+                CurrentShards {
+                    remote: Default::default(),
+                    ..split.clone()
+                },
+            ),
+            (
+                "the archives name it",
+                CurrentShards {
+                    remote: [child.clone(), parent.clone()].into(),
+                    ..split.clone()
+                },
+            ),
+            (
+                "a recorded merge makes it",
+                CurrentShards {
+                    arriving: [parent.clone()].into(),
+                    ..split.clone()
+                },
+            ),
+            (
+                "a refresh is pending",
+                CurrentShards {
+                    awaiting_refresh: [parent.clone()].into(),
+                    ..split.clone()
+                },
+            ),
+            (
+                "a grid that follows the chain names it",
+                CurrentShards {
+                    grid_follows_chain: true,
+                    ..split.clone()
+                },
+            ),
+            (
+                "its child is retired",
+                CurrentShards {
+                    live: Vec::new(),
+                    retired: [child.clone()].into(),
+                    ..split.clone()
+                },
+            ),
+        ];
+        for (doubt, shards) in doubts {
+            assert!(
+                !shards.is_split_away(&parent),
+                "DOUBTED-PARENT-NOT-JUDGED: {doubt}"
+            );
+        }
+    }
+
     /// Mainnet's merged parents: a legacy merge moves only committee
     /// members, so the retired children keep live Joining and expired
     /// allocations in the registry. Counted as shards, they made each merged
@@ -18824,6 +19042,12 @@ mod proposal_loop_tests {
             !joins().contains(&parent),
             "until a refresh, the leftover allocations look like a live child"
         );
+        let below = || {
+            lifecycle
+                .current_shards(reg.as_ref(), 900)
+                .has_live_descendant(&parent)
+        };
+        assert!(below());
         assert!(
             lifecycle.wants_shard_info_refresh(),
             "the unsized child asks for a refresh"
@@ -18832,6 +19056,10 @@ mod proposal_loop_tests {
         assert!(
             joins().contains(&parent),
             "a refresh without the child retires it"
+        );
+        assert!(
+            !below(),
+            "RETIRED-CHILD-HIDES-ROW: its shard info row is dropped"
         );
     }
 

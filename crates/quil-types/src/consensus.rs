@@ -3799,6 +3799,9 @@ pub struct ShardDetail {
     pub reported_by: Option<String>,
     /// The shard's provers by lifecycle phase; `None` when not computed.
     pub prover_counts: Option<PhaseCounts>,
+    /// A split moved the shard to its children; the row stays only until this
+    /// prover's allocation on it ends.
+    pub split_away: bool,
 }
 
 /// Provides shard-level info.

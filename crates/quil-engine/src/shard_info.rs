@@ -25,6 +25,7 @@ use quil_types::consensus::{ProverInfo, ProverRegistry, ShardDetail};
 use quil_types::error::Result;
 use quil_types::store::{ShardInfo, ShardsStore};
 
+use crate::provers::lifecycle::CurrentShards;
 use crate::rewards::pomw_basis;
 
 /// Per-shard reward units (8 billion sub-units per QUIL).
@@ -56,6 +57,8 @@ pub struct ShardEntry {
     pub latest_frame: u64,
     /// The shard's provers by lifecycle phase at the frame.
     pub prover_counts: quil_types::consensus::PhaseCounts,
+    /// A split moved the shard to its children.
+    pub split_away: bool,
 }
 
 /// Raw shard size info returned by the size-fetching callbacks.
@@ -241,12 +244,14 @@ pub fn compute_shard_reward(
 /// the server reports `IsAllocated=true` for shards the user has
 /// long since timed out of.
 ///
-/// A shard the registry shows split away (a descendant holds live
-/// allocations) is no row unless this prover is allocated to it: a regular
+/// A shard split away (`current` shows live allocations on a descendant that
+/// is no retired shard) is no row unless this prover is allocated to it, and
+/// then is marked once every view agrees on the split: a regular
 /// node's grid never flips, so the view it serves from its own store while
 /// the archives are unreachable still names those parents, with no prover
 /// serving them, and each read as a shard at halt risk (2026-11-13). Their
 /// data still counts in the world's size.
+#[allow(clippy::too_many_arguments)] // each is an independent input of the rows
 pub fn build_shard_entries<F>(
     shards: &[ShardInfo],
     get_sizes: &F,
@@ -254,6 +259,7 @@ pub fn build_shard_entries<F>(
     self_address: &[u8],
     include_all: bool,
     prover_registry: &dyn ProverRegistry,
+    current: &CurrentShards,
     frame_number: u64,
 ) -> (Vec<ShardEntry>, BigInt)
 where
@@ -261,13 +267,6 @@ where
 {
     let mut world_bytes = BigInt::zero();
     let mut entries = Vec::new();
-    let live_filters: Vec<Vec<u8>> = prover_registry
-        .get_prover_shard_summaries(frame_number)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(crate::provers::lifecycle::has_live_allocation)
-        .map(|summary| summary.filter)
-        .collect();
 
     for shard_info in shards {
         let shard_key = &shard_info.shard_key;
@@ -311,9 +310,10 @@ where
             if !include_all && !is_alloc {
                 continue;
             }
-            if !is_alloc && crate::provers::lifecycle::is_split_parent(&bp, &live_filters) {
+            if !is_alloc && current.has_live_descendant(&bp) {
                 continue;
             }
+            let split_away = current.is_split_away(&bp);
 
             let prs = match prover_registry.get_provers(&bp) {
                 Ok(v) => v,
@@ -362,6 +362,7 @@ where
                 materialized_frame: shard.materialized_frame,
                 latest_frame: shard.latest_frame,
                 prover_counts,
+                split_away,
             });
         }
     }
@@ -391,6 +392,7 @@ where
 /// * `clock_store` — for fetching the latest global frame.
 /// * `shards_store` — for enumerating application shards.
 /// * `prover_registry` — for looking up provers per shard.
+/// * `current` — which shards a split or merge replaced.
 /// * `get_sizes` — closure to fetch sub-shard size data.
 pub fn get_shard_info<F>(
     include_all: bool,
@@ -400,6 +402,7 @@ pub fn get_shard_info<F>(
     frame_number: u64,
     shards_store: &dyn ShardsStore,
     prover_registry: &dyn ProverRegistry,
+    current: &CurrentShards,
     get_sizes: &F,
 ) -> Result<(Vec<ShardDetail>, u64, BigInt, u64, BigInt)>
 where
@@ -423,6 +426,7 @@ where
         self_address,
         include_all,
         prover_registry,
+        current,
         frame_number,
     );
 
@@ -462,6 +466,7 @@ where
                 latest_frame: entry.latest_frame,
                 reported_by: None,
                 prover_counts: Some(entry.prover_counts),
+                split_away: entry.split_away,
             }
         })
         .collect();
@@ -928,6 +933,34 @@ pub fn build_allocated_filters(prover: &ProverInfo, current_frame: u64) -> HashS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::get_shard_info`] with no shard replaced by a split or merge.
+    #[allow(clippy::too_many_arguments)]
+    fn get_shard_info<F>(
+        include_all: bool,
+        self_address: &[u8],
+        allocated_filters: &HashSet<Vec<u8>>,
+        difficulty: u64,
+        frame_number: u64,
+        shards_store: &dyn ShardsStore,
+        prover_registry: &dyn ProverRegistry,
+        get_sizes: &F,
+    ) -> Result<(Vec<ShardDetail>, u64, BigInt, u64, BigInt)>
+    where
+        F: Fn(&[u8], &ShardInfo) -> Result<Vec<ShardSizeEntry>>,
+    {
+        super::get_shard_info(
+            include_all,
+            self_address,
+            allocated_filters,
+            difficulty,
+            frame_number,
+            shards_store,
+            prover_registry,
+            &CurrentShards::default(),
+            get_sizes,
+        )
+    }
 
     // ---- isqrt ----
 
@@ -2109,6 +2142,17 @@ mod tests {
         }
     }
 
+    impl SplitRegistry {
+        /// The archives list the shard its provers serve.
+        fn current(&self) -> CurrentShards {
+            CurrentShards {
+                live: vec![self.live.clone()],
+                remote: std::iter::once(self.live.clone()).collect(),
+                ..Default::default()
+            }
+        }
+    }
+
     /// The rows `registry` gives application `app`'s root, which this
     /// node's own store holds data for, as its grid shows it, to a prover
     /// allocated to `allocated`.
@@ -2143,6 +2187,7 @@ mod tests {
             &[0x77; 32],
             include_all,
             registry,
+            &registry.current(),
             123,
         )
     }
@@ -2180,10 +2225,15 @@ mod tests {
         for live in [app.to_vec(), [0x33u8; 32].to_vec()] {
             let registry = SplitRegistry { live: live.clone() };
             let (rows, _) = root_rows(app, &registry, &HashSet::new(), true);
+            let split: Vec<bool> = rows
+                .iter()
+                .filter(|row| row.filter == app.to_vec())
+                .map(|row| row.split_away)
+                .collect();
             assert_eq!(
-                rows.iter().filter(|row| row.filter == app.to_vec()).count(),
-                1,
-                "row_dropped: a shard whose provers serve {} is a row",
+                split,
+                [false],
+                "row_dropped: a shard whose provers serve {} is a row, not split away",
                 hex::encode(&live)
             );
         }
@@ -2192,7 +2242,7 @@ mod tests {
     /// A split leaves this prover's allocation on the parent until its
     /// leave completes, two epochs later. Until then the parent stays a
     /// row, in the allocated view and the full one, so the reward lookup
-    /// still finds it.
+    /// still finds it, marked as split away.
     #[test]
     fn an_allocated_split_parent_stays_a_row() {
         let app = [0x34u8; 32];
@@ -2202,10 +2252,15 @@ mod tests {
         let allocated: HashSet<Vec<u8>> = std::iter::once(app.to_vec()).collect();
         for include_all in [true, false] {
             let (rows, _) = root_rows(app, &registry, &allocated, include_all);
+            let split: Vec<bool> = rows
+                .iter()
+                .filter(|row| row.filter == app.to_vec())
+                .map(|row| row.split_away)
+                .collect();
             assert_eq!(
-                rows.iter().filter(|row| row.filter == app.to_vec()).count(),
-                1,
-                "owned_split_row: an allocated split parent is no row, include_all {include_all}"
+                split,
+                [true],
+                "owned_split_row: an allocated split parent is a marked row, include_all {include_all}"
             );
         }
     }
