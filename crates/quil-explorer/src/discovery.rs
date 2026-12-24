@@ -287,7 +287,13 @@ fn metadata(blob: &[u8]) -> Option<AppMetadata> {
         Some(route) if route == quil_execution::domains::COMPUTE => "compute",
         _ => "unknown",
     };
-    let rdf = tree.get(&[2u8 << 2]);
+    // An owner's update of a hypergraph or compute application stores its
+    // schema beside the deployed one, which it replaces.
+    let rdf = match kind {
+        "hypergraph" | "compute" => quil_execution::owner_key::effective_rdf_schema(&tree),
+        _ => None,
+    }
+    .or_else(|| tree.get(&[2u8 << 2]));
     let token = if kind == "token" {
         tree.get(&quil_execution::token_intrinsic::materialize::TOKEN_CONFIG_OUTER_KEY)
             .and_then(|config| quil_tries::deserialize_go_tree(config).ok())
@@ -553,5 +559,14 @@ mod tests {
         assert_eq!(decoded.type_domain, Some(hex::encode([0xcc; 32])));
         assert_eq!(decoded.rdf_schema_bytes, Some(6));
         assert!(decoded.token.is_none());
+
+        tree.insert(&[3u8 << 2], b"updated", &[], &num_bigint::BigInt::from(7))
+            .unwrap();
+        let blob = quil_tries::serialize_go_tree(tree.root.as_ref()).unwrap();
+        assert_eq!(
+            metadata(&blob).unwrap().rdf_schema_bytes,
+            Some(7),
+            "SCHEMA-SHOWN: the schema an owner's update replaced is shown"
+        );
     }
 }

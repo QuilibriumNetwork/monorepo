@@ -8,7 +8,32 @@
 use quil_types::proto::global::{message_request::Request, MessageRequest};
 use quil_types::proto::hypergraph::{HypergraphConfiguration, HypergraphDeploy};
 
-use super::DeployCtx;
+use super::{DeployCtx, DeployKeys};
+
+/// The deploy of `keys`, naming the owner only if `names_owner`, and the
+/// domain it creates.
+pub(crate) fn build_hypergraph_deploy(
+    keys: DeployKeys,
+    rdf_schema: Vec<u8>,
+    names_owner: bool,
+) -> anyhow::Result<(HypergraphDeploy, [u8; 32])> {
+    let config = HypergraphConfiguration {
+        read_public_key: keys.read,
+        write_public_key: keys.write,
+        owner_public_key: if names_owner { keys.owner } else { Vec::new() },
+    };
+    let canonical =
+        quil_execution::hypergraph_intrinsic::HypergraphConfiguration::from_proto(Some(&config))
+            .ok_or_else(|| anyhow::anyhow!("hypergraph configuration missing"))?;
+    let (_, domain) =
+        quil_execution::hypergraph_intrinsic::hypergraph_deployment(&canonical, names_owner)
+            .map_err(|e| anyhow::anyhow!("deploy domain: {e}"))?;
+    let deploy = HypergraphDeploy {
+        config: Some(config),
+        rdf_schema,
+    };
+    Ok((deploy, domain))
+}
 
 pub async fn run(dc: &DeployCtx, args: &[String]) -> anyhow::Result<()> {
     let rdf_file = args
@@ -27,24 +52,9 @@ pub async fn run(dc: &DeployCtx, args: &[String]) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("RDF schema {rdf_file:?} would be rejected: {e}"))?;
 
     let keys = dc.deploy_keys()?;
-    let deploy = HypergraphDeploy {
-        config: Some(HypergraphConfiguration {
-            read_public_key: keys.read,
-            write_public_key: keys.write,
-            owner_public_key: keys.owner,
-        }),
-        rdf_schema,
-    };
-
-    let domain = quil_execution::hypergraph_intrinsic::HypergraphConfiguration::from_proto(
-        deploy.config.as_ref(),
-    )
-    .ok_or_else(|| anyhow::anyhow!("hypergraph configuration missing"))
-    .and_then(|config| {
-        quil_execution::hypergraph_intrinsic::hypergraph_deploy_domain(&config)
-            .map_err(|e| anyhow::anyhow!("deploy domain: {e}"))
-    })?;
     let mut client = dc.connect().await?;
+    let names_owner = dc.deploy_names_owner(&mut client).await?;
+    let (deploy, domain) = build_hypergraph_deploy(keys, rdf_schema, names_owner)?;
     let request = MessageRequest {
         request: Some(Request::HypergraphDeploy(deploy)),
         timestamp: 0,

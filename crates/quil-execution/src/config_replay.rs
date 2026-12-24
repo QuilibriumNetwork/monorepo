@@ -183,7 +183,9 @@ pub fn metadata_vertex_binding(vertex: &[u8]) -> Result<Vec<u8>> {
     Ok(crate::hypergraph_state::tree_content_digest(&outer))
 }
 
-fn metadata_vertex(
+/// `domain`'s metadata vertex as `state` holds it, changes of the message
+/// being executed included; `None` when it holds none.
+pub(crate) fn metadata_vertex(
     state: &crate::hypergraph_state::HypergraphState,
     domain: &[u8],
 ) -> Result<Option<Vec<u8>>> {

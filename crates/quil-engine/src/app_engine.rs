@@ -1566,6 +1566,48 @@ impl AppLeaderProvider {
     }
 
     /// Which of `canonical`, the bundles of a proposal anchored at `anchor`,
+    /// it keeps; `None` keeps them all. A deploy naming an owner
+    /// ([`quil_execution::owner_key::carries_owned_deploy`]) waits as in
+    /// [`Self::payment_rule_keep`], here for the owner key frame: from it
+    /// the deploy is stored with its owner.
+    fn owned_deploy_keep(
+        &self,
+        frame_number: u64,
+        anchor: u64,
+        canonical: &[Vec<u8>],
+    ) -> Option<Vec<bool>> {
+        use quil_execution::owner_key::{carries_owned_deploy, owner_key_stored_at};
+        let judged = match anchor {
+            0 => frame_number,
+            anchor => anchor,
+        };
+        let latest = self.latest_global_frame();
+        if owner_key_stored_at(judged)
+            || !owner_key_stored_at(latest.saturating_add(LEADER_DROP_LEAD))
+        {
+            return None;
+        }
+        let keep: Vec<bool> = canonical
+            .iter()
+            .map(|bundle| !carries_owned_deploy(bundle))
+            .collect();
+        let waiting = keep.iter().filter(|keep| !**keep).count();
+        if waiting == 0 {
+            return None;
+        }
+        info!(
+            filter = %hex::encode(&self.filter),
+            frame = frame_number,
+            anchor,
+            latest_global = latest,
+            waiting,
+            action = "an expected wait of a few GLOBAL frames: a later frame proposes them",
+            "holding deploys naming an owner until a proposal is anchored at the owner key frame"
+        );
+        Some(keep)
+    }
+
+    /// Which of `canonical`, the bundles of a proposal anchored at `anchor`,
     /// it keeps; `None` keeps them all. While [`leader_drops_cross_domain`]
     /// holds and this shard runs on the compute engine, a bundle carrying a
     /// compute op naming another application
@@ -1718,7 +1760,8 @@ impl AppLeaderProvider {
 
 /// How many GLOBAL frames before the compute domain frame a leader starts
 /// leaving out cross-domain compute ops ([`leader_drops_cross_domain`]), and
-/// before a payment rule's frame the bundles that rule judges. A
+/// before a payment rule's frame the bundles that rule judges, and before
+/// the owner key frame deploys naming an owner. A
 /// voter refuses them once its own latest GLOBAL frame reaches the domain
 /// frame, whatever anchor the proposal names, so a voter up to this many
 /// frames ahead of the leader no longer refuses its proposal. A voter
@@ -2218,6 +2261,16 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // anchored before it that carries a bundle the rule judges: it waits
         // until the anchor reaches that frame.
         if let Some(keep) = self.payment_rule_keep(frame_number, anchor_gfn, &canonical_requests) {
+            held_back.extend(left_out(&keep, &origins));
+            retain_kept(
+                &keep,
+                &mut request_bundles,
+                &mut canonical_requests,
+                &mut origins,
+            );
+        }
+        // The same for a deploy naming an owner and the owner key frame.
+        if let Some(keep) = self.owned_deploy_keep(frame_number, anchor_gfn, &canonical_requests) {
             held_back.extend(left_out(&keep, &origins));
             retain_kept(
                 &keep,

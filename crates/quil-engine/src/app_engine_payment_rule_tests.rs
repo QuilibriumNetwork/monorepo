@@ -113,7 +113,7 @@ impl Voter {
     }
 
     /// Whether it votes for a frame anchored at `anchor` carrying `bundles`.
-    /// A refusal must be the payment rules'.
+    /// A refusal must be the payment rules' or the owner key check's.
     fn votes_for(&self, anchor: u64, bundles: &[MessageBundle]) -> bool {
         let frame = shard_frame(7, anchor, bundles);
         let voted = self.proposer.verify(
@@ -126,7 +126,9 @@ impl Voter {
             self.liveness.settle(Step::Verify, 43, false);
             let refused = self.liveness.decisions().refused;
             assert!(
-                refused.len() == 1 && refused.contains_key(REFUSED),
+                refused.len() == 1
+                    && (refused.contains_key(REFUSED)
+                        || refused.contains_key("frame deploys without the owner")),
                 "harness: refused for another reason: {refused:?}"
             );
         }
@@ -468,6 +470,65 @@ async fn a_shard_crosses_the_payment_rules_without_a_refusal() {
     assert_eq!(waited, margin + 2, "the wait is bounded by the anchor lag");
     set_marker_read_frame_for_thread(None);
     set_app_creation_floor_frame_for_thread(None);
+}
+
+/// A hypergraph deploy naming an owner waits in the leader's pool while a
+/// proposal carrying it would be refused, from two GLOBAL frames before the
+/// owner key frame until the leader anchors at that frame, and then rides;
+/// nothing else waits, and voters at the leader's GLOBAL frame or two past
+/// it vote for every proposal.
+#[tokio::test]
+async fn a_deploy_naming_an_owner_waits_for_the_owner_key_frame() {
+    let margin = quil_execution::token_intrinsic::constants::GLOBAL_ANCHOR_SAFETY_MARGIN;
+    quil_execution::owner_key::set_owner_key_frame_for_thread(Some(FROM));
+    quil_execution::config_replay::set_config_replay_frame_for_thread(Some(0));
+    let deploy = bundle(vec![hg::HypergraphDeploy {
+        config: Some(hg::HypergraphConfiguration {
+            read_public_key: vec![0x11; 1158],
+            write_public_key: vec![0x22; 897],
+            owner_public_key: vec![0x33; 897],
+        }),
+        rdf_schema: b"schema".to_vec(),
+    }
+    .to_canonical_bytes()
+    .unwrap()]);
+    let rig = rig(APP.to_vec(), Proofs::Unconfigured);
+    let first = FROM - 6;
+    anchor_at(&rig, first - margin);
+    for head in first - margin + 1..first {
+        global_frame(&rig, head);
+    }
+    assert!(rig.collector.add_message(0, deploy.clone()));
+    let deploy = carried(&deploy);
+    let mut waited = 0;
+    for (rank, head) in (first..=FROM + margin + 2).enumerate() {
+        global_frame(&rig, head);
+        let anchor = rig.leader.committee_anchor_gfn();
+        assert_eq!(anchor, head - margin, "setup: the leader's anchor");
+        let other = free(head as u8);
+        assert!(rig.collector.add_message(rank as u64, other.clone()));
+        let bundles = proposed(&rig, rank as u64 + 1);
+        assert!(
+            bundles.contains(&carried(&other)),
+            "OWNER-HOLDS-OTHERS: the leader left out a bundle without a deploy at {head}"
+        );
+        for ahead in [0, 2] {
+            assert!(
+                Voter::holding(first - margin..=head + ahead).votes_for(anchor, &bundles),
+                "OWNER-LEADER-REFUSED: a voter {ahead} ahead refused the proposal at {head}"
+            );
+        }
+        let held = head + 2 >= FROM && anchor < FROM;
+        waited += u64::from(held);
+        assert_eq!(
+            bundles.contains(&deploy),
+            !held,
+            "OWNER-HELD: the deploy, anchored at {anchor} under GLOBAL frame {head}"
+        );
+    }
+    assert_eq!(waited, margin + 2, "the wait is bounded by the anchor lag");
+    quil_execution::config_replay::set_config_replay_frame_for_thread(None);
+    quil_execution::owner_key::set_owner_key_frame_for_thread(None);
 }
 
 /// With neither frame set, the leader holds nothing back.

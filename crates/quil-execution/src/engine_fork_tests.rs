@@ -135,6 +135,7 @@ fn fork_hypergraph_resolver_and_all_claim_clocks_use_the_new_context() {
                 owner_public_key: vec![],
             },
             b"",
+            false,
             1,
             &quil_tries::ShaInclusionProver,
         )

@@ -32,6 +32,7 @@ pub mod intrinsics;
 pub mod manager;
 pub mod message_envelope;
 pub mod metrics;
+pub mod owner_key;
 pub mod pricing;
 pub mod prover_registry;
 pub mod seniority_compat;
