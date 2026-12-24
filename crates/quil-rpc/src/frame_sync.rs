@@ -142,10 +142,33 @@ struct ArchiveEndpointPoolInner {
     /// archive list names every archive, this one included. They stay in
     /// `endpoints` (the directory names this node too); `next` skips them.
     own: std::collections::HashSet<String>,
-    /// Endpoints that failed since an archive last answered this node.
+    /// Endpoints that gave no answer when last tried, since an archive last
+    /// served this node.
     unanswered: std::collections::HashSet<String>,
+    /// Endpoints that answered with an error when last tried, since an
+    /// archive last served this node.
+    erring: std::collections::HashSet<String>,
     /// Every endpoint but `own` in `unanswered`: no archive answers.
     unreachable: Outage,
+    /// Every endpoint but `own` in `unanswered` or `erring`, and one at least
+    /// in `erring`: archives answer, and none serves this node.
+    unserved: Outage,
+}
+
+/// Whether `error` is what an archive answered, so that this node's path to
+/// it works, and not a failed dial, a lost connection or no answer in time.
+fn is_archive_answer(error: &ArchiveClientError) -> bool {
+    match error {
+        ArchiveClientError::Rpc(status) => {
+            !error.is_transport_failure()
+                && !error.is_timeout()
+                // The client's own status for a connection that is gone,
+                // which carries no cause.
+                && !status.message().starts_with("Service was not ready")
+        }
+        ArchiveClientError::FrameRefused(_) | ArchiveClientError::MissingField(_) => true,
+        _ => false,
+    }
 }
 
 /// [`ArchiveEndpointPool::archives`] over `endpoints`.
@@ -192,7 +215,9 @@ impl ArchiveEndpointPool {
                 blacklist: HashMap::new(),
                 own: std::collections::HashSet::new(),
                 unanswered: std::collections::HashSet::new(),
+                erring: std::collections::HashSet::new(),
                 unreachable: Outage::default(),
+                unserved: Outage::default(),
             }),
             cursor: Mutex::new(0),
             notify: Notify::new(),
@@ -333,25 +358,49 @@ impl ArchiveEndpointPool {
 
     /// `endpoint` could not be dialed or did not serve its head: `error`, or
     /// `None` for no answer in time. Once each known endpoint but this
-    /// node's own has failed since an archive last answered, the node reaches
-    /// none: logged when that begins and at most every [`OUTAGE_LOG_EVERY`]
-    /// while it lasts. One archive's failures are logged where it is dialed.
+    /// node's own has failed since an archive last served it, the node
+    /// reaches none, or, when one of them answered with an error, is served
+    /// by none: each is logged when it begins and at most every
+    /// [`OUTAGE_LOG_EVERY`] while it lasts. One archive's failures are logged
+    /// where it is dialed.
     pub fn note_unanswered(&self, endpoint: &str, error: Option<&ArchiveClientError>) {
-        let (endpoints, event) = {
+        let answered = error.is_some_and(is_archive_answer);
+        let (endpoints, erring, reached, event) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
-            inner.unanswered.insert(endpoint.to_string());
+            let now = Instant::now();
+            let reached = if answered {
+                inner.unanswered.remove(endpoint);
+                inner.erring.insert(endpoint.to_string());
+                inner.unreachable.observe(now, true)
+            } else {
+                inner.erring.remove(endpoint);
+                inner.unanswered.insert(endpoint.to_string());
+                None
+            };
             let others = inner.endpoints.iter().filter(|e| !inner.own.contains(*e));
-            let (mut known, mut failed) = (0usize, 0usize);
+            let (mut known, mut unanswered, mut erring) = (0usize, 0usize, 0usize);
             for other in others {
                 known += 1;
-                failed += usize::from(inner.unanswered.contains(other));
+                unanswered += usize::from(inner.unanswered.contains(other));
+                erring += usize::from(inner.erring.contains(other));
             }
-            if failed < known {
-                return;
-            }
-            (known, inner.unreachable.observe(Instant::now(), false))
+            let event = if unanswered + erring < known {
+                None
+            } else if erring == 0 {
+                inner.unserved.observe(now, true);
+                inner.unreachable.observe(now, false)
+            } else if answered {
+                inner.unserved.observe(now, false)
+            } else {
+                // Logged with an archive's own error, when one is next asked.
+                None
+            };
+            (known, erring, reached, event)
         };
+        if let Some(OutageEvent::Ended { secs, failures }) = reached {
+            info!(%endpoint, secs, failures, "an archive answers this node again");
+        }
         let (secs, failures) = match event {
             Some(OutageEvent::Began) => (0, 1),
             Some(OutageEvent::Continues { secs, failures }) => (secs, failures),
@@ -361,7 +410,27 @@ impl ArchiveEndpointPool {
             || ("no answer in time".to_string(), String::new()),
             |e| (e.to_string(), error_chain(e)),
         );
+        if answered {
+            warn!(
+                scope = "peer",
+                endpoints,
+                answering_with_errors = erring,
+                secs,
+                failures,
+                %endpoint,
+                error,
+                cause,
+                repeats_every_s = OUTAGE_LOG_EVERY.as_secs(),
+                action = "this node reaches the archives that answer, so its network is not \
+                          the cause; the error is theirs to fix unless it names this node's \
+                          key or request. Expected for a while when archives restart. \
+                          Retried until an archive serves its head, which is logged",
+                "no known archive serves this node: those that answer return errors"
+            );
+            return;
+        }
         warn!(
+            scope = "local",
             endpoints,
             secs,
             failures,
@@ -377,16 +446,24 @@ impl ArchiveEndpointPool {
         );
     }
 
-    /// An archive answered this node: the end of what
+    /// An archive served this node: the end of what
     /// [`Self::note_unanswered`] logs.
     pub fn note_answered(&self, endpoint: &str) {
-        let event = {
+        let (reached, served) = {
             let mut inner = self.lock();
+            let now = Instant::now();
             inner.unanswered.clear();
-            inner.unreachable.observe(Instant::now(), true)
+            inner.erring.clear();
+            (
+                inner.unreachable.observe(now, true),
+                inner.unserved.observe(now, true),
+            )
         };
-        if let Some(OutageEvent::Ended { secs, failures }) = event {
+        if let Some(OutageEvent::Ended { secs, failures }) = reached {
             info!(%endpoint, secs, failures, "an archive answers this node again");
+        }
+        if let Some(OutageEvent::Ended { secs, failures }) = served {
+            info!(%endpoint, secs, failures, "an archive serves this node again");
         }
     }
 
@@ -956,6 +1033,136 @@ fn reads_as_head(frame: u64, head: u64) -> bool {
     frame.saturating_add(1) >= head
 }
 
+/// Whether `frame` would read as the head although the head polled at
+/// `polled`, numbered `head`, is too old to say so. Gossip raises that head
+/// meanwhile, unless it is quiet; never `network_head`, which one archive's
+/// PeerInfo sets for good. Archives have no gossip signal and plan nothing at
+/// the head.
+fn polled_head_is_stale(
+    gossip: Option<&GossipFreshness>,
+    frame: u64,
+    head: u64,
+    polled: tokio::time::Instant,
+) -> bool {
+    gossip.is_some_and(|gossip| reads_as_head(frame, head.max(gossip.head())))
+        && polled.elapsed() >= HEAD_POLL_STALE_AFTER
+}
+
+/// How long after its last new frame gossip still carries the head.
+const GOSSIP_FRESH_WINDOW: Duration = Duration::from_secs(30);
+/// How often the frames gossip stored are handed on while it does.
+const GOSSIP_IDLE_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Hands on the contiguous frames above `last_frame` that gossip stored, up
+/// to its head, as the RPC path would but without a network round-trip.
+/// False when it stopped below that head: at a frame gossip missed, or
+/// because gossip went quiet and its head may be old, so that an archive's is
+/// polled before the frames that would read as the head.
+fn follow_gossip(
+    config: &ArchivePollerConfig,
+    clock_store: &RocksClockStore,
+    gossip: &GossipFreshness,
+    last_frame: &mut u64,
+) -> bool {
+    probe::step(ProbeSection::PollerGossipFollow);
+    let target = gossip.head();
+    if let Some(head_target) = config.head_target.as_ref() {
+        head_target.store(target, std::sync::atomic::Ordering::Relaxed);
+    }
+    while *last_frame < target {
+        // Each executed frame is progress.
+        probe::beat();
+        probe::step(ProbeSection::PollerGossipFollow);
+        let next = *last_frame + 1;
+        if reads_as_head(next, gossip.head()) && !gossip.fresh_within(GOSSIP_FRESH_WINDOW) {
+            return false;
+        }
+        let Ok(frame) = clock_store.get_global_frame(next) else {
+            return false;
+        };
+        fire_on_frame(config, &frame);
+        *last_frame = next;
+    }
+    true
+}
+
+/// Waits for `work`, a dial or a head fetch in `step`, handing on the frames
+/// gossip stores meanwhile: an archive that does not answer holds it for as
+/// long as its timeout.
+async fn following_gossip<T>(
+    config: &ArchivePollerConfig,
+    clock_store: &RocksClockStore,
+    last_frame: &mut u64,
+    step: ProbeSection,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    probe::step(step);
+    let Some(gossip) = config.gossip_freshness.as_ref() else {
+        return work.await;
+    };
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            _ = tokio::time::sleep(GOSSIP_IDLE_BACKOFF) => {
+                if gossip.fresh_within(GOSSIP_FRESH_WINDOW) {
+                    follow_gossip(config, clock_store, gossip, last_frame);
+                    probe::step(step);
+                }
+            }
+        }
+    }
+}
+
+/// When the poller last heard from an archive, and the round of dials a due
+/// head poll opens. The round ends when an archive answers or no known
+/// endpoint is left that it has not tried; the next poll is due an interval
+/// after that. An endpoint the pool learns meanwhile joins the round, and one
+/// found to be this node's own leaves it.
+struct Reconcile {
+    /// The end of the last round, answer, or poll PeerInfo made needless.
+    last_poll: tokio::time::Instant,
+    /// The end of the last round or answer.
+    last_rpc: tokio::time::Instant,
+    /// The endpoints the open round has tried.
+    tried: Option<std::collections::HashSet<String>>,
+}
+
+impl Reconcile {
+    fn is_open(&self) -> bool {
+        self.tried.is_some()
+    }
+
+    fn open(&mut self) {
+        self.tried.get_or_insert_default();
+    }
+
+    fn note_tried(&mut self, endpoint: &str) {
+        if let Some(tried) = self.tried.as_mut() {
+            tried.insert(endpoint.to_string());
+        }
+    }
+
+    /// An archive answered, or the open round has none left to try.
+    fn end(&mut self) {
+        self.tried = None;
+        self.last_poll = tokio::time::Instant::now();
+        self.last_rpc = self.last_poll;
+    }
+
+    /// The next endpoint to dial. An open round skips those it has tried,
+    /// and, as any poll does, those that failed within the blacklist TTL.
+    async fn next(&self, pool: &ArchiveEndpointPool) -> Option<String> {
+        let Some(tried) = self.tried.as_ref() else {
+            return pool.next().await;
+        };
+        pool.pick(|ep| (!tried.contains(ep) && pool.takes(ep)).then_some(()))
+            .await
+            .map(|(ep, ())| ep)
+    }
+}
+
 /// Whether the forward-fill fetches every frame between the local head and
 /// `head`. A store holding only genesis fills from frame 1: an archive that
 /// started as frame 1 was finalized stored frame 2 first, never fetched 1,
@@ -1148,9 +1355,7 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
     // `GOSSIP_RECONCILE_INTERVAL` so a silently-diverged node re-anchors. When
     // gossip goes quiet for `GOSSIP_FRESH_WINDOW` (a few frame intervals) the
     // poller resumes full RPC polling as the fallback.
-    const GOSSIP_FRESH_WINDOW: Duration = Duration::from_secs(30);
     const GOSSIP_RECONCILE_INTERVAL: Duration = Duration::from_secs(120);
-    const GOSSIP_IDLE_BACKOFF: Duration = Duration::from_secs(5);
     // Hard wall-clock bound on authenticated archive contact: even when gossip
     // looks fresh AND PeerInfo says we're current, force a real RPC head-poll at
     // least this often. Defense-in-depth so no combination of a stalled/replayed
@@ -1160,14 +1365,12 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
     const HARD_RECONCILE_INTERVAL: Duration = Duration::from_secs(600);
     // Start "due" so the first tick always polls (establishes the endpoint and a
     // baseline head before ceding to gossip).
-    let mut last_rpc_poll = tokio::time::Instant::now()
-        .checked_sub(GOSSIP_RECONCILE_INTERVAL)
-        .unwrap_or_else(tokio::time::Instant::now);
-    // Time of the last ACTUAL RPC head-poll (distinct from `last_rpc_poll`, which
-    // also resets when a reconcile is satisfied cheaply from PeerInfo).
-    let mut last_actual_rpc = tokio::time::Instant::now()
-        .checked_sub(HARD_RECONCILE_INTERVAL)
-        .unwrap_or_else(tokio::time::Instant::now);
+    let now = tokio::time::Instant::now();
+    let mut reconcile = Reconcile {
+        last_poll: now.checked_sub(GOSSIP_RECONCILE_INTERVAL).unwrap_or(now),
+        last_rpc: now.checked_sub(HARD_RECONCILE_INTERVAL).unwrap_or(now),
+        tried: None,
+    };
 
     loop {
         // Each pass, and each catch-up frame, beats: the stall watchdog
@@ -1183,7 +1386,7 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
         // hole is found or a reconcile is due. Checked before client acquisition
         // so a fully-gossip-fed poller never even connects to :8340.
         if let Some(gf) = config.gossip_freshness.clone() {
-            let reconcile_due = last_rpc_poll.elapsed() >= GOSSIP_RECONCILE_INTERVAL;
+            let reconcile_due = reconcile.last_poll.elapsed() >= GOSSIP_RECONCILE_INTERVAL;
             // Cheap, RPC-free "am I behind?" check. `network_head` is the highest
             // head advertised by a signed, genesis-verified archive PeerInfo, so
             // it authenticates the network height without fetching a full head
@@ -1197,54 +1400,26 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
             let current_per_peerinfo = net_head > 0 && net_head <= last_frame;
             // Hard bound overrides the cheap PeerInfo skip: guarantees periodic
             // authenticated archive contact even under an eclipse.
-            let hard_due = last_actual_rpc.elapsed() >= HARD_RECONCILE_INTERVAL;
-            let reconcile_needs_rpc = (reconcile_due && !current_per_peerinfo) || hard_due;
-            if gf.fresh_within(GOSSIP_FRESH_WINDOW) && !reconcile_needs_rpc {
-                probe::step(ProbeSection::PollerGossipFollow);
+            let hard_due = reconcile.last_rpc.elapsed() >= HARD_RECONCILE_INTERVAL;
+            if (reconcile_due && !current_per_peerinfo) || hard_due {
+                reconcile.open();
+            }
+            if gf.fresh_within(GOSSIP_FRESH_WINDOW) {
                 // If we hit the reconcile point but PeerInfo already confirms
                 // we're current, treat it as reconciled: reset the timer so we
                 // don't re-check every tick, and stay paused with no RPC.
-                if reconcile_due {
-                    last_rpc_poll = tokio::time::Instant::now();
+                if reconcile_due && !reconcile.is_open() {
+                    reconcile.last_poll = tokio::time::Instant::now();
                 }
-                let target = gf.head();
-                if let Some(head_target) = config.head_target.as_ref() {
-                    head_target.store(target, std::sync::atomic::Ordering::Relaxed);
-                }
-                // Drain contiguous store-present frames (gossip delivered them);
-                // fire on_frame exactly as the RPC path would, just without the
-                // network round-trip.
-                let mut hole = false;
-                while last_frame < target {
-                    // Each executed frame is progress.
-                    probe::beat();
-                    probe::step(ProbeSection::PollerGossipFollow);
-                    let next = last_frame + 1;
-                    // Gossip went quiet during the drain, so its head may be
-                    // old: the RPC path below polls an archive's before the
-                    // frames that would read as the head.
-                    if reads_as_head(next, gf.head()) && !gf.fresh_within(GOSSIP_FRESH_WINDOW) {
-                        hole = true;
-                        break;
-                    }
-                    match clock_store.get_global_frame(next) {
-                        Ok(frame) => {
-                            fire_on_frame(&config, &frame);
-                            last_frame = next;
-                        }
-                        Err(_) => {
-                            // Gossip missed this frame — fall through to the RPC
-                            // path to fill the hole (last_frame sits just below it).
-                            hole = true;
-                            break;
-                        }
-                    }
-                }
-                if !hole {
+                // Also between the dials of an open round. Below gossip's
+                // head, fall through and let the RPC head-poll + forward-fill
+                // below fetch the missing frame(s).
+                let followed = follow_gossip(&config, &clock_store, &gf, &mut last_frame);
+                if followed && !reconcile.is_open() {
                     if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
                         info!(
                             local_frame = last_frame,
-                            gossip_head = target,
+                            gossip_head = gf.head(),
                             "archive poller: gossip is carrying the head — RPC head-poll paused",
                         );
                         last_heartbeat = tokio::time::Instant::now();
@@ -1255,19 +1430,22 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                     }
                     continue;
                 }
-                // hole == true: fall through and let the RPC head-poll +
-                // forward-fill below fetch the missing frame(s).
             }
         }
-        last_rpc_poll = tokio::time::Instant::now();
-        // We're committing to an actual RPC head-poll below — reset the hard bound.
-        last_actual_rpc = tokio::time::Instant::now();
 
         // Acquire a working client.
         if current_client.is_none() {
-            probe::step(ProbeSection::PollerConnect);
-            if let Some(addr) = pool.next().await {
-                match connect(addr.clone()).await {
+            if let Some(addr) = reconcile.next(&pool).await {
+                reconcile.note_tried(&addr);
+                let dialed = following_gossip(
+                    &config,
+                    &clock_store,
+                    &mut last_frame,
+                    ProbeSection::PollerConnect,
+                    connect(addr.clone()),
+                )
+                .await;
+                match dialed {
                     Ok(c) => {
                         info!(%addr, "archive poller connected");
                         current_client = Some((addr, c));
@@ -1285,7 +1463,12 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                     }
                 }
             } else {
-                // Pool empty — wait for PeerInfo discovery to feed us.
+                // None left to try in the open round, all of them failed
+                // lately, or the pool is empty: then wait for PeerInfo
+                // discovery to feed us.
+                if reconcile.is_open() {
+                    reconcile.end();
+                }
                 probe::idle();
                 pool.wait_nonempty(&cancel).await;
                 continue;
@@ -1299,20 +1482,28 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
         // 1. Fetch the latest frame, whole only if it is newer than ours: an
         // archive that is not ahead sends its header, and the no-progress
         // path below reads nothing else.
-        probe::step(ProbeSection::PollerHeadFetch);
+        reconcile.note_tried(&addr);
         let fetch_started = Instant::now();
-        let head = match fetch_frame(
-            client,
-            &addr,
-            0,
-            last_frame,
-            &connect,
-            config.call_timeout,
-            &mut connection,
+        let newer_than = last_frame;
+        let fetched = following_gossip(
+            &config,
+            &clock_store,
+            &mut last_frame,
+            ProbeSection::PollerHeadFetch,
+            fetch_frame(
+                client,
+                &addr,
+                0,
+                newer_than,
+                &connect,
+                config.call_timeout,
+                &mut connection,
+            ),
         )
-        .await
-        {
+        .await;
+        let head = match fetched {
             Ok(Ok(frame)) => {
+                reconcile.end();
                 pool.note_answered(&addr);
                 frame
             }
@@ -1324,6 +1515,7 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                 // next endpoint, but don't blacklist — leave it for
                 // future polls.
                 debug!(%addr, "endpoint not currently syncable, rotating");
+                reconcile.end();
                 pool.note_answered(&addr);
                 current_client = None;
                 continue;
@@ -1339,6 +1531,9 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                     bytes_on_connection = connection.bytes,
                     "archive head fetch failed"
                 );
+                if is_archive_answer(&e) {
+                    reconcile.end();
+                }
                 pool.blacklist(&addr).await;
                 pool.note_unanswered(&addr, Some(&e));
                 current_client = None;
@@ -1479,26 +1674,16 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                     return;
                 }
                 // The head was polled before this fill, which can run for
-                // minutes. Gossip raises it meanwhile, unless it is quiet:
-                // then end the pass before the first frame that would read as
-                // the head, and the next pass polls an archive's again. Never
-                // raised to `network_head`, which one archive's PeerInfo
-                // sets for good. Archives have no gossip signal and plan
-                // nothing at the head.
-                if let Some(gf) = config.gossip_freshness.as_ref() {
-                    if reads_as_head(fn_, new_number.max(gf.head()))
-                        && head_polled.elapsed() >= HEAD_POLL_STALE_AFTER
-                    {
-                        info!(
-                            %addr,
-                            local_frame = last_frame,
-                            head = new_number,
-                            head_age_ms = head_polled.elapsed().as_millis() as u64,
-                            "archive poller: polling the head again before the last frames of a slow catch-up"
-                        );
-                        head_stale = true;
-                        break;
-                    }
+                // minutes: end the pass before the first frame that would
+                // read as the head, and the next pass polls it again.
+                if polled_head_is_stale(
+                    config.gossip_freshness.as_deref(),
+                    fn_,
+                    new_number,
+                    head_polled,
+                ) {
+                    head_stale = true;
+                    break;
                 }
                 // Store-first (non-archive): if gossip already delivered this
                 // frame, use the local copy and skip the RPC. Only frames gossip
@@ -1684,7 +1869,25 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                 continue;
             }
 
-            if head_stale || fill_end < new_number {
+            if !head_stale && fill_end < new_number {
+                continue;
+            }
+            // The fill's last fetch may have outlasted the polled head too.
+            if head_stale
+                || polled_head_is_stale(
+                    config.gossip_freshness.as_deref(),
+                    new_number,
+                    new_number,
+                    head_polled,
+                )
+            {
+                info!(
+                    %addr,
+                    local_frame = last_frame,
+                    head = new_number,
+                    head_age_ms = head_polled.elapsed().as_millis() as u64,
+                    "archive poller: polling the head again before the last frames of a slow catch-up"
+                );
                 continue;
             }
         }
