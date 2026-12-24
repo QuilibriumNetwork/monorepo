@@ -20,10 +20,12 @@ use tonic::transport::Channel;
 use quil_execution::config_replay::{update_signing_domain, TOKEN_UPDATE_TAG};
 use quil_execution::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS;
 use quil_execution::token_intrinsic::conversions::{
-    token_config_to_proto, token_update_from_proto,
+    token_config_from_proto, token_config_to_proto, token_update_from_proto,
 };
 use quil_execution::token_intrinsic::materialize::TOKEN_CONFIG_OUTER_KEY;
-use quil_execution::token_intrinsic::metadata_schema::decode_token_config_from_tree;
+use quil_execution::token_intrinsic::metadata_schema::{
+    build_token_configuration_metadata_tree, decode_token_config_from_tree,
+};
 use quil_keys::FileKeyManager;
 use quil_types::crypto::Signer;
 use quil_types::proto::global::{message_request::Request, MessageRequest};
@@ -128,28 +130,28 @@ pub async fn run(dc: &DeployCtx, domain_arg: &str, args: &[String]) -> anyhow::R
     let mut client = dc.connect().await?;
     let (current, vertex) = read_config(&mut client, &domain).await?;
     let cfg = update_config(dc, &current, args)?;
-    let binding = dc
-        .update_binding(&mut client, &domain, Some(&vertex))
-        .await?;
 
     println!("Domain: {}", hex::encode(&domain));
-    let changes = changed_fields(&current, &cfg);
-    if changes.is_empty() {
-        println!("  No configuration changes");
-    }
-    for change in &changes {
+    for change in changed_fields(&current, &cfg) {
         println!("  {change}");
     }
 
     let notes = super::token::unenforced_notes(&cfg);
-    let signed = build_token_update(&dc.key_manager, &domain, cfg, binding.as_deref())?;
-    let request = MessageRequest {
-        request: Some(Request::TokenUpdate(signed)),
-        timestamp: 0,
+    let wanted = stored_values(&cfg)?;
+    let reader = client.clone();
+    let send = async {
+        let binding = dc.update_binding(&mut client, &vertex).await?;
+        let signed = build_token_update(&dc.key_manager, &domain, cfg, binding.as_deref())?;
+        let request = MessageRequest {
+            request: Some(Request::TokenUpdate(signed)),
+            timestamp: 0,
+        };
+        // Updates are submitted on the token's own domain.
+        dc.send_paid(&mut client, &domain, request).await
     };
-    // Updates are submitted on the token's own domain.
-    dc.send_paid(&mut client, &domain, request).await?;
-    println!("Token update sent ({})", crate::outcome::UNCONFIRMED);
+    let pace = crate::outcome::OUTCOME_PACE;
+    let outcome = confirm_token_update(&reader, &domain, &vertex, &wanted, send, pace).await?;
+    println!("{outcome}");
     for note in notes {
         eprintln!("{note}");
     }
@@ -201,7 +203,50 @@ pub(crate) fn config_from_metadata_vertex(blob: &[u8]) -> anyhow::Result<TokenCo
         root: quil_tries::deserialize_go_tree(inner_blob)
             .map_err(|e| anyhow::anyhow!("configuration tree: {e}"))?,
     };
-    let canonical = decode_token_config_from_tree(&inner).map_err(|e| anyhow::anyhow!("{e}"))?;
+    config_from_tree(&inner)
+}
+
+/// Every field of `cfg` as it reads back from the configuration tree a node
+/// builds of it, which pads numbers and leaves out terms the mint strategy
+/// does not use.
+fn stored_values(cfg: &TokenConfiguration) -> anyhow::Result<Vec<(&'static str, String)>> {
+    let tree = token_config_from_proto(cfg)
+        .and_then(|canonical| build_token_configuration_metadata_tree(&canonical))
+        .map_err(|e| anyhow::anyhow!("the updated configuration: {e}"))?;
+    Ok(field_values(&config_from_tree(&tree)?))
+}
+
+/// Submit with `send` the update that sets the `wanted` fields of the token at
+/// `domain`, whose metadata vertex was `vertex` when read, and return the line
+/// to print. The vertex holds every field, the owner key too.
+async fn confirm_token_update(
+    client: &NodeServiceClient<Channel>,
+    domain: &[u8],
+    vertex: &[u8],
+    wanted: &[(&'static str, String)],
+    send: impl std::future::Future<Output = anyhow::Result<()>>,
+    pace: crate::outcome::Pace,
+) -> anyhow::Result<String> {
+    let address = super::metadata_address(domain);
+    let effect = crate::outcome::Effect {
+        what: format!("token update of {}", hex::encode(domain)),
+        address: &address,
+        before: Some(vertex),
+        later: crate::outcome::RUN_AGAIN,
+    };
+    let holds = |held: &[u8]| holds_values(held, wanted);
+    crate::outcome::confirm_effect(client, effect, holds, send, pace).await
+}
+
+/// Whether the token's metadata `vertex` holds exactly the `wanted` fields.
+fn holds_values(vertex: &[u8], wanted: &[(&'static str, String)]) -> bool {
+    config_from_metadata_vertex(vertex).is_ok_and(|held| field_values(&held) == wanted)
+}
+
+fn config_from_tree(
+    inner: &quil_tries::VectorCommitmentTree,
+) -> anyhow::Result<TokenConfiguration> {
+    let canonical = decode_token_config_from_tree(inner).map_err(|e| anyhow::anyhow!("{e}"))?;
     // The proto carries the name and symbol as text; other bytes would change.
     for (field, bytes) in [("name", &canonical.name), ("symbol", &canonical.symbol)] {
         anyhow::ensure!(
@@ -423,14 +468,16 @@ fn parse_bigint_be(s: &str) -> anyhow::Result<Vec<u8>> {
 mod tests {
     use std::sync::Arc;
 
+    use quil_execution::config_replay::advance_update_sequence;
     use quil_execution::hypergraph_state::{vertex_adds_discriminator, HypergraphState};
-    use quil_execution::token_intrinsic::conversions::token_config_from_proto;
     use quil_execution::token_intrinsic::materialize::{
         materialize_token_deploy, materialize_token_deploy_init,
     };
     use quil_types::proto::token::FeeBasis;
 
+    use super::super::tests::serve_metadata;
     use super::*;
+    use crate::outcome::tests::{node_holding, Vertices, BRIEF, LANDING};
 
     fn paid_mint_token() -> TokenConfiguration {
         TokenConfiguration {
@@ -621,6 +668,60 @@ mod tests {
         assert_eq!(
             changed_fields(&current, &rekeyed),
             vec![format!("Owner key: {old}…{old} -> {new}…{new}")]
+        );
+    }
+
+    /// The deployed token, the update of its name, and the line its update
+    /// ends with when the provers `execute` it or not.
+    async fn renamed(execute: bool) -> Result<String, String> {
+        let (state, vertices) = (state(), Vertices::default());
+        let prover = quil_tries::ShaInclusionProver;
+        let deployed = token_config_from_proto(&paid_mint_token()).unwrap();
+        let domain = materialize_token_deploy_init(&state, &deployed, 1, &prover).unwrap();
+        let vertex = serve_metadata(&state, &domain, &vertices);
+        let current = config_from_metadata_vertex(&vertex).unwrap();
+        // Supply as an operator gives it, not padded as the node stores it.
+        let args = ["name=Renamed".to_string(), "supply=20000".to_string()];
+        let wanted = updated_config(&current, &args).unwrap();
+        let client = node_holding(&vertices).await;
+        let send = async {
+            if execute {
+                let canonical = token_config_from_proto(&wanted).unwrap();
+                materialize_token_deploy(&state, &domain, &canonical, 2, &prover).unwrap();
+            }
+            advance_update_sequence(&state, &domain, 2).unwrap();
+            let after = serve_metadata(&state, &domain, &vertices);
+            assert_ne!(after, vertex, "the vertex did not change");
+            Ok(())
+        };
+        let values = stored_values(&wanted).unwrap();
+        let pace = if execute { LANDING } else { BRIEF };
+        let outcome = confirm_token_update(&client, &domain, &vertex, &values, send, pace).await;
+        if execute {
+            // Run again, it reads the token first and pays nothing.
+            let held = serve_metadata(&state, &domain, &vertices);
+            let again = async { panic!("held_token_update_paid_again") };
+            let again = confirm_token_update(&client, &domain, &held, &values, again, BRIEF).await;
+            assert!(again.unwrap().starts_with("Nothing sent or paid"));
+        }
+        outcome.map_err(|e| format!("{e:#}"))
+    }
+
+    #[tokio::test]
+    async fn a_token_update_is_confirmed_by_the_fields_read_back() {
+        let landed = renamed(true).await;
+        assert!(
+            landed
+                .as_ref()
+                .is_ok_and(|t| t.starts_with("Confirmed, read back from the network: token")),
+            "landed_token_update_unconfirmed: {landed:?}"
+        );
+        let refused = renamed(false).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("is not on the network")),
+            "refused_token_update_confirmed: {refused:?}"
         );
     }
 }

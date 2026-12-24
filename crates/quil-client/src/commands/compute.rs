@@ -164,9 +164,19 @@ async fn execute(global: GlobalArgs, address: &str, rest: &[String]) -> anyhow::
         request: Some(Request::CodeExecute(op)),
         timestamp: 0,
     };
+    // The network stores the request at its rendezvous.
+    let address = [domain.as_slice(), &rendezvous].concat();
+    let before = crate::outcome::vertex_before_write(&mut client, &address).await?;
     crate::send::send_message_request(&mut client, &key_manager, domain, request).await?;
-
-    println!("Compute execution sent ({})", crate::outcome::UNCONFIRMED);
     println!("Rendezvous: {}", hex::encode(&rendezvous));
+    if before.is_some() {
+        println!(
+            "Compute execution sent, not confirmed: this rendezvous already held a request, so a \
+             read cannot tell this one from it; without a rendezvous a new one is used and confirmed"
+        );
+        return Ok(());
+    }
+    crate::outcome::confirm_vertex_write(&client, &address, None).await?;
+    println!("Confirmed, read back from the network: compute execution request (not its results)");
     Ok(())
 }

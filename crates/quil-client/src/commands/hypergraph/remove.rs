@@ -137,7 +137,10 @@ async fn vertex(hc: &HypergraphCtx, domain_arg: &str, address: &str) -> anyhow::
     )
     .await?;
 
-    println!("Vertex removal sent ({})", crate::outcome::UNCONFIRMED);
+    println!(
+        "Vertex removal sent, {}",
+        crate::outcome::REMOVAL_UNCONFIRMED
+    );
     Ok(())
 }
 
@@ -177,7 +180,10 @@ async fn hyperedge(hc: &HypergraphCtx, domain_arg: &str, address: &str) -> anyho
     )
     .await?;
 
-    println!("Hyperedge removal sent ({})", crate::outcome::UNCONFIRMED);
+    println!(
+        "Hyperedge removal sent, {}",
+        crate::outcome::REMOVAL_UNCONFIRMED
+    );
     println!("Address: {}", hex::encode(id));
     Ok(())
 }
