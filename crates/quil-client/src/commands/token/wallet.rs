@@ -445,7 +445,8 @@ where
 /// a page holds for this wallet, or the state of each escrow naming it.
 /// One at a time, a wallet owning 33,500 coins waited 33,500 round trips;
 /// each read is one store lookup on the node, and a page holds at most
-/// [`SCAN_PAGE_ENTRIES`].
+/// [`SCAN_PAGE_ENTRIES`]. Both are GLOBAL records, which a node answers
+/// from its own store, never by asking a peer.
 const SCAN_RECORD_READS: usize = 16;
 
 /// `read` of each of `items`, the results in the items' order, with at
@@ -3890,15 +3891,20 @@ impl RecipientWallet {
                 (page, None)
             };
             let wallet = self.clone();
+            // Checks that ended, failed or not: when one fails, those still
+            // in flight are dropped, and the report counts none of them.
+            let ended = std::sync::atomic::AtomicUsize::new(0);
             let checked = async {
                 let (owned, mismatched) =
                     tokio::task::spawn_blocking(move || wallet.recover_page(page)).await??;
                 // Owned keys, not borrows: a stream of futures over
                 // borrowed items is not provably Send to a spawning caller.
                 let images: Vec<_> = owned.iter().map(|coin| coin.image).collect();
-                let this: &Self = &self;
+                let (this, ended): (&Self, _) = (&self, &ended);
                 let hints = read_each(images, SCAN_RECORD_READS, |image| async move {
-                    this.is_unspent_hint(client, &image).await
+                    let hint = this.is_unspent_hint(client, &image).await;
+                    ended.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    hint
                 })
                 .await;
                 anyhow::Ok((owned, mismatched, hints))
@@ -3925,7 +3931,7 @@ impl RecipientWallet {
             for address in mismatched {
                 report.skip_mismatched(address);
             }
-            report.spent_checks += owned.len();
+            report.spent_checks += ended.load(std::sync::atomic::Ordering::Relaxed);
             let hints = hints.map_err(|error| report.stopped(error, scan.elapsed()))?;
             let mut ours = std::collections::HashSet::new();
             for (coin, unspent_hint) in owned.into_iter().zip(hints) {

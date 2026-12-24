@@ -100,6 +100,9 @@ where
 }
 const MAX_PINNED_SCANS: usize = 256;
 const SCAN_PIN_TTL: Duration = Duration::from_secs(300);
+/// Abandoned scans and listings that get a line each when one read drops
+/// many; the rest share one line with their count.
+const MAX_ABANDONED_LINES: usize = 4;
 /// Forwarded reads keep their connection to each endpoint this long after
 /// its last use. A wallet pages through an application one forwarded call
 /// at a time, and a fresh PQNoise dial per page took about 0.8 s of each
@@ -536,6 +539,94 @@ fn log_scan_end(
     }
 }
 
+/// Why a forwarded scan or listing was dropped before its last page.
+#[derive(Clone, Copy)]
+enum DropReason {
+    /// No page asked for within [`SCAN_PIN_TTL`].
+    Idle,
+    /// The longest unused of [`MAX_PINNED_SCANS`], dropped for a new one.
+    Evicted,
+    /// Its first page was asked for again.
+    Restarted,
+}
+
+/// A forwarded scan or listing dropped before its last page. It holds no
+/// client, key or peer: its line names none.
+struct Abandoned {
+    kind: AbandonedKind,
+    application: [u8; 32],
+    served_by: &'static str,
+    reason: DropReason,
+    stats: ScanStats,
+    /// Since its last page, or the last request for one.
+    idle: Duration,
+}
+
+#[derive(Clone, Copy)]
+enum AbandonedKind {
+    Scan(ScanKind),
+    Listing,
+}
+
+impl Abandoned {
+    fn log(&self) {
+        let (what, is_escrows) = match self.kind {
+            AbandonedKind::Scan(ScanKind::Coins) => ("coin scan", false),
+            AbandonedKind::Scan(ScanKind::Escrows) => ("escrow scan", true),
+            AbandonedKind::Listing => ("legacy listing", false),
+        };
+        let (reason, why) = match (self.reason, self.kind) {
+            (DropReason::Idle, _) => (
+                "idle",
+                "its wallet stopped asking for pages; nothing is wrong on this node",
+            ),
+            (DropReason::Evicted, AbandonedKind::Scan(_)) => (
+                "evicted",
+                "its wallet stopped asking for pages the longest ago and a new scan needed the \
+                 room; nothing is wrong on this node, but the wallet must restart its scan",
+            ),
+            // Any archive answers a listing's next page: only its cost is
+            // forgotten.
+            (DropReason::Evicted, AbandonedKind::Listing) => (
+                "evicted",
+                "its wallet stopped asking for pages the longest ago and a new listing needed \
+                 the room; nothing is wrong on this node, and the wallet can still go on",
+            ),
+            (DropReason::Restarted, _) => (
+                "restarted",
+                "its wallet stopped asking for its next page and began again; nothing is wrong \
+                 on this node",
+            ),
+        };
+        let entries = self.stats.entries;
+        tracing::info!(
+            application = %hex::encode(self.application), served_by = self.served_by, reason,
+            pages = self.stats.pages,
+            coins = (!is_escrows).then_some(entries),
+            escrows = is_escrows.then_some(entries),
+            elapsed_s = %format!("{:.1}", self.stats.started.elapsed().as_secs_f64()),
+            idle_s = %format!("{:.1}", self.idle.as_secs_f64()),
+            "forwarded {what} abandoned: {why}"
+        );
+    }
+}
+
+/// Log what one read dropped, in at most [`MAX_ABANDONED_LINES`] lines and
+/// one count. Called once the lock of the map they were in is released.
+fn log_abandoned(dropped: &[Abandoned]) {
+    for scan in dropped.iter().take(MAX_ABANDONED_LINES) {
+        scan.log();
+    }
+    let more = dropped.len().saturating_sub(MAX_ABANDONED_LINES);
+    if more > 0 {
+        tracing::info!(
+            more,
+            idle_limit_s = SCAN_PIN_TTL.as_secs(),
+            "more forwarded scans or listings abandoned: their wallets stopped asking for pages; nothing is wrong on this node"
+        );
+    }
+}
+
 fn lost_pin() -> String {
     "the peer serving this scan is no longer pinned; restart the scan".into()
 }
@@ -553,6 +644,54 @@ struct PinnedScan {
     endpoint: ReadEndpoint,
     used: Instant,
     stats: ScanStats,
+}
+
+impl PinnedScan {
+    fn abandoned(&self, key: &ScanKey, reason: DropReason) -> Abandoned {
+        Abandoned {
+            kind: AbandonedKind::Scan(key.0),
+            application: key.1,
+            // Only a covering prover's endpoint names its peer.
+            served_by: if self.endpoint.peer.is_some() {
+                "covering"
+            } else {
+                "archive"
+            },
+            reason,
+            stats: self.stats,
+            idle: self.used.elapsed(),
+        }
+    }
+}
+
+/// Drop the pins idle past [`SCAN_PIN_TTL`] and return them, to be logged
+/// once the lock is released. This runs only when a wallet's read arrives,
+/// so on a quiet node a scan's `idle` can be far past the limit.
+fn expire_pins(pins: &mut HashMap<ScanKey, PinnedScan>) -> Vec<Abandoned> {
+    let mut dropped = Vec::new();
+    pins.retain(|key, pin| {
+        let live = pin.used.elapsed() < SCAN_PIN_TTL;
+        if !live {
+            dropped.push(pin.abandoned(key, DropReason::Idle));
+        }
+        live
+    });
+    dropped
+}
+
+fn abandoned_listing(
+    application: [u8; 32],
+    (stats, used): (ScanStats, Instant),
+    reason: DropReason,
+) -> Abandoned {
+    Abandoned {
+        kind: AbandonedKind::Listing,
+        application,
+        served_by: "archive",
+        reason,
+        stats,
+        idle: used.elapsed(),
+    }
 }
 
 type PeerInfoCache = Arc<parking_lot::RwLock<HashMap<Vec<u8>, quil_p2p::CanonicalPeerInfo>>>;
@@ -1214,10 +1353,14 @@ impl PeerCoinReader {
         id: [u8; 32],
     ) -> Option<ReadEndpoint> {
         let mut pins = self.served_by.lock();
-        pins.retain(|_, pin| pin.used.elapsed() < SCAN_PIN_TTL);
-        let pin = pins.get_mut(&(kind, domain, id))?;
-        pin.used = Instant::now();
-        Some(pin.endpoint.clone())
+        let dropped = expire_pins(&mut pins);
+        let endpoint = pins.get_mut(&(kind, domain, id)).map(|pin| {
+            pin.used = Instant::now();
+            pin.endpoint.clone()
+        });
+        drop(pins);
+        log_abandoned(&dropped);
+        endpoint
     }
 
     /// Pin the scan a page continues to `endpoint`, or end it with the page
@@ -1232,13 +1375,15 @@ impl PeerCoinReader {
     ) -> Option<ScanStats> {
         let key = (kind, domain, id);
         let mut pins = self.served_by.lock();
-        pins.retain(|_, pin| pin.used.elapsed() < SCAN_PIN_TTL);
+        let mut dropped = expire_pins(&mut pins);
         let mut stats = pins
             .get(&key)
             .map_or_else(|| ScanStats::start(page), |pin| pin.stats);
         stats.add(page);
         if !page.has_more {
             pins.remove(&key);
+            drop(pins);
+            log_abandoned(&dropped);
             return Some(stats);
         }
         if pins.len() >= MAX_PINNED_SCANS && !pins.contains_key(&key) {
@@ -1247,7 +1392,10 @@ impl PeerCoinReader {
                 .min_by_key(|(_, pin)| pin.used)
                 .map(|(key, _)| *key)
             {
-                pins.remove(&oldest);
+                if let Some(pin) = pins.remove(&oldest) {
+                    // First, so that its own line is always logged.
+                    dropped.insert(0, pin.abandoned(&oldest, DropReason::Evicted));
+                }
             }
         }
         pins.insert(
@@ -1258,6 +1406,8 @@ impl PeerCoinReader {
                 stats,
             },
         );
+        drop(pins);
+        log_abandoned(&dropped);
         None
     }
 
@@ -1271,12 +1421,39 @@ impl PeerCoinReader {
         page: &PageCost,
     ) -> Option<ScanStats> {
         let key = (domain, owner);
+        let mut dropped = Vec::new();
+        let ended = self.count_listing_page(key, first, page, &mut dropped);
+        log_abandoned(&dropped);
+        ended
+    }
+
+    /// [`Self::listing_page`] under the listings' lock; the listings it
+    /// drops go to `dropped`, to be logged once the lock is released.
+    fn count_listing_page(
+        &self,
+        key: ([u8; 32], [u8; 32]),
+        first: bool,
+        page: &PageCost,
+        dropped: &mut Vec<Abandoned>,
+    ) -> Option<ScanStats> {
         let mut listings = self.listings.lock();
-        listings.retain(|_, (_, used)| used.elapsed() < SCAN_PIN_TTL);
-        let mut stats = match listings.remove(&key) {
-            _ if first => ScanStats::start(page),
-            Some((stats, _)) => stats,
-            None => return None,
+        listings.retain(|(domain, _), listing| {
+            let live = listing.1.elapsed() < SCAN_PIN_TTL;
+            if !live {
+                dropped.push(abandoned_listing(*domain, *listing, DropReason::Idle));
+            }
+            live
+        });
+        let mut stats = match (listings.remove(&key), first) {
+            (earlier, true) => {
+                if let Some(earlier) = earlier {
+                    // First, so that its own line is always logged.
+                    dropped.insert(0, abandoned_listing(key.0, earlier, DropReason::Restarted));
+                }
+                ScanStats::start(page)
+            }
+            (Some((stats, _)), false) => stats,
+            (None, false) => return None,
         };
         stats.add(page);
         if !page.has_more {
@@ -1288,7 +1465,10 @@ impl PeerCoinReader {
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(key, _)| *key)
             {
-                listings.remove(&oldest);
+                if let Some(listing) = listings.remove(&oldest) {
+                    // First, so that its own line is always logged.
+                    dropped.insert(0, abandoned_listing(oldest.0, listing, DropReason::Evicted));
+                }
             }
         }
         listings.insert(key, (stats, Instant::now()));
@@ -1919,6 +2099,7 @@ impl PeerCoinReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::log_capture::Capture;
     use quil_types::proto::global::app_shard_service_server::{
         AppShardService, AppShardServiceServer,
     };
@@ -3240,6 +3421,256 @@ mod tests {
         assert!(reader
             .pinned_endpoint(ScanKind::Coins, domain, [0; 32])
             .is_none());
+    }
+
+    fn empty_reader() -> PeerCoinReader {
+        PeerCoinReader::new(Arc::default(), no_archives(), vec![], 1)
+    }
+
+    /// Make every pin and listing `idle` older than it is, and its scan
+    /// begin 100 s before that.
+    fn age(reader: &PeerCoinReader, idle: Duration) {
+        let begun = idle + Duration::from_secs(100);
+        for pin in reader.served_by.lock().values_mut() {
+            pin.used -= idle;
+            pin.stats.started -= begun;
+        }
+        for (stats, used) in reader.listings.lock().values_mut() {
+            *used -= idle;
+            stats.started -= begun;
+        }
+    }
+
+    /// A page of `entries` with more to follow.
+    fn page_of(entries: usize) -> PageCost {
+        PageCost {
+            entries,
+            ..page(true)
+        }
+    }
+
+    /// A read that drops what is past its time and pins nothing.
+    fn any_read(reader: &PeerCoinReader) {
+        assert!(reader
+            .pinned_endpoint(ScanKind::Coins, [0xEE; 32], [0xEE; 32])
+            .is_none());
+    }
+
+    fn seconds(line: &str, field: &str) -> f64 {
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix(field)?.strip_prefix('='))
+            .unwrap_or_else(|| panic!("no {field}: {line}"))
+            .parse()
+            .unwrap()
+    }
+
+    /// The one line captured on an abandoned scan or listing, which must
+    /// hold each of `parts` and the times [`age`] set for `idle`.
+    fn abandoned_line(logs: &Capture, idle: Duration, parts: &[&str]) -> String {
+        let lines = logs.lines_with("abandoned");
+        assert_eq!(lines.len(), 1, "one line per abandoned scan: {lines:?}");
+        let line = lines[0].clone();
+        assert!(line.contains(" INFO "), "{line}");
+        for part in parts {
+            assert!(line.contains(part), "no {part:?}: {line}");
+        }
+        let (idle_s, elapsed_s) = (seconds(&line, "idle_s"), seconds(&line, "elapsed_s"));
+        assert!(idle_s >= idle.as_secs_f64(), "{line}");
+        assert!(elapsed_s >= idle_s + 99.0, "{line}");
+        line
+    }
+
+    #[test]
+    fn an_idle_scan_logs_why_it_ended_and_no_peer() {
+        let (reader, logs) = (empty_reader(), Capture::default());
+        let _guard = logs.install();
+        let peer =
+            quil_p2p::PeerId::from_bytes(&quil_p2p::peer_id_from_falcon_pubkey(&[7; 897])).unwrap();
+        let covering = ReadEndpoint {
+            addr: "covering-host:8340".into(),
+            peer: Some(peer),
+        };
+        let (domain, id) = ([1; 32], [2; 32]);
+        for entries in [5, 6] {
+            reader.remember_scan(
+                ScanKind::Coins,
+                domain,
+                id,
+                covering.clone(),
+                &page_of(entries),
+            );
+        }
+        any_read(&reader);
+        assert!(logs.lines_with("abandoned").is_empty(), "still in progress");
+        // The line gives the true time, not the limit, when no read came.
+        let idle = 3 * SCAN_PIN_TTL;
+        age(&reader, idle);
+        any_read(&reader);
+        let line = abandoned_line(
+            &logs,
+            idle,
+            &[
+                "forwarded coin scan abandoned",
+                "stopped asking",
+                "nothing is wrong on this node",
+                "reason=\"idle\"",
+                "served_by=\"covering\"",
+                " pages=2 ",
+                " coins=11 ",
+            ],
+        );
+        for private in ["covering-host", &peer.to_string(), &hex::encode(id)] {
+            assert!(!line.contains(private), "names {private}: {line}");
+        }
+        any_read(&reader);
+        assert_eq!(logs.lines_with("abandoned").len(), 1, "logged once");
+    }
+
+    #[test]
+    fn a_scan_evicted_for_room_logs_that_its_wallet_must_restart() {
+        let (reader, logs) = (empty_reader(), Capture::default());
+        let _guard = logs.install();
+        let domain = [1; 32];
+        let pin = |kind, i: usize, entries| {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            reader.remember_scan(kind, domain, id, "archive-host".into(), &page_of(entries));
+        };
+        pin(ScanKind::Escrows, 0, 9);
+        let idle = Duration::from_secs(20);
+        age(&reader, idle);
+        for i in 1..MAX_PINNED_SCANS {
+            pin(ScanKind::Coins, i, 1);
+        }
+        assert!(logs.lines_with("abandoned").is_empty(), "all fit");
+        pin(ScanKind::Coins, MAX_PINNED_SCANS, 1);
+        let line = abandoned_line(
+            &logs,
+            idle,
+            &[
+                "forwarded escrow scan abandoned",
+                "the wallet must restart its scan",
+                "reason=\"evicted\"",
+                "served_by=\"archive\"",
+                " pages=1 ",
+                " escrows=9 ",
+            ],
+        );
+        assert!(!line.contains("coins="), "{line}");
+        assert!(!line.contains("archive-host"), "{line}");
+    }
+
+    #[test]
+    fn an_idle_listing_logs_why_it_ended() {
+        let (reader, logs) = (empty_reader(), Capture::default());
+        let _guard = logs.install();
+        let (domain, owner) = ([1; 32], [4; 32]);
+        reader.listing_page(domain, owner, true, &page_of(64));
+        reader.listing_page(domain, owner, false, &page_of(3));
+        age(&reader, SCAN_PIN_TTL);
+        // Another owner's continuation, which this node did not see begin.
+        assert!(reader
+            .listing_page(domain, [5; 32], false, &page_of(1))
+            .is_none());
+        let line = abandoned_line(
+            &logs,
+            SCAN_PIN_TTL,
+            &[
+                "forwarded legacy listing abandoned",
+                "stopped asking",
+                "reason=\"idle\"",
+                "served_by=\"archive\"",
+                " pages=2 ",
+                " coins=67 ",
+            ],
+        );
+        assert!(!line.contains(&hex::encode(owner)), "{line}");
+    }
+
+    #[test]
+    fn a_listing_evicted_for_room_logs_that_its_wallet_can_go_on() {
+        let (reader, logs) = (empty_reader(), Capture::default());
+        let _guard = logs.install();
+        let list = |i: usize, entries| {
+            let mut owner = [0; 32];
+            owner[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            reader.listing_page([1; 32], owner, true, &page_of(entries));
+        };
+        list(0, 9);
+        let idle = Duration::from_secs(20);
+        age(&reader, idle);
+        for i in 1..=MAX_PINNED_SCANS {
+            list(i, 1);
+        }
+        let line = abandoned_line(
+            &logs,
+            idle,
+            &[
+                "the wallet can still go on",
+                "reason=\"evicted\"",
+                " coins=9 ",
+            ],
+        );
+        assert!(!line.contains("must restart"), "{line}");
+    }
+
+    /// A listing's first page asked for again replaces the listing begun
+    /// before, as a scan's begins a new snapshot and leaves the old one idle.
+    #[test]
+    fn a_listing_begun_again_logs_the_one_it_replaces() {
+        let (reader, logs) = (empty_reader(), Capture::default());
+        let _guard = logs.install();
+        let (domain, owner) = ([1; 32], [4; 32]);
+        reader.listing_page(domain, owner, true, &page_of(64));
+        let idle = Duration::from_secs(20);
+        age(&reader, idle);
+        reader.listing_page(domain, owner, true, &page_of(8));
+        abandoned_line(
+            &logs,
+            idle,
+            &["began again", "reason=\"restarted\"", " coins=64 "],
+        );
+        let stats = reader
+            .listing_page(domain, owner, false, &page(false))
+            .expect("the listing begun again ends");
+        assert_eq!((stats.pages, stats.entries), (2, 9));
+    }
+
+    #[tokio::test]
+    async fn a_finished_scan_logs_its_end_and_is_not_abandoned() {
+        let (endpoint, _) = serve_peer(3).await;
+        let reader = plaintext_reader(&endpoint, Duration::ZERO).await;
+        let logs = Capture::default();
+        let _guard = logs.install();
+        read_scan(&reader, None, None).await.expect("the scan ends");
+        assert_eq!(logs.lines_with("forwarded coin scan").len(), 1);
+        age(&reader, SCAN_PIN_TTL);
+        any_read(&reader);
+        let lines = logs.lines_with("abandoned");
+        assert!(lines.is_empty(), "a finished scan is abandoned: {lines:?}");
+    }
+
+    #[test]
+    fn many_scans_abandoned_at_once_share_a_bounded_number_of_lines() {
+        let (reader, logs) = (empty_reader(), Capture::default());
+        let _guard = logs.install();
+        for i in 0..40 {
+            reader.remember_scan(
+                ScanKind::Coins,
+                [1; 32],
+                [i; 32],
+                "archive-host".into(),
+                &page(true),
+            );
+        }
+        age(&reader, SCAN_PIN_TTL);
+        any_read(&reader);
+        assert!(reader.served_by.lock().is_empty());
+        let own = logs.lines_with("forwarded coin scan abandoned").len();
+        assert_eq!(own, MAX_ABANDONED_LINES, "lines of their own");
+        let rest = logs.lines_with("more forwarded scans");
+        assert_eq!(rest.len(), 1, "{rest:?}");
+        assert_eq!(seconds(&rest[0], "more") as usize, 40 - MAX_ABANDONED_LINES);
     }
 
     /// A path to `target` that closes each connection once it has carried
