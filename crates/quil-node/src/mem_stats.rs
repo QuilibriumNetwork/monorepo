@@ -314,6 +314,7 @@ pub fn parse_meminfo(text: &str) -> Option<HostMemory> {
 
 /// Host memory for decisions (verifier slots, the low-memory warning):
 /// [`HostMemorySample::for_decisions`] of a fresh sample.
+#[cfg(any(test, feature = "native-proof"))]
 pub fn host_memory() -> Option<HostMemory> {
     host_memory_sample().for_decisions()
 }

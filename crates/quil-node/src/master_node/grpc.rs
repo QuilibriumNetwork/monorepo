@@ -3,6 +3,7 @@ use std::sync::Arc;
 use quil_types::store::{ClockStore, KvDb};
 use tracing::{debug, info, warn};
 
+#[cfg(any(test, feature = "confidential-tokens"))]
 use quil_hypergraph::snapshot::SCAN_MAX_AGE;
 use quil_lifecycle::Supervisor;
 
@@ -376,6 +377,7 @@ impl quil_rpc::global_service::ForestServer for CrdtForestServer {
 struct CrdtCoinWitness {
     crdt: Arc<quil_hypergraph::HypergraphCrdt>,
     clock: Arc<dyn quil_types::store::ClockStore>,
+    #[cfg(feature = "confidential-tokens")]
     network: u8,
     #[cfg(feature = "confidential-tokens")]
     coin_feed_issuer: [u8; 32],
@@ -393,12 +395,14 @@ struct CrdtCoinWitness {
     /// Application state held by this node's thread workers rather than the
     /// master's stores: filter → worker stores. Wallet scans and coin
     /// witnesses for such an application read the worker's CRDT and index.
+    #[cfg(feature = "confidential-tokens")]
     worker_app_states: super::worker_manager::WorkerAppStates,
     #[cfg(feature = "confidential-tokens")]
     spawner: quil_lifecycle::DetachedSpawner<anyhow::Error>,
     /// Scans in progress over an application held in SEVERAL local worker
     /// stores: the identity handed to the wallet → each store's own retained
     /// snapshot, plus the root every page of that scan advertises.
+    #[cfg(feature = "confidential-tokens")]
     composite_scans: parking_lot::Mutex<std::collections::HashMap<[u8; 32], CompositeScan>>,
 }
 
@@ -411,6 +415,7 @@ struct CrdtCoinWitness {
 /// advertise the CANONICAL application root, which is the same record in every
 /// store once delivered; the first page's copy is kept so that a store one
 /// delivery behind cannot make the scan look as if its root had moved.
+#[cfg(any(test, feature = "confidential-tokens"))]
 struct CompositeScan {
     /// `(filter, that store's scan identity)`, in address-range order.
     stores: Vec<(Vec<u8>, [u8; 32])>,
@@ -431,13 +436,16 @@ struct CompositeScan {
 /// fixed 900 s failed every wallet whose page budget (2,048 pages) took
 /// longer to page, as a scan forwarded to an archive can, while paging alone
 /// must not keep the stores' snapshots pinned.
+#[cfg(any(test, feature = "confidential-tokens"))]
 const COMPOSITE_SCAN_IDLE: std::time::Duration = quil_hypergraph::snapshot::SCAN_IDLE;
+#[cfg(any(test, feature = "confidential-tokens"))]
 const MAX_COMPOSITE_SCANS: usize = 64;
 
 /// Drop multi-store scans idle past [`COMPOSITE_SCAN_IDLE`] or started more
 /// than [`SCAN_MAX_AGE`] ago, as each store releases its scan snapshots;
 /// continuing a dropped scan reports it expired, so the client restarts it.
 /// Logs one info line per sweep that drops scans for age.
+#[cfg(any(test, feature = "confidential-tokens"))]
 fn expire_composite_scans(scans: &mut std::collections::HashMap<[u8; 32], CompositeScan>) {
     let (mut aged, mut oldest, mut pages) = (0usize, std::time::Duration::ZERO, 0u64);
     scans.retain(|_, scan| {
@@ -982,6 +990,7 @@ fn log_connection_refusals(
 }
 
 /// The shard path of a full filter, and the last address of its range.
+#[cfg(any(test, feature = "confidential-tokens"))]
 pub(super) fn shard_range(filter: &[u8]) -> Option<(quil_types::execution::ShardPath, [u8; 32])> {
     let (_, bits) = quil_forest::decode_shard_filter_or_root(filter, 32)?;
     if bits.len() > 256 {
@@ -997,6 +1006,7 @@ pub(super) fn shard_range(filter: &[u8]) -> Option<(quil_types::execution::Shard
 }
 
 /// One store's contribution to a page.
+#[cfg(any(test, feature = "confidential-tokens"))]
 struct StorePage<T> {
     entries: Vec<([u8; 32], T)>,
     cursor: Option<[u8; 32]>,
@@ -1069,6 +1079,7 @@ pub(crate) fn shard_paths_cover_application(paths: &[Vec<bool>]) -> bool {
     covers(paths, &mut Vec::new())
 }
 
+#[cfg(any(test, feature = "confidential-tokens"))]
 fn composite_page<T>(
     composite_scans: &parking_lot::Mutex<std::collections::HashMap<[u8; 32], CompositeScan>>,
     local: Vec<(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)>,
@@ -1096,6 +1107,7 @@ fn composite_page<T>(
     )
 }
 
+#[cfg(any(test, feature = "confidential-tokens"))]
 fn composite_page_with_coin_domain<T>(
     composite_scans: &parking_lot::Mutex<std::collections::HashMap<[u8; 32], CompositeScan>>,
     local: &[(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)],
@@ -1281,8 +1293,8 @@ fn composite_page_with_coin_domain<T>(
     }
 }
 
+#[cfg(feature = "confidential-tokens")]
 impl CrdtCoinWitness {
-    #[cfg(feature = "confidential-tokens")]
     fn coin_sources(
         &self,
         domain: &[u8; 32],
@@ -1295,7 +1307,6 @@ impl CrdtCoinWitness {
         }
     }
 
-    #[cfg(feature = "confidential-tokens")]
     fn coin_scan_sources(
         &self,
         domain: &[u8; 32],
@@ -1340,7 +1351,6 @@ impl CrdtCoinWitness {
         })
     }
 
-    #[cfg(feature = "confidential-tokens")]
     fn composite_coin_snapshot_cursor(
         &self,
         domain: &[u8; 32],
@@ -1419,7 +1429,6 @@ impl CrdtCoinWitness {
     /// application: each coin is looked up in the store whose range holds its
     /// address (that store's index is the only one that has it), and all of them
     /// are folded against the same canonical root read from GLOBAL.
-    #[cfg(feature = "confidential-tokens")]
     fn canonical_witnesses_across_stores(
         &self,
         domain: &[u8; 32],
@@ -1506,7 +1515,6 @@ impl CrdtCoinWitness {
 
     /// The coin witness index for `domain`: a worker's own index (started on
     /// first use) when a thread worker holds the application.
-    #[cfg(feature = "confidential-tokens")]
     fn witness_index_for(&self, domain: &[u8; 32]) -> Arc<crate::witness_index::NodeWitnessIndex> {
         match self.worker_state(domain) {
             None => self.witness_index.clone(),
@@ -2946,6 +2954,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     let coin_provider: Arc<CrdtCoinWitness> = Arc::new(CrdtCoinWitness {
         crdt: crdt.clone(),
         clock: clock_store.clone() as Arc<dyn quil_types::store::ClockStore>,
+        #[cfg(feature = "confidential-tokens")]
         network,
         #[cfg(feature = "confidential-tokens")]
         coin_feed_issuer: {
@@ -3028,7 +3037,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 anchor
             }) as Arc<dyn Fn() -> Option<u64> + Send + Sync>
         },
+        #[cfg(feature = "confidential-tokens")]
         worker_app_states: worker_app_states.clone(),
+        #[cfg(feature = "confidential-tokens")]
         composite_scans: parking_lot::Mutex::new(std::collections::HashMap::new()),
         #[cfg(feature = "confidential-tokens")]
         spawner: spawner.clone(),

@@ -622,6 +622,7 @@ fn read_placed(state: &HypergraphState, application: &[u8; 32]) -> Result<Vec<(u
         .collect())
 }
 
+#[cfg(feature = "native-proof")]
 fn write_placed(state: &HypergraphState, application: &[u8; 32], placed: &[(u64, [u8; 32])]) {
     let mut bytes = Vec::with_capacity(PLACED_VERSION.len() + placed.len() * PLACED_ENTRY);
     bytes.extend_from_slice(PLACED_VERSION);
@@ -638,6 +639,7 @@ fn write_placed(state: &HypergraphState, application: &[u8; 32], placed: &[(u64,
 ///
 /// `scope` is the bit path of the blocks a missing summary is rebuilt from
 /// (see [`prepare`]): empty for a store holding the whole application.
+#[cfg(feature = "native-proof")]
 pub(crate) fn add_placed(
     state: &HypergraphState,
     network: &[u8; 32],

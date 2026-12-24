@@ -51,6 +51,7 @@ pub(crate) use wallet::{
 /// it is paged. At the ~90 coins/s a regular node served, a scan of more
 /// than about 320,000 coins cannot finish and fails each time it runs;
 /// through an archive or on a slow host the bound is lower.
+#[cfg(feature = "confidential-tokens")]
 pub(crate) const SCAN_PAGES_UNCAPPED: usize = usize::MAX;
 /// Default limit of `qclient token` on the coins a scan keeps (`--max-coins`).
 pub(crate) const SCAN_MAX_COINS: usize = 1024;
@@ -479,6 +480,7 @@ pub struct TokenArgs {
     pub command: TokenCommand,
 }
 
+#[cfg(feature = "confidential-tokens")]
 impl TokenArgs {
     /// The page cap `--max-pages` sets, else none.
     pub(crate) fn page_cap(&self) -> usize {
@@ -1046,6 +1048,7 @@ impl TokenCtx {
     /// The context `qclient token` builds for the default node config and
     /// no read or public RPC: the node manager's coin actions use it, so
     /// they read, quote and submit as the CLI does.
+    #[cfg(feature = "confidential-tokens")]
     pub(crate) fn for_manager(global: GlobalArgs, max_fee: u128) -> anyhow::Result<Self> {
         Self::load(
             global,
@@ -1704,7 +1707,12 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(parsed.token.application.as_deref(), Some(app.as_str()));
-        assert_eq!((parsed.token.page_cap(), parsed.token.max_coins), (4, 8));
+        assert_eq!(
+            (parsed.token.max_pages, parsed.token.max_coins),
+            (Some(4), 8)
+        );
+        #[cfg(feature = "confidential-tokens")]
+        assert_eq!(parsed.token.page_cap(), 4);
         assert!(matches!(
             parsed.token.command,
             TokenCommand::Transfer { fee: Some(0), .. }
