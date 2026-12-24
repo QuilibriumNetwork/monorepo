@@ -265,13 +265,12 @@ impl ExecutionEngineManager {
         bundles: &[(Vec<u8>, Vec<u8>)],
     ) -> Option<ResolvedProofs> {
         let (policy, worker) = self.token_verifier()?;
-        let anchor = frame.anchor_floor_now();
         // An application without an engine here may be a token `frame`
         // deploys.
         let mut operations = self.token_operations(bundles, |address| address.len() >= 32);
         operations.retain(|(address, bytes, tp)| {
             !policy.verdict_cached(address, bytes, *tp)
-                && !Self::refused_in_any_state(&policy.network, address, bytes, *tp, anchor)
+                && !Self::refused_in_any_state(&policy.network, address, bytes, *tp, frame)
         });
         Some(ResolvedProofs {
             policy,
@@ -312,23 +311,25 @@ impl ExecutionEngineManager {
         TokenExecutionEngine::confidential_operations(&routed)
     }
 
-    /// Whether the global venue refuses confidential operation `bytes` (type
-    /// `tp`) of `address` before its proof for its bytes alone, whatever
-    /// state it executes on, at the lowest anchor `anchor`.
+    /// Whether `frame` refuses confidential operation `bytes` (type `tp`) of
+    /// `address` before its proof for its bytes and its anchor alone,
+    /// whatever state it executes on.
     #[cfg(feature = "native-proof")]
     fn refused_in_any_state(
         network: &[u8; 32],
         address: &[u8],
         bytes: &[u8],
         tp: u32,
-        anchor: Option<u64>,
+        frame: ExecutingFrame,
     ) -> bool {
         use crate::token_intrinsic::{shield, spend_entries};
         use quil_lattice_ct::confidential::shield::AnyShield;
         let Some(Ok(application)) = address.get(..32).map(<[u8; 32]>::try_from) else {
             return false;
         };
+        let anchor = frame.anchor_floor_now();
         Self::refused_by_bytes(network, &application, tp, bytes, anchor).is_some()
+            || Self::claim_refused_by(frame, network, &application, tp, bytes)
             || (spend_entries::commits_globally(&application, tp)
                 && spend_entries::check_coin_owners(network, &application, tp, bytes).is_err())
             || (tp == crate::token_engine::TYPE_LATTICE_SHIELD

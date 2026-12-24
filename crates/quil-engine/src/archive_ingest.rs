@@ -12227,6 +12227,42 @@ pub(crate) mod tests {
         assert_eq!(report.frames, 0);
     }
 
+    /// The GLOBAL hook's pre-verification judges the frames it read together
+    /// as frames anchored from the lowest of them on, never as one frame at
+    /// that anchor: a refund due only at a later one is still verified ahead,
+    /// not under the ingest lock.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_global_pre_verification_judges_its_frames_from_their_lowest_anchor() {
+        use crate::archive_preverify::{preverify_through_within, PrepassLimits};
+        use quil_execution::manager::{ExecutingFrame, PreverifyCounts, PreverifyPacing};
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let judged: Arc<std::sync::Mutex<Vec<ExecutingFrame>>> = Default::default();
+        let seen = judged.clone();
+        let (ingest, _) = fixture();
+        // Not sequenced: no background verification to race with.
+        let mut ingest = ingest.with_proof_verifier(Arc::new(
+            move |_: &[(Vec<u8>, Vec<u8>)], pacing: &PreverifyPacing<'_>| {
+                seen.lock().unwrap().push(pacing.executing);
+                PreverifyCounts::default()
+            },
+        ));
+        ingest.sequenced = true;
+        for (number, anchor) in [(1, 77), (2, 78)] {
+            let mut frame = frame_with_bundles(&filter, number, 1);
+            frame.header.as_mut().unwrap().global_frame_number = anchor;
+            ingest.admit_verified(frame, true);
+        }
+        let ingest = Arc::new(std::sync::Mutex::new(ingest));
+        let limits = PrepassLimits::default();
+        let report = preverify_through_within(&ingest, 79, &[(filter, 2)], limits);
+        assert_eq!(report.frames, 2, "setup: both frames are read");
+        assert_eq!(
+            *judged.lock().unwrap(),
+            [ExecutingFrame::AppFrom(Some(77))],
+            "LATER FRAME JUDGED AT THE LOWEST ANCHOR"
+        );
+    }
+
     /// Proofs that found no worker slot are retried for the busy window,
     /// then left to the locked pass.
     #[tokio::test(flavor = "multi_thread")]

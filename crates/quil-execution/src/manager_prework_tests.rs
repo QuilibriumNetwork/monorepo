@@ -1608,3 +1608,290 @@ fn a_frames_execution_tells_the_memory_admission_the_frame_waits() {
         "commit_dispatch_not_told_inline: the memory admission was told {calls:?}"
     );
 }
+
+/// Operation `bytes` of type `tp` executed against `manager`'s store by a
+/// frame anchored at `anchor`.
+fn execute_at(
+    manager: &ExecutionEngineManager,
+    worker: &WorkerVerifier,
+    anchor: Option<u64>,
+    tp: u32,
+    bytes: &[u8],
+) {
+    let clock = crate::testing::NoopExecutionCrypto::new().clock_store;
+    let executed = policy().dispatch_for_commit(
+        &HypergraphState::new(manager.crdt()),
+        quil_types::execution::FrameExecutionContext {
+            frame_number: 1,
+            finalized_global_frame: anchor,
+            shard: quil_types::execution::ShardPath::WHOLE,
+            venue: None,
+            pomw_basis: None,
+        },
+        clock.as_ref(),
+        &APPLICATION,
+        bytes,
+        tp,
+        Some(worker),
+        None,
+    );
+    assert!(executed.is_err(), "setup: no proof here is valid");
+}
+
+/// Whether `frame` leaves the proof of `bytes` unverified ahead: none counts
+/// as outstanding (what a frame waits for), and its pre-verification starts
+/// no worker (one that writes `runs`). Both must agree.
+fn refused_ahead(
+    manager: &ExecutionEngineManager,
+    runs: &std::path::Path,
+    frame: ExecutingFrame,
+    bytes: Vec<u8>,
+) -> bool {
+    let pairs = vec![(APPLICATION.to_vec(), bundle(bytes))];
+    let outstanding = manager
+        .unverified_confidential_operations_for(frame, &pairs)
+        .len();
+    let before = worker_runs(runs);
+    manager.preverify_bundles_paced(
+        &pairs,
+        &PreverifyPacing {
+            executing: frame,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        worker_runs(runs) - before,
+        outstanding,
+        "{frame:?}: the proofs outstanding are the ones verified ahead"
+    );
+    outstanding == 0
+}
+
+/// A refund is judged at the anchor of the frame that executes it: where
+/// execution refuses it for its deadline before its proof, the frame has no
+/// proof to wait for; where it is due, and in a frame not known yet, its
+/// proof is verified ahead. Execution against the same store is the
+/// reference. On the base every early refund counts as outstanding.
+#[test]
+fn an_early_refund_has_no_proof_to_wait_for_in_the_frame_that_refuses_it() {
+    const G: u64 = 1_000;
+    let tp = crate::token_engine::TYPE_LATTICE_PENDING_CLAIM;
+    let directory = tempfile::tempdir().unwrap();
+    let (worker, runs) = counting_worker(directory.path());
+    let manager = token_manager_with(worker.clone());
+    create_escrow(&manager.crdt(), 100, &claim(0x41, 1, true, G), G, None);
+    let mut gaps = Vec::new();
+    for (index, (frame, anchor, refused)) in [
+        (ExecutingFrame::App(Some(G - 1)), Some(G - 1), true),
+        (ExecutingFrame::App(Some(G)), Some(G), false),
+        (ExecutingFrame::App(None), None, true),
+        (ExecutingFrame::Global(G), Some(G - 1), true),
+        (ExecutingFrame::Global(G + 1), Some(G), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seed = 2 + 2 * index as u8;
+        let before = worker_runs(&runs);
+        execute_at(&manager, &worker, anchor, tp, &claim(0x41, seed, true, G));
+        assert_eq!(
+            worker_runs(&runs) == before,
+            refused,
+            "setup: {frame:?}: execution refuses it before its proof"
+        );
+        let ahead = refused_ahead(&manager, &runs, frame, claim(0x41, seed + 1, true, G));
+        if ahead != refused {
+            gaps.push(format!("{frame:?}: refused ahead {ahead}"));
+        }
+    }
+    assert!(
+        gaps.is_empty(),
+        "EARLY REFUND AWAITED: the read-ahead and execution differ: {gaps:?}"
+    );
+    assert!(
+        !refused_ahead(
+            &manager,
+            &runs,
+            ExecutingFrame::Later,
+            claim(0x41, 0x20, true, G)
+        ),
+        "REFUND DROPPED: a frame not known yet may take it"
+    );
+    assert!(
+        !refused_ahead(
+            &manager,
+            &runs,
+            ExecutingFrame::App(None),
+            claim(0x41, 0x21, false, G)
+        ),
+        "RECIPIENT CLAIM REFUSED: it has no deadline"
+    );
+}
+
+/// Several frames judged at once are not held to the lowest anchor for a
+/// refund's deadline or a batch shield's activation: a later-anchored one
+/// takes the operation, so its proof is verified ahead. The gate is set for
+/// this thread only.
+#[test]
+fn frames_judged_at_once_leave_what_a_later_one_takes_to_be_verified() {
+    const G: u64 = 1_000;
+    let directory = tempfile::tempdir().unwrap();
+    let (worker, runs) = counting_worker(directory.path());
+    let manager = token_manager_with(worker);
+    let coin = legacy_coin(&manager.crdt(), key_address(9), 12, 1);
+    global_commit::set_batch_shield_frame_for_thread(Some(G));
+    let mut dropped = Vec::new();
+    for (seed, anchor) in [(1u8, Some(G - 1)), (2, None)] {
+        for (name, bytes) in [
+            ("refund", claim(0x43, seed, true, G)),
+            ("batch shield", batch_shield(9, vec![coin], seed)),
+        ] {
+            if refused_ahead(&manager, &runs, ExecutingFrame::AppFrom(anchor), bytes) {
+                dropped.push(format!("{name} from {anchor:?}"));
+            }
+        }
+    }
+    global_commit::set_batch_shield_frame_for_thread(None);
+    assert!(
+        dropped.is_empty(),
+        "LATER FRAME'S PROOF DROPPED: a later-anchored frame verifies these inline: {dropped:?}"
+    );
+}
+
+/// The ancestor a cached-only execution judges is a known frame too: it
+/// records no proof for a refund not due at its anchor, and records a due
+/// one.
+#[test]
+fn an_ancestor_records_no_proof_for_a_refund_it_refuses_as_early() {
+    const G: u64 = 1_000;
+    let directory = tempfile::tempdir().unwrap();
+    let (worker, _runs) = counting_worker(directory.path());
+    let manager = token_manager_with(worker);
+    let recorded = |anchor: u64, seed: u8| {
+        let scope = recorded_misses_scope();
+        let refund = vec![(APPLICATION.to_vec(), bundle(claim(0x42, seed, true, G)))];
+        manager.preverify_app_frame_bundles(Some(anchor), &refund, None);
+        scope.missed().len()
+    };
+    assert_eq!(recorded(G, 1), 1, "DUE REFUND NOT RECORDED");
+    assert_eq!(
+        recorded(G - 1, 2),
+        0,
+        "EARLY REFUND RECORDED: the frame refuses it before its proof"
+    );
+}
+
+/// A batch shield of legacy coins `sources` (amount 12 each) by the Ed448
+/// key of `signer`, told apart by `seed`, signed; no valid proof.
+fn batch_shield(signer: u8, mut sources: Vec<[u8; 32]>, seed: u8) -> Vec<u8> {
+    use quil_lattice_ct::confidential::shield::{BatchShield, BatchShieldStatement, ShieldSource};
+    use quil_types::crypto::Signer as _;
+    sources.sort_unstable();
+    let public = quil_crypto::Ed448Signer::derive_public(&[signer; 57]).unwrap();
+    let statement = BatchShieldStatement {
+        network: NETWORK,
+        application: APPLICATION,
+        owner_public_key: public.clone().try_into().unwrap(),
+        sources: sources
+            .into_iter()
+            .map(|address| ShieldSource {
+                address,
+                amount: 12,
+            })
+            .collect(),
+        fee: 2,
+        outputs: vec![output(seed)],
+    };
+    let signature = quil_crypto::Ed448Signer::from_bytes(&[signer; 57], &public)
+        .unwrap()
+        .sign(&statement.context_bytes().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    BatchShield {
+        statement,
+        signature,
+        proof: proof(),
+    }
+    .encode()
+    .unwrap()
+}
+
+/// A shield is judged at the anchor of the frame that executes it as an
+/// early refund is: a batch before the batch shield frame, a coin holding
+/// its migrated owner before the migrated owner frame, and one holding the
+/// unmigrated owner from it. Execution against the same store is the
+/// reference. On the base each counts as outstanding. The gates are set for
+/// this thread only.
+#[test]
+fn a_shield_the_frames_anchor_refuses_has_no_proof_to_wait_for() {
+    use crate::token_intrinsic::legacy_migration::{
+        migrated_owner, set_migrated_owner_frame_for_thread,
+    };
+    const G: u64 = 1_000;
+    let tp = crate::token_engine::TYPE_LATTICE_SHIELD;
+    let directory = tempfile::tempdir().unwrap();
+    let (worker, runs) = counting_worker(directory.path());
+    let manager = token_manager_with(worker.clone());
+    let store = manager.crdt();
+    let plain = legacy_coin(&store, key_address(9), 12, 1);
+    let second = legacy_coin(&store, key_address(9), 12, 2);
+    let migrated = legacy_coin(&store, migrated_owner(&key_address(9)), 12, 3);
+    type Make<'a> = &'a dyn Fn(u8) -> Vec<u8>;
+    // (name, the operation by seed, batch shield frame, migrated owner
+    // frame, whether execution refuses it before its proof anchored at
+    // G - 1, at G and without an anchor)
+    let cases: [(&str, Make<'_>, u64, u64, [bool; 3]); 3] = [
+        (
+            "batch",
+            &|seed| batch_shield(9, vec![plain, second], seed),
+            G,
+            u64::MAX,
+            [true, false, true],
+        ),
+        (
+            "migrated owner",
+            &|seed| shield(9, migrated, seed, true),
+            u64::MAX,
+            G,
+            [true, false, true],
+        ),
+        (
+            "unmigrated owner",
+            &|seed| shield(9, plain, seed, true),
+            u64::MAX,
+            G,
+            [false, true, false],
+        ),
+    ];
+    let mut gaps = Vec::new();
+    for (name, make, batch_frame, owner_frame, refusals) in cases {
+        global_commit::set_batch_shield_frame_for_thread(Some(batch_frame));
+        set_migrated_owner_frame_for_thread(Some(owner_frame));
+        for (index, anchor) in [Some(G - 1), Some(G), None].into_iter().enumerate() {
+            let seed = 1 + 2 * index as u8;
+            let before = worker_runs(&runs);
+            execute_at(&manager, &worker, anchor, tp, &make(seed));
+            assert_eq!(
+                worker_runs(&runs) == before,
+                refusals[index],
+                "setup: {name} at {anchor:?}: execution refuses it before its proof"
+            );
+            let frame = ExecutingFrame::App(anchor);
+            let ahead = refused_ahead(&manager, &runs, frame, make(seed + 1));
+            if ahead != refusals[index] {
+                gaps.push(format!("{name} at {anchor:?}: refused ahead {ahead}"));
+            }
+        }
+        assert!(
+            !refused_ahead(&manager, &runs, ExecutingFrame::Later, make(0x20)),
+            "SHIELD DROPPED: {name}: a frame not known yet may take it"
+        );
+    }
+    global_commit::set_batch_shield_frame_for_thread(None);
+    set_migrated_owner_frame_for_thread(None);
+    assert!(
+        gaps.is_empty(),
+        "GATED SHIELD AWAITED: the read-ahead and execution differ: {gaps:?}"
+    );
+}

@@ -1005,9 +1005,10 @@ pub fn preverify_through_within(
         (planned, verify, clock)
     };
     let mut pairs = Vec::new();
-    // The lowest anchor of the frames read: each is verified as the frame
-    // anchored lowest executes it, which refuses before the proof only what
-    // every later-anchored frame refuses too.
+    // The lowest anchor of the frames read: a check that stays active once
+    // it opens and is active there refuses in each of them. What a frame
+    // refuses only for now (a refund not due at its anchor) is verified: a
+    // later-anchored one of them may take it.
     let mut lowest: Option<Option<u64>> = None;
     'shards: for (address, bodies) in planned {
         let mut frames = 0;
@@ -1093,7 +1094,7 @@ pub fn preverify_through_within(
                     stop: None,
                     background: false,
                     frame: quil_execution::manager::FrameCheck::No,
-                    executing: ExecutingFrame::App(lowest.flatten()),
+                    executing: ExecutingFrame::AppFrom(lowest.flatten()),
                 },
             );
             if report.rounds == 1 {

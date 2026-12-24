@@ -108,14 +108,27 @@ fn claim_authorization(
 /// proof for its authority's signature, at whatever frame executes it: its
 /// authorization check at a frame past any refund deadline, which reads the
 /// signature alone. Whether a refund is due yet is the executing frame's
-/// to judge, and is not read here.
+/// to judge ([`claim_refused_at`]), and is not read here.
 pub(crate) fn claim_signature_refused(
     claim: &PendingClaim,
     network: &[u8; 32],
     application: &[u8; 32],
 ) -> bool {
+    claim_refused_at(claim, network, application, Some(u64::MAX))
+}
+
+/// Whether [`verify_for_commit`] refuses pending claim `claim` before its
+/// proof in a frame anchored at `anchor`: its authorization check there,
+/// which also refuses a refund that is not due at that anchor, or that has
+/// none.
+pub(crate) fn claim_refused_at(
+    claim: &PendingClaim,
+    network: &[u8; 32],
+    application: &[u8; 32],
+    anchor: Option<u64>,
+) -> bool {
     matches!(
-        claim_authorization(claim, network, application, Some(u64::MAX)),
+        claim_authorization(claim, network, application, anchor),
         Err(QuilError::InvalidArgument(_))
     )
 }
