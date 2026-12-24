@@ -13,8 +13,12 @@
 //! If no RDF file is given and the QCL path ends in `.qcl`, an adjacent
 //! `<name>.rdf` is used when present (mirrors Go's inference).
 
+use tonic::transport::Channel;
+
+use quil_execution::compute_intrinsic::intrinsic::code_deployment_address;
 use quil_types::proto::compute::{CodeDeployment, ComputeConfiguration, ComputeDeploy};
 use quil_types::proto::global::{message_request::Request, MessageRequest};
+use quil_types::proto::node::node_service_client::NodeServiceClient;
 
 use super::DeployCtx;
 
@@ -103,18 +107,88 @@ async fn deploy_code_to_existing_domain(
     let domain = dc.resolve_address(domain_arg, 32)?;
 
     let mut client = dc.connect().await?;
+    let mut reader = client.clone();
     let request = MessageRequest {
         request: Some(Request::CodeDeploy(CodeDeployment {
-            circuit,
+            circuit: circuit.clone(),
             input_types: Vec::new(),
             output_types: Vec::new(),
             domain: domain.clone(),
         })),
         timestamp: 0,
     };
-    dc.send_paid(&mut client, &domain, request).await?;
-
-    println!("Code deployment sent ({})", crate::outcome::UNCONFIRMED);
-    println!("  Domain: {}", hex::encode(&domain));
+    let send = dc.send_paid(&mut client, &domain, request);
+    let pace = crate::outcome::OUTCOME_PACE;
+    println!(
+        "{}",
+        confirm_code(&mut reader, &domain, &circuit, send, pace).await?
+    );
     Ok(())
+}
+
+/// Submit with `send` the deployment of `circuit` to `domain` and return the
+/// line to print once the network holds it, at the address its bytes derive.
+async fn confirm_code(
+    client: &mut NodeServiceClient<Channel>,
+    domain: &[u8],
+    circuit: &[u8],
+    send: impl std::future::Future<Output = anyhow::Result<()>>,
+    pace: crate::outcome::Pace,
+) -> anyhow::Result<String> {
+    let code = code_deployment_address(domain, circuit)
+        .map_err(|e| anyhow::anyhow!("code address: {e}"))?;
+    let address = [domain, code.as_slice()].concat();
+    let before = crate::outcome::vertex_before_write(client, &address).await?;
+    let effect = crate::outcome::Effect {
+        what: format!("code deployment at {}", hex::encode(&address)),
+        address: &address,
+        before: before.as_deref(),
+        later: crate::outcome::RUN_AGAIN,
+    };
+    let holds = |held: &[u8]| super::tree(held).is_some_and(|code| code.get(&[0]) == Some(circuit));
+    crate::outcome::confirm_effect(client, effect, holds, send, pace).await
+}
+
+#[cfg(test)]
+mod tests {
+    use quil_execution::compute_intrinsic::materialize::materialize_code_deploy;
+
+    use super::super::tests::{held, network};
+    use super::*;
+    use crate::outcome::tests::{node_holding, Vertices, BRIEF, LANDING};
+
+    #[tokio::test]
+    async fn a_code_deployment_is_confirmed_by_the_code_read_back() {
+        const DOMAIN: [u8; 32] = [7; 32];
+        let circuit = b"func main() {}";
+        let vertices = Vertices::default();
+        let mut client = node_holding(&vertices).await;
+
+        let refused = confirm_code(&mut client, &DOMAIN, circuit, async { Ok(()) }, BRIEF).await;
+        assert!(refused.is_err(), "absent_code_confirmed: {refused:?}");
+
+        let land = async {
+            let state = network();
+            let deployment = quil_execution::compute_intrinsic::ops::CodeDeployment {
+                circuit: circuit.to_vec(),
+                input_types: Vec::new(),
+                output_types: Vec::new(),
+                domain: DOMAIN,
+            };
+            let code = materialize_code_deploy(&state, &deployment, 1).unwrap();
+            let address = [DOMAIN, code].concat();
+            let raw = held(&state, &DOMAIN, &code);
+            vertices.lock().unwrap().insert(address, raw);
+            Ok(())
+        };
+        let landed = confirm_code(&mut client, &DOMAIN, circuit, land, LANDING).await;
+        assert!(
+            landed.as_ref().is_ok_and(|t| t.starts_with("Confirmed")),
+            "landed_code_unconfirmed: {landed:?}"
+        );
+
+        let again = async { panic!("stored_code_paid_again") };
+        let again = confirm_code(&mut client, &DOMAIN, circuit, again, BRIEF).await;
+        assert!(again.unwrap().starts_with("Nothing sent or paid"));
+    }
 }

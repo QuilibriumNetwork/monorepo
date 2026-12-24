@@ -177,16 +177,15 @@ impl DeployCtx {
 
     /// What an owner's update of `domain` signs over after its separator:
     /// from the config replay frame, the digest of the application's metadata
-    /// vertex as the node holds it (`vertex` when already read); before it,
-    /// nothing. Within [`SIGNING_BINDING_MARGIN_FRAMES`] of the frame it
-    /// refuses, as nodes may judge the update either way. On mainnet the
-    /// update is signed unbound only while this host's clock shows the
-    /// frame cannot have come ([`mainnet_binds_update`]).
+    /// vertex, `vertex` as the node holds it; before it, nothing. Within
+    /// [`SIGNING_BINDING_MARGIN_FRAMES`] of the frame it refuses, as nodes may
+    /// judge the update either way. On mainnet the update is signed unbound
+    /// only while this host's clock shows the frame cannot have come
+    /// ([`mainnet_binds_update`]).
     pub(super) async fn update_binding(
         &self,
         client: &mut NodeServiceClient<Channel>,
-        domain: &[u8],
-        vertex: Option<&[u8]>,
+        vertex: &[u8],
     ) -> anyhow::Result<Option<Vec<u8>>> {
         let network = self.node_config.p2p.network;
         let from = quil_execution::config_replay::init_config_replay_frame(network);
@@ -209,11 +208,7 @@ impl DeployCtx {
         if !binds {
             return Ok(None);
         }
-        let vertex = match vertex {
-            Some(vertex) => vertex.to_vec(),
-            None => metadata_vertex(client, domain).await?,
-        };
-        quil_execution::config_replay::metadata_vertex_binding(&vertex)
+        quil_execution::config_replay::metadata_vertex_binding(vertex)
             .map(Some)
             .map_err(|e| anyhow::anyhow!("could not read the application's metadata: {e}"))
     }
@@ -428,28 +423,96 @@ fn mainnet_binds_update(head: u64, from: u64, now: u64) -> anyhow::Result<bool> 
     )
 }
 
+/// The address of the metadata vertex of the application at `domain`.
+fn metadata_address(domain: &[u8]) -> Vec<u8> {
+    let metadata = quil_execution::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS;
+    [domain, metadata.as_slice()].concat()
+}
+
 /// The metadata vertex of the application at `domain`, as the node holds it.
 pub(super) async fn metadata_vertex(
     client: &mut NodeServiceClient<Channel>,
     domain: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
-    let mut address = domain.to_vec();
-    address.extend_from_slice(&quil_execution::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS);
-    let response = client
-        .get_vertex_data(tonic::Request::new(
-            quil_types::proto::node::GetVertexDataRequest {
-                address,
-                full_data: true,
-            },
-        ))
+    crate::outcome::vertex(client, &metadata_address(domain))
         .await
-        .map_err(|e| anyhow::anyhow!("could not read the application's metadata: {e}"))?
-        .into_inner();
-    if response.present == Some(false) || response.raw_data.is_empty() {
-        anyhow::bail!("no application deployed at {}", hex::encode(domain));
-    }
-    Ok(response.raw_data)
+        .map_err(|e| anyhow::anyhow!("could not read the application's metadata: {e:#}"))?
+        .ok_or_else(|| anyhow::anyhow!("no application deployed at {}", hex::encode(domain)))
 }
+
+/// What a read of the metadata vertex shows of a hypergraph or compute
+/// update. The network does not store the owner key it also sets.
+struct KeysAndSchema {
+    read_key: Vec<u8>,
+    write_key: Vec<u8>,
+    /// Empty when the update gives none.
+    rdf_schema: Vec<u8>,
+}
+
+impl KeysAndSchema {
+    /// Whether `vertex`, the application's metadata vertex, holds them. An
+    /// update writes its schema beside the deploy's.
+    fn held_in(&self, vertex: &[u8]) -> bool {
+        const READ_KEY: [u8; 1] = [0];
+        const WRITE_KEY: [u8; 1] = [1 << 2];
+        const UPDATED_SCHEMA: [u8; 1] = [3 << 2];
+        const CONFIGURATION: [u8; 1] = [16 << 2];
+        let Some(metadata) = tree(vertex) else {
+            return false;
+        };
+        let Some(configuration) = metadata.get(&CONFIGURATION).and_then(tree) else {
+            return false;
+        };
+        configuration.get(&READ_KEY) == Some(self.read_key.as_slice())
+            && configuration.get(&WRITE_KEY) == Some(self.write_key.as_slice())
+            && (self.rdf_schema.is_empty()
+                || metadata.get(&UPDATED_SCHEMA) == Some(self.rdf_schema.as_slice()))
+    }
+
+    /// Submit with `send` the update that sets them on the `kind` application
+    /// at `domain`, whose metadata vertex was `vertex` when read, and return
+    /// the line to print. When the vertex held them already the update is
+    /// still sent, as it may change the owner key, and no read confirms it.
+    async fn confirm_update(
+        &self,
+        client: &NodeServiceClient<Channel>,
+        kind: &str,
+        domain: &[u8],
+        vertex: &[u8],
+        send: impl std::future::Future<Output = anyhow::Result<()>>,
+        pace: crate::outcome::Pace,
+    ) -> anyhow::Result<String> {
+        let what = format!("{kind} update of {}", hex::encode(domain));
+        if self.held_in(vertex) {
+            send.await?;
+            return Ok(format!(
+                "Sent, not confirmed: {what}. The network held its read key, write key and \
+                 schema before it, so no read shows whether it took effect. {OWNER_UNREAD}"
+            ));
+        }
+        let address = metadata_address(domain);
+        let effect = crate::outcome::Effect {
+            what,
+            address: &address,
+            before: Some(vertex),
+            later: "Running the command again pays again.",
+        };
+        let confirmed =
+            crate::outcome::confirm_effect(client, effect, |held| self.held_in(held), send, pace)
+                .await?;
+        Ok(format!("{confirmed}. {OWNER_UNREAD}"))
+    }
+}
+
+/// The tree a node serves as `bytes`; `None` when they are not one.
+fn tree(bytes: &[u8]) -> Option<quil_tries::VectorCommitmentTree> {
+    let root = quil_tries::deserialize_go_tree(bytes).ok()?;
+    Some(quil_tries::VectorCommitmentTree { root })
+}
+
+/// What a hypergraph or compute update adds to its outcome.
+const OWNER_UNREAD: &str = "The owner key is not confirmed: the network does not serve it, and \
+                            only the next update signed with it shows whether it is in force.";
 
 #[cfg(test)]
 mod tests {
@@ -542,9 +605,225 @@ mod tests {
         }
     }
 
+    use quil_execution::compute_intrinsic::materialize as compute_state;
+    use quil_execution::compute_intrinsic::ComputeConfiguration;
+    use quil_execution::hypergraph_intrinsic::{
+        self as hypergraph_state_ops, HypergraphConfiguration,
+    };
+    use quil_execution::hypergraph_state::{vertex_adds_discriminator, HypergraphState};
     use quil_execution::token_intrinsic::config_resolver::MintVariant;
 
     use super::*;
+    use crate::outcome::tests::{node_holding, Vertices, BRIEF, LANDING};
+    use crate::outcome::Pace;
+
+    /// The state the provers write to.
+    pub(super) fn network() -> HypergraphState {
+        HypergraphState::new(Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_hypergraph::testing::MemStore::new()),
+            Arc::new(quil_tries::ShaInclusionProver),
+        )))
+    }
+
+    /// The vertex `state` holds at `address` of `domain`.
+    pub(super) fn held(state: &HypergraphState, domain: &[u8], address: &[u8; 32]) -> Vec<u8> {
+        let adds = vertex_adds_discriminator().unwrap();
+        state.get(domain, address, &adds).unwrap().unwrap()
+    }
+
+    /// The metadata vertex `state` holds of `domain`, which the node of
+    /// `vertices` serves from now on.
+    pub(super) fn serve_metadata(
+        state: &HypergraphState,
+        domain: &[u8],
+        vertices: &Vertices,
+    ) -> Vec<u8> {
+        let metadata = quil_execution::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS;
+        let vertex = held(state, domain, &metadata);
+        let at = metadata_address(domain);
+        vertices.lock().unwrap().insert(at, vertex.clone());
+        vertex
+    }
+
+    /// An application of the kind both updates share, on [`network`].
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Hypergraph,
+        Compute,
+    }
+
+    impl Kind {
+        fn deploy(self, state: &HypergraphState, keys: &KeysAndSchema) -> [u8; 32] {
+            let prover = quil_tries::ShaInclusionProver;
+            let (read, write, owner) = (&keys.read_key, &keys.write_key, vec![9; 897]);
+            match self {
+                Kind::Hypergraph => hypergraph_state_ops::materialize_hypergraph_deploy_init(
+                    state,
+                    &HypergraphConfiguration {
+                        read_public_key: read.clone(),
+                        write_public_key: write.clone(),
+                        owner_public_key: owner,
+                    },
+                    &keys.rdf_schema,
+                    1,
+                    &prover,
+                ),
+                Kind::Compute => compute_state::materialize_compute_deploy_init(
+                    state,
+                    &ComputeConfiguration {
+                        read_public_key: read.clone(),
+                        write_public_key: write.clone(),
+                        owner_public_key: owner,
+                    },
+                    &keys.rdf_schema,
+                    1,
+                    &prover,
+                ),
+            }
+            .unwrap()
+        }
+
+        fn update(self, state: &HypergraphState, domain: &[u8], keys: &KeysAndSchema) {
+            let prover = quil_tries::ShaInclusionProver;
+            let (read, write, owner) = (&keys.read_key, &keys.write_key, vec![9; 897]);
+            match self {
+                Kind::Hypergraph => hypergraph_state_ops::materialize_hypergraph_update(
+                    state,
+                    domain,
+                    Some(&HypergraphConfiguration {
+                        read_public_key: read.clone(),
+                        write_public_key: write.clone(),
+                        owner_public_key: owner,
+                    }),
+                    &keys.rdf_schema,
+                    2,
+                    &prover,
+                ),
+                Kind::Compute => compute_state::materialize_compute_update(
+                    state,
+                    domain,
+                    Some(&ComputeConfiguration {
+                        read_public_key: read.clone(),
+                        write_public_key: write.clone(),
+                        owner_public_key: owner,
+                    }),
+                    &keys.rdf_schema,
+                    2,
+                    &prover,
+                ),
+            }
+            .unwrap();
+        }
+    }
+
+    const SCHEMA: &str = "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+        @prefix qcl: <https://types.quilibrium.com/qcl/> .\n\
+        :Note a rdfs:Class .\n\
+        :Field a rdfs:Property ;\n  rdfs:domain qcl:Uint ;\n  qcl:size 8 ;\n  \
+        qcl:order 0 ;\n  rdfs:range :Note .\n";
+
+    fn keys(write: u8, rdf_schema: &str) -> KeysAndSchema {
+        KeysAndSchema {
+            read_key: vec![7; quil_crypto::SNTRUP761_PUBLIC_KEY_LEN],
+            write_key: vec![write; 897],
+            rdf_schema: rdf_schema.into(),
+        }
+    }
+
+    /// Submit the update to `wanted` of an application deployed with write
+    /// key 1 and [`SCHEMA`], of which the provers execute `executed`: `None`
+    /// refuses it, though another update moves the vertex's sequence.
+    async fn updated(
+        kind: Kind,
+        wanted: &KeysAndSchema,
+        executed: Option<&KeysAndSchema>,
+        pace: Pace,
+    ) -> Result<String, String> {
+        let (state, vertices) = (network(), Vertices::default());
+        let domain = kind.deploy(&state, &keys(1, SCHEMA));
+        let before = serve_metadata(&state, &domain, &vertices);
+        let client = node_holding(&vertices).await;
+        let send = async {
+            if let Some(executed) = executed {
+                kind.update(&state, &domain, executed);
+            }
+            quil_execution::config_replay::advance_update_sequence(&state, &domain, 2).unwrap();
+            let after = serve_metadata(&state, &domain, &vertices);
+            assert_ne!(after, before, "the vertex did not change");
+            Ok(())
+        };
+        wanted
+            .confirm_update(&client, "app", &domain, &before, send, pace)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    #[tokio::test]
+    async fn an_update_that_took_effect_is_confirmed() {
+        let evolved = format!("{SCHEMA}:Other a rdfs:Class .\n");
+        for kind in [Kind::Hypergraph, Kind::Compute] {
+            for wanted in [keys(2, ""), keys(1, &evolved), keys(2, &evolved)] {
+                let outcome = updated(kind, &wanted, Some(&wanted), LANDING).await;
+                assert!(
+                    outcome.as_ref().is_ok_and(|text| {
+                        text.starts_with("Confirmed, read back from the network: app update of ")
+                            && text.contains("The owner key is not confirmed")
+                    }),
+                    "landed_update_unconfirmed: {kind:?}: {outcome:?}"
+                );
+            }
+        }
+    }
+
+    /// A vertex that changed is no proof: another update changes it too.
+    #[tokio::test]
+    async fn an_update_that_did_not_take_effect_is_not_confirmed() {
+        let evolved = format!("{SCHEMA}:Other a rdfs:Class .\n");
+        for kind in [Kind::Hypergraph, Kind::Compute] {
+            for (wanted, executed) in [
+                (keys(2, ""), None),
+                (keys(2, ""), Some(keys(3, ""))),
+                // The keys landed, the schema did not.
+                (keys(2, &evolved), Some(keys(2, ""))),
+            ] {
+                let outcome = updated(kind, &wanted, executed.as_ref(), BRIEF).await;
+                assert!(
+                    outcome
+                        .as_ref()
+                        .is_err_and(|e| e.contains("is not on the network")
+                            && e.contains("Running the command again pays again")),
+                    "refused_update_confirmed: {kind:?}: {outcome:?}"
+                );
+            }
+        }
+    }
+
+    /// Such an update may change the owner key, which no read shows: it is
+    /// sent, and not called confirmed.
+    #[tokio::test]
+    async fn an_update_whose_readable_fields_are_held_is_sent_unconfirmed() {
+        for kind in [Kind::Hypergraph, Kind::Compute] {
+            let (state, vertices) = (network(), Vertices::default());
+            let domain = kind.deploy(&state, &keys(1, SCHEMA));
+            let vertex = serve_metadata(&state, &domain, &vertices);
+            let client = node_holding(&vertices).await;
+            let sent = std::cell::Cell::new(false);
+            let send = async {
+                sent.set(true);
+                Ok(())
+            };
+            let outcome = keys(1, "")
+                .confirm_update(&client, "app", &domain, &vertex, send, BRIEF)
+                .await
+                .unwrap();
+            assert!(
+                sent.get() && outcome.starts_with("Sent, not confirmed"),
+                "owner_update_misreported: sent {}: {outcome}",
+                sent.get()
+            );
+        }
+    }
 
     /// A deploy context with an empty keystore and no node: a command fails
     /// once it reaches for its keys or the network.

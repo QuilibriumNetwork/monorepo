@@ -94,20 +94,32 @@ pub async fn run(dc: &DeployCtx, domain_arg: &str, args: &[String]) -> anyhow::R
     };
 
     let mut client = dc.connect().await?;
-    let binding = dc.update_binding(&mut client, &domain, None).await?;
-    let signed = build_hypergraph_update(
-        &dc.key_manager,
-        &domain,
-        cfg,
-        rdf_schema,
-        binding.as_deref(),
-    )?;
-
-    let request = MessageRequest {
-        request: Some(Request::HypergraphUpdate(signed)),
-        timestamp: 0,
+    let vertex = super::metadata_vertex(&mut client, &domain).await?;
+    let sets = super::KeysAndSchema {
+        read_key: cfg.read_public_key.clone(),
+        write_key: cfg.write_public_key.clone(),
+        rdf_schema: rdf_schema.clone(),
     };
-    dc.send_paid(&mut client, &domain, request).await?;
-    println!("Hypergraph update sent ({})", crate::outcome::UNCONFIRMED);
+    let reader = client.clone();
+    let send = async {
+        let binding = dc.update_binding(&mut client, &vertex).await?;
+        let signed = build_hypergraph_update(
+            &dc.key_manager,
+            &domain,
+            cfg,
+            rdf_schema,
+            binding.as_deref(),
+        )?;
+        let request = MessageRequest {
+            request: Some(Request::HypergraphUpdate(signed)),
+            timestamp: 0,
+        };
+        dc.send_paid(&mut client, &domain, request).await
+    };
+    let pace = crate::outcome::OUTCOME_PACE;
+    let outcome = sets
+        .confirm_update(&reader, "hypergraph", &domain, &vertex, send, pace)
+        .await?;
+    println!("{outcome}");
     Ok(())
 }

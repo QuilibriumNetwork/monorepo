@@ -188,7 +188,7 @@ async fn hyperedge(
     let _ = &mut client;
     paid_send(hc, &domain, request, 0).await?;
 
-    println!("Hyperedge sent ({})", crate::outcome::UNCONFIRMED);
+    println!("Hyperedge sent, {}", crate::outcome::HYPEREDGE_UNCONFIRMED);
     println!("Full address: {}", hex::encode(id));
     Ok(())
 }
