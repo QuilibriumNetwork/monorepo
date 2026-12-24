@@ -737,7 +737,8 @@ fn lend_due(lent: SlotTier, replacement: SlotTier, confirmed_at: Option<u64>, fr
 /// (`SlotTier`), then a draining worker's seat, then the lowest score, then
 /// an unbound seat. The surplus leave, the overcapacity sweep and the
 /// confirm boundary's capacity rule share it, so a seat one keeps is not the
-/// one another leaves.
+/// one another leaves; the score replacements and the halt-risk swap rank by
+/// its tiers too (`proposer::plan_leaves_releasing_spread`).
 struct ShedOrder<'a> {
     tiers: &'a HashMap<Vec<u8>, SlotTier>,
     draining: &'a std::collections::HashSet<Vec<u8>>,
@@ -4083,10 +4084,17 @@ impl ProverLifecycle {
                     )
                 })
                 .collect();
-            self.allocator.publish_allocation_priority_with_evidence(
+            // Workers bind seats in the order the sheds keep them: by
+            // storage slot below halt risk (`SlotTier`), then by score.
+            let slot_ranks = slot_tiers
+                .iter()
+                .map(|(f, tier)| (f.clone(), *tier as u8))
+                .collect();
+            self.allocator.publish_allocation_priority_ranked(
                 frame_number,
                 priority_entries,
                 evidence,
+                slot_ranks,
             );
         }
         if !shard_info_ready {
@@ -5219,10 +5227,15 @@ impl ProverLifecycle {
             // As the capacity shed does, the replacement plan leaves a seat
             // whose storage renewal is under way (`storage_protected`) alone
             // until the renewal lands or its grace frame passes: its leave
-            // would skip the renewal and throw the encoding away. The next
-            // eligible seat is paired with the replacement instead, or none.
-            let plan_leaves = |holding: &std::collections::HashSet<Vec<u8>>,
-                               releasable: &dyn Fn(&[u8]) -> bool| {
+            // would skip the renewal and throw the encoding away. A
+            // replacement is paired with the next eligible seat of its tier
+            // instead, or waits; one for a halt-risk shard takes the next
+            // eligible seat of any tier
+            // (`proposer::plan_leaves_releasing_spread`). Both the
+            // replacements and the halt-risk swap leave seats by storage
+            // slot first, as the capacity sheds do (`ShedOrder`).
+            let slot_tier = |f: &[u8]| slot_tiers.get(f).copied().unwrap_or_default();
+            let plan_leaves = |renewing: &dyn Fn(&[u8]) -> bool| {
                 proposer::plan_leaves_releasing_spread(
                     &auto_allocated_descriptors,
                     replacement_descriptors,
@@ -5231,22 +5244,20 @@ impl ProverLifecycle {
                     self.units,
                     self.strategy,
                     slots(all_lent, rejected_join_workers),
-                    holding,
-                    releasable,
+                    &min_hold_filters,
+                    renewing,
+                    &releasable,
                     Some(&self.prover_address),
+                    &slot_tier,
                 )
             };
             let leave_plan = if proposal_descriptors.is_empty() {
                 proposer::LeavePlan::default()
             } else if storage_protected.is_empty() {
-                plan_leaves(&min_hold_filters, &releasable)
+                plan_leaves(&|_| false)
             } else {
-                let mut holding = min_hold_filters.clone();
-                holding.extend(storage_protected.keys().cloned());
-                let spares_encoding =
-                    |filter: &[u8]| releasable(filter) && !storage_protected.contains_key(filter);
-                let plan = plan_leaves(&holding, &spares_encoding);
-                let spared: Vec<Vec<u8>> = plan_leaves(&min_hold_filters, &releasable)
+                let plan = plan_leaves(&|filter| storage_protected.contains_key(filter));
+                let spared: Vec<Vec<u8>> = plan_leaves(&|_| false)
                     .filters
                     .into_iter()
                     .filter(|f| storage_protected.contains_key(f))
@@ -5675,7 +5686,9 @@ impl ProverLifecycle {
                 .map(|w| w.core_id)
                 .collect();
 
-            // Auto bucket: score-driven decide_leaves on auto-bound.
+            // Auto bucket: score-driven decide_leaves on auto-bound, by
+            // storage slot first as the plan paired them.
+            let slot_tier = |f: &[u8]| slot_tiers.get(f).copied().unwrap_or_default();
             let (mut auto_reject, auto_confirm) = proposer::decide_leaves_with_reserved_capacity(
                 &held_descriptors,
                 &available_replacements,
@@ -5685,6 +5698,8 @@ impl ProverLifecycle {
                 self.units,
                 self.strategy,
                 confirmed_departure_workers.len(),
+                Some(&self.prover_address),
+                &slot_tier,
             );
 
             // Halt-risk swap: `plan_leaves` sheds healthy allocations to
@@ -5701,7 +5716,8 @@ impl ProverLifecycle {
             .saturating_sub(confirmed_departure_workers.len())
             .saturating_sub(auto_confirm.len());
             // Coverage may override reward, but spend the least valuable
-            // eligible holdings first rather than registry iteration order.
+            // eligible holdings first rather than registry iteration order:
+            // by storage slot, then by score, as the swap was planned.
             let ranked = proposer::rank_allocated_by_score_ascending(
                 &held_descriptors,
                 difficulty,
@@ -5711,10 +5727,11 @@ impl ProverLifecycle {
                 &std::collections::HashSet::new(),
             );
             auto_reject.sort_by_key(|filter| {
-                ranked
+                let position = ranked
                     .iter()
                     .position(|(f, _)| f == filter)
-                    .unwrap_or(usize::MAX)
+                    .unwrap_or(usize::MAX);
+                (slot_tier(filter), position)
             });
             let mut swap_confirm: Vec<Vec<u8>> = Vec::new();
             auto_reject.retain(|filter| {
@@ -17149,6 +17166,279 @@ mod proposal_loop_tests {
             .evaluate(100, 1, reg.as_ref(), wm.as_ref())
             .unwrap();
         (proposed_leave_filters(&actions), actions)
+    }
+
+    /// The halt-risk swap sheds a seat in the capacity sheds' order
+    /// (`ShedOrder`): by storage slot first, so a node short of a worker
+    /// for a waiting halt-risk shard gives up its seat with no slot, not
+    /// the credited one that scores lower.
+    #[test]
+    fn the_halt_risk_swap_keeps_a_credited_seat() {
+        let (weak, strong) = (filter_bytes(0xE1), filter_bytes(0xE2));
+        let (left, actions) = plan_leaves_beside(false, false);
+        assert_eq!(left, vec![weak], "control: worst first: {actions:?}");
+        let (left, actions) = plan_leaves_beside(false, true);
+        println!("REACH swap-tier");
+        assert_eq!(
+            left,
+            vec![strong],
+            "SWAP-TIER: the seat with no slot leaves, not the credited one: {actions:?}"
+        );
+    }
+
+    /// As above for a score replacement: its one candidate is paired with
+    /// the seat with no slot, not the credited one that scores lower.
+    #[test]
+    fn a_score_replacement_keeps_a_credited_seat() {
+        let (weak, strong) = (filter_bytes(0xE1), filter_bytes(0xE2));
+        let (left, actions) = plan_leaves_beside(true, false);
+        assert_eq!(left, vec![weak], "control: worst first: {actions:?}");
+        let (left, actions) = plan_leaves_beside(true, true);
+        println!("REACH replace-tier");
+        assert_eq!(
+            left,
+            vec![strong],
+            "REPLACE-TIER: the seat with no slot leaves, not the credited one: {actions:?}"
+        );
+    }
+
+    /// A node with two bound workers on healthy shards of ten provers, the
+    /// one on 0xE1 earning half the other's reward, and no free worker,
+    /// beside one shard it does not hold: a halt-risk one with no prover,
+    /// or (`replacement`) a healthy one a hundred times larger. Seat 0xE1's
+    /// storage slot is sealed, or there is none. The seats proposed to
+    /// leave at frame 800, and the actions.
+    fn plan_leaves_beside(
+        replacement: bool,
+        credited: bool,
+    ) -> (Vec<Vec<u8>>, Vec<LifecycleAction>) {
+        let actions = evaluate_beside(replacement, credited, false);
+        (proposed_leave_filters(&actions), actions)
+    }
+
+    /// The confirm boundary keeps the plan's order: with one better shard
+    /// to fund, it confirms the leave of the seat with no slot and rejects
+    /// the credited one's, though that one scores lower.
+    #[test]
+    fn a_score_confirm_keeps_a_credited_seat() {
+        let (weak, strong) = (filter_bytes(0xE1), filter_bytes(0xE2));
+        let (confirmed, rejected, actions) = decide_leaves_beside(true, false);
+        assert_eq!(
+            (confirmed, rejected),
+            (vec![weak.clone()], vec![strong.clone()]),
+            "control: worst first: {actions:?}"
+        );
+        let (confirmed, rejected, actions) = decide_leaves_beside(true, true);
+        println!("REACH confirm-tier");
+        assert_eq!(
+            (confirmed, rejected),
+            (vec![strong], vec![weak]),
+            "CONFIRM-TIER: the seat with no slot leaves, not the credited one: {actions:?}"
+        );
+    }
+
+    /// As above for the halt-risk swap's confirm: a node short of a worker
+    /// for a waiting halt-risk shard confirms its seat with no slot leaving.
+    #[test]
+    fn a_swap_confirm_keeps_a_credited_seat() {
+        let (weak, strong) = (filter_bytes(0xE1), filter_bytes(0xE2));
+        let (confirmed, rejected, actions) = decide_leaves_beside(false, false);
+        assert_eq!(
+            (confirmed, rejected),
+            (vec![weak.clone()], vec![strong.clone()]),
+            "control: worst first: {actions:?}"
+        );
+        let (confirmed, rejected, actions) = decide_leaves_beside(false, true);
+        println!("REACH swap-confirm-tier");
+        assert_eq!(
+            (confirmed, rejected),
+            (vec![strong], vec![weak]),
+            "SWAP-CONFIRM-TIER: the seat with no slot leaves, not the credited one: {actions:?}"
+        );
+    }
+
+    /// As [`plan_leaves_beside`], both seats' leaves proposed and not yet
+    /// decided: the seats confirmed to leave at frame 800, those rejected,
+    /// and the actions.
+    fn decide_leaves_beside(
+        replacement: bool,
+        credited: bool,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<LifecycleAction>) {
+        let actions = evaluate_beside(replacement, credited, true);
+        let decided = |confirm: bool| -> Vec<Vec<u8>> {
+            actions
+                .iter()
+                .filter_map(|a| match a {
+                    LifecycleAction::ConfirmLeaves { filters, .. } if confirm => Some(filters),
+                    LifecycleAction::RejectLeaves { filters, .. } if !confirm => Some(filters),
+                    _ => None,
+                })
+                .flatten()
+                .cloned()
+                .collect()
+        };
+        (decided(true), decided(false), actions)
+    }
+
+    /// A seat with no slot whose storage renewal is under way is no source
+    /// for a score replacement, nor is a credited seat in its place: the
+    /// plan waits, as the capacity shed does (`ShedOrder::pick`). Once the
+    /// renewal's grace frame passes, the seat with no slot leaves.
+    #[test]
+    fn a_score_replacement_waits_for_a_seat_with_no_slot_to_renew() {
+        let _epoch = super::buckets_tests::epoch_length_guard();
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(0));
+        let grace_frame = quil_types::consensus::storage_snapshot_frame(2)
+            + crate::app_shard_metadata::storage_snapshot_grace();
+        let strong = filter_bytes(0xE2);
+        let (lc, reg, wm) = beside_rig(true, true, false, true);
+        note_storage(&lc, 790, &strong, RenewalStorage::Encoding);
+        let evaluate = |frame: u64| {
+            lc.set_prover_root_verified_frame(frame);
+            evaluate_logged(&lc, frame, reg.as_ref(), wm.as_ref())
+        };
+        for frame in [800, grace_frame - 1] {
+            let (actions, logged) = evaluate(frame);
+            println!("REACH replace-wait");
+            assert_eq!(
+                proposed_leave_filters(&actions),
+                Vec::<Vec<u8>>::new(),
+                "REPLACE-WAIT: no credited seat leaves at {frame} in place of the seat with no \
+                 slot: {actions:?}"
+            );
+            assert_eq!(
+                logged.contains("path=\"replacement\""),
+                frame == 800,
+                "the wait is reported once: {logged}"
+            );
+        }
+        let (actions, _) = evaluate(grace_frame);
+        assert_eq!(
+            proposed_leave_filters(&actions),
+            vec![strong],
+            "REPLACE-WAIT-END: past the grace frame the seat with no slot leaves: {actions:?}"
+        );
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+    }
+
+    /// The halt-risk swap does not wait for that renewal: coverage comes
+    /// before this node's credit, so the next seat leaves, though credited.
+    #[test]
+    fn a_halt_risk_swap_does_not_wait_for_a_storage_renewal() {
+        let _epoch = super::buckets_tests::epoch_length_guard();
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(0));
+        let (weak, strong) = (filter_bytes(0xE1), filter_bytes(0xE2));
+        let (lc, reg, wm) = beside_rig(false, true, false, true);
+        note_storage(&lc, 790, &strong, RenewalStorage::Encoding);
+        lc.set_prover_root_verified_frame(800);
+        let actions = lc.evaluate(800, 1, reg.as_ref(), wm.as_ref()).unwrap();
+        println!("REACH swap-no-wait");
+        assert_eq!(
+            proposed_leave_filters(&actions),
+            vec![weak],
+            "SWAP-NO-WAIT: the halt-risk shard gets its worker now: {actions:?}"
+        );
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+    }
+
+    /// The actions at frame 800 of the node of [`beside_rig`].
+    fn evaluate_beside(replacement: bool, credited: bool, leaving: bool) -> Vec<LifecycleAction> {
+        let (lifecycle, reg, wm) = beside_rig(replacement, credited, leaving, false);
+        lifecycle.set_prover_root_verified_frame(800);
+        lifecycle
+            .evaluate(800, 1, reg.as_ref(), wm.as_ref())
+            .unwrap()
+    }
+
+    /// The node of [`plan_leaves_beside`], its seats Active or, when
+    /// `leaving`, Leaving since frame 90. When `renews`, its seat on 0xE2 is
+    /// yet to renew for epoch 2.
+    fn beside_rig(
+        replacement: bool,
+        credited: bool,
+        leaving: bool,
+        renews: bool,
+    ) -> (
+        Arc<ProverLifecycle>,
+        Arc<ConfigurableRegistry>,
+        Arc<ConfigurableWorkerManager>,
+    ) {
+        let (weak, strong, beside) = (filter_bytes(0xE1), filter_bytes(0xE2), filter_bytes(0xB0));
+        let peers: Vec<Vec<u8>> = (0x20u8..0x29).map(|b| vec![b; 32]).collect();
+        // A swap leave is proposed only by a member its shard would release
+        // (`proposer::releasable_member`): take one both shards release.
+        let address = (0x40u8..=0xFF)
+            .map(|b| vec![b; 32])
+            .find(|me| {
+                [&weak, &strong].iter().all(|filter| {
+                    let mut members = peers.clone();
+                    members.push(me.clone());
+                    proposer::releasable_member(me, filter, &members)
+                })
+            })
+            .unwrap();
+        let seats = |leaving: bool| {
+            [&weak, &strong]
+                .into_iter()
+                .map(|filter| {
+                    let mut seat = alloc(filter.clone(), ProverStatus::Active, 10);
+                    if leaving {
+                        seat.status = ProverStatus::Leaving;
+                        seat.leave_frame_number = 90;
+                    }
+                    seat
+                })
+                .collect::<Vec<_>>()
+        };
+        let ours = || {
+            let mut ours = prover(address.clone(), seats(leaving));
+            if renews {
+                ours.allocations[1].epoch = 1;
+            }
+            if leaving {
+                ours.status = ProverStatus::Leaving;
+            }
+            ours
+        };
+        let wm = Arc::new(ConfigurableWorkerManager::new());
+        let reg = Arc::new(ConfigurableRegistry::new());
+        wm.add(allocated_worker(1, weak.clone()));
+        wm.add(allocated_worker(2, strong.clone()));
+        let mut members: Vec<ProverInfo> = peers
+            .iter()
+            .map(|p| prover(p.clone(), seats(false)))
+            .collect();
+        members.push(ours());
+        reg.set_provers(members);
+        reg.set_prover(ours());
+        reg.set_summaries(vec![
+            ProverShardSummary {
+                total_size: 1_000_000,
+                ..shard_summary(weak.clone(), 10)
+            },
+            ProverShardSummary {
+                total_size: 2_000_000,
+                ..shard_summary(strong.clone(), 10)
+            },
+            if replacement {
+                ProverShardSummary {
+                    total_size: 100_000_000,
+                    ..shard_summary(beside, 10)
+                }
+            } else {
+                shard_summary(beside, 0)
+            },
+        ]);
+        if credited {
+            let epoch = quil_types::consensus::epoch_for_frame(800);
+            reg.set_storage_seat_slot(&address, &weak, seat_slot(epoch, true));
+        }
+        let lifecycle = make_lifecycle(
+            address,
+            wm.clone() as Arc<dyn WorkerManager>,
+            reg.clone() as Arc<dyn ProverRegistry>,
+        );
+        (lifecycle, reg, wm)
     }
 
     /// An operator's case at scale: 48 configured, 103 seated workers, the
