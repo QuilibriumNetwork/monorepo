@@ -49,7 +49,8 @@ pub async fn run(dc: &DeployCtx, args: &[String]) -> anyhow::Result<()> {
         request: Some(Request::HypergraphDeploy(deploy)),
         timestamp: 0,
     };
-    dc.send_deploy(&mut client, request).await?;
+    dc.deploy_and_confirm(&mut client, request, "hypergraph", &domain)
+        .await?;
 
     println!("Hypergraph schema deployed successfully");
     println!("Domain: {}", hex::encode(domain));

@@ -151,23 +151,10 @@ pub async fn run(dc: &DeployCtx, args: &[String]) -> anyhow::Result<()> {
     let keys = dc.deploy_keys()?;
     cfg.owner_public_key = keys.owner;
 
-    // The domain this configuration derives, so the deployer can address the
-    // token it just created (the node derives the same value).
-    let domain = quil_execution::token_intrinsic::materialize::token_deploy_domain(
-        &quil_execution::token_intrinsic::conversions::token_config_from_proto(&cfg)
-            .map_err(|e| anyhow::anyhow!("token configuration: {e}"))?,
-    )
-    .map_err(|e| anyhow::anyhow!("deploy domain: {e}"))?;
-
+    let domain = deploy_domain(&cfg)?;
     let mut client = dc.connect().await?;
-    let request = MessageRequest {
-        request: Some(Request::TokenDeploy(TokenDeploy {
-            config: Some(cfg.clone()),
-            rdf_schema: Vec::new(),
-        })),
-        timestamp: 0,
-    };
-    dc.send_deploy(&mut client, request).await?;
+    dc.deploy_and_confirm(&mut client, deploy_request(&cfg), "token", &domain)
+        .await?;
 
     println!("Token deployed successfully");
     println!("Domain: {}", hex::encode(domain));
@@ -184,6 +171,27 @@ pub async fn run(dc: &DeployCtx, args: &[String]) -> anyhow::Result<()> {
         eprintln!("{note}");
     }
     Ok(())
+}
+
+/// The domain `cfg` derives, so the deployer can address the token it
+/// created (the node derives the same value).
+fn deploy_domain(cfg: &TokenConfiguration) -> anyhow::Result<[u8; 32]> {
+    quil_execution::token_intrinsic::materialize::token_deploy_domain(
+        &quil_execution::token_intrinsic::conversions::token_config_from_proto(cfg)
+            .map_err(|e| anyhow::anyhow!("token configuration: {e}"))?,
+    )
+    .map_err(|e| anyhow::anyhow!("deploy domain: {e}"))
+}
+
+/// The request deploying `cfg`.
+fn deploy_request(cfg: &TokenConfiguration) -> MessageRequest {
+    MessageRequest {
+        request: Some(Request::TokenDeploy(TokenDeploy {
+            config: Some(cfg.clone()),
+            rdf_schema: Vec::new(),
+        })),
+        timestamp: 0,
+    }
 }
 
 /// The note for a token the configuration marks burnable, or whose mint
@@ -304,6 +312,134 @@ mod tests {
             vec![TENDER_NOTE],
             "deploy: tenderable token note"
         );
+    }
+
+    /// A token deploy as `deploy token` builds it, judged by the payment
+    /// check the GLOBAL provers run once the application creation floor is
+    /// active. Below the floor it is refused, the network never shows the
+    /// token, and the command's wait fails. At the floor it is admitted, the
+    /// deploy writes the token at the domain the command prints, and the
+    /// wait succeeds.
+    #[cfg(feature = "native-proof")]
+    #[tokio::test(start_paused = true)]
+    async fn a_deploy_refused_below_the_creation_floor_is_not_reported_deployed() {
+        use std::sync::Arc;
+
+        use quil_execution::hypergraph_state::{
+            vertex_adds_discriminator, HypergraphState, HYPERGRAPH_METADATA_ADDRESS,
+        };
+        use quil_execution::message_envelope::CanonicalMessageRequest;
+        use quil_execution::token_intrinsic::settlement_claim::{
+            admit_bundle, bundle_context, set_app_creation_floor_frame_for_thread, PaymentContext,
+            SettlementClaim, TYPE_SETTLEMENT_CLAIM,
+        };
+        use quil_types::crypto::Signer;
+
+        use crate::outcome::{await_outcome, OUTCOME_POLL, OUTCOME_WAIT};
+
+        // The GLOBAL anchor the deploy is judged at, past the floor frame,
+        // and a PoMW basis whose floor dwarfs the deploy's growth charge.
+        const ANCHOR: u64 = 10;
+        const BASIS: u128 = 4_000_000;
+        const FLOOR: u128 = BASIS / 4;
+        set_app_creation_floor_frame_for_thread(Some(ANCHOR));
+
+        let dc = super::super::tests::offline_ctx("deploy-floor");
+        let mut cfg = deploy_config(&dc, &["name=Floor".into(), "symbol=FLR".into()]).unwrap();
+        cfg.owner_public_key = quil_crypto::FalconSigner::generate().public_key().to_vec();
+        let domain = deploy_domain(&cfg).unwrap();
+        let rest = crate::send::paid_rest(&deploy_request(&cfg)).unwrap();
+        let base = quil_execution::token_intrinsic::constants::token_base_domain();
+        let judge = |settlement: u128| {
+            let mut bundle = rest.clone();
+            let claim = SettlementClaim {
+                network: [1; 32],
+                application: base,
+                cited_global_frame: ANCHOR,
+                global_root: [0; 32],
+                receipt: [0x50; 32],
+                settlement,
+                context: bundle_context(&rest).unwrap(),
+                payment_address: [0; 32],
+                payment: 0,
+                claimant_key_type: 0,
+                claimant_public_key: Vec::new(),
+                claimant_signature: Vec::new(),
+                forest_proof: vec![6; 40],
+            };
+            bundle.requests[0] = Some(CanonicalMessageRequest {
+                inner_type_prefix: TYPE_SETTLEMENT_CLAIM,
+                inner_bytes: claim.encode().unwrap(),
+            });
+            admit_bundle(
+                &PaymentContext {
+                    state: None,
+                    clock: None,
+                    network: &[1; 32],
+                    global_bound: Some(ANCHOR),
+                    frame_number: ANCHOR + 1,
+                    multiplier: &BigInt::from(2),
+                    basis: Some(BASIS),
+                    shard: quil_types::execution::ShardPath::WHOLE,
+                },
+                &base,
+                &bundle,
+                0,
+            )
+            .map(|_| ())
+        };
+
+        // What the network holds: the store the deploy writes to.
+        let state = HypergraphState::new(Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_hypergraph::testing::MemStore::new()),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        )));
+        let adds = vertex_adds_discriminator().unwrap();
+        let listed = || {
+            let seen = state
+                .get(&domain, &HYPERGRAPH_METADATA_ADDRESS, &adds)
+                .map(|vertex| vertex.is_some())
+                .map_err(|e| anyhow::anyhow!("{e}"));
+            async move { seen }
+        };
+        let wait = || await_outcome("the token deploy", "", OUTCOME_WAIT, OUTCOME_POLL, listed);
+
+        let below = judge(FLOOR - 1);
+        assert!(
+            below
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("creation floor")),
+            "floor_unenforced: a deploy paying {} under the floor {FLOOR}: {below:?}",
+            FLOOR - 1
+        );
+        let refused = wait().await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("is not on the network")),
+            "deploy_refusal_reported_deployed: {refused:?}"
+        );
+
+        // At the floor only the missing state stops the check.
+        let at = judge(FLOOR).unwrap_err();
+        assert!(
+            at.is_execution_unavailable() && at.to_string().contains("record consumption"),
+            "FLOOR SETUP: a deploy paying the floor: {at}"
+        );
+        let written = quil_execution::token_intrinsic::materialize::materialize_token_deploy_init(
+            &state,
+            &quil_execution::token_intrinsic::conversions::token_config_from_proto(&cfg).unwrap(),
+            ANCHOR + 1,
+            &quil_types::crypto::NoopInclusionProver,
+        )
+        .unwrap();
+        assert_eq!(
+            written, domain,
+            "the printed domain is not the deployed one"
+        );
+        let admitted = wait().await;
+        assert!(admitted.is_ok(), "deploy_outcome_missed: {admitted:?}");
+        set_app_creation_floor_frame_for_thread(None);
     }
 
     #[test]

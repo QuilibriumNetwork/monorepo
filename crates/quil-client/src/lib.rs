@@ -13,6 +13,7 @@ pub mod context;
 mod install_tree;
 pub mod keys;
 pub mod nodeconfig;
+pub mod outcome;
 pub mod public_file_key;
 pub mod release;
 pub mod release_source;

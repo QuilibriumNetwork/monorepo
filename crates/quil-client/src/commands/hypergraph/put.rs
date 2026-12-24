@@ -119,15 +119,17 @@ async fn vertex(hc: &HypergraphCtx, domain_arg: &str, properties: &[String]) -> 
     let op = build_vertex_add(&hc.key_manager, &domain, &data_address, &raw_data, &read_pk)?;
 
     let mut client = hc.connect().await?;
+    let address = [domain.as_slice(), data_address.as_slice()].concat();
+    let before = crate::outcome::vertex_before_write(&mut client, &address).await?;
     let request = MessageRequest {
         request: Some(Request::VertexAdd(op)),
         timestamp: 0,
     };
     // Writes are priced: the vertex add is paid by a QUIL settlement.
-    let _ = &mut client;
     paid_send(hc, &domain, request, 0).await?;
+    crate::outcome::confirm_vertex_write(&client, &address, before).await?;
 
-    println!("Vertex submitted successfully");
+    println!("Vertex written");
     println!("Address: {}", hex::encode(&data_address));
     Ok(())
 }
@@ -186,7 +188,7 @@ async fn hyperedge(
     let _ = &mut client;
     paid_send(hc, &domain, request, 0).await?;
 
-    println!("Hyperedge submitted successfully");
+    println!("Hyperedge sent ({})", crate::outcome::UNCONFIRMED);
     println!("Full address: {}", hex::encode(id));
     Ok(())
 }

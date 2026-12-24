@@ -166,7 +166,7 @@ async fn execute(global: GlobalArgs, address: &str, rest: &[String]) -> anyhow::
     };
     crate::send::send_message_request(&mut client, &key_manager, domain, request).await?;
 
-    println!("Compute execution submitted successfully");
+    println!("Compute execution sent ({})", crate::outcome::UNCONFIRMED);
     println!("Rendezvous: {}", hex::encode(&rendezvous));
     Ok(())
 }

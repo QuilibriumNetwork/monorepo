@@ -108,6 +108,6 @@ pub async fn run(dc: &DeployCtx, domain_arg: &str, args: &[String]) -> anyhow::R
         timestamp: 0,
     };
     dc.send_paid(&mut client, &domain, request).await?;
-    println!("Hypergraph update submitted successfully");
+    println!("Hypergraph update sent ({})", crate::outcome::UNCONFIRMED);
     Ok(())
 }
