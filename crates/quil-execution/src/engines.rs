@@ -5635,6 +5635,10 @@ mod token_bundle_refusal_tests;
 #[path = "update_replay_tests.rs"]
 mod update_replay_tests;
 
+#[cfg(test)]
+#[path = "owner_update_tests.rs"]
+mod owner_update_tests;
+
 #[cfg(all(test, feature = "confidential-tokens"))]
 #[path = "creation_floor_engine_tests.rs"]
 mod creation_floor_engine_tests;
