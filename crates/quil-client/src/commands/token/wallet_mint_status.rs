@@ -49,7 +49,23 @@ fn state_label(state: MintAuthorizationState) -> &'static str {
     }
 }
 
-/// The report of one authorization, one line per question.
+/// Which GLOBAL frame included the authorization, as far as the node knows.
+fn inclusion_line(status: &GetMintAuthorizationStatusResponse) -> Option<String> {
+    let (earliest, latest) = (status.inclusion_frame_earliest, status.inclusion_frame);
+    status.found.then(|| {
+        if earliest == latest {
+            format!("Included: at GLOBAL frame {latest}.")
+        } else if earliest == 0 {
+            format!("Included: at or before GLOBAL frame {latest}.")
+        } else {
+            format!("Included: between GLOBAL frames {earliest} and {latest}.")
+        }
+    })
+}
+
+/// The report of one authorization, one line per question. Once its claim
+/// committed, the node's state and witness describe a claim that would be
+/// rejected, so only the consumption and the inclusion are given.
 fn status_lines(
     saved: &std::path::Path,
     receipt: &[u8; 32],
@@ -61,6 +77,16 @@ fn status_lines(
         saved.display(),
         hex::encode(receipt)
     )];
+    if let Some(operation) = consumer {
+        lines.push(format!(
+            "Consumed: yes, by operation {}: the claim committed and another is rejected.",
+            hex::encode(operation)
+        ));
+        if let Reported::Status(status) = reported {
+            lines.extend(inclusion_line(status));
+        }
+        return lines;
+    }
     let mut claimable = true;
     match reported {
         Reported::Status(status) => {
@@ -75,16 +101,7 @@ fn status_lines(
                     crate::util::remote_text(&status.reason)
                 )
             });
-            if status.found {
-                let (earliest, latest) = (status.inclusion_frame_earliest, status.inclusion_frame);
-                lines.push(if earliest == latest {
-                    format!("Included: at GLOBAL frame {latest}.")
-                } else if earliest == 0 {
-                    format!("Included: at or before GLOBAL frame {latest}.")
-                } else {
-                    format!("Included: between GLOBAL frames {earliest} and {latest}.")
-                });
-            }
+            lines.extend(inclusion_line(status));
             if claimable {
                 lines.push(format!(
                     "Witness: a claim cites GLOBAL frame {}.",
@@ -96,18 +113,13 @@ fn status_lines(
             "State: the node does not report it ({why}); a claim finds out."
         )),
     }
-    lines.push(match (consumer, claimable) {
-        (Some(operation), _) => format!(
-            "Consumed: yes, by operation {}: the claim committed and another is rejected.",
-            hex::encode(operation)
-        ),
-        (None, true) => format!(
+    lines.push(if claimable {
+        format!(
             "Consumed: no. `token mint --claim {}` creates the coins.",
             saved.display()
-        ),
-        (None, false) => {
-            "Consumed: no. No claim can be built until the state above changes.".to_string()
-        }
+        )
+    } else {
+        "Consumed: no. No claim can be built until the state above changes.".to_string()
     });
     lines
 }
@@ -246,34 +258,90 @@ pub(crate) mod tests {
                     .to_string(),
             ]
         );
-        let lines = status_lines(
-            saved,
-            &[0xab; 32],
-            &Reported::Status(status(MintAuthorizationState::Claimable)),
-            Some(&[0xcd; 32]),
+    }
+
+    /// Every answer a node gives, with the lines an unclaimed authorization
+    /// gets between its header and its last line.
+    fn answers() -> Vec<(Reported, Vec<&'static str>)> {
+        use MintAuthorizationState as State;
+        const INCLUDED: &str = "Included: at GLOBAL frame 41.";
+        let answer = |state, found| {
+            let mut status = status(state);
+            status.found = found;
+            Reported::Status(status)
+        };
+        vec![
+            (
+                answer(State::Claimable, true),
+                vec![
+                    "State: claimable: why.",
+                    INCLUDED,
+                    "Witness: a claim cites GLOBAL frame 43.",
+                ],
+            ),
+            (
+                answer(State::AwaitingCitableRoot, true),
+                vec![
+                    "State: included, awaiting a root a claim can cite: why.",
+                    INCLUDED,
+                ],
+            ),
+            (
+                answer(State::NotIncluded, false),
+                vec!["State: not included: why."],
+            ),
+            (
+                answer(State::NoCitableRoot, true),
+                vec![
+                    "State: included, but no retained root a claim can cite: why.",
+                    INCLUDED,
+                ],
+            ),
+            (
+                answer(State::NoRetainedRoot, false),
+                vec!["State: no retained root: why."],
+            ),
+            (
+                answer(State::Unspecified, false),
+                vec!["State: unknown: why."],
+            ),
+            (
+                Reported::Not("old".into()),
+                vec!["State: the node does not report it (old); a claim finds out."],
+            ),
+        ]
+    }
+
+    /// Unclaimed, each answer gives its state and ends with what to do.
+    #[test]
+    fn an_unclaimed_status_gives_the_state_then_what_to_do() {
+        for (reported, between) in answers() {
+            let lines = status_lines(Path::new("m"), &[0xab; 32], &reported, None);
+            let ready = matches!(&reported, Reported::Not(_))
+                || between.iter().any(|line| line.starts_with("Witness"));
+            let last = if ready {
+                "Consumed: no. `token mint --claim m` creates the coins."
+            } else {
+                "Consumed: no. No claim can be built until the state above changes."
+            };
+            assert_eq!(lines[1..], [between, vec![last]].concat());
+        }
+    }
+
+    /// Claimed, every answer says so first and keeps only its inclusion:
+    /// a state or a witness would describe a claim that is rejected.
+    #[test]
+    fn a_claimed_status_says_so_first_and_gives_no_state() {
+        let consumed = format!(
+            "Consumed: yes, by operation {}: the claim committed and another is rejected.",
+            hex::encode([0xcd; 32])
         );
-        assert_eq!(
-            lines.last().unwrap(),
-            &format!(
-                "Consumed: yes, by operation {}: the claim committed and another is rejected.",
-                hex::encode([0xcd; 32])
-            )
-        );
-        let lines = status_lines(
-            saved,
-            &[0xab; 32],
-            &Reported::Status(status(MintAuthorizationState::NotIncluded)),
-            None,
-        );
-        assert_eq!(lines[1], "State: not included: why.");
-        assert_eq!(
-            lines.last().unwrap(),
-            "Consumed: no. No claim can be built until the state above changes."
-        );
-        assert!(
-            !lines.iter().any(|line| line.starts_with("Witness")),
-            "{lines:?}"
-        );
+        for (reported, between) in answers() {
+            let lines = status_lines(Path::new("m"), &[0xab; 32], &reported, Some(&[0xcd; 32]));
+            let mut expected = vec![consumed.as_str()];
+            expected.extend(between.iter().filter(|line| line.starts_with("Included")));
+            assert_eq!(lines[1..], expected, "the lines of a claimed mint");
+        }
     }
 
     /// Sparse retained roots leave a range of frames; say what is known.
@@ -452,12 +520,13 @@ pub(crate) mod tests {
             None
         );
         let lines = report(&client, Path::new("m"), &receipt).await.unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains(&hex::encode(operation)), "{lines:?}");
+        let lines = report(&client, Path::new("m"), &unclaimed).await.unwrap();
         assert!(
             lines[1].starts_with("State: the node does not report it ("),
             "{lines:?}"
         );
-        assert!(lines[2].contains(&hex::encode(operation)), "{lines:?}");
-        let lines = report(&client, Path::new("m"), &unclaimed).await.unwrap();
         assert_eq!(
             lines.last().unwrap(),
             "Consumed: no. `token mint --claim m` creates the coins."
