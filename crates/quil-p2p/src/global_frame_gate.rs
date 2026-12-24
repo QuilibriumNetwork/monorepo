@@ -10,6 +10,8 @@
 //! * the frame numbers this node accepted from gossip within the last
 //!   [`STALE_WINDOW`] frames: later copies, and copies further below the
 //!   newest accepted frame, are dropped before decoding and not forwarded;
+//! * the frames that passed every check and wait to be stored: a copy of one
+//!   is dropped the same way, until its store fails or it is dropped;
 //! * the headers whose certificate and VDF verified, so a repeated header
 //!   skips both checks (its body is still checked against the root);
 //! * the global committee's peer ids: a frame the committee signed is rate
@@ -48,6 +50,8 @@ pub enum FrameStatus {
     New,
     /// Already accepted from gossip.
     Accepted,
+    /// Passed every check and waits to be stored.
+    Queued,
     /// More than [`STALE_WINDOW`] frames below the newest accepted frame.
     Stale,
 }
@@ -63,6 +67,8 @@ pub struct GlobalFrameGate {
 struct GateState {
     newest_accepted: Option<u64>,
     accepted: BTreeSet<u64>,
+    /// As many as the store's queue holds, and the one it stores.
+    queued: BTreeSet<u64>,
     verified_headers: HashMap<[u8; 32], u64>,
     committee: HashSet<PeerId>,
 }
@@ -84,12 +90,27 @@ impl GlobalFrameGate {
         if state.accepted.contains(&frame_number) {
             return FrameStatus::Accepted;
         }
+        if state.queued.contains(&frame_number) {
+            return FrameStatus::Queued;
+        }
         match state.newest_accepted {
             Some(newest) if frame_number.saturating_add(STALE_WINDOW) < newest => {
                 FrameStatus::Stale
             }
             _ => FrameStatus::New,
         }
+    }
+
+    /// Record a frame that passed every check and waits to be stored: its
+    /// copies are dropped until [`Self::unmark_queued`]. It is not accepted,
+    /// so the window of frames checked does not move.
+    pub fn mark_queued(&self, frame_number: u64) {
+        self.state().queued.insert(frame_number);
+    }
+
+    /// The frame waits no more. Unless it was accepted, its next copy is new.
+    pub fn unmark_queued(&self, frame_number: u64) {
+        self.state().queued.remove(&frame_number);
     }
 
     /// Record a frame that passed every check and was stored.
@@ -178,7 +199,7 @@ impl GlobalFrameAdmission {
     ///
     /// * A wrong type prefix is `Reject`ed: every build rejects it, so an
     ///   honest peer never forwards one.
-    /// * A frame already accepted, or stale, is `Ignore`d: no further work and
+    /// * A frame already accepted, queued or stale is `Ignore`d: no further work and
     ///   no forwarding, without penalty, as an honest relay may still forward
     ///   a copy it has not finished checking.
     /// * Past the rate limit, `Ignore`. A frame the committee signed counts
@@ -308,6 +329,31 @@ mod tests {
             admission.admit(&relay, None, b"\0\0\0\x01junk", 2),
             ValidationResult::Reject
         );
+    }
+
+    /// Copies of a frame that waits for its store are dropped. When it is not
+    /// stored, the next copy is checked again.
+    #[test]
+    fn copies_of_a_queued_frame_are_ignored_until_its_store_fails() {
+        let gate = Arc::new(GlobalFrameGate::new());
+        let admission = GlobalFrameAdmission::new(FRAME_TYPE, gate.clone());
+        let relay = PeerId::random();
+        let copy = || admission.admit(&relay, None, &frame(500, b"copy"), 1);
+        gate.mark_queued(500);
+        assert_eq!(gate.status(500), FrameStatus::Queued);
+        assert_eq!(copy(), ValidationResult::Ignore);
+        assert_eq!(
+            gate.status(1),
+            FrameStatus::New,
+            "a queued frame does not move the window"
+        );
+        gate.unmark_queued(500);
+        assert_eq!(copy(), ValidationResult::Accept);
+
+        gate.mark_queued(500);
+        gate.mark_accepted(500);
+        gate.unmark_queued(500);
+        assert_eq!(gate.status(500), FrameStatus::Accepted);
     }
 
     /// A relay that forwards a flood still delivers the committee's frame, and

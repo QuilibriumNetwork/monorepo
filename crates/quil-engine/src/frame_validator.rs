@@ -2488,6 +2488,74 @@ mod tests {
         assert!(err.to_string().contains("signature or public key is nil"));
     }
 
+    /// A publication's prover root is readable before the registry it brings:
+    /// a frame its new committee signed is refused until both are.
+    #[test]
+    fn a_committee_the_registry_does_not_hold_yet_is_refused() {
+        use quil_types::consensus::{ProverAllocationInfo, ProverInfo, ProverStatus};
+        use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
+        use quil_types::proto::keys::{Bls48581AggregateSignature, Bls48581g2PublicKey};
+        let member = |id: u8| ProverInfo {
+            public_key: vec![id; 4],
+            address: vec![id; 32],
+            status: ProverStatus::Active,
+            kick_frame_number: 0,
+            allocations: vec![ProverAllocationInfo {
+                status: ProverStatus::Active,
+                confirmation_filter: Vec::new(),
+                rejection_filter: Vec::new(),
+                join_frame_number: 0,
+                leave_frame_number: 0,
+                pause_frame_number: 0,
+                resume_frame_number: 0,
+                kick_frame_number: 0,
+                join_confirm_frame_number: 0,
+                join_reject_frame_number: 0,
+                leave_confirm_frame_number: 0,
+                leave_reject_frame_number: 0,
+                last_active_frame_number: 0,
+                last_signed_frame_number: 0,
+                epoch: 0,
+                ring: 0,
+                vertex_address: vec![id; 32],
+            }],
+            available_storage: 0,
+            seniority: 0,
+            delegate_address: Vec::new(),
+        };
+        let registry = Arc::new(quil_execution::prover_registry::SharedProverRegistry::new());
+        registry.write_for_tests(|registry| registry.insert_prover_for_tests(member(1)));
+        let validator = BlsGlobalFrameValidator::new(
+            registry.clone(),
+            Arc::new(StubBls { joins_keys: true }),
+            Arc::new(StubFrameProver),
+        );
+        let frame = GlobalFrame {
+            header: Some(GlobalFrameHeader {
+                output: vec![0; GLOBAL_FRAME_OUTPUT_LEN],
+                frame_number: 5,
+                public_key_signature_bls48581: Some(Bls48581AggregateSignature {
+                    signature: vec![0xAA; 74],
+                    public_key: Some(Bls48581g2PublicKey {
+                        key_value: [[1; 4], [2; 4]].concat(),
+                    }),
+                    bitmask: vec![0b11],
+                }),
+                ..Default::default()
+            }),
+            requests: Vec::new(),
+        };
+        let refused = validator.validate(&frame);
+        assert!(
+            refused.as_ref().is_err_and(|error| error
+                .to_string()
+                .contains("could not verify aggregated keys")),
+            "a committee the registry does not hold was accepted: {refused:?}"
+        );
+        registry.write_for_tests(|registry| registry.insert_prover_for_tests(member(2)));
+        assert!(validator.validate(&frame).unwrap());
+    }
+
     #[test]
     fn global_frame_empty_bitmask_rejected() {
         use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
@@ -2948,7 +3016,7 @@ mod tests {
         txn.commit().unwrap();
         let validator = BlsAppFrameValidator::new(
             Arc::new(StubProverRegistry::default()),
-            Arc::new(StubBls),
+            Arc::new(StubBls::default()),
             Arc::new(StubFrameProver),
         )
         .with_clock_store(clock);
@@ -3018,7 +3086,10 @@ mod tests {
     type StubProverRegistry = crate::test_support::TestProverRegistry;
 
     #[derive(Default)]
-    struct StubBls;
+    struct StubBls {
+        /// Aggregate by joining the keys, rather than fail.
+        joins_keys: bool,
+    }
     impl BlsConstructor for StubBls {
         fn new_key(&self) -> Result<(Box<dyn quil_types::crypto::Signer>, Vec<u8>)> {
             Err(QuilError::Internal("stub".into()))
@@ -3040,10 +3111,16 @@ mod tests {
         }
         fn aggregate(
             &self,
-            _: &[&[u8]],
+            keys: &[&[u8]],
             _: &[&[u8]],
         ) -> Result<quil_types::crypto::BlsAggregateOutput> {
-            Err(QuilError::Internal("stub".into()))
+            if !self.joins_keys {
+                return Err(QuilError::Internal("stub".into()));
+            }
+            Ok(quil_types::crypto::BlsAggregateOutput {
+                signature: Vec::new(),
+                public_key: keys.concat(),
+            })
         }
     }
 
@@ -3086,6 +3163,13 @@ mod tests {
             _: &quil_types::proto::global::GlobalFrameHeader,
         ) -> Result<Vec<u8>> {
             Ok(Vec::new())
+        }
+        fn verify_global_header_signature(
+            &self,
+            _: &quil_types::proto::global::GlobalFrameHeader,
+            _: &dyn BlsConstructor,
+        ) -> Result<bool> {
+            Ok(true)
         }
         fn calculate_multi_proof(
             &self,

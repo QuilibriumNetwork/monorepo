@@ -2,6 +2,8 @@
 //! stands in its commit: after its last check, before its batch is written.
 use super::*;
 use crate::global_intrinsic::handoff::CommittedView;
+use crate::prover_registry::writer_wait;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -164,6 +166,61 @@ fn a_prover_root_is_not_readable_before_its_frame_is_stored() {
             Some(Some(vec![1; 32]))
         );
     });
+}
+
+/// Start `write` while the commit stands at the gate, and publish frame 1 once
+/// `write` waits for the publication, or has ended without a wait.
+fn beside_commit(c: &Canonical, write: impl FnOnce() + Send) {
+    let gate = c.f.db.inner().gate_next_execution_commit();
+    std::thread::scope(|scope| {
+        let gate = gate;
+        let publication = scope.spawn(|| c.publish_frame_1());
+        gate.entered();
+        let (waits, waiting) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            writer_wait::notify(waits);
+            write();
+        });
+        assert_ne!(
+            waiting.recv_timeout(ANSWER),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "the writer waits for something else"
+        );
+        gate.release();
+        publication.join().unwrap().unwrap();
+        writer.join().unwrap();
+    });
+}
+
+/// It read the store before the commit, and installs after it.
+#[test]
+fn a_refresh_that_read_before_a_commit_does_not_undo_it() {
+    let c = Canonical::new();
+    beside_commit(&c, || {
+        c.registry.refresh_from_store(c.f.store.as_ref()).unwrap()
+    });
+    assert!(c.has_prover(2), "the refresh undid the published registry");
+    c.stands_at(1);
+}
+
+#[test]
+fn a_registry_edit_beside_a_commit_lands_on_the_published_registry() {
+    let c = Canonical::new();
+    let mut added = c.registry.get_prover_info(&[1; 32]).unwrap().unwrap();
+    added.address = vec![3; 32];
+    let edits_frame_1 = AtomicBool::new(false);
+    beside_commit(&c, || {
+        c.registry.write_for_tests(|registry| {
+            let published = registry.get_prover_info(&[2; 32]).is_some();
+            edits_frame_1.store(published, Ordering::Relaxed);
+            registry.insert_prover_for_tests(added);
+        })
+    });
+    assert!(
+        edits_frame_1.into_inner() && c.has_prover(3),
+        "the edit went to the registry the commit replaced"
+    );
+    c.stands_at(1);
 }
 
 #[test]

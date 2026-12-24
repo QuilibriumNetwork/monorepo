@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use quil_types::consensus::ProverRegistry as _;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -366,17 +367,14 @@ async fn main() -> anyhow::Result<()> {
                     let h = hg_store.clone();
                     tokio::task::spawn_blocking(move || r.refresh_from_store(h.as_ref())).await??;
                 }
-                info!(
-                    provers = reg.read(|r| r.distinct_provers()),
-                    "registry loaded"
-                );
+                info!(provers = reg.distinct_provers(), "registry loaded");
 
                 // 0 frame_number is OK here — the diagnostic
                 // binary doesn't care about expiry filtering of
                 // Joining/Leaving for the shard population it
                 // reports.
                 let sums: Vec<quil_types::consensus::ProverShardSummary> =
-                    reg.read(|r| r.get_prover_shard_summaries(0));
+                    reg.get_prover_shard_summaries(0)?;
                 let mut cands: Vec<(u32, Vec<u8>)> = sums
                     .iter()
                     .map(|s| {
@@ -707,7 +705,7 @@ async fn main() -> anyhow::Result<()> {
                                 warn!(%error, "prover registry refresh failed");
                                 return false;
                             }
-                            reg.read(|r| r.get_prover_info(&pa).is_some())
+                            reg.get_prover_info(&pa).is_ok_and(|info| info.is_some())
                         })
                         .await
                         .unwrap_or(false);

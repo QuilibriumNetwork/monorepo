@@ -164,6 +164,13 @@ sections! {
     ClockCacheWait => "GLOBAL frame cache lock wait",
     ClockWriterWait => "GLOBAL frame writer lock wait",
     ClockLoadWait => "GLOBAL frame load lock wait",
+    // Reads that wait for a canonical publication or another writer, marked
+    // only when the lock is contended.
+    CoveredPrefixWait => "covered prefix wait",
+    ProverRegistryWait => "prover registry wait",
+    CrdtMetadataWait => "CRDT metadata wait",
+    // An archive's own thread for gossiped GLOBAL frames.
+    GossipFrameStore => "gossiped GLOBAL frame store",
 }
 
 impl Section {

@@ -503,13 +503,17 @@ fn archive_epoch_frame_uses_changed_registry_rows_and_publishes_across_a_parent_
         assert!(branch
             .execution
             .registry()
-            .read(|r| r.get_prover_info(&[0xa5; 32]).is_none()));
+            .get_prover_info(&[0xa5; 32])
+            .unwrap()
+            .is_none());
         let before = branch.storage_usage().read_operations;
         let result = branch.materialize(&input).unwrap();
         assert!(branch
             .execution
             .registry()
-            .read(|r| r.get_prover_info(&[0xa5; 32]).is_some()));
+            .get_prover_info(&[0xa5; 32])
+            .unwrap()
+            .is_some());
         (result, branch.storage_usage().read_operations - before)
     };
     let (fast, archive_reads) = execute(&mut archive);
@@ -1961,7 +1965,7 @@ fn in_place_execution_catches_the_registry_up_with_rows_written_since_its_scan()
         )
         .unwrap();
     assert!(!source.capture_would_seed());
-    assert!(registry.read(|r| r.get_prover_info(&[7; 32]).is_none()));
+    assert!(registry.get_prover_info(&[7; 32]).unwrap().is_none());
 
     let root = source
         .hypergraph
@@ -1970,7 +1974,7 @@ fn in_place_execution_catches_the_registry_up_with_rows_written_since_its_scan()
     source.materialize(&frame(1, root)).unwrap();
     assert_eq!(source.last_materialized_frame(), 1);
     assert!(
-        registry.read(|r| r.get_prover_info(&[7; 32]).is_some()),
+        registry.get_prover_info(&[7; 32]).unwrap().is_some(),
         "the row was read before the frame executed"
     );
     assert_eq!(

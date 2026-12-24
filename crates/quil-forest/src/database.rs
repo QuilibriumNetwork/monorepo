@@ -621,6 +621,8 @@ impl WriteTimes {
 thread_local! {
     /// How long this thread's store writes took.
     static THREAD_WRITE_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How long this thread waited for write barriers.
+    static THREAD_BARRIER_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The watched write this thread made while [`capture_watched_write`]
     /// runs; `None` outside one.
     static THREAD_WATCHED_WRITE: std::cell::RefCell<Option<WatchedCapture>> =
@@ -695,6 +697,13 @@ fn note_watched_write(batch: Option<WatchedBatch>) {
 /// went to.
 pub fn thread_store_write_time() -> std::time::Duration {
     std::time::Duration::from_micros(THREAD_WRITE_US.with(std::cell::Cell::get))
+}
+
+/// How long this thread waited for any store's write barrier since it
+/// started, to difference as [`thread_store_write_time`], which leaves these
+/// waits out.
+pub fn thread_barrier_wait() -> std::time::Duration {
+    std::time::Duration::from_micros(THREAD_BARRIER_US.with(std::cell::Cell::get))
 }
 
 /// Every store's write times in this process: a node's workers write their
@@ -1183,6 +1192,7 @@ impl CoordinatedDb {
             .map_err(|_| DatabaseCommitError::Poisoned)?;
         let since = std::time::Instant::now();
         let waited = since.duration_since(asked).as_micros() as u64;
+        THREAD_BARRIER_US.with(|total| total.set(total.get() + waited));
         self.0
             .times
             .max_barrier_wait_us

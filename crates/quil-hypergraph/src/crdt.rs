@@ -38,10 +38,26 @@ use quil_types::store::{
     HypergraphStore, RecordMutation, ShardKey,
     LOCAL_VERTEX_COMMIT_KEYS_LIMIT as MAX_EXECUTION_OBSERVER_KEYS,
 };
+use quil_types::thread_probe::Section;
 
 use crate::addressing::{shard_key_for_location, Location};
 
 pub use crate::snapshot::{GenerationHandle, SnapshotManager};
+
+/// Read one of the maps a canonical publication replaces. Its wait is marked:
+/// a publication keeps them locked until its commit is on the disk.
+fn read_metadata<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    read_marked(lock, Section::CrdtMetadataWait)
+}
+
+/// Read `lock`, marking the wait as `section` only when there is one.
+fn read_marked<T>(lock: &RwLock<T>, section: Section) -> std::sync::RwLockReadGuard<'_, T> {
+    if let Ok(guard) = lock.try_read() {
+        return guard;
+    }
+    let _wait = quil_types::thread_probe::section(section);
+    lock.read().unwrap()
+}
 
 /// `(set_type, phase_type)` string pair for each phase index (0..4), matching
 /// the store's keying and `quil_forest::PHASES` order.
@@ -2235,9 +2251,7 @@ impl HypergraphCrdt {
     /// is COMPLETE + prefix-free so the app-root aggregation is deterministic
     /// across nodes.
     fn app_prefixes(&self, app: &[u8; 32]) -> Vec<Vec<u32>> {
-        self.app_shard_prefixes
-            .read()
-            .unwrap()
+        read_metadata(&self.app_shard_prefixes)
             .get(app)
             .cloned()
             .unwrap_or_else(|| vec![Vec::new()])
@@ -2272,7 +2286,7 @@ impl HypergraphCrdt {
     /// uniform/marker split, so swapping the source is a no-op until a deep split
     /// stores a bit-path the `Vec<u32>` form can't express).
     fn shard_bit_paths(&self, app: &[u8; 32]) -> Vec<Vec<bool>> {
-        if let Some(bp) = self.app_shard_bit_paths.read().unwrap().get(app) {
+        if let Some(bp) = read_metadata(&self.app_shard_bit_paths).get(app) {
             return bp.clone();
         }
         let prefixes = self.app_prefixes(app);
@@ -2374,10 +2388,7 @@ impl HypergraphCrdt {
         shard_id: &[u8],
         phase_idx: usize,
     ) -> Result<Option<u64>> {
-        if let Some(version) = self
-            .phase_versions
-            .read()
-            .unwrap()
+        if let Some(version) = read_metadata(&self.phase_versions)
             .get(&(shard_id.to_vec(), phase_idx))
             .copied()
         {
@@ -2395,7 +2406,7 @@ impl HypergraphCrdt {
     }
 
     fn resolve_global_version_checked(&self, forest: &Forest, index: u8) -> Result<Option<u64>> {
-        if let Some(version) = self.global_versions.read().unwrap().get(&index).copied() {
+        if let Some(version) = read_metadata(&self.global_versions).get(&index).copied() {
             return Ok(Some(version));
         }
         forest
@@ -2547,9 +2558,7 @@ impl HypergraphCrdt {
     /// N's header; the follower verifies against the same. See
     /// [`prover_root_by_frame`](Self::prover_root_by_frame).
     pub fn prover_root_at(&self, frame: u64) -> Option<Vec<u8>> {
-        self.prover_root_by_frame
-            .read()
-            .unwrap()
+        read_metadata(&self.prover_root_by_frame)
             .get(&frame)
             .cloned()
     }
@@ -2557,9 +2566,7 @@ impl HypergraphCrdt {
     /// Network world-state size at the END of global frame `frame`, if this
     /// node recorded that frame's materialization. See `world_size_by_frame`.
     pub fn world_size_at(&self, frame: u64) -> Option<u64> {
-        self.world_size_by_frame
-            .read()
-            .unwrap()
+        read_metadata(&self.world_size_by_frame)
             .get(&frame)
             .copied()
     }
@@ -2567,7 +2574,7 @@ impl HypergraphCrdt {
     // ---- covered prefix -------------------------------------------------
 
     pub fn get_covered_prefix(&self) -> Vec<i32> {
-        self.covered_prefix.read().unwrap().clone()
+        read_marked(&self.covered_prefix, Section::CoveredPrefixWait).clone()
     }
 
     pub fn set_covered_prefix(&self, prefix: &[i32]) -> Result<()> {
@@ -3653,10 +3660,7 @@ impl HypergraphCrdt {
         // Exact buckets are raw sums; each counts as at least zero, as the
         // clamped rebuilds before the exact state-size epoch did.
         let exact = self.exact_sizes();
-        let sum: i128 = self
-            .sub_meta
-            .read()
-            .unwrap()
+        let sum: i128 = read_metadata(&self.sub_meta)
             .values()
             .map(|(_, s)| if exact { (*s).max(0) } else { *s })
             .sum();
@@ -4494,7 +4498,7 @@ impl HypergraphCrdt {
         app.copy_from_slice(&filter[..32]);
         let l1 = crate::addressing::get_bloom_filter_indices(&app, 256, 3);
         let shard_key = ShardKey { l1, l2: app };
-        self.shard_metadata.read().unwrap().get(&shard_key).cloned()
+        read_metadata(&self.shard_metadata).get(&shard_key).cloned()
     }
 
     /// Per-SUB-SHARD vertex-adds metadata (size + leaf_count) for a
@@ -7071,7 +7075,7 @@ impl HypergraphCrdt {
         max_node_deletes: Option<usize>,
         observe: &mut dyn FnMut(crate::retention::RetentionStep),
     ) -> Result<crate::retention::RetentionPass> {
-        use crate::retention::{RetentionPass, RetentionStep, LONG_HOLD};
+        use crate::retention::{RetentionPass, RetentionStep};
         use std::collections::{HashSet, VecDeque};
         use std::time::Instant;
         /// The trees and blob keyspace one live replan covers: `(set, phase,
@@ -7260,6 +7264,9 @@ impl HypergraphCrdt {
         while !queue.is_empty() {
             let guard = self.commit_lock.lock().map_err(|_| poisoned("commit"))?;
             let held = Instant::now();
+            let mut steps = crate::retention::HoldSteps::default();
+            let barrier_before = quil_forest::thread_barrier_wait();
+            let write_before = quil_forest::thread_store_write_time();
             let forest = self.forest.read().map_err(|_| poisoned("forest"))?;
             if quil_forest::tree_generation() != generation {
                 pass.abandoned = true;
@@ -7297,7 +7304,9 @@ impl HypergraphCrdt {
                         &head,
                     )?;
                     pass.replans += 1;
-                    pass.max_replan = pass.max_replan.max(replanned.elapsed());
+                    let replan = replanned.elapsed();
+                    steps.replan += replan;
+                    pass.max_replan = pass.max_replan.max(replan);
                     if !live.delete_roots.is_empty() {
                         let txn = self.store.new_transaction(false)?;
                         for key in &live.delete_roots {
@@ -7511,12 +7520,9 @@ impl HypergraphCrdt {
             // Our own release is the only one until somebody else writes.
             released_at = Some(self.commit_lock.releases() + 1);
             drop(guard);
-            pass.holds += 1;
-            pass.max_hold = pass.max_hold.max(hold);
-            pass.held += hold;
-            if hold >= LONG_HOLD {
-                pass.long_holds += 1;
-            }
+            steps.barrier = quil_forest::thread_barrier_wait() - barrier_before;
+            steps.write = quil_forest::thread_store_write_time() - write_before;
+            pass.held(hold, steps);
             observe(RetentionStep::Held { hold });
             if !queue.is_empty() {
                 // Let the commits and readers that queued meanwhile in. A hold

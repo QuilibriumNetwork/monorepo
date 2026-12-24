@@ -178,7 +178,7 @@ pub(crate) fn init(
             load_registry_at_startup(
                 move || {
                     pr.refresh_from_store(hs.as_ref())?;
-                    Ok(pr.read(|r| r.distinct_provers()))
+                    Ok(pr.distinct_provers())
                 },
                 token,
                 (REGISTRY_RETRY_MIN, REGISTRY_RETRY_MAX),

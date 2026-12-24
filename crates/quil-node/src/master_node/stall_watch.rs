@@ -38,6 +38,9 @@ pub(crate) const MATERIALIZER_STALL_AFTER: Duration = Duration::from_secs(120);
 /// The archive ingest waits for the ingest the materializer holds while it
 /// sequences application frames, so it can be held as long.
 pub(crate) const ARCHIVE_INGEST_STALL_AFTER: Duration = MATERIALIZER_STALL_AFTER;
+/// Storing one GLOBAL frame waits for the write barrier, which a GLOBAL
+/// publication keeps until its commit is on the disk.
+pub(crate) const GOSSIP_FRAME_STORE_STALL_AFTER: Duration = MESSAGE_LOOP_STALL_AFTER;
 /// How often a continuing block warns again.
 const REPEAT: Duration = Duration::from_secs(60);
 /// How often the watchdog looks.
@@ -55,6 +58,9 @@ pub(crate) const ARCHIVE_MATERIALIZER_IMPACT: &str =
     "this archive executes and publishes no GLOBAL frame while it lasts, and while it sequences application frames it holds the ingest, so gossiped application frames queue behind it (those that do not fit are dropped and fetched again when a GLOBAL frame needs them); if every archive shows it at once, GLOBAL halts network-wide";
 pub(crate) const ARCHIVE_INGEST_IMPACT: &str =
     "gossiped application frames queue on this archive; those that do not fit are dropped and fetched again when a GLOBAL frame needs them";
+
+pub(crate) const GOSSIP_FRAME_STORE_IMPACT: &str =
+    "gossiped GLOBAL frames queue on this archive; those that do not fit are dropped, and the archive frame poller fetches them from another archive";
 
 /// Where a blocked task was seen: the step it last entered and its
 /// innermost and outermost synchronous sections.

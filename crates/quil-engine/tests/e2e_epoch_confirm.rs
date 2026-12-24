@@ -138,7 +138,9 @@ async fn tier2_joiner_lifecycle_emits_self_confirm_after_join() {
     assert!(
         archive
             .prover_registry
-            .read(|r| r.get_prover_info(&joiner.address).is_some()),
+            .get_prover_info(&joiner.address)
+            .unwrap()
+            .is_some(),
         "joiner missing from registry after materialize"
     );
 
@@ -364,13 +366,17 @@ async fn tier2_confirm_materializes_to_active_and_allocator_starts_worker() {
         .unwrap();
 
     // Verify Joining status.
-    let joining = archive.prover_registry.read(|r| {
-        let info = r.get_prover_info(&joiner.address).expect("joiner").clone();
+    let joining = {
+        let info = archive
+            .prover_registry
+            .get_prover_info(&joiner.address)
+            .unwrap()
+            .expect("joiner");
         info.allocations
             .iter()
             .find(|a| a.confirmation_filter == filter)
             .map(|a| a.status)
-    });
+    };
     assert_eq!(
         joining,
         Some(quil_types::consensus::ProverStatus::Joining),
@@ -437,14 +443,18 @@ async fn tier2_confirm_materializes_to_active_and_allocator_starts_worker() {
                 .prover_registry
                 .refresh_from_store(archive.hg_store.as_ref())
                 .unwrap();
-            status_after_confirm = archive.prover_registry.read(|r| {
-                r.get_prover_info(&joiner.address).and_then(|info| {
-                    info.allocations
-                        .iter()
-                        .find(|a| a.confirmation_filter == filter)
-                        .map(|a| a.status)
-                })
-            });
+            status_after_confirm = {
+                archive
+                    .prover_registry
+                    .get_prover_info(&joiner.address)
+                    .unwrap()
+                    .and_then(|info| {
+                        info.allocations
+                            .iter()
+                            .find(|a| a.confirmation_filter == filter)
+                            .map(|a| a.status)
+                    })
+            };
             if status_after_confirm == Some(quil_types::consensus::ProverStatus::Active) {
                 break 'outer;
             }
@@ -649,13 +659,17 @@ async fn tier2_coverage_ingest_advances_archive_allocation_state() {
         .unwrap();
 
     // Verify allocation is now Active.
-    let status_after_confirm = archive.prover_registry.read(|r| {
-        let info = r.get_prover_info(&joiner.address).expect("joiner").clone();
+    let status_after_confirm = {
+        let info = archive
+            .prover_registry
+            .get_prover_info(&joiner.address)
+            .unwrap()
+            .expect("joiner");
         info.allocations
             .iter()
             .find(|a| a.confirmation_filter == filter)
             .cloned()
-    });
+    };
     let alloc = status_after_confirm.expect("joiner has allocation");
     assert_eq!(
         alloc.status,
@@ -779,13 +793,17 @@ async fn tier2_coverage_ingest_advances_archive_allocation_state() {
         .prover_registry
         .refresh_from_store(archive.hg_store.as_ref())
         .unwrap();
-    let alloc_after = archive.prover_registry.read(|r| {
-        let info = r.get_prover_info(&joiner.address).expect("joiner").clone();
+    let alloc_after = {
+        let info = archive
+            .prover_registry
+            .get_prover_info(&joiner.address)
+            .unwrap()
+            .expect("joiner");
         info.allocations
             .iter()
             .find(|a| a.confirmation_filter == filter)
             .cloned()
-    });
+    };
     let alloc_after = alloc_after.expect("joiner still has allocation");
     eprintln!(
         "last_active: {} → {} (coverage_frame={})",
@@ -970,13 +988,17 @@ async fn tier2_composite_end_to_end() {
         .refresh_from_store(archive.hg_store.as_ref())
         .unwrap();
 
-    let status_after = archive.prover_registry.read(|r| {
-        let info = r.get_prover_info(&joiner.address).expect("joiner").clone();
+    let status_after = {
+        let info = archive
+            .prover_registry
+            .get_prover_info(&joiner.address)
+            .unwrap()
+            .expect("joiner");
         info.allocations
             .iter()
             .find(|a| a.confirmation_filter == filter)
             .map(|a| a.status)
-    });
+    };
     assert_eq!(
         status_after,
         Some(quil_types::consensus::ProverStatus::Active),
@@ -1217,8 +1239,11 @@ async fn tier2_composite_end_to_end() {
         requests: proto_bundles,
         ..Default::default()
     };
-    let pre_last_active = archive.prover_registry.read(|r| {
-        r.get_prover_info(&joiner.address)
+    let pre_last_active = {
+        archive
+            .prover_registry
+            .get_prover_info(&joiner.address)
+            .unwrap()
             .expect("joiner")
             .clone()
             .allocations
@@ -1226,7 +1251,7 @@ async fn tier2_composite_end_to_end() {
             .find(|a| a.confirmation_filter == filter)
             .map(|a| a.last_active_frame_number)
             .unwrap_or(0)
-    });
+    };
     let result = archive
         .materializer
         .materialize_synced(&coverage_frame)
@@ -1250,8 +1275,11 @@ async fn tier2_composite_end_to_end() {
         .prover_registry
         .refresh_from_store(archive.hg_store.as_ref())
         .unwrap();
-    let post_last_active = archive.prover_registry.read(|r| {
-        r.get_prover_info(&joiner.address)
+    let post_last_active = {
+        archive
+            .prover_registry
+            .get_prover_info(&joiner.address)
+            .unwrap()
             .expect("joiner")
             .clone()
             .allocations
@@ -1259,7 +1287,7 @@ async fn tier2_composite_end_to_end() {
             .find(|a| a.confirmation_filter == filter)
             .map(|a| a.last_active_frame_number)
             .unwrap_or(0)
-    });
+    };
     eprintln!(
         "LastActiveFrame: pre={} post={} (coverage_frame={})",
         pre_last_active, post_last_active, coverage_frame_number

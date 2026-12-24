@@ -569,7 +569,7 @@ pub(crate) async fn await_registry_load(
     info!(
         waiter,
         waited_ms = started.elapsed().as_millis() as u64,
-        provers = registry.read(|r| r.distinct_provers()),
+        provers = registry.distinct_provers(),
         "prover registry loaded; startup work resumes",
     );
     true
@@ -8402,7 +8402,7 @@ mod validation_tests {
         let _open = OpenOnDrop(reads.clone());
         let provers = {
             let registry = registry.clone();
-            move || registry.read(|r| r.distinct_provers())
+            move || registry.distinct_provers()
         };
         let noted: Arc<std::sync::Mutex<Vec<Noted>>> = Default::default();
         let passes: Arc<std::sync::Mutex<Vec<Pass>>> = Default::default();

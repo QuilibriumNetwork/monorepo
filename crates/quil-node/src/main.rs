@@ -76,6 +76,7 @@ mod storage_watch;
 
 mod metrics_tui;
 mod rpc_metrics;
+mod runtime_heartbeat;
 
 #[cfg(test)]
 mod required_anchor_tests;
@@ -1117,6 +1118,7 @@ async fn node_main() -> anyhow::Result<ExitCode> {
     // registers its subsystems, runs the supervisor, and returns the
     // `ShutdownReason` for `main` to translate into an exit code.
     NODE_STARTED.store(true, Ordering::Release);
+    runtime_heartbeat::watch("main");
     let reason = match (args.core, args.dht_only) {
         (_, true) => {
             info!("starting in DHT-only mode");
@@ -1238,8 +1240,9 @@ const _: () =
 /// Stop the work that runs on threads of its own and holds store handles:
 /// the storage jobs (`quil_engine::storage_jobs`), the consensus hosts
 /// (`quil_cw_consensus::engine_host`, GLOBAL on a committee member and app
-/// shards on a worker) and a cluster master's shard mirror worker
-/// (`master_node::message_loop`). The node's runtime ending does not stop them, and
+/// shards on a worker), a cluster master's shard mirror worker
+/// (`master_node::message_loop`) and an archive's store of gossiped GLOBAL
+/// frames (`master_node::gossip_frame_store`). The node's runtime ending does not stop them, and
 /// one that drops the last handle of a store while the process exits runs
 /// RocksDB's close under its static teardown: an abort ("pthread lock:
 /// Invalid argument"). Whatever outlives [`STOP_GRACE`] is cut short by
@@ -1248,6 +1251,7 @@ fn stop_detached_work() {
     let started = Instant::now();
     let hosts = quil_cw_consensus::engine_host::stop_hosts();
     let mirrors = master_node::message_loop::stop_shard_mirrors();
+    master_node::gossip_frame_store::stop_workers();
     let jobs = quil_engine::storage_jobs::shut_down(STOP_GRACE);
     // Storage replica conversions and compactions (`quil_store::replica_store`).
     let replica_work = quil_store::replica_store::wait_for_background_work(
@@ -1288,6 +1292,17 @@ fn stop_detached_work() {
             grace_secs = STOP_GRACE.as_secs(),
             action = "no action needed: the stores replay their write-ahead log at the next start",
             "exiting without waiting for the shard mirror worker still checking a frame"
+        );
+    }
+    let frame_stores_left = master_node::gossip_frame_store::wait_for_workers(
+        STOP_GRACE.saturating_sub(started.elapsed()),
+    );
+    if frame_stores_left > 0 {
+        info!(
+            threads = frame_stores_left,
+            grace_secs = STOP_GRACE.as_secs(),
+            action = "no action needed: the store replays its write-ahead log at the next start and the frame is fetched again if it is missing",
+            "exiting without waiting for the store of a gossiped GLOBAL frame"
         );
     }
     if !jobs.is_empty() {

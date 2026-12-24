@@ -2273,7 +2273,18 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
             }
         };
         if archive_mode_recv {
-            GossipFrameStore::archive(store, accepted)
+            // Its store waits for the disk behind every GLOBAL publication,
+            // and this loop must not.
+            GossipFrameStore::archive(
+                global_frame_gate_for_recv.clone(),
+                Some(super::stall_watch::watch(
+                    ProbeSection::GossipFrameStore,
+                    super::stall_watch::GOSSIP_FRAME_STORE_IMPACT,
+                    super::stall_watch::GOSSIP_FRAME_STORE_STALL_AFTER,
+                )),
+                store,
+                accepted,
+            )
         } else {
             GossipFrameStore::regular(store, accepted)
         }
@@ -2602,6 +2613,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                     if let Some((queue, _)) = archive_ingest_queue.as_ref() {
                         queue.report_dropped(30);
                     }
+                    gossip_frames.report_dropped(30);
                     // Periodic allocation status snapshot.
                     let peer_count = p2p_for_recv.peer_count();
                     // Archive endpoints in use (seeded at startup or learned);
@@ -3038,10 +3050,15 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                             // (peer discovery for their own mesh): a PeerInfo
                             // is forwarded below once verified.
 
-                            // A copy of a GLOBAL frame this loop already accepted,
-                            // or a stale one, is dropped before any decode. The
+                            // A copy of a GLOBAL frame this loop already accepted
+                            // or queued, or a stale one, is dropped before any decode. The
                             // gossip gate drops most; this catches copies queued
-                            // before the first one was accepted.
+                            // before the first one was accepted. A queued frame
+                            // whose store then fails needs none of them: an
+                            // archive's poller asks for every number after the
+                            // last it fetched itself, stored here or not. If its
+                            // store fails too, the runtime gap backfill fetches
+                            // the frame once execution stalls on it.
                             if received.bitmask.as_slice() == GLOBAL_FRAME
                                 && quil_p2p::global_frame_gate::peek_frame_number(&received.data)
                                     .is_some_and(|frame| {
@@ -3049,7 +3066,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                             != quil_p2p::FrameStatus::New
                                     })
                             {
-                                debug!("gossip global frame already accepted or stale — dropping");
+                                debug!("gossip global frame already accepted, queued or stale — dropping");
                                 continue;
                             }
 

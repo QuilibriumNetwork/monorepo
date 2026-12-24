@@ -244,8 +244,8 @@ pub(crate) fn init(
     //
     // Archive nodes get the FrameMaterializer (the canonical
     // post-finalize processor: commits the hypergraph, verifies the
-    // prover root, processes message bundles, prunes orphan joins,
-    // evicts inactive provers, persists alt-shard updates, publishes
+    // prover root, processes message bundles, evicts inactive
+    // provers, persists alt-shard updates, publishes
     // post-materialize snapshots) plus the full frame-header deps on
     // the intrinsic so `invoke_frame_header` mutates state on
     // shard-coverage ingest (LastActiveFrameNumber advance + reward

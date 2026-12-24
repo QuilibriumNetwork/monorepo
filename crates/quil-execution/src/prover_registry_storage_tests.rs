@@ -816,7 +816,7 @@ fn registry_seed_needs_an_unchanged_scan_and_limits_a_refresh_would_accept() {
             quil_forest::ExecutionOverlay::capture(db.inner(), registry_overlay_limits()).unwrap(),
         );
         let branch = quil_store::OverlayHypergraphStore::new(overlay.clone());
-        let _refreshing = busy.then(|| seed.inner.write().unwrap());
+        let _refreshing = busy.then(|| seed.inner.edit().unwrap());
         let registry = SharedProverRegistry::for_execution_capture(
             &branch,
             RegistryLimits::UNBOUNDED,

@@ -3691,13 +3691,6 @@ pub trait ProverRegistry: Send + Sync {
     /// when the materializer runs, so it lags on observer-only
     /// nodes).
     fn get_prover_shard_summaries(&self, frame_number: u64) -> Result<Vec<ProverShardSummary>>;
-    /// Drop stale Joining vertices that never confirmed.
-    /// Default: no-op (test stubs don't track orphan lifecycle).
-    /// Production walks the prover cache and removes entries past
-    /// the 720-frame grace.
-    fn prune_orphan_joins(&self, _frame_number: u64) -> Result<()> {
-        Ok(())
-    }
 }
 
 // ---------------------------------------------------------------------------

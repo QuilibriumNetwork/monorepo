@@ -4953,6 +4953,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     .map_err(anyhow::Error::from)?;
                 let res = rt.block_on(async move {
             info!(addr = %addr, "starting peer gRPC (mTLS) on dedicated runtime");
+            crate::runtime_heartbeat::watch("peer-grpc");
             let listener = crate::util::stream_listener::bind_planned(stream_plan).await.map_err(|e| {
                 anyhow::anyhow!("binding the peer gRPC listener on {addr} failed: {e}")
             })?;

@@ -65,7 +65,7 @@ pub use sync::{
 // Re-export so sync callers can name the diff's key type + the reader bound
 // without depending on jmt directly.
 pub use database::{
-    capture_watched_write, compact_range_checked, take_all_stores_write_times,
+    capture_watched_write, compact_range_checked, take_all_stores_write_times, thread_barrier_wait,
     thread_store_write_time, trace_uncaptured_watched_writes, CoordinatedDb, DatabaseCommitError,
     DatabaseWriteGuard, DisjointBatch, ExitHold, FileBytes, KeyPrefixSet, RangeCompactionError,
     UncapturedWatchedWrite, WatchedBatch, WatchedCapture, WeakCoordinatedDb, WriteTimesSample,

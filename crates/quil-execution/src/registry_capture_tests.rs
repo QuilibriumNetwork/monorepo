@@ -25,7 +25,7 @@ impl SnapshotReadable for WatchedCapture<'_> {
         after: Option<&[u8; 32]>,
         limits: quil_types::store::VertexPageLimits,
     ) -> QuilResult<quil_types::store::VertexDataPage> {
-        assert!(self.registry.inner.try_write().is_ok(), "REFRESH-LOCKED: a row was read under the registry lock");
+        assert!(self.registry.inner.is_free(), "REFRESH-LOCKED: a row was read under the registry lock");
         if self.fails {
             return Err(QuilError::Store("unreadable".into()));
         }
@@ -341,7 +341,7 @@ fn a_refresh_from_written_rows_leaves_a_registry_sharing_them() {
     let first = store.capture_tree_snapshot().unwrap().unwrap();
     refresh_at(&registry, &store, first.as_ref()).unwrap();
     let sharing = SharedProverRegistry::new();
-    *sharing.inner.write().unwrap() = registry.read(|r| r.clone());
+    *sharing.inner.edit().unwrap() = registry.read(|r| r.clone());
     put_row(&store, "adds", &[101; 32], Some(&synced_allocation(1, 1, 0, 7)));
     let second = store.capture_tree_snapshot().unwrap().unwrap();
     assert_eq!(refresh_at(&registry, &store, second.as_ref()).unwrap().mode(), "written rows");
@@ -413,7 +413,7 @@ fn registry_behind_its_store() -> (tempfile::TempDir, Arc<RocksHypergraphStore>,
 
 /// Kick prover 1's allocation as an eviction lands: its row, then the cache.
 fn evict_prover_1(registry: &SharedProverRegistry, store: &RocksHypergraphStore, frame: u64) {
-    assert!(registry.inner.try_write().is_ok(), "CATCH-UP-LOCKED: a row was read under the registry lock");
+    assert!(registry.inner.is_free(), "CATCH-UP-LOCKED: a row was read under the registry lock");
     put_row(store, "adds", &[101; 32], Some(&synced_allocation(1, 4, frame, 7)));
     let candidate = EvictionCandidate {
         prover_address: vec![1; 32],
@@ -457,8 +457,8 @@ fn a_catch_up_waiting_for_a_row_leaves_the_registry_readable() {
 /// An eviction that lands while a catch-up reads is not undone by the rows
 /// it read before, be it every row (the first case, where no row can be
 /// listed) or the written ones. One during every read does not repeat them
-/// for ever: the last read holds the lock, so a catch-up always ends up to
-/// date.
+/// for ever: the last read holds the other writers off, so a catch-up always
+/// ends up to date.
 #[test]
 fn a_catch_up_keeps_an_eviction_that_lands_while_it_reads() {
     for (listable, evictions) in [(false, 1), (true, 1), (true, u64::MAX)] {
@@ -506,7 +506,7 @@ fn a_catch_up_overtaken_by_a_refresh_never_goes_back() {
                 if read > 1 {
                     return;
                 }
-                assert!(registry.inner.try_write().is_ok(), "CATCH-UP-LOCKED: a row was read under the registry lock");
+                assert!(registry.inner.is_free(), "CATCH-UP-LOCKED: a row was read under the registry lock");
                 if later {
                     put_row(&store, "adds", &[2; 32], Some(&synced_prover(2, 99)));
                     registry.refresh_from_store(store.as_ref()).unwrap();

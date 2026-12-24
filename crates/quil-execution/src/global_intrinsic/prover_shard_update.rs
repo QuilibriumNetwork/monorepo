@@ -3385,7 +3385,7 @@ mod tests {
         // directly). We pass dummy impls.
         // Minimal stub: every read returns empty/None. The trait
         // defaults cover refresh / update_prover_activity /
-        // prune_orphan_joins / get_all_active_app_shard_provers.
+        // get_all_active_app_shard_provers.
         struct NoopRegistry;
         impl ProverRegistry for NoopRegistry {
             fn get_prover_info(&self, _: &[u8]) -> Result<Option<ProverInfo>> {
