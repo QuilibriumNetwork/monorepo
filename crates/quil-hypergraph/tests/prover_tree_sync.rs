@@ -1399,3 +1399,107 @@ fn a_sync_signals_its_completion_at_its_last_chunk() {
     assert!(!target.sync_incomplete(&app, &bits).unwrap());
     assert!(!other.has_changed().unwrap(), "another shard");
 }
+
+/// Each committed chunk of a GLOBAL plan counts as a GLOBAL sync install,
+/// in any phase, whatever it adds, replaces or removes; an application
+/// shard's chunks do not. Readers caching GLOBAL records (session records
+/// among them) compare the count before trusting them.
+#[test]
+fn global_sync_chunks_count_as_installs() {
+    use quil_forest::SubtreeSyncAnchor;
+    let location = |app, key| Location {
+        app_address: app,
+        data_address: [key; 32],
+    };
+    let target = fresh_crdt();
+    let installs = target.global_sync_installs();
+    let mut chunks = 0;
+    for phase in [0, 2] {
+        let add = if phase == 0 {
+            HypergraphCrdt::add_vertex
+        } else {
+            HypergraphCrdt::add_hyperedge
+        };
+        let source = fresh_crdt();
+        for key in [0x10, 0x20] {
+            add(&source, &location(GLOBAL_APP, key), &[key; 48]).unwrap();
+        }
+        source.commit(1).unwrap();
+        add(&target, &location(GLOBAL_APP, 0x80), b"local only").unwrap();
+        target.commit(1).unwrap();
+        let (version, root) = source.serve_forest_head(&GLOBAL_APP, phase).unwrap();
+        let reader = InProcTreeReader {
+            source,
+            shard_id: GLOBAL_APP.to_vec(),
+            phase,
+        };
+        let mut plan = target
+            .prepare_phase_sync(
+                &reader,
+                version,
+                &GLOBAL_APP,
+                phase,
+                &[],
+                Some(SubtreeSyncAnchor::AppRoot(root)),
+            )
+            .unwrap();
+        while let Some((key, value)) = plan.remaining().first() {
+            let blob = if value.is_some() {
+                vec![key[0]; 48]
+            } else {
+                Vec::new()
+            };
+            target.apply_sync_chunk(&mut plan, &[blob]).unwrap();
+            chunks += 1;
+        }
+        assert_eq!(target.finish_phase_sync(&plan).unwrap(), root);
+    }
+    assert!(chunks >= 4, "premise: adds and a removal in both phases");
+    assert_eq!(
+        installs.load(std::sync::atomic::Ordering::Acquire),
+        chunks,
+        "global_installs_counted: one install per GLOBAL chunk"
+    );
+
+    let app = [0x73; 32];
+    let source = fresh_crdt();
+    source.set_unified_tree(true);
+    source
+        .add_vertex(&location(app, 0x40), &[0x40; 48])
+        .unwrap();
+    source.commit(1).unwrap();
+    let (version, root) = source.serve_forest_head(&app, 0).unwrap();
+    let reader = InProcTreeReader {
+        source,
+        shard_id: app.to_vec(),
+        phase: 0,
+    };
+    let app_target = fresh_crdt();
+    app_target.set_unified_tree(true);
+    let mut plan = app_target
+        .prepare_phase_sync(
+            &reader,
+            version,
+            &app,
+            0,
+            &[],
+            Some(SubtreeSyncAnchor::AppRoot(root)),
+        )
+        .unwrap();
+    let mut app_chunks = 0;
+    while let Some((key, _)) = plan.remaining().first() {
+        let byte = key[0];
+        app_target
+            .apply_sync_chunk(&mut plan, &[vec![byte; 48]])
+            .unwrap();
+        app_chunks += 1;
+    }
+    assert_eq!(app_chunks, 1, "premise: an application chunk installed");
+    assert_eq!(
+        app_target
+            .global_sync_installs()
+            .load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "app_installs_not_counted: an application shard's chunk counted"
+    );
+}

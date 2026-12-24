@@ -7708,7 +7708,7 @@ impl AppConsensusEngine {
     /// Replay `frame`, which has no certificate of its own and no certified
     /// frame after it, when it is the frame GLOBAL committed for this shard
     /// at its number
-    /// ([`crate::app_handoff::committed_frame_digest_looked_through`]): a
+    /// ([`crate::app_handoff::committed_or_sealed_digest`]): a
     /// sealed session's last frame, final through the seal's certificate,
     /// which GLOBAL verified. Its members apply and gossip it without a
     /// certificate, and no certified frame of its session follows it, so a
@@ -7728,11 +7728,7 @@ impl AppConsensusEngine {
         let digest = quil_crypto::poseidon::hash_bytes_to_32(&header.output)?;
         let committed = match self.global_hypergraph.as_ref() {
             Some(global) if header.address == self.filter => {
-                crate::app_handoff::committed_frame_digest_looked_through(
-                    global,
-                    &self.filter,
-                    number,
-                )?
+                crate::app_handoff::committed_or_sealed_digest(global, &self.filter, number)?
             }
             _ => None,
         };
@@ -8070,7 +8066,7 @@ impl AppConsensusEngine {
             let Ok(digest) = quil_crypto::poseidon::hash_bytes_to_32(&header.output) else {
                 return false;
             };
-            match crate::app_handoff::committed_frame_digest_looked_through(
+            match crate::app_handoff::committed_or_sealed_digest(
                 global,
                 &self.filter,
                 header.frame_number,
@@ -31313,15 +31309,95 @@ mod tests {
             None,
             "the head's direct origin names no frame"
         );
-        // The anchor passes; the refusal is now the fixture predecessor's,
-        // which has no certificate and which no checkpoint names.
+        // The anchor passes, and so does the predecessor's digest, which the
+        // seal at 7 names; the refusal is now of the fixture's output.
         let error = engine
             .validate_archive_sync_anchor(&sealed, Some(&predecessor), None)
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.starts_with("invalid argument: archive sync predecessor frame 7: invalid argument: has no certificate"),
-            "{error}");
+        assert!(
+            error.starts_with("invalid argument: archive sync predecessor frame 7: ")
+                && error.ends_with("deterministic output does not match header"),
+            "{error}"
+        );
+    }
+
+    /// A sealed last frame two sessions back, whose successor ran on and
+    /// was fenced at a frame of its own: replay and the shard sync's anchor
+    /// check still take it by the digest GLOBAL committed at that seal,
+    /// which the head session's origins no longer name.
+    #[tokio::test]
+    async fn a_seal_two_sessions_back_authenticates_its_last_frame() {
+        use quil_execution::global_intrinsic::handoff::{self, schedule, DesiredCommittee};
+        let sealed = sealed_frame_eight(1);
+        let (mut engine, predecessor, _, global) =
+            engine_with_sessions_from_seven(0x43, Some((8, output_digest(&sealed))));
+        let state = quil_execution::hypergraph_state::HypergraphState::new(global.clone());
+        let commit = |frame| {
+            state.commit().unwrap();
+            state.abort();
+            global
+                .commit_with_global_cursor(
+                    frame,
+                    &quil_store::encoding::global_materialized_cursor_key(),
+                )
+                .unwrap();
+        };
+        let third = handoff::head(&state, &engine.filter).unwrap().unwrap();
+        handoff::record_session_tip(
+            &state,
+            7,
+            &third.id().unwrap(),
+            &quil_cw_consensus::handoff::Checkpoint {
+                frame: 9,
+                view: 1,
+                digest: [0x59; 32],
+                state_roots: [[1; 32]; 4],
+                history_root: [0; 32],
+            },
+        )
+        .unwrap();
+        commit(7);
+        let request = handoff::schedule(
+            &state,
+            8,
+            vec![engine.filter.clone()],
+            vec![DesiredCommittee {
+                filter: engine.filter.clone(),
+                members: third.members.clone(),
+            }],
+        )
+        .unwrap();
+        commit(8);
+        let due = schedule::fence_due_frame(request.frame);
+        assert_eq!(
+            schedule::fence_stalled_sources(&state, due, &[engine.filter.clone()], None).unwrap(),
+            1
+        );
+        commit(due);
+        let head = handoff::head(&state, &engine.filter).unwrap().unwrap();
+        assert_eq!((head.generation, head.base_frame), (4, 9), "premise");
+
+        let anchor = engine
+            .validate_archive_sync_anchor(&sealed, Some(&predecessor), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        let replay = engine
+            .replay_archive_frame(sealed, Vec::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        println!("REACH sibling anchor {anchor} replay {replay}");
+        assert!(
+            anchor.starts_with("invalid argument: archive sync predecessor frame 7: "),
+            "anchor_missed: {anchor}"
+        );
+        assert_eq!(
+            replay, "execution unavailable: archive replay has no local state",
+            "replay_missed: the lower seal does not authenticate its last frame"
+        );
     }
 
     /// While this node's master installs a GLOBAL state sync, the shard

@@ -77,6 +77,14 @@ pub fn lacks_its_requests(frame: &global::GlobalFrame) -> bool {
             .is_some_and(|h| h.requests_root.iter().any(|&byte| byte != 0))
 }
 
+// Run by `forget_served_shard_frame` between its check of the stored copy
+// and its delete, by a test racing a write against it.
+#[cfg(test)]
+thread_local! {
+    static FORGET_SERVED_CHECKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Finalized global frames retained by an enabled frame cache.
 pub const GLOBAL_FRAME_CACHE_CAPACITY: usize = 720;
 /// Bytes an archive's cache may hold (see [`held_size`]). A frame carries its
@@ -3777,6 +3785,43 @@ impl store::ClockStore for RocksClockStore {
             .write_disjoint(batch, &rocksdb::WriteOptions::default())
             .map_err(store)
     }
+    fn forget_served_shard_frame(
+        &self,
+        filter: &[u8],
+        frame_number: u64,
+        output: &[u8],
+    ) -> Result<bool> {
+        let store = |e: quil_forest::DatabaseCommitError| QuilError::Store(e.to_string());
+        // Checked and deleted under the write barrier: a copy stored for
+        // serving between the check and the delete was deleted with it.
+        let mut guard = self.db.lock_writes().map_err(store)?;
+        let header = match self.get_shard_clock_frame_header(filter, frame_number) {
+            Ok(header) => header,
+            Err(QuilError::NotFound(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if header.output != output {
+            return Ok(false);
+        }
+        let latest = self.read_u64_index_checked(&encoding::clock_shard_latest_index(filter))?;
+        if latest == Some(frame_number) {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if let Some(hook) = FORGET_SERVED_CHECKED.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+        // The retention pass's own delete: confined to the shard-frame
+        // keys, so no concurrent atomic GLOBAL plan goes stale.
+        let mut batch = quil_forest::DisjointBatch::new(encoding::CLOCK_SHARD_SERVING_PREFIXES);
+        batch
+            .delete(encoding::clock_shard_frame_key(filter, frame_number))
+            .map_err(store)?;
+        guard
+            .write_disjoint(batch, &rocksdb::WriteOptions::default())
+            .map_err(store)?;
+        Ok(true)
+    }
     fn get_staged_shard_clock_frame(
         &self,
         _filter: &[u8],
@@ -4182,6 +4227,60 @@ mod serving_tests {
             .store_shard_clock_frame_for_serving(&[0xaa; 32], &frame(&address, 1))
             .unwrap();
         assert_eq!(latest(&clock), Some(2));
+    }
+
+    /// A copy written for serving while another copy at that number is
+    /// being forgotten is never deleted with it: the check and the delete
+    /// are one step under the store's write barrier.
+    #[test]
+    fn forgetting_a_served_frame_keeps_a_copy_written_meanwhile() {
+        use std::sync::mpsc;
+        let db = crate::RocksDb::open_in_memory().unwrap();
+        let clock = std::sync::Arc::new(super::RocksClockStore::new(db.inner()));
+        let address = vec![0x32; 32];
+        clock
+            .store_shard_clock_frame_for_serving(&[0xaa; 32], &frame(&address, 2))
+            .unwrap();
+        clock
+            .store_shard_clock_frame_for_serving(&[0xaa; 32], &frame(&address, 1))
+            .unwrap();
+        let mut replaced = frame(&address, 1);
+        replaced.header.as_mut().unwrap().output = vec![0x77; 32];
+        let writer = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (written, wrote) = mpsc::channel();
+        {
+            let clock = clock.clone();
+            let replaced = replaced.clone();
+            let writer = writer.clone();
+            super::FORGET_SERVED_CHECKED.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let handle = std::thread::spawn(move || {
+                        clock
+                            .store_shard_clock_frame_for_serving(&[0xab; 32], &replaced)
+                            .unwrap();
+                        let _ = written.send(());
+                    });
+                    *writer.lock().unwrap() = Some(handle);
+                    // Unblocked, the write lands before the delete; held
+                    // at the barrier, it lands after it.
+                    let _ = wrote.recv_timeout(std::time::Duration::from_secs(3));
+                }));
+            });
+        }
+        let forgotten = clock
+            .forget_served_shard_frame(&address, 1, &[1; 32])
+            .unwrap();
+        writer.lock().unwrap().take().unwrap().join().unwrap();
+        let kept = clock.get_shard_clock_frame(&address, 1, false).ok();
+        println!(
+            "REACH forgets forgotten {forgotten} kept {}",
+            kept.as_ref() == Some(&replaced)
+        );
+        assert_eq!(
+            kept,
+            Some(replaced),
+            "concurrent_copy_deleted: a copy written during the forget was deleted"
+        );
     }
 
     #[test]

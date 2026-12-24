@@ -1189,13 +1189,7 @@ impl CoordinatedDb {
         batch: DisjointBatch,
         options: &WriteOptions,
     ) -> Result<(), DatabaseCommitError> {
-        let mut guard = self.lock_writes()?;
-        guard.write_raw(batch.batch, options, None)?;
-        let stamp = WriteStamp::at(self.0.db.latest_sequence_number());
-        for prefix in batch.touched {
-            guard.ledger.disjoint.insert(prefix, stamp);
-        }
-        Ok(())
+        self.lock_writes()?.write_disjoint(batch, options)
     }
 
     /// Capture the exact sequence under the same barrier used by every writer,
@@ -1499,6 +1493,23 @@ impl Drop for DatabaseWriteGuard<'_> {
 }
 
 impl DatabaseWriteGuard<'_> {
+    /// [`CoordinatedDb::write_disjoint`] under this barrier: a caller that
+    /// read what it writes over keeps every other writer out between the
+    /// read and the write.
+    #[track_caller]
+    pub fn write_disjoint(
+        &mut self,
+        batch: DisjointBatch,
+        options: &WriteOptions,
+    ) -> Result<(), DatabaseCommitError> {
+        self.write_raw(batch.batch, options, None)?;
+        let stamp = WriteStamp::at(self.database.0.db.latest_sequence_number());
+        for prefix in batch.touched {
+            self.ledger.disjoint.insert(prefix, stamp);
+        }
+        Ok(())
+    }
+
     #[track_caller]
     fn write_raw(
         &mut self,

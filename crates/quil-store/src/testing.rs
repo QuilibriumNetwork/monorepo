@@ -475,6 +475,31 @@ impl ClockStore for InMemoryClockStore {
             .ok_or_else(|| QuilError::NotFound("no shard frame".into()))
     }
 
+    fn forget_served_shard_frame(
+        &self,
+        filter: &[u8],
+        frame_number: u64,
+        output: &[u8],
+    ) -> Result<bool> {
+        let latest = self
+            .latest_shard_frame_number
+            .lock()
+            .unwrap()
+            .get(filter)
+            .copied();
+        let mut frames = self.shard_frames.lock().unwrap();
+        let key = (filter.to_vec(), frame_number);
+        let stored = frames
+            .get(&key)
+            .and_then(|frame| frame.header.as_ref())
+            .is_some_and(|header| header.output == output);
+        if !stored || latest == Some(frame_number) {
+            return Ok(false);
+        }
+        frames.remove(&key);
+        Ok(true)
+    }
+
     fn get_shard_clock_frame(
         &self,
         filter: &[u8],

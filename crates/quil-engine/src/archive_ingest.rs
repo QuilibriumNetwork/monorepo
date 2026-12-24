@@ -39,6 +39,10 @@ use crate::frame_validator::BlsAppFrameValidator;
 use crate::leader_provider::ShardBodyNeed;
 use crate::missing_frames::{self, Outcome};
 
+mod session_links;
+
+use session_links::{Link, Links, Published, Verdict, ViewError};
+
 /// Warn with the `attempts` a [`crate::bounded_warn::due`] line counts, or
 /// log an occurrence it left out at debug.
 macro_rules! warn_due {
@@ -141,6 +145,10 @@ pub struct ArchiveAppShardIngest {
     /// ([`Self::refuses_sibling`]), so the gap fetch asks the next endpoint,
     /// not this archive's own store, for the one GLOBAL carried.
     carried: HashMap<Vec<u8>, BTreeMap<u64, [u8; 32]>>,
+    /// Links across committee-session boundaries, classified from GLOBAL's
+    /// session records, and the copies dropped as other frames
+    /// ([`session_links`]).
+    links: Links,
     /// How long a provably empty frame's body is sought before the frame is
     /// materialized from its certified header ([`EMPTY_FRAME_BODY_GRACE`]).
     empty_body_grace: Duration,
@@ -201,6 +209,10 @@ pub struct ArchiveAppShardIngest {
     /// Frames [`Self::held_through`] stepped over, for tests of its cost.
     #[cfg(test)]
     held_walk_steps: u64,
+    /// The frames materialized, by number and identity, for tests that
+    /// compare what two archives executed.
+    #[cfg(test)]
+    materialized_frames: Vec<(u64, Option<[u8; 32]>)>,
     /// GLOBAL committed views captured for held frames ([`CommittedOnce`]),
     /// for tests of their cost.
     #[cfg(test)]
@@ -729,24 +741,70 @@ const EMPTY_FRAME_BODY_GRACE: Duration = Duration::from_secs(90);
 /// under the ingest.
 struct CommittedOnce {
     global: Arc<quil_hypergraph::HypergraphCrdt>,
-    view: std::cell::OnceCell<Option<quil_execution::global_intrinsic::handoff::CommittedView>>,
+    view: std::cell::OnceCell<
+        std::result::Result<quil_execution::global_intrinsic::handoff::CommittedView, ViewError>,
+    >,
     #[cfg(test)]
     captured: Arc<AtomicU64>,
+    /// What the capture answers instead, for tests of an unreadable view.
+    #[cfg(test)]
+    forced: Option<ViewError>,
 }
 
 impl CommittedOnce {
+    /// For one voter's check, over GLOBAL state `global`.
+    fn over(global: Arc<quil_hypergraph::HypergraphCrdt>) -> Self {
+        Self {
+            global,
+            view: std::cell::OnceCell::new(),
+            #[cfg(test)]
+            captured: Default::default(),
+            #[cfg(test)]
+            forced: None,
+        }
+    }
+
+    fn view(
+        &self,
+    ) -> &std::result::Result<quil_execution::global_intrinsic::handoff::CommittedView, ViewError>
+    {
+        self.view.get_or_init(|| {
+            #[cfg(test)]
+            {
+                self.captured.fetch_add(1, Ordering::Relaxed);
+                if let Some(forced) = self.forced.clone() {
+                    return Err(forced);
+                }
+            }
+            quil_execution::global_intrinsic::handoff::CommittedView::capture(&self.global)
+                .map_err(|error| ViewError::of(&error))
+        })
+    }
+
     /// `read` of the view, `None` where GLOBAL's committed view is
     /// unavailable.
     fn read<T>(
         &self,
         read: impl FnOnce(&quil_execution::global_intrinsic::handoff::CommittedView) -> T,
     ) -> Option<T> {
-        let capture = || {
+        self.view().as_ref().ok().map(read)
+    }
+
+    /// `read` of the view; `Ok(None)` where none is captured and no
+    /// committee-handoff policy is installed, so no session exists
+    /// ([`crate::app_handoff::committed_view`]); why it is unavailable
+    /// otherwise.
+    fn read_checked<T>(
+        &self,
+        read: impl FnOnce(&quil_execution::global_intrinsic::handoff::CommittedView) -> T,
+    ) -> std::result::Result<Option<T>, ViewError> {
+        match self.view() {
+            Ok(view) => Ok(Some(read(view))),
             #[cfg(test)]
-            self.captured.fetch_add(1, Ordering::Relaxed);
-            quil_execution::global_intrinsic::handoff::CommittedView::capture(&self.global).ok()
-        };
-        self.view.get_or_init(capture).as_ref().map(read)
+            Err(error) if self.forced.is_some() => Err(error.clone()),
+            Err(_) if quil_types::consensus::committee_handoff_policy().is_none() => Ok(None),
+            Err(error) => Err(error.clone()),
+        }
     }
 }
 
@@ -758,6 +816,8 @@ impl ArchiveAppShardIngest {
             view: std::cell::OnceCell::new(),
             #[cfg(test)]
             captured: self.committed_views.clone(),
+            #[cfg(test)]
+            forced: self.links.view_error.clone(),
         }
     }
 
@@ -770,6 +830,7 @@ impl ArchiveAppShardIngest {
         hypergraph: Arc<quil_hypergraph::HypergraphCrdt>,
         clock_store: Arc<dyn quil_types::store::ClockStore>,
     ) -> Self {
+        let installs = hypergraph.global_sync_installs();
         Self {
             // clock_store is REQUIRED: post-genesis app frames
             // (global_frame_number > 0) use the deterministic ρ_N-bound
@@ -839,12 +900,15 @@ impl ArchiveAppShardIngest {
             sequenced: false,
             missing_since: HashMap::new(),
             carried: HashMap::new(),
+            links: Links::new(installs.load(Ordering::Acquire)),
             empty_body_grace: EMPTY_FRAME_BODY_GRACE,
             slow_materialization: SLOW_MATERIALIZATION,
             #[cfg(test)]
             skip_header_authentication: false,
             #[cfg(test)]
             held_walk_steps: 0,
+            #[cfg(test)]
+            materialized_frames: Vec::new(),
             #[cfg(test)]
             committed_views: Arc::default(),
             #[cfg(test)]
@@ -1322,6 +1386,7 @@ impl ArchiveAppShardIngest {
             }
         }
         self.missing_since.remove(address);
+        self.links.advanced(address, frame, None);
     }
 
     /// Retry missing frames and deferred execution even if gossip goes quiet.
@@ -1353,6 +1418,7 @@ impl ArchiveAppShardIngest {
         self.held_run_end.clear();
         self.held_bodies.clear();
         self.held.clear();
+        self.links.clear();
         self.requested.clear();
         self.owed_bodies.clear();
         self.replaced_scanned.clear();
@@ -1551,6 +1617,10 @@ impl ArchiveAppShardIngest {
             }
             for number in evicted {
                 self.unhold(address, number);
+                // Voters may have counted the evicted one as the copy there.
+                if let Some(copy) = self.held_copy(address, number) {
+                    self.held_bodies.renote_copy(address, number, copy);
+                }
             }
             return;
         }
@@ -1805,31 +1875,48 @@ impl ArchiveAppShardIngest {
             }
             if let Some(last) = self.stored_run_end(address, next) {
                 through = last;
-            } else if self.body_held(address, next) {
-                through = next;
-            } else if let Some(frame) = self.committed_held(address, next, committed) {
-                // Sequenced ingest takes it without checking its identity.
-                self.held_bodies.note_copy(address, next, &frame, true);
+            } else if self.body_held(address, next)
+                || self.committed_held(address, next, committed).is_some()
+            {
                 through = next;
             } else {
                 break;
             }
         }
         self.held_run_end.insert(address.to_vec(), through);
+        // The held frame GLOBAL committed is the copy at its number, for
+        // voters as for sequenced ingest, whatever else is held there.
+        let mut numbers: Vec<u64> = self
+            .held
+            .get(address)
+            .map(|held| held.keys().map(|&(number, _)| number).collect())
+            .unwrap_or_default();
+        numbers.retain(|&number| number > cursor && number <= through);
+        numbers.dedup();
+        for number in numbers {
+            if let Some(frame) = self.committed_held(address, number, committed) {
+                self.held_bodies.note_copy(address, number, &frame, true);
+            }
+        }
         through
     }
 
-    /// [`Self::held_through`], first buffering the held frames the frame
-    /// GLOBAL committed above them authenticates when the run stops at one
-    /// of them below `through` ([`Self::buffer_held_below_committed`]).
-    fn held_through_committed(&mut self, address: &[u8], cursor: u64, through: u64) -> u64 {
+    /// [`Self::held_through`], first buffering the held frames the frames
+    /// GLOBAL committed above them authenticate
+    /// ([`Self::buffer_held_below_committed`]), also where another copy is
+    /// buffered: a voter declines the header over that one, which is dropped
+    /// so the frame named is asked for
+    /// ([`Self::drop_unnamed_below_committed`]).
+    fn held_through_committed(&mut self, address: &[u8], cursor: u64) -> u64 {
         let committed = self.committed_once();
-        let held = self.held_through(address, cursor, &committed);
-        if through > held && self.buffer_held_below_committed(address, held + 1, &committed) > 0 {
-            self.held_through(address, cursor, &committed)
-        } else {
-            held
+        let taken = self.buffer_held_below_committed(address, cursor.saturating_add(1), &committed);
+        self.drop_unnamed_below_committed(address, cursor, &committed);
+        let through = self.held_through(address, cursor, &committed);
+        if taken > 0 {
+            let cursor_id = self.cursor_identity(address, cursor);
+            self.classify_held_links(address, cursor, cursor_id);
         }
+        through
     }
 
     /// Publish what this ingest holds of `address` ([`HeldBodies`]).
@@ -1839,11 +1926,14 @@ impl ArchiveAppShardIngest {
         };
         let through = self.held_through(address, cursor, &self.committed_once());
         self.held_bodies.publish(address, cursor, through);
+        let cursor_id = self.cursor_identity(address, cursor);
+        self.held_bodies.set_cursor_id(address, cursor_id);
+        self.classify_held_links(address, cursor, cursor_id);
     }
 
     /// Serve the frame held without a certificate at `address`'s committed
     /// tip when it is the frame GLOBAL committed there
-    /// ([`crate::app_handoff::committed_frame_digest_looked_through`]): a
+    /// ([`crate::app_handoff::committed_or_sealed_digest_in`]): a
     /// sealed session's last frame, which the seal's certificate made final.
     /// No certified frame of its session follows it, so it was never
     /// admitted, no archive served it, and every successor replaying to the
@@ -1877,9 +1967,9 @@ impl ArchiveAppShardIngest {
         if served.is_some_and(at_tip) {
             return;
         }
-        let Some(Ok(Some(digest))) = committed.read(|view| {
-            crate::app_handoff::committed_frame_digest_looked_through_in(view, address, tip)
-        }) else {
+        let Some(Ok(Some(digest))) = committed
+            .read(|view| crate::app_handoff::committed_or_sealed_digest_in(view, address, tip))
+        else {
             return;
         };
         let Some(frame) = held.get(&(tip, digest)) else {
@@ -2622,14 +2712,23 @@ impl ArchiveAppShardIngest {
                      discarded frame's requests and lacks the sequenced one's (at most one line per \
                      shard in 10 minutes; attempts counts the frames)");
             }
+        } else if discarded.is_none() {
+            info!(filter = %hex::encode(address), frame = number,
+                "archive serves the frame GLOBAL sequenced where it held no copy of the one it executed; an \
+                 earlier line of this shard and frame says whether to report its application state");
         } else {
             info!(filter = %hex::encode(address), frame = number,
                 "archive replaced its copy of a shard frame that GLOBAL discarded by the one \
                  GLOBAL sequenced there; both carried the same requests, so its application \
                  state is right");
         }
-        // The frame below may be a discarded one too.
         if let Some(header) = frame.header.as_ref() {
+            if self.last_materialized.get(address) == Some(&number) {
+                if let Some(identity) = frame_identity(header) {
+                    self.cursor_sequenced(address, number, identity);
+                }
+            }
+            // The frame below may be a discarded one too.
             self.owe_below(address, header);
         }
     }
@@ -2668,9 +2767,7 @@ impl ArchiveAppShardIngest {
         }
         let below = header.frame_number.saturating_sub(1);
         if self.opens_session_after(address, below)? {
-            return crate::app_handoff::committed_frame_digest_looked_through_in(
-                &view, address, below,
-            );
+            return crate::app_handoff::committed_or_sealed_digest_in(&view, address, below);
         }
         Ok(<[u8; 32]>::try_from(header.parent_selector.as_slice()).ok())
     }
@@ -2731,15 +2828,20 @@ impl ArchiveAppShardIngest {
             None if owed.is_none() => return,
             _ => {}
         }
-        if owed.is_some() {
-            self.forget_owed_body(address, number);
-        }
-        if self.owe_body(address, number, identity, OwedOrigin::Replaced) {
+        if self.owe_sequenced(address, number, identity) {
             info!(filter = %hex::encode(address), frame = number, sequenced = %hex::encode(&identity[..4]),
                 "archive stores another copy of a shard frame than the one GLOBAL sequenced there (its \
                  session ended below it): it asks the shard's members and archives for the sequenced one, \
                  which nodes replaying the shard need");
         }
+    }
+
+    /// Owe the body of frame `number` of `address` under `identity` as
+    /// [`OwedOrigin::Replaced`], in place of whatever was owed there: once
+    /// stored, the frame below it is checked too ([`Self::note_replaced`]).
+    fn owe_sequenced(&mut self, address: &[u8], number: u64, identity: [u8; 32]) -> bool {
+        self.forget_owed_body(address, number);
+        self.owe_body(address, number, identity, OwedOrigin::Replaced)
     }
 
     /// Owe the sequenced frames where this archive stores ones a fence
@@ -2764,6 +2866,7 @@ impl ArchiveAppShardIngest {
         vouched: &HashMap<u64, quil_types::proto::global::FrameHeader>,
         now: Instant,
     ) {
+        let cursor = self.last_materialized.get(address).copied().unwrap_or(0);
         for (&number, header) in vouched {
             if number > prior || header.address != address || header.frame_number != number {
                 continue;
@@ -2771,10 +2874,12 @@ impl ArchiveAppShardIngest {
             if let Some(identity) = frame_identity(header) {
                 if self.last_identity.get(address) != Some(&(number, identity)) {
                     self.owe_replaced(address, number, identity);
+                    if number == cursor {
+                        self.cursor_sequenced(address, number, identity);
+                    }
                 }
             }
         }
-        let cursor = self.last_materialized.get(address).copied().unwrap_or(0);
         if cursor == 0
             || self
                 .replaced_scanned
@@ -2991,13 +3096,10 @@ impl ArchiveAppShardIngest {
             Ok(_) => return Outcome::NotChecked,
             Err(_) => return Outcome::Unreadable,
         }
-        let committed = crate::app_handoff::committed_frame_digest_looked_through(
-            &self.hypergraph,
-            address,
-            number,
-        )
-        .ok()
-        .flatten();
+        let committed =
+            crate::app_handoff::committed_or_sealed_digest(&self.hypergraph, address, number)
+                .ok()
+                .flatten();
         let (selector, origin) = match committed {
             Some(digest) => (digest, OwedOrigin::Committed),
             // Records unreadable now: the next report looks again.
@@ -3183,23 +3285,47 @@ impl ArchiveAppShardIngest {
         vouched: &HashMap<u64, quil_types::proto::global::FrameHeader>,
         global_frame: Option<u64>,
     ) -> quil_types::error::Result<bool> {
-        let (carried, broken) = if vouched.is_empty() {
-            (HashMap::new(), None)
+        if let Some(g) = global_frame {
+            // Read before the walk: a GLOBAL sync installing during it is
+            // seen at the next call, which reads the records again.
+            let installs = self.hypergraph.global_sync_installs();
+            let cleared = self
+                .links
+                .note_sequencing(installs.load(Ordering::Acquire), g);
+            self.held_bodies
+                .note_sequencing(&self.hypergraph, g, cleared);
+        }
+        let CarriedChain {
+            carried,
+            broken,
+            hold,
+        } = if vouched.is_empty() {
+            CarriedChain::default()
         } else {
             let last = self.materialized_height(address)?;
-            self.carried_chain(address, last, vouched, global_frame)?
+            self.carried_chain(address, last, vouched, global_frame)
         };
+        // The named frame the frames below wait for, once they do.
+        let mut named_missing = None;
         let reached = loop {
             let last = self.materialized_height(address)?;
             if last >= through {
                 break true;
             }
+            // A link GLOBAL's records cannot settle yet, or a committed
+            // copy the chain names another frame for: nothing is
+            // materialized until it is settled.
+            if hold.is_some() {
+                break false;
+            }
             let Some(next) = last.checked_add(1) else {
                 break true;
             };
-            // Below a dropped copy no certified header names: which frame
-            // belongs there is known once the carried one arrives.
+            // Below a dropped or missing copy no certified header names:
+            // which frame belongs there is known once the carried one
+            // arrives.
             if broken.is_some_and(|broken| next < broken) && !carried.contains_key(&next) {
+                named_missing = broken;
                 break false;
             }
             // A parent held below the frame GLOBAL committed is taken first.
@@ -3216,7 +3342,9 @@ impl ArchiveAppShardIngest {
                 (Some(frame), Some(&identity))
                     if frame.header.as_ref().and_then(frame_identity) != Some(identity) =>
                 {
-                    self.drop_sibling(address, next, identity);
+                    if !self.drop_sibling(address, next, identity, Some(frame), false) {
+                        break false;
+                    }
                     None
                 }
                 (held, _) => held,
@@ -3278,6 +3406,11 @@ impl ArchiveAppShardIngest {
             if let Some(header) = frame.header.as_ref() {
                 self.check_frame_below(address, header);
             }
+            self.links
+                .cursor_known(address, frame.header.as_ref().and_then(frame_identity));
+            #[cfg(test)]
+            self.materialized_frames
+                .push((next, frame.header.as_ref().and_then(frame_identity)));
             if let Some(m) = self.buffered.get_mut(address) {
                 m.remove(&next);
             }
@@ -3292,6 +3425,20 @@ impl ArchiveAppShardIngest {
                         quil_crypto::poseidon::hash_bytes_to_32(&header.output).ok()
                     });
                     if let Some(selector) = selector {
+                        // A copy of another frame stored at this number is
+                        // not the frame executed here: no longer served.
+                        if let Some(stored) = self
+                            .clock_store
+                            .get_shard_clock_frame_header(address, next)
+                            .ok()
+                            .filter(|header| frame_identity(header) != Some(selector))
+                        {
+                            let _ = self.clock_store.forget_served_shard_frame(
+                                address,
+                                next,
+                                &stored.output,
+                            );
+                        }
                         self.owe_body(address, next, selector, OwedOrigin::Executed);
                     }
                 }
@@ -3358,7 +3505,9 @@ impl ArchiveAppShardIngest {
                     })
                     .count()
             });
-        let missing = !self.body_held(address, next_needed);
+        // Held, the next frame still waits while a frame the carried chain
+        // names above it is missing.
+        let missing = !self.body_held(address, next_needed) || named_missing.is_some();
         let waiting = !reached && through != u64::MAX;
         if missing && (ahead > 0 || waiting) {
             // A frame already held without a certificate needs its certified
@@ -3378,7 +3527,7 @@ impl ArchiveAppShardIngest {
                 (wanted, GAP_RETRY_INTERVAL)
             };
             let waiting_global = global_frame.filter(|_| waiting);
-            let requested = self.request_frames(
+            let mut requested = self.request_frames(
                 address,
                 wanted..=upto,
                 true,
@@ -3386,6 +3535,16 @@ impl ArchiveAppShardIngest {
                 waiting_global,
                 interval,
             );
+            if let Some(named) = named_missing.filter(|&named| named > upto) {
+                requested += self.request_frames(
+                    address,
+                    named..=named,
+                    true,
+                    waiting,
+                    waiting_global,
+                    interval,
+                );
+            }
             if requested > 0 {
                 // Counted into the inclusion summary; a GLOBAL frame waiting on
                 // the gap has a warning of its own.
@@ -3394,12 +3553,14 @@ impl ArchiveAppShardIngest {
             if let Some(waited_secs) = self.gap_lines.due(address, next_needed) {
                 let skipped = self.skipped_asks(address, next_needed..=upto);
                 info!(address = %hex::encode(address), missing_from = next_needed, asked_from = wanted, upto,
+                    named_missing = named_missing.unwrap_or(0),
                     requested, buffered_ahead = ahead, global_frame = global_frame.unwrap_or(0), waited_secs,
                     held_uncertified = skipped.held_uncertified, parked_anchor = skipped.parked_anchor,
                     parked_execution = skipped.parked_execution,
                     "archive app-shard frame gap awaiting recovery: materialization lacks the shard's next \
-                     frame while frames above it are buffered or a GLOBAL frame (global_frame, 0: none) \
-                     waits for it; it asks the shard's members and archives (requested 0: asked within the \
+                     frame, or a frame above it the GLOBAL chain names (named_missing, 0: none) that tells \
+                     which frames below it to take, while frames above it are buffered or a GLOBAL frame \
+                     (global_frame, 0: none) waits for it; it asks the shard's members and archives (requested 0: asked within the \
                      retry interval or skipped as counted); held_uncertified frames wait for a certified or \
                      committed frame that links to them; logged once it lasts 30s, then each minute while it \
                      lasts");
@@ -3443,24 +3604,23 @@ impl ArchiveAppShardIngest {
     /// ([`walk_carried_chain`], which GLOBAL voters walk too): archives
     /// materialize the frames GLOBAL carries, whatever copy each holds at a
     /// number. A buffered copy of another identity is dropped and asked for
-    /// again ([`Self::drop_sibling`]). Returns the identities, and the highest
-    /// frame whose dropped copy left the frames below it unnamed.
+    /// again ([`Self::drop_sibling`]). A frame held without a certificate that
+    /// the chain names, or that GLOBAL committed at its number, is taken as
+    /// the copy there ([`Self::take_held_named`]). Returns the identities, and
+    /// the highest frame whose dropped or missing copy left the frames below
+    /// it unnamed.
     ///
     /// Once GLOBAL frames move shards through the headers they executed
-    /// (`follow_executed_tip_frame`), a session's first frame, carried or
-    /// buffered, brings the last frame of the session before it, which no
-    /// header may have brought: the parent it names, the session's genesis, is
-    /// read as the frame GLOBAL closed that session at
-    /// ([`crate::app_handoff::opened_over`]). A number whose copy was dropped
-    /// for another identity then is owed under the one named now. `Err` while
-    /// GLOBAL's records cannot be read, with no copy dropped.
+    /// (`follow_executed_tip_frame`), a number whose copy was dropped for
+    /// another identity is owed under the one named now, unless GLOBAL's
+    /// records cannot yet tell which frame that name stands for.
     fn carried_chain(
         &mut self,
         address: &[u8],
         last: u64,
         vouched: &HashMap<u64, quil_types::proto::global::FrameHeader>,
         global_frame: Option<u64>,
-    ) -> quil_types::error::Result<CarriedChain> {
+    ) -> CarriedChain {
         let headers: ChainHeaders = vouched
             .iter()
             .filter(|(&number, header)| {
@@ -3471,84 +3631,312 @@ impl ArchiveAppShardIngest {
                 (number, (frame_identity(header), parent))
             })
             .collect();
+        let g = global_frame.unwrap_or(0);
         let follows = global_frame.is_some_and(|frame| {
             frame > quil_execution::global_intrinsic::handoff::follow_executed_tip_frame()
         });
-        let copy_at = |number: u64| {
-            let copy = self.buffered.get(address)?.get(&number)?.header.as_ref()?;
-            Some(ChainCopy {
-                identity: frame_identity(copy),
-                parent: <[u8; 32]>::try_from(copy.parent_selector.as_slice()).ok(),
-                buffered: true,
-            })
-        };
-        let mut unread = None;
-        let steps = walk_carried_chain(last, &headers, copy_at, |number, parent| {
-            if !follows {
-                return None;
-            }
-            crate::app_handoff::opened_over(&self.hypergraph, address, number, parent)
-                .unwrap_or_else(|error| {
-                    unread.get_or_insert(error);
-                    None
-                })
-        });
-        if let Some(error) = unread {
-            return Err(error);
-        }
         let mut carried = HashMap::new();
         let mut broken = None;
-        for step in steps {
-            let ChainStep {
-                number,
-                identity,
-                has_header,
-                copy,
-            } = step;
-            carried.insert(number, identity);
-            if follows {
-                let dropped = self.carried.get_mut(address);
-                if let Some(owed) = dropped.and_then(|dropped| dropped.get_mut(&number)) {
-                    *owed = identity;
-                }
+        let mut hold = None;
+        let committed = self.committed_once();
+        self.revisit_cursor_kept(address, g, &committed);
+        let at_last = walk_carried_chain(last, &headers, |number, identity, has_header| {
+            let mut named = identity;
+            let mut copy = self.held_copy(address, number);
+            // Dropped on a final verdict below the cursor's sessions, or
+            // on a provisional one: kept until a verdict names it.
+            let differs = |copy: Option<ChainCopy>, named| {
+                copy.is_none_or(|copy| copy.identity != Some(named))
+            };
+            if differs(copy, named) && self.restore_dropped(address, number, named) {
+                copy = self.held_copy(address, number);
             }
-            if copy.is_none_or(|copy| copy.identity != Some(identity)) {
-                if copy.is_some() {
-                    self.drop_sibling(address, number, identity);
-                }
-                // Dropped now or before: asked for until the carried
-                // frame arrives.
-                if self
-                    .carried
-                    .get(address)
-                    .is_some_and(|carried| carried.contains_key(&number))
-                {
-                    let requested = self.request_frames(
-                        address,
-                        number..=number,
-                        true,
-                        true,
-                        global_frame,
-                        GLOBAL_WAIT_RETRY_INTERVAL,
-                    );
-                    crate::inclusion_summary::note_ask(
-                        crate::inclusion_summary::Ask::Carried,
-                        address,
-                        requested,
-                    );
-                    if !has_header {
-                        broken = broken.max(Some(number));
+            let mut provisional = false;
+            let mut unsettled = false;
+            if !has_header && differs(copy, named) && !self.holds_named(address, number, named) {
+                // The frame above names a parent this archive does not hold
+                // here: a session's first frame names its genesis.
+                let verdict =
+                    Links::verdict(self.classify_link(address, number, named, &committed), g);
+                match verdict {
+                    Verdict::Opener(sealed) => {
+                        self.settle_link(address, number, sealed, verdict, g);
+                        named = sealed;
+                        if differs(copy, named) && self.restore_dropped(address, number, named) {
+                            copy = self.held_copy(address, number);
+                        }
+                    }
+                    Verdict::OpenerFirst => {
+                        return Visit {
+                            copy,
+                            named,
+                            stop: true,
+                        };
+                    }
+                    Verdict::Sibling => self.settle_link(address, number, named, verdict, g),
+                    Verdict::Pending(cause) => {
+                        unsettled = true;
+                        if self.holds_any(address, number, copy.is_some()) {
+                            if self.link_waits(address, number, named, cause, g) {
+                                hold = Some(number);
+                                return Visit {
+                                    copy,
+                                    named,
+                                    stop: true,
+                                };
+                            }
+                            provisional = true;
+                        }
                     }
                 }
             }
+            // The frame GLOBAL committed there, held without a certificate,
+            // is the copy at its number: named otherwise, it is kept and
+            // the shard waits, as a buffered committed copy is, unless the
+            // link above is only provisionally none of a session's.
+            if differs(copy, named) && !self.holds_named(address, number, named) {
+                let sealed = self
+                    .committed_held(address, number, &committed)
+                    .and_then(|frame| frame.header.as_ref().and_then(frame_identity));
+                match sealed {
+                    Some(sealed) if provisional => named = sealed,
+                    Some(sealed) if !self.may_drop(address, number, sealed, named) => {
+                        hold = Some(number);
+                        return Visit {
+                            copy,
+                            named,
+                            stop: true,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            // A copy held there may be the frame GLOBAL committed: none is
+            // dropped or forgotten while the records cannot be read.
+            if differs(copy, named)
+                && !self.holds_named(address, number, named)
+                && self.holds_any(address, number, copy.is_some())
+                && self.records_unread(address, number, named, &committed)
+            {
+                hold = Some(number);
+                return Visit {
+                    copy,
+                    named,
+                    stop: true,
+                };
+            }
+            carried.insert(number, named);
+            if follows && !unsettled {
+                let owed = self.carried.get_mut(address);
+                if let Some(owed) = owed.and_then(|owed| owed.get_mut(&number)) {
+                    *owed = named;
+                }
+            }
+            if differs(copy, named) {
+                // A stored copy is read back whole: kept once dropped.
+                let stored = copy.filter(|copy| !copy.buffered).and_then(|_| {
+                    self.clock_store
+                        .get_shard_clock_frame(address, number, false)
+                        .ok()
+                });
+                if copy.is_some() && !self.drop_sibling(address, number, named, stored, provisional)
+                {
+                    hold = Some(number);
+                    return Visit {
+                        copy,
+                        named,
+                        stop: true,
+                    };
+                }
+                if self.take_held_named(address, number, named) {
+                    copy = self.held_copy(address, number);
+                } else {
+                    if copy.is_none()
+                        && (self.body_held(address, number)
+                            || self.stored_run_end(address, number).is_some())
+                    {
+                        // Its stored copy cannot be read: asked for again.
+                        self.forget_stored(address, number);
+                    }
+                    if !provisional {
+                        // Another frame held there would keep the named one
+                        // from being asked for ([`Self::request_frames`]).
+                        self.forget_held(address, number);
+                    }
+                    // Dropped now or before: asked for until the carried
+                    // frame arrives.
+                    if self
+                        .carried
+                        .get(address)
+                        .is_some_and(|carried| carried.contains_key(&number))
+                    {
+                        let requested = self.request_frames(
+                            address,
+                            number..=number,
+                            true,
+                            true,
+                            global_frame,
+                            GLOBAL_WAIT_RETRY_INTERVAL,
+                        );
+                        crate::inclusion_summary::note_ask(
+                            crate::inclusion_summary::Ask::Carried,
+                            address,
+                            requested,
+                        );
+                    }
+                }
+            }
+            // A named frame not held names no parent: which frames below it
+            // GLOBAL carries is known once it arrives, so they wait, and it
+            // is asked for here or by the gap fetch.
+            let parent = copy
+                .filter(|copy| copy.identity == Some(named))
+                .and_then(|copy| copy.parent);
+            if !has_header && parent.is_none() {
+                broken = broken.max(Some(number));
+            }
+            Visit {
+                copy,
+                named,
+                stop: false,
+            }
+        });
+        if hold.is_none() {
+            if let Some(named) = at_last {
+                if self.check_cursor_pair(address, last, named, g, &committed) {
+                    hold = Some(last);
+                }
+            }
         }
-        Ok((carried, broken))
+        self.links.summarize();
+        CarriedChain {
+            carried,
+            broken,
+            hold,
+        }
+    }
+
+    /// Whether the frame of identity `named` is held without a certificate at
+    /// `number` of `address`.
+    fn holds_named(&self, address: &[u8], number: u64, named: [u8; 32]) -> bool {
+        self.held
+            .get(address)
+            .is_some_and(|held| held.contains_key(&(number, named)))
+    }
+
+    /// Buffer the frame of `address` held without a certificate at `number`
+    /// under the identity `named`, which the chain GLOBAL carries names
+    /// there: that authenticates it as a certified child would. Left held,
+    /// every ask skipped it as held, and the frames above it waited for good.
+    fn take_held_named(&mut self, address: &[u8], number: u64, named: [u8; 32]) -> bool {
+        let Some(frame) = self
+            .held
+            .get_mut(address)
+            .and_then(|held| held.remove(&(number, named)))
+        else {
+            return false;
+        };
+        if let Some(carried) = self
+            .carried
+            .get_mut(address)
+            .and_then(|carried| carried.get_mut(&number))
+        {
+            *carried = named;
+        }
+        self.buffer_authenticated(address, vec![(number, frame)]);
+        info!(address = %hex::encode(address), frame = number, identity = %hex::encode(&named[..4]),
+            "archive takes a shard frame held without a certificate of its own: the chain GLOBAL carries \
+             names it there, or GLOBAL committed it (a sealed session's last frame)");
+        true
+    }
+
+    /// Forget the frames held without a certificate at `number` of `address`,
+    /// none of them the one the chain GLOBAL carries names there.
+    fn forget_held(&mut self, address: &[u8], number: u64) {
+        if let Some(held) = self.held.get_mut(address) {
+            held.retain(|&(at, _), _| at != number);
+        }
+    }
+
+    /// The copy of frame `number` of `address` this archive would apply
+    /// there: the one in the buffer, else the one stored above the cursor
+    /// (evicted by the buffer bound, [`Self::stored`] and
+    /// [`Self::stored_runs`]), read by its stored header. A stored copy
+    /// names its parent as a buffered one does: a walk stopped there left
+    /// the frames below unchecked against the chain GLOBAL carries.
+    fn held_copy(&self, address: &[u8], number: u64) -> Option<ChainCopy> {
+        let chain_copy = |header: &quil_types::proto::global::FrameHeader, buffered| ChainCopy {
+            identity: frame_identity(header),
+            parent: <[u8; 32]>::try_from(header.parent_selector.as_slice()).ok(),
+            buffered,
+        };
+        if let Some(header) = self
+            .buffered
+            .get(address)
+            .and_then(|m| m.get(&number))
+            .and_then(|frame| frame.header.as_ref())
+        {
+            return Some(chain_copy(header, true));
+        }
+        let stored = self
+            .stored
+            .get(address)
+            .is_some_and(|stored| stored.contains_key(&number))
+            || self.stored_run_end(address, number).is_some();
+        if !stored {
+            return None;
+        }
+        self.clock_store
+            .get_shard_clock_frame_header(address, number)
+            .ok()
+            .map(|header| chain_copy(&header, false))
+    }
+
+    /// Whether any copy of frame `number` of `address` is held: buffered
+    /// (`buffered`), stored, or held without a certificate. A stored copy's
+    /// identity is not remembered, only its body's digest.
+    fn holds_any(&self, address: &[u8], number: u64, buffered: bool) -> bool {
+        buffered
+            || self.body_held(address, number)
+            || self.stored_run_end(address, number).is_some()
+            || self.is_held(address, number)
     }
 
     /// Drop the held copy of frame `number` of `address`, another frame than
     /// the one with `identity` that GLOBAL sequences there, and refuse such
     /// copies until the cursor passes it ([`Self::refuses_sibling`]).
-    fn drop_sibling(&mut self, address: &[u8], number: u64, identity: [u8; 32]) {
+    ///
+    /// The copy, buffered or read back as `frame`, is kept in memory
+    /// ([`Links::keep_dropped`]); `pinned`: on a provisional verdict, kept
+    /// until a final one. Returns false, dropping nothing, for a copy
+    /// GLOBAL committed at that number ([`Self::may_drop`]).
+    fn drop_sibling(
+        &mut self,
+        address: &[u8],
+        number: u64,
+        identity: [u8; 32],
+        frame: Option<AppShardFrame>,
+        pinned: bool,
+    ) -> bool {
+        let frame = frame.or_else(|| {
+            self.buffered
+                .get(address)
+                .and_then(|m| m.get(&number))
+                .cloned()
+        });
+        let copy = frame
+            .as_ref()
+            .and_then(|frame| frame.header.as_ref())
+            .and_then(frame_identity);
+        if let Some(copy) = copy {
+            if !self.may_drop(address, number, copy, identity) {
+                return false;
+            }
+        }
+        if let (Some(copy), Some(frame)) = (copy, frame) {
+            self.links
+                .keep_dropped(address, number, copy, frame, pinned);
+        }
         if let Some(buffered) = self.buffered.get_mut(address) {
             buffered.remove(&number);
         }
@@ -3561,6 +3949,7 @@ impl ArchiveAppShardIngest {
         warn!(address = %hex::encode(address), frame = number, carried = %hex::encode(identity),
             "archive holds another frame of a shard than the one the GLOBAL chain carries at that number; it \
              drops its copy and asks for the carried frame");
+        true
     }
 
     /// Whether `frame` is another frame than the one GLOBAL sequences at its
@@ -3643,7 +4032,7 @@ impl ArchiveAppShardIngest {
         empty: bool,
     ) -> quil_types::error::Result<bool> {
         let last = self.materialized_height(address)?;
-        let held = self.held_through_committed(address, last, through);
+        let held = self.held_through_committed(address, last);
         self.held_bodies.publish(address, last, held);
         if through <= held || (empty && through == held + 1) {
             if let Some((waited_secs, from)) = self.held_back_lines.end(address) {
@@ -3730,7 +4119,7 @@ impl ArchiveAppShardIngest {
         empty: bool,
     ) -> quil_types::error::Result<usize> {
         let last = self.materialized_height(address)?;
-        let held = self.held_through_committed(address, last, through);
+        let held = self.held_through_committed(address, last);
         self.held_bodies.publish(address, last, held);
         if through <= held || (empty && through == held + 1) {
             return Ok(0);
@@ -3893,22 +4282,21 @@ impl ArchiveAppShardIngest {
         let held = self.held.get(address)?;
         held.range((number, [0; 32])..=(number, [0xff; 32]))
             .next()?;
+        // The head's lookup finds the frames of its own sessions; a frame
+        // sealed below a later session's base, the session based there.
         let digest = committed
-            .read(|view| {
-                crate::app_handoff::committed_frame_digest_looked_through_in(view, address, number)
-            })?
+            .read(|view| crate::app_handoff::committed_or_sealed_digest_in(view, address, number))?
             .ok()
             .flatten()?;
         held.get(&(number, digest)).cloned()
     }
 
-    /// Buffer the frames of `address` held without a certificate that the
-    /// frame GLOBAL committed above them links down to
-    /// ([`Self::committed_held`]), when frame `next` is one of them; returns
-    /// how many. Committed state authenticates that frame as a certified
-    /// child would, and so each held parent it links down to. A sealed
-    /// session's last frame often has no certificate of its own, nor its
-    /// parent, final only through it. No certified frame follows them, so
+    /// Buffer the frames of `address` held without a certificate, from `next`
+    /// up, that a frame GLOBAL committed above them links down to
+    /// ([`Self::committed_held`]); returns how many. Committed state
+    /// authenticates that frame as a certified child would, and so each held
+    /// parent it links down to. A sealed session's last frame often has no
+    /// certificate of its own, nor its parent, final only through it. No certified frame follows them, so
     /// the parent stayed held, every ask skipped it as held, and every
     /// header above it was held back after archives restarted across the
     /// seal (devnet, 2026-11-22).
@@ -3918,16 +4306,14 @@ impl ArchiveAppShardIngest {
         next: u64,
         committed: &CommittedOnce,
     ) -> usize {
-        if !self.is_held(address, next) {
-            return 0;
-        }
-        let numbers: Vec<u64> = self
+        let mut numbers: Vec<u64> = self
             .held
             .get(address)
             .map(|held| held.keys().map(|&(number, _)| number).collect())
             .unwrap_or_default();
-        let mut numbers: Vec<u64> = numbers.into_iter().filter(|&n| n > next).collect();
         numbers.dedup();
+        numbers.retain(|&number| number > next && self.is_held(address, number - 1));
+        let mut taken = 0;
         for number in numbers.into_iter().rev() {
             let Some(frame) = self.committed_held(address, number, committed) else {
                 continue;
@@ -3950,9 +4336,9 @@ impl ArchiveAppShardIngest {
                 "archive takes frames held without a certificate of their own below the frame GLOBAL \
                  committed (a sealed session's last frame), which links down to them; headers above \
                  them can be proposed again");
-            return frames;
+            taken += frames;
         }
-        0
+        taken
     }
 
     /// Whether a frame `number` of `address` is held without a certificate.
@@ -4548,9 +4934,6 @@ fn body_digest(frame: &AppShardFrame) -> [u8; 32] {
 #[derive(Clone)]
 pub struct HeldBodies {
     inner: Arc<std::sync::Mutex<HeldBodiesInner>>,
-    /// GLOBAL state, whose records name the frame a session opened over
-    /// ([`Self::mismatch`]).
-    global: Arc<quil_hypergraph::HypergraphCrdt>,
 }
 
 #[derive(Default)]
@@ -4565,6 +4948,22 @@ struct HeldBodiesInner {
     /// Per shard, the copies held above the cursor by frame
     /// ([`HeldBodies::note_copy`]).
     copies: HashMap<Vec<u8>, BTreeMap<u64, HeldCopy>>,
+    /// Per shard, links across session boundaries sequenced ingest
+    /// classified, by the frame below and the parent named there
+    /// ([`session_links`]).
+    links: HashMap<Vec<u8>, ShardPublished>,
+    /// The identity of each shard's cursor frame, once read.
+    cursor_ids: HashMap<Vec<u8>, [u8; 32]>,
+    /// GLOBAL state: a published opener verdict counts only while its
+    /// sync-install count is the one the verdict was read under
+    /// ([`Published::sibling_for_vote`]), and its records settle a header's
+    /// own link no held copy names ([`HeldBodies::mismatch`]).
+    global: Option<Arc<quil_hypergraph::HypergraphCrdt>>,
+    /// The GLOBAL frame sequencing last ran for.
+    sequenced: u64,
+    /// What a voter's view capture answers, for tests of an unreadable view.
+    #[cfg(test)]
+    view_error: Option<ViewError>,
 }
 
 /// The identity of a copy held above a shard's cursor ([`HeldBodies`]), the
@@ -4590,45 +4989,85 @@ struct HeldRun {
 }
 
 impl HeldBodies {
+    /// Records nothing yet, over GLOBAL state `global`.
     fn over(global: Arc<quil_hypergraph::HypergraphCrdt>) -> Self {
-        Self {
+        let held = Self {
             inner: Default::default(),
-            global,
-        }
+        };
+        held.lock().global = Some(global);
+        held
     }
 
-    /// [`other_copy_in`] for `need`, with parents read as sequenced ingest
-    /// reads them: a session's first frame names the session's genesis, which
-    /// stands for the frame GLOBAL closed the session before it at
-    /// ([`ArchiveAppShardIngest::carried_chain`]). Only once this archive has
-    /// executed the frame from which ingest does so; unreadable records leave
-    /// the mismatch, and the header is checked again later.
+    /// [`other_copy_in`] for `need`. Sequenced ingest classifies the links
+    /// held copies name; the one `need`'s own header names above the cursor,
+    /// whose frame may be empty and its body held by nobody, is read here
+    /// when that alone is missing, as ingest reads it once GLOBAL carries the
+    /// header. Only an opening it finds counts, for this answer alone;
+    /// otherwise the header is checked again later.
     ///
-    /// GLOBAL's records are read only for a chain that fails without them, and
-    /// over a copy of what is held, so no other user of the record waits.
+    /// Where the chain names another frame than the one at the cursor, the
+    /// records say now whether sequenced ingest would go on
+    /// ([`session_links::vote_at_cursor`]). What ingest last published there
+    /// may be older than the fence that discarded the stored frame, and
+    /// nothing published it again while the header was declined.
+    ///
+    /// The records are read without the lock, and only for a copy held below
+    /// the header, so no other user of the record waits.
     fn mismatch(&self, need: &ShardBodyNeed) -> Option<HeldMismatch> {
-        let found = {
+        let below = need.frame_number.checked_sub(1);
+        let (mut found, own, global) = {
             let inner = self.lock();
             let run = inner.runs.get(&need.address)?;
-            other_copy_in(run, inner.copies.get(&need.address), need, |_, _| None)?
+            let copies = inner.copies.get(&need.address);
+            let links = inner.vote_links(need);
+            let found = other_copy_in(run, copies, &links, need)?;
+            let own = below.zip(need.parent).filter(|&(below, parent)| {
+                found == Mismatch::Held(HeldMismatch::Unknown(below))
+                    && copies.is_some_and(|copies| copies.contains_key(&below))
+                    && links.unpublished(below, parent)
+            });
+            (found, own, inner.global.clone())
         };
-        let executed = self
-            .global
-            .read_frame_cursor(&quil_store::encoding::global_materialized_cursor_key());
-        let follow = quil_execution::global_intrinsic::handoff::follow_executed_tip_frame();
-        if !executed.is_ok_and(|executed| executed >= follow) {
-            return Some(found);
+        if let (Some((below, parent)), Some(global)) = (own, global.as_ref()) {
+            if let Some(link) = session_links::opening(global, &need.address, below, parent) {
+                let inner = self.lock();
+                let run = inner.runs.get(&need.address)?;
+                let mut links = inner.vote_links(need);
+                links.own = Some(((below, parent), link));
+                found = other_copy_in(run, inner.copies.get(&need.address), &links, need)?;
+            }
         }
-        let (run, copies) = {
-            let inner = self.lock();
-            let run = *inner.runs.get(&need.address)?;
-            (run, inner.copies.get(&need.address).cloned())
+        let (cursor, stored, named) = match found {
+            Mismatch::Held(held) => return Some(held),
+            Mismatch::Cursor {
+                cursor,
+                stored,
+                named,
+            } => (cursor, stored, named),
         };
-        other_copy_in(&run, copies.as_ref(), need, |number, parent| {
-            crate::app_handoff::opened_over(&self.global, &need.address, number, parent)
-                .ok()
-                .flatten()
-        })
+        let above = cursor + 1;
+        let Some(global) = global else {
+            return Some(HeldMismatch::Unknown(above));
+        };
+        let committed = CommittedOnce::over(global);
+        #[cfg(test)]
+        let committed = CommittedOnce {
+            forced: self.lock().view_error.clone(),
+            ..committed
+        };
+        let sequenced = self.lock().sequenced;
+        match session_links::vote_at_cursor(
+            &committed,
+            &need.address,
+            cursor,
+            stored,
+            named,
+            sequenced,
+        ) {
+            Some(true) => None,
+            Some(false) => Some(HeldMismatch::Other(above)),
+            None => Some(HeldMismatch::Unknown(above)),
+        }
     }
 
     /// The record, also after a holder panicked.
@@ -4726,7 +5165,7 @@ impl HeldBodies {
 
     /// Remember the identity of `frame`, held at `number` of `address` above
     /// the cursor; `committed`: held as the frame GLOBAL committed there,
-    /// which sequenced ingest takes without checking its identity
+    /// which sequenced ingest takes as the copy at its number
     /// ([`ArchiveAppShardIngest::committed_held`]); otherwise it is buffered
     /// ([`Self::unbuffer_copy`]). Past [`MAX_HELD_COPIES_PER_SHARD`] copies
     /// outside the buffer the lowest of them is forgotten.
@@ -4749,6 +5188,26 @@ impl HeldBodies {
                 parent: <[u8; 32]>::try_from(header.parent_selector.as_slice()).ok(),
                 committed,
                 buffered: !committed,
+            },
+        );
+        bound_copies(copies);
+    }
+
+    /// Remember `copy` as the one held at `number` of `address`, in place of
+    /// a frame no longer held there.
+    fn renote_copy(&self, address: &[u8], number: u64, copy: ChainCopy) {
+        let Some(identity) = copy.identity else {
+            return;
+        };
+        let mut inner = self.lock();
+        let copies = inner.copies.entry(address.to_vec()).or_default();
+        copies.insert(
+            number,
+            HeldCopy {
+                identity,
+                parent: copy.parent,
+                committed: false,
+                buffered: copy.buffered,
             },
         );
         bound_copies(copies);
@@ -4808,6 +5267,12 @@ impl HeldBodies {
                 inner.copies.remove(address);
             }
         }
+        if let Some(links) = inner.links.get_mut(address) {
+            *links = links.split_off(&(cursor, [0; 32]));
+            if links.is_empty() {
+                inner.links.remove(address);
+            }
+        }
         match inner.runs.get_mut(address) {
             Some(run) => {
                 run.cursor = cursor;
@@ -4826,6 +5291,87 @@ impl HeldBodies {
         }
     }
 
+    /// The link at frame `number` of `address` named `parent`, as last
+    /// classified.
+    fn link(&self, address: &[u8], number: u64, parent: [u8; 32]) -> Option<Published> {
+        self.lock()
+            .links
+            .get(address)
+            .and_then(|links| links.get(&(number, parent)))
+            .copied()
+    }
+
+    fn publish_link(&self, address: &[u8], number: u64, parent: [u8; 32], link: Published) {
+        self.lock()
+            .links
+            .entry(address.to_vec())
+            .or_default()
+            .insert((number, parent), link);
+    }
+
+    /// Sequencing runs for GLOBAL frame `sequenced` over GLOBAL state
+    /// `global`; `cleared`: records were read again, so opener verdicts read
+    /// before are no longer used.
+    fn note_sequencing(
+        &self,
+        global: &Arc<quil_hypergraph::HypergraphCrdt>,
+        sequenced: u64,
+        cleared: bool,
+    ) {
+        let mut inner = self.lock();
+        inner.global = Some(global.clone());
+        inner.sequenced = sequenced;
+        if cleared {
+            for links in inner.links.values_mut() {
+                links.retain(|_, published| {
+                    !matches!(published.link, Link::Opener(_) | Link::OpenerFirst)
+                });
+            }
+        }
+    }
+
+    /// Where a copy held above `address`'s `cursor` names another parent
+    /// than the copy below it, or than the cursor frame `cursor_id`: the
+    /// frame below and the parent named.
+    fn breaks(
+        &self,
+        address: &[u8],
+        cursor: u64,
+        cursor_id: Option<[u8; 32]>,
+    ) -> Vec<(u64, [u8; 32])> {
+        let inner = self.lock();
+        let Some(copies) = inner.copies.get(address) else {
+            return Vec::new();
+        };
+        copies
+            .iter()
+            .filter_map(|(&number, copy)| {
+                let below = number
+                    .checked_sub(1)
+                    .filter(|&below| below >= cursor && below > 0)?;
+                let parent = copy.parent?;
+                let held = if below == cursor {
+                    cursor_id
+                } else {
+                    copies.get(&below).map(|copy| copy.identity)
+                }?;
+                (held != parent).then_some((below, parent))
+            })
+            .collect()
+    }
+
+    fn set_cursor_id(&self, address: &[u8], identity: Option<[u8; 32]>) {
+        let mut inner = self.lock();
+        match identity {
+            Some(identity) => {
+                inner.cursor_ids.insert(address.to_vec(), identity);
+            }
+            None => {
+                inner.cursor_ids.remove(address);
+            }
+        }
+    }
+
     fn take_wanted(&self) -> HashMap<Vec<u8>, (u64, bool)> {
         std::mem::take(&mut self.lock().wanted)
     }
@@ -4836,6 +5382,8 @@ impl HeldBodies {
         inner.wanted.clear();
         inner.beyond_bound.clear();
         inner.copies.clear();
+        inner.links.clear();
+        inner.cursor_ids.clear();
     }
 }
 
@@ -4850,43 +5398,196 @@ pub enum HeldMismatch {
     Unknown(u64),
 }
 
+/// What [`other_copy_in`] finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mismatch {
+    /// Above the cursor.
+    Held(HeldMismatch),
+    /// The chain names `named` at the cursor, where this archive
+    /// materialized `stored`, and no published link says that `stored` is
+    /// the frame below a session's first.
+    Cursor {
+        cursor: u64,
+        stored: [u8; 32],
+        named: [u8; 32],
+    },
+}
+
 /// [`HeldBodies::other_copy`] over one shard's run and remembered copies,
 /// at the frames sequenced ingest checks ([`walk_carried_chain`]). A copy
 /// of another identity there is a mismatch, as is a held copy whose
-/// identity is no longer remembered; the frame GLOBAL committed is taken
-/// unchecked, as sequenced ingest takes it.
+/// identity is no longer remembered above every copy outside the buffer;
+/// the frame GLOBAL committed is the copy at its number and names its
+/// parent, as for sequenced ingest, also below a link not classified yet.
+///
+/// Where a copy below a frame without a carried header is another frame
+/// than the parent named, the link there is read as sequenced ingest last
+/// classified it ([`session_links`]): a session's first frame names its
+/// genesis, and the frame its predecessor sealed is the one held below. A
+/// link not classified, or not final, is no vote: sequenced ingest would
+/// wait there.
 fn other_copy_in(
     run: &HeldRun,
     copies: Option<&BTreeMap<u64, HeldCopy>>,
+    links: &VoteLinks<'_>,
     need: &ShardBodyNeed,
-    opened_over: impl FnMut(u64, &[u8; 32]) -> Option<Option<[u8; 32]>>,
-) -> Option<HeldMismatch> {
+) -> Option<Mismatch> {
     let headers = BTreeMap::from([(need.frame_number, (need.selector, need.parent))]);
-    let held = |number: u64| {
-        copies
-            .filter(|_| number <= run.through)
-            .and_then(|copies| copies.get(&number))
+    let mut mismatch = None;
+    // Past a copy outside the buffer, a copy no longer remembered ends the
+    // check rather than declining: the bound forgets the lowest such copies
+    // first, and a shard held that far above the cursor (after GLOBAL
+    // paused, say) would be declined until GLOBAL carried it, which no
+    // longer happens once its voters decline.
+    let mut past_unbuffered = false;
+    let at_cursor = walk_carried_chain(run.cursor, &headers, |number, named, has_header| {
+        let pass = Visit {
+            copy: None,
+            named,
+            stop: false,
+        };
+        if number > run.through {
+            return pass;
+        }
+        let Some(copy) = copies.and_then(|copies| copies.get(&number)) else {
+            if !past_unbuffered {
+                mismatch = Some(HeldMismatch::Unknown(number));
+            }
+            return Visit { stop: true, ..pass };
+        };
+        past_unbuffered |= !copy.buffered;
+        let mut named = named;
+        if copy.identity != named {
+            let mut at = |verdict| {
+                mismatch = Some(verdict);
+                Visit { stop: true, ..pass }
+            };
+            if has_header {
+                return at(HeldMismatch::Other(number));
+            }
+            match links.read(number, named) {
+                LinkRead::Opener(d) if d == copy.identity => named = d,
+                LinkRead::OpenerFirst => return Visit { stop: true, ..pass },
+                LinkRead::Opener(_) | LinkRead::Sibling => return at(HeldMismatch::Other(number)),
+                LinkRead::Unsettled if copy.committed => named = copy.identity,
+                LinkRead::Unsettled => return at(HeldMismatch::Unknown(number)),
+            }
+        }
+        Visit {
+            copy: Some(ChainCopy {
+                identity: Some(copy.identity),
+                parent: copy.parent,
+                buffered: copy.buffered,
+            }),
+            named,
+            stop: false,
+        }
+    });
+    if let Some(held) = mismatch {
+        return Some(Mismatch::Held(held));
+    }
+    // The frame the chain names at the cursor is the one this archive
+    // materialized there, or the one its predecessor sealed below a
+    // session's first frame; else the caller asks GLOBAL's records.
+    let (Some(named), Some(stored)) = (at_cursor, links.cursor_id) else {
+        return None;
     };
-    let copy_at = |number: u64| {
-        held(number).map(|copy| ChainCopy {
-            identity: Some(copy.identity),
-            parent: copy.parent,
-            buffered: copy.buffered && !copy.committed,
-        })
-    };
-    walk_carried_chain(run.cursor, &headers, copy_at, opened_over)
-        .into_iter()
-        .filter(|step| step.number <= run.through)
-        .find_map(|step| match held(step.number) {
-            None => Some(HeldMismatch::Unknown(step.number)),
-            Some(copy) if copy.committed || copy.identity == step.identity => None,
-            Some(_) => Some(HeldMismatch::Other(step.number)),
-        })
+    if named == stored || run.cursor == 0 {
+        return None;
+    }
+    match links.read(run.cursor, named) {
+        LinkRead::Opener(d) if d == stored => None,
+        LinkRead::OpenerFirst => None,
+        _ => Some(Mismatch::Cursor {
+            cursor: run.cursor,
+            stored,
+            named,
+        }),
+    }
+}
+
+/// A shard's published link verdicts, by the frame below a link and the
+/// parent named there.
+type ShardPublished = BTreeMap<(u64, [u8; 32]), Published>;
+
+/// What a voter reads of the links sequenced ingest classified for one
+/// shard ([`HeldBodies`]).
+struct VoteLinks<'a> {
+    links: Option<&'a ShardPublished>,
+    cursor_id: Option<[u8; 32]>,
+    installs: u64,
+    sequenced: u64,
+    /// The opening the checked header itself names, read for this check
+    /// ([`HeldBodies::mismatch`]).
+    own: Option<((u64, [u8; 32]), Link)>,
+}
+
+/// A link as a voter reads it ([`VoteLinks::read`]).
+enum LinkRead {
+    /// A session opens above; the frame below is the one named here.
+    Opener([u8; 32]),
+    OpenerFirst,
+    /// No session opens there, finally.
+    Sibling,
+    /// Not classified, not final, acted on provisionally, or read before
+    /// a GLOBAL sync installed records.
+    Unsettled,
+}
+
+impl VoteLinks<'_> {
+    /// Whether sequenced ingest never classified the link.
+    fn unpublished(&self, number: u64, named: [u8; 32]) -> bool {
+        self.links
+            .is_none_or(|links| !links.contains_key(&(number, named)))
+    }
+
+    fn read(&self, number: u64, named: [u8; 32]) -> LinkRead {
+        match self.own {
+            Some((at, Link::Opener(sealed))) if at == (number, named) => {
+                return LinkRead::Opener(sealed)
+            }
+            Some((at, Link::OpenerFirst)) if at == (number, named) => return LinkRead::OpenerFirst,
+            _ => {}
+        }
+        let Some(published) = self.links.and_then(|links| links.get(&(number, named))) else {
+            // A link sequenced ingest never classified (no held chain names
+            // it): without a handoff policy no session opens anywhere, so
+            // the copy is another frame; with one, the voter cannot tell.
+            return if quil_types::consensus::committee_handoff_policy().is_none() {
+                LinkRead::Sibling
+            } else {
+                LinkRead::Unsettled
+            };
+        };
+        match published.sibling_for_vote(self.installs, self.sequenced) {
+            Some(true) => LinkRead::Sibling,
+            Some(false) => LinkRead::Unsettled,
+            None => match published.link {
+                Link::Opener(d) => LinkRead::Opener(d),
+                Link::OpenerFirst => LinkRead::OpenerFirst,
+                _ => LinkRead::Unsettled,
+            },
+        }
+    }
+}
+
+impl HeldBodiesInner {
+    fn vote_links(&self, need: &ShardBodyNeed) -> VoteLinks<'_> {
+        VoteLinks {
+            links: self.links.get(&need.address),
+            cursor_id: self.cursor_ids.get(&need.address).copied(),
+            installs: self.global.as_ref().map_or(0, |global| {
+                global.global_sync_installs().load(Ordering::Acquire)
+            }),
+            sequenced: self.sequenced,
+            own: None,
+        }
+    }
 }
 
 /// Within [`MAX_HELD_COPIES_PER_SHARD`] copies outside the buffer, forget
-/// the lowest of them; buffered copies are all kept, as sequenced ingest
-/// checks the chain down the buffer ([`walk_carried_chain`]).
+/// the lowest of them; buffered copies are all kept. A voter's check ends
+/// at a forgotten copy below one outside the buffer ([`other_copy_in`]).
 fn bound_copies(copies: &mut BTreeMap<u64, HeldCopy>) {
     let mut unbuffered = copies.values().filter(|copy| !copy.buffered).count();
     while unbuffered > MAX_HELD_COPIES_PER_SHARD {
@@ -4907,14 +5608,9 @@ fn bound_copies(copies: &mut BTreeMap<u64, HeldCopy>) {
 /// its own frame and for its parent.
 type ChainHeaders = BTreeMap<u64, (Option<[u8; 32]>, Option<[u8; 32]>)>;
 
-/// What a walk found ([`ArchiveAppShardIngest::carried_chain`]): the identity
-/// of each frame, and the highest frame whose dropped copy left the frames
-/// below it unnamed.
-type CarriedChain = (HashMap<u64, [u8; 32]>, Option<u64>);
-
 /// A copy of a shard frame held where a walk down a carried chain looks
 /// ([`walk_carried_chain`]): its identity, its parent's, and whether it is
-/// buffered.
+/// buffered (else stored, or remembered by a voter).
 #[derive(Clone, Copy, Debug)]
 struct ChainCopy {
     identity: Option<[u8; 32]>,
@@ -4922,29 +5618,14 @@ struct ChainCopy {
     buffered: bool,
 }
 
-/// A frame a walk down a carried chain reached ([`walk_carried_chain`]): the
-/// identity named there, whether a header is at it, and the copy held there.
-#[derive(Clone, Copy, Debug)]
-struct ChainStep {
-    number: u64,
-    identity: [u8; 32],
-    has_header: bool,
-    copy: Option<ChainCopy>,
-}
-
 /// Walk, top down, the frames of a shard above `last` that sequenced ingest
 /// checks for the carried `headers` (by frame number: the identity and the
 /// parent each names): each header names its own frame and its parent, and
-/// a buffered copy of the frame named, which `copy_at` gives, names its parent
-/// in turn. Below a frame that neither a header nor a buffered copy of the
-/// frame named names a parent for, the walk resumes at the next header below.
-///
-/// `opened_over` tells what a parent stands for when the frame naming it opens
-/// a session ([`crate::app_handoff::opened_over`]); `None` leaves the parent as
-/// named. It is asked at most once for each frame reached, and not where the
-/// copy below is the parent named, where a header is below, or at `last` + 1.
-/// A parent that names no copy held ends the chain, so in practice it is asked
-/// once for each session opening the walk passes and once where a chain ends.
+/// a held copy of the frame named names its parent in turn. `visit` is
+/// called at each frame named, with the identity named there and whether a
+/// header is at it, and returns the copy held there, if any. Below a frame
+/// that neither a header nor a held copy of the frame named names a
+/// parent for, the walk resumes at the next header below.
 ///
 /// One walk for both sides: sequenced ingest drops a copy it reaches of
 /// another identity and waits for the named one
@@ -4953,13 +5634,17 @@ struct ChainStep {
 /// copy it reaches. Walked down remembered copies instead, a voter whose
 /// remembered copies had gaps over buffered ones voted for a header whose
 /// execution waited.
+///
+/// `visit` may name another identity for the frame than the one passed
+/// (the frame a session's predecessor sealed, below the session's first
+/// frame), whose held copy then names the parent, and may stop the
+/// walk. Returns the identity named at `last`, when the walk reached it
+/// down a named chain.
 fn walk_carried_chain(
     last: u64,
     headers: &ChainHeaders,
-    copy_at: impl Fn(u64) -> Option<ChainCopy>,
-    mut opened_over: impl FnMut(u64, &[u8; 32]) -> Option<Option<[u8; 32]>>,
-) -> Vec<ChainStep> {
-    let mut steps = Vec::new();
+    mut visit: impl FnMut(u64, [u8; 32], bool) -> Visit,
+) -> Option<[u8; 32]> {
     let mut named = None;
     let mut number = headers.keys().next_back().copied().unwrap_or(0);
     while number > last {
@@ -4972,29 +5657,39 @@ fn walk_carried_chain(
             number = headers.range(..number).next_back().map_or(0, |(&n, _)| n);
             continue;
         };
-        let copy = copy_at(number);
-        steps.push(ChainStep {
-            number,
-            identity,
-            has_header: header.is_some(),
-            copy,
-        });
+        let step = visit(number, identity, header.is_some());
+        if step.stop {
+            return None;
+        }
         named = match header {
             Some(&(_, parent)) => parent,
-            None => copy
-                .filter(|copy| copy.buffered && copy.identity == Some(identity))
+            None => step
+                .copy
+                .filter(|copy| copy.identity == Some(step.named))
                 .and_then(|copy| copy.parent),
         };
-        let below = number - 1;
-        if let Some(parent) = named {
-            let linked = || copy_at(below).is_some_and(|copy| copy.identity == Some(parent));
-            if below > last && !headers.contains_key(&below) && !linked() {
-                named = opened_over(number, &parent).unwrap_or(named);
-            }
-        }
-        number = below;
+        number -= 1;
     }
-    steps
+    named.filter(|_| number == last)
+}
+
+/// What [`ArchiveAppShardIngest::carried_chain`] found down a carried
+/// chain: the identity named at each frame, the highest frame below which
+/// the chain is not known, and a frame the walk waits at.
+#[derive(Default)]
+struct CarriedChain {
+    carried: HashMap<u64, [u8; 32]>,
+    broken: Option<u64>,
+    hold: Option<u64>,
+}
+
+/// What [`walk_carried_chain`]'s `visit` found at a frame: the copy held
+/// there, the identity the frame has, and whether the walk stops.
+#[derive(Clone, Copy)]
+struct Visit {
+    copy: Option<ChainCopy>,
+    named: [u8; 32],
+    stop: bool,
 }
 
 /// The shards whose gossiped frames an archive ingests: those the prover
@@ -5584,6 +6279,20 @@ pub(crate) mod tests {
         frame: u64,
         digest: [u8; 32],
     ) -> Arc<quil_hypergraph::HypergraphCrdt> {
+        sealed_sessions(filter, &[(frame, digest)]).0
+    }
+
+    /// GLOBAL state in which `filter`'s sessions sealed one after another,
+    /// generation 1 first, each at its `seals` entry's frame with that
+    /// checkpoint digest; the head is based at the last seal without a
+    /// frame of its own. Returns the state and each successor, by seal.
+    fn sealed_sessions(
+        filter: &[u8],
+        seals: &[(u64, [u8; 32])],
+    ) -> (
+        Arc<quil_hypergraph::HypergraphCrdt>,
+        Vec<quil_cw_consensus::handoff::Session>,
+    ) {
         use quil_cw_consensus::handoff::{Checkpoint, Seal, Session};
         use quil_execution::global_intrinsic::handoff::{
             self, CertificateSubmission, DesiredCommittee,
@@ -5603,7 +6312,7 @@ pub(crate) mod tests {
             .collect();
         let mut members: Vec<Vec<u8>> = signers.iter().map(|s| s.public_key().to_vec()).collect();
         members.sort();
-        let source = Session {
+        let mut source = Session {
             chain_id: [7; 32],
             filter: filter.to_vec(),
             generation: 1,
@@ -5626,41 +6335,57 @@ pub(crate) mod tests {
         commit(1);
         handoff::initialize(&state, 2, &source).unwrap();
         commit(2);
-        let request = handoff::schedule(
-            &state,
-            3,
-            vec![filter.to_vec()],
-            vec![DesiredCommittee {
-                filter: filter.to_vec(),
-                members,
-            }],
-        )
-        .unwrap();
-        commit(3);
-        let seal = Seal {
-            request: request.id().unwrap(),
-            session: source.id().unwrap(),
-            view: 9,
-            checkpoint: Checkpoint {
-                frame,
-                view: 5,
-                digest,
-                state_roots: [[1; 32]; 4],
-                history_root: [0; 32],
-            },
-        };
-        let certificate = crate::test_support::certify_seal(&source, &signers, &seal);
-        handoff::record_session_tip(&state, 4, &seal.session, &seal.checkpoint).unwrap();
-        assert!(
-            handoff::apply_submission(&state, 4, &CertificateSubmission { seal, certificate })
-                .unwrap()
-        );
-        commit(4);
-        assert_eq!(
-            crate::app_handoff::committed_tip(&global, filter).unwrap(),
-            Some(frame)
-        );
-        global
+        let mut successors = Vec::new();
+        let mut at = 3;
+        for &(frame, digest) in seals {
+            let request = handoff::schedule(
+                &state,
+                at,
+                vec![filter.to_vec()],
+                vec![DesiredCommittee {
+                    filter: filter.to_vec(),
+                    members: members.clone(),
+                }],
+            )
+            .unwrap();
+            commit(at);
+            let seal = Seal {
+                request: request.id().unwrap(),
+                session: source.id().unwrap(),
+                view: 9,
+                checkpoint: Checkpoint {
+                    frame,
+                    view: 5,
+                    digest,
+                    state_roots: [[1; 32]; 4],
+                    history_root: [0; 32],
+                },
+            };
+            let certificate = crate::test_support::certify_seal(&source, &signers, &seal);
+            handoff::record_session_tip(&state, at + 1, &seal.session, &seal.checkpoint).unwrap();
+            assert!(handoff::apply_submission(
+                &state,
+                at + 1,
+                &CertificateSubmission { seal, certificate }
+            )
+            .unwrap());
+            commit(at + 1);
+            source = handoff::head(&state, filter).unwrap().unwrap();
+            assert_eq!(
+                (source.generation, source.base_frame),
+                (successors.len() as u64 + 2, frame),
+                "premise: the successor is based at the seal"
+            );
+            successors.push(source.clone());
+            at += 2;
+        }
+        if let Some(&(frame, _)) = seals.last() {
+            assert_eq!(
+                crate::app_handoff::committed_tip(&global, filter).unwrap(),
+                Some(frame)
+            );
+        }
+        (global, successors)
     }
 
     /// Refused frames of two shards: a line for each shard's certified ones,
@@ -7299,9 +8024,7 @@ pub(crate) mod tests {
         assert_eq!(held.frames_held_for(&header_need(&header, false)), None);
         // Execution drops that copy.
         let vouched = HashMap::from([(named, header.clone())]);
-        ingest
-            .carried_chain(&filter, cursor, &vouched, None)
-            .unwrap();
+        ingest.carried_chain(&filter, cursor, &vouched, None);
         assert!(
             !ingest.buffered[&filter].contains_key(&(first + 1)),
             "sequenced ingest drops the copy the voter checked"
@@ -7353,7 +8076,7 @@ pub(crate) mod tests {
             let vouched = HashMap::from([(4, frames[3].header.clone().unwrap())]);
             let walked = ingest.carried_chain(&filter, 0, &vouched, Some(1));
             assert_eq!(
-                (walked.is_ok(), ingest.buffered[&filter].len()),
+                (walked.hold.is_none(), ingest.buffered[&filter].len()),
                 (linked, 4),
                 "unreadable: a copy that needs the records must stop the walk, and none be dropped"
             );
@@ -7370,12 +8093,14 @@ pub(crate) mod tests {
     async fn a_header_over_the_sealed_last_frame_global_committed_is_held() {
         let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
         let mut frames = chain(&filter, 4);
-        frames[3].header.as_mut().unwrap().parent_selector = vec![0x5e; 32];
         let sealed =
             quil_crypto::poseidon::hash_bytes_to_32(&frames[2].header.as_ref().unwrap().output)
                 .unwrap();
+        let (global, successors) = sealed_sessions(&filter, &[(3, sealed)]);
+        // The new session's first frame names its genesis.
+        frames[3].header.as_mut().unwrap().parent_selector = successors[0].genesis.to_vec();
         let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
-        let mut ingest = fixture_over(sealed_global(&filter, 3, sealed), Some(clock)).sequenced();
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
         ingest.admit(&filter, frames[0].clone(), true);
         ingest.admit(&filter, frames[1].clone(), true);
         ingest.admit(&filter, frames[2].clone(), false);
@@ -7408,12 +8133,14 @@ pub(crate) mod tests {
         filter: &[u8],
     ) -> (ArchiveAppShardIngest, Vec<AppShardFrame>) {
         let mut frames = chain(filter, 4);
-        frames[3].header.as_mut().unwrap().parent_selector = vec![0x5e; 32];
         let sealed =
             quil_crypto::poseidon::hash_bytes_to_32(&frames[2].header.as_ref().unwrap().output)
                 .unwrap();
+        let (global, successors) = sealed_sessions(filter, &[(3, sealed)]);
+        // The new session's first frame names its genesis.
+        frames[3].header.as_mut().unwrap().parent_selector = successors[0].genesis.to_vec();
         let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
-        let mut ingest = fixture_over(sealed_global(filter, 3, sealed), Some(clock)).sequenced();
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
         ingest.admit(filter, frames[0].clone(), true);
         ingest.admit(filter, frames[1].clone(), false);
         ingest.admit(filter, frames[2].clone(), false);
@@ -7477,6 +8204,2064 @@ pub(crate) mod tests {
         assert_eq!(ingest.materialized_height(&filter).unwrap(), 4);
     }
 
+    /// Frames `1..=to` of `filter`'s [`chain`] over GLOBAL state in which
+    /// a session sealed at each of `seals` with the identity of the chain's
+    /// frame there; the frame after each seal opens the successor and
+    /// names its genesis, as a session's first frame does.
+    fn chain_over_seals(
+        filter: &[u8],
+        to: u64,
+        seals: &[u64],
+    ) -> (Vec<AppShardFrame>, Arc<quil_hypergraph::HypergraphCrdt>) {
+        let mut frames = chain(filter, to);
+        let checkpoints: Vec<_> = seals
+            .iter()
+            .map(|&frame| {
+                let header = frames[frame as usize - 1].header.as_ref().unwrap();
+                (frame, frame_identity(header).unwrap())
+            })
+            .collect();
+        let (global, successors) = sealed_sessions(filter, &checkpoints);
+        for (&frame, successor) in seals.iter().zip(&successors) {
+            frames[frame as usize]
+                .header
+                .as_mut()
+                .unwrap()
+                .parent_selector = successor.genesis.to_vec();
+        }
+        (frames, global)
+    }
+
+    /// Materialize `filter` through `top` under its certified header in
+    /// `frames`, after a voter's check of that header; returns the
+    /// voter's answer, whether the ingest reached `top`, and the frames
+    /// below `top` it dropped as another frame than GLOBAL's.
+    fn vote_then_sequence(
+        ingest: &mut ArchiveAppShardIngest,
+        filter: &[u8],
+        frames: &[AppShardFrame],
+        top: u64,
+    ) -> (Option<u64>, Option<HeldMismatch>, bool, Vec<u64>) {
+        let header = frames[top as usize - 1].header.clone().unwrap();
+        let held = ingest.held_bodies();
+        let vote = held.held_for_vote(&header_need(&header, true));
+        let other = held.other_copy(&header_need(&header, true));
+        let vouched = HashMap::from([(top, header)]);
+        let reached = ingest
+            .materialize_through_vouched(filter, top, &vouched, 1)
+            .unwrap()
+            && ingest.materialized_height(filter).unwrap() == top;
+        let dropped = ingest
+            .carried
+            .get(filter)
+            .map(|carried| carried.keys().copied().collect())
+            .unwrap_or_default();
+        (vote, other, reached, dropped)
+    }
+
+    /// A sealed session's last frame, admitted with a certificate and so
+    /// buffered, under the next session's first frame, which names the
+    /// session's genesis rather than it: GLOBAL committed that last frame,
+    /// so it is the frame GLOBAL sequences there. A voter and sequenced
+    /// ingest must take it under a header vouched above the opener.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_vouched_opener_at_cursor_plus_2_keeps_the_sealed_last_frame() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 1;
+        let top = cursor + 4;
+        let (frames, global) = chain_over_seals(&filter, top, &[cursor + 1]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        for frame in &frames[cursor as usize..] {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        assert!(
+            ingest.buffered[&filter].contains_key(&(cursor + 1)),
+            "premise: the sealed last frame is buffered"
+        );
+        let (vote, other, reached, dropped) =
+            vote_then_sequence(&mut ingest, &filter, &frames, top);
+        println!(
+            "REACH sibling vote {vote:?} other {other:?} reached {reached} dropped {dropped:?}"
+        );
+        assert_eq!(
+            vote,
+            Some(top - cursor),
+            "opener_vote_declined: a voter declined the header over the sealed last frame ({other:?})"
+        );
+        assert!(
+            dropped.is_empty(),
+            "sealed_last_frame_dropped: sequenced ingest dropped {dropped:?} as another frame"
+        );
+        assert!(
+            reached,
+            "opener_stalled: sequenced ingest did not reach the vouched header"
+        );
+    }
+
+    /// Two session boundaries above the cursor, each sealed session's last
+    /// frame held without a certificate, as no certified frame links to
+    /// it: the next session's first frame names that session's genesis.
+    /// GLOBAL committed both, the lower one only through the head's
+    /// predecessor; a header vouched above both must be voted and reached.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_session_boundaries_above_the_cursor_are_both_taken() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 1;
+        let top = cursor + 8;
+        let seals = [cursor + 2, cursor + 5];
+        let (frames, global) = chain_over_seals(&filter, top, &seals);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        for frame in &frames[cursor as usize..] {
+            let number = frame.header.as_ref().unwrap().frame_number;
+            ingest.admit(&filter, frame.clone(), !seals.contains(&number));
+        }
+        for number in seals {
+            assert!(
+                ingest.is_held(&filter, number),
+                "premise: no certified frame links to {number}"
+            );
+        }
+        let (vote, other, reached, dropped) =
+            vote_then_sequence(&mut ingest, &filter, &frames, top);
+        let height = ingest.materialized_height(&filter).unwrap();
+        println!(
+            "REACH siblings vote {vote:?} other {other:?} reached {reached} height {height} \
+             dropped {dropped:?}"
+        );
+        assert_eq!(
+            vote,
+            Some(top - cursor),
+            "boundaries_vote_declined: a voter declined the header over both seals ({other:?})"
+        );
+        assert!(
+            dropped.is_empty(),
+            "sealed_last_frame_dropped: sequenced ingest dropped {dropped:?} as another frame"
+        );
+        assert!(
+            reached,
+            "boundaries_stalled: sequenced ingest stopped at {height} below the vouched header"
+        );
+    }
+
+    /// The frames of `filter` sequenced ingest dropped as another frame
+    /// than the chain carries there.
+    fn dropped_frames(ingest: &ArchiveAppShardIngest, filter: &[u8]) -> Vec<u64> {
+        ingest
+            .carried
+            .get(filter)
+            .map(|carried| carried.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// [`a_vouched_opener_at_cursor_plus_2_keeps_the_sealed_last_frame`]
+    /// on the sequence path alone, with no voter and no peer that answers:
+    /// the sealed last frame GLOBAL committed is in hand, so sequenced
+    /// ingest must keep it and reach the header without asking anyone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sequenced_ingest_keeps_the_sealed_last_frame_under_an_opener() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 1;
+        let top = cursor + 4;
+        let (frames, global) = chain_over_seals(&filter, top, &[cursor + 1]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let (asks, mut asked) = tokio::sync::mpsc::channel(64);
+        let mut ingest = fixture_over(global, Some(clock))
+            .sequenced()
+            .with_gap_fetch(asks);
+        ingest.admit(&filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        for frame in &frames[cursor as usize..] {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        while asked.try_recv().is_ok() {}
+        let vouched = HashMap::from([(top, frames[top as usize - 1].header.clone().unwrap())]);
+        let reached = ingest
+            .materialize_through_vouched(&filter, top, &vouched, 1)
+            .unwrap();
+        let height = ingest.materialized_height(&filter).unwrap();
+        let dropped = dropped_frames(&ingest, &filter);
+        let mut asks = Vec::new();
+        while let Ok((_, number)) = asked.try_recv() {
+            asks.push(number);
+        }
+        println!(
+            "REACH siblings reached {reached} height {height} dropped {dropped:?} asked {asks:?}"
+        );
+        assert!(
+            dropped.is_empty(),
+            "sealed_kept: sequenced ingest dropped {dropped:?} as another frame"
+        );
+        assert!(
+            reached && height == top && asks.is_empty(),
+            "reached_without_peer: sequenced ingest stopped at {height} after asking for {asks:?}"
+        );
+    }
+
+    /// [`two_session_boundaries_above_the_cursor_are_both_taken`] on the
+    /// sequence path alone, with no voter call before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sequenced_ingest_takes_two_session_boundaries_without_a_vote() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 1;
+        let top = cursor + 8;
+        let seals = [cursor + 2, cursor + 5];
+        let (frames, global) = chain_over_seals(&filter, top, &seals);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        for frame in &frames[cursor as usize..] {
+            let number = frame.header.as_ref().unwrap().frame_number;
+            ingest.admit(&filter, frame.clone(), !seals.contains(&number));
+        }
+        let vouched = HashMap::from([(top, frames[top as usize - 1].header.clone().unwrap())]);
+        let reached = ingest
+            .materialize_through_vouched(&filter, top, &vouched, 1)
+            .unwrap();
+        let height = ingest.materialized_height(&filter).unwrap();
+        let dropped = dropped_frames(&ingest, &filter);
+        println!("REACH held copy reached {reached} height {height} dropped {dropped:?}");
+        assert!(
+            reached && height == top,
+            "boundaries_stalled: sequenced ingest stopped at {height} below the vouched header"
+        );
+        assert!(
+            dropped.is_empty(),
+            "sealed_last_frame_dropped: sequenced ingest dropped {dropped:?} as another frame"
+        );
+    }
+
+    /// [`sequenced_ingest_takes_two_session_boundaries_without_a_vote`] with
+    /// no carried header to name the sealed frames: GLOBAL's committed state
+    /// alone authenticates each.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ingest_takes_two_session_boundaries_without_a_carried_header() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 1;
+        let top = cursor + 8;
+        let seals = [cursor + 2, cursor + 5];
+        let (frames, global) = chain_over_seals(&filter, top, &seals);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        for frame in &frames[cursor as usize..] {
+            let number = frame.header.as_ref().unwrap().frame_number;
+            ingest.admit(&filter, frame.clone(), !seals.contains(&number));
+        }
+        let reached = ingest.materialize_through(&filter, top).unwrap();
+        let height = ingest.materialized_height(&filter).unwrap();
+        assert!(
+            reached && height == top,
+            "boundaries_stalled: ingest stopped at {height} with no carried header"
+        );
+    }
+
+    /// Another frame than `frame` at its number, with the same parent.
+    fn sibling_of(frame: &AppShardFrame, tag: u8) -> AppShardFrame {
+        let mut sibling = frame.clone();
+        sibling.header.as_mut().unwrap().output = vec![tag; 32];
+        sibling
+    }
+
+    fn identity_of(frame: &AppShardFrame) -> [u8; 32] {
+        frame_identity(frame.header.as_ref().unwrap()).unwrap()
+    }
+
+    /// `filter`'s chain through `top` with another frame at `at` admitted
+    /// in place of the chain's own, over GLOBAL state without sessions:
+    /// the ingest at cursor 1, the sibling and the frames above it
+    /// admitted, the chain's own frame at `at` not.
+    fn sibling_fixture(
+        filter: &[u8],
+        top: u64,
+        at: u64,
+    ) -> (ArchiveAppShardIngest, Vec<AppShardFrame>, AppShardFrame) {
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let (ingest, _store) = fixture_with_clock(Some(clock));
+        sibling_over(ingest, filter, top, at)
+    }
+
+    /// [`sibling_fixture`] for a new `ingest`.
+    fn sibling_over(
+        ingest: ArchiveAppShardIngest,
+        filter: &[u8],
+        top: u64,
+        at: u64,
+    ) -> (ArchiveAppShardIngest, Vec<AppShardFrame>, AppShardFrame) {
+        let frames = chain(filter, top);
+        let mut ingest = ingest.sequenced();
+        ingest.admit(filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(filter, 1).unwrap(),
+            "premise: the cursor"
+        );
+        let sibling = sibling_of(&frames[at as usize - 1], 0xA0);
+        for frame in &frames[1..] {
+            let number = frame.header.as_ref().unwrap().frame_number;
+            let frame = if number == at { &sibling } else { frame };
+            ingest.admit(filter, frame.clone(), true);
+        }
+        assert!(
+            ingest.buffered[filter].contains_key(&at),
+            "premise: the sibling is buffered"
+        );
+        (ingest, frames, sibling)
+    }
+
+    fn sequence_to(
+        ingest: &mut ArchiveAppShardIngest,
+        filter: &[u8],
+        frames: &[AppShardFrame],
+        top: u64,
+        global_frame: u64,
+    ) -> bool {
+        let vouched = HashMap::from([(top, frames[top as usize - 1].header.clone().unwrap())]);
+        ingest
+            .materialize_through_vouched(filter, top, &vouched, global_frame)
+            .unwrap()
+            && ingest.materialized_height(filter).unwrap() == top
+    }
+
+    /// A link GLOBAL's view cannot classify (unavailable, then a GLOBAL
+    /// state sync in progress) over a held copy: nothing is dropped and
+    /// GLOBAL execution waits; once the view reads, the copy that is no
+    /// session's sealed frame is dropped and the named one taken.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreadable_view_drops_nothing_until_it_reads() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let top = 5;
+        let (mut ingest, frames, sibling) = sibling_fixture(&filter, top, 2);
+        let mut waits = Vec::new();
+        for error in [
+            ViewError::Unavailable("test".into()),
+            ViewError::SyncInProgress,
+        ] {
+            ingest.links.view_error = Some(error);
+            waits.push(sequence_to(&mut ingest, &filter, &frames, top, 1));
+        }
+        let dropped = dropped_frames(&ingest, &filter);
+        let kept = ingest.buffered[&filter].contains_key(&2);
+        println!("REACH siblings waits {waits:?} dropped {dropped:?} kept {kept}");
+        assert!(
+            waits.iter().all(|reached| !reached) && dropped.is_empty() && kept,
+            "nothing_dropped: an unreadable view dropped {dropped:?} (kept {kept}, reached {waits:?})"
+        );
+        ingest.links.view_error = None;
+        assert!(
+            !sequence_to(&mut ingest, &filter, &frames, top, 1),
+            "premise: the named frame is not held yet"
+        );
+        assert_eq!(
+            dropped_frames(&ingest, &filter),
+            vec![2],
+            "premise: dropped once read"
+        );
+        assert_eq!(
+            ingest.links.dropped(&filter, 2, identity_of(&sibling)),
+            Some(false),
+            "premise: the dropped copy is kept, unpinned"
+        );
+        ingest.admit(&filter, frames[1].clone(), true);
+        assert!(
+            sequence_to(&mut ingest, &filter, &frames, top, 1),
+            "named_reached: the named frame was not taken once it arrived"
+        );
+    }
+
+    /// A header naming another frame at a number where GLOBAL committed
+    /// the copy held: the committed copy is kept and the shard waits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_committed_copy_is_never_dropped_as_a_sibling() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 1;
+        let top = cursor + 2;
+        let (mut frames, global) = chain_over_seals(&filter, top + 1, &[cursor + 1]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        ingest.admit(&filter, frames[1].clone(), true);
+        // The header at 3 names a forged frame W at 2.
+        frames[2].header.as_mut().unwrap().parent_selector = vec![0x57; 32];
+        ingest.admit(&filter, frames[2].clone(), true);
+        let reached = sequence_to(&mut ingest, &filter, &frames, top, 1);
+        let kept = ingest.buffered[&filter].contains_key(&2);
+        let dropped = dropped_frames(&ingest, &filter);
+        println!("REACH siblings reached {reached} kept {kept} dropped {dropped:?}");
+        assert!(
+            kept && dropped.is_empty() && !reached,
+            "committed_copy_kept: the copy GLOBAL committed was dropped ({dropped:?}, reached {reached})"
+        );
+    }
+
+    /// A sealed session's last frame under a generation-0 (migrated legacy)
+    /// session: the frame sealed there is the legacy tip, the session's
+    /// genesis.
+    #[test]
+    fn a_generation_zero_session_seals_its_legacy_tip() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (global, _) = sealed_sessions(&filter, &[]);
+        let view =
+            quil_execution::global_intrinsic::handoff::CommittedView::capture(&global).unwrap();
+        let mut zero = quil_execution::global_intrinsic::handoff::head(&view, &filter)
+            .unwrap()
+            .unwrap();
+        zero.generation = 0;
+        zero.base_frame = 5;
+        zero.genesis = [0x5A; 32];
+        let sealed = crate::app_handoff::sealed_at(&view, &zero, &mut HashMap::new())
+            .map_err(|e| e.to_string());
+        println!("REACH held copy sealed {sealed:?}");
+        assert_eq!(
+            sealed,
+            Ok(crate::app_handoff::Sealed::Frame([0x5A; 32])),
+            "gen0_classified_opener: generation 0's sealed frame is not its legacy tip"
+        );
+    }
+
+    /// A link over a held sibling that a view staying behind the sequenced
+    /// GLOBAL frame does not settle: GLOBAL execution waits within the bound,
+    /// then the sibling is dropped provisionally, kept pinned in memory, and
+    /// the named frame is taken.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unsettled_link_is_acted_on_provisionally_past_the_bound() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let top = 5;
+        let (earlier, _) = sealed_sessions(&filter, &[]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let (mut ingest, frames, sibling) =
+            sibling_over(fixture_over(earlier, Some(clock)), &filter, top, 2);
+        let waited = sequence_to(&mut ingest, &filter, &frames, top, 5);
+        let kept = ingest.buffered[&filter].contains_key(&2);
+        println!("REACH siblings waited {waited} kept {kept}");
+        assert!(
+            !waited && kept,
+            "global_waits_while_pending: within the bound the sibling was dropped or passed"
+        );
+        ingest.links.skew = session_links::PENDING_BOUND + Duration::from_secs(1);
+        assert!(
+            !sequence_to(&mut ingest, &filter, &frames, top, 5),
+            "premise: nothing named held"
+        );
+        let pinned = ingest.links.dropped(&filter, 2, identity_of(&sibling));
+        let vote = ingest.held_bodies().held_for_vote(&header_need(
+            frames[top as usize - 1].header.as_ref().unwrap(),
+            true,
+        ));
+        println!("REACH siblings pinned {pinned:?} vote {vote:?}");
+        assert_eq!(
+            pinned,
+            Some(true),
+            "exits_at_bound: the sibling is not kept pinned past the bound"
+        );
+        assert_eq!(
+            vote, None,
+            "provisional_not_voted: a voter took a provisional link"
+        );
+        ingest.admit(&filter, frames[1].clone(), true);
+        assert!(
+            sequence_to(&mut ingest, &filter, &frames, top, 5),
+            "exits_at_bound: the named frame was not taken past the bound"
+        );
+    }
+
+    /// A session's sealed frame dropped provisionally while GLOBAL's view
+    /// is behind is taken back from memory once the view shows the
+    /// session opening above it, without asking anyone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_provisional_drop_of_a_sealed_frame_is_revised() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 1;
+        let top = cursor + 4;
+        let (frames, later) = chain_over_seals(&filter, top, &[cursor + 1]);
+        let (earlier, _) = sealed_sessions(&filter, &[]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(earlier, Some(clock)).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        for frame in &frames[cursor as usize..] {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        ingest.links.skew = session_links::PENDING_BOUND + Duration::from_secs(1);
+        assert!(
+            !sequence_to(&mut ingest, &filter, &frames, top, 5),
+            "premise: dropped provisionally"
+        );
+        let sealed = identity_of(&frames[cursor as usize]);
+        let pinned = ingest.links.dropped(&filter, cursor + 1, sealed);
+        ingest.hypergraph = later;
+        let reached = sequence_to(&mut ingest, &filter, &frames, top, 5);
+        println!("REACH held copy pinned {pinned:?} reached {reached}");
+        assert!(
+            reached,
+            "provisional_revised: the sealed frame dropped provisionally was not taken back"
+        );
+    }
+
+    /// An opener verdict cached from GLOBAL records a GLOBAL state sync
+    /// then replaced (another session in a listed generation): each call in
+    /// `global_frames` sequences at that GLOBAL frame. Returns the link as
+    /// published after each.
+    fn verdict_after_install(global_frames: &[u64]) -> Vec<Option<Link>> {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 1;
+        let top = cursor + 4;
+        let (frames, global) = chain_over_seals(&filter, top, &[cursor + 1]);
+        let genesis: [u8; 32] = frames[cursor as usize + 1]
+            .header
+            .as_ref()
+            .unwrap()
+            .parent_selector
+            .as_slice()
+            .try_into()
+            .unwrap();
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        for frame in &frames[cursor as usize..] {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        let vouched = HashMap::from([(top, frames[top as usize - 1].header.clone().unwrap())]);
+        let link = |ingest: &ArchiveAppShardIngest| {
+            ingest
+                .held_bodies
+                .link(&filter, cursor + 1, genesis)
+                .map(|published| published.link)
+        };
+        let first = global_frames[0];
+        ingest
+            .materialize_through_vouched(&filter, cursor, &vouched, first)
+            .unwrap();
+        assert!(
+            matches!(link(&ingest), Some(Link::Opener(_))),
+            "premise: the opener verdict is cached"
+        );
+        let (_, replaced) = chain_over_seals(&filter, top, &[cursor + 1]);
+        ingest.hypergraph = replaced.clone();
+        replaced.note_global_sync_install();
+        let mut links = Vec::new();
+        for &global_frame in &global_frames[1..] {
+            ingest
+                .materialize_through_vouched(&filter, cursor, &vouched, global_frame)
+                .unwrap();
+            ingest.publish_held(&filter);
+            links.push(link(&ingest));
+        }
+        links
+    }
+
+    /// GLOBAL frames apart: the verdict is read again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opener_verdict_is_read_again_after_a_sync_install() {
+        let links = verdict_after_install(&[10, 15]);
+        println!("REACH siblings links {links:?}");
+        assert!(
+            !matches!(links[0], Some(Link::Opener(_))),
+            "verdict_reread: the opener verdict outlived the records it was read from"
+        );
+    }
+
+    /// The next GLOBAL frame, and the same one again: the verdict is read
+    /// again whatever the GLOBAL frames' distance.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opener_verdict_is_read_again_at_any_global_step() {
+        let step1 = verdict_after_install(&[10, 11]);
+        let step0 = verdict_after_install(&[10, 10]);
+        println!("REACH siblings step1 {step1:?} step0 {step0:?}");
+        assert!(
+            !matches!(step1[0], Some(Link::Opener(_))),
+            "verdict_reread_step1: the opener verdict outlived the records at the next GLOBAL frame"
+        );
+        assert!(
+            !matches!(step0[0], Some(Link::Opener(_))),
+            "verdict_reread_step0: the opener verdict outlived the records at the same GLOBAL frame"
+        );
+    }
+
+    /// A GLOBAL state sync installing while a link is classified: the
+    /// verdict read then is no vote, and the next sequencing reads the
+    /// records again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_install_during_a_classification_is_seen_next() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 1;
+        let top = cursor + 4;
+        let (frames, global) = chain_over_seals(&filter, top, &[cursor + 1]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(global.clone(), Some(clock)).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        for frame in &frames[cursor as usize..] {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        let need = header_need(frames[top as usize - 1].header.as_ref().unwrap(), true);
+        let vouched = HashMap::from([(top, frames[top as usize - 1].header.clone().unwrap())]);
+        // An install before the call clears the cached verdict, so the
+        // walk classifies the link; another installs during that read.
+        global.note_global_sync_install();
+        let installer = global.clone();
+        ingest.links.on_classify = Some(Box::new(move || installer.note_global_sync_install()));
+        let reads = ingest.links.record_reads;
+        ingest
+            .materialize_through_vouched(&filter, cursor, &vouched, 10)
+            .unwrap();
+        assert!(
+            ingest.links.record_reads > reads,
+            "premise: the walk classified the link"
+        );
+        let stale = ingest.held_bodies().held_for_vote(&need);
+        println!("REACH sibling stale {stale:?}");
+        assert_eq!(
+            stale, None,
+            "stale_not_voted: a verdict read while a sync installed was voted"
+        );
+        let reads = ingest.links.record_reads;
+        ingest
+            .materialize_through_vouched(&filter, cursor, &vouched, 11)
+            .unwrap();
+        let reread = ingest.links.record_reads > reads;
+        let vote = ingest.held_bodies().held_for_vote(&need);
+        println!("REACH sibling reread {reread} vote {vote:?}");
+        assert!(
+            reread && vote == Some(top - cursor),
+            "reread_after_concurrent_install: the next sequencing did not read the records again \
+             (reread {reread}, vote {vote:?})"
+        );
+    }
+
+    /// A view behind the GLOBAL frame sequenced, at which a session opening
+    /// is not yet recorded, then GLOBAL's view at a later frame that holds
+    /// it: the cached session bases are read again at the new view.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_bases_are_read_again_at_a_later_view() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 1;
+        let top = cursor + 4;
+        let (frames, later) = chain_over_seals(&filter, top, &[cursor + 1]);
+        let (earlier, _) = sealed_sessions(&filter, &[]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(earlier, Some(clock)).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        for frame in &frames[cursor as usize..] {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        assert!(
+            !sequence_to(&mut ingest, &filter, &frames, top, 5),
+            "premise: the earlier view is behind; the link waits"
+        );
+        ingest.hypergraph = later;
+        let reached = sequence_to(&mut ingest, &filter, &frames, top, 5);
+        let dropped = dropped_frames(&ingest, &filter);
+        println!("REACH siblings reached {reached} dropped {dropped:?}");
+        assert!(
+            reached && dropped.is_empty(),
+            "classified_opener: the later view's session was not read ({dropped:?})"
+        );
+    }
+
+    /// The frame above the cursor names another parent than the frame
+    /// materialized there while GLOBAL's view is too far behind to tell
+    /// whether a session opens there: past the bound sequencing proceeds, the stored
+    /// frame kept; once the view shows the session, it is the sealed frame
+    /// and stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unsettled_cursor_link_keeps_the_stored_frame() {
+        use quil_types::store::ClockStore as _;
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 2;
+        let top = cursor + 1;
+        let (frames, later) = chain_over_seals(&filter, top, &[cursor]);
+        let (earlier, _) = sealed_sessions(&filter, &[]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(earlier, Some(clock.clone())).sequenced();
+        for frame in &frames[..cursor as usize] {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        let sealed = identity_of(&frames[cursor as usize - 1]);
+        ingest.links.skew = session_links::PENDING_BOUND + Duration::from_secs(1);
+        let vouched = HashMap::from([(top, frames[top as usize - 1].header.clone().unwrap())]);
+        ingest
+            .materialize_through_vouched(&filter, top, &vouched, 5)
+            .unwrap();
+        let stored = clock
+            .get_shard_clock_frame_header(&filter, cursor)
+            .ok()
+            .as_ref()
+            .and_then(frame_identity);
+        let owed = ingest
+            .owed_bodies
+            .get(&filter)
+            .is_some_and(|owed| owed.contains_key(&cursor));
+        let kept = ingest.links.cursor_kept(&filter);
+        println!(
+            "REACH siblings stored {} owed {owed} kept {kept:?}",
+            stored == Some(sealed)
+        );
+        assert!(
+            stored == Some(sealed) && !owed,
+            "cursor_copy_kept: a provisional verdict released the stored cursor frame (owed {owed})"
+        );
+        assert!(
+            kept.is_some_and(|kept| kept.frame == cursor && kept.stored == sealed),
+            "released: the stored cursor frame is not kept for a later verdict ({kept:?})"
+        );
+        ingest.hypergraph = later;
+        ingest
+            .materialize_through_vouched(&filter, top, &vouched, 5)
+            .unwrap();
+        let kept = ingest.links.cursor_kept(&filter);
+        println!("REACH siblings restored kept {kept:?}");
+        assert!(
+            kept.is_none()
+                && clock
+                    .get_shard_clock_frame_header(&filter, cursor)
+                    .ok()
+                    .as_ref()
+                    .and_then(frame_identity)
+                    == Some(sealed),
+            "cursor_restored: the sealed cursor frame was not restored ({kept:?})"
+        );
+    }
+
+    /// GLOBAL's records failing to read past the bound a view merely behind is
+    /// given: a failed read says nothing of the frame, so the copy held above
+    /// the cursor stays, not even dropped provisionally, and nothing is
+    /// materialized.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_read_past_the_bound_drops_and_applies_nothing() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let top = 5;
+        let (mut ingest, frames, sibling) = sibling_fixture(&filter, top, 2);
+        ingest.links.view_error = Some(ViewError::Unavailable("test".into()));
+        let first = sequence_to(&mut ingest, &filter, &frames, top, 1);
+        ingest.links.skew = session_links::PENDING_BOUND + Duration::from_secs(1);
+        let past = sequence_to(&mut ingest, &filter, &frames, top, 1);
+        let kept = ingest.buffered[&filter]
+            .get(&2)
+            .is_some_and(|frame| identity_of(frame) == identity_of(&sibling));
+        assert_eq!(
+            (
+                first || past,
+                kept,
+                dropped_frames(&ingest, &filter),
+                ingest.links.dropped(&filter, 2, identity_of(&sibling)),
+                ingest.materialized_height(&filter).unwrap(),
+            ),
+            (false, true, Vec::new(), None, 1),
+            "failed_read_holds: a failed read dropped the copy or applied a frame"
+        );
+    }
+
+    /// The same at the cursor: nothing above it is materialized, and the frame
+    /// stored there is neither released nor sought as another.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_read_past_the_bound_waits_at_the_cursor() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 2;
+        let top = cursor + 1;
+        let (frames, global) = chain_over_seals(&filter, top, &[cursor]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
+        for frame in &frames[..cursor as usize] {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        ingest.links.view_error = Some(ViewError::Unavailable("test".into()));
+        ingest.admit(&filter, frames[top as usize - 1].clone(), true);
+        ingest.links.skew = session_links::PENDING_BOUND + Duration::from_secs(1);
+        let reached = [0; 2].map(|_| sequence_to(&mut ingest, &filter, &frames, top, 5));
+        let owed = ingest
+            .owed_bodies
+            .get(&filter)
+            .is_some_and(|owed| owed.contains_key(&cursor));
+        assert_eq!(
+            (
+                reached,
+                ingest.materialized_height(&filter).unwrap(),
+                owed,
+                ingest.links.cursor_kept(&filter).is_some(),
+            ),
+            ([false; 2], cursor, false, false),
+            "failed_read_cursor: a failed read applied a frame or released the stored one"
+        );
+        ingest.links.view_error = None;
+        assert!(
+            sequence_to(&mut ingest, &filter, &frames, top, 5),
+            "failed_read_cursor: the frame is taken once the records read"
+        );
+    }
+
+    /// A carried header names another frame than the copy held at its number,
+    /// buffered or held without a certificate, while GLOBAL's records cannot be
+    /// read: the copy may be the one GLOBAL committed there, so it is neither
+    /// dropped nor forgotten until they read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copy_a_header_differs_from_is_kept_while_the_records_cannot_be_read() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let frames = chain(&filter, 2);
+        let sibling = sibling_of(&frames[1], 0xA0);
+        let vouched = HashMap::from([(2, frames[1].header.clone().unwrap())]);
+        let mut kept = Vec::new();
+        let mut kept_once_read = Vec::new();
+        for certified in [true, false] {
+            let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+            let (ingest, _store) = fixture_with_clock(Some(clock));
+            let mut ingest = ingest.sequenced();
+            ingest.admit(&filter, frames[0].clone(), true);
+            assert!(
+                ingest.materialize_through(&filter, 1).unwrap(),
+                "premise: the cursor"
+            );
+            ingest.admit(&filter, sibling.clone(), certified);
+            let holds = |ingest: &ArchiveAppShardIngest| {
+                let buffered = ingest
+                    .buffered
+                    .get(&filter)
+                    .is_some_and(|buffered| buffered.contains_key(&2));
+                buffered || ingest.is_held(&filter, 2)
+            };
+            assert!(holds(&ingest), "premise: the copy is held");
+            ingest.links.view_error = Some(ViewError::Unavailable("test".into()));
+            ingest.carried_chain(&filter, 1, &vouched, Some(1));
+            kept.push(holds(&ingest));
+            ingest.links.view_error = None;
+            ingest.carried_chain(&filter, 1, &vouched, Some(1));
+            kept_once_read.push(holds(&ingest));
+        }
+        assert_eq!(
+            kept,
+            [true, true],
+            "unread_copy_kept: a copy (certified, uncertified) was dropped on a failed read"
+        );
+        assert_eq!(kept_once_read, [false, false], "premise: dropped once read");
+    }
+
+    /// Sets the frame from which GLOBAL frames move shards through the headers
+    /// they executed, on this thread until dropped.
+    struct FollowFrom;
+
+    impl FollowFrom {
+        fn set(frame: Option<u64>) -> Self {
+            quil_execution::global_intrinsic::handoff::set_follow_executed_tip_frame_for_thread(
+                frame,
+            );
+            Self
+        }
+    }
+
+    impl Drop for FollowFrom {
+        fn drop(&mut self) {
+            quil_execution::global_intrinsic::handoff::set_follow_executed_tip_frame_for_thread(
+                None,
+            );
+        }
+    }
+
+    /// A sealed session's last frame, sought in place of another copy, while a
+    /// GLOBAL state sync makes its link unreadable: the genesis the frame above
+    /// names is not taken for the frame sought, which is accepted on arrival.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unreadable_link_leaves_the_frame_sought_there() {
+        let _follow = FollowFrom::set(Some(0));
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let top = 4;
+        let (frames, global) = chain_over_seals(&filter, top, &[2]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(global.clone(), Some(clock)).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        ingest.admit(&filter, sibling_of(&frames[1], 0xA0), true);
+        for frame in &frames[2..] {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        let vouched = HashMap::from([(top, frames[top as usize - 1].header.clone().unwrap())]);
+        ingest.carried_chain(&filter, 0, &vouched, Some(5));
+        let sealed = identity_of(&frames[1]);
+        assert_eq!(
+            ingest.carried[&filter].get(&2),
+            Some(&sealed),
+            "premise: the sealed frame is sought"
+        );
+        global.note_global_sync_install();
+        ingest.links.view_error = Some(ViewError::SyncInProgress);
+        assert!(
+            !sequence_to(&mut ingest, &filter, &frames, top, 6),
+            "premise: the sealed frame is not held"
+        );
+        let sought = ingest.carried[&filter].get(&2).copied();
+        ingest.admit(&filter, frames[1].clone(), true);
+        let accepted = ingest.buffered[&filter].contains_key(&2);
+        assert_eq!(
+            (sought, accepted),
+            (Some(sealed), true),
+            "sought_kept: an unreadable link changed the frame sought below it"
+        );
+    }
+
+    /// A frame dropped for the one a carried header named, which a later
+    /// header's chain names after all: from the follow executed tip frame on it
+    /// is accepted again; before it, the frame named first stays the one
+    /// sought.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_frame_named_again_is_accepted_from_the_follow_frame_on() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let frames = chain(&filter, 3);
+        let named_first = sibling_of(&frames[1], 0xB0);
+        let mut accepted = Vec::new();
+        for follow in [None, Some(5), Some(0)] {
+            let _follow = FollowFrom::set(follow);
+            let (ingest, _) = fixture();
+            let mut ingest = ingest.sequenced();
+            for frame in [&frames[0], &sibling_of(&frames[1], 0xA0), &frames[2]] {
+                ingest.admit(&filter, frame.clone(), true);
+            }
+            let first = HashMap::from([(2, named_first.header.clone().unwrap())]);
+            ingest.carried_chain(&filter, 0, &first, Some(4));
+            assert_eq!(
+                ingest.carried[&filter].get(&2),
+                Some(&identity_of(&named_first)),
+                "premise: another frame is sought"
+            );
+            let later = HashMap::from([(3, frames[2].header.clone().unwrap())]);
+            ingest.carried_chain(&filter, 0, &later, Some(5));
+            ingest.admit(&filter, frames[1].clone(), true);
+            accepted.push(ingest.buffered[&filter].contains_key(&2));
+        }
+        assert_eq!(
+            accepted,
+            [false, false, true],
+            "named_again: the frame sought must follow the chain from the frame on, not before"
+        );
+    }
+
+    /// The header of a session's first frame, empty, its body held by nobody:
+    /// no copy held names the genesis it does, so sequenced ingest never
+    /// classified that link. A leader and a voter count it over the frame its
+    /// predecessor sealed, above the cursor and at it, and decline it while
+    /// GLOBAL's records, behind the frame it sequenced last, show no such
+    /// session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_frames_header_counts_over_the_sealed_frame_without_its_body() {
+        use quil_types::consensus::{self, CommitteeHandoffPolicy, LegacyHistory};
+        // The process's, as on every network with sessions: without one a
+        // voter takes no link for a session's.
+        struct NoPolicy;
+        impl Drop for NoPolicy {
+            fn drop(&mut self) {
+                consensus::set_committee_handoff_policy(None);
+            }
+        }
+        let _restore = NoPolicy;
+        consensus::set_committee_handoff_policy(Some(CommitteeHandoffPolicy {
+            activation_frame: 0,
+            chain_id: [7; 32],
+            legacy_history: LegacyHistory::Migrate,
+            membership_boundary_frame: 0,
+            first_session_boundary_frame: 0,
+        }));
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (frames, global) = chain_over_seals(&filter, 3, &[2]);
+        let (earlier, _) = sealed_sessions(&filter, &[]);
+        let need = |vote| ShardBodyNeed {
+            empty: true,
+            ..header_need(frames[2].header.as_ref().unwrap(), vote)
+        };
+        let mut counted = Vec::new();
+        for global in [global, earlier] {
+            for cursor in [1, 2] {
+                let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+                let mut ingest = fixture_over(global.clone(), Some(clock)).sequenced();
+                for frame in &frames[..2] {
+                    ingest.admit(&filter, frame.clone(), true);
+                }
+                assert!(
+                    ingest.materialize_through(&filter, cursor).unwrap(),
+                    "premise: the cursor"
+                );
+                ingest.publish_held(&filter);
+                let held = ingest.held_bodies();
+                held.note_sequencing(&global, 5, false);
+                counted.push((
+                    held.frames_held_for(&need(false)),
+                    held.held_for_vote(&need(true)),
+                ));
+            }
+        }
+        assert_eq!(
+            counted,
+            [
+                (Some(2), Some(2)),
+                (Some(1), Some(1)),
+                (None, None),
+                (None, None)
+            ],
+            "first_header_counted: leader and voter over the sealed frame, at cursors 1 and 2, with the \
+             session recorded and not"
+        );
+    }
+
+    /// The frame above the cursor names another parent than the frame
+    /// materialized there, and no session opens there: the carried frame's
+    /// body is sought, and the stored frame served until it arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_final_sibling_at_the_cursor_releases_the_stored_frame() {
+        use quil_types::store::ClockStore as _;
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 2;
+        let top = cursor + 1;
+        let mut frames = chain(&filter, top);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let (ingest, _store) = fixture_with_clock(Some(clock.clone()));
+        let mut ingest = ingest.sequenced();
+        for frame in &frames[..cursor as usize] {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        frames[top as usize - 1]
+            .header
+            .as_mut()
+            .unwrap()
+            .parent_selector = vec![0x57; 32];
+        ingest.admit(&filter, frames[top as usize - 1].clone(), true);
+        let vouched = HashMap::from([(top, frames[top as usize - 1].header.clone().unwrap())]);
+        ingest
+            .materialize_through_vouched(&filter, cursor, &vouched, 1)
+            .unwrap();
+        let served = clock.get_shard_clock_frame_header(&filter, cursor).is_ok();
+        let owed = ingest
+            .owed_bodies
+            .get(&filter)
+            .is_some_and(|owed| owed.contains_key(&cursor));
+        println!("REACH held copy served {served} owed {owed}");
+        assert!(
+            owed,
+            "final_half2_ran: the carried frame's body is not sought"
+        );
+        assert!(
+            served,
+            "cursor_copy_unserved: nothing is served while the carried frame's body is sought"
+        );
+    }
+
+    /// A frame the carried chain names, stored but not buffered (the
+    /// buffer bound evicted it), names its parent as a buffered copy does:
+    /// a buffered certified frame of another identity below it is dropped
+    /// and the carried frame waited for, as on an archive holding the
+    /// named frame buffered, and a voter holding the same copies declines
+    /// the header.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stored_named_frame_names_its_parent() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let top = 5;
+        let (mut ingest, frames, sibling) = sibling_fixture(&filter, top, 3);
+        // Frame 4 leaves the buffer as the bound evicts it; it stays stored.
+        ingest.buffered.get_mut(&filter).unwrap().remove(&4);
+        ingest.held_bodies.unbuffer_copy(&filter, 4);
+        ingest.unhold(&filter, 4);
+        assert!(
+            ingest
+                .stored
+                .get(&filter)
+                .is_some_and(|s| s.contains_key(&4)),
+            "premise: frame 4 is stored"
+        );
+        let (vote, other, reached, dropped) =
+            vote_then_sequence(&mut ingest, &filter, &frames, top);
+        let applied: Vec<_> = ingest
+            .materialized_frames
+            .iter()
+            .filter(|(number, _)| *number == 3)
+            .map(|(_, identity)| *identity)
+            .collect();
+        println!(
+            "REACH fencing vote {vote:?} other {other:?} reached {reached} dropped {dropped:?} applied {}",
+            applied.contains(&Some(identity_of(&sibling)))
+        );
+        assert!(
+            dropped == vec![3] && !reached && applied.is_empty(),
+            "stored_named_sibling_applied: the sibling below a stored named frame was not dropped \
+             (dropped {dropped:?}, reached {reached})"
+        );
+        assert_eq!(
+            other,
+            Some(HeldMismatch::Other(3)),
+            "stored_named_voted: a voter passed the sibling below a stored named frame"
+        );
+        ingest.admit(&filter, frames[2].clone(), true);
+        assert!(
+            sequence_to(&mut ingest, &filter, &frames, top, 1),
+            "named_reached: the carried frame was not taken once it arrived"
+        );
+        assert!(ingest
+            .materialized_frames
+            .contains(&(3, Some(identity_of(&frames[2])))));
+    }
+
+    /// A sealed session's last frame below a later session boundary, as an
+    /// archive two sessions behind fetches it: GLOBAL committed it, so it
+    /// is prepared at once, without a certified descendant it never has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gap_fetched_seal_below_a_later_boundary_is_committed() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (frames, global) = chain_over_seals(&filter, 5, &[2, 4]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let ingest = fixture_over(global, Some(clock)).sequenced();
+        let validator = ingest.validator();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let fetch = |number: u64| {
+            asked.lock().unwrap().push(number);
+            async { None }
+        };
+        let committed = validator.committed_by_global(&frames[1]);
+        let (run, prepared) = prepare_gap_fetched(&validator, frames[1].clone(), fetch).await;
+        let asked = asked.lock().unwrap().clone();
+        println!(
+            "REACH gapseal committed {committed} asked {asked:?} run {} prepared {}",
+            run.len(),
+            prepared.is_ok()
+        );
+        assert!(
+            committed && asked.is_empty(),
+            "lower_seal_uncommitted: the seal below a later boundary was not taken as committed \
+             (asked {asked:?})"
+        );
+        assert!(prepared.is_ok(), "{prepared:?}");
+    }
+
+    /// The frame above the cursor names another parent than the stored
+    /// cursor frame, which GLOBAL committed there (a sealed session's last
+    /// frame): a final sibling verdict keeps the committed copy served,
+    /// owes no other body and holds the shard, as a buffered copy is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_committed_cursor_frame_is_never_released() {
+        use quil_types::store::ClockStore as _;
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let cursor = 2;
+        let top = cursor + 1;
+        let (mut frames, global) = chain_over_seals(&filter, top, &[cursor]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(global, Some(clock.clone())).sequenced();
+        for frame in &frames[..cursor as usize] {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        assert!(
+            ingest.materialize_through(&filter, cursor).unwrap(),
+            "premise: the cursor"
+        );
+        // The header above names a forged frame W at the cursor.
+        frames[top as usize - 1]
+            .header
+            .as_mut()
+            .unwrap()
+            .parent_selector = vec![0x57; 32];
+        ingest.admit(&filter, frames[top as usize - 1].clone(), true);
+        assert_eq!(
+            counted_at_cursor(&ingest, &frames[top as usize - 1]),
+            (None, None, Some(HeldMismatch::Other(top))),
+            "committed_cursor_voted: a header naming another frame than the committed one was counted"
+        );
+        let reached = sequence_to(&mut ingest, &filter, &frames, top, 1);
+        let served = clock
+            .get_shard_clock_frame_header(&filter, cursor)
+            .ok()
+            .as_ref()
+            .and_then(frame_identity);
+        let owed = ingest
+            .owed_bodies
+            .get(&filter)
+            .is_some_and(|owed| owed.contains_key(&cursor));
+        let sealed = identity_of(&frames[cursor as usize - 1]);
+        println!(
+            "REACH serving served {} owed {owed} reached {reached}",
+            served == Some(sealed)
+        );
+        assert!(
+            served == Some(sealed) && !owed && !reached,
+            "committed_cursor_released: the committed cursor frame was released (owed {owed}, \
+             reached {reached})"
+        );
+    }
+
+    /// Whether a leader and a voter count the header of `frame`, whose body
+    /// may be missing, and what they find it to differ from.
+    fn counted_at_cursor(
+        ingest: &ArchiveAppShardIngest,
+        frame: &AppShardFrame,
+    ) -> (Option<u64>, Option<u64>, Option<HeldMismatch>) {
+        let need = |vote| ShardBodyNeed {
+            empty: true,
+            ..header_need(frame.header.as_ref().unwrap(), vote)
+        };
+        let held = ingest.held_bodies();
+        (
+            held.frames_held_for(&need(false)),
+            held.held_for_vote(&need(true)),
+            held.other_copy(&need(true)),
+        )
+    }
+
+    /// An ingest over GLOBAL state `global` that materialized `frames`
+    /// through 2, but another frame than theirs at 2, its cursor.
+    fn discarded_at_cursor(
+        filter: &[u8],
+        frames: &[AppShardFrame],
+        global: Arc<quil_hypergraph::HypergraphCrdt>,
+    ) -> ArchiveAppShardIngest {
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
+        ingest.admit(filter, frames[0].clone(), true);
+        ingest.admit(filter, sibling_of(&frames[1], 0xA2), true);
+        assert!(
+            ingest.materialize_through(filter, 2).unwrap(),
+            "premise: the cursor"
+        );
+        ingest
+    }
+
+    /// `frame` naming a frame nobody made as its parent.
+    fn forged_over(frame: &AppShardFrame) -> AppShardFrame {
+        let mut forged = frame.clone();
+        forged.header.as_mut().unwrap().parent_selector = vec![0x57; 32];
+        forged
+    }
+
+    /// The frame above the cursor names another frame than the one
+    /// materialized there, which GLOBAL never committed: a leader and a
+    /// voter count its header, with its body or without, as sequenced
+    /// ingest then goes on over it. While GLOBAL's records cannot be read,
+    /// or lack the GLOBAL frame sequenced last, which may have committed the
+    /// frame at the cursor, neither does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_discarded_frame_at_the_cursor_counts_as_ingest_takes_it() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let frames = chain(&filter, 3);
+        let (global, _) = sealed_sessions(&filter, &[]);
+        let mut ingest = discarded_at_cursor(&filter, &frames, global.clone());
+        let passes = (Some(1), Some(1), None);
+        let waits = (None, None, Some(HeldMismatch::Unknown(3)));
+        let header_alone = counted_at_cursor(&ingest, &frames[2]);
+        ingest.admit(&filter, frames[2].clone(), true);
+        assert_eq!(
+            [header_alone, counted_at_cursor(&ingest, &frames[2])],
+            [passes; 2],
+            "discarded_cursor_declined: the header alone, then with its body"
+        );
+        let held = ingest.held_bodies();
+        held.lock().view_error = Some(ViewError::Unavailable("test".into()));
+        assert_eq!(
+            counted_at_cursor(&ingest, &frames[2]),
+            waits,
+            "unread_cursor_voted: counted over records that cannot be read"
+        );
+        held.lock().view_error = None;
+        // The records end at GLOBAL frame 2.
+        held.note_sequencing(&global, 3, false);
+        assert_eq!(
+            counted_at_cursor(&ingest, &frames[2]),
+            waits,
+            "lagging_cursor_voted: counted over records behind the frame sequenced last"
+        );
+        held.note_sequencing(&global, 2, false);
+        assert_eq!(
+            counted_at_cursor(&ingest, &frames[2]),
+            passes,
+            "premise: counted once the records hold it"
+        );
+        assert!(
+            sequence_to(&mut ingest, &filter, &frames, 3, 3),
+            "premise: sequenced ingest goes on over it"
+        );
+    }
+
+    /// GLOBAL sequences another frame at the cursor than the one
+    /// materialized there, by its header or, once a later header named it,
+    /// by the body that replaces the copy: from then on the frame above is
+    /// compared with that one, which GLOBAL committed. A header naming a
+    /// third frame is declined, and sequenced ingest waits over it, before
+    /// that too: GLOBAL's records name the frame committed there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_frame_sequenced_at_the_cursor_is_the_one_compared() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (frames, global) = chain_over_seals(&filter, 3, &[2]);
+        let forged = forged_over(&frames[2]);
+        let over_forged = [&frames[..2], std::slice::from_ref(&forged)].concat();
+        let mut ingest = discarded_at_cursor(&filter, &frames, global.clone());
+        assert_eq!(
+            [&frames[2], &forged].map(|frame| counted_at_cursor(&ingest, frame)),
+            [
+                (Some(1), Some(1), None),
+                (None, None, Some(HeldMismatch::Other(3))),
+            ],
+            "uncommitted_named_voted: the chain's own header, then one naming a third frame"
+        );
+        ingest.admit(&filter, forged.clone(), true);
+        assert!(
+            !sequence_to(&mut ingest, &filter, &over_forged, 3, 5),
+            "uncommitted_named_applied: sequenced ingest went on over a frame GLOBAL did not commit"
+        );
+        for by_body in [false, true] {
+            let mut ingest = discarded_at_cursor(&filter, &frames, global.clone());
+            // Frame 3's body is not held, so the cursor stays.
+            let carried = if by_body { 3 } else { 2 };
+            sequence_to(&mut ingest, &filter, &frames, carried, 5);
+            if by_body {
+                ingest.admit_verified(frames[1].clone(), true);
+            }
+            assert_eq!(
+                ingest.materialized_height(&filter).unwrap(),
+                2,
+                "premise: the cursor"
+            );
+            assert_eq!(
+                ingest.links.cursor_pair(&filter),
+                session_links::CursorPair::Known(identity_of(&frames[1])),
+                "sequenced_cursor_unknown: the frame sequenced there is not compared (by its body {by_body})"
+            );
+            // The records end at GLOBAL frame 4.
+            ingest.held_bodies.note_sequencing(&global, 4, false);
+            assert_eq!(
+                counted_at_cursor(&ingest, &frames[2]),
+                (Some(1), Some(1), None),
+                "premise: the chain's own header counts (by its body {by_body})"
+            );
+            assert_eq!(
+                counted_at_cursor(&ingest, &forged),
+                (None, None, Some(HeldMismatch::Other(3))),
+                "third_frame_voted: a header naming a third frame counts (by its body {by_body})"
+            );
+            ingest.admit(&filter, forged.clone(), true);
+            assert!(
+                !sequence_to(&mut ingest, &filter, &over_forged, 3, 5),
+                "third_frame_applied: sequenced ingest went on over it (by its body {by_body})"
+            );
+        }
+    }
+
+    /// The cursor frame a provisional verdict released is found another
+    /// frame than the chain's once the cursor moved on: it is owed, and the
+    /// frame at the present cursor is still the one compared.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_below_the_cursor_leaves_the_present_pair() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let frames = chain(&filter, 3);
+        let (earlier, _) = sealed_sessions(&filter, &[]);
+        let mut ingest = discarded_at_cursor(&filter, &frames, earlier);
+        ingest.admit(&filter, frames[2].clone(), true);
+        ingest.links.skew = session_links::PENDING_BOUND + Duration::from_secs(1);
+        assert!(
+            sequence_to(&mut ingest, &filter, &frames, 3, 5),
+            "premise: past the bound"
+        );
+        assert!(
+            ingest.links.cursor_kept(&filter).is_some(),
+            "premise: provisional"
+        );
+        // Its records end at GLOBAL frame 4.
+        ingest.hypergraph = chain_over_seals(&filter, 3, &[1]).1;
+        sequence_to(&mut ingest, &filter, &frames, 3, 5);
+        let owed = ingest
+            .owed_bodies
+            .get(&filter)
+            .and_then(|owed| owed.get(&2))
+            .map(|owed| owed.selector);
+        assert_eq!(
+            owed,
+            Some(identity_of(&frames[1])),
+            "premise: released, finally"
+        );
+        assert_eq!(
+            ingest.links.cursor_pair(&filter),
+            session_links::CursorPair::Known(identity_of(&frames[2])),
+            "present_pair_released: a release below the cursor ended the check at it"
+        );
+    }
+
+    /// A copy dropped as another frame and evicted from memory since, which a
+    /// later header's chain names after all: it is asked for again, accepted
+    /// on arrival, and the shard moves through it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_evicted_dropped_copy_named_again_is_asked_for() {
+        let _follow = FollowFrom::set(Some(0));
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let frames = chain(&filter, 3);
+        let (asks, mut asked) = tokio::sync::mpsc::channel(64);
+        let (ingest, _) = fixture();
+        let mut ingest = ingest.sequenced().with_gap_fetch(asks);
+        for frame in &frames {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        let named_first = sibling_of(&frames[1], 0xB0);
+        let first = HashMap::from([(2, named_first.header.clone().unwrap())]);
+        ingest.carried_chain(&filter, 0, &first, Some(4));
+        assert!(
+            ingest
+                .links
+                .take_dropped(&filter, 2, identity_of(&frames[1]))
+                .is_some(),
+            "premise: dropped, then evicted"
+        );
+        drain_asks(&mut asked);
+        // Past the wait between two asks for one frame.
+        ingest.requested.clear();
+        let waited = !sequence_to(&mut ingest, &filter, &frames, 3, 5);
+        let asks = drain_asks(&mut asked);
+        assert!(
+            waited && asks.contains(&2),
+            "evicted_unasked: the frame named again was not asked for ({asks:?})"
+        );
+        ingest.admit(&filter, frames[1].clone(), true);
+        assert!(
+            sequence_to(&mut ingest, &filter, &frames, 3, 5),
+            "evicted_refused: the frame asked for was not taken"
+        );
+    }
+
+    /// The frames an ingest asks for, by shard and number.
+    type Asked = tokio::sync::mpsc::Receiver<(Vec<u8>, u64)>;
+
+    /// An ingest at cursor 1 where the session based there ran frames 2 and
+    /// 3 and sealed at 3 without a certificate of its own for it, and the
+    /// next session opened at 4: `admitted` are admitted in order, each with
+    /// whether it is certified, then the opener. With the chain's frames and
+    /// the frames asked for since.
+    fn over_a_held_seal(
+        filter: &[u8],
+        admitted: impl Fn(&[AppShardFrame]) -> Vec<(AppShardFrame, bool)>,
+    ) -> (ArchiveAppShardIngest, Vec<AppShardFrame>, Asked) {
+        let (frames, global) = chain_over_seals(filter, 4, &[1, 3]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let (asks, mut asked) = tokio::sync::mpsc::channel(64);
+        let mut ingest = fixture_over(global, Some(clock))
+            .sequenced()
+            .with_gap_fetch(asks);
+        ingest.admit(filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(filter, 1).unwrap(),
+            "premise: the cursor"
+        );
+        for (frame, certified) in admitted(&frames) {
+            ingest.admit(filter, frame, certified);
+        }
+        ingest.admit(filter, frames[3].clone(), true);
+        while asked.try_recv().is_ok() {}
+        (ingest, frames, asked)
+    }
+
+    fn drain_asks(asked: &mut Asked) -> Vec<u64> {
+        let mut numbers = Vec::new();
+        while let Ok((_, number)) = asked.try_recv() {
+            numbers.push(number);
+        }
+        numbers
+    }
+
+    /// The identity materialized at `number`, if any.
+    fn applied_at(ingest: &ArchiveAppShardIngest, number: u64) -> Option<[u8; 32]> {
+        ingest
+            .materialized_frames
+            .iter()
+            .find(|(at, _)| *at == number)
+            .and_then(|(_, identity)| *identity)
+    }
+
+    /// A sealed last frame held without a certificate names its parent: a
+    /// fenced session's frame buffered there is not applied, the parent is
+    /// asked for, and taken once it arrives, certified or not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_sealed_last_frame_names_its_parent() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        for certified in [true, false] {
+            let (mut ingest, frames, mut asked) = over_a_held_seal(&filter, |frames| {
+                vec![
+                    (sibling_of(&frames[1], 0xA2), true),
+                    (frames[2].clone(), false),
+                ]
+            });
+            let reached = sequence_to(&mut ingest, &filter, &frames, 4, 1);
+            let applied = applied_at(&ingest, 2);
+            let asks = drain_asks(&mut asked);
+            println!(
+                "REACH sibling reached {reached} applied {} asked {asks:?}",
+                applied.is_some()
+            );
+            assert!(
+                !reached && applied.is_none(),
+                "fenced_frame_applied: a fenced session's frame was applied below the held sealed frame"
+            );
+            assert!(
+                asks.contains(&2),
+                "named_parent_unasked: the parent the held sealed frame names was not asked for ({asks:?})"
+            );
+            ingest.admit(&filter, frames[1].clone(), certified);
+            assert!(
+                sequence_to(&mut ingest, &filter, &frames, 4, 1)
+                    && applied_at(&ingest, 2) == Some(identity_of(&frames[1])),
+                "named_parent_untaken: the wait outlasted the parent's arrival (certified {certified})"
+            );
+        }
+    }
+
+    /// The voter's side of [`a_held_sealed_last_frame_names_its_parent`]: it
+    /// declines the header over a fenced session's frame and asks for the
+    /// parent, and a check after the parent arrived, though without a
+    /// certificate, takes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_voter_checks_the_parent_a_held_sealed_last_frame_names() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (mut ingest, frames, mut asked) = over_a_held_seal(&filter, |frames| {
+            vec![
+                (sibling_of(&frames[1], 0xA2), true),
+                (frames[2].clone(), false),
+            ]
+        });
+        let need = header_need(frames[3].header.as_ref().unwrap(), true);
+        let held = ingest.held_bodies();
+        let (vote, other) = (held.held_for_vote(&need), held.other_copy(&need));
+        println!("REACH sibling vote {vote:?} other {other:?}");
+        assert!(
+            vote.is_none() && other == Some(HeldMismatch::Other(2)),
+            "fenced_frame_voted: a voter passed a fenced session's frame below the held sealed frame ({other:?})"
+        );
+        ingest.ask_for_vote(&filter, 4, false).unwrap();
+        let asks = drain_asks(&mut asked);
+        assert!(
+            asks.contains(&2),
+            "voted_parent_unasked: the declined vote waits for a frame nobody asked for ({asks:?})"
+        );
+        ingest.admit(&filter, frames[1].clone(), false);
+        ingest.ask_for_vote(&filter, 4, false).unwrap();
+        let (vote, other) = (held.held_for_vote(&need), held.other_copy(&need));
+        assert_eq!(
+            vote,
+            Some(3),
+            "held_parent_declined: the vote outlasted the parent's arrival ({other:?})"
+        );
+    }
+
+    /// A fenced session's copy of the sealed last frame was dropped; the
+    /// wait for the sealed frame ends when it arrives without a
+    /// certificate, with no restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wait_for_a_sealed_last_frame_ends_when_it_is_held() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (mut ingest, frames, _asked) = over_a_held_seal(&filter, |frames| {
+            vec![
+                (frames[1].clone(), true),
+                (sibling_of(&frames[2], 0xA3), true),
+            ]
+        });
+        assert!(
+            !sequence_to(&mut ingest, &filter, &frames, 4, 1),
+            "premise: the sealed frame is missing"
+        );
+        assert_eq!(
+            dropped_frames(&ingest, &filter),
+            vec![3],
+            "premise: the fenced copy is dropped"
+        );
+        ingest.admit(&filter, frames[2].clone(), false);
+        assert!(ingest.is_held(&filter, 3), "premise: held");
+        let reached = sequence_to(&mut ingest, &filter, &frames, 4, 1);
+        println!("REACH sibling reached {reached}");
+        assert!(
+            reached && applied_at(&ingest, 3) == Some(identity_of(&frames[2])),
+            "held_seal_waited: the wait for the sealed frame outlasted its arrival"
+        );
+    }
+
+    /// A sealed last frame held over its own buffered parent: applied with
+    /// nothing dropped or asked for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_sealed_last_frame_over_its_buffered_parent_waits_for_nothing() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (mut ingest, frames, mut asked) = over_a_held_seal(&filter, |frames| {
+            vec![(frames[1].clone(), true), (frames[2].clone(), false)]
+        });
+        let (vote, other, reached, dropped) = vote_then_sequence(&mut ingest, &filter, &frames, 4);
+        let asks = drain_asks(&mut asked);
+        println!(
+            "REACH sibling vote {vote:?} other {other:?} reached {reached} dropped {dropped:?} asked {asks:?}"
+        );
+        assert_eq!(vote, Some(3), "held_seal_declined: {other:?}");
+        assert!(
+            reached && dropped.is_empty() && asks.is_empty(),
+            "buffered_parent_waited: reached {reached} dropped {dropped:?} asked {asks:?}"
+        );
+    }
+
+    /// The sealed last frame held beside a fenced session's buffered copy:
+    /// the sealed one is the copy there, for the archive and for a voter,
+    /// until it leaves the bounded held frames; then a voter sees the other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_sealed_last_frame_precedes_a_buffered_copy() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let fixture = || {
+            over_a_held_seal(&filter, |frames| {
+                vec![
+                    (frames[1].clone(), true),
+                    (sibling_of(&frames[2], 0xA3), true),
+                    (frames[2].clone(), false),
+                ]
+            })
+        };
+        let (mut ingest, frames, mut asked) = fixture();
+        let (vote, other, reached, _) = vote_then_sequence(&mut ingest, &filter, &frames, 4);
+        let asks = drain_asks(&mut asked);
+        println!("REACH sibling vote {vote:?} other {other:?} reached {reached} asked {asks:?}");
+        assert!(
+            reached && asks.is_empty() && applied_at(&ingest, 3) == Some(identity_of(&frames[2])),
+            "buffered_copy_preferred: reached {reached} asked {asks:?}"
+        );
+        assert_eq!(vote, Some(3), "sealed_copy_unnoted: {other:?}");
+
+        let (mut ingest, frames, _asked) = fixture();
+        for tag in 0..MAX_HELD_FRAMES_PER_SHARD as u8 {
+            ingest.admit(&filter, sibling_of(&frames[1], 0xC0 + tag), false);
+        }
+        assert!(!ingest.is_held(&filter, 3), "premise: evicted");
+        let need = header_need(frames[3].header.as_ref().unwrap(), true);
+        let other = ingest.held_bodies().other_copy(&need);
+        println!("REACH sibling other {other:?}");
+        assert_eq!(
+            other,
+            Some(HeldMismatch::Other(3)),
+            "evicted_seal_voted: a voter counts a sealed frame no longer held"
+        );
+    }
+
+    /// The sealed last frame's parent held without a certificate beside a
+    /// fenced session's buffered copy, more than one frame above the
+    /// cursor: a voter's check takes it, before the archive's cursor nears.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_parent_above_the_next_frame_is_taken() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (frames, global) = chain_over_seals(&filter, 5, &[1, 4]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(&filter, 1).unwrap(),
+            "premise: the cursor"
+        );
+        ingest.admit(&filter, frames[1].clone(), true);
+        ingest.admit(&filter, sibling_of(&frames[2], 0xA3), true);
+        ingest.admit(&filter, frames[2].clone(), false);
+        ingest.admit(&filter, frames[3].clone(), false);
+        ingest.admit(&filter, frames[4].clone(), true);
+        assert!(
+            ingest.is_held(&filter, 3) && ingest.is_held(&filter, 4),
+            "premise: held"
+        );
+        ingest.ask_for_vote(&filter, 5, false).unwrap();
+        let need = header_need(frames[4].header.as_ref().unwrap(), true);
+        let held = ingest.held_bodies();
+        let (vote, other) = (held.held_for_vote(&need), held.other_copy(&need));
+        println!("REACH sibling vote {vote:?} other {other:?}");
+        assert_eq!(vote, Some(4), "deep_held_parent_declined: {other:?}");
+        let reached = sequence_to(&mut ingest, &filter, &frames, 5, 1);
+        assert!(
+            reached && applied_at(&ingest, 3) == Some(identity_of(&frames[2])),
+            "deep_held_parent_waited: the held parent was not taken"
+        );
+    }
+
+    /// Another frame held without a certificate where the chain names one
+    /// this archive lacks: the named one is asked for, and taken once it
+    /// arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_frame_the_chain_does_not_name_blocks_no_ask() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (mut ingest, frames, mut asked) = over_a_held_seal(&filter, |frames| {
+            vec![
+                (sibling_of(&frames[1], 0xA2), false),
+                (frames[2].clone(), true),
+            ]
+        });
+        assert!(
+            ingest.is_held(&filter, 2),
+            "premise: the other frame is held"
+        );
+        let first = sequence_to(&mut ingest, &filter, &frames, 4, 1);
+        let asks = drain_asks(&mut asked);
+        println!("REACH sibling reached {first} asked {asks:?}");
+        assert!(
+            !first && asks.contains(&2),
+            "unnamed_held_blocks_ask: the named frame was not asked for ({asks:?})"
+        );
+        ingest.admit(&filter, frames[1].clone(), true);
+        assert!(
+            sequence_to(&mut ingest, &filter, &frames, 4, 1),
+            "unnamed_held_waited: the wait outlasted the named frame's arrival"
+        );
+    }
+
+    /// A frame held without a certificate that a carried header names as
+    /// its parent is taken, though that header's own body never arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_frame_a_carried_header_names_is_taken() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let frames = chain(&filter, 3);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let (global, _) = sealed_sessions(&filter, &[]);
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(&filter, 1).unwrap(),
+            "premise: the cursor"
+        );
+        ingest.admit(&filter, frames[1].clone(), false);
+        sequence_to(&mut ingest, &filter, &frames, 3, 1);
+        let applied = applied_at(&ingest, 2);
+        println!("REACH sibling applied {}", applied.is_some());
+        assert_eq!(
+            applied,
+            Some(identity_of(&frames[1])),
+            "named_held_waited: the held frame the carried header names was not taken"
+        );
+    }
+
+    /// A carried header naming another frame where the held one is the
+    /// frame GLOBAL committed: nothing is applied and a voter declines, as
+    /// with a buffered committed copy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_header_against_a_held_sealed_last_frame_holds_the_shard() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (mut ingest, mut frames, _asked) = over_a_held_seal(&filter, |frames| {
+            vec![(frames[1].clone(), true), (frames[2].clone(), false)]
+        });
+        frames[2] = sibling_of(&frames[2], 0xA3);
+        let need = header_need(frames[2].header.as_ref().unwrap(), true);
+        let other = ingest.held_bodies().other_copy(&need);
+        let reached = sequence_to(&mut ingest, &filter, &frames, 3, 1);
+        let height = ingest.materialized_height(&filter).unwrap();
+        println!("REACH sibling other {other:?} reached {reached} height {height}");
+        assert!(
+            !reached && height == 1,
+            "held_seal_overridden: a header naming another frame applied the held one (height {height})"
+        );
+        assert_eq!(
+            other,
+            Some(HeldMismatch::Other(3)),
+            "held_seal_misnamed_voted: a voter passed a header naming another frame"
+        );
+    }
+
+    /// The hold of [`a_committed_cursor_frame_is_never_released`] ends once
+    /// GLOBAL's records no longer commit the cursor frame (a GLOBAL state
+    /// sync installed others), or once a carried header names it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hold_at_a_committed_cursor_frame_ends() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        for install in [true, false] {
+            let (frames, global) = chain_over_seals(&filter, 3, &[2]);
+            let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+            let mut ingest = fixture_over(global, Some(clock)).sequenced();
+            for frame in &frames[..2] {
+                ingest.admit(&filter, frame.clone(), true);
+            }
+            assert!(
+                ingest.materialize_through(&filter, 2).unwrap(),
+                "premise: the cursor"
+            );
+            let mut forged = frames.clone();
+            forged[2].header.as_mut().unwrap().parent_selector = vec![0x57; 32];
+            ingest.admit(&filter, forged[2].clone(), true);
+            assert!(
+                !sequence_to(&mut ingest, &filter, &forged, 3, 1),
+                "premise: held"
+            );
+            let reached = if install {
+                let (installed, _) = sealed_sessions(&filter, &[]);
+                ingest.hypergraph = installed.clone();
+                installed.note_global_sync_install();
+                sequence_to(&mut ingest, &filter, &forged, 3, 1)
+            } else {
+                ingest.admit(&filter, frames[2].clone(), true);
+                sequence_to(&mut ingest, &filter, &frames, 3, 1)
+            };
+            println!("REACH sibling install {install} reached {reached}");
+            assert!(
+                reached,
+                "cursor_hold_endless: the hold outlasted its cause (install {install})"
+            );
+        }
+    }
+
+    /// Two fenced frames below a certified one: the copy released at the
+    /// cursor is owed as a replaced one, so once the carried frame is stored
+    /// the fenced one below is replaced too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_released_cursor_copy_is_owed_as_replaced() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let frames = chain(&filter, 4);
+        let (global, _) = sealed_sessions(&filter, &[]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
+        let fenced2 = sibling_of(&frames[1], 0xA2);
+        let mut fenced3 = sibling_of(&frames[2], 0xA3);
+        fenced3.header.as_mut().unwrap().parent_selector = identity_of(&fenced2).to_vec();
+        for frame in [&frames[0], &fenced2, &fenced3] {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        assert!(
+            ingest.materialize_through(&filter, 3).unwrap(),
+            "premise: the cursor"
+        );
+        ingest.admit(&filter, frames[3].clone(), true);
+        let vouched = HashMap::from([(4, frames[3].header.clone().unwrap())]);
+        ingest
+            .materialize_through_vouched(&filter, 4, &vouched, 1)
+            .unwrap();
+        let owed = |ingest: &ArchiveAppShardIngest, number: u64| {
+            ingest
+                .owed_bodies
+                .get(&filter)
+                .and_then(|owed| owed.get(&number))
+                .map(|owed| owed.selector)
+        };
+        let at3 = owed(&ingest, 3);
+        println!(
+            "REACH sibling named {}",
+            at3 == Some(identity_of(&frames[2]))
+        );
+        assert_eq!(
+            at3,
+            Some(identity_of(&frames[2])),
+            "released_unowed: the carried frame is not owed at the cursor"
+        );
+        ingest.admit_verified(frames[2].clone(), true);
+        assert_eq!(
+            owed(&ingest, 2),
+            Some(identity_of(&frames[1])),
+            "cascade_stopped: the fenced frame below the replaced one is not owed"
+        );
+    }
+
+    /// A seal two sessions back is the frame GLOBAL sequenced below the
+    /// first frame of the session after it, and the digest recovery reads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_seal_two_sessions_back_is_looked_up() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (frames, global) = chain_over_seals(&filter, 5, &[2, 4]);
+        let sealed = Some(identity_of(&frames[1]));
+        let recovered =
+            crate::app_history_recovery::committed_digest(Some(&global), &filter, 2).unwrap();
+        let ingest = fixture_over(global, None).sequenced();
+        let below = ingest
+            .sequenced_below(&filter, frames[2].header.as_ref().unwrap())
+            .unwrap();
+        println!(
+            "REACH sibling below {} recovered {}",
+            below == sealed,
+            recovered == sealed
+        );
+        assert_eq!(
+            below, sealed,
+            "sequenced_below_missed: the lower seal is not found"
+        );
+        assert_eq!(
+            recovered, sealed,
+            "recovery_missed: the lower seal is not found"
+        );
+    }
+
+    /// A voter past a copy outside the buffer that no longer remembers the
+    /// copy below it ends its check there rather than declining: a shard
+    /// held that far above the cursor would be declined until GLOBAL
+    /// carried it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forgotten_copy_below_a_stored_one_is_no_decline() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let top = 5;
+        let frames = chain(&filter, top);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let (ingest, _store) = fixture_with_clock(Some(clock));
+        let mut ingest = ingest.sequenced();
+        for frame in &frames {
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        assert!(
+            ingest.materialize_through(&filter, 1).unwrap(),
+            "premise: the cursor"
+        );
+        for number in [3, 4] {
+            ingest.buffered.get_mut(&filter).unwrap().remove(&number);
+            ingest.held_bodies.unbuffer_copy(&filter, number);
+            ingest.unhold(&filter, number);
+        }
+        ingest.held_bodies.forget_copy(&filter, 3);
+        let header = frames[top as usize - 1].header.clone().unwrap();
+        let other = ingest.held_bodies().other_copy(&header_need(&header, true));
+        println!("REACH siblings other {other:?}");
+        assert_eq!(
+            other, None,
+            "forgotten_copy_declined: a voter declined over a copy it no longer remembers"
+        );
+    }
+
+    /// Design rule 2: a link no session opens at, read at a GLOBAL view
+    /// behind the frame sequenced, is not final. Sequencing drops nothing
+    /// and a voter does not read it as a sibling.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sibling_is_final_only_at_a_view_holding_the_records() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let top = 5;
+        let at = 3;
+        let frames = chain_over_seals(&filter, top, &[]).0;
+        let (earlier, _) = sealed_sessions(&filter, &[]);
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let mut ingest = fixture_over(earlier, Some(clock)).sequenced();
+        ingest.admit(&filter, frames[0].clone(), true);
+        assert!(
+            ingest.materialize_through(&filter, 1).unwrap(),
+            "premise: the cursor"
+        );
+        let sibling = sibling_of(&frames[at as usize - 1], 0xA0);
+        for frame in &frames[1..] {
+            let number = frame.header.as_ref().unwrap().frame_number;
+            let frame = if number == at { &sibling } else { frame };
+            ingest.admit(&filter, frame.clone(), true);
+        }
+        let reached = sequence_to(&mut ingest, &filter, &frames, top, top);
+        let dropped = dropped_frames(&ingest, &filter);
+        let kept = ingest.buffered[&filter].contains_key(&at);
+        let need = header_need(frames[top as usize - 1].header.as_ref().unwrap(), true);
+        let other = ingest.held_bodies().other_copy(&need);
+        println!(
+            "REACH siblings reached {reached} dropped {dropped:?} kept {kept} other {other:?}"
+        );
+        assert!(
+            !reached && dropped.is_empty() && kept,
+            "sibling_dropped_early: a link at a lagging view was acted on as final ({dropped:?})"
+        );
+        assert_ne!(
+            other,
+            Some(HeldMismatch::Other(at)),
+            "sibling_vote_early: a voter read a link at a lagging view as final"
+        );
+    }
+
+    /// A copy dropped on a final sibling verdict: the named frame is taken
+    /// when it arrives, another copy still refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_sibling_still_refuses_other_copies() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let top = 5;
+        let (mut ingest, frames, _sibling) = sibling_fixture(&filter, top, 3);
+        assert!(
+            !sequence_to(&mut ingest, &filter, &frames, top, 1),
+            "premise: dropped"
+        );
+        let named = identity_of(&frames[2]);
+        ingest.admit(&filter, frames[2].clone(), true);
+        let overwrites = ingest
+            .buffered
+            .get(&filter)
+            .and_then(|buffered| buffered.get(&3))
+            .map(identity_of)
+            == Some(named);
+        let other = sibling_of(&frames[2], 0xB0);
+        ingest.admit(&filter, other, true);
+        let refused = ingest
+            .buffered
+            .get(&filter)
+            .and_then(|buffered| buffered.get(&3))
+            .map(identity_of)
+            == Some(named);
+        println!("REACH held copy overwrites {overwrites} refused {refused}");
+        assert!(
+            overwrites,
+            "named_overwrites: the named frame was not taken"
+        );
+        assert!(
+            refused,
+            "other_refused: another copy replaced the named frame"
+        );
+    }
+
+    /// Copies kept after drops: at most [`session_links::MAX_DROPPED_PER_SHARD`]
+    /// unpinned ones, the highest leaving first; pinned ones whatever their
+    /// number.
+    #[test]
+    fn dropped_copies_are_bounded_but_pinned_ones_stay() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let mut links = Links::new(0);
+        session_links::keep_dropped_for_test(&mut links, &filter, 50, [0x50; 32], true);
+        for number in 10..19 {
+            session_links::keep_dropped_for_test(
+                &mut links,
+                &filter,
+                number,
+                [number as u8; 32],
+                false,
+            );
+        }
+        let keys = links.dropped_keys(&filter);
+        println!(
+            "REACH held copy keys {:?}",
+            keys.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            links.dropped(&filter, 50, [0x50; 32]),
+            Some(true),
+            "provisional_pinned: a pinned copy was evicted"
+        );
+        assert!(
+            keys.len() == session_links::MAX_DROPPED_PER_SHARD + 1
+                && links.dropped(&filter, 18, [18; 32]).is_none()
+                && links.dropped(&filter, 10, [10; 32]).is_some(),
+            "pinned_taken: the unpinned bound kept the wrong copies ({keys:?})"
+        );
+    }
+
     /// A body check over a shard holding [`MAX_HELD_FRAMES_PER_SHARD`]
     /// frames without certificates, none the frame GLOBAL committed, reads
     /// GLOBAL's committed view once. Until 2026-11-23 each held frame's
@@ -7523,12 +10308,14 @@ pub(crate) mod tests {
         let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
         let mut frames = chain(&filter, 4);
         frames[2].header.as_mut().unwrap().parent_selector = vec![0x5d; 32];
-        frames[3].header.as_mut().unwrap().parent_selector = vec![0x5e; 32];
         let sealed =
             quil_crypto::poseidon::hash_bytes_to_32(&frames[2].header.as_ref().unwrap().output)
                 .unwrap();
+        let (global, successors) = sealed_sessions(&filter, &[(3, sealed)]);
+        // The new session's first frame names its genesis.
+        frames[3].header.as_mut().unwrap().parent_selector = successors[0].genesis.to_vec();
         let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
-        let mut ingest = fixture_over(sealed_global(&filter, 3, sealed), Some(clock)).sequenced();
+        let mut ingest = fixture_over(global, Some(clock)).sequenced();
         for (frame, certified) in frames.iter().zip([true, false, false, true]) {
             ingest.admit(&filter, frame.clone(), certified);
         }
@@ -8037,7 +10824,7 @@ pub(crate) mod tests {
         while gaps.try_recv().is_ok() {}
         crate::inclusion_summary::roll_now();
         let vouched = HashMap::from([(2, frames[1].header.clone().unwrap())]);
-        ingest.carried_chain(&filter, 1, &vouched, None).unwrap();
+        ingest.carried_chain(&filter, 1, &vouched, None);
         assert_eq!(gaps.try_recv().unwrap(), (filter.clone(), 2));
         expect(
             "carried",
@@ -8147,6 +10934,113 @@ pub(crate) mod tests {
             .materialize_through_vouched(&filter, 3, &vouched, 0)
             .unwrap());
         assert_eq!(ingest.materialized_height(&filter).unwrap(), 3);
+    }
+
+    /// GLOBAL carries frame 4, whose header names frame 3; an archive that
+    /// holds 4 and another certified frame 2, but not 3, cannot tell which
+    /// frame 2 the carried chain runs through until 3 arrives. It holds its
+    /// cursor below the missing named frame, asks for that frame again each
+    /// retry interval and logs the wait, and then executes what an archive
+    /// holding the carried chain executes. A GLOBAL voter holding the same
+    /// copies does not vote for the header while the named frame is missing,
+    /// nor while it holds another frame 2.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_archive_waits_below_a_named_frame_it_does_not_hold() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let frames = chain(&filter, 4);
+        let mut other2 = frames[1].clone();
+        other2.header.as_mut().unwrap().output = vec![0xb2; 32];
+        let vouched = HashMap::from([(4, frames[3].header.clone().unwrap())]);
+        let need = header_need(frames[3].header.as_ref().unwrap(), true);
+
+        let (one, _) = fixture();
+        let mut one = one.sequenced();
+        for frame in &frames {
+            one.admit(&filter, frame.clone(), true);
+        }
+        let (gap, mut gaps) = tokio::sync::mpsc::channel(64);
+        let (two, _) = fixture();
+        let mut two = two.with_gap_fetch(gap).sequenced();
+        for frame in [&frames[0], &other2, &frames[3]] {
+            two.admit(&filter, frame.clone(), true);
+        }
+        let mut drain = || {
+            let mut asked = Vec::new();
+            while let Ok((address, number)) = gaps.try_recv() {
+                assert_eq!(address, filter);
+                asked.push(number);
+            }
+            asked
+        };
+        for archive in [&mut one, &mut two] {
+            assert!(archive.materialize_through(&filter, 1).unwrap());
+        }
+        drain();
+
+        assert!(one
+            .materialize_through_vouched(&filter, 4, &vouched, 0)
+            .unwrap());
+        assert!(!two
+            .materialize_through_vouched(&filter, 4, &vouched, 0)
+            .unwrap());
+        assert_eq!(
+            two.materialized_height(&filter).unwrap(),
+            1,
+            "named_missing: an archive lacking the named frame 3 materialized the frame 2 it held"
+        );
+        assert_eq!(drain(), vec![3], "the named frame is asked for");
+        assert_eq!(
+            two.held_bodies().held_for_vote(&need),
+            None,
+            "a voter lacking the named frame does not vote for its child"
+        );
+
+        // No peer serves frame 3: it is asked for again each retry interval,
+        // and the wait is logged once it lasts.
+        assert!(!two
+            .materialize_through_vouched(&filter, 4, &vouched, 0)
+            .unwrap());
+        assert!(drain().is_empty(), "asked once per interval");
+        for request in two.requested.get_mut(&filter).unwrap().values_mut() {
+            request.0 = Instant::now() - GLOBAL_WAIT_RETRY_INTERVAL;
+        }
+        if let Some(wait) = two.gap_lines.open.get_mut(&filter) {
+            wait.since = Instant::now() - WAIT_LINE_AFTER;
+        }
+        let lines = logged(|| {
+            assert!(!two
+                .materialize_through_vouched(&filter, 4, &vouched, 0)
+                .unwrap());
+        });
+        assert_eq!(drain(), vec![3], "named_missing_retry: asked for again");
+        assert!(
+            lines.contains("awaiting recovery") && lines.contains("named_missing=3"),
+            "named_missing_logged: the wait is logged: {lines}"
+        );
+        assert_eq!(two.materialized_height(&filter).unwrap(), 1);
+
+        // Frame 3 arrives: it names frame 2, so the other frame 2 is dropped
+        // and the carried one asked for.
+        two.admit(&filter, frames[2].clone(), true);
+        assert!(!two
+            .materialize_through_vouched(&filter, 4, &vouched, 0)
+            .unwrap());
+        assert_eq!(two.materialized_height(&filter).unwrap(), 1);
+        assert_eq!(drain(), vec![2]);
+        assert_eq!(
+            two.held_bodies().held_for_vote(&need),
+            None,
+            "a voter holding another frame 2 does not vote for the header"
+        );
+        two.admit(&filter, frames[1].clone(), true);
+        assert_eq!(two.held_bodies().held_for_vote(&need), Some(3));
+        assert!(two
+            .materialize_through_vouched(&filter, 4, &vouched, 0)
+            .unwrap());
+        assert_eq!(
+            two.materialized_frames, one.materialized_frames,
+            "both archives executed the same frames"
+        );
     }
 
     /// Archives that hold different bodies execute the same GLOBAL frame

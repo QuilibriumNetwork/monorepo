@@ -1943,20 +1943,36 @@ pub fn committed_frame_digest(
     committed_frame_digest_in(&CommittedView::capture(global)?, filter, number, false)
 }
 
-/// [`committed_frame_digest`], with the origins taken as [`effective_origins`]
-/// gives them: a same-filter session sealed or fenced at its base, never
-/// having run, is looked through to the checkpoint below it. A shard whose
-/// successors each closed at the sealed checkpoint without a frame of their
-/// own has only such sessions as direct origins, which name no frame.
-pub fn committed_frame_digest_looked_through(
+/// The identity GLOBAL committed at `number` of `filter`: the head's
+/// lookup ([`committed_frame_digest_looked_through_in`]), else the frame a
+/// session based there follows ([`sealed_frame_digest_in`]), which finds a
+/// sealed last frame below a later session boundary.
+pub fn committed_or_sealed_digest_in(
+    view: &CommittedView,
+    filter: &[u8],
+    number: u64,
+) -> Result<Option<[u8; 32]>> {
+    if let Some(digest) = committed_frame_digest_looked_through_in(view, filter, number)? {
+        return Ok(Some(digest));
+    }
+    sealed_frame_digest_in(view, filter, number)
+}
+
+/// [`committed_or_sealed_digest_in`] read from GLOBAL's current state.
+pub fn committed_or_sealed_digest(
     global: &Arc<HypergraphCrdt>,
     filter: &[u8],
     number: u64,
 ) -> Result<Option<[u8; 32]>> {
-    committed_frame_digest_looked_through_in(&CommittedView::capture(global)?, filter, number)
+    committed_or_sealed_digest_in(&CommittedView::capture(global)?, filter, number)
 }
 
-/// [`committed_frame_digest_looked_through`] read from a captured `view`.
+/// [`committed_frame_digest`] read from a captured `view`, with the origins
+/// taken as [`effective_origins`] gives them: a same-filter session sealed or
+/// fenced at its base, never having run, is looked through to the checkpoint
+/// below it. A shard whose successors each closed at the sealed checkpoint
+/// without a frame of their own has only such sessions as direct origins,
+/// which name no frame.
 pub fn committed_frame_digest_looked_through_in(
     view: &CommittedView,
     filter: &[u8],
@@ -2008,50 +2024,117 @@ fn committed_frame_digest_in(
     Ok(None)
 }
 
-/// What `genesis`, the parent `filter`'s frame `number` names, stands for when
-/// that frame opens a session: the digest of the frame GLOBAL closed the
-/// shard's session before it at, or `Some(None)` when its records name none (a
-/// shard's first session, a split's or merge's child). `None` when `genesis`
-/// opens no session of the shard at `number`.
-pub fn opened_over(
-    global: &Arc<HypergraphCrdt>,
+/// What a session's first frame follows ([`sealed_at`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sealed {
+    /// The frame at the session's base, by identity (`poseidon(output)`):
+    /// the checkpoint its predecessor sealed there, looked through
+    /// predecessors that closed at their base without a frame of their own;
+    /// for a generation-0 (legacy source) session, the legacy tip it is
+    /// based at.
+    Frame([u8; 32]),
+    /// No frame: the shard's first session, based at frame 0.
+    First,
+}
+
+fn inconsistent_session(session: &Session, what: &str) -> QuilError {
+    QuilError::Store(format!(
+        "committee session generation {} based at {}: {what}",
+        session.generation, session.base_frame
+    ))
+}
+
+/// The frame `session`'s first frame follows: the frame at its base, which
+/// that first frame names only through the session's genesis. Answers are
+/// immutable once found (a session is sealed once and its checkpoint never
+/// changes), so they are kept in `memo` by session id, for the session and
+/// every predecessor looked through; an `Err` is never kept. `Err` when the
+/// records the session's creation required are missing or disagree.
+pub fn sealed_at(
+    view: &CommittedView,
+    session: &Session,
+    memo: &mut std::collections::HashMap<[u8; 32], Sealed>,
+) -> Result<Sealed> {
+    let mut looked_through = Vec::new();
+    let mut current = session.clone();
+    let answer = loop {
+        let id = current.id()?;
+        if let Some(&answer) = memo.get(&id) {
+            break answer;
+        }
+        looked_through.push(id);
+        // A legacy source is based at the legacy tip, whose checkpoint
+        // digest is its genesis: the frame there, with no record to read.
+        if current.generation == 0 {
+            break Sealed::Frame(current.genesis);
+        }
+        let Some(previous_generation) = current.generation.checked_sub(1) else {
+            return Err(inconsistent_session(&current, "no previous generation"));
+        };
+        let previous = handoff::session_at_generation(view, &current.filter, previous_generation)?;
+        let Some(previous) = previous else {
+            if current.generation == 1 && current.base_frame == 0 {
+                break Sealed::First;
+            }
+            return Err(inconsistent_session(
+                &current,
+                "its previous session is not recorded",
+            ));
+        };
+        let Some(checkpoint) = handoff::closed_checkpoint(view, &previous.id()?)? else {
+            return Err(inconsistent_session(
+                &current,
+                "its previous session is not sealed",
+            ));
+        };
+        if checkpoint.frame != current.base_frame {
+            return Err(inconsistent_session(
+                &current,
+                "its previous session sealed at another frame",
+            ));
+        }
+        let never_ran = previous.generation != 0
+            && checkpoint.frame == previous.base_frame
+            && checkpoint.digest == previous.genesis;
+        if !never_ran {
+            break Sealed::Frame(checkpoint.digest);
+        }
+        current = previous;
+    };
+    for id in looked_through {
+        memo.insert(id, answer);
+    }
+    Ok(answer)
+}
+
+/// The identity of `filter`'s frame `number` as a session based there
+/// follows it ([`sealed_at`]): GLOBAL sealed that frame when it closed the
+/// session before. Read from the head down to the first session based
+/// below `number`, as bases never decrease with generation. Finds a sealed
+/// last frame [`committed_frame_digest_looked_through_in`] misses: one the
+/// head's origins do not name, below a later boundary.
+pub fn sealed_frame_digest_in(
+    view: &CommittedView,
     filter: &[u8],
     number: u64,
-    genesis: &[u8; 32],
-) -> Result<Option<Option<[u8; 32]>>> {
-    let Some(view) = committed_view(global)? else {
+) -> Result<Option<[u8; 32]>> {
+    let Some(head) = handoff::head(view, filter)? else {
         return Ok(None);
     };
-    let Some(head) = handoff::head(&view, filter)? else {
-        return Ok(None);
-    };
-    let base = number.saturating_sub(1);
-    for generation in (1..=head.generation).rev() {
-        let Some(session) = handoff::session_at_generation(&view, filter, generation)? else {
+    let mut memo = std::collections::HashMap::new();
+    for generation in (0..=head.generation).rev() {
+        let Some(session) = handoff::session_at_generation(view, filter, generation)? else {
             continue;
         };
-        // A successor's base is never below its predecessor's.
-        if session.base_frame < base {
+        if session.base_frame < number {
             break;
         }
-        if session.base_frame != base || session.genesis != *genesis {
-            continue;
+        if session.base_frame == number {
+            return Ok(match sealed_at(view, &session, &mut memo)? {
+                Sealed::Frame(digest) => Some(digest),
+                Sealed::First => None,
+            });
         }
-        let origins = match effective_origins(&view, &session) {
-            Ok(effective) => effective.origins,
-            Err(QuilError::ExecutionUnavailable(_)) => handoff::origins(&view, &session.id()?)?,
-            Err(error) => return Err(error),
-        };
-        return Ok(Some(
-            origins
-                .into_iter()
-                .find(|(source, checkpoint)| {
-                    source.filter == filter
-                        && checkpoint.frame == base
-                        && checkpoint.frame != source.base_frame
-                })
-                .map(|(_, checkpoint)| checkpoint.digest),
-        ));
     }
     Ok(None)
 }
@@ -9220,8 +9303,9 @@ pub(crate) mod successor_tests {
             committed_frame_digest(&past.global, &past.filter, 3).unwrap(),
             None
         );
+        let view = CommittedView::capture(&past.global).unwrap();
         assert_eq!(
-            committed_frame_digest_looked_through(&past.global, &past.filter, 3).unwrap(),
+            committed_frame_digest_looked_through_in(&view, &past.filter, 3).unwrap(),
             Some(past.fenced_digest),
             "the checkpoint the closed successor was based at"
         );
@@ -9231,7 +9315,7 @@ pub(crate) mod successor_tests {
             (vec![0x08; 32], 3),
         ] {
             assert_eq!(
-                committed_frame_digest_looked_through(&past.global, &filter, number).unwrap(),
+                committed_frame_digest_looked_through_in(&view, &filter, number).unwrap(),
                 None
             );
         }
