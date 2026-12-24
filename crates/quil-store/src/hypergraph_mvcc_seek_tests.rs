@@ -135,10 +135,11 @@ fn evict_under_pin<'a>(
     let mut batch = rocksdb::WriteBatch::default();
     batch.delete_range(&lower, &upper);
     db.write(batch).unwrap();
-    db.compact_range(Some(&lower), Some(&upper));
+    db.compact_range(Some(&lower), Some(&upper)).unwrap();
     let mut options = rocksdb::CompactOptions::default();
     options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::ForceOptimized);
-    db.compact_range_opt(Some(&lower), Some(&upper), &options);
+    db.compact_range_opt(Some(&lower), Some(&upper), &options)
+        .unwrap();
     pin
 }
 

@@ -1,4 +1,4 @@
-//! Test support: damaged blocks of a store's table files.
+//! Test support: damaged blocks and values of a store's files.
 
 /// Flip a byte of `needle`, stored once in the table files of the store at
 /// `dir`, so reads of its block fail their checksum; again repairs it.
@@ -6,23 +6,30 @@ pub(crate) fn flip_in_table(dir: &std::path::Path, needle: &[u8]) {
     // The byte flipped is the last, so the search for the rest still
     // finds it damaged.
     let rest = &needle[..needle.len() - 1];
-    damage_after(dir, rest, |bytes| bytes[0] ^= 0xff);
+    damage_after(dir, "sst", rest, |bytes| bytes[0] ^= 0xff);
+}
+
+/// Flip a byte of the value `needle`, stored once in the blob files of the
+/// store at `dir`, so reads of it fail their checksum.
+pub(crate) fn flip_in_blob_file(dir: &std::path::Path, needle: &[u8]) {
+    let rest = &needle[..needle.len() - 1];
+    damage_after(dir, "blob", rest, |bytes| bytes[0] ^= 0xff);
 }
 
 /// Make the block `needle` ends in the table files under `dir` unreadable
 /// even to a scan that verifies no checksum: its count of restart points,
 /// which follows the block's one restart point, exceeds the block.
 pub(crate) fn break_block_of(dir: &std::path::Path, needle: &[u8]) {
-    damage_after(dir, needle, |bytes| bytes[4..7].fill(0xff));
+    damage_after(dir, "sst", needle, |bytes| bytes[4..7].fill(0xff));
 }
 
-/// Apply `damage` to the bytes following `needle`, which one table file
-/// under `dir` holds once.
-fn damage_after(dir: &std::path::Path, needle: &[u8], damage: impl Fn(&mut [u8])) {
+/// Apply `damage` to the bytes following `needle`, which one file under
+/// `dir` with the extension `kind` holds once.
+fn damage_after(dir: &std::path::Path, kind: &str, needle: &[u8], damage: impl Fn(&mut [u8])) {
     let mut flipped = 0;
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
-        if path.extension().is_none_or(|ext| ext != "sst") {
+        if path.extension().is_none_or(|ext| ext != kind) {
             continue;
         }
         let mut bytes = std::fs::read(&path).unwrap();
@@ -41,7 +48,7 @@ fn damage_after(dir: &std::path::Path, needle: &[u8], damage: impl Fn(&mut [u8])
             std::io::Write::write_all(&mut file, &bytes).unwrap();
         }
     }
-    assert_eq!(flipped, 1, "the value is in one table file, once");
+    assert_eq!(flipped, 1, "the value is in one {kind} file, once");
 }
 
 /// `len` bytes that do not compress.

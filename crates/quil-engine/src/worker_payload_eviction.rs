@@ -36,6 +36,10 @@ pub struct Outcome {
     /// keeps them until it is released; a later pass compacts again.
     pub compacted_ranges: usize,
     pub reclaimable_bytes: u64,
+    /// Why a compaction after the deletion failed, which the store's
+    /// compaction has told: the records stay removed, and the space they
+    /// took is freed by a later pass's compaction.
+    pub compaction_failed: Option<String>,
     /// The caller's condition to go on failed before the deletion: nothing
     /// was removed.
     pub stopped: bool,
@@ -543,7 +547,13 @@ pub(crate) fn evict(
             return Ok(outcome);
         }
     }
-    reclaim(&db, &planned.gaps, &mut outcome)?;
+    match reclaim(&db, &planned.gaps, &mut outcome) {
+        // After a committed deletion, a failed compaction keeps its counts.
+        Err(error) if outcome.ranges > 0 => {
+            outcome.compaction_failed.get_or_insert(error.to_string());
+        }
+        reclaimed => reclaimed?,
+    }
     Ok(outcome)
 }
 
@@ -845,6 +855,7 @@ where
             sync_markers = o.sync_markers,
             compacted_ranges = o.compacted_ranges,
             reclaimable_bytes = o.reclaimable_bytes,
+            compaction_failed = o.compaction_failed.as_deref(),
             secs = started.elapsed().as_secs(),
             "worker payload outside served scopes evicted"
         ),
@@ -911,7 +922,7 @@ where
         }
     }
     match outcome {
-        Ok(Ok(o)) if o.commits > 0 || o.nodes > 0 => info!(
+        Ok(Ok(o)) if o.commits > 0 || o.nodes > 0 || o.compaction_failed.is_some() => info!(
             core_id,
             filter,
             commits = o.commits,
@@ -919,6 +930,7 @@ where
             retained_nodes = o.retained_nodes,
             stale_records = o.stale_records,
             key_ranges = o.key_ranges,
+            compaction_failed = o.compaction_failed.as_deref(),
             secs = started.elapsed().as_secs(),
             "worker forest outside served scopes removed"
         ),
@@ -982,10 +994,22 @@ fn reclaim(db: &CoordinatedDb, gaps: &[(Vec<u8>, Vec<u8>)], outcome: &mut Outcom
             .map(|f| f.size as u64)
             .sum();
         if inside > 0 {
-            db.compact_range_opt(Some(lower), Some(upper), &options);
+            db.compact_range_opt(Some(lower), Some(upper), &options)
+                .map_err(store_error)?;
             outcome.compacted_ranges += 1;
             outcome.reclaimable_bytes += inside;
         }
+    }
+    Ok(())
+}
+
+/// Compact the deleted `ranges` now where no older snapshot holds their
+/// records; boundary files are rewritten without them. [`reclaim`] retries
+/// what a snapshot kept.
+fn compact_deleted(db: &CoordinatedDb, ranges: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+    for (lower, upper) in ranges {
+        db.compact_range(Some(lower), Some(upper))
+            .map_err(store_error)?;
     }
     Ok(())
 }
@@ -1056,17 +1080,17 @@ fn delete(
             .into());
         }
     }
-    // Reclaim now where no older snapshot holds the records; boundary files
-    // are rewritten without them. `reclaim` retries what a snapshot kept.
-    for (lower, upper) in &planned.ranges {
-        db.compact_range(Some(lower), Some(upper));
-    }
+    // The deletion has committed: a failed compaction keeps its counts.
+    let compaction_failed = compact_deleted(db, &planned.ranges)
+        .err()
+        .map(|error| error.to_string());
     Ok(Outcome {
         removed_records: planned.records,
         removed_bytes: planned.bytes,
         ranges: planned.ranges.len(),
         invalidated_markers: invalidated,
         sync_markers,
+        compaction_failed,
         ..Outcome::default()
     })
 }
@@ -2140,6 +2164,156 @@ mod tests {
         assert_eq!(
             evict_outside(&crdt, &lower_half()).unwrap(),
             Outcome::default()
+        );
+    }
+
+    /// A store whose `k` range holds a damaged block, named `role`.
+    fn damaged(dir: &std::path::Path, role: quil_forest::StoreRole) -> CoordinatedDb {
+        let db = quil_forest::table_damage::overlapped_store(dir, true);
+        assert!(db.register_store(role));
+        db
+    }
+
+    fn k_range() -> Vec<(Vec<u8>, Vec<u8>)> {
+        vec![(b"k".to_vec(), b"l".to_vec())]
+    }
+
+    /// The reclaim of a gap whose files hold a damaged block fails, naming
+    /// the store damaged, rather than counting the space as reclaimed.
+    #[test]
+    fn a_reclaim_over_a_damaged_block_fails_and_tells_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let role = quil_forest::StoreRole::Worker(9_611);
+        let db = damaged(dir.path(), role);
+        let mut outcome = Outcome::default();
+        let reclaimed = reclaim(&db, &k_range(), &mut outcome);
+        assert!(
+            reclaimed.is_err() && quil_forest::storage_health::store_damaged(role),
+            "the reclaim reports the damaged block: {reclaimed:?} {outcome:?}"
+        );
+        assert_eq!(outcome.compacted_ranges, 0, "nothing counts as reclaimed");
+    }
+
+    /// The compaction after a delete fails over a damaged block, naming the
+    /// store damaged.
+    #[test]
+    fn a_compaction_after_a_delete_over_a_damaged_block_fails_and_tells_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let role = quil_forest::StoreRole::Worker(9_612);
+        let db = damaged(dir.path(), role);
+        let compacted = compact_deleted(&db, &k_range());
+        assert!(
+            compacted.is_err() && quil_forest::storage_health::store_damaged(role),
+            "the compaction reports the damaged block: {compacted:?}"
+        );
+    }
+
+    /// A pass whose deletion committed, then whose compaction failed, here
+    /// withheld over a store that met a damaged block meanwhile, reports
+    /// what it removed with the compaction's cause.
+    #[test]
+    fn a_failed_compaction_after_a_deletion_keeps_its_counts() {
+        let (db, _, crdt) = open();
+        let inner = db.inner();
+        let key = |address: u8| {
+            let mut id = APP.to_vec();
+            id.extend([address; 32]);
+            quil_store::encoding::hypergraph_vertex_data_v2_key("vertex", "adds", &shard(), &id, 0)
+        };
+        inner.put(key(1), b"kept").unwrap();
+        inner.put(key(129), b"left").unwrap();
+        let outcome = evict_outside_while(&crdt, &lower_half(), &|| {
+            let mut watch = quil_forest::storage_health::DamageWatch::once("test pass");
+            assert!(watch.failed(
+                Some(&inner),
+                "Corruption: block checksum mismatch",
+                std::time::Instant::now()
+            ));
+            true
+        })
+        .expect("a pass whose deletion committed reports it");
+        assert_eq!(outcome.removed_records, 1);
+        assert!(
+            outcome
+                .compaction_failed
+                .as_deref()
+                .is_some_and(|cause| cause.contains("withheld")),
+            "the compaction's cause: {outcome:?}"
+        );
+        assert!(
+            inner.get(key(129)).unwrap().is_none(),
+            "the record is removed"
+        );
+    }
+
+    /// A confinement over a store known to be damaged, whose compactions
+    /// are withheld, goes through every phase of every application: it
+    /// removes and counts what one over a sound store does, names the
+    /// compaction's cause, and keeps each sweep's marker for a later pass.
+    #[test]
+    fn a_confinement_goes_on_past_a_failed_compaction() {
+        const OTHER: Address = [0x22; 32];
+        let served: Vec<_> = [APP, OTHER]
+            .iter()
+            .map(|app| quil_forest::encode_shard_bit_path(app, &[false]))
+            .collect();
+        let confine = |damaged: bool| {
+            let core = if damaged { 9_613 } else { 9_614 };
+            let (db, _, crdt) = open_as(Some(quil_forest::StoreRole::Worker(core)));
+            let inner = db.inner();
+            let location = |app: Address, key: u8| Location {
+                app_address: app,
+                data_address: [key; 32],
+            };
+            for app in [APP, OTHER] {
+                for key in [1, 2, 129, 130] {
+                    crdt.add_vertex(&location(app, key), &[key; 48]).unwrap();
+                }
+            }
+            crdt.commit(1).unwrap();
+            // The removals' trees: a second phase of each application.
+            for app in [APP, OTHER] {
+                for key in [2, 130] {
+                    crdt.remove_vertex(&location(app, key)).unwrap();
+                }
+            }
+            crdt.commit(2).unwrap();
+            evict_outside(&crdt, &served).unwrap();
+            if damaged {
+                let mut watch = quil_forest::storage_health::DamageWatch::once("test pass");
+                assert!(watch.failed(
+                    Some(&inner),
+                    "Corruption: block checksum mismatch",
+                    std::time::Instant::now()
+                ));
+            }
+            let confined = crdt
+                .confine_forest(&served, 1)
+                .expect("a confinement whose deletions committed reports them");
+            let markers = [APP, OTHER].map(|app| {
+                (0..4u8)
+                    .filter(|phase| {
+                        let marker = [b"quil/forest-scope/sweep/v1/".as_slice(), &app, &[*phase]];
+                        inner.get(marker.concat()).unwrap().is_some()
+                    })
+                    .count()
+            });
+            (confined, markers)
+        };
+        let (sound, swept) = confine(false);
+        let (confined, kept) = confine(true);
+        assert!(sound.commits >= 4 && sound.nodes > 0, "{sound:?}");
+        assert_eq!(swept, [0, 0], "a finished sweep drops its marker");
+        let counts = |c: &quil_hypergraph::ForestConfinement| {
+            let records = (c.nodes, c.retained_nodes, c.stale_records, c.key_ranges);
+            (c.commits, records)
+        };
+        assert_eq!(counts(&confined), counts(&sound), "every phase is swept");
+        assert_eq!(kept, [sound.commits / 2; 2], "each sweep keeps its marker");
+        let told = format!("{confined:?}");
+        assert!(
+            told.contains("compaction_failed: Some(") && told.contains("withheld"),
+            "the first compaction's cause: {told}"
         );
     }
 }

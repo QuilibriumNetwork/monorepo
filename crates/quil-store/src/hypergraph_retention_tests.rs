@@ -620,7 +620,10 @@ fn measure_a_retention_pass_and_the_longest_commit_lock_wait_beside_it() {
         txn.commit().unwrap();
     }
     fixture.db.flush().unwrap();
-    fixture.db.compact_range(None::<&[u8]>, None::<&[u8]>);
+    fixture
+        .db
+        .compact_range(None::<&[u8]>, None::<&[u8]>)
+        .unwrap();
     eprintln!(
         "MEASURE built leaves={leaves} frames={frames} vertices={vertices} blob_versions={written} siblings={siblings} entries={entries} build_s={}",
         built.elapsed().as_secs()

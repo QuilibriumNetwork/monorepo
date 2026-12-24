@@ -5383,9 +5383,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "borsh",
+ "cc",
  "hex",
  "jmt",
  "libc",
+ "librocksdb-sys",
  "quil-tries",
  "quil-types",
  "rocksdb",

@@ -5,6 +5,9 @@
 //! Reads retain RocksDB's normal snapshot semantics. CRDT metadata and runtime
 //! cache publication still require the execution owner's higher-level locks.
 
+#[path = "compaction_read.rs"]
+mod compaction_read;
+
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::panic::Location;
@@ -46,6 +49,140 @@ pub enum DatabaseCommitError {
     OutsideKeyspace,
     #[error(transparent)]
     Storage(#[from] rocksdb::Error),
+    /// A range compaction failed ([`compact_range_checked`]).
+    #[error("range compaction failed: {0}")]
+    Compaction(String),
+    /// A range compaction did not start: reading the key span it would
+    /// rewrite failed ([`compact_range_checked`]). The store still writes.
+    #[error(
+        "range compaction skipped: reading the key span it would rewrite failed, so it did not \
+         start and the store still writes: {0}"
+    )]
+    CompactionSkipped(String),
+    /// No range compaction starts while the store is known to hold a
+    /// damaged block ([`CoordinatedDb::damage_known`]).
+    #[error(
+        "range compaction withheld: the store met a damaged block, which a compaction would read \
+         and then stop every later write"
+    )]
+    CompactionWithheld,
+}
+
+/// Why [`compact_range_checked`] failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RangeCompactionError {
+    /// Reading the files the compaction would take failed, so it did not
+    /// start: the store still writes.
+    Unread(String),
+    /// The compaction failed: RocksDB's cause, or the count where the store
+    /// recovered from it.
+    Failed(String),
+}
+
+impl std::fmt::Display for RangeCompactionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unread(cause) => write!(
+                f,
+                "range compaction skipped: reading the key span it would rewrite failed: {cause}"
+            ),
+            Self::Failed(cause) => write!(f, "range compaction failed: {cause}"),
+        }
+    }
+}
+
+/// Compact `[start, end]` of `family` (`None`: the default one) of `db`
+/// with `options`.
+///
+/// A compaction that reads a block failing its checksum makes RocksDB stop
+/// the store: every later write fails until it is reopened, and the next
+/// compaction meets the block again. A read meeting it only fails. So the
+/// table files the compaction would take are read first, with checksums,
+/// and a failure there skips the compaction
+/// ([`RangeCompactionError::Unread`]). That read costs about what the
+/// compaction itself reads of the table files: a narrow range stays cheap,
+/// however wide a file at level 0 is ([`compaction_read`]). Of the values
+/// in blob files it reads those the compaction moves, so an evicted range's
+/// cost nothing, and where the table files do not tell which it moves, as
+/// where it goes down several levels, every one they name.
+///
+/// The binding drops a manual compaction's status; a failed one counts in
+/// `rocksdb.background-errors`, and a store it stopped returns the cause
+/// from every later write, flush or read, so a rise reads the cause from a
+/// flush of `family` ([`RangeCompactionError::Failed`]).
+pub fn compact_range_checked<S: AsRef<[u8]>, E: AsRef<[u8]>>(
+    db: &DB,
+    family: Option<&rocksdb::ColumnFamily>,
+    start: Option<S>,
+    end: Option<E>,
+    options: &rocksdb::CompactOptions,
+) -> Result<(), RangeCompactionError> {
+    let start: Option<&[u8]> = start.as_ref().map(|key| key.as_ref());
+    let end: Option<&[u8]> = end.as_ref().map(|key| key.as_ref());
+    flush_before_compaction(db, family).map_err(RangeCompactionError::Failed)?;
+    let name = family_name(db, family);
+    compaction_read::read_compaction_files(db, family, name, start, end)
+        .map_err(RangeCompactionError::Unread)?;
+    compact_unread(db, family, start, end, options).map_err(RangeCompactionError::Failed)
+}
+
+/// The name of `family` of `db`; `None` where it is not in [`FAMILIES`].
+fn family_name(db: &DB, family: Option<&rocksdb::ColumnFamily>) -> Option<&'static str> {
+    let Some(family) = family else {
+        return Some(rocksdb::DEFAULT_COLUMN_FAMILY_NAME);
+    };
+    FAMILIES
+        .iter()
+        .copied()
+        .find(|name| db.cf_handle(name).is_some_and(|f| std::ptr::eq(f, family)))
+}
+
+/// Write out the records of `family` of `db` still in memory, as RocksDB
+/// does before a compaction of their range: that table file may overlap
+/// more than the range, and the compaction takes it too.
+fn flush_before_compaction(db: &DB, family: Option<&rocksdb::ColumnFamily>) -> Result<(), String> {
+    let held = |name| family_property(db, family, name) != Some(0);
+    if !held("rocksdb.num-entries-active-mem-table") && !held("rocksdb.num-entries-imm-mem-tables")
+    {
+        return Ok(());
+    }
+    match family {
+        Some(family) => db.flush_cf(family),
+        None => db.flush(),
+    }
+    .map_err(rocksdb::Error::into_string)
+}
+
+/// The compaction of [`compact_range_checked`], without the read before it.
+fn compact_unread(
+    db: &DB,
+    family: Option<&rocksdb::ColumnFamily>,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    options: &rocksdb::CompactOptions,
+) -> Result<(), String> {
+    const ERRORS: &str = "rocksdb.background-errors";
+    let errors = || db.property_int_value(ERRORS).ok().flatten().unwrap_or(0);
+    let before = errors();
+    match family {
+        Some(family) => db.compact_range_cf_opt(family, start, end, options),
+        None => db.compact_range_opt(start, end, options),
+    }
+    let after = errors();
+    if after <= before {
+        return Ok(());
+    }
+    let flushed = match family {
+        Some(family) => db.flush_cf(family),
+        None => db.flush(),
+    };
+    Err(match flushed {
+        Err(error) => error.into_string(),
+        Ok(()) => format!(
+            "RocksDB counted a background error during it ({ERRORS} {before} -> {after}) \
+             and the store recovered from it"
+        ),
+    })
 }
 
 fn conflict_scope(prefix: Option<&[u8]>, global_frame: Option<u64>) -> String {
@@ -1405,8 +1542,64 @@ impl CoordinatedDb {
         start: Option<S>,
         end: Option<E>,
         opts: &rocksdb::CompactOptions,
-    ) {
-        self.0.db.compact_range_cf_opt(family, start, end, opts);
+    ) -> Result<(), DatabaseCommitError> {
+        self.compact_checked(Some(family), start, end, opts)
+    }
+    /// Compact `[start, end]` of `family` ([`compact_range_checked`]); none
+    /// starts while the store is known to be damaged ([`Self::damage_known`]).
+    /// A damaged block met by the read before it, which then skips it, or by
+    /// the compaction is told as a pass's that runs once
+    /// ([`DamageWatch::once`](crate::storage_health::DamageWatch::once)):
+    /// the store counts as damaged until a restart. Any other failure is
+    /// warned here.
+    fn compact_checked<S: AsRef<[u8]>, E: AsRef<[u8]>>(
+        &self,
+        family: Option<&rocksdb::ColumnFamily>,
+        start: Option<S>,
+        end: Option<E>,
+        opts: &rocksdb::CompactOptions,
+    ) -> Result<(), DatabaseCommitError> {
+        if self.damage_known() {
+            return Err(DatabaseCommitError::CompactionWithheld);
+        }
+        let (cause, skipped) = match compact_range_checked(&self.0.db, family, start, end, opts) {
+            Ok(()) => return Ok(()),
+            Err(RangeCompactionError::Unread(cause)) => (cause, true),
+            Err(RangeCompactionError::Failed(cause)) => (cause, false),
+        };
+        let mut watch = crate::storage_health::DamageWatch::once("range compaction");
+        if !watch.failed(Some(self), &cause, Instant::now()) {
+            let class = crate::storage_health::error_class(&cause);
+            let store = crate::storage_health::store_name(self.store_role());
+            let error = crate::storage_health::redact_paths(&cause);
+            if skipped {
+                tracing::warn!(
+                    scope = "this node",
+                    %store,
+                    error_class = class,
+                    %error,
+                    action = "check this node's disk and the store's health; the store still \
+                              writes, and the next pass reads the span again",
+                    "store range compaction skipped: reading the key span it would rewrite \
+                     failed, so the space it was to free stays taken"
+                );
+            } else {
+                tracing::warn!(
+                    scope = "this node",
+                    %store,
+                    error_class = class,
+                    %error,
+                    action = "check this node's disk space and the store's health; where RocksDB \
+                              stopped the store, its next write fails naming the cause",
+                    "store range compaction failed: the space it was to free stays taken"
+                );
+            }
+        }
+        Err(if skipped {
+            DatabaseCommitError::CompactionSkipped(cause)
+        } else {
+            DatabaseCommitError::Compaction(cause)
+        })
     }
     /// Change the default column family's mutable options `options` (name,
     /// value) while the store is open, as RocksDB's `SetOptions`.
@@ -1436,16 +1629,20 @@ impl CoordinatedDb {
     pub fn flush_wal(&self, sync: bool) -> Result<(), rocksdb::Error> {
         self.0.db.flush_wal(sync)
     }
-    pub fn compact_range<S: AsRef<[u8]>, E: AsRef<[u8]>>(&self, start: Option<S>, end: Option<E>) {
-        self.0.db.compact_range(start, end);
+    pub fn compact_range<S: AsRef<[u8]>, E: AsRef<[u8]>>(
+        &self,
+        start: Option<S>,
+        end: Option<E>,
+    ) -> Result<(), DatabaseCommitError> {
+        self.compact_checked(None, start, end, &rocksdb::CompactOptions::default())
     }
     pub fn compact_range_opt<S: AsRef<[u8]>, E: AsRef<[u8]>>(
         &self,
         start: Option<S>,
         end: Option<E>,
         opts: &rocksdb::CompactOptions,
-    ) {
-        self.0.db.compact_range_opt(start, end, opts);
+    ) -> Result<(), DatabaseCommitError> {
+        self.compact_checked(None, start, end, opts)
     }
     #[track_caller]
     pub fn try_catch_up_with_primary(&self) -> Result<(), DatabaseCommitError> {
@@ -1870,6 +2067,22 @@ fn watched_writes(batch: &[u8], prefixes: &[Vec<u8>], list: bool) -> WatchedWrit
     };
     parse().unwrap_or(WatchedWrite::Unlisted)
 }
+
+#[cfg(test)]
+#[path = "compaction_damage_tests.rs"]
+mod compaction_damage_tests;
+
+#[cfg(test)]
+#[path = "compaction_bound_tests.rs"]
+mod compaction_bound_tests;
+
+#[cfg(test)]
+#[path = "compaction_blob_tests.rs"]
+mod compaction_blob_tests;
+
+#[cfg(test)]
+#[path = "compaction_pass_tests.rs"]
+mod compaction_pass_tests;
 
 #[cfg(test)]
 mod watched_write_tests {
@@ -2436,7 +2649,8 @@ mod file_bytes_tests {
             None,
             None,
             &rocksdb::CompactOptions::default(),
-        );
+        )
+        .unwrap();
         let after = db.family_file_bytes(REPLICA_CHUNKS_FAMILY).unwrap();
         eprintln!("REACH blobs-pinned after={after:?}");
         assert!(

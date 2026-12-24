@@ -1277,13 +1277,14 @@ impl RocksTreeStore {
 
     /// Compact this tree's key range through the bottommost level, so deleted
     /// records free their space even where no newer write overlaps them.
-    pub(crate) fn compact(&self) {
+    pub(crate) fn compact(&self) -> Result<()> {
         let (Some(db), Some(upper)) = (self.db.db(), self.prefix_upper_bound()) else {
-            return;
+            return Ok(());
         };
         let mut options = rocksdb::CompactOptions::default();
         options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::ForceOptimized);
-        db.compact_range_opt(Some(&self.prefix), Some(&upper), &options);
+        db.compact_range_opt(Some(&self.prefix), Some(&upper), &options)?;
+        Ok(())
     }
 
     /// Range-delete leaf values and preimages whose key hash lies in one of

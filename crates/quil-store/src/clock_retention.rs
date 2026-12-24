@@ -68,6 +68,10 @@ pub struct RequestPrune {
     /// ([`damage_known`](quil_forest::CoordinatedDb::damage_known)), so the
     /// pass did not compact.
     pub withheld: bool,
+    /// Why that compaction failed, which the store's compaction has told:
+    /// the bodies stay removed, and RocksDB's own compaction frees their
+    /// space.
+    pub compaction_failed: Option<String>,
 }
 
 fn store(error: impl std::fmt::Display) -> QuilError {
@@ -321,7 +325,8 @@ impl RocksClockStore {
         let dead_bytes = self.dead_request_bytes(&start, &end)?;
         let due = dead_bytes >= reclaim_at;
         let withheld = due && self.db.damage_known();
-        let compacted = due && !withheld;
+        let mut compacted = due && !withheld;
+        let mut compaction_failed = None;
         if compacted {
             // Bottommost files too: there the bodies usually sit. Dropping
             // their keys lets RocksDB delete a blob file of dead bodies
@@ -330,9 +335,15 @@ impl RocksClockStore {
             options.set_bottommost_level_compaction(
                 rocksdb::BottommostLevelCompaction::ForceOptimized,
             );
-            self.db
-                .compact_range_opt(Some(&start), Some(&end), &options);
-            self.collect_mixed_blob_files()?;
+            // The deletion has committed: a failure here keeps its counts.
+            compaction_failed = self
+                .db
+                .compact_range_opt(Some(&start), Some(&end), &options)
+                .map_err(store)
+                .and_then(|()| self.collect_mixed_blob_files())
+                .err()
+                .map(|error| error.to_string());
+            compacted = compaction_failed.is_none();
         }
         Ok(RequestPrune {
             retained_from: Some(limit),
@@ -340,6 +351,7 @@ impl RocksClockStore {
             dead_bytes,
             compacted,
             withheld,
+            compaction_failed,
         })
     }
 
@@ -986,6 +998,38 @@ mod tests {
         s.db.put(b"probe", b"2").unwrap();
     }
 
+    /// A pass whose compaction meets a damaged block no pass met before has
+    /// deleted the bodies: it reports them with the compaction's cause.
+    #[test]
+    fn a_request_prune_keeps_its_counts_when_its_compaction_fails() {
+        use crate::test_damage::{flip_in_table, noise};
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        assert!(s.db.register_store(quil_forest::StoreRole::Worker(7_402)));
+        for n in 1..=20 {
+            s.put_global_frame(&frame_with_bodies(n, 1, 64), None)
+                .unwrap();
+        }
+        let staged = encoding::clock_shard_staged_key(&[1; 32], 1);
+        s.db.put(&staged, noise(501, 8_192)).unwrap();
+        s.db.flush().unwrap();
+        flip_in_table(dir.path(), &noise(501, 8_192));
+
+        let pass = s
+            .prune_global_frame_requests_reclaiming_at(5, 0)
+            .expect("a pass whose deletion committed reports it");
+
+        s.db.put(b"probe", b"1").expect("the store still writes");
+        assert_eq!((pass.retained_from, pass.compacted), (Some(15), false));
+        let told = format!("{pass:?}");
+        assert!(
+            pass.frames > 0
+                && told.contains("compaction_failed: Some(")
+                && told.contains("Corruption"),
+            "{told}"
+        );
+    }
+
     const BODY: usize = 16 << 10;
 
     /// Frames 1..=`frames` with two 16 KiB bodies each, settled into the
@@ -1007,7 +1051,8 @@ mod tests {
         // Rewritten, not moved whole: a flush writes one file.
         let mut options = rocksdb::CompactOptions::default();
         options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
-        s.db.compact_range_opt::<&[u8], &[u8]>(None, None, &options);
+        s.db.compact_range_opt::<&[u8], &[u8]>(None, None, &options)
+            .unwrap();
         let request_files = s
             .db
             .live_files()
@@ -1511,7 +1556,7 @@ mod tests {
                     // The step the fix removed, as the pass ran it.
                     let first = encoding::clock_global_frame_request_key(previous, 0);
                     let end = encoding::clock_global_frame_request_key(limit, 0);
-                    s.db.compact_range(Some(&first), Some(&end));
+                    s.db.compact_range(Some(&first), Some(&end)).unwrap();
                 }
                 let this_pass_ms = timer.elapsed().as_millis();
                 settle(&s);

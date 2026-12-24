@@ -27,7 +27,12 @@ tracing = "0.1"
 anyhow = "1"
 # statvfs of a store's filesystem (storage_health).
 libc = "0.2"
+# src/table_read.cc includes this exact RocksDB's internal headers.
+librocksdb-sys = { version = "=0.16.0", default-features = false }
 tempfile = "3"
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 criterion = "0.5"

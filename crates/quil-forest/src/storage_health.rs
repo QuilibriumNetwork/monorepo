@@ -548,7 +548,7 @@ impl StoreState {
     }
 }
 
-fn store_name(role: Option<StoreRole>) -> String {
+pub(crate) fn store_name(role: Option<StoreRole>) -> String {
     role.map_or_else(|| "unregistered".to_string(), |role| role.to_string())
 }
 
