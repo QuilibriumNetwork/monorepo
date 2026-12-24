@@ -341,17 +341,20 @@ fn render_messages(records: &[crate::RecentMessage]) -> Vec<u8> {
 }
 
 /// The `/messages` body for `limit` at `now`, reusing the ring's cached one;
-/// `None` while the bodies alive use up their budget.
+/// `None` while the bodies alive use up their budget, or those of `source`
+/// its share of it.
 fn messages_body(
     ring: &crate::RecentMessageRing,
+    source: Option<crate::ClientSource>,
     limit: usize,
     now: Instant,
 ) -> Option<axum::body::Bytes> {
-    ring.cached_body(limit, now, MESSAGES_CACHE_MAX_AGE, render_messages)
+    ring.cached_body(source, limit, now, MESSAGES_CACHE_MAX_AGE, render_messages)
 }
 
 pub async fn handle_messages(
     method: Method,
+    source: Option<axum::Extension<crate::ClientSource>>,
     State(state): State<ExplorerState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -366,7 +369,8 @@ pub async fn handle_messages(
             }
         }
     }
-    match messages_body(&state.messages, limit, Instant::now()) {
+    let source = source.map(|axum::Extension(source)| source);
+    match messages_body(&state.messages, source, limit, Instant::now()) {
         // The body holds its share of the response budget already.
         Some(body) => {
             let mut resp = build_response(StatusCode::OK, body, None);
@@ -3662,7 +3666,7 @@ mod tests {
         let ring = crate::RecentMessageRing::new(4);
         ring.record(recent(at, &[0x01, 0xAB], &[0x00, 0xFF]));
         ring.record(recent(at, &[0x02], &[]));
-        let body = messages_body(&ring, 50, Instant::now()).unwrap();
+        let body = messages_body(&ring, None, 50, Instant::now()).unwrap();
         // Newest first; hex lowercase; every field present; trailing newline.
         let expected = concat!(
             r#"[{"timestamp":"2023-11-14T22:13:20.000000005Z","from":"02","bitmask":"bb","seqno":"","signature":"5147","key":"","data":""},"#,
@@ -3676,7 +3680,7 @@ mod tests {
         // Empty ring: an empty array, as before.
         let empty = crate::RecentMessageRing::new(4);
         assert_eq!(
-            &messages_body(&empty, 50, Instant::now()).unwrap()[..],
+            &messages_body(&empty, None, 50, Instant::now()).unwrap()[..],
             b"[]\n"
         );
     }
@@ -3686,22 +3690,22 @@ mod tests {
         let ring = crate::RecentMessageRing::new(8);
         ring.push_received(&[1], &[2], &[3]);
         let t0 = Instant::now();
-        let first = messages_body(&ring, 50, t0).unwrap();
+        let first = messages_body(&ring, None, 50, t0).unwrap();
         assert_eq!(
             first.as_ptr(),
-            messages_body(&ring, 50, t0 + Duration::from_secs(30))
+            messages_body(&ring, None, 50, t0 + Duration::from_secs(30))
                 .unwrap()
                 .as_ptr()
         );
         // A push within the window is not shown yet; beyond it, it is.
         ring.push_received(&[4], &[2], &[3]);
-        let soon = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE / 2).unwrap();
+        let soon = messages_body(&ring, None, 50, t0 + MESSAGES_CACHE_MAX_AGE / 2).unwrap();
         assert_eq!(first.as_ptr(), soon.as_ptr());
-        let later = messages_body(&ring, 50, t0 + MESSAGES_CACHE_MAX_AGE * 2).unwrap();
+        let later = messages_body(&ring, None, 50, t0 + MESSAGES_CACHE_MAX_AGE * 2).unwrap();
         assert_ne!(first, later);
         assert_eq!(later.iter().filter(|b| **b == b'{').count(), 2);
         // Another limit is not served the cached body.
-        let one = messages_body(&ring, 1, t0 + MESSAGES_CACHE_MAX_AGE * 2).unwrap();
+        let one = messages_body(&ring, None, 1, t0 + MESSAGES_CACHE_MAX_AGE * 2).unwrap();
         assert_eq!(one.iter().filter(|b| **b == b'{').count(), 1);
     }
 
@@ -3722,7 +3726,7 @@ mod tests {
         }
         let get = |limit: &str| {
             let params = HashMap::from([("limit".to_string(), limit.to_string())]);
-            handle_messages(Method::GET, State(state.clone()), Query(params))
+            handle_messages(Method::GET, None, State(state.clone()), Query(params))
         };
         let (mut held, mut held_bytes, mut refused) = (Vec::new(), 0u64, 0);
         let requests = 6;
@@ -3794,6 +3798,7 @@ mod tests {
     fn short_limits(max_connections: usize) -> crate::ConnLimits {
         crate::ConnLimits {
             max_connections,
+            connections_per_source: max_connections,
             header_read_timeout: Duration::from_secs(1),
             write_deadline: Duration::from_secs(15),
         }
@@ -3819,14 +3824,31 @@ mod tests {
         (addr, stop)
     }
 
+    /// Open a connection from 127.0.0.`host`: each is a source of its own.
+    async fn connect_from(host: u8, addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, host], 0).into()).unwrap();
+        socket.connect(addr).await.unwrap()
+    }
+
     /// Open a connection and send one HTTP/1.1 request on it.
     async fn send_request(
         addr: std::net::SocketAddr,
         method: &str,
         path: &str,
     ) -> tokio::net::TcpStream {
+        send_request_from(1, addr, method, path).await
+    }
+
+    /// [`send_request`] from the source 127.0.0.`host`.
+    async fn send_request_from(
+        host: u8,
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+    ) -> tokio::net::TcpStream {
         use tokio::io::AsyncWriteExt as _;
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut stream = connect_from(host, addr).await;
         let request = format!("{method} {path} HTTP/1.1\r\nHost: explorer\r\n\r\n");
         stream.write_all(request.as_bytes()).await.unwrap();
         stream
@@ -3885,8 +3907,9 @@ mod tests {
         let held = ring_of_large_messages(&state.messages);
         let (addr, _stop) = serve_on_loopback_within(state, short_limits(16)).await;
         let mut clients = Vec::new();
-        for limit in [held, held - 1] {
-            let mut stream = send_request(addr, "GET", &format!("/messages?limit={limit}")).await;
+        for (host, limit) in [(2, held), (3, held - 1)] {
+            let path = format!("/messages?limit={limit}");
+            let mut stream = send_request_from(host, addr, "GET", &path).await;
             let (status, length, read) = read_head(&mut stream).await.expect("a response");
             assert!(status.contains(" 200 "), "limit {limit}: {status}");
             clients.push((stream, length, read));
@@ -3906,9 +3929,9 @@ mod tests {
         // either client's).
         let served = served_within(Duration::from_secs(60), || async {
             let mut both = Vec::new();
-            for limit in [held - 2, held - 3] {
-                let mut stream =
-                    send_request(addr, "GET", &format!("/messages?limit={limit}")).await;
+            for (host, limit) in [(1, held - 2), (4, held - 3)] {
+                let path = format!("/messages?limit={limit}");
+                let mut stream = send_request_from(host, addr, "GET", &path).await;
                 let head = read_head(&mut stream).await;
                 if !head.is_some_and(|(status, _, _)| status.contains(" 200 ")) {
                     return false;
@@ -4098,8 +4121,10 @@ mod tests {
         const MAX_CONNECTIONS: usize = 256;
         let (addr, _stop) = serve_on_loopback(state_with_shards(&[], None)).await;
         let mut open = Vec::new();
-        for _ in 0..MAX_CONNECTIONS - 1 {
-            open.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        for i in 0..MAX_CONNECTIONS - 1 {
+            // Four sources, each within its share.
+            let host = 2 + (i % 4) as u8;
+            open.push(connect_from(host, addr).await);
         }
         let mut last = send_request(addr, "OPTIONS", "/messages").await;
         let (status, _, _) = read_head(&mut last).await.expect("a response");
@@ -4133,6 +4158,137 @@ mod tests {
         assert!(served, "no connection was served after one closed");
     }
 
+    /// One source opens as many connections as the explorer keeps: it is
+    /// held to its share of them, others are served meanwhile, and it is
+    /// served again once its own close.
+    #[tokio::test]
+    async fn one_source_leaves_connections_to_others() {
+        let (addr, _stop) = serve_on_loopback(state_with_shards(&[], None)).await;
+        let mut open = Vec::new();
+        for _ in 0..256 {
+            open.push(connect_from(2, addr).await);
+        }
+        let mut other = send_request_from(3, addr, "OPTIONS", "/messages").await;
+        let served = read_head(&mut other).await.map(|head| head.0);
+        println!("REACH source-share connections other={served:?}");
+        assert!(
+            served.as_ref().is_some_and(|s| s.contains(" 204 ")),
+            "one source's connections closed the explorer to another: {served:?}",
+        );
+        let mut more = send_request_from(2, addr, "OPTIONS", "/messages").await;
+        assert!(
+            read_head(&mut more).await.is_none(),
+            "a source at its share was given another connection",
+        );
+        drop(open);
+        let again = served_within(Duration::from_secs(60), || async {
+            let mut stream = send_request_from(2, addr, "OPTIONS", "/messages").await;
+            read_head(&mut stream).await.is_some()
+        })
+        .await;
+        assert!(
+            again,
+            "the source's connections did not return to its share"
+        );
+    }
+
+    /// Ask for `path` from the source 127.0.0.`host`: the status, the bytes
+    /// of its body left unread, and the connection.
+    async fn ask(
+        host: u8,
+        addr: std::net::SocketAddr,
+        path: &str,
+    ) -> (String, u64, tokio::net::TcpStream) {
+        let mut stream = send_request_from(host, addr, "GET", path).await;
+        let (status, length, read) = read_head(&mut stream).await.expect("a response");
+        (status, length - read, stream)
+    }
+
+    /// One source leaves as many responses unread as the budget holds: it is
+    /// held to its share of the bytes, others are served meanwhile, and it
+    /// is served again once its responses are gone.
+    #[tokio::test]
+    async fn one_source_leaves_response_bytes_to_others() {
+        let state = state_with_shards(&[], None);
+        cache_put(&state, "shard-summary".into(), vec![0x5A; 24 << 20].into());
+        let (addr, _stop) = serve_on_loopback(state).await;
+        let (mut unread, mut refused) = (Vec::new(), 0);
+        for _ in 0..12 {
+            let (status, _, stream) = ask(2, addr, "/provers/shards").await;
+            if status.contains(" 200 ") {
+                unread.push(stream);
+            } else {
+                assert!(status.contains(" 503 "), "{status}");
+                refused += 1;
+            }
+        }
+        let (status, _, _other) = ask(3, addr, "/provers/shards").await;
+        println!(
+            "REACH source-share bytes unread={} refused={refused} other={status}",
+            unread.len(),
+        );
+        assert!(
+            status.contains(" 200 "),
+            "one source's {} unread responses left no budget for another: {status}",
+            unread.len(),
+        );
+        assert!(refused > 0, "the source was not held to its share");
+        drop(unread);
+        let again = served_within(Duration::from_secs(60), || async {
+            ask(2, addr, "/provers/shards").await.0.contains(" 200 ")
+        })
+        .await;
+        assert!(again, "the source's bytes did not return to its share");
+    }
+
+    /// A source alone is served the largest `/messages` body; while it keeps
+    /// that unread it is refused a second one, and another source is not.
+    #[tokio::test]
+    async fn one_source_leaves_a_messages_body_to_others() {
+        let state = state_with_shards(&[], None);
+        let held = ring_of_large_messages(&state.messages);
+        let (addr, _stop) = serve_on_loopback(state).await;
+        let first = ask(2, addr, &format!("/messages?limit={held}")).await;
+        assert!(first.0.contains(" 200 "), "the largest body: {}", first.0);
+        let second = ask(2, addr, &format!("/messages?limit={}", held - 1)).await;
+        let other = ask(3, addr, &format!("/messages?limit={}", held - 2)).await;
+        println!(
+            "REACH source-share messages second={} other={}",
+            second.0, other.0
+        );
+        assert!(
+            other.0.contains(" 200 "),
+            "one source's unread /messages bodies left no budget for another: {}",
+            other.0,
+        );
+        assert!(second.0.contains(" 503 "), "past its share: {}", second.0);
+    }
+
+    /// The `/messages` body kept for later requests, held by no response,
+    /// does not keep other responses out of the budget.
+    #[tokio::test]
+    async fn an_idle_messages_body_makes_room_for_responses() {
+        use tokio::io::AsyncReadExt as _;
+        let state = state_with_shards(&[], None);
+        let held = ring_of_large_messages(&state.messages);
+        cache_put(&state, "shard-summary".into(), vec![0x5A; 24 << 20].into());
+        let (addr, _stop) = serve_on_loopback(state).await;
+        let (_, unread, mut reader) = ask(2, addr, &format!("/messages?limit={held}")).await;
+        let mut body = (&mut reader).take(unread);
+        let read = tokio::io::copy(&mut body, &mut tokio::io::sink()).await;
+        assert_eq!(read.unwrap(), unread);
+        let mut responses = Vec::new();
+        for i in 0..8 {
+            responses.push(ask(3 + i % 2, addr, "/provers/shards").await);
+        }
+        let refused = responses.iter().filter(|r| !r.0.contains(" 200 ")).count();
+        println!("REACH source-share idle body refused={refused} of 8");
+        assert_eq!(
+            refused, 0,
+            "a /messages body no client reads kept responses out of the budget",
+        );
+    }
+
     /// A `/messages` body the budget cannot cover is refused before it is
     /// rendered, so the bodies in memory at once stay within the budget.
     #[test]
@@ -4142,7 +4298,7 @@ mod tests {
         let renders = std::cell::Cell::new(0);
         let now = Instant::now();
         let get = |limit: usize| {
-            ring.cached_body(limit, now, MESSAGES_CACHE_MAX_AGE, |recs| {
+            ring.cached_body(None, limit, now, MESSAGES_CACHE_MAX_AGE, |recs| {
                 renders.set(renders.get() + 1);
                 render_messages(recs)
             })
@@ -4179,7 +4335,7 @@ mod tests {
         let renders = std::cell::Cell::new(0);
         let now = Instant::now();
         let get = |limit: usize| {
-            ring.cached_body(limit, now, MESSAGES_CACHE_MAX_AGE, |recs| {
+            ring.cached_body(None, limit, now, MESSAGES_CACHE_MAX_AGE, |recs| {
                 renders.set(renders.get() + 1);
                 render_messages(recs)
             })

@@ -11,7 +11,8 @@
 //! The node's own identity, which its workers and its own client present,
 //! keeps the service's own limit.
 
-use std::future::{ready, Ready};
+use std::future::{ready, Future, Ready};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -22,7 +23,7 @@ use tonic::server::NamedService;
 use tonic::Status;
 
 use crate::peer_auth_middleware::AuthenticatedPeer;
-use crate::request_budget::{self, BudgetedBody, Held};
+use crate::request_budget::{self, BudgetedBody, Floor, Held};
 
 /// A request of fixed fields, keys, cursors or filters. The largest is a
 /// batch of [`MAX_FOREST_BATCH_KEYS`](crate::global_service::MAX_FOREST_BATCH_KEYS)
@@ -301,7 +302,7 @@ where
 {
     type Response = S::Response;
     type Error = S::Error;
-    type Future = Either<Ready<Result<S::Response, S::Error>>, Held<S::Future>>;
+    type Future = Either<Ready<Result<S::Response, S::Error>>, Answered<S::Future>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
         self.inner.poll_ready(cx)
@@ -321,17 +322,45 @@ where
         };
         let mut service = (self.with_limit)(self.inner.clone(), limit);
         if own {
-            return Either::Right(Held::new(service.call(request), None));
+            return Either::Right(Answered {
+                held: Held::new(service.call(request), None),
+                floor: None,
+            });
         }
         match request_budget::admit(&request, &path, weight_for(&path)) {
             Ok(ticket) => {
                 let held = ticket.clone();
                 let request =
                     request.map(|body| tonic::body::boxed(BudgetedBody::new(body, held, limit)));
-                Either::Right(Held::new(service.call(request), Some(ticket)))
+                Either::Right(Answered {
+                    floor: Some(ticket.floor()),
+                    held: Held::new(service.call(request), Some(ticket)),
+                })
             }
             Err(refusal) => Either::Left(ready(Ok(refusal.into_http()))),
         }
+    }
+}
+
+/// A response future that puts its request's floor on the response, for
+/// [`crate::answer_budget::AnswerLayer`] to keep until the answer is read.
+pub struct Answered<F> {
+    held: Held<F>,
+    floor: Option<Arc<Floor>>,
+}
+
+impl<F, E> Future for Answered<F>
+where
+    F: Future<Output = Result<http::Response<BoxBody>, E>> + Unpin,
+{
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let mut answer = std::task::ready!(Pin::new(&mut self.held).poll(cx));
+        if let (Ok(response), Some(floor)) = (&mut answer, self.floor.take()) {
+            response.extensions_mut().insert(floor);
+        }
+        Poll::Ready(answer)
     }
 }
 

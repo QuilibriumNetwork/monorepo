@@ -38,7 +38,7 @@ chrono = "0.4"
 sha2 = "0.10"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 # The ignored production-index measurement opens a node store read-only
 # and wires the explorer over it as an archive does.

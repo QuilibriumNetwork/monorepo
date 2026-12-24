@@ -28,7 +28,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use tonic::transport::server::Connected;
+use tower::layer::util::{Identity, Stack};
 
+use crate::answer_budget::{AnswerLayer, Closer};
 use crate::request_budget::{PeerBudget, StandingCache};
 
 /// A secured `:8340` stream: tokio I/O over the sntrup761 PQNoise AEAD session.
@@ -48,6 +50,10 @@ pub struct PqConnectInfo {
     pub budget: Option<Arc<PeerBudget>>,
     /// The caller's standing, shared by the connection's requests.
     pub standing: Arc<StandingCache>,
+    /// The peer is this node itself: one of its workers or its own client.
+    pub own: bool,
+    /// Closes the connection when the peer leaves answers unread.
+    pub closer: Arc<Closer>,
 }
 
 /// Server-side secured stream: the PQNoise tokio stream plus the verified peer
@@ -59,6 +65,8 @@ pub struct PqServerStream {
     source: Option<IpAddr>,
     budget: Option<Arc<PeerBudget>>,
     standing: Arc<StandingCache>,
+    own: bool,
+    closer: Arc<Closer>,
     /// The connection's place under the listener's caps, released with it.
     _slot: Option<crate::connection_limits::ConnectionSlot>,
 }
@@ -89,6 +97,8 @@ impl Connected for PqServerStream {
             source: self.source,
             budget: self.budget.clone(),
             standing: self.standing.clone(),
+            own: self.own,
+            closer: self.closer.clone(),
         }
     }
 }
@@ -101,6 +111,7 @@ impl AsyncRead for PqServerStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        self.closer.check_read(cx)?;
         Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
@@ -111,9 +122,11 @@ impl AsyncWrite for PqServerStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.closer.check_write(cx)?;
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.closer.check_write(cx)?;
         Pin::new(&mut self.inner).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -159,6 +172,7 @@ pub async fn pq_server_handshake(
     let _ = tcp.set_nodelay(true);
     let source = tcp.peer_addr().ok().map(|addr| addr.ip());
     let kp = keypair_from_falcon(falcon_signing_key)?;
+    let own = kp.public().to_peer_id();
     let (peer_id, pq) = pq_upgrade(kp, tcp.compat(), /* initiator */ false)
         .await
         .map_err(pq_to_io)?;
@@ -168,6 +182,8 @@ pub async fn pq_server_handshake(
         source,
         budget: None,
         standing: Arc::default(),
+        own: peer_id == own,
+        closer: Arc::default(),
         _slot: None,
     })
 }
@@ -189,9 +205,16 @@ pub const PEER_STREAM_WINDOW: u32 = 8 << 20;
 /// requests as they arrive, up to their limits ([`crate::request_limits`]).
 pub const PEER_CONNECTION_WINDOW: u32 = 16 << 20;
 
-/// The `:8340` server builder, with the transport's flow-control windows.
-pub fn peer_server() -> tonic::transport::Server {
+/// The `:8340` server builder.
+pub type PeerServer = tonic::transport::Server<PeerLayers>;
+/// What it puts around every service.
+pub type PeerLayers = Stack<AnswerLayer, Identity>;
+
+/// The `:8340` server builder, with the transport's flow-control windows and
+/// a bound on what its callers leave unread.
+pub fn peer_server() -> PeerServer {
     tonic::transport::Server::builder()
+        .layer(AnswerLayer)
         .initial_stream_window_size(PEER_STREAM_WINDOW)
         .initial_connection_window_size(PEER_CONNECTION_WINDOW)
 }

@@ -75,6 +75,7 @@ mod mem_stats;
 mod storage_watch;
 
 mod metrics_tui;
+mod prometheus_http;
 mod rpc_metrics;
 mod runtime_heartbeat;
 
@@ -408,9 +409,7 @@ async fn node_main() -> anyhow::Result<ExitCode> {
 
     // Unified prometheus HTTP endpoint (`--prometheus-server <addr>`, Go
     // parity with `-prometheus-server`): serves the facade recorder's
-    // snapshot plus the p2p prometheus-client families on every GET. A
-    // deliberately minimal HTTP/1.1 responder (Connection: close) — scrape
-    // traffic doesn't justify a web framework dependency.
+    // snapshot plus the p2p prometheus-client families on every GET.
     if let (Some(sock), Some(h)) = (prometheus_http_addr, metrics_handle.as_ref().cloned()) {
         sup.run_until_cancelled("prometheus-http", move |_token| async move {
             let listener = match tokio::net::TcpListener::bind(sock).await {
@@ -423,40 +422,19 @@ async fn node_main() -> anyhow::Result<ExitCode> {
                     return Ok(());
                 }
             };
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                };
-                let h = h.clone();
-                tokio::spawn(async move {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    // Drain the request head (we answer every GET the same
-                    // way); bounded read with a short deadline so a stalled
-                    // client can't pin the task.
-                    let mut buf = [0u8; 2048];
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        stream.read(&mut buf),
-                    )
-                    .await;
-                    let mut body = h.render();
-                    let extra = rpc_metrics::extra_metrics_render();
-                    if !extra.is_empty() {
-                        if !body.ends_with('\n') {
-                            body.push('\n');
-                        }
-                        body.push_str(&extra);
+            let render = move || {
+                let mut body = h.render();
+                let extra = rpc_metrics::extra_metrics_render();
+                if !extra.is_empty() {
+                    if !body.ends_with('\n') {
+                        body.push('\n');
                     }
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                });
-            }
+                    body.push_str(&extra);
+                }
+                body
+            };
+            prometheus_http::serve(listener, render, prometheus_http::Limits::SERVED).await;
+            Ok(())
         });
     }
 

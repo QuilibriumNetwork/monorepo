@@ -559,13 +559,13 @@ fn refusing_begins_at_a_refusal_and_ends_after_a_quiet_minute() {
 }
 
 /// The cut index as a scan of the requests rebuilds it: the requests that
-/// can be cut, arriving and idle, and per holder and in all what the others
-/// and the idle hold, and what the others alone do.
-type Index = ([Cuttable; 2], Totals, Totals);
+/// can be cut, arriving, idle and unread answers' floors, and per holder and
+/// in all what the others and the idle hold, and what the others alone do.
+type Index = ([Cuttable; 3], Totals, Totals);
 type Totals = (HashMap<Key, [usize; 2]>, [usize; 2]);
 
 fn scanned_index(state: &State, class: Class) -> Index {
-    let mut cuttable: [Cuttable; 2] = Default::default();
+    let (mut cuttable, mut unread) = (<[Cuttable; 2]>::default(), Cuttable::default());
     let (mut pinned, mut closed) = (Totals::default(), Totals::default());
     let holders = &state.classes[class.index()].holders;
     for (&id, request) in &state.requests {
@@ -576,6 +576,12 @@ fn scanned_index(state: &State, class: Class) -> Index {
         for lane in [SMALL, LARGE] {
             let charged = request.in_lane(lane);
             if charged == 0 {
+                continue;
+            }
+            if request.unread.is_some() && request.held == [0, 0] {
+                let sets = unread.requests.entry(key.clone()).or_default();
+                sets[lane].insert((charged, id));
+                unread.by_holding[lane].insert((holders[key][lane], key.clone()));
                 continue;
             }
             if request.handed || request.closed {
@@ -593,12 +599,13 @@ fn scanned_index(state: &State, class: Class) -> Index {
             }
         }
     }
-    (cuttable, pinned, closed)
+    let [arriving, idle] = cuttable;
+    ([arriving, idle, unread], pinned, closed)
 }
 
 /// The victim's holder's holding and the victim's charge, by a scan of
 /// every request: whether each can be cut is worked out here from what is
-/// held now.
+/// held now. An unread answer's floor always can.
 fn victim_by_scan(
     state: &State,
     class: Class,
@@ -611,14 +618,17 @@ fn victim_by_scan(
     state
         .requests
         .values()
-        .filter(|request| request.class == class && !request.ended && !request.closed)
+        .filter(|request| request.class == class && !request.ended)
         .filter(|request| request.key != *key && request.in_lane(lane) > 0)
-        .filter(|request| {
-            !request.handed
+        .map(|request| (request, request.unread.is_some() && request.held == [0, 0]))
+        .filter(|(request, unread)| *unread || !request.closed)
+        .filter(|(request, unread)| {
+            *unread
+                || !request.handed
                 || pinned[&request.key][lane] > POOL[lane] / 8
                 || pinned_all[lane] > POOL[lane] / 2
         })
-        .map(|request| {
+        .map(|(request, _)| {
             let holding = state.holding(class, &request.key, lane);
             (holding, &request.key, request.in_lane(lane))
         })
@@ -628,8 +638,8 @@ fn victim_by_scan(
 }
 
 /// Requests of four networks and two provers are admitted, charged,
-/// handed over, their bodies closed, and dropped at random, overfilling
-/// the lanes: after each step the cut index equals a scan, and the victim
+/// handed over, their bodies closed, their answers left unread and read
+/// again, and dropped at random, overfilling the lanes: after each step the cut index equals a scan, and the victim
 /// it picks is the one a scan of every request picks.
 #[test]
 fn the_cut_index_matches_a_scan() {
@@ -644,6 +654,7 @@ fn the_cut_index_matches_a_scan() {
     let mut live: Vec<Arc<Ticket>> = Vec::new();
     let mut cuts = 0;
     let (mut past_one, mut past_all) = (false, false);
+    let (mut offered, connection) = (0, Arc::new(Closer::default()));
     for step in 0..3000 {
         let identity: &[u8] = [b"prover-a", b"prover-b", b"stranger"][next(3)];
         let standing = budget.standing(identity);
@@ -670,6 +681,14 @@ fn the_cut_index_matches_a_scan() {
             if next(4) == 0 {
                 let _ = live[at].body_ended();
             }
+            if next(3) == 0 {
+                // The first ends its request's work, as a returned handler.
+                budget.answered(live[at].id);
+                budget.offer(live[at].id, Some(connection.clone()));
+            }
+            if next(6) == 0 {
+                budget.offer(live[next(live.len())].id, None);
+            }
             if next(5) == 0 {
                 live.swap_remove(next(live.len()));
             }
@@ -683,8 +702,12 @@ fn the_cut_index_matches_a_scan() {
         for class in [Class::Other, Class::Prover] {
             let class_state = &state.classes[class.index()];
             let (cuttable, (pinned, pinned_all), closed) = scanned_index(&state, class);
-            for kind in [ARRIVING, IDLE] {
-                let (index, scan) = (&class_state.cuttable[kind], &cuttable[kind]);
+            offered += cuttable[2].requests.len();
+            let [arriving, idle] = &class_state.cuttable;
+            for (index, scan) in [arriving, idle, &class_state.unread]
+                .into_iter()
+                .zip(&cuttable)
+            {
                 assert_eq!(
                     index.by_holding, scan.by_holding,
                     "INDEX: step {step}: the holders' order differs from a scan"
@@ -731,6 +754,7 @@ fn the_cut_index_matches_a_scan() {
         cuts > 0,
         "INDEX: no request was cut, so the lanes never filled"
     );
+    assert!(offered > 0, "INDEX: no unread answer's floor was offered");
     assert!(past_one, "INDEX: no holder alone went past its share");
     assert!(past_all, "INDEX: the holders never went past half a lane");
     drop(live);
@@ -741,6 +765,7 @@ fn the_cut_index_matches_a_scan() {
     for class in &state.classes {
         assert!(
             class.cuttable == <[Cuttable; 2]>::default()
+                && class.unread == Cuttable::default()
                 && class.pinned.is_empty()
                 && class.pinned_all == [0, 0]
                 && class.closed.is_empty()
@@ -748,6 +773,37 @@ fn the_cut_index_matches_a_scan() {
             "INDEX: entries stayed after every request ended"
         );
     }
+}
+
+/// A network's requests are answered and their answers go unread, so it may
+/// have as many more in work; then it reads the first ones again. What
+/// nothing can cut stays its part of the lane.
+#[tokio::test]
+async fn floors_read_again_stay_in_their_holders_part() {
+    let budget = budget(BudgetConfig::default());
+    let unread = ended_until_refused(&budget, [1, 1, 1], 3, 0).await;
+    let connection = Arc::new(Closer::default());
+    for ticket in &unread {
+        budget.offer(ticket.id, Some(connection.clone()));
+    }
+    let more = ended_until_refused(&budget, [1, 1, 1], 3, 0).await;
+    assert_eq!(
+        more.len(),
+        unread.len(),
+        "AGAIN: unread answers' floors count as requests in work"
+    );
+    for ticket in &unread {
+        budget.offer(ticket.id, None);
+    }
+    let fixed = || budget.state.lock().classes[Class::Other.index()].closed_all[SMALL];
+    assert!(
+        fixed() <= POOL[SMALL] / 4,
+        "AGAIN: nothing can cut {} bytes of a network that read again",
+        fixed()
+    );
+    drop(more);
+    budget.offer(unread[0].id, None);
+    assert_eq!(fixed(), FLOOR, "AGAIN: a floor read again stays on offer");
 }
 
 /// Observed classes take what they would be refused, and count it.

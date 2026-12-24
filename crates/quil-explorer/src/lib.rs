@@ -30,10 +30,12 @@ pub mod discovery;
 pub mod handlers;
 pub mod message_ring;
 pub mod production;
+mod sources;
 pub mod supply_index;
 pub mod token_ops;
 
 pub use message_ring::{RecentMessage, RecentMessageRing};
+pub use sources::{ClientSource, SourceShare};
 
 /// Per-shard metadata provider, structurally identical to
 /// `quil_rpc::global_service::AppShardsProvider`: given a 35-byte
@@ -238,7 +240,8 @@ pub const MAX_IN_FLIGHT: usize = 64;
 /// Connections the explorer keeps open at once; one beyond them is closed
 /// as soon as it is accepted. [`HEADER_READ_TIMEOUT`] closes idle ones and
 /// [`WRITE_DEADLINE`] unread ones, so a client keeps a slot only while it
-/// sends requests and reads their responses.
+/// sends requests and reads their responses. One client source keeps at
+/// most its [`SourceShare`] of them.
 pub const MAX_CONNECTIONS: usize = 256;
 
 /// A response not written out this long after its request arrived fails
@@ -256,6 +259,8 @@ pub const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ConnLimits {
     pub(crate) max_connections: usize,
+    /// How many of them one client source may keep.
+    pub(crate) connections_per_source: usize,
     pub(crate) header_read_timeout: std::time::Duration,
     pub(crate) write_deadline: std::time::Duration,
 }
@@ -263,6 +268,7 @@ pub(crate) struct ConnLimits {
 impl ConnLimits {
     pub(crate) const SERVED: Self = Self {
         max_connections: MAX_CONNECTIONS,
+        connections_per_source: SourceShare::DEFAULT.of(MAX_CONNECTIONS),
         header_read_timeout: HEADER_READ_TIMEOUT,
         write_deadline: WRITE_DEADLINE,
     };
@@ -284,6 +290,7 @@ pub(crate) struct RefusalLog {
 struct RefusalSpell {
     began: Instant,
     logged: Instant,
+    last: Instant,
     unlogged: u64,
     total: u64,
 }
@@ -310,11 +317,13 @@ impl RefusalLog {
             self.spell = Some(RefusalSpell {
                 began: now,
                 logged: now,
+                last: now,
                 unlogged: 0,
                 total: 1,
             });
             return Refused::Began;
         };
+        spell.last = now;
         spell.total += 1;
         spell.unlogged += 1;
         if now.saturating_duration_since(spell.logged) < REFUSAL_LOG_INTERVAL {
@@ -335,6 +344,17 @@ impl RefusalLog {
             secs: now.saturating_duration_since(spell.began).as_secs(),
         })
     }
+
+    /// [`Self::served`], for refusals of one source while others are
+    /// served: the spell ends only once nothing was refused for a
+    /// [`REFUSAL_LOG_INTERVAL`], so that source cannot begin one at will.
+    pub(crate) fn served_after_quiet(&mut self, now: Instant) -> Option<SpellEnd> {
+        let last = self.spell.as_ref()?.last;
+        if now.saturating_duration_since(last) < REFUSAL_LOG_INTERVAL {
+            return None;
+        }
+        self.served(now)
+    }
 }
 
 /// Worker threads of the explorer's own runtime ([`serve`]). Its handlers
@@ -347,7 +367,7 @@ pub const HTTP_WORKERS: usize = 2;
 /// per-handler `if r.Method != GET` check); CORS + OPTIONS short-circuit is
 /// applied as a layer (matching Go's `withCORS` wrapper).
 pub fn router(state: ExplorerState) -> Router {
-    let bodies = state.messages.response_budget();
+    let bodies = state.messages.clone();
     Router::new()
         .route("/frames/:id", any(handlers::handle_frames))
         .route("/certified/:id", any(handlers::handle_certified))
@@ -462,13 +482,19 @@ async fn limit_in_flight(
 /// token (graceful shutdown, like the gRPC servers). The server runs on its
 /// own runtime of [`HTTP_WORKERS`] threads, so requests never occupy the
 /// node's runtime workers. It serves HTTP/1 within [`MAX_CONNECTIONS`],
-/// [`HEADER_READ_TIMEOUT`] and [`WRITE_DEADLINE`].
+/// [`HEADER_READ_TIMEOUT`] and [`WRITE_DEADLINE`], one client source within
+/// `share` of the connections.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     router: Router,
+    share: SourceShare,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    serve_within(listener, router, ConnLimits::SERVED, shutdown).await
+    let limits = ConnLimits {
+        connections_per_source: share.of(MAX_CONNECTIONS),
+        ..ConnLimits::SERVED
+    };
+    serve_within(listener, router, limits, shutdown).await
 }
 
 /// [`serve`] within `limits`.
@@ -604,6 +630,25 @@ mod tests {
         );
     }
 
+    /// A source refused again and again while others are served logs a
+    /// count per interval, not a spell each time another is served.
+    #[test]
+    fn refusals_beside_served_requests_are_one_spell() {
+        let mut log = RefusalLog::default();
+        let t0 = Instant::now();
+        let at = |secs| t0 + std::time::Duration::from_secs(secs);
+        let mut logged = 0;
+        for secs in 0..120 {
+            logged += usize::from(!matches!(log.refused(at(secs)), Refused::Counted));
+            assert!(log.served_after_quiet(at(secs)).is_none(), "at {secs} s");
+        }
+        assert_eq!(logged, 2, "the first refusal and one count");
+        assert!(log.served_after_quiet(at(178)).is_none());
+        let end = log.served_after_quiet(at(179)).expect("the spell's end");
+        assert_eq!(end.total, 120);
+        assert!(log.served_after_quiet(at(400)).is_none());
+    }
+
     #[tokio::test]
     async fn requests_are_served_on_the_explorer_runtime() {
         let router = Router::new().route(
@@ -613,7 +658,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(serve(listener, router, async move {
+        let server = tokio::spawn(serve(listener, router, SourceShare::DEFAULT, async move {
             let _ = stopped.await;
         }));
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();

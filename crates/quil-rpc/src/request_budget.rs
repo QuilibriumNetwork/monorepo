@@ -37,8 +37,16 @@
 //! its handlers, and each further one a quarter of the rest: a share of
 //! what is left, as a cap for all holders would let a few refuse the
 //! others. A holder's only such request in a lane is always taken. A
-//! Committee share needs none of these caps: it is no pool, so what a
-//! member pins there refuses that member alone.
+//! request of which only its unread answer's floor is left counts in neither
+//! share, as it can be cut (below). A Committee share needs none of these
+//! caps: it is no pool, so what a member pins there refuses that member
+//! alone.
+//!
+//! A request's floor outlives its handler until its answer has left the
+//! listener (see [`crate::answer_budget`]). One whose answer has gone unread
+//! for 15 s is cut like the others, by closing its connection: nothing else
+//! would free it. Read again it is no longer cut, unless its holder's
+//! requests that nothing can cut have their part of the lane already.
 //!
 //! Committee and Prover enforce only when configured; otherwise they count
 //! what they would refuse and refuse nothing. A message not whole by
@@ -67,6 +75,7 @@ use tonic::body::BoxBody;
 use tonic::Status;
 use tracing::{info, warn};
 
+use crate::answer_budget::{self, Answers, Closer};
 use crate::archive_client::{submit_deadline, REQUEST_TIMEOUT};
 use crate::request_limits::{ONE_MESSAGE, SUBMISSION};
 
@@ -136,7 +145,7 @@ impl Class {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Class::Other => "other",
             Class::Prover => "prover",
@@ -214,7 +223,7 @@ impl StandingCache {
 
 /// An identity, or a source network: `[4, a, b, c]` for an IPv4 /24,
 /// `[6, six bytes]` for an IPv6 /48, `[0]` unknown.
-type Key = Arc<[u8]>;
+pub(crate) type Key = Arc<[u8]>;
 
 fn group(source: Option<IpAddr>) -> Key {
     let v4 = |ip: std::net::Ipv4Addr| {
@@ -236,7 +245,7 @@ fn group(source: Option<IpAddr>) -> Key {
 }
 
 /// A key as an operator reads it.
-fn show(class: Class, key: &[u8]) -> String {
+pub(crate) fn show(class: Class, key: &[u8]) -> String {
     if class != Class::Other {
         return quil_p2p::PeerId::from_bytes(key)
             .map(|peer| peer.to_string())
@@ -282,6 +291,8 @@ struct Request {
     /// Its would-refuse or would-preempt is counted.
     observed: bool,
     cut: Arc<Cut>,
+    /// Its answer goes unread: the connection whose close frees its floor.
+    unread: Option<Arc<Closer>>,
 }
 
 impl Request {
@@ -289,19 +300,30 @@ impl Request {
         self.held[lane] + if lane == SMALL { self.floor } else { 0 }
     }
 
-    /// Which requests that can be cut it is among; none once its body
-    /// closed.
+    /// Which of [`ARRIVING`] and [`IDLE`] it is among; neither once its body
+    /// closed or only an unread answer's floor is left.
     fn cuttable(&self) -> Option<usize> {
-        match (self.closed, self.handed) {
+        match (self.closed || self.unread_floor(), self.handed) {
             (true, _) => None,
             (false, false) => Some(ARRIVING),
             (false, true) => Some(IDLE),
         }
     }
 
+    /// Only the floor of an unread answer is left of it: closing its
+    /// connection frees that, whether its body closed or not.
+    fn unread_floor(&self) -> bool {
+        self.unread.is_some() && self.held == [0, 0]
+    }
+
     /// It counts toward [`PINNED`] and [`PINNED_ALL`].
     fn pins(&self) -> bool {
-        self.handed || self.closed
+        (self.handed || self.closed) && !self.unread_floor()
+    }
+
+    /// Nothing can cut it: it counts toward its holder's [`CLOSED_PART`].
+    fn fixed(&self) -> bool {
+        self.closed && !self.unread_floor()
     }
 }
 
@@ -345,6 +367,8 @@ struct ClassState {
     holders: HashMap<Key, [usize; 2]>,
     /// The [`ARRIVING`] and the [`IDLE`] requests.
     cuttable: [Cuttable; 2],
+    /// The floors of unread answers; none of the totals below has them.
+    unread: Cuttable,
     /// Per holder and lane, what its requests that handed a message over or
     /// whose body closed hold.
     pinned: HashMap<Key, [usize; 2]>,
@@ -420,10 +444,11 @@ impl State {
         let request = self.requests.get(&id)?;
         let (class, key) = (request.class, request.key.clone());
         let charged = [request.in_lane(SMALL), request.in_lane(LARGE)];
-        let (pins, closed, kind) = (request.pins(), request.closed, request.cuttable());
+        let (pins, fixed, kind) = (request.pins(), request.fixed(), request.cuttable());
+        let unread = request.unread_floor();
         let state = &mut self.classes[class.index()];
         let held = state.holders.get(&key).copied().unwrap_or_default();
-        for cuttable in &mut state.cuttable {
+        for cuttable in state.cuttable.iter_mut().chain([&mut state.unread]) {
             for lane in [SMALL, LARGE] {
                 cuttable.by_holding[lane].remove(&(held[lane], key.clone()));
             }
@@ -431,10 +456,14 @@ impl State {
         if pins && charged != [0, 0] {
             untally(&mut state.pinned, &mut state.pinned_all, &key, charged);
         }
-        if closed && charged != [0, 0] {
+        if fixed && charged != [0, 0] {
             untally(&mut state.closed, &mut state.closed_all, &key, charged);
         }
-        if let Some(cuttable) = kind.map(|kind| &mut state.cuttable[kind]) {
+        let cuttable = kind.map(|kind| &mut state.cuttable[kind]);
+        for cuttable in cuttable
+            .into_iter()
+            .chain(unread.then_some(&mut state.unread))
+        {
             if let Some(sets) = cuttable.requests.get_mut(&key) {
                 for lane in [SMALL, LARGE] {
                     sets[lane].remove(&(charged[lane], id));
@@ -456,14 +485,17 @@ impl State {
             if request.pins() && charged != [0, 0] {
                 tally(&mut state.pinned, &mut state.pinned_all, key, charged);
             }
-            if request.closed && charged != [0, 0] {
+            if request.fixed() && charged != [0, 0] {
                 tally(&mut state.closed, &mut state.closed_all, key, charged);
             }
-            if let Some(kind) = request.cuttable().filter(|_| charged != [0, 0]) {
-                let sets = state.cuttable[kind]
-                    .requests
-                    .entry(key.clone())
-                    .or_default();
+            let kind = request.cuttable().filter(|_| charged != [0, 0]);
+            let unread = request.unread_floor() && charged != [0, 0];
+            let cuttable = kind.map(|kind| &mut state.cuttable[kind]);
+            for cuttable in cuttable
+                .into_iter()
+                .chain(unread.then_some(&mut state.unread))
+            {
+                let sets = cuttable.requests.entry(key.clone()).or_default();
                 for lane in [SMALL, LARGE] {
                     if charged[lane] > 0 {
                         sets[lane].insert((charged[lane], id));
@@ -472,7 +504,7 @@ impl State {
             }
         }
         let held = state.holders.get(key).copied().unwrap_or_default();
-        for cuttable in &mut state.cuttable {
+        for cuttable in state.cuttable.iter_mut().chain([&mut state.unread]) {
             if let Some(sets) = cuttable.requests.get(key) {
                 for lane in [SMALL, LARGE] {
                     if !sets[lane].is_empty() {
@@ -566,7 +598,8 @@ impl State {
     /// the shared lock costs a few ordered lookups, not a scan: whether an
     /// [`IDLE`] request can be cut is decided here, from what its holder
     /// and all holders pin now, and at most eight holders of a lane that is
-    /// not overfilled hold more than [`PINNED`].
+    /// not overfilled hold more than [`PINNED`]. Of unread answers' floors
+    /// the oldest goes first.
     fn victim(&self, class: Class, lane: usize, key: &Key, amount: usize) -> Option<u64> {
         let mine = self.holding(class, key, lane) + amount;
         let state = &self.classes[class.index()];
@@ -588,13 +621,23 @@ impl State {
             .take_while(|(holding, _)| *holding > mine && over(*holding))
             .find(|(_, holder)| holder != key && over(state.pinned[holder][lane]))
             .and_then(|(holding, holder)| Some((*holding, holder, largest(IDLE, holder)?)));
-        arriving.max(idle).map(|(_, _, (_, id))| id)
+        let unread = state.unread.by_holding[lane]
+            .iter()
+            .rev()
+            .take_while(|(holding, _)| *holding > mine)
+            .find(|(_, holder)| holder != key)
+            .and_then(|(holding, holder)| {
+                let sets = state.unread.requests.get(holder)?;
+                Some((*holding, holder, sets[lane].first().copied()?))
+            });
+        arriving.max(idle).max(unread).map(|(_, _, (_, id))| id)
     }
 
     /// Request `id`, once closed, would take its holder's closed requests
     /// past their part of a lane ([`CLOSED_PART`]), and is not the only one
-    /// of them there. What can be cut leaves room here: it gives way to a
-    /// caller holding less, so filling a lane with it refuses nobody.
+    /// of them there. What can be cut, unread answers' floors too, leaves
+    /// room here: it gives way to a caller holding less, so filling a lane
+    /// with it refuses nobody.
     fn past_closed_part(&self, id: u64) -> bool {
         let request = &self.requests[&id];
         let state = &self.classes[request.class.index()];
@@ -607,7 +650,8 @@ impl State {
         })
     }
 
-    /// Request `id` is never cut from now on.
+    /// Request `id` is not cut from now on, until only its unread answer's
+    /// floor is left.
     fn close(&mut self, id: u64) {
         let (class, key) = self.unindex(id).expect("a live request");
         self.requests.get_mut(&id).expect("a live request").closed = true;
@@ -619,6 +663,9 @@ impl State {
         let request = self.requests.get_mut(&id).expect("a live request");
         request.ended = true;
         let (class, cut) = (request.class, request.cut.clone());
+        if let Some(connection) = request.unread.take() {
+            connection.close();
+        }
         let stats = &mut self.classes[class.index()].stats;
         stats.preempted += 1;
         stats.event = true;
@@ -632,6 +679,8 @@ pub struct PeerBudget {
     config: BudgetConfig,
     classify: Classifier,
     state: Mutex<State>,
+    /// What callers have not read of its answers.
+    pub(crate) answers: Arc<Answers>,
 }
 
 impl std::fmt::Debug for PeerBudget {
@@ -654,6 +703,29 @@ impl PeerBudget {
             config,
             classify,
             state: Mutex::default(),
+            answers: Arc::new(Answers::new(true)),
+        }
+    }
+
+    /// Whether strangers' answers are refused, dropped and their connections
+    /// closed when they go unread; if not, that is counted and logged alone.
+    pub fn with_answers_enforced(mut self, enforce: bool) -> Self {
+        self.answers = Arc::new(Answers::new(enforce));
+        self
+    }
+
+    /// Who the answers to a connection's requests are charged to: a prover
+    /// or a committee member by identity, else its source network.
+    pub(crate) fn answer_holder(
+        &self,
+        connection: &crate::pqnoise_channel::PqConnectInfo,
+    ) -> (Class, Key) {
+        let identity = connection.peer_id.to_bytes();
+        let standing = connection.standing.get(|| self.standing(&identity));
+        if standing.member || standing.prover {
+            (Class::Prover, Arc::from(identity))
+        } else {
+            (Class::Other, group(connection.source))
         }
     }
 
@@ -738,6 +810,7 @@ impl PeerBudget {
                     ended: false,
                     observed: false,
                     cut: cut.clone(),
+                    unread: None,
                 },
             );
             id
@@ -748,6 +821,10 @@ impl PeerBudget {
             weight,
             small_up_to: class.small_up_to(),
             cut,
+            floor: Arc::new(Floor {
+                budget: self.clone(),
+                id,
+            }),
         });
         self.charge(id, SMALL, FLOOR, true)?;
         Ok(ticket)
@@ -876,11 +953,11 @@ impl PeerBudget {
     /// handlers already.
     fn body_ended(&self, id: u64) -> Result<(), Status> {
         let mut state = self.state.lock();
-        let class = match state.requests.get(&id) {
-            Some(request) if !request.ended => request.class,
+        let (class, floor) = match state.requests.get(&id) {
+            Some(request) if !request.ended => (request.class, request.unread_floor()),
             _ => return Err(Status::resource_exhausted(PREEMPTED)),
         };
-        if class != Class::Committee && state.past_closed_part(id) {
+        if class != Class::Committee && !floor && state.past_closed_part(id) {
             let enforced = self.enforced(class);
             if enforced {
                 state.release_all(id);
@@ -909,6 +986,44 @@ impl PeerBudget {
         }
     }
 
+    /// The handler is done with the request: only its floor stays, for its
+    /// answer.
+    fn answered(&self, id: u64) {
+        let mut state = self.state.lock();
+        let Some((class, key)) = state.unindex(id) else {
+            return;
+        };
+        let request = state.requests.get_mut(&id).expect("a live request");
+        let held = std::mem::take(&mut request.held);
+        request.retained = [0, 0];
+        request.gathering = [0, 0];
+        if std::mem::take(&mut request.heavy) {
+            state.classes[class.index()].heavy_live -= 1;
+        }
+        for lane in [SMALL, LARGE] {
+            state.release(class, &key, lane, held[lane]);
+        }
+        state.index(class, &key, id);
+    }
+
+    /// Request `id`'s answer goes unread on `connection`; none if it is read
+    /// again. Its floor stays on offer then if it would take its holder past
+    /// its [`CLOSED_PART`]: else one that leaves its answers unread, asks for
+    /// more and reads them all would hold a lane.
+    fn offer(&self, id: u64, connection: Option<Arc<Closer>>) {
+        let mut state = self.state.lock();
+        let pooled = match state.requests.get(&id) {
+            Some(request) if !request.ended => request.closed && request.class != Class::Committee,
+            _ => return,
+        };
+        if connection.is_none() && pooled && state.past_closed_part(id) {
+            return;
+        }
+        let (class, key) = state.unindex(id).expect("a live request");
+        state.requests.get_mut(&id).expect("a live request").unread = connection;
+        state.index(class, &key, id);
+    }
+
     fn end(&self, id: u64) {
         let mut state = self.state.lock();
         state.release_all(id);
@@ -922,6 +1037,7 @@ impl PeerBudget {
     /// Once a minute: the summary line, every ten minutes and every minute
     /// something happened, which it also logs.
     pub fn tick(&self, unix_secs: u64) -> Option<String> {
+        self.answers.minute(unix_secs);
         let window = unix_secs / 600;
         let mut state = self.state.lock();
         let began = *state.window.get_or_insert(window);
@@ -1076,6 +1192,9 @@ impl PeerBudget {
             share_small = SHARE[SMALL],
             share_large = SHARE[LARGE],
             floor = FLOOR,
+            answers_other = if self.answers.enforced(Class::Other) { "enforce" } else { "count_only" },
+            answers_prover = "count_only",
+            answer_pool = answer_budget::POOL,
             weights = %crate::request_limits::weights_digest(),
             committee_members = committee,
             bound_bytes = bound,
@@ -1099,9 +1218,13 @@ impl PeerBudget {
         POOL[SMALL] + POOL[LARGE] + 2 * SUBMISSION + HEAVY * ONE_MESSAGE + FLOOR
     }
 
-    /// What the enforced classes hold at most before decode.
+    /// What the enforced classes hold at most, before decode and in unread
+    /// answers.
     pub fn bound(&self, committee: usize) -> usize {
         let mut bound = Self::pooled_bound();
+        if self.answers.enforced(Class::Other) {
+            bound += answer_budget::POOL;
+        }
         if self.config.enforce_prover {
             bound += Self::pooled_bound();
         }
@@ -1112,7 +1235,7 @@ impl PeerBudget {
     }
 
     fn full_bound(committee: usize) -> usize {
-        2 * Self::pooled_bound() + committee * (SHARE[SMALL] + SHARE[LARGE])
+        2 * (Self::pooled_bound() + answer_budget::POOL) + committee * (SHARE[SMALL] + SHARE[LARGE])
     }
 }
 
@@ -1128,10 +1251,10 @@ fn log_ended(classes: &[&str]) {
 }
 
 /// The stated bound with every class enforced, for a committee of 5.
-const FULL_BOUND: usize = 2200 * MIB;
+const FULL_BOUND: usize = 3224 * MIB;
 
 /// `unix_secs` as `YYYY-MM-DDTHH:MM:SSZ`.
-fn window_start(unix_secs: u64) -> String {
+pub(crate) fn window_start(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let secs = unix_secs % 86_400;
     // Civil from days (H. Hinnant).
@@ -1154,13 +1277,35 @@ fn window_start(unix_secs: u64) -> String {
 
 /// One admitted request's charge, released when the last holder (its body,
 /// its response future and the work its handler started through [`spawn`] or
-/// [`spawn_blocking`]) drops it.
+/// [`spawn_blocking`]) drops it; but for its floor, if its answer keeps that.
 pub struct Ticket {
     budget: Arc<PeerBudget>,
     id: u64,
     weight: usize,
     small_up_to: usize,
     cut: Arc<Cut>,
+    floor: Arc<Floor>,
+}
+
+/// An admitted request's place and its floor, released when its ticket and
+/// its answer are both gone.
+pub(crate) struct Floor {
+    budget: Arc<PeerBudget>,
+    id: u64,
+}
+
+impl Floor {
+    /// The answer it covers goes unread on `connection`, whose close would
+    /// free it; none if the answer is read again.
+    pub(crate) fn offer(&self, connection: Option<Arc<Closer>>) {
+        self.budget.offer(self.id, connection);
+    }
+}
+
+impl Drop for Floor {
+    fn drop(&mut self) {
+        self.budget.end(self.id);
+    }
 }
 
 impl std::fmt::Debug for Ticket {
@@ -1200,6 +1345,11 @@ impl Ticket {
         self.budget.body_ended(self.id)
     }
 
+    /// For the request's answer to keep.
+    pub(crate) fn floor(&self) -> Arc<Floor> {
+        self.floor.clone()
+    }
+
     /// Cut for another caller.
     pub fn preempted(&self) -> bool {
         self.cut.preempted.load(Ordering::Acquire)
@@ -1208,7 +1358,7 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        self.budget.end(self.id);
+        self.budget.answered(self.id);
     }
 }
 
