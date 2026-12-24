@@ -11,8 +11,8 @@ const SOURCE_FRAME: u64 = 40;
 /// The GLOBAL frame that names the root holding the delivery's record.
 const ANCHOR: u64 = 2;
 
-/// A shield whose one output is to be delivered.
-fn shield(network: [u8; 32]) -> Vec<u8> {
+/// A shield whose one output, told apart by `opening`, is to be delivered.
+pub(super) fn shield(network: [u8; 32], opening: u8) -> Vec<u8> {
     use quil_lattice_ct::confidential::{
         relation::membership::IDENTITY_BYTES,
         shield::{Shield, ShieldStatement},
@@ -34,7 +34,7 @@ fn shield(network: [u8; 32]) -> Vec<u8> {
         fee: 2,
         outputs: vec![Output {
             commitment: CommitmentKey::derive(&context)
-                .commit(10, &AmountOpening::from_seed(&context, &[4; 32])),
+                .commit(10, &AmountOpening::from_seed(&context, &[opening; 32])),
             owner: [5; IDENTITY_BYTES],
             memo: [6; MEMO_BYTES],
         }],
@@ -190,7 +190,7 @@ async fn the_started_leader_reads_the_engines_fetched_operations() {
     ));
     let network =
         quil_lattice_ct::confidential::transfer::network_identifier(manager.pricing_network());
-    let operation = shield(network);
+    let operation = shield(network, 4);
     let source = [true];
     commit_delivery(&crdt, &clock, network, &operation, &source);
 

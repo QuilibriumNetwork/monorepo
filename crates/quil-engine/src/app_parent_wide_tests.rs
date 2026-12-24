@@ -210,8 +210,8 @@ struct DeliveryChain {
     rig: Rig,
     /// Each frame's digest and view, oldest first.
     frames: Vec<(Digest, u64)>,
-    /// What the chain up to each frame adds to its branch.
-    deltas: Vec<usize>,
+    /// What the chain up to each frame adds to its branch and reads there.
+    work: Vec<quil_forest::OverlayStats>,
     _dir: tempfile::TempDir,
 }
 
@@ -221,14 +221,15 @@ impl DeliveryChain {
     }
 
     fn delta(&self) -> usize {
-        *self.deltas.last().unwrap()
+        self.work.last().unwrap().delta_bytes
     }
 
     /// Bound one frame's delta so that the whole chain exceeds it and none of
     /// its frames does.
     fn exceed_one_frame(&self) {
-        let largest = (0..self.deltas.len())
-            .map(|n| self.deltas[n] - n.checked_sub(1).map_or(0, |below| self.deltas[below]))
+        let delta = |n: usize| self.work[n].delta_bytes;
+        let largest = (0..self.work.len())
+            .map(|n| delta(n) - n.checked_sub(1).map_or(0, delta))
             .max()
             .unwrap();
         let bound = (largest + self.delta()) / 2;
@@ -257,11 +258,11 @@ fn delivery_chain(deliveries: &[usize], filler: usize) -> DeliveryChain {
     let (mut frame, _) = parent(&rig, cf::ANCHOR);
     frame.requests = take(deliveries[0]);
     let mut frames = vec![(offer(&rig, &frame), RANK)];
-    let mut deltas = Vec::new();
+    let mut work = Vec::new();
     for next in 1..=deliveries.len() {
         let (digest, view) = frames[next - 1];
         let prepared = executor.prepare(digest, view).expect("the chain executes");
-        deltas.push(prepared._branch.overlay().stats().delta_bytes);
+        work.push(prepared._branch.overlay().stats());
         if let Some(count) = deliveries.get(next) {
             let requests = take(*count);
             let anchor = cf::ANCHOR + next as u64;
@@ -282,7 +283,7 @@ fn delivery_chain(deliveries: &[usize], filler: usize) -> DeliveryChain {
     DeliveryChain {
         rig,
         frames,
-        deltas,
+        work,
         _dir: dir,
     }
 }
@@ -384,7 +385,7 @@ fn a_large_chain_executes_once_under_wide_limits() {
 #[test]
 fn a_frame_over_its_own_limit_is_refused_under_wide_limits() {
     let chain = delivery_chain(&[1, 6, 1, 1], FILLER);
-    let second = chain.deltas[1] - chain.deltas[0];
+    let second = chain.work[1].delta_bytes - chain.work[0].delta_bytes;
     TEST_FRAME_DELTA.store(second - 1, Ordering::SeqCst);
     assert!(
         4 * (second - 1) > chain.delta(),
@@ -1399,4 +1400,88 @@ fn a_members_deliveries_take_no_host_slot() {
         "whether the host slot is free at each capture"
     );
     assert!(!holds_slot(&prepared));
+}
+
+/// The delivery cap binds the leader's own body, whose requests root passes.
+#[test]
+fn a_leaders_body_past_the_delivery_cap_is_refused() {
+    let fixtures = proven_deliveries(65, FILLER);
+    let dir = tempfile::tempdir().unwrap();
+    let absent = dir.path().join("absent-worker");
+    let rig = token_rig(Some(&fixtures.cited), absent, secs(2));
+    let deeper = Deeper::new(rig, &fixtures.bundles, dir);
+    deeper.hold(deeper.leaders.requests.clone(), b"leader");
+    let refused = deeper
+        .prepare()
+        .err()
+        .expect("a body past the delivery cap executed");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("more coin deliveries than a proposal may carry"),
+        "{refused}"
+    );
+}
+
+/// The longest private chain, every frame at the delivery cap, fits the limits
+/// one branch executes under. Two frames execute and stand for all of them: in
+/// a chain of eight each frame above the first added the same delta to within
+/// 5%, and the first frame's work with eight times the second's was more than
+/// the whole chain's.
+#[test]
+fn a_full_chain_of_full_delivery_frames_passes_the_cap() {
+    let chain = delivery_chain(&[64, 64], FILLER);
+    let (one, two) = (chain.work[0], chain.work[1]);
+    let limits = private_branch_limits().state.overlay;
+    let whole = |one: u64, two: u64| one + MAX_PRIVATE_CHAIN as u64 * (two - one);
+    let delta = whole(one.delta_bytes as u64, two.delta_bytes as u64);
+    let entries = whole(one.delta_entries as u64, two.delta_entries as u64);
+    let read = whole(one.read_bytes, two.read_bytes);
+    let operations = whole(one.read_operations, two.read_operations);
+    println!("a full chain: {delta} B in {entries} entries, {read} B in {operations} reads");
+    assert!(
+        delta <= limits.max_delta_bytes as u64,
+        "FULL-CHAIN: delta bytes {delta}"
+    );
+    assert!(
+        entries <= limits.max_delta_entries as u64,
+        "FULL-CHAIN: delta entries {entries}"
+    );
+    assert!(
+        read <= limits.max_read_bytes,
+        "FULL-CHAIN: read bytes {read}"
+    );
+    assert!(
+        operations <= limits.max_read_operations,
+        "FULL-CHAIN: read operations {operations}"
+    );
+}
+
+/// The cap bounds proposals only: a frame that finalized past it executes
+/// whole after the cap frame, or members would leave the certified state.
+#[test]
+fn a_finalized_frame_past_the_delivery_cap_executes_whole() {
+    let fixtures = proven_deliveries(65, FILLER);
+    let dir = tempfile::tempdir().unwrap();
+    let absent = dir.path().join("absent-worker");
+    let rig = token_rig(Some(&fixtures.cited), absent, secs(2));
+    crate::app_engine::materialize_app_shard_requests(
+        &rig.manager,
+        &fixtures.bundles,
+        1,
+        0,
+        0,
+        0,
+        &rig.filter,
+        cf::ANCHOR,
+    )
+    .unwrap();
+    let state = quil_execution::hypergraph_state::HypergraphState::new(rig.manager.crdt());
+    let disc = quil_execution::hypergraph_state::vertex_adds_discriminator().unwrap();
+    let token = quil_execution::domains::QUIL_TOKEN;
+    let placed = fixtures
+        .addresses
+        .iter()
+        .filter(|address| state.get(&token, &address[..], &disc).unwrap().is_some())
+        .count();
+    assert_eq!(placed, 65, "EXEC-CAP: deliveries of a finalized frame");
 }

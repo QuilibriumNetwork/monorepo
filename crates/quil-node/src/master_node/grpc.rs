@@ -9581,6 +9581,37 @@ mod shard_submission_tests {
         assert!(refuse_unproposable(&transfers(64), 104).is_ok());
     }
 
+    /// From the delivery cap frame a bundle past that cap is refused the same
+    /// way, and before it admitted.
+    #[test]
+    fn a_bundle_past_the_delivery_cap_is_refused_with_its_reason() {
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        std::env::set_var("QUIL_DELIVERY_CAP_FRAME", "100");
+        let deliveries = |count: usize| {
+            let tp = quil_execution::token_intrinsic::constants::TYPE_COIN_DELIVERY;
+            let request = Some(CanonicalMessageRequest {
+                inner_type_prefix: tp,
+                inner_bytes: tp.to_be_bytes().to_vec(),
+            });
+            CanonicalMessageBundle {
+                requests: vec![request; count],
+                timestamp: 1,
+            }
+            .to_canonical_bytes()
+            .unwrap()
+        };
+        let refusal = refuse_unproposable(&deliveries(65), 104)
+            .expect_err("a bundle of 65 deliveries is refused once the cap binds");
+        assert!(!refusal.retry);
+        assert!(
+            refusal.reason.contains("65 coin deliveries, past the 64"),
+            "{}",
+            refusal.reason
+        );
+        assert!(refuse_unproposable(&deliveries(65), 103).is_ok());
+        assert!(refuse_unproposable(&deliveries(64), 104).is_ok());
+    }
+
     async fn start_node(config: &quil_config::P2PConfig) -> LoneNode {
         let mut sup = Supervisor::<anyhow::Error>::new();
         let node = quil_p2p::P2PNode::new_with_options(config, true, None).unwrap();

@@ -37347,6 +37347,10 @@ mod shield_hold_tests;
 mod proof_units_tests;
 
 #[cfg(test)]
+#[path = "app_engine_delivery_cap_tests.rs"]
+mod delivery_cap_tests;
+
+#[cfg(test)]
 #[path = "app_engine_compute_domain_tests.rs"]
 mod compute_domain_tests;
 
