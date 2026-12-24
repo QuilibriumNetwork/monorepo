@@ -73,16 +73,17 @@ pub enum DeployCommand {
     },
     /// Deploy a QCL compute program.
     ///
-    /// With no `--domain`, deploys a new compute intrinsic (config + optional
-    /// RDF). With `--domain <addr>`, deploys the QCL file's raw bytes as code
-    /// to that existing compute domain.
+    /// With no `--domain`, deploys a new compute intrinsic (config + RDF
+    /// schema). With `--domain <addr>`, deploys the QCL file's raw bytes as
+    /// code to that existing compute domain.
     Compute {
         /// Compute domain (hex or alias) to deploy code to; omit to create new.
         #[arg(short = 'd', long, default_value = "")]
         domain: String,
         /// Path to the QCL circuit file.
         qcl_file: String,
-        /// Optional RDF schema file (inferred from `<name>.rdf` if omitted).
+        /// RDF schema file, required for a new compute intrinsic (inferred from
+        /// `<name>.rdf` if omitted).
         rdf_file: Option<String>,
     },
     /// Update a deployed token's configuration (owner-signed).
@@ -95,6 +96,9 @@ pub enum DeployCommand {
         args: Vec<String>,
     },
     /// Update a deployed hypergraph's config/schema (owner-signed).
+    ///
+    /// Works only where the network stores the application's owner key, which
+    /// it does not do for hypergraphs yet; otherwise stops before paying.
     HypergraphUpdate {
         /// The hypergraph's 32-byte domain (hex or alias).
         #[arg(short = 'd', long)]
@@ -103,6 +107,9 @@ pub enum DeployCommand {
         args: Vec<String>,
     },
     /// Update a deployed compute intrinsic's config/schema (owner-signed).
+    ///
+    /// Works only where the network stores the application's owner key, which
+    /// it does not do for compute yet; otherwise stops before paying.
     ComputeUpdate {
         /// The compute domain's 32-byte address (hex or alias).
         #[arg(short = 'd', long)]
@@ -442,6 +449,48 @@ pub(super) async fn metadata_vertex(
         .ok_or_else(|| anyhow::anyhow!("no application deployed at {}", hex::encode(domain)))
 }
 
+/// The configuration subtree of a metadata vertex.
+const CONFIGURATION: [u8; 1] = [16 << 2];
+
+/// Whether `vertex`, the metadata vertex of a hypergraph or compute
+/// application, stores the owner key that verifies its updates: the entry
+/// after the read and write keys.
+fn stores_owner_key(vertex: &[u8]) -> bool {
+    const OWNER_KEY: [u8; 1] = [2 << 2];
+    tree(vertex)
+        .and_then(|metadata| metadata.get(&CONFIGURATION).and_then(tree))
+        .is_some_and(|configuration| {
+            configuration
+                .get(&OWNER_KEY)
+                .is_some_and(|key| key.len() == quil_crypto::FALCON_PUBLIC_KEY_LEN)
+        })
+}
+
+/// Refuse, before anything is signed or paid, an update of the `kind`
+/// application at `domain` that the network can only refuse: `vertex`, its
+/// metadata vertex, stores no owner key.
+fn ensure_updatable(kind: &str, domain: &[u8], vertex: &[u8]) -> anyhow::Result<()> {
+    if stores_owner_key(vertex) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "the network holds no owner key for the {kind} application at {}, so it would refuse \
+         the update; nothing was sent or paid",
+        hex::encode(domain)
+    )
+}
+
+/// What the deploy of a `kind` application adds to its output when `vertex`,
+/// its metadata vertex, stores no owner key.
+fn owner_key_note(kind: &str, vertex: &[u8]) -> Option<String> {
+    (!stores_owner_key(vertex)).then(|| {
+        format!(
+            "Note: the network does not store the owner key of a {kind} application yet, so \
+             this one cannot be updated later."
+        )
+    })
+}
+
 /// What a read of the metadata vertex shows of a hypergraph or compute
 /// update. The network does not store the owner key it also sets.
 struct KeysAndSchema {
@@ -458,7 +507,6 @@ impl KeysAndSchema {
         const READ_KEY: [u8; 1] = [0];
         const WRITE_KEY: [u8; 1] = [1 << 2];
         const UPDATED_SCHEMA: [u8; 1] = [3 << 2];
-        const CONFIGURATION: [u8; 1] = [16 << 2];
         let Some(metadata) = tree(vertex) else {
             return false;
         };
@@ -825,6 +873,39 @@ mod tests {
                 sent.get()
             );
         }
+    }
+
+    /// A deploy says its application cannot be updated, unless the network
+    /// stored its owner key: the third entry of the configuration.
+    #[test]
+    fn a_deploy_says_when_no_later_update_is_possible() {
+        for (kind, name) in [(Kind::Hypergraph, "hypergraph"), (Kind::Compute, "compute")] {
+            let state = network();
+            let domain = kind.deploy(&state, &keys(1, SCHEMA));
+            let metadata = quil_execution::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS;
+            let vertex = held(&state, &domain, &metadata);
+            let note = owner_key_note(name, &vertex);
+            assert!(
+                note.as_ref()
+                    .is_some_and(|n| n.contains("cannot be updated later")),
+                "DEPLOY-PROMISES-UPDATES: {kind:?}: {note:?}"
+            );
+            let set = |outer: &[u8], key: [u8; 1], value: &[u8]| {
+                let mut outer = tree(outer).unwrap();
+                let size = num_bigint::BigInt::from(value.len());
+                outer.insert(&key, value, &[], &size).unwrap();
+                quil_tries::serialize_go_tree(outer.root.as_ref()).unwrap()
+            };
+            let configuration = tree(&vertex).unwrap();
+            let configuration = configuration.get(&CONFIGURATION).unwrap();
+            for (len, stored) in [(897, true), (896, false), (57, false)] {
+                let with_key = set(configuration, [2 << 2], &vec![9; len]);
+                let vertex = set(&vertex, CONFIGURATION, &with_key);
+                assert_eq!(stores_owner_key(&vertex), stored, "{kind:?}: {len}");
+                assert_eq!(owner_key_note(name, &vertex).is_none(), stored);
+            }
+        }
+        assert!(!stores_owner_key(b"") && !stores_owner_key(b"no tree"));
     }
 
     /// A deploy context with an empty keystore and no node: a command fails

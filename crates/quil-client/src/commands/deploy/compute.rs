@@ -3,9 +3,10 @@
 //! Port of `client/cmd/deploy/deploy.go` `DeployComputeCmd`. Two modes:
 //!
 //! - **No `--domain`**: deploy a *new* compute intrinsic. Builds a
-//!   `ComputeDeploy` from the CLI's deploy keys (+ optional RDF schema) and
-//!   sends it on the zero domain — same shape as `deploy hypergraph`/`token`
-//!   (the node materializes read/write/owner from the config; no inner sig).
+//!   `ComputeDeploy` from the CLI's deploy keys and an RDF schema, without
+//!   which the network refuses it, and sends it on the zero domain — same
+//!   shape as `deploy hypergraph`/`token` (the node materializes
+//!   read/write/owner from the config; no inner sig).
 //! - **`--domain <addr>`**: deploy QCL *code* to an existing compute domain.
 //!   The circuit is the **raw QCL file bytes** (the client does not compile QCL
 //!   — compilation happens node-side), wrapped in a `CodeDeployment`.
@@ -58,10 +59,17 @@ async fn deploy_new_compute_intrinsic(
             }
         }
     };
-    let rdf_schema = match rdf_path {
-        Some(p) => std::fs::read(&p).map_err(|e| anyhow::anyhow!("read RDF file {p:?}: {e}"))?,
-        None => Vec::new(),
-    };
+    let rdf_path = rdf_path.ok_or_else(|| {
+        anyhow::anyhow!(
+            "an RDF schema file is required: the network refuses a compute deploy without one"
+        )
+    })?;
+    let rdf_schema =
+        std::fs::read(&rdf_path).map_err(|e| anyhow::anyhow!("read RDF file {rdf_path:?}: {e}"))?;
+    // The deploy is paid before the network validates it: apply the node's
+    // schema check first.
+    quil_execution::hypergraph_intrinsic::dispatch::validate_rdf_schema_bytes(&rdf_schema)
+        .map_err(|e| anyhow::anyhow!("RDF schema {rdf_path:?} would be rejected: {e}"))?;
 
     let keys = dc.deploy_keys()?;
     let deploy = ComputeDeploy {
@@ -92,6 +100,11 @@ async fn deploy_new_compute_intrinsic(
 
     println!("Compute intrinsic deployed successfully");
     println!("Domain: {}", hex::encode(domain));
+    // The deploy is confirmed: a failed read here must not fail it.
+    let vertex = super::metadata_vertex(&mut client, &domain).await;
+    if let Some(note) = super::owner_key_note("compute", &vertex.unwrap_or_default()) {
+        println!("{note}");
+    }
     Ok(())
 }
 

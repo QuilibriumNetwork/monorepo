@@ -7,6 +7,10 @@
 //! the digest of the metadata vertex it replaces, and the raw Falcon bytes go in the proto's
 //! `signature` field (see `hypergraph_intrinsic/auth.rs::verify_update_signature`).
 //!
+//! The network verifies the signature with the owner key stored in the
+//! application's metadata vertex. Where none is stored it refuses every
+//! update, so the command stops before paying.
+//!
 //! Config-only updates (key rotation) omit `rdf=`; a schema evolution supplies
 //! `rdf=<file>` (the node enforces the strict-superset evolution check).
 
@@ -95,6 +99,7 @@ pub async fn run(dc: &DeployCtx, domain_arg: &str, args: &[String]) -> anyhow::R
 
     let mut client = dc.connect().await?;
     let vertex = super::metadata_vertex(&mut client, &domain).await?;
+    super::ensure_updatable("hypergraph", &domain, &vertex)?;
     let sets = super::KeysAndSchema {
         read_key: cfg.read_public_key.clone(),
         write_key: cfg.write_public_key.clone(),
