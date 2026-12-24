@@ -2,8 +2,9 @@
 //! `max_connections` open, idle ones closed after `header_read_timeout`,
 //! and each response written out within `write_deadline` of its request
 //! or its connection closed, so a client that never reads holds nothing
-//! for longer. One client source keeps at most `connections_per_source` of
-//! them, so it cannot close the explorer to the others.
+//! for longer, whatever it asks for meanwhile. One client source keeps at
+//! most `connections_per_source` of them, so it cannot close the explorer
+//! to the others.
 //!
 //! HTTP/1 only: under HTTP/2 a client that grants no flow-control window
 //! keeps a response's body without any write pending, so no write
@@ -18,12 +19,12 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::Router;
-use hyper::body::Incoming;
+use hyper::body::{Bytes, Frame, Incoming, SizeHint};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
@@ -220,8 +221,8 @@ fn log_over_share(refusals: &mut RefusalLog, now: Instant, sources: &SourceLedge
 
 /// Serve one connection until it ends or `closing` turns true, then let
 /// its response in progress finish.
-async fn serve_connection(
-    stream: TcpStream,
+async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
     source: ClientSource,
     router: Router,
     limits: ConnLimits,
@@ -236,8 +237,15 @@ async fn serve_connection(
     let router = TowerToHyperService::new(router);
     let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
         req.extensions_mut().insert(source);
-        deadline.arm(tokio::time::Instant::now() + limits.write_deadline);
-        hyper::service::Service::call(&router, req.map(Body::new))
+        let answer = deadline.begin(tokio::time::Instant::now() + limits.write_deadline);
+        let call = hyper::service::Service::call(&router, req.map(Body::new));
+        async move {
+            let response = call.await?;
+            Ok::<_, std::convert::Infallible>(response.map(|body| AnswerBody {
+                body,
+                _answer: answer,
+            }))
+        }
     });
     let conn = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -251,31 +259,101 @@ async fn serve_connection(
     let _ = conn.await;
 }
 
-/// The write deadline of a connection's current response, set when its
-/// request arrives.
+/// The write deadline of the oldest response a connection has not written
+/// out, set when its request arrives. hyper can read a next request while a
+/// response it has buffered waits for the client: that request does not
+/// move the deadline.
 #[derive(Debug, Default)]
-struct WriteDeadline(Mutex<Option<tokio::time::Instant>>);
+struct WriteDeadline(Mutex<Deadlines>);
+
+#[derive(Debug, Default)]
+struct Deadlines {
+    /// The oldest response not written out.
+    oldest: Option<tokio::time::Instant>,
+    /// The response whose body hyper has not taken whole; HTTP/1 answers
+    /// one request at a time.
+    current: Option<tokio::time::Instant>,
+    /// The last request's: hyper's own answer to a malformed one begins no
+    /// deadline, and is held to this one.
+    last: Option<tokio::time::Instant>,
+}
 
 impl WriteDeadline {
-    fn arm(&self, at: tokio::time::Instant) {
-        *self.0.lock() = Some(at);
+    /// A request arrived, to be answered in full by `at`.
+    fn begin(self: &Arc<Self>, at: tokio::time::Instant) -> Answer {
+        let mut deadlines = self.0.lock();
+        deadlines.oldest.get_or_insert(at);
+        deadlines.current = Some(at);
+        deadlines.last = Some(at);
+        Answer {
+            deadline: self.clone(),
+            at,
+        }
+    }
+
+    /// Everything hyper has taken so far is written out.
+    fn flushed(&self) {
+        let mut deadlines = self.0.lock();
+        deadlines.oldest = deadlines.current;
     }
 
     fn get(&self) -> Option<tokio::time::Instant> {
-        *self.0.lock()
+        let deadlines = self.0.lock();
+        deadlines.oldest.or(deadlines.last)
+    }
+}
+
+/// A response until hyper has taken its whole body.
+struct Answer {
+    deadline: Arc<WriteDeadline>,
+    at: tokio::time::Instant,
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        let mut deadlines = self.deadline.0.lock();
+        if deadlines.current == Some(self.at) {
+            deadlines.current = None;
+        }
+    }
+}
+
+/// A response body that ends its [`Answer`] when hyper drops it.
+struct AnswerBody {
+    body: Body,
+    _answer: Answer,
+}
+
+impl hyper::body::Body for AnswerBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
 
 /// A connection's socket whose writes fail once its response's deadline
 /// has passed: hyper then ends the connection and drops the response,
 /// with what its body held.
-struct DeadlineIo {
-    io: TcpStream,
+struct DeadlineIo<S> {
+    io: S,
     deadline: Arc<WriteDeadline>,
     timer: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
-impl DeadlineIo {
+impl<S> DeadlineIo<S> {
     /// `Ready` with the error once the deadline has passed; else `Pending`,
     /// the task woken at the deadline, so a write the client never lets
     /// through fails then.
@@ -297,7 +375,7 @@ impl DeadlineIo {
     }
 }
 
-impl AsyncRead for DeadlineIo {
+impl<S: AsyncRead + Unpin> AsyncRead for DeadlineIo<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -307,7 +385,7 @@ impl AsyncRead for DeadlineIo {
     }
 }
 
-impl AsyncWrite for DeadlineIo {
+impl<S: AsyncWrite + Unpin> AsyncWrite for DeadlineIo<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -337,7 +415,11 @@ impl AsyncWrite for DeadlineIo {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+        // hyper flushes once its own write buffer is empty.
+        let this = self.get_mut();
+        ready!(Pin::new(&mut this.io).poll_flush(cx))?;
+        this.deadline.flushed();
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -347,7 +429,148 @@ impl AsyncWrite for DeadlineIo {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
+    use axum::routing::{any, get};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     use super::*;
+
+    /// The most one read of a [`piped`] connection returns.
+    const READ: usize = 56;
+
+    /// A client's bytes, at most [`READ`] at a time.
+    struct ShortReads<R>(R);
+
+    impl<R: AsyncRead + Unpin> AsyncRead for ShortReads<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut bytes = [0; READ];
+            let mut part = ReadBuf::new(&mut bytes[..READ.min(buf.remaining())]);
+            ready!(Pin::new(&mut self.0).poll_read(cx, &mut part))?;
+            buf.put_slice(part.filled());
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A connection over an in-memory pipe that holds 63 bytes: any request
+    /// here, and less than any response (a 204 takes 64).
+    fn piped(
+        header_read_timeout: Duration,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+        watch::Sender<bool>,
+    ) {
+        let router = Router::new()
+            .route("/large", get(|| async { vec![0x5A; 1 << 20] }))
+            .route("/small", get(|| async { vec![0x5A; 4 << 10] }))
+            .route("/none", any(|| async { StatusCode::NO_CONTENT }));
+        let limits = ConnLimits {
+            header_read_timeout,
+            write_deadline: Duration::from_secs(60),
+            ..ConnLimits::SERVED
+        };
+        let (client, server) = tokio::io::duplex(63);
+        let (read, write) = tokio::io::split(server);
+        let server = tokio::io::join(ShortReads(read), write);
+        let (closing, closing_rx) = watch::channel(false);
+        let source = ClientSource::from(std::net::IpAddr::from([127, 0, 0, 1]));
+        let conn = tokio::spawn(serve_connection(server, source, router, limits, closing_rx));
+        (client, conn, closing)
+    }
+
+    /// When a connection ends whose client sends `requests`, each at its
+    /// second, and never reads.
+    async fn unread_ends_after(header_read_timeout: Duration, requests: &[(u64, &str)]) -> u64 {
+        let t0 = tokio::time::Instant::now();
+        let (client, conn, _closing) = piped(header_read_timeout);
+        let (_unread, mut client) = tokio::io::split(client);
+        let send = async {
+            for (at, request) in requests {
+                tokio::time::sleep_until(t0 + Duration::from_secs(*at)).await;
+                if client.write_all(request.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            _ = conn => {}
+            () = send => {}
+            () = tokio::time::sleep(Duration::from_secs(1000)) => {}
+        }
+        t0.elapsed().as_secs()
+    }
+
+    const LARGE: &str = "GET /large HTTP/1.1\r\nhost: e\r\n\r\n";
+    const SMALL: &str = "GET /small HTTP/1.1\r\nhost: e\r\n\r\n";
+    /// Requests whose body, which no handler reads, ends in the read after
+    /// the head's: hyper takes that rest once the response is buffered, and
+    /// then reads the next request before the response is written out.
+    const SMALL_WITH_BODY: &str =
+        "GET /small HTTP/1.1\r\nhost: e\r\ncontent-length: 8\r\n\r\n12345678";
+    const NONE_WITH_BODY: &str =
+        "OPTIONS /none HTTP/1.1\r\nhost: e\r\ncontent-length: 8\r\n\r\n12345678";
+
+    /// An unread response ends its connection by its own deadline, whatever
+    /// the client sends after its request; hyper itself may end it at a
+    /// malformed one.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_request_leaves_an_unread_response_its_deadline() {
+        let long = Duration::from_secs(300);
+        let cases = [
+            ("a large response", vec![(0, LARGE), (30, SMALL)]),
+            (
+                "a buffered response",
+                vec![(0, SMALL_WITH_BODY), (25, SMALL)],
+            ),
+            (
+                "a malformed request",
+                vec![(0, SMALL_WITH_BODY), (25, "nonsense\r\n\r\n")],
+            ),
+        ];
+        let mut ends = Vec::new();
+        for (what, requests) in &cases {
+            ends.push((*what, unread_ends_after(long, requests).await));
+        }
+        println!("REACH write-deadline later request ends={ends:?}");
+        assert!(
+            ends.iter().all(|(_, secs)| (25..=60).contains(secs)),
+            "a later request moved an unread response's 60 s deadline: {ends:?}",
+        );
+    }
+
+    /// Requests sent one after another do not keep a connection whose
+    /// responses are never read.
+    #[tokio::test(start_paused = true)]
+    async fn repeated_requests_do_not_keep_an_unread_connection() {
+        let requests: Vec<_> = (0..12).map(|i| (i * 25, NONE_WITH_BODY)).collect();
+        let secs = unread_ends_after(Duration::from_secs(30), &requests).await;
+        println!("REACH write-deadline repeated requests end={secs}");
+        assert_eq!(
+            secs, 60,
+            "repeated requests kept a connection whose first response is unread",
+        );
+    }
+
+    /// A response written out leaves the next one a deadline of its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_response_after_a_read_one_has_its_own_deadline() {
+        let (mut client, _conn, _closing) = piped(Duration::from_secs(300));
+        for round in 0..3 {
+            client.write_all(SMALL_WITH_BODY.as_bytes()).await.unwrap();
+            // Read late, each within its deadline, all well past the first's.
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            let mut read = Vec::new();
+            while !read.ends_with(&[0x5A; 4 << 10]) {
+                let n = client.read_buf(&mut read).await.unwrap();
+                assert!(n > 0, "round {round}: closed after {} bytes", read.len());
+            }
+        }
+    }
 
     /// Accepts failing for two minutes (out of file descriptors; retried
     /// each second) log a bounded number of lines: the first at once, then
