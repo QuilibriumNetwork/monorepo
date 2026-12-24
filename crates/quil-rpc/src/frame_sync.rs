@@ -2031,6 +2031,37 @@ mod pool_tests {
         assert_eq!(warned(&["a:1", "b:1"]), 1, "own_endpoint_awaited");
     }
 
+    /// While one archive answers, if only with errors, this node's path works:
+    /// the archives that cannot be reached are no sign that it is blocked. It
+    /// is once that archive cannot be reached either.
+    #[tokio::test]
+    async fn an_archive_answering_with_errors_is_not_an_unreachable_one() {
+        let pool = pool();
+        for ep in ["a:1", "b:1"] {
+            pool.add(ep.into()).await;
+        }
+        let error = ArchiveClientError::Rpc(tonic::Status::internal("no head"));
+        let logged = |failures: &[(&str, Option<&ArchiveClientError>)]| -> Vec<String> {
+            crate::health_conditions::tests::logged(|| {
+                for (ep, error) in failures {
+                    pool.note_unanswered(ep, *error);
+                }
+            })
+            .iter()
+            .map(|line| line["message"].clone())
+            .collect()
+        };
+        let lines = logged(&[("a:1", Some(&error)), ("b:1", None), ("a:1", Some(&error))]);
+        assert_eq!(lines.len(), 1, "error_status_mix_lines: {lines:?}");
+        assert!(
+            lines[0].contains("no known archive serves this node"),
+            "error_status_counted_as_unreachable: {lines:?}"
+        );
+        let lines = logged(&[("a:1", None)]);
+        assert_eq!(lines.len(), 1, "unreachable_after_errors_lines: {lines:?}");
+        assert!(lines[0].contains("no known archive answers this node"));
+    }
+
     #[tokio::test]
     async fn next_returns_none_on_empty_pool() {
         let pool = pool();
@@ -2810,6 +2841,144 @@ mod forward_fill_tests {
         );
     }
 
+    /// The dial of an archive this node cannot reach.
+    fn refused() -> ArchiveClientError {
+        ArchiveClientError::Rpc(tonic::Status::from_error(Box::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ))))
+    }
+
+    /// An archive that answers each head request with an error status.
+    fn erring() -> FakeArchive {
+        let mut archive = FakeArchive::serving(1..=1);
+        archive.fail_at = Some((0, || {
+            ArchiveClientError::Rpc(tonic::Status::internal("no head"))
+        }));
+        archive
+    }
+
+    /// A poller run in paused time.
+    #[derive(Default)]
+    struct Polling<'a> {
+        endpoints: &'a [&'a str],
+        secs: u64,
+        /// Time each dial takes.
+        dial: Duration,
+        /// Gossip delivers and stores a frame every 7 s, from frame 2 on.
+        gossip: bool,
+        /// An endpoint added after this many seconds.
+        learned: Option<(u64, &'a str)>,
+    }
+
+    /// What a [`Polling`] did.
+    struct Polled {
+        lines: Vec<BTreeMap<String, String>>,
+        /// Each dial's start and endpoint.
+        dials: Vec<(Duration, String)>,
+        /// Each frame gossip stored that was handed on, with its wait.
+        waits: Vec<(u64, Duration)>,
+    }
+
+    impl Polling<'_> {
+        /// Runs the poller: `answer(endpoint, n)` is what dial number `n`
+        /// (from 1, over all endpoints) reaches; none refuses it.
+        fn run(
+            self,
+            answer: impl Fn(&str, usize) -> Option<FakeArchive> + Send + Sync + 'static,
+        ) -> Polled {
+            let dials: Arc<std::sync::Mutex<Vec<(Duration, String)>>> = Default::default();
+            let waits: Arc<std::sync::Mutex<Vec<(u64, Duration)>>> = Default::default();
+            let (dialed, waited) = (dials.clone(), waits.clone());
+            let lines = crate::health_conditions::tests::logged(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .start_paused(true)
+                    .build()
+                    .unwrap();
+                runtime.block_on(self.polled(answer, dialed, waited));
+            });
+            let dials = dials.lock().unwrap().clone();
+            let waits = waits.lock().unwrap().clone();
+            Polled {
+                lines,
+                dials,
+                waits,
+            }
+        }
+
+        async fn polled(
+            self,
+            answer: impl Fn(&str, usize) -> Option<FakeArchive> + Send + Sync + 'static,
+            dials: Arc<std::sync::Mutex<Vec<(Duration, String)>>>,
+            waits: Arc<std::sync::Mutex<Vec<(u64, Duration)>>>,
+        ) {
+            const GOSSIP_EVERY: u64 = 7;
+            let started = tokio::time::Instant::now();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let db = quil_store::RocksDb::open(tmp.path()).unwrap();
+            let store = Arc::new(RocksClockStore::new(db.inner()));
+            // No time out of the rotation: every tick may try each endpoint.
+            let pool = Arc::new(ArchiveEndpointPool::new(Duration::ZERO));
+            for endpoint in self.endpoints {
+                pool.add(endpoint.to_string()).await;
+            }
+            // Its clock is the host's, so a stamp stays fresh in paused time.
+            let gossip = self.gossip.then(GossipFreshness::new);
+            if let Some(gossip) = &gossip {
+                for n in [0, 1] {
+                    store.put_global_frame(&mk_frame(n), None).unwrap();
+                }
+                gossip.stamp(1);
+            }
+            let on_frame: OnFrameCallback = Arc::new(move |frame: &GlobalFrame| {
+                let number = frame.header.as_ref().unwrap().frame_number;
+                let stored = Duration::from_secs(number.saturating_sub(1) * GOSSIP_EVERY);
+                let wait = started.elapsed().saturating_sub(stored);
+                waits.lock().unwrap().push((number, wait));
+            });
+            let cancel = CancellationToken::new();
+            let dial = self.dial;
+            let poller = tokio::spawn(run_archive_poller_with_connector(
+                pool.clone(),
+                store.clone(),
+                ArchivePollerConfig {
+                    forward_fill: true,
+                    gossip_freshness: gossip.clone(),
+                    on_frame: Some(on_frame),
+                    ..Default::default()
+                },
+                Arc::new(|_: &RocksClockStore, _: &GlobalFrame| false),
+                cancel.clone(),
+                move |addr: String| {
+                    let number = {
+                        let mut dials = dials.lock().unwrap();
+                        dials.push((started.elapsed(), addr.clone()));
+                        dials.len()
+                    };
+                    let answer = answer(&addr, number).ok_or_else(refused);
+                    async move {
+                        tokio::time::sleep(dial).await;
+                        answer
+                    }
+                },
+            ));
+            for second in 1..=self.secs {
+                tokio::time::sleep_until(started + Duration::from_secs(second)).await;
+                if let Some((_, endpoint)) = self.learned.filter(|(at, _)| *at == second) {
+                    pool.add(endpoint.to_string()).await;
+                }
+                if let Some(gossip) = gossip.as_ref().filter(|_| second % GOSSIP_EVERY == 0) {
+                    let number = second / GOSSIP_EVERY + 1;
+                    store.put_global_frame(&mk_frame(number), None).unwrap();
+                    gossip.stamp(number);
+                }
+            }
+            cancel.cancel();
+            poller.await.unwrap();
+        }
+    }
+
     /// What the poller logs over `secs` of paused time on a pool of
     /// `endpoints`: `connects(endpoint, attempt)` says whether attempt number
     /// `attempt` (from 1, over all endpoints) connects, to an archive serving
@@ -2819,55 +2988,14 @@ mod forward_fill_tests {
         secs: u64,
         connects: impl Fn(&str, usize) -> bool + Send + Sync + 'static,
     ) -> (Vec<BTreeMap<String, String>>, Vec<String>) {
-        let attempts: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-        let tried = attempts.clone();
-        let lines = crate::health_conditions::tests::logged(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .start_paused(true)
-                .build()
-                .unwrap();
-            runtime.block_on(async {
-                let tmp = tempfile::TempDir::new().unwrap();
-                let db = quil_store::RocksDb::open(tmp.path()).unwrap();
-                // No time out of the rotation: every tick tries an endpoint.
-                let pool = Arc::new(ArchiveEndpointPool::new(Duration::ZERO));
-                for endpoint in endpoints {
-                    pool.add(endpoint.to_string()).await;
-                }
-                let cancel = CancellationToken::new();
-                let poller = tokio::spawn(run_archive_poller_with_connector(
-                    pool,
-                    Arc::new(RocksClockStore::new(db.inner())),
-                    ArchivePollerConfig {
-                        forward_fill: true,
-                        ..Default::default()
-                    },
-                    Arc::new(|_: &RocksClockStore, _: &GlobalFrame| false),
-                    cancel.clone(),
-                    move |addr: String| {
-                        let attempt = {
-                            let mut tried = tried.lock().unwrap();
-                            tried.push(addr.clone());
-                            tried.len()
-                        };
-                        let answer = if connects(&addr, attempt) {
-                            Ok(FakeArchive::serving(1..=5))
-                        } else {
-                            Err(ArchiveClientError::Rpc(tonic::Status::unavailable(
-                                "connection refused",
-                            )))
-                        };
-                        async move { answer }
-                    },
-                ));
-                tokio::time::sleep(Duration::from_secs(secs)).await;
-                cancel.cancel();
-                poller.await.unwrap();
-            });
-        });
-        let attempts = attempts.lock().unwrap().clone();
-        (lines, attempts)
+        let polled = Polling {
+            endpoints,
+            secs,
+            ..Default::default()
+        }
+        .run(move |addr, attempt| connects(addr, attempt).then(|| FakeArchive::serving(1..=5)));
+        let attempts = polled.dials.into_iter().map(|(_, addr)| addr).collect();
+        (polled.lines, attempts)
     }
 
     /// The places in `lines` of those whose message contains `text`.
@@ -2921,6 +3049,167 @@ mod forward_fill_tests {
         );
         let warned = places(&lines, "no known archive answers this node");
         assert!(warned.is_empty(), "warned_while_an_archive_answers");
+    }
+
+    const SIX_ARCHIVES: [&str; 6] = [
+        "192.0.2.1:8340",
+        "192.0.2.2:8340",
+        "192.0.2.3:8340",
+        "192.0.2.4:8340",
+        "192.0.2.5:8340",
+        "192.0.2.6:8340",
+    ];
+
+    /// The endpoints of `dials` started in `secs`, sorted.
+    fn dialed_in(dials: &[(Duration, String)], secs: std::ops::Range<u64>) -> Vec<&str> {
+        let mut dialed: Vec<&str> = dials
+            .iter()
+            .filter(|(at, _)| secs.contains(&at.as_secs()))
+            .map(|(_, addr)| addr.as_str())
+            .collect();
+        dialed.sort_unstable();
+        dialed
+    }
+
+    /// A node that gossip feeds but whose dials all fail tries each archive
+    /// once when a head poll is due, says that none answers, and waits the
+    /// usual interval before it tries them again. The frames gossip stores
+    /// are handed on meanwhile, as soon as between two polls.
+    #[test]
+    fn a_due_poll_tries_every_archive_while_gossip_carries_the_head() {
+        let polled = Polling {
+            endpoints: &SIX_ARCHIVES,
+            secs: 260,
+            dial: Duration::from_secs(10),
+            gossip: true,
+            ..Default::default()
+        }
+        .run(|_, _| None);
+        let dials = &polled.dials;
+        assert_eq!(
+            dialed_in(dials, 0..100),
+            SIX_ARCHIVES,
+            "due_poll_left_an_archive_untried: {dials:?}"
+        );
+        assert!(
+            dialed_in(dials, 100..175).is_empty(),
+            "round_repeated_before_the_interval: {dials:?}"
+        );
+        assert_eq!(
+            dialed_in(dials, 175..260),
+            SIX_ARCHIVES,
+            "second_round_incomplete: {dials:?}"
+        );
+        let warned = places(&polled.lines, "no known archive answers this node");
+        assert_eq!(warned.len(), 1, "blocked_path_lines");
+        assert_eq!(polled.lines[warned[0]]["scope"], "local");
+        let waits = &polled.waits;
+        assert!(waits.len() > 30, "setup: {waits:?}");
+        let longest = waits.iter().map(|(_, wait)| *wait).max().unwrap();
+        assert!(
+            longest <= Duration::from_secs(6),
+            "stored_frame_waited_for_a_dial: {waits:?}"
+        );
+    }
+
+    /// The first archive to answer ends the round, and dials that fail at
+    /// once are no closer together than the poller's ticks.
+    #[test]
+    fn a_due_poll_ends_at_the_first_archive_that_answers() {
+        let polled = Polling {
+            endpoints: &SIX_ARCHIVES,
+            secs: 200,
+            gossip: true,
+            ..Default::default()
+        }
+        .run(|addr, _| (addr == SIX_ARCHIVES[2]).then(|| FakeArchive::serving(1..=1)));
+        let dials = &polled.dials;
+        assert_eq!(
+            dialed_in(dials, 0..200),
+            SIX_ARCHIVES[..3],
+            "round_did_not_end_at_the_answer: {dials:?}"
+        );
+        assert!(
+            dials
+                .windows(2)
+                .all(|pair| pair[1].0 - pair[0].0 >= Duration::from_secs(1)),
+            "dialed_faster_than_the_ticker: {dials:?}"
+        );
+        assert!(places(&polled.lines, "no known archive answers this node").is_empty());
+    }
+
+    /// An error status is an answer: it ends the round too, so archives that
+    /// return errors are asked no more often than ones that serve.
+    #[test]
+    fn a_due_poll_ends_at_an_archive_answering_with_an_error() {
+        let polled = Polling {
+            endpoints: &SIX_ARCHIVES,
+            secs: 100,
+            gossip: true,
+            ..Default::default()
+        }
+        .run(|_, _| Some(erring()));
+        assert_eq!(
+            polled.dials.len(),
+            1,
+            "error_status_did_not_end_the_round: {:?}",
+            polled.dials
+        );
+    }
+
+    /// An archive learned during a round is tried in that round.
+    #[test]
+    fn an_archive_learned_during_a_round_is_tried_in_it() {
+        let polled = Polling {
+            endpoints: &SIX_ARCHIVES[..2],
+            secs: 100,
+            dial: Duration::from_secs(10),
+            gossip: true,
+            learned: Some((15, SIX_ARCHIVES[2])),
+        }
+        .run(|_, _| None);
+        assert_eq!(
+            dialed_in(&polled.dials, 0..100),
+            SIX_ARCHIVES[..3],
+            "learned_archive_left_out: {:?}",
+            polled.dials
+        );
+    }
+
+    /// Archives that answer with nothing but errors are reached: the node
+    /// does not report its own path, it says that none serves it, once, and
+    /// when one does again.
+    #[test]
+    fn archives_answering_only_with_errors_are_not_reported_as_unreachable() {
+        const FAILING: usize = 10;
+        let polled = Polling {
+            endpoints: &SIX_ARCHIVES[..3],
+            secs: 60,
+            ..Default::default()
+        }
+        .run(|_, number| {
+            Some(if number > FAILING {
+                FakeArchive::serving(1..=5)
+            } else {
+                erring()
+            })
+        });
+        let lines = &polled.lines;
+        assert!(
+            places(lines, "no known archive answers this node").is_empty(),
+            "error_status_reported_as_a_blocked_path"
+        );
+        let warned = places(lines, "no known archive serves this node");
+        assert_eq!(warned.len(), 1, "error_status_lines");
+        let warning = &lines[warned[0]];
+        assert_eq!(warning["level"], "WARN");
+        assert_eq!(warning["scope"], "peer");
+        assert_eq!(warning["endpoints"], "3");
+        assert_eq!(warning["answering_with_errors"], "3");
+        assert!(warning["error"].contains("no head"));
+        let ended = places(lines, "an archive serves this node again");
+        assert_eq!(ended.len(), 1, "archives_serve_again_lines");
+        assert!(ended[0] > warned[0]);
     }
 
     struct Rig {
@@ -3234,6 +3523,34 @@ mod forward_fill_tests {
             *rig.targets.lock().unwrap(),
             [vec![20; 18], vec![24; 6]].concat(),
             "stale_fill_head_read_as_head: the last frames of a slow fill saw the head polled before it"
+        );
+    }
+
+    /// Gossip delivers the frame above the polled head during a slow fill:
+    /// the polled head is as old as the fill by its end, so it is polled again
+    /// and not handed on as the current one.
+    #[tokio::test(start_paused = true)]
+    async fn a_polled_head_gossip_passed_during_the_fill_is_polled_again() {
+        let mut fake = FakeArchive::serving(1..=20);
+        fake.fetch_time = Duration::from_millis(900);
+        let frames = fake.frames.clone();
+        let gossip = GossipFreshness::new();
+        let during = gossip.clone();
+        fake.on_fetch = Some(Arc::new(move |n| {
+            if n == 15 {
+                let newer = (21..=24).map(|n| (n, mk_frame(n)));
+                frames.lock().unwrap().extend(newer);
+                during.stamp(21);
+            }
+        }));
+        let rig = spawn_poller(fake, &[0], Some(gossip)).await;
+        assert!(await_head_within(&rig, 24, Duration::from_secs(60)).await);
+        rig.poller.await.unwrap();
+        assert_eq!(*rig.seen.lock().unwrap(), (1..=24).collect::<Vec<_>>());
+        assert_eq!(
+            *rig.targets.lock().unwrap(),
+            [vec![20; 14], vec![21; 5], vec![24; 5]].concat(),
+            "stale_polled_head_read_as_head: the polled head was handed on after gossip passed it"
         );
     }
 
