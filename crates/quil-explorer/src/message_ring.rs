@@ -28,7 +28,8 @@ use parking_lot::{Mutex, RwLock};
 use quil_types::p2p::PubSubMessage;
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::budget::ResponseBudget;
+use crate::budget::{HeldResponse, OverShare, ResponseBudget};
+use crate::sources::{ClientSource, SourceHold, SourceShare};
 
 /// Default capacity, matching the Go explorer's `newMessageStore(256)`.
 pub const DEFAULT_CAPACITY: usize = 256;
@@ -103,16 +104,35 @@ struct Records {
     bytes: usize,
 }
 
-/// A body's buffer and its share of the ring's body budget, returned when the
-/// last [`Bytes`] over it drops (a response still being written holds one).
+/// A body's buffer and its part of the ring's body budget, returned when the
+/// cache and the last response over it let it go.
+#[derive(Debug)]
 struct BudgetedBody {
     body: Vec<u8>,
+    /// What the budget calls it, and the bytes it holds there.
+    item: u64,
+    bound: usize,
     _held: OwnedSemaphorePermit,
 }
 
-impl AsRef<[u8]> for BudgetedBody {
+/// One response's hold on a shared body, charged to its source.
+struct SharedBody {
+    body: Arc<BudgetedBody>,
+    _source: Option<SourceHold>,
+}
+
+impl AsRef<[u8]> for SharedBody {
     fn as_ref(&self) -> &[u8] {
-        &self.body
+        &self.body.body
+    }
+}
+
+impl SharedBody {
+    fn response(body: Arc<BudgetedBody>, source: Option<SourceHold>) -> Bytes {
+        Bytes::from_owner(Self {
+            body,
+            _source: source,
+        })
     }
 }
 
@@ -125,7 +145,7 @@ struct CachedBody {
     count: usize,
     ring_len: usize,
     built: Instant,
-    body: Bytes,
+    body: Arc<BudgetedBody>,
 }
 
 /// The cached body and the refusals not yet logged, under one lock.
@@ -171,7 +191,10 @@ pub struct RecentMessageRing {
 
 impl RecentMessageRing {
     pub fn new(capacity: usize) -> Self {
-        let budget = Arc::new(ResponseBudget::new(body_budget(capacity.max(1))));
+        let budget = Arc::new(ResponseBudget::new(
+            body_budget(capacity.max(1)),
+            SourceShare::DEFAULT,
+        ));
         Self {
             capacity: capacity.max(1),
             inner: RwLock::new(Records {
@@ -184,8 +207,56 @@ impl RecentMessageRing {
         }
     }
 
+    /// Let one client source hold `share` of the response body budget.
+    pub fn with_source_share(self, share: SourceShare) -> Self {
+        let bytes = self.budget.bytes();
+        self.with_budget(ResponseBudget::new(bytes, share))
+    }
+
+    pub(crate) fn with_budget(mut self, budget: ResponseBudget) -> Self {
+        self.budget = Arc::new(budget);
+        self
+    }
+
+    /// Hold `n` bytes for a response to `source` until it is written out or
+    /// dropped; `None`, logged, when the source's share or the budget cannot
+    /// cover them. A cached `/messages` body no response holds makes room.
+    pub(crate) fn hold_response(
+        &self,
+        source: Option<ClientSource>,
+        n: usize,
+        now: Instant,
+    ) -> Option<HeldResponse> {
+        let budget = &self.budget;
+        let source = self.charge(source, budget.new_item(), n, now)?;
+        let mut permit = budget.reserve(n);
+        if permit.is_none() && self.drop_idle_body() {
+            permit = budget.reserve(n);
+        }
+        let Some(permit) = permit else {
+            budget.log_refusal(now, n);
+            return None;
+        };
+        budget.log_served(now);
+        Some(HeldResponse::new(permit, source))
+    }
+
+    /// Drop the cached body if no response holds it, returning its bytes to
+    /// the budget; whether it was dropped. Not while a body is being built.
+    fn drop_idle_body(&self) -> bool {
+        let Some(mut cache) = self.cache.try_lock() else {
+            return false;
+        };
+        let idle = matches!(&cache.body, Some(c) if Arc::strong_count(&c.body) == 1);
+        if idle {
+            cache.body = None;
+        }
+        idle
+    }
+
     /// The explorer's response body budget, which this ring's bodies
     /// share with every other endpoint's.
+    #[cfg(test)]
     pub(crate) fn response_budget(&self) -> Arc<ResponseBudget> {
         self.budget.clone()
     }
@@ -264,9 +335,11 @@ impl RecentMessageRing {
     /// reserved before it is rendered, until its last copy drops, so
     /// clients that never read their responses cannot make the explorer
     /// hold more: `None`, without rendering, when the budget cannot cover
-    /// it.
-    pub fn cached_body(
+    /// it. Each response over it also counts for its `source`: `None` when
+    /// that takes the source past its share, the cached body kept.
+    pub(crate) fn cached_body(
         &self,
+        source: Option<ClientSource>,
         limit: usize,
         now: Instant,
         max_age: Duration,
@@ -279,14 +352,17 @@ impl RecentMessageRing {
                 && (fresh || c.version == self.version.load(Ordering::Acquire))
             {
                 let body = c.body.clone();
+                let source = self.charge(source, body.item, body.bound, now)?;
                 end_spell(&mut cache.refusals, now);
-                return Some(body);
+                return Some(SharedBody::response(body, source));
             }
         }
-        // The replaced body returns its share unless a response holds it.
-        cache.body = None;
         let (version, ring_len, records) = self.snapshot_versioned(limit);
         let bound = body_bound(&records);
+        let item = self.budget.new_item();
+        let source = self.charge(source, item, bound, now)?;
+        // The replaced body returns its bytes unless a response holds it.
+        cache.body = None;
         let Some(held) = self.budget.reserve(bound) else {
             self.log_refusal(&mut cache.refusals, now, bound);
             return None;
@@ -294,7 +370,12 @@ impl RecentMessageRing {
         end_spell(&mut cache.refusals, now);
         let body = render(&records);
         debug_assert!(body.len() <= bound, "a /messages body beyond its bound");
-        let body = Bytes::from_owner(BudgetedBody { body, _held: held });
+        let body = Arc::new(BudgetedBody {
+            body,
+            item,
+            bound,
+            _held: held,
+        });
         cache.body = Some(CachedBody {
             version,
             count: records.len(),
@@ -302,18 +383,45 @@ impl RecentMessageRing {
             built: now,
             body: body.clone(),
         });
-        Some(body)
+        Some(SharedBody::response(body, source))
+    }
+
+    /// [`ResponseBudget::charge`], a refusal logged.
+    fn charge(
+        &self,
+        source: Option<ClientSource>,
+        item: u64,
+        bound: usize,
+        now: Instant,
+    ) -> Option<Option<SourceHold>> {
+        match self.budget.charge(source, item, bound) {
+            Ok(held) => {
+                self.budget.log_share_served(now);
+                Some(held)
+            }
+            Err(OverShare) => {
+                self.budget.log_over_share(now, bound);
+                None
+            }
+        }
     }
 
     /// Log a refused body: at once when a spell of refusals begins, then
     /// as a count at most once per [`crate::REFUSAL_LOG_INTERVAL`].
     fn log_refusal(&self, refusals: &mut crate::RefusalLog, now: Instant, wanted_bytes: usize) {
+        let refused = refusals.refused(now);
+        if matches!(refused, crate::Refused::Counted) {
+            return;
+        }
         let held_bytes = self.budget.held();
-        match refusals.refused(now) {
+        let usage = self.budget.usage();
+        match refused {
             crate::Refused::Began => tracing::warn!(
                 wanted_bytes,
                 held_bytes,
                 budget_bytes = self.budget.bytes(),
+                sources = usage.sources,
+                top_source_bytes = usage.top,
                 "explorer answers /messages 503: the response bodies its clients still hold use \
                  up its body budget; they free as clients read them or at the write deadline \
                  (refusals that persist mean clients keeping responses unread)",
@@ -329,6 +437,8 @@ impl RecentMessageRing {
                 wanted_bytes,
                 held_bytes,
                 budget_bytes = self.budget.bytes(),
+                sources = usage.sources,
+                top_source_bytes = usage.top,
                 "explorer still answers /messages 503: the response bodies its clients hold use \
                  up its body budget",
             ),
@@ -426,7 +536,7 @@ mod tests {
         let age = Duration::from_secs(1);
         let builds = std::cell::Cell::new(0);
         let get = |limit: usize, at: Instant| {
-            ring.cached_body(limit, at, age, |recs| {
+            ring.cached_body(None, limit, at, age, |recs| {
                 builds.set(builds.get() + 1);
                 recs.len().to_string().into_bytes()
             })

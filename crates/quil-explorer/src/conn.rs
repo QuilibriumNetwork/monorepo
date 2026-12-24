@@ -2,7 +2,8 @@
 //! `max_connections` open, idle ones closed after `header_read_timeout`,
 //! and each response written out within `write_deadline` of its request
 //! or its connection closed, so a client that never reads holds nothing
-//! for longer.
+//! for longer. One client source keeps at most `connections_per_source` of
+//! them, so it cannot close the explorer to the others.
 //!
 //! HTTP/1 only: under HTTP/2 a client that grants no flow-control window
 //! keeps a response's body without any write pending, so no write
@@ -26,6 +27,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
+use crate::sources::{ClientSource, SourceLedger};
 use crate::{ConnLimits, RefusalLog, Refused};
 
 /// Accept and serve connections until `shutdown`, then let the open ones
@@ -37,15 +39,17 @@ pub(crate) async fn serve_connections(
     shutdown: impl Future<Output = ()>,
 ) {
     let slots = Arc::new(Semaphore::new(limits.max_connections));
+    let sources = SourceLedger::new(limits.connections_per_source);
     let (closing, closing_rx) = watch::channel(false);
     let mut connections = JoinSet::new();
     let mut refusals = RefusalLog::default();
+    let mut share_refusals = RefusalLog::default();
     let mut accept_failures = RefusalLog::default();
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
-        let stream = tokio::select! {
+        let (stream, source) = tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
+                Ok((stream, peer)) => (stream, ClientSource::from(peer.ip())),
                 Err(e) => {
                     if accept_failed(&e, &mut accept_failures, Instant::now()).is_some() {
                         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -64,9 +68,23 @@ pub(crate) async fn serve_connections(
                 "explorer accepts connections again after failed accepts",
             );
         }
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
+        // Returned with the slot, when the connection closes: at the latest
+        // at the header read timeout or the write deadline.
+        let Some(held) = sources.hold(source, sources.new_item(), 1) else {
             drop(stream);
-            log_refusal(&mut refusals, now, &limits);
+            log_over_share(&mut share_refusals, now, &sources);
+            continue;
+        };
+        if let Some(spell) = share_refusals.served_after_quiet(now) {
+            tracing::info!(
+                refused = spell.total,
+                over_secs = spell.secs,
+                "explorer no longer closes new connections of sources at their share",
+            );
+        }
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            drop((stream, held));
+            log_refusal(&mut refusals, now, &limits, &sources);
             continue;
         };
         if let Some(spell) = refusals.served(now) {
@@ -79,8 +97,8 @@ pub(crate) async fn serve_connections(
         let router = router.clone();
         let closing = closing_rx.clone();
         connections.spawn(async move {
-            serve_connection(stream, router, limits, closing).await;
-            drop(slot);
+            serve_connection(stream, source, router, limits, closing).await;
+            drop((slot, held));
         });
     }
     drop(listener);
@@ -126,10 +144,22 @@ fn accept_failed(e: &io::Error, failures: &mut RefusalLog, now: Instant) -> Opti
 
 /// Log a connection closed at the cap: at once when a spell begins, then
 /// as a count at most once per [`crate::REFUSAL_LOG_INTERVAL`].
-fn log_refusal(refusals: &mut RefusalLog, now: Instant, limits: &ConnLimits) {
-    match refusals.refused(now) {
+fn log_refusal(
+    refusals: &mut RefusalLog,
+    now: Instant,
+    limits: &ConnLimits,
+    sources: &SourceLedger,
+) {
+    let refused = refusals.refused(now);
+    if matches!(refused, Refused::Counted) {
+        return;
+    }
+    let usage = sources.usage();
+    match refused {
         Refused::Began => tracing::warn!(
             max_connections = limits.max_connections,
+            sources = usage.sources,
+            top_source_connections = usage.top,
             header_read_timeout_secs = limits.header_read_timeout.as_secs(),
             write_deadline_secs = limits.write_deadline.as_secs(),
             "explorer closes new connections: it holds its maximum open (many clients at once, \
@@ -145,7 +175,44 @@ fn log_refusal(refusals: &mut RefusalLog, now: Instant, limits: &ConnLimits) {
             total,
             over_secs = secs,
             max_connections = limits.max_connections,
+            sources = usage.sources,
+            top_source_connections = usage.top,
             "explorer still closes new connections: it holds its maximum open",
+        ),
+        Refused::Counted => {}
+    }
+}
+
+/// Log a connection closed because its source keeps its share of them open,
+/// bounded like [`log_refusal`].
+fn log_over_share(refusals: &mut RefusalLog, now: Instant, sources: &SourceLedger) {
+    let refused = refusals.refused(now);
+    if matches!(refused, Refused::Counted) {
+        return;
+    }
+    let usage = sources.usage();
+    match refused {
+        Refused::Began => tracing::warn!(
+            source_share_connections = sources.share(),
+            sources = usage.sources,
+            top_source_connections = usage.top,
+            "explorer closes new connections of a client source that keeps its share of them \
+             open; one is accepted again once one of its own closes (behind a reverse proxy, \
+             which makes all clients one source, set explorer.maxSourceSharePercent to 100)",
+        ),
+        Refused::Continues {
+            refused,
+            total,
+            secs,
+        } => tracing::warn!(
+            refused,
+            total,
+            over_secs = secs,
+            source_share_connections = sources.share(),
+            sources = usage.sources,
+            top_source_connections = usage.top,
+            "explorer still closes new connections of client sources that keep their share of \
+             them open",
         ),
         Refused::Counted => {}
     }
@@ -155,6 +222,7 @@ fn log_refusal(refusals: &mut RefusalLog, now: Instant, limits: &ConnLimits) {
 /// its response in progress finish.
 async fn serve_connection(
     stream: TcpStream,
+    source: ClientSource,
     router: Router,
     limits: ConnLimits,
     mut closing: watch::Receiver<bool>,
@@ -166,7 +234,8 @@ async fn serve_connection(
         timer: None,
     });
     let router = TowerToHyperService::new(router);
-    let service = hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
+    let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
+        req.extensions_mut().insert(source);
         deadline.arm(tokio::time::Instant::now() + limits.write_deadline);
         hyper::service::Service::call(&router, req.map(Body::new))
     });

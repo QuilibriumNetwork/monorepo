@@ -1996,10 +1996,13 @@ pub(crate) async fn start(
     // message ring is created here so the message loop can feed it; `None`
     // means no tap and no overhead.
     let explorer_enabled = archive_mode && config.explorer.enabled;
+    let explorer_source_share =
+        quil_explorer::SourceShare::from_percent(config.explorer.max_source_share_percent);
     let recent_messages: Option<Arc<quil_explorer::RecentMessageRing>> = if explorer_enabled {
-        Some(Arc::new(quil_explorer::RecentMessageRing::new(
-            quil_explorer::message_ring::DEFAULT_CAPACITY,
-        )))
+        Some(Arc::new(
+            quil_explorer::RecentMessageRing::new(quil_explorer::message_ring::DEFAULT_CAPACITY)
+                .with_source_share(explorer_source_share),
+        ))
     } else {
         None
     };
@@ -2204,9 +2207,13 @@ pub(crate) async fn start(
                 );
                 let state = state.with_supply_index(supply_index);
                 let router = quil_explorer::router(state.clone());
-                info!(addr = %listen_addr, "explorer REST API listening");
+                info!(
+                    addr = %listen_addr,
+                    source_share_percent = explorer_source_share.percent(),
+                    "explorer REST API listening"
+                );
                 sup.spawn("explorer-http", move |token| async move {
-                    quil_explorer::serve(listener, router, async move {
+                    quil_explorer::serve(listener, router, explorer_source_share, async move {
                         token.cancelled().await;
                     })
                     .await
