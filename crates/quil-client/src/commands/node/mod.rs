@@ -120,9 +120,8 @@ pub enum NodeCommand {
     /// /var/quilibrium root). Configs stay in ~/.quilibrium/configs.
     Install {
         version: Option<String>,
-        /// Install a version older than the linked one.
-        #[arg(long)]
-        allow_downgrade: bool,
+        #[command(flatten)]
+        overrides: crate::release::Overrides,
         #[command(flatten)]
         source: ReleaseSourceArgs,
     },
@@ -156,14 +155,20 @@ pub enum NodeCommand {
         /// Restart the node service if it runs; a stopped one stays stopped.
         #[arg(short = 'r', long)]
         restart: bool,
-        /// Install a version older than the linked one.
-        #[arg(long)]
-        allow_downgrade: bool,
+        #[command(flatten)]
+        overrides: crate::release::Overrides,
         #[command(flatten)]
         source: ReleaseSourceArgs,
     },
     /// Symlink /usr/local/bin/quilibrium-node to an installed version.
-    Link { version: Option<String> },
+    Link {
+        version: Option<String>,
+        /// Link the release even if this system seems to lack a shared
+        /// library it needs, which ldd may misreport under an unusual
+        /// loader.
+        #[arg(long)]
+        skip_library_check: bool,
+    },
     /// Stop the service and remove node binaries (configs preserved).
     Uninstall,
     /// Manage a cron job to auto-update the node (enable|disable|status).
@@ -194,19 +199,22 @@ pub async fn run(global: GlobalArgs, cmd: &NodeCommand) -> anyhow::Result<()> {
         NodeCommand::Clean { all, logs, node } => clean(&global, *all, *logs, *node),
         NodeCommand::Install {
             version,
-            allow_downgrade,
+            overrides,
             source,
-        } => lifecycle::install(version.as_deref(), *allow_downgrade, source).await,
+        } => lifecycle::install(version.as_deref(), *overrides, source).await,
         NodeCommand::Update {
             version,
             restart,
-            allow_downgrade,
+            overrides,
             source,
-        } => lifecycle::update(version.as_deref(), *restart, *allow_downgrade, source).await,
+        } => lifecycle::update(version.as_deref(), *restart, *overrides, source).await,
         NodeCommand::Download(args) => {
             crate::commands::release_cmds::download(crate::system::RELEASE_TYPE_NODE, args).await
         }
-        NodeCommand::Link { version } => lifecycle::link(version.as_deref()),
+        NodeCommand::Link {
+            version,
+            skip_library_check,
+        } => lifecycle::link(version.as_deref(), *skip_library_check),
         NodeCommand::Uninstall => lifecycle::uninstall(),
         NodeCommand::AutoUpdate { action, source } => lifecycle::auto_update(action, source),
     }

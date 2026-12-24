@@ -557,7 +557,7 @@ mod tests {
             system::RELEASE_TYPE_NODE,
             &version,
             &link,
-            false,
+            release::Overrides::default(),
             &root_only,
         )
         .await;
@@ -613,7 +613,7 @@ mod tests {
             system::RELEASE_TYPE_NODE,
             "2.1.0.25",
             &link,
-            false,
+            release::Overrides::default(),
             &root_only,
         )
         .await
@@ -626,6 +626,46 @@ mod tests {
         assert_eq!(std::fs::read(&running).unwrap(), b"running release");
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains("libQ.so.6"), "{err}");
+    }
+
+    /// With the library check skipped, a release reported to miss a
+    /// library installs and links.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn skipping_the_library_check_links_the_release() {
+        let (signer, keys) = signers(&[7]);
+        let bin = crate::test_binaries::elf_missing_a_library();
+        let served = served_as(bin, None, " ", &[(1, &signer[0])]);
+        let source = loopback_source(serve(served.files.clone()).await, &keys, 1);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let stored = ReleaseSource::custom("https://releases.example.org", &keys, None).unwrap();
+        let path = root.join(quil_config::release_source::RELEASE_SOURCE_FILE);
+        store_at(&path, Some(stored), &root_only, &[]).unwrap();
+        let link = root.join("quilibrium-node");
+        // Refused first, then skipped over the release that left installed.
+        for skip_library_check in [false, true] {
+            let result = release::download_and_install_in(
+                &source,
+                &root.join("bin"),
+                system::RELEASE_TYPE_NODE,
+                "2.1.0.25",
+                &link,
+                release::Overrides {
+                    skip_library_check,
+                    ..Default::default()
+                },
+                &root_only,
+            )
+            .await
+            .map(|installed| installed.path);
+            assert_eq!(
+                result.is_ok(),
+                skip_library_check,
+                "library_check_not_skipped: {result:?}"
+            );
+            assert_eq!(std::fs::read_link(&link).ok(), result.ok());
+        }
     }
 
     /// A release refused for a missing shared library stays installed,
@@ -655,7 +695,7 @@ mod tests {
                 system::RELEASE_TYPE_NODE,
                 "2.1.0.25",
                 &link,
-                false,
+                release::Overrides::default(),
                 &root_only,
             )
             .await
@@ -1525,7 +1565,7 @@ mod tests {
             system::RELEASE_TYPE_NODE,
             "2.1.0.25",
             &root.join("quilibrium-node"),
-            false,
+            release::Overrides::default(),
             &root_only,
         )
         .await;
@@ -1668,7 +1708,9 @@ mod tests {
     ) -> anyhow::Result<release::Installed> {
         let (bin, link) = (root.join("bin"), root.join("quilibrium-node"));
         let node = system::RELEASE_TYPE_NODE;
-        release::download_and_install_in(source, &bin, node, "2.1.0.25", &link, false, stat).await
+        let overrides = release::Overrides::default();
+        release::download_and_install_in(source, &bin, node, "2.1.0.25", &link, overrides, stat)
+            .await
     }
 
     /// Install the release `bin` twice into one tree, the second time with

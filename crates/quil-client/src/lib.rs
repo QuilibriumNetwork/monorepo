@@ -7,6 +7,7 @@
 //! definition the binary parses with.
 
 pub mod alias_store;
+mod bounded_command;
 pub mod cli;
 pub mod config;
 pub mod context;

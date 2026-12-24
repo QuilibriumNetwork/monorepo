@@ -744,6 +744,18 @@ fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
     std::fs::read(path).map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))
 }
 
+/// The refusals an operator turns off for one install.
+#[derive(Clone, Copy, Debug, Default, clap::Args)]
+pub struct Overrides {
+    /// Install a version older than the linked one.
+    #[arg(long)]
+    pub allow_downgrade: bool,
+    /// Link the release even if this system seems to lack a shared library
+    /// it needs, which ldd may misreport under an unusual loader.
+    #[arg(long)]
+    pub skip_library_check: bool,
+}
+
 /// Where [`download_and_install`] left a release.
 pub struct Installed {
     /// The installed binary.
@@ -760,20 +772,20 @@ pub struct Installed {
 /// paths require root.
 ///
 /// Refuses a `version` older than the one `symlink` points to, or to
-/// replace a `symlink` naming no release version, unless `allow_downgrade`,
-/// and leaves an already linked, verified release as it is, unless another
+/// replace a `symlink` naming no release version, unless `overrides` allow
+/// the downgrade, and leaves an already linked, verified release as it is, unless another
 /// account can write its binary: that one is fetched again. Links a
 /// release from a custom source only if the node's and qclient's startup
 /// check starts it ([`install_startable`]), and any release only if the
-/// host has each shared library it needs ([`crate::runtime_libs::check`]):
-/// refused, it stays installed, unlinked, and the next run refuses it
+/// host lacks no shared library it needs ([`crate::runtime_libs::check`]),
+/// unless `overrides` skip that check: refused, it stays installed, unlinked, and the next run refuses it
 /// without fetching it again until the host has them.
 pub async fn download_and_install(
     source: &ReleaseSource,
     release_type: &str,
     version: &str,
     symlink: &Path,
-    allow_downgrade: bool,
+    overrides: Overrides,
 ) -> anyhow::Result<Installed> {
     download_and_install_in(
         source,
@@ -781,7 +793,7 @@ pub async fn download_and_install(
         release_type,
         version,
         symlink,
-        allow_downgrade,
+        overrides,
         &owner_and_mode,
     )
     .await
@@ -795,9 +807,13 @@ pub async fn download_and_install_in(
     release_type: &str,
     version: &str,
     symlink: &Path,
-    allow_downgrade: bool,
+    overrides: Overrides,
     stat: Stat<'_>,
 ) -> anyhow::Result<Installed> {
+    let Overrides {
+        allow_downgrade,
+        skip_library_check,
+    } = overrides;
     let base = release_filename(release_type, version)?;
     let installed = linked_version(symlink, release_type);
     check_downgrade(installed.as_deref(), version, allow_downgrade)?;
@@ -823,7 +839,8 @@ pub async fn download_and_install_in(
 
     // A release this host cannot start, installed by an earlier run that
     // refused to link it, is refused again before it is fetched again.
-    if own && verify_installed_with(&current, &keys, source.quorum()).is_ok() {
+    if own && !skip_library_check && verify_installed_with(&current, &keys, source.quorum()).is_ok()
+    {
         check_libraries(&current, symlink)?;
     }
 
@@ -849,7 +866,9 @@ pub async fn download_and_install_in(
     }
 
     // By its path in the tree, as the next run looks for it.
-    check_libraries(&current, symlink)?;
+    if !skip_library_check {
+        check_libraries(&current, symlink)?;
+    }
     switch_symlink(&current, symlink)?;
     Ok(Installed {
         path: current,
@@ -874,8 +893,8 @@ fn release_write_dir(dest_dir: &Path, stat: Stat) -> anyhow::Result<PathBuf> {
     })
 }
 
-/// Fail unless the host has each shared library the verified release
-/// `bin` needs ([`runtime_libs::check`]), saying that `symlink` keeps what
+/// Fail if the host lacks a shared library the verified release `bin`
+/// needs ([`crate::runtime_libs::check`]), saying that `symlink` keeps what
 /// it links.
 fn check_libraries(bin: &Path, symlink: &Path) -> anyhow::Result<()> {
     crate::runtime_libs::check(bin).map_err(|e| {

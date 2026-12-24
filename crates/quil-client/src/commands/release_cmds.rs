@@ -121,13 +121,13 @@ pub async fn download(release_type: &str, args: &DownloadArgs) -> anyhow::Result
     Ok(())
 }
 
-/// `qclient update [version] [--allow-downgrade]`, from the release source
-/// `source` names (else the stored or official one), under the update lock
+/// `qclient update [version]`, with the refusals `overrides` turn off,
+/// from the release source `source` names (else the stored or official one), under the update lock
 /// node installs and release source changes take. An older version than
-/// the linked one needs `allow_downgrade`.
+/// the linked one needs `--allow-downgrade`.
 pub async fn update(
     version: Option<&str>,
-    allow_downgrade: bool,
+    overrides: release::Overrides,
     source: &ReleaseSourceArgs,
 ) -> anyhow::Result<()> {
     source.named()?; // refuse flags that name no source before the tree is touched
@@ -144,7 +144,7 @@ pub async fn update(
         system::RELEASE_TYPE_QCLIENT,
         &version,
         &system::default_qclient_symlink_path(),
-        allow_downgrade,
+        overrides,
     )
     .await?;
     link_root_qclient(&installed.path, &system::client_data_path())?;
