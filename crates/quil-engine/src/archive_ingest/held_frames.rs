@@ -24,11 +24,18 @@ pub(super) const MAX_HELD_BYTES: u64 = 256 << 20;
 /// impostor cannot displace the real frame at the same height.
 type Key = (u64, [u8; 32]);
 
+/// The frames held of one shard.
 #[derive(Default)]
-struct Shard {
+pub(super) struct Shard {
     /// Each frame with what it takes decoded.
     frames: BTreeMap<Key, (AppShardFrame, u64)>,
     bytes: u64,
+}
+
+impl Shard {
+    pub(super) fn get(&self, key: &Key) -> Option<&AppShardFrame> {
+        self.frames.get(key).map(|(frame, _)| frame)
+    }
 }
 
 #[derive(Default)]
@@ -128,9 +135,8 @@ impl HeldFrames {
         self.shards.contains_key(address)
     }
 
-    pub(super) fn get(&self, address: &[u8], key: &Key) -> Option<&AppShardFrame> {
-        let (frame, _) = self.shards.get(address)?.frames.get(key)?;
-        Some(frame)
+    pub(super) fn get(&self, address: &[u8]) -> Option<&Shard> {
+        self.shards.get(address)
     }
 
     /// The copies held of frame `number` of `address`.

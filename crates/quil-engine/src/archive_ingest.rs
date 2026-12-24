@@ -1936,7 +1936,12 @@ impl ArchiveAppShardIngest {
         else {
             return;
         };
-        let at_tip = |identity: [u8; 32]| self.held.get(address, &(tip, identity)).is_some();
+        let at_tip = |identity: [u8; 32]| {
+            self.held
+                .get(address)
+                .and_then(|held| held.get(&(tip, identity)))
+                .is_some()
+        };
         if !self.is_held(address, tip) {
             return;
         }
@@ -1954,7 +1959,11 @@ impl ArchiveAppShardIngest {
         else {
             return;
         };
-        let Some(frame) = self.held.get(address, &(tip, digest)) else {
+        let Some(frame) = self
+            .held
+            .get(address)
+            .and_then(|held| held.get(&(tip, digest)))
+        else {
             return;
         };
         self.store_for_serving(frame);
@@ -3798,7 +3807,10 @@ impl ArchiveAppShardIngest {
     /// Whether the frame of identity `named` is held without a certificate at
     /// `number` of `address`.
     fn holds_named(&self, address: &[u8], number: u64, named: [u8; 32]) -> bool {
-        self.held.get(address, &(number, named)).is_some()
+        self.held
+            .get(address)
+            .and_then(|held| held.get(&(number, named)))
+            .is_some()
     }
 
     /// Buffer the frame of `address` held without a certificate at `number`
@@ -4298,7 +4310,10 @@ impl ArchiveAppShardIngest {
         committed: &CommittedOnce,
     ) -> Option<AppShardFrame> {
         let key = self.committed_key(address, number, committed)?;
-        self.held.get(address, &key).cloned()
+        self.held
+            .get(address)
+            .and_then(|held| held.get(&key))
+            .cloned()
     }
 
     /// The key [`Self::committed_held`]'s frame is held under.
@@ -4318,7 +4333,10 @@ impl ArchiveAppShardIngest {
             .ok()
             .flatten()?;
         let key = (number, digest);
-        self.held.get(address, &key).map(|_| key)
+        self.held
+            .get(address)
+            .and_then(|held| held.get(&key))
+            .map(|_| key)
     }
 
     /// Buffer the frames of `address` held without a certificate, from `next`
