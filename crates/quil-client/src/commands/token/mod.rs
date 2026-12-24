@@ -1164,13 +1164,15 @@ async fn operation_fee(
 /// automatic headroom, and is bound to `rest` by `bundle_context`. Waits up to
 /// `wait` for the settlement's GLOBAL record to be certified. Also whether
 /// the bundle executes in the global venue, and a reused pre-funded
-/// settlement to mark claimed once a node accepts the bundle.
+/// settlement to mark claimed once a node accepts the bundle. Times the
+/// payment and the wait in `steps`.
 #[cfg(feature = "native-proof")]
 pub(crate) async fn pay_for_bundle(
     global: GlobalArgs,
     destination: [u8; 32],
     rest: &quil_execution::message_envelope::CanonicalMessageBundle,
     wait: std::time::Duration,
+    steps: &mut crate::paid_steps::StepTimes,
 ) -> anyhow::Result<(Vec<u8>, bool, Option<wallet::PendingPrefund>)> {
     let common = TokenCommonArgs {
         public_rpc: false,
@@ -1182,7 +1184,7 @@ pub(crate) async fn pay_for_bundle(
     };
     let tc = TokenCtx::load(global, &common)?;
     tc.require_keys()?;
-    wallet::pay_for_bundle(&tc, destination, rest, None, wait).await
+    wallet::pay_for_bundle(&tc, destination, rest, None, wait, steps).await
 }
 
 pub async fn run(global: GlobalArgs, args: &TokenArgs) -> anyhow::Result<()> {

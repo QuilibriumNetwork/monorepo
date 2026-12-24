@@ -28,6 +28,9 @@ pub mod vertex_write;
 
 pub mod commands;
 
+#[cfg(feature = "native-proof")]
+mod paid_steps;
+
 /// Install qclient's log subscriber: `RUST_LOG` (default `warn`) on
 /// stderr, except while the node manager runs a token command, whose
 /// screen a print would overwrite: then each event goes to the manager as

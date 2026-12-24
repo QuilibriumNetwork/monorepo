@@ -3,6 +3,8 @@
 //! still list and spend.
 //! No plaintext spend-key file or legacy spend-base derivation is used here.
 use super::TokenCtx;
+#[cfg(feature = "native-proof")]
+use crate::paid_steps::{Step, StepTimes};
 use quil_crypto::sntrup761;
 use quil_lattice_ct::confidential::relation::membership::IDENTITY_BYTES;
 use quil_lattice_ct::confidential::{
@@ -7313,17 +7315,22 @@ async fn quote_bundle(
 /// covering `quote`, for the bundle it quotes; `None` when there is none.
 /// Also the entry to mark claimed once a node accepts that bundle, when
 /// [`take_prefunded`] left it unclaimed. Waits up to `wait` for the
-/// settlement's GLOBAL record to be certified.
+/// settlement's GLOBAL record to be certified. `steps`, when given, records
+/// that an earlier settlement is reused.
 #[cfg(feature = "native-proof")]
 async fn claim_prefunded(
     tc: &TokenCtx,
     destination: [u8; 32],
     quote: &BundleQuote,
     wait: std::time::Duration,
+    steps: Option<&mut StepTimes>,
 ) -> anyhow::Result<Option<(Vec<u8>, Option<PendingPrefund>)>> {
     let Some(prefunded) = take_prefunded(tc, destination, quote.amount).await? else {
         return Ok(None);
     };
+    if let Some(steps) = steps {
+        steps.reusing_settlement();
+    }
     let pending = (prefunded.used == 0).then(|| PendingPrefund {
         journal: prefund_journal(tc),
         receipt: prefunded.receipt,
@@ -7378,6 +7385,7 @@ async fn claim_prefunded(
 /// the settlement's GLOBAL record to be certified. Also whether the bundle
 /// executes in the global venue, and the pre-funded settlement to mark
 /// claimed once a node accepts the bundle ([`PendingPrefund::accepted`]).
+/// Times the payment and the wait in `steps`.
 #[cfg(feature = "native-proof")]
 pub(super) async fn pay_for_bundle(
     tc: &TokenCtx,
@@ -7385,29 +7393,72 @@ pub(super) async fn pay_for_bundle(
     rest: &quil_execution::message_envelope::CanonicalMessageBundle,
     payment: Option<(RecipientAddress, u128)>,
     wait: std::time::Duration,
+    steps: &mut StepTimes,
 ) -> anyhow::Result<(Vec<u8>, bool, Option<PendingPrefund>)> {
+    // Boxed: the payment makes this future large in a debug build.
+    Box::pin(pay_for_bundle_with(
+        tc,
+        destination,
+        rest,
+        payment,
+        wait,
+        steps,
+        async |amount, binding, payment| {
+            run_pay(
+                tc,
+                destination,
+                amount,
+                binding,
+                None,
+                payment,
+                PAY_SCAN_BUDGET.0,
+                PAY_SCAN_BUDGET.1,
+                None,
+            )
+            .await
+        },
+    ))
+    .await
+}
+
+/// [`pay_for_bundle`] with its payment made by `pay` (the wallet's [`run_pay`]
+/// outside tests), given the amount, the binding and the payment coin.
+#[cfg(feature = "native-proof")]
+async fn pay_for_bundle_with<Pay>(
+    tc: &TokenCtx,
+    destination: [u8; 32],
+    rest: &quil_execution::message_envelope::CanonicalMessageBundle,
+    payment: Option<(RecipientAddress, u128)>,
+    wait: std::time::Duration,
+    steps: &mut StepTimes,
+    pay: Pay,
+) -> anyhow::Result<(Vec<u8>, bool, Option<PendingPrefund>)>
+where
+    Pay: AsyncFnOnce(
+        u128,
+        SettlementBinding,
+        Option<(RecipientAddress, u128)>,
+    ) -> anyhow::Result<[u8; 32]>,
+{
     let quote = quote_bundle(tc, destination, rest).await?;
     let claimed_payment = paid_bundle::claimed_payment(&payment)?;
     // A pre-funded settlement of this destination pays for the bundle without
     // a new transaction. One that also carries a payment coin is not reused:
     // the payment is part of the settlement, chosen when it was paid.
     if payment.is_none() {
-        if let Some((claim, pending)) = claim_prefunded(tc, destination, &quote, wait).await? {
+        if let Some((claim, pending)) =
+            claim_prefunded(tc, destination, &quote, wait, Some(&mut *steps)).await?
+        {
             return Ok((claim, quote.global_execution, pending));
         }
     }
-    let receipt = run_pay(
-        tc,
-        destination,
+    let receipt = pay(
         quote.amount,
         SettlementBinding::Bundle(quote.context),
-        None,
         payment,
-        PAY_SCAN_BUDGET.0,
-        PAY_SCAN_BUDGET.1,
-        None,
     )
     .await?;
+    steps.begin(Step::Certify);
     println!("Waiting for the settlement to be certified in global state...");
     let claim = settlement_claim(
         tc,
