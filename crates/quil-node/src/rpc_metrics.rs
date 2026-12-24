@@ -3,15 +3,20 @@
 //! A tower middleware layered under the tonic server that counts every
 //! inbound RPC by its gRPC path (`/package.Service/Method`), plus helpers
 //! for the TLS accept pipeline (connections accepted, handshake outcomes).
-//! Everything records into the `metrics` facade, so it lands in the same
-//! prometheus exporter as the engine/execution metrics.
+//! These record into the `metrics` facade, so they land in the same
+//! prometheus exporter as the engine/execution metrics. The layer also
+//! counts each listener's bytes and callers, which
+//! [`crate::rpc_traffic_log`] logs.
 //!
 //! Label cardinality is bounded: the path label is drawn from the fixed set
-//! of RPC methods the services expose, and handshake outcomes are a 3-value
-//! enum.
+//! of RPC methods the services define, `other` for any other path a caller
+//! sends, and handshake outcomes are a 3-value enum.
 
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+
+use quil_rpc::rpc_traffic::{self, Counted, Traffic};
+use tonic::body::BoxBody;
 
 /// Extra prometheus-text renderers appended to every metrics exposition
 /// (HTTP `/metrics`, gRPC `GetMetrics`, `--metrics`). The p2p layer lives in
@@ -61,40 +66,70 @@ pub fn inc_tls_handshake(outcome: &'static str) {
     metrics::counter!("rpc_tls_handshakes_total", "outcome" => outcome).increment(1);
 }
 
-/// Tower layer: counts every inbound RPC by path.
-#[derive(Clone, Default)]
-pub struct RpcMetricsLayer;
+/// Tower layer of one listener: counts every inbound RPC, its bytes and its
+/// callers by method.
+#[derive(Clone)]
+pub struct RpcMetricsLayer {
+    traffic: Arc<Traffic>,
+    /// Whether its calls count in `rpc_requests_total`, the peer listener's.
+    peer_requests: bool,
+}
+
+impl RpcMetricsLayer {
+    pub fn peer_listener() -> Self {
+        Self {
+            traffic: rpc_traffic::peer_listener().clone(),
+            peer_requests: true,
+        }
+    }
+
+    pub fn node_service() -> Self {
+        Self {
+            traffic: rpc_traffic::node_service().clone(),
+            peer_requests: false,
+        }
+    }
+}
 
 impl<S> tower::Layer<S> for RpcMetricsLayer {
     type Service = RpcMetricsService<S>;
     fn layer(&self, inner: S) -> Self::Service {
-        RpcMetricsService { inner }
+        RpcMetricsService {
+            inner: Counted::new(inner, self.traffic.clone()),
+            peer_requests: self.peer_requests,
+        }
     }
 }
 
 #[derive(Clone)]
 pub struct RpcMetricsService<S> {
-    inner: S,
+    inner: Counted<S>,
+    peer_requests: bool,
 }
 
-impl<S, B> tower::Service<http::Request<B>> for RpcMetricsService<S>
+impl<S> tower::Service<http::Request<BoxBody>> for RpcMetricsService<S>
 where
-    S: tower::Service<http::Request<B>>,
+    Counted<S>: tower::Service<http::Request<BoxBody>>,
 {
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = S::Future;
+    type Response = <Counted<S> as tower::Service<http::Request<BoxBody>>>::Response;
+    type Error = <Counted<S> as tower::Service<http::Request<BoxBody>>>::Error;
+    type Future = <Counted<S> as tower::Service<http::Request<BoxBody>>>::Future;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: http::Request<B>) -> Self::Future {
-        metrics::counter!(
-            "rpc_requests_total",
-            "path" => req.uri().path().to_owned()
-        )
-        .increment(1);
+    fn call(&mut self, req: http::Request<BoxBody>) -> Self::Future {
+        if self.peer_requests {
+            metrics::counter!(
+                "rpc_requests_total",
+                "path" => rpc_traffic::known_path(req.uri().path())
+            )
+            .increment(1);
+        }
         self.inner.call(req)
     }
 }
+
+#[cfg(test)]
+mod tests;

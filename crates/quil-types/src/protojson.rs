@@ -34,6 +34,18 @@ static POOL: Lazy<DescriptorPool> = Lazy::new(|| {
     DescriptorPool::decode(DESCRIPTOR_BYTES).expect("embedded protobuf descriptor set is valid")
 });
 
+/// `/service/Method` of every RPC the workspace's protobufs define.
+pub fn rpc_method_paths() -> Vec<String> {
+    POOL.services()
+        .flat_map(|service| {
+            service
+                .methods()
+                .map(|method| format!("/{}/{}", service.full_name(), method.name()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// Serialize a prost message to protojson bytes, matching Go's
 /// `protojson.MarshalOptions{EmitUnpopulated: true}`.
 ///
