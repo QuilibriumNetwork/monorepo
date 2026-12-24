@@ -6,7 +6,9 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
 use std::sync::Arc;
 
-use quil_rpc::pqnoise_channel::{peer_endpoint, peer_server, pq_server_handshake};
+use quil_rpc::pqnoise_channel::{
+    peer_endpoint, peer_server, pq_server_handshake, PeerLayers, PeerServer,
+};
 use quil_rpc::{FrameLookup, GlobalRpcServer, QuilPqNoiseConnector};
 use quil_types::proto::global::{self, global_service_client::GlobalServiceClient};
 use tonic::transport::Channel;
@@ -65,9 +67,7 @@ const MIB: usize = 1 << 20;
 /// itself (`own`) or a stranger.
 async fn channel<F>(own: bool, serve: F) -> Channel
 where
-    F: FnOnce(tonic::transport::Server, Vec<u8>) -> tonic::transport::server::Router
-        + Send
-        + 'static,
+    F: FnOnce(PeerServer, Vec<u8>) -> tonic::transport::server::Router<PeerLayers> + Send + 'static,
 {
     let node = quil_p2p::generate_falcon_signing_key();
     let caller = if own {

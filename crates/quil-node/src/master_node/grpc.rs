@@ -4894,8 +4894,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     || peer_is_active_prover(&sr, pr.as_ref(), peer)
             })
         };
-        // What callers' unfinished requests hold on the listener, by class
-        // (quil_rpc::request_budget).
+        // What callers' unfinished requests and unread answers hold on the
+        // listener, by class (quil_rpc::request_budget, answer_budget).
         let committee_size = config.engine.consensus_committee_peer_ids.len();
         let peer_budget = {
             let committee = super::consensus_intake::committee_members(
@@ -4909,13 +4909,14 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                     member: committee(peer) || intake.is_member(peer),
                     prover: peer_is_active_prover(&sr, pr.as_ref(), peer),
                 });
-            Arc::new(quil_rpc::request_budget::PeerBudget::new(
+            let budget = quil_rpc::request_budget::PeerBudget::new(
                 quil_rpc::request_budget::BudgetConfig {
                     enforce_committee: config.p2p.stream_enforce_committee_budget,
                     enforce_prover: config.p2p.stream_enforce_prover_budget,
                 },
                 classify,
-            ))
+            );
+            Arc::new(budget.with_answers_enforced(config.p2p.stream_enforce_answer_budget))
         };
         sup.spawn("peer-grpc-server", move |peer_grpc_token| async move {
             // The peer-facing gRPC server (:8340) runs on its OWN dedicated
@@ -8922,6 +8923,8 @@ mod submit_sender_tests {
                 source: Some(address.into()),
                 budget: Some(self.budget.clone()),
                 standing: Default::default(),
+                own: false,
+                closer: Default::default(),
             });
             let server = self.server.clone();
             let mut client = global::global_service_client::GlobalServiceClient::new(server);

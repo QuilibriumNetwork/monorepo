@@ -399,6 +399,10 @@ impl OnionService for OnionTransport {
         let mut inbound = request.into_inner();
         // Bounded outbound queue; `send()` uses try_send so a slow/stuck peer is
         // dropped rather than back-pressuring the whole transport.
+        // The answer budget charges a cell only once hyper pulls it from
+        // here: an unread stream holds up to 1024 cells beyond that, each
+        // under 64 KiB by its u16 length prefix, so 64 MiB, until the stream
+        // is dropped after a minute without progress.
         let (tx, rx) = mpsc::channel::<Result<ReceiveMessage, Status>>(1024);
         let transport = self.clone();
 

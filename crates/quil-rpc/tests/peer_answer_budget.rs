@@ -258,7 +258,8 @@ const HOLDERS_PART: usize = 128 * MIB;
 /// One stranger asks for 64 frames of 8 MiB on one connection, granting
 /// each stream `window` bytes, and reads nothing. The server holds no more
 /// than one holder's part, answers a stranger from another network
-/// throughout, and is rid of it all after two deadlines of a minute.
+/// throughout, and after two deadlines of a minute is rid of it all, the
+/// connection too.
 async fn unread_answers_are_bounded(window: u32) {
     const STREAMS: usize = 64;
     let _alone = ALONE.lock().await;
@@ -318,6 +319,10 @@ async fn unread_answers_are_bounded(window: u32) {
         left <= 4 * MIB as isize,
         "DEADLINE: {left} bytes of unread answers are left after 125 s"
     );
+    assert!(
+        silent.clone().ready().await.is_err(),
+        "CLOSED: the silent caller's connection is up after 125 s"
+    );
     drop(unread);
 }
 
@@ -331,4 +336,39 @@ async fn unread_answers_with_no_window_are_bounded() {
 #[tokio::test]
 async fn unread_answers_with_one_byte_of_window_are_bounded() {
     unread_answers_are_bounded(1).await;
+}
+
+/// An answer dropped for its caller's silence ends alone: the connection's
+/// other calls are served, and still are a minute later if the caller has
+/// read what was on its way.
+#[tokio::test]
+async fn a_dropped_answer_leaves_its_connections_other_calls() {
+    let _alone = ALONE.lock().await;
+    let server = Server::start();
+    let from = Ipv4Addr::new(127, 0, 1, 1);
+    let client = connect(server.address, from, 64 * KIB as u32).await;
+    let served = || async {
+        let (bytes, code) = read(ask(&client, 1024).await).await.unwrap();
+        assert!(bytes > MIB && code == Some(0), "{bytes} bytes, {code:?}");
+    };
+    let silent = ask(&client, 1024).await.await.unwrap();
+    server.pass(65).await;
+    assert!(
+        client.clone().ready().await.is_ok(),
+        "OTHERS: the connection closed with the one answer"
+    );
+    served().await;
+
+    let mut body = silent.into_body();
+    let mut bytes = 0;
+    while let Some(data) = body.data().await {
+        let data = data.unwrap();
+        bytes += data.len();
+        body.flow_control().release_capacity(data.len()).unwrap();
+    }
+    let last = body.trailers().await.unwrap().unwrap();
+    assert_eq!(status(&last), Some(1), "after {bytes} bytes");
+    assert!(bytes < MIB, "the silent caller's answer was sent whole");
+    server.pass(65).await;
+    served().await;
 }

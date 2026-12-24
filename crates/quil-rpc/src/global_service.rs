@@ -3354,6 +3354,8 @@ mod app_shards_cache_tests {
                 source: Some(address.into()),
                 budget: Some(self.budget.clone()),
                 standing: Default::default(),
+                own: false,
+                closer: Default::default(),
             });
             request
         }

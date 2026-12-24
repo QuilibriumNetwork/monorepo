@@ -105,6 +105,16 @@ pub struct P2PConfig {
     /// listener counts what it would refuse and refuses nothing.
     #[serde(default)]
     pub stream_enforce_prover_budget: bool,
+    /// On the peer gRPC listener, refuse a stranger's answer once its
+    /// network leaves too much unread, drop an answer nobody reads for a
+    /// minute, and close its connection a minute later. On by default; off,
+    /// the listener counts and logs what it would refuse.
+    #[serde(default = "default_true")]
+    pub stream_enforce_answer_budget: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_stream_listen() -> String {
@@ -151,6 +161,7 @@ impl std::fmt::Debug for P2PConfig {
             stream_max_connections_per_source,
             stream_enforce_committee_budget,
             stream_enforce_prover_budget,
+            stream_enforce_answer_budget,
         } = self;
         let peer_priv_key = if peer_priv_key.is_empty() {
             "unset"
@@ -193,6 +204,7 @@ impl std::fmt::Debug for P2PConfig {
                 stream_enforce_committee_budget,
             )
             .field("stream_enforce_prover_budget", stream_enforce_prover_budget)
+            .field("stream_enforce_answer_budget", stream_enforce_answer_budget)
             .finish()
     }
 }
