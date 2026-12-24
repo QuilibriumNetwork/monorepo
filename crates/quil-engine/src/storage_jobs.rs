@@ -3103,7 +3103,9 @@ impl Admission {
     /// lack: the least urgent first, of those the least advanced
     /// ([`Reservation::progress`]), until as many of them as can fit would.
     /// None when even all of it would not let the first fit (work due now
-    /// holds the rest): it would give its memory back for nothing.
+    /// holds the rest, or it needs more than the share and may not run
+    /// beyond it: [`Self::alone_beyond_share`]): it would give its memory
+    /// back for nothing.
     fn ask_yields(&self, state: &mut State) {
         let Some(head) = state.waiting.front().map(Waiting::rank) else {
             return;
@@ -3133,6 +3135,13 @@ impl Admission {
             .map(|waiting| (waiting.bytes, waiting.yields, waiting.parallel))
             .collect();
         let share = self.share(state);
+        // Any of them, not only the first: one that does not fit lets the
+        // later ones pass.
+        let beyond_share = state
+            .waiting
+            .iter()
+            .take_while(|waiting| waiting.rank() == head)
+            .any(|waiting| self.alone_beyond_share(waiting, share));
         let (holders, reserved, slots) = (state.holders, state.reserved, self.slots);
         let (labelling, cap) = (state.yielding.len(), self.ahead_cap(state, true));
         let capped = self.ahead_holding(state, false);
@@ -3171,11 +3180,7 @@ impl Admission {
             let holders = holders.saturating_sub(jobs);
             let reserved = u128::from(reserved.saturating_sub(freed));
             if holders == 0 {
-                // Alone, work due now runs whatever its size; work ahead
-                // only within the share ([`Self::fits`]).
-                let alone = count == 1
-                    && (head == 0 || share.is_none_or(|share| wanted <= u128::from(share)));
-                return alone
+                return (count == 1 && beyond_share)
                     || (count <= slots && share.is_some_and(|share| wanted <= u128::from(share)));
             }
             holders + count <= slots
@@ -3236,6 +3241,19 @@ impl Admission {
              it; the least advanced go first, only as many as it lacks, and each asks for its \
              memory again at once in its place: an expected wait"
         );
+    }
+
+    /// Whether `waiting` may start beyond the jobs' `share`, or with none
+    /// known, once no job here holds memory: what [`Self::fits`] grants
+    /// alone. The host's room for a frame's check or work near its window's
+    /// end is not looked at: memory given back makes room.
+    fn alone_beyond_share(&self, waiting: &Waiting, share: Option<u64>) -> bool {
+        match waiting.urgency {
+            Urgency::Due => !self.strict_due || waiting.near,
+            Urgency::FrameVerification => true,
+            Urgency::Verification => false,
+            Urgency::Ahead => !self.strict_due && share.is_none(),
+        }
     }
 
     /// How many leaves labelled ahead may hold memory at once: in parallel
@@ -4974,6 +4992,178 @@ mod tests {
         drop((a, c));
         assert!(granted(&large));
         drop(large.release);
+    }
+
+    /// A reservation of work asked for on a thread of its own, near its
+    /// window's end while `near` says so; it leaves its queue when dropped.
+    struct Asking {
+        granted: mpsc::Receiver<Option<Reservation>>,
+        near: Arc<AtomicBool>,
+        gone: Arc<AtomicBool>,
+    }
+
+    impl Drop for Asking {
+        fn drop(&mut self) {
+            self.gone.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// [`Asking`] for `bytes`, once a pass of `admission` left it waiting.
+    fn asking(admission: &'static Admission, bytes: u64, urgency: Urgency) -> Asking {
+        let ticket = admission.state().next_ticket;
+        let (sender, granted) = mpsc::channel();
+        let near = Arc::new(AtomicBool::new(false));
+        let gone = Arc::new(AtomicBool::new(false));
+        let (is_near, is_gone) = (near.clone(), gone.clone());
+        std::thread::spawn(move || {
+            let _ = sender.send(admission.reserve_until_near(
+                bytes,
+                urgency,
+                &|| is_gone.load(Ordering::SeqCst),
+                &|| is_near.load(Ordering::SeqCst),
+            ));
+        });
+        until("setup: no pass found the work waiting", || {
+            let state = admission.state();
+            state.passed_below > ticket && state.waiting.iter().any(|w| w.ticket == ticket)
+        });
+        Asking {
+            granted,
+            near,
+            gone,
+        }
+    }
+
+    /// Waits until `done` holds; panics with `what` if it never does.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let hang = Instant::now() + Duration::from_secs(120);
+        while !done() {
+            assert!(Instant::now() < hang, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Whether the work asked for is granted before `until`'s bound.
+    fn starts(asking: &Asking) -> bool {
+        let granted = asking.granted.recv_timeout(Duration::from_secs(120));
+        matches!(granted, Ok(Some(_)))
+    }
+
+    /// A strict (macOS) admission of 8 jobs at normal pressure, sharing what
+    /// the returned bytes say is available (0: unknown).
+    fn admission_strict(available: u64) -> (&'static Admission, Arc<AtomicU64>) {
+        let memory = Arc::new(AtomicU64::new(available));
+        let probe = memory.clone();
+        let mut admission = Admission::new(
+            8,
+            Box::new(move || Some(probe.load(Ordering::SeqCst)).filter(|&bytes| bytes > 0)),
+        );
+        admission.strict_due = true;
+        admission.memory = || HostMemory {
+            pressure: Some(1),
+            capacity: None,
+        };
+        (Box::leak(Box::new(admission)), memory)
+    }
+
+    /// A check no frame waits on never runs beyond the jobs' share, not even
+    /// alone: work ahead keeps its memory while a larger one waits, and is
+    /// asked for it by one the share holds.
+    #[test]
+    fn work_ahead_is_not_asked_to_yield_to_a_check_beyond_the_share() {
+        // 8 GiB available: the jobs share 6.
+        let (admission, _) = admission(8, 8 * GIB);
+        let ahead = admission.reserve_with(5 * GIB, Urgency::Ahead);
+        let beyond = asking(admission, 7 * GIB, Urgency::Verification);
+        assert!(
+            !ahead.yield_requested(),
+            "TAG-CHECK-BEYOND: work ahead asked to yield to a check that would not fit"
+        );
+        drop(beyond);
+        let within = asking(admission, 6 * GIB, Urgency::Verification);
+        assert!(
+            ahead.yield_requested(),
+            "TAG-CHECK-WITHIN: work ahead not asked to yield to a check that would fit"
+        );
+        drop(ahead);
+        assert!(starts(&within), "TAG-CHECK-WITHIN: it did not start");
+    }
+
+    /// A check a finalized frame waits on runs alone beyond the share: work
+    /// ahead is asked for its memory whatever the check's size.
+    #[test]
+    fn work_ahead_yields_to_a_frames_check_beyond_the_share() {
+        let (admission, _) = admission(8, 8 * GIB);
+        let ahead = admission.reserve_with(5 * GIB, Urgency::Ahead);
+        let frame = asking(admission, 7 * GIB, Urgency::FrameVerification);
+        assert!(
+            ahead.yield_requested(),
+            "TAG-FRAME-BEYOND: work ahead not asked to yield to a frame's check"
+        );
+        drop(ahead);
+        assert!(starts(&frame), "TAG-FRAME-BEYOND: it did not start");
+    }
+
+    /// Work due now that runs alone beyond the share is given the memory of
+    /// work ahead also behind a check that would not fit.
+    #[test]
+    fn work_ahead_yields_to_work_due_now_behind_a_check_beyond_the_share() {
+        let (admission, _) = admission(8, 8 * GIB);
+        let ahead = admission.reserve_with(5 * GIB, Urgency::Ahead);
+        let _check = asking(admission, 7 * GIB, Urgency::Verification);
+        let due = asking(admission, 8 * GIB, Urgency::Due);
+        assert!(
+            ahead.yield_requested(),
+            "TAG-DUE-BEHIND: work ahead not asked to yield to work due now behind a check"
+        );
+        drop(ahead);
+        assert!(starts(&due), "TAG-DUE-BEHIND: it did not start");
+    }
+
+    /// Under strict admission work due now runs beyond the share only near
+    /// its window's end: work ahead keeps its memory until then.
+    #[test]
+    fn work_ahead_yields_to_strict_work_due_now_beyond_the_share_once_near() {
+        let (admission, _) = admission_strict(8 * GIB);
+        let ahead = admission.reserve_with(5 * GIB, Urgency::Ahead);
+        let due = asking(admission, 7 * GIB, Urgency::Due);
+        assert!(
+            !ahead.yield_requested(),
+            "TAG-STRICT-EARLY: work ahead asked to yield to work due now that would not fit"
+        );
+        due.near.store(true, Ordering::SeqCst);
+        admission.changed.notify_all();
+        until("setup: the waiter never saw its window's end near", || {
+            admission.state().waiting.iter().any(|w| w.near)
+        });
+        assert!(
+            ahead.yield_requested(),
+            "TAG-STRICT-NEAR: work ahead not asked to yield to work near its window's end"
+        );
+        drop(ahead);
+        assert!(starts(&due), "TAG-STRICT-NEAR: it did not start");
+    }
+
+    /// While the memory available is unknown, work ahead runs alone, but
+    /// never under strict admission: less urgent work ahead is asked for its
+    /// memory only where that lets the more urgent start.
+    #[test]
+    fn work_ahead_of_unknown_memory_is_yielded_to_unless_strict() {
+        for strict in [false, true] {
+            let (admission, memory) = if strict {
+                admission_strict(40 * GIB)
+            } else {
+                admission(8, 40 * GIB)
+            };
+            let deferrable = reserve_now(admission, 10 * GIB, ahead(true, 1, 0));
+            memory.store(0, Ordering::SeqCst);
+            let _urgent = asking(admission, 5 * GIB, Urgency::Ahead);
+            assert_eq!(
+                deferrable.yield_requested(),
+                !strict,
+                "TAG-UNKNOWN: whether deferrable work ahead is asked to yield, strict: {strict}"
+            );
+        }
     }
 
     /// Work ahead that gave its memory back asks for it again in its place
