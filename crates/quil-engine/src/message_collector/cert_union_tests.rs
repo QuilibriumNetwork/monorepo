@@ -327,6 +327,35 @@ fn submit(mc: &MessageCollector, raw: Vec<u8>) -> SubmitOutcome {
     mc.add_message_outcome_from(RANK, raw, Provenance::Prover)
 }
 
+/// The counts left once copies stop are logged by the node's timer, once and
+/// at the line's own interval.
+#[test]
+fn union_counts_left_are_logged_without_a_next_copy() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _guard = logs.install();
+    let line = "shard frame certificates, counts since the previous line";
+    let mc = MessageCollector::new();
+    let made = Instant::now();
+    // Nothing counted: no line, however long.
+    mc.report_counts_left_at(made + UNION_LOG_EVERY * 2);
+    assert!(logs.lines_with(line).is_empty());
+    mc.union.note(|c| c.copies_busy += 3);
+    mc.report_counts_left_at(made + UNION_LOG_EVERY / 2);
+    assert!(
+        logs.lines_with(line).is_empty(),
+        "union drain: a line within an interval"
+    );
+    mc.report_counts_left_at(made + UNION_LOG_EVERY);
+    mc.report_counts_left_at(made + UNION_LOG_EVERY * 3);
+    let lines = logs.lines_with(line);
+    assert_eq!(
+        lines.len(),
+        1,
+        "union drain: the counts left are not logged once"
+    );
+    assert!(lines[0].contains("copies_busy=3"), "{}", lines[0]);
+}
+
 /// No copy names them all, yet the held one ends up paying every signer: only
 /// a union can, a comparison of copies cannot. Whatever arrives first.
 #[test]
