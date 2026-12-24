@@ -4190,6 +4190,9 @@ pub struct AppConsensusEngine {
     seal_published_head: Option<u64>,
     /// Whether the running session's committed status is unreadable.
     session_status_outage: crate::outage::Outage,
+    /// The failed reads of the shard's committed GLOBAL tip
+    /// ([`Self::committed_tip`]).
+    committed_tip_reads: crate::committed_tip_reads::TipReadLog,
     /// Whether the GLOBAL view the running session is judged by trails the
     /// latest GLOBAL frame this node holds by more than an epoch.
     session_view_lag: crate::outage::Outage,
@@ -4438,6 +4441,10 @@ impl AppConsensusEngine {
             seal_published_head: None,
             // Checked every 10 s: three unreadable checks in a row.
             session_status_outage: crate::outage::Outage::begin_after(3),
+            committed_tip_reads: crate::committed_tip_reads::TipReadLog::new(
+                "app engine",
+                "the shard's sync, re-anchor and vote lag are judged without GLOBAL's committed frame",
+            ),
             session_view_lag: Default::default(),
             self_msg_tx: msg_tx,
             self_frame_tx: frame_tx,
@@ -6864,6 +6871,17 @@ impl AppConsensusEngine {
             });
     }
 
+    /// The frame GLOBAL committed for this engine's shard
+    /// ([`crate::app_handoff::committed_tip`]); `None` without one or when it
+    /// cannot be read, which is logged.
+    fn committed_tip(&self) -> Option<u64> {
+        let global = self.global_hypergraph.as_ref()?;
+        let tips = self
+            .committed_tip_reads
+            .read(global, std::slice::from_ref(&self.filter))?;
+        tips.first().map(|(_, tip)| *tip)
+    }
+
     /// Warn that the owed re-anchor waits, named by its cause
     /// ([`reanchor_wait`]): at its first failure, then every
     /// [`FENCE_REANCHOR_WAIT_REPEAT`] while it lasts.
@@ -6875,13 +6893,7 @@ impl AppConsensusEngine {
             return;
         };
         let anchor = self
-            .global_hypergraph
-            .as_ref()
-            .and_then(|global| {
-                crate::app_handoff::committed_tip(global, &self.filter)
-                    .ok()
-                    .flatten()
-            })
+            .committed_tip()
             .map_or_else(|| "unknown".to_string(), |frame| frame.to_string());
         let refusal = self.fence_reanchor.recent_refusal(now);
         let (wait, scope, action) =
@@ -9415,11 +9427,8 @@ impl AppConsensusEngine {
                             let _ = reply.send(anchors);
                         }
                         Some(AppEngineMessage::CommittedTip { reply }) => {
-                            let tip = self.global_hypergraph.as_ref()
-                                .filter(|_| quil_types::consensus::committee_handoff_policy().is_some())
-                                .and_then(|global| crate::app_handoff::committed_tip(global, &self.filter)
-                                    .inspect_err(|error| debug!(core_id = self.core_id, %error, "committed session tip unavailable"))
-                                    .ok().flatten());
+                            let tip = quil_types::consensus::committee_handoff_policy()
+                                .and_then(|_| self.committed_tip());
                             let _ = reply.send(tip);
                         }
                         Some(AppEngineMessage::SealedStateMismatch { reply }) => {
@@ -11400,9 +11409,11 @@ impl AppConsensusEngine {
         };
         // The lagging-voter check reads the session's committed tip from
         // this view rather than capturing another (`publish_lagging_voter`).
-        self.lagging_voter.global_tip = crate::app_handoff::committed_tip_in(&view, &self.filter)
-            .ok()
-            .flatten();
+        self.lagging_voter.global_tip = self
+            .committed_tip_reads
+            .read_in(&view, std::slice::from_ref(&self.filter), now)
+            .first()
+            .map(|(_, tip)| *tip);
         let committed_frame = view.frame();
         let Some(latest_global_frame) = self
             .global_anchor_store
@@ -31674,6 +31685,23 @@ mod tests {
                 .is_empty(),
             "a GLOBAL sync install is a wait, no failed read"
         );
+    }
+
+    /// The shard's committed GLOBAL tip, once its record cannot be read, is
+    /// unknown to the engine and logged once, not on every read.
+    #[tokio::test]
+    async fn an_unreadable_committed_tip_is_unknown_and_logged_once() {
+        let (engine, global) = engine_serving_its_head_session();
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _guard = logs.install();
+        assert!(engine.committed_tip().is_some());
+        crate::test_support::write_session_tip(&global, &engine.filter, None);
+        for _ in 0..3 {
+            assert_eq!(engine.committed_tip(), None);
+        }
+        let lines = logs.lines_with("committed GLOBAL tips of shards unreadable");
+        assert_eq!(lines.len(), 1, "engine_tip_read_failure_lines: {lines:?}");
+        assert!(lines[0].contains("app engine"), "{lines:?}");
     }
 
     /// Any other failed read of a worker's session state from committed

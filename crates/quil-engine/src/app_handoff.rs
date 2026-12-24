@@ -2156,26 +2156,6 @@ pub fn committed_tip_in(view: &CommittedView, filter: &[u8]) -> Result<Option<u6
     ))
 }
 
-/// [`committed_tip`] of each of `filters` that has a session, read from one
-/// committed view; a filter whose records cannot be read is left out.
-pub fn committed_tips(
-    global: &Arc<HypergraphCrdt>,
-    filters: &[Vec<u8>],
-) -> Result<Vec<(Vec<u8>, u64)>> {
-    let view = CommittedView::capture(global)?;
-    Ok(filters
-        .iter()
-        .filter_map(|filter| {
-            let session = handoff::head(&view, filter).ok()??;
-            let tip = handoff::session_tip(&view, &session.id().ok()?).ok()?;
-            Some((
-                filter.clone(),
-                tip.map_or(session.base_frame, |tip| tip.frame),
-            ))
-        })
-        .collect())
-}
-
 /// The lowest of its own shard frames a member running `session` may still
 /// read: its base (the journal genesis), and of each same-filter origin it
 /// took over from, or was looked through to, the base and checkpoint. A

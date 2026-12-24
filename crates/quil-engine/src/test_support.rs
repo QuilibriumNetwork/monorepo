@@ -1177,6 +1177,39 @@ pub fn confine_to_shards(
     Ok(confined.dropped_lineages)
 }
 
+/// Records in `global`, in its next frame, `tip` as the frame GLOBAL executed
+/// `filter`'s session through; without one, a record that does not decode, a
+/// corrupt store's.
+#[cfg(test)]
+pub(crate) fn write_session_tip(
+    global: &std::sync::Arc<quil_hypergraph::HypergraphCrdt>,
+    filter: &[u8],
+    tip: Option<u64>,
+) {
+    use quil_execution::global_intrinsic::handoff;
+    let view = handoff::CommittedView::capture(global).unwrap();
+    let session = handoff::head(&view, filter).unwrap().unwrap();
+    let mut bytes = Vec::new();
+    match tip {
+        Some(frame) => quil_cw_consensus::handoff::Checkpoint {
+            frame,
+            view: frame,
+            digest: [0; 32],
+            state_roots: [[0; 32]; 4],
+            history_root: [0; 32],
+        }
+        .write(&mut bytes),
+        None => bytes.extend([0xff; 3]),
+    }
+    let next = view.frame() + 1;
+    let state = quil_execution::hypergraph_state::HypergraphState::new(global.clone());
+    handoff::write_session_tip_bytes(&state, next, &session.id().unwrap(), &bytes).unwrap();
+    state.commit().unwrap();
+    state.abort();
+    let cursor = quil_store::encoding::global_materialized_cursor_key();
+    global.commit_with_global_cursor(next, &cursor).unwrap();
+}
+
 /// Starts an archive state sync of `global`'s GLOBAL tree and installs
 /// only its first chunk on a node that then kept no committed view from
 /// before it, as after a restart: until the last one is in, the committed
