@@ -10,6 +10,9 @@
 //! the *prior* config's `owner_public_key` — so the config here carries the
 //! current PQ key material, matching the sibling `hypergraph-update`.
 //!
+//! Where the application's metadata vertex stores no owner key the network
+//! refuses every update, so the command stops before paying.
+//!
 //! Config-only updates (key rotation) omit `rdf=`; a schema evolution supplies
 //! `rdf=<file>`.
 
@@ -98,6 +101,7 @@ pub async fn run(dc: &DeployCtx, domain_arg: &str, args: &[String]) -> anyhow::R
 
     let mut client = dc.connect().await?;
     let vertex = super::metadata_vertex(&mut client, &domain).await?;
+    super::ensure_updatable("compute", &domain, &vertex)?;
     let sets = super::KeysAndSchema {
         read_key: cfg.read_public_key.clone(),
         write_key: cfg.write_public_key.clone(),

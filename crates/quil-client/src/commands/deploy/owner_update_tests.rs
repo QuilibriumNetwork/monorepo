@@ -288,6 +288,39 @@ fn the_network_refuses_the_owner_update_and_code_finalize_of_a_compute_applicati
     assert_eq!(metadata(&app.crdt, &app.domain), app.stored);
 }
 
+/// The check an update makes before it pays reads the owner key where the
+/// node's deploy stores it: it lets through exactly the update the node then
+/// applies.
+#[test]
+fn an_update_passes_the_client_check_exactly_when_the_node_applies_it() {
+    let (_dir, km) = keys();
+    for stores_owner in [false, true] {
+        for (kind, app) in [
+            ("hypergraph", deployed_hypergraph(&km, stores_owner)),
+            ("compute", deployed_compute(&km, stores_owner)),
+        ] {
+            let checked = super::ensure_updatable(kind, &app.domain, &app.stored);
+            assert_eq!(
+                checked.is_ok(),
+                stores_owner,
+                "OWNER-KEY-MISREAD: {kind}: {checked:?}"
+            );
+            let note = super::owner_key_note(kind, Ok(app.stored.clone()));
+            assert_eq!(note.is_none(), stores_owner, "{kind}: {note:?}");
+            let verdict = apply(app.engine.as_ref(), 11, &app.domain, app.update);
+            if !stores_owner {
+                assert!(verdict.0.is_err() && verdict.1.is_err(), "{verdict:?}");
+                continue;
+            }
+            assert_eq!(verdict, (Ok(()), Ok(())), "{kind}");
+            // The update replaced the configuration, and the next one passes.
+            let updated = metadata(&app.crdt, &app.domain);
+            assert_ne!(updated, app.stored, "{kind}");
+            super::ensure_updatable(kind, &app.domain, &updated).unwrap();
+        }
+    }
+}
+
 #[test]
 fn the_network_refuses_a_compute_deploy_without_an_rdf_schema() {
     let (_dir, km) = keys();
