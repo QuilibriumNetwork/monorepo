@@ -32,6 +32,8 @@ use jmt::storage::{TreeUpdateBatch, TreeWriter};
 use jmt::{RootHash, Sha256Jmt, Version};
 use sha2::Sha256;
 
+#[cfg(any(test, feature = "test-utils"))]
+mod commit_gate;
 mod database;
 mod forest;
 mod membership_proof;
@@ -48,6 +50,8 @@ mod sync;
 pub mod table_damage;
 mod view_life;
 
+#[cfg(any(test, feature = "test-utils"))]
+pub use commit_gate::CommitGate;
 pub use forest::tree_generation;
 pub use forest::{
     node_size_sum, rollup_phase_roots, subtree_leaf_count, subtree_size, Forest, Phase, ShardRoots,

@@ -1258,6 +1258,12 @@ impl CoordinatedDb {
         self.0.state.latch(cause.into());
     }
 
+    /// Close a gate in this database's next execution commit.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn gate_next_execution_commit(&self) -> crate::commit_gate::CommitGate {
+        self.0.state.arm_gate()
+    }
+
     /// Fail the next write with `error`, as if RocksDB had returned it.
     #[cfg(test)]
     pub(crate) fn fail_next_write(&self, error: rocksdb::Error) {
@@ -1921,6 +1927,10 @@ impl DatabaseWriteGuard<'_> {
         batch: WriteBatch,
     ) -> Result<(), DatabaseCommitError> {
         self.check_execution_base(source, expected, touched)?;
+        #[cfg(any(test, feature = "test-utils"))]
+        if !self.database.0.state.pass_gate() {
+            return Err(DatabaseCommitError::PriorWriteFailed);
+        }
         let mut options = WriteOptions::default();
         options.set_sync(true);
         self.write_raw(batch, &options, None)?;

@@ -2228,6 +2228,57 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
     // certificate and VDF verified skips both checks on later copies.
     let global_frame_gate_for_recv = p2p_for_recv.global_frame_gate();
 
+    let frame_validator_for_recv = Arc::new(frame_validator_for_recv);
+    let frames_received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let gossip_frames = {
+        use super::gossip_frame_store::GossipFrameStore;
+        // An archive with atomic finalization keeps the authenticated frame as
+        // a durable certified candidate; its worker publishes it together with
+        // the execution state.
+        let store = {
+            let pipeline = global_finalization_for_recv.clone();
+            let waits = activation_waits_for_recv.clone();
+            let validator = frame_validator_for_recv.clone();
+            let clock = clock_store_recv.clone();
+            move |frame: &quil_types::proto::global::GlobalFrame| {
+                let _store = probe::section(ProbeSection::GlobalFrameStore);
+                let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+                let pipeline = pipeline.get();
+                waits
+                    .global_finalization
+                    .observe(pipeline.is_some(), Some(number));
+                store_gossip_frame(
+                    frame,
+                    |frame| pipeline.is_some_and(|pipeline| pipeline.offer_synced(frame)),
+                    gossip_block_held(&validator, &clock),
+                    |frame| clock.put_global_frame(frame, None),
+                )
+                .is_ok()
+            }
+        };
+        let accepted = {
+            let received = frames_received.clone();
+            let gate = global_frame_gate_for_recv.clone();
+            let (current, head) = (cf_for_recv.clone(), lhf_for_recv.clone());
+            let freshness = gossip_freshness_for_recv.clone();
+            move |number| {
+                received.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                gate.mark_accepted(number);
+                // Neither goes back when an older frame arrives late.
+                current.observe(number);
+                head.fetch_max(number, std::sync::atomic::Ordering::Relaxed);
+                // Gossip delivers the head, so the RPC poller backs off its
+                // redundant per-second fetch.
+                freshness.stamp(number);
+            }
+        };
+        if archive_mode_recv {
+            GossipFrameStore::archive(store, accepted)
+        } else {
+            GossipFrameStore::regular(store, accepted)
+        }
+    };
+
     // Global bitmasks for BlossomSub topic subscriptions.
     const GLOBAL_CONSENSUS: &[u8] = &[0x00];
     const GLOBAL_FRAME: &[u8] = &[0x00, 0x00];
@@ -2282,7 +2333,6 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
         let mut time_reel_rx = time_reel_for_recv
             .as_ref()
             .and_then(|tr| tr.take_event_rx());
-        let mut frames_received: u64 = 0;
         let mut peer_infos_received: u64 = 0;
         let mut peer_info_digest_cache: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
         // Peers whose build identity this run has logged.
@@ -2653,7 +2703,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                     info!(
                         peers = peer_count,
                         frame = latest_frame,
-                        frames_received,
+                        frames_received = frames_received.load(std::sync::atomic::Ordering::Relaxed),
                         active_shards = active,
                         pending_joins = pending,
                         total_allocations = total_allocs,
@@ -3513,37 +3563,8 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                         quil_engine::own_prover_ops::tracker().observe_frame(frame_num, &frame.requests);
                                         super::seat_certificates::observe_frame(&frame);
 
-                                        // An archive with atomic finalization keeps the
-                                        // authenticated frame as a durable certified
-                                        // candidate; its worker publishes it together
-                                        // with the execution state.
-                                        let stored = {
-                                            let _store = probe::section(ProbeSection::GlobalFrameStore);
-                                            let pipeline = global_finalization_for_recv.get();
-                                            activation_waits_for_recv.global_finalization.observe(pipeline.is_some(), Some(frame_num));
-                                            store_gossip_frame(
-                                                &frame,
-                                                |frame| pipeline.is_some_and(|pipeline| pipeline.offer_synced(frame)),
-                                                gossip_block_held(&frame_validator_for_recv, &clock_store_recv),
-                                                |frame| clock_store_recv.put_global_frame(frame, None),
-                                            )
-                                        };
-                                        match stored {
-                                            Ok(()) => {
-                                                frames_received += 1;
-                                                global_frame_gate_for_recv.mark_accepted(frame_num);
-                                                // `observe` / `fetch_max` never
-                                                // regress these counters below
-                                                // an already-seen value (e.g.
-                                                // if a stale duplicate frame
-                                                // arrives out-of-order via
-                                                // BlossomSub).
-                                                cf_for_recv.observe(frame_num);
-                                                lhf_for_recv.fetch_max(frame_num, std::sync::atomic::Ordering::Relaxed);
-                                                // Signal the RPC poller that gossip is delivering the
-                                                // head, so it backs off its redundant per-second fetch.
-                                                gossip_freshness_for_recv.stamp(frame_num);
-
+                                        match gossip_frames.submit(frame) {
+                                            Some(frame) => {
                                                 // Frame execution dispatches on node mode:
                                                 //
                                                 //   * Archive nodes need contiguous frame
@@ -3689,7 +3710,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                                         Ok((applied, skipped)) => {
                                                             info!(
                                                                 frame = exec_num,
-                                                                total = frames_received,
+                                                                total = frames_received.load(std::sync::atomic::Ordering::Relaxed),
                                                                 applied,
                                                                 skipped,
                                                                 "received + processed GlobalFrame"
@@ -3763,7 +3784,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                                         Err(e) => {
                                                             info!(
                                                                 frame = exec_num,
-                                                                total = frames_received,
+                                                                total = frames_received.load(std::sync::atomic::Ordering::Relaxed),
                                                                 error = %e,
                                                                 "received GlobalFrame (processing failed)"
                                                             );
@@ -3771,8 +3792,8 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                                     }
                                                 }
                                             }
-                                            Err(_) => {
-                                                // Logged, bounded, by store_gossip_frame.
+                                            None => {
+                                                // Queued, or its failure logged.
                                             }
                                         }
                                     }
@@ -4053,7 +4074,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
             }
         }
         info!(
-            frames = frames_received,
+            frames = frames_received.load(std::sync::atomic::Ordering::Relaxed),
             peer_infos = peer_infos_received,
             "message receiver stopped"
         );
