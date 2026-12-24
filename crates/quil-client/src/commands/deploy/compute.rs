@@ -153,9 +153,47 @@ async fn confirm_code(
 mod tests {
     use quil_execution::compute_intrinsic::materialize::materialize_code_deploy;
 
-    use super::super::tests::{held, network};
+    use super::super::tests::{held, network, offline_ctx};
     use super::*;
     use crate::outcome::tests::{node_holding, Vertices, BRIEF, LANDING};
+
+    /// A/B reproducer: a compute deploy without a valid RDF schema was paid
+    /// for and then refused by the network. It is refused before the command
+    /// reads its keys or connects; a valid one goes on to the keys.
+    #[tokio::test]
+    async fn a_compute_deploy_without_a_valid_rdf_schema_is_refused_before_payment() {
+        let dc = offline_ctx("compute-schema");
+        let dir = tempfile::tempdir().unwrap();
+        let qcl = dir.path().join("circuit.qcl").display().to_string();
+        let rdf = dir.path().join("circuit.rdf");
+        let deploy = async || {
+            let outcome = run(&dc, "", &qcl, None).await;
+            format!("{:#}", outcome.unwrap_err())
+        };
+        let missing = deploy().await;
+        eprintln!("REACH compute-schema missing: {missing}");
+        assert!(
+            missing.contains("an RDF schema file is required"),
+            "UNPAYABLE-SCHEMA-ACCEPTED: {missing}"
+        );
+        for invalid in ["", "not a schema"] {
+            std::fs::write(&rdf, invalid).unwrap();
+            let refusal = deploy().await;
+            assert!(
+                refusal.contains("would be rejected"),
+                "UNPAYABLE-SCHEMA-ACCEPTED: {invalid:?}: {refusal}"
+            );
+        }
+        let valid = "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+            @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+            @prefix qcl: <https://types.quilibrium.com/qcl/> .\n\
+            :Note a rdfs:Class .\n\
+            :Field a rdfs:Property ;\n  rdfs:domain qcl:Uint ;\n  qcl:size 8 ;\n  \
+            qcl:order 0 ;\n  rdfs:range :Note .\n";
+        std::fs::write(&rdf, valid).unwrap();
+        let accepted = deploy().await;
+        assert!(accepted.contains("q-onion-key"), "{accepted}");
+    }
 
     #[tokio::test]
     async fn a_code_deployment_is_confirmed_by_the_code_read_back() {

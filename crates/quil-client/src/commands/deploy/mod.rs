@@ -31,6 +31,8 @@ mod file_index;
 mod get;
 mod hypergraph;
 pub(crate) mod hypergraph_update;
+#[cfg(test)]
+mod owner_update_tests;
 mod token;
 pub(crate) mod token_update;
 
