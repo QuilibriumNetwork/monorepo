@@ -1776,7 +1776,15 @@ async fn a_bundle_payment_scans_past_page_128() {
         requests: vec![None],
         timestamp: 0,
     };
-    let payment = pay_for_bundle(&tc, [0x42; 32], &rest, None, std::time::Duration::ZERO);
+    let mut steps = StepTimes::start();
+    let payment = pay_for_bundle(
+        &tc,
+        [0x42; 32],
+        &rest,
+        None,
+        std::time::Duration::ZERO,
+        &mut steps,
+    );
     let error = Box::pin(payment)
         .await
         .expect_err("the payer holds 1 base unit")
@@ -2057,7 +2065,8 @@ async fn a_prefund_claim_carries_its_mark_only_when_left_unclaimed() {
             context: [7; 32],
             global_execution: false,
         };
-        let claimed = claim_prefunded(&tc, destination, &quote, std::time::Duration::ZERO).await;
+        let claimed =
+            claim_prefunded(&tc, destination, &quote, std::time::Duration::ZERO, None).await;
         stop.send(()).unwrap();
         serving.await.unwrap();
         let (_, pending) = claimed
@@ -2314,6 +2323,7 @@ async fn a_paid_request_marks_its_prefund_once_a_node_accepts_it() {
                 false,
                 Some(pending_prefund(directory.path())),
             ),
+            &mut StepTimes::start(),
         )
         .await;
         assert_eq!(
@@ -2335,6 +2345,209 @@ async fn a_paid_request_marks_its_prefund_once_a_node_accepts_it() {
         stop.send(()).unwrap();
         serving.await.unwrap();
     }
+}
+
+/// Certifies the settlement record in `certified`, if one is there, and moves
+/// the test clock on by `takes` seconds at each read.
+#[cfg(feature = "native-proof")]
+struct TimedSettlement {
+    certified: Arc<Mutex<Option<quil_types::store::MintAuthorizationWitnessData>>>,
+    clock: Arc<std::sync::atomic::AtomicU64>,
+    takes: u64,
+}
+
+#[cfg(feature = "native-proof")]
+impl quil_types::store::CoinWitnessProvider for TimedSettlement {
+    fn mint_authorization_witness(
+        &self,
+        _receipt: &[u8; 32],
+    ) -> quil_types::error::Result<quil_types::store::MintAuthorizationWitnessData> {
+        self.clock
+            .fetch_add(self.takes, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.certified.lock().unwrap().clone().unwrap_or(
+            quil_types::store::MintAuthorizationWitnessData {
+                found: false,
+                forest_proof: Vec::new(),
+                cited_frame: 0,
+                global_root: Vec::new(),
+            },
+        ))
+    }
+}
+
+/// How the settlement of a [`timed_write`] is found.
+#[cfg(feature = "native-proof")]
+#[derive(Clone, Copy, PartialEq)]
+enum TimedPayment {
+    Certified,
+    NeverCertified,
+    Prefunded,
+}
+
+/// A paid write as `send_paid_request` makes it, on a clock only its events
+/// move: the payment takes 40 s, the read of its record `witness` seconds and
+/// the node's acceptance 1 s. Returns the outcome and the line of step times.
+#[cfg(feature = "native-proof")]
+async fn timed_write(payment: TimedPayment, witness: u64) -> (anyhow::Result<()>, String) {
+    use quil_execution::message_envelope::{
+        proto_message_request_to_canonical_inner_bytes, CanonicalMessageBundle,
+        CanonicalMessageRequest,
+    };
+    use quil_execution::token_intrinsic::settlement_claim::SettlementClaim;
+    use quil_types::proto::global::{message_request::Request, MessageRequest};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let directory = tempfile::tempdir().unwrap();
+    let (listener, multiaddr) = bind_loopback().await;
+    let tc = paid_mint_ctx(directory.path(), multiaddr.clone());
+    let (destination, receipt) = ([0x42; 32], [5; 32]);
+    let record = |settlement, context, claimant: Option<(u32, Vec<u8>)>| {
+        let (claimant_key_type, claimant_public_key) = claimant.unwrap_or_default();
+        SettlementClaim {
+            network: quote_network(),
+            application: destination,
+            cited_global_frame: 0,
+            global_root: [0; 32],
+            receipt,
+            settlement,
+            context,
+            payment_address: [0; 32],
+            payment: 0,
+            claimant_key_type,
+            claimant_public_key,
+            claimant_signature: Vec::new(),
+            forest_proof: Vec::new(),
+        }
+        .entry()
+        .unwrap()
+    };
+    let certified = Arc::new(Mutex::new(None));
+    if payment == TimedPayment::Prefunded {
+        const AMOUNT: u128 = 1 << 60;
+        tc.key_manager.create_falcon_key("q-claimant").unwrap();
+        let signer = tc.key_manager.get_signer_by_id("q-claimant").unwrap();
+        let claimant = (signer.key_type() as u32, signer.public_key().to_vec());
+        *certified.lock().unwrap() =
+            Some(settlement_witness(&record(AMOUNT, [0; 32], Some(claimant))));
+        record_prefunded(&tc, prefunded(receipt, destination, AMOUNT)).unwrap();
+    }
+    let clock = Arc::new(AtomicU64::new(0));
+    let accepting = clock.clone();
+    let server = quoting_node()
+        .with_hypergraph_store(Arc::new(quil_hypergraph::testing::MemStore::new()))
+        .with_coin_witness_provider(Arc::new(TimedSettlement {
+            certified: certified.clone(),
+            clock: clock.clone(),
+            takes: witness,
+        }))
+        .with_send_handler_fn(Arc::new(move |_domain, _payload, _authentication| {
+            accepting.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }));
+    let (stop, serving) = serve_node(listener, server);
+    let request = MessageRequest {
+        request: Some(Request::VertexRemove(
+            quil_types::proto::hypergraph::VertexRemove {
+                domain: destination.to_vec(),
+                data_address: vec![7; 32],
+                signature: vec![1; 8],
+            },
+        )),
+        timestamp: 0,
+    };
+    let inner = proto_message_request_to_canonical_inner_bytes(&request).unwrap();
+    let rest = CanonicalMessageBundle {
+        requests: vec![None, Some(CanonicalMessageRequest::wrap(inner).unwrap())],
+        timestamp: crate::send::now_millis(),
+    };
+    let now = clock.clone();
+    let mut steps =
+        StepTimes::with_clock(move || std::time::Duration::from_secs(now.load(Ordering::SeqCst)));
+    let paid = Box::pin(pay_for_bundle_with(
+        &tc,
+        destination,
+        &rest,
+        None,
+        std::time::Duration::ZERO,
+        &mut steps,
+        async |amount, binding: SettlementBinding, _| {
+            assert!(
+                payment != TimedPayment::Prefunded,
+                "a pre-funded write paid again"
+            );
+            clock.fetch_add(40, Ordering::SeqCst);
+            if payment == TimedPayment::Certified {
+                *certified.lock().unwrap() =
+                    Some(settlement_witness(&record(amount, binding.context(), None)));
+            }
+            Ok(receipt)
+        },
+    ))
+    .await;
+    let sent = match paid {
+        Ok(paid) => {
+            let mut client = client_at(&multiaddr).await;
+            crate::send::send_claimed_request(
+                &mut client,
+                &tc.key_manager,
+                destination.to_vec(),
+                request,
+                &rest,
+                paid,
+                &mut steps,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    (sent, steps.line())
+}
+
+/// An accepted write that paid says how long the payment, the wait for its
+/// certification and the send each took.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_paid_write_reports_the_time_of_each_step() {
+    let (sent, line) = timed_write(TimedPayment::Certified, 300).await;
+    sent.unwrap();
+    assert_eq!(
+        line,
+        "Time taken: building and sending the payment 40.0 s, waiting for its certification \
+         300.0 s, sending the request 1.0 s.",
+        "a paid write's step times are wrong"
+    );
+}
+
+/// A write that reuses a pre-funded settlement says so, and names no payment
+/// and no wait.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_prefunded_write_reports_the_reuse_and_no_wait() {
+    let (sent, line) = timed_write(TimedPayment::Prefunded, 2).await;
+    sent.unwrap();
+    assert_eq!(
+        line,
+        "Time taken: claiming a reused pre-funded settlement (nothing paid now) 2.0 s, sending \
+         the request 1.0 s.",
+        "a pre-funded write's step times are wrong"
+    );
+}
+
+/// A write whose payment is not certified in time still reports the payment
+/// it made and how long it waited.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_timed_out_write_reports_the_steps_it_took() {
+    let (sent, line) = timed_write(TimedPayment::NeverCertified, 900).await;
+    let error = sent.expect_err("the settlement is never certified");
+    assert!(error.to_string().contains("not yet certified"), "{error}");
+    assert_eq!(
+        line,
+        "Time taken: building and sending the payment 40.0 s, waiting for its certification \
+         900.0 s (not finished).",
+        "a timed-out write's step times are wrong"
+    );
 }
 
 /// A node can answer a page that holds no coin: `recover_page` returns at

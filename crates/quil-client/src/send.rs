@@ -233,7 +233,8 @@ pub(crate) fn paid_rest(
 /// with a settlement claim paying its QUIL fee: build the bundle, pay a QUIL
 /// settlement from this node's wallet bound to it, wait for certification, then
 /// send claim and request together to `submit_domain`. Every write to an
-/// application other than QUIL is priced and needs this.
+/// application other than QUIL is priced and needs this. Prints how long each
+/// step took once a node accepts the request, or up to the step that failed.
 #[cfg(feature = "native-proof")]
 pub async fn send_paid_request(
     global: crate::context::GlobalArgs,
@@ -250,20 +251,37 @@ pub async fn send_paid_request(
         &application_route(client, &execution_domain).await?,
     )?;
     let rest = paid_rest(&request)?;
-    let paid = crate::commands::token::pay_for_bundle(
-        global,
-        execution_domain,
-        &rest,
-        PAID_SUBMISSION_WAIT,
-    )
-    .await?;
-    send_claimed_request(client, key_manager, submit_domain, request, &rest, paid).await
+    let mut steps = crate::paid_steps::StepTimes::start();
+    let sent = async {
+        let paid = crate::commands::token::pay_for_bundle(
+            global,
+            execution_domain,
+            &rest,
+            PAID_SUBMISSION_WAIT,
+            &mut steps,
+        )
+        .await?;
+        send_claimed_request(
+            client,
+            key_manager,
+            submit_domain,
+            request,
+            &rest,
+            paid,
+            &mut steps,
+        )
+        .await
+    }
+    .await;
+    eprintln!("{}", steps.line());
+    sent
 }
 
 /// Send `request` behind the settlement claim `paid` holds, as the bundle
 /// `rest` binds, to its venue; `paid` is what
 /// [`crate::commands::token::pay_for_bundle`] returned. A reused pre-funded
 /// settlement in it is marked claimed only once a node accepts the bundle.
+/// Times the send in `steps`.
 #[cfg(feature = "native-proof")]
 pub(crate) async fn send_claimed_request(
     client: &mut NodeServiceClient<Channel>,
@@ -276,9 +294,11 @@ pub(crate) async fn send_claimed_request(
         bool,
         Option<crate::commands::token::PendingPrefund>,
     ),
+    steps: &mut crate::paid_steps::StepTimes,
 ) -> anyhow::Result<()> {
     use quil_execution::message_envelope::CanonicalMessageBundle;
     use quil_types::proto::global::message_request::Request;
+    steps.begin(crate::paid_steps::Step::Send);
     let (claim, global_execution, pending) = paid;
     let bundle = MessageBundle {
         requests: vec![
@@ -306,6 +326,7 @@ pub(crate) async fn send_claimed_request(
         "paid bundle does not match the settlement's binding"
     );
     send_to_venue(client, key_manager, submit_domain, global_execution, bundle).await?;
+    steps.finish();
     if let Some(pending) = pending {
         pending.accepted();
     }
