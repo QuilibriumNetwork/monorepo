@@ -2,9 +2,10 @@
 //!
 //! `QUIL_BUILD_COMMIT` names it for builds without a git checkout (an image
 //! or a source archive): a full object ID, `+dirty` appended when tracked
-//! files differed from it. Otherwise git reads `HEAD` and whether tracked
-//! files differ; neither gives an empty ID ("commit unknown") and a build
-//! warning with git's error.
+//! files differed from it, `+unchecked` when that could not be told (an image
+//! build that read `HEAD` itself, node/build.sh). Otherwise git reads `HEAD`
+//! and whether tracked files differ; neither gives an empty ID ("commit
+//! unknown") and a build warning with git's error.
 
 use std::{
     io,
@@ -16,6 +17,7 @@ use std::{
 pub const OVERRIDE: &str = "QUIL_BUILD_COMMIT";
 
 const DIRTY_SUFFIX: &str = "+dirty";
+const UNCHECKED_SUFFIX: &str = "+unchecked";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Commit {
@@ -23,6 +25,8 @@ pub struct Commit {
     pub id: String,
     /// Tracked files differed from it.
     pub dirty: bool,
+    /// Whether they differed was not checked; `dirty` is then false.
+    pub unchecked: bool,
     /// Why no commit was read; `None` when one was.
     pub unread: Option<String>,
 }
@@ -32,6 +36,7 @@ impl Commit {
         Self {
             id,
             dirty,
+            unchecked: false,
             unread: None,
         }
     }
@@ -40,7 +45,17 @@ impl Commit {
         Self {
             id: String::new(),
             dirty: false,
+            unchecked: false,
             unread: Some(why),
+        }
+    }
+
+    /// What the binary's label appends to the ID.
+    pub fn suffix(&self) -> &'static str {
+        match (self.dirty, self.unchecked) {
+            (true, _) => DIRTY_SUFFIX,
+            (false, true) => UNCHECKED_SUFFIX,
+            (false, false) => "",
         }
     }
 
@@ -102,16 +117,23 @@ pub fn resolve(
     git: impl Fn(&[&str]) -> Result<String, String>,
 ) -> Result<Commit, String> {
     if let Some(value) = override_.map(str::trim).filter(|value| !value.is_empty()) {
-        let (id, dirty) = match value.strip_suffix(DIRTY_SUFFIX) {
-            Some(id) => (id, true),
-            None => (value, false),
+        let (id, dirty, unchecked) = if let Some(id) = value.strip_suffix(DIRTY_SUFFIX) {
+            (id, true, false)
+        } else if let Some(id) = value.strip_suffix(UNCHECKED_SUFFIX) {
+            (id, false, true)
+        } else {
+            (value, false, false)
         };
         return object_id(id)
-            .map(|id| Commit::read(id, dirty))
+            .map(|id| Commit {
+                unchecked,
+                ..Commit::read(id, dirty)
+            })
             .ok_or_else(|| {
                 format!(
                     "{OVERRIDE} must be a full 40- or 64-digit hex commit ID, \
-                     optionally followed by {DIRTY_SUFFIX}; got {value:?}"
+                     optionally followed by {DIRTY_SUFFIX} or {UNCHECKED_SUFFIX}; \
+                     got {value:?}"
                 )
             });
     }

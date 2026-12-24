@@ -26,8 +26,16 @@ target/
 **/target/
 node/build/
 crates/quil-client/build/
-.git
 .gitignore
+
+# Of .git, only the files that say which commit HEAD is, for a build without
+# QUIL_BUILD_COMMIT (node/build.sh). In a git worktree .git is a file, which
+# only says that. Objects, config, logs and other refs stay out.
+!.git
+.git/**
+!.git/HEAD
+!.git/packed-refs
+!.git/refs/heads/**
 
 # Node configuration and keys are never build inputs.
 .config*

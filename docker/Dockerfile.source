@@ -6,7 +6,13 @@
 # below stay on 24.04; the binary is forward-compatible.
 #
 # Build from the repository root, e.g.:
-#   docker build -f docker/Dockerfile.source --target=node --output node/build/amd64_linux .
+#   docker build -f docker/Dockerfile.source --target=node \
+#     --build-arg QUIL_BUILD_COMMIT=$(git rev-parse HEAD) \
+#     --output node/build/amd64_linux .
+# QUIL_BUILD_COMMIT is the commit the node reports; append +dirty when tracked
+# files differ from it. Without it the build reads HEAD from the checkout and
+# reports it as +unchecked, for it cannot see local edits. In a git worktree or
+# an unpacked archive only the argument names the commit.
 FROM ubuntu:22.04 AS base
 
 # Common environment variables
@@ -199,8 +205,9 @@ COPY crates crates
 FROM common-context AS build-context
 
 # Copy full source tree for the Rust builds. node/ is brought in by the stages
-# that need it, so changes there only bust those stages.
-COPY --exclude=node . .
+# that need it, so changes there only bust those stages; so is .git, which
+# changes at every commit.
+COPY --exclude=node --exclude=.git . .
 
 # -----------------------------------------------------------------------------
 # Stage: test-context
@@ -231,7 +238,9 @@ ENV QUIL_BUILD_COMMIT=$QUIL_BUILD_COMMIT
 RUN --mount=type=cache,id=cargo-registry,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-git,target=/root/.cargo/git,sharing=locked \
     --mount=type=cache,id=cargo-target-${TARGETOS}-${TARGETARCH}-standard,target=/opt/ceremonyclient/target,sharing=locked \
-    CARGO_TIMINGS=1 ./build.sh && cp build/*/node /usr/bin/node
+    --mount=type=bind,target=/context \
+    QUIL_SOURCE_GIT=/context/.git CARGO_TIMINGS=1 ./build.sh && \
+    cp build/*/node /usr/bin/node
 
 # -----------------------------------------------------------------------------
 # Stage: build-qclient
