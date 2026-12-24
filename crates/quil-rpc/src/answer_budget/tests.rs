@@ -38,10 +38,10 @@ impl Body for Script {
 }
 
 /// A handler that answered.
-struct Handler(Option<http::Response<BoxBody>>);
+struct Handler<R>(Option<http::Response<R>>);
 
-impl Service<http::Request<()>> for Handler {
-    type Response = http::Response<BoxBody>;
+impl<R> Service<http::Request<()>> for Handler<R> {
+    type Response = http::Response<R>;
     type Error = Status;
     type Future = Ready<Result<Self::Response, Status>>;
 
@@ -227,6 +227,23 @@ async fn one_holder_takes_a_quarter_of_the_pool() {
 
 /// Each network's only answer passes the holder's part, so the pool's size
 /// alone stops them.
+/// Another layer may wrap a handler's body before this one sees it.
+#[tokio::test(start_paused = true)]
+async fn a_body_of_another_type_is_charged_and_arrives_whole() {
+    let listener = Listener::new(true);
+    let (frames, body) = mpsc::unbounded_channel();
+    frames.send(Frame::data(vec![7; MIB].into())).unwrap();
+    let ok = trailers(&Status::new(Code::Ok, ""));
+    frames.send(Frame::trailers(ok)).unwrap();
+    let mut request = http::Request::new(());
+    request.extensions_mut().insert(listener.stranger(1));
+    let handler = Handler(Some(http::Response::new(Script(body))));
+    let answered = AnswerLayer.layer(handler).call(request).await.unwrap();
+    assert!(listener.charged()[0] >= MIB);
+    assert_eq!(read(answered.into_body()).await, (MIB, Code::Ok));
+    assert_eq!(listener.charged(), [0, 0]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn all_holders_together_stay_in_the_pool() {
     let listener = Listener::new(true);

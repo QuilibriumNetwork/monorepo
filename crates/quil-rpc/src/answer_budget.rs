@@ -48,6 +48,7 @@ use hyper::body::{Body, Frame};
 use parking_lot::Mutex;
 use tokio::time::Instant;
 use tonic::body::BoxBody;
+use tonic::codegen::StdError;
 use tonic::Status;
 use tracing::{info, warn};
 
@@ -1320,11 +1321,13 @@ pub struct AnswerService<S> {
     inner: S,
 }
 
-impl<S, B> tower::Service<http::Request<B>> for AnswerService<S>
+impl<S, B, R> tower::Service<http::Request<B>> for AnswerService<S>
 where
-    S: tower::Service<http::Request<B>, Response = http::Response<BoxBody>>,
+    S: tower::Service<http::Request<B>, Response = http::Response<R>>,
+    R: Body<Data = Bytes> + Send + 'static,
+    R::Error: Into<StdError>,
 {
-    type Response = S::Response;
+    type Response = http::Response<BoxBody>;
     type Error = S::Error;
     type Future = AnswerFuture<S::Future>;
 
@@ -1364,14 +1367,18 @@ pub struct AnswerFuture<F> {
     caller: Option<Caller>,
 }
 
-impl<F, E> Future for AnswerFuture<F>
+impl<F, R, E> Future for AnswerFuture<F>
 where
-    F: Future<Output = Result<http::Response<BoxBody>, E>>,
+    F: Future<Output = Result<http::Response<R>, E>>,
+    R: Body<Data = Bytes> + Send + 'static,
+    R::Error: Into<StdError>,
 {
-    type Output = F::Output;
+    type Output = Result<http::Response<BoxBody>, E>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let response = ready!(self.inner.as_mut().poll(cx))?;
+        // A layer inside may have wrapped the body; a plain one stays as is.
+        let response = response.map(tonic::body::boxed);
         let (mut head, inner) = response.into_parts();
         let floor = head.extensions.remove::<Arc<Floor>>();
         let caller = self.caller.take();
