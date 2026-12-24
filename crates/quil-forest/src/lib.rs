@@ -54,8 +54,8 @@ mod view_life;
 pub use commit_gate::CommitGate;
 pub use forest::tree_generation;
 pub use forest::{
-    node_size_sum, rollup_phase_roots, subtree_leaf_count, subtree_size, Forest, Phase, ShardRoots,
-    SplitBifurcation, SubtreeRootMismatch, PHASES,
+    node_size_sum, rollup_phase_roots, subtree_leaf_count, subtree_size, Forest, HeadPoint, Phase,
+    ShardRoots, SplitBifurcation, SubtreeRootMismatch, WrittenHeads, PHASES,
 };
 pub use scope::ScopeDeletion;
 pub use storage_health::{DiskThresholds, StoreRole};

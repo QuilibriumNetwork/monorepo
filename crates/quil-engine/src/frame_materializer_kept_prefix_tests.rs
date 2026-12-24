@@ -187,3 +187,54 @@ fn reuse_alone_does_not_renew_a_kept_execution() {
         "PREFIX-UNUSED: ancestors taken at 0, 140, 280 and 320 s"
     );
 }
+
+/// Three frames that add the most metadata one may add up to more than one
+/// capture after the last of them may copy. Each is kept as it is executed,
+/// so the next vote executes none of them again.
+#[test]
+fn an_ancestry_too_large_for_one_capture_is_executed_once() {
+    let (mut rig, raw) = rig_with_paid_bundles(&[&[0; 4][..]; 3]);
+    let mut frames = vec![frame_carrying(&rig, &raw[0])];
+    rig.put(&frames[0]);
+    for (number, raw) in (2..).zip(&raw[1..]) {
+        assert!(rig.collector.add_message(number - 1, raw.clone()));
+        let mut next = proposed_frame(&rig, &rig.executor, frames.last().unwrap());
+        next.header.as_mut().unwrap().rank = 40 + number;
+        assert_eq!(carried(&next.requests), vec![raw.clone()]);
+        rig.put(&next);
+        frames.push(next);
+    }
+    let added = added_metadata(&rig, &frames.iter().collect::<Vec<_>>());
+    let (most, together) = (*added.iter().max().unwrap(), added.iter().sum::<usize>());
+    let cap = (most + together) / 2 / frames.len();
+    assert!(most <= cap * frames.len(), "{added:?}");
+    rig.executor = Arc::new(GlobalParentExecutor::new(
+        rig.source.clone(),
+        rig.leader.clone(),
+        0,
+        0,
+        rig.genesis,
+        GlobalParentLimits {
+            branch: metadata_cap(cap),
+            max_ancestors: frames.len(),
+            ..GlobalParentLimits::default()
+        },
+    ));
+    let votes = [(); 2].map(|_| {
+        rig.executor
+            .prepare(
+                rig.context(&frames[2]),
+                3,
+                &rig.blocks,
+                &rig.verifier,
+                false,
+            )
+            .map(|lease| lease.kept_ancestors())
+            .map_err(|error| error.to_string())
+    });
+    assert_eq!(
+        votes,
+        [Ok(0), Ok(3)],
+        "PREFIX-CAPTURE: ancestors a vote took from the one before; they add {added:?}, {cap} a frame"
+    );
+}

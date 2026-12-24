@@ -3,6 +3,7 @@ pub mod commit_timing;
 pub mod committed_rows;
 pub mod crdt;
 pub mod retention;
+mod shared_map;
 pub mod snapshot;
 pub mod trial_limit;
 

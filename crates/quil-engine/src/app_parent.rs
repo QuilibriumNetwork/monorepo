@@ -123,28 +123,19 @@ type AtStep = Arc<dyn Fn(Step) + Send + Sync>;
 /// without a proof worker to size it by.
 const DEFAULT_HOLD_WINDOW: Duration = Duration::from_secs(3_600);
 
-/// The limits for `frames` unfinalized frames executed as one branch: what
-/// the frames' work adds up to is bounded per frame, the rest as for one.
-fn wide_branch_limits(frames: usize) -> quil_execution::ExecutionBranchLimits {
+/// The limits of a branch that holds a host slot: [`MAX_PRIVATE_CHAIN`]
+/// frames' work, which is what a slot is charged for, however few frames do
+/// it. No frame of the chain is held to one frame's share: a quorum certified
+/// each, canonical execution takes it without a limit, and one refused here
+/// would leave its committee unable to vote on any child of it.
+fn wide_branch_limits() -> quil_execution::ExecutionBranchLimits {
     let mut limits = private_branch_limits();
     let overlay = &mut limits.state.overlay;
-    let frames = frames.clamp(1, MAX_PRIVATE_CHAIN);
-    overlay.max_delta_bytes *= frames;
-    overlay.max_delta_entries *= frames;
-    overlay.max_read_bytes *= frames as u64;
-    overlay.max_read_operations *= frames as u64;
+    overlay.max_delta_bytes *= MAX_PRIVATE_CHAIN;
+    overlay.max_delta_entries *= MAX_PRIVATE_CHAIN;
+    overlay.max_read_bytes *= MAX_PRIVATE_CHAIN as u64;
+    overlay.max_read_operations *= MAX_PRIVATE_CHAIN as u64;
     limits
-}
-
-/// Whether one frame's work, between two looks at its branch, is within what
-/// a branch of that frame alone may do.
-fn within_one_frame(before: &quil_forest::OverlayStats, after: &quil_forest::OverlayStats) -> bool {
-    let limits = private_branch_limits().state.overlay;
-    after.delta_bytes.saturating_sub(before.delta_bytes) <= limits.max_delta_bytes
-        && after.delta_entries.saturating_sub(before.delta_entries) <= limits.max_delta_entries
-        && after.read_bytes.saturating_sub(before.read_bytes) <= limits.max_read_bytes
-        && after.read_operations.saturating_sub(before.read_operations)
-            <= limits.max_read_operations
 }
 
 pub(crate) fn private_branch_limits() -> quil_execution::ExecutionBranchLimits {
@@ -1066,7 +1057,7 @@ impl AppParentExecutor {
         } = walked;
         let (first, number) = (tip.cursor + 1, header.frame_number);
         let limits = if slot.is_some() {
-            wide_branch_limits(chain.len())
+            wide_branch_limits()
         } else {
             private_branch_limits()
         };
@@ -1290,7 +1281,6 @@ impl AppParentExecutor {
                 }
                 self.hold_cited_frames(&chain[offset], parent)?;
             }
-            let before = branch.overlay().stats();
             let frame = &chain[offset];
             let header = frame.header.as_ref().expect("checked above");
             let selector = quil_crypto::poseidon::hash_bytes_to_32(&header.output)?.to_vec();
@@ -1325,9 +1315,6 @@ impl AppParentExecutor {
                 outflow.spends = Some(materialized.spends);
                 outflow.accumulator = Some(digest);
             });
-            if !within_one_frame(&before, &branch.overlay().stats()) {
-                return Err(unavailable("private frame over the per-frame limit"));
-            }
             executed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(processed)

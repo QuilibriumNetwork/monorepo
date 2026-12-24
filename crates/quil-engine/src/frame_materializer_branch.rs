@@ -25,22 +25,32 @@ pub struct MaterializerBranchLimits {
 }
 
 impl MaterializerBranchLimits {
-    /// These limits without read caps, for executing a frame that is already
-    /// final. Reads hold no memory (the overlay keeps only a fixed bitmap of
-    /// touched prefixes) and the in-place fallback performs the same reads
-    /// uncapped, so a cap here only discards the attempt: the split at 837360
-    /// read past 512 MB and fell back after six. Write and metadata caps stay;
-    /// they bound memory.
+    /// These limits for executing a frame that is already final, without the
+    /// caps that only discard the attempt. Reads hold no memory (the overlay
+    /// keeps only a fixed bitmap of touched prefixes): the split at 837360
+    /// read past 512 MB and fell back after six attempts. One record is
+    /// part of the delta, and metadata follows the frame's writes and the
+    /// applications it lays out again. The delta and registry caps stay and
+    /// bound memory; the in-place fallback, which has none, executes a frame
+    /// past them.
     pub fn for_finalized_frame(mut self) -> Self {
-        self.execution.state.overlay.max_read_bytes = u64::MAX;
-        self.execution.state.overlay.max_read_operations = u64::MAX;
+        let state = &mut self.execution.state;
+        state.overlay.max_read_bytes = u64::MAX;
+        state.overlay.max_read_operations = u64::MAX;
+        state.overlay.max_record_bytes = usize::MAX;
+        state.max_metadata_entries = usize::MAX;
+        state.max_metadata_bytes = usize::MAX;
+        self.max_metadata_entries = usize::MAX;
+        self.max_metadata_bytes = usize::MAX;
         self
     }
 
-    /// These per-frame limits for `frames` frames executed in one overlay.
-    /// Its delta and reads accumulate across them, so those caps scale by
-    /// `frames`; record, cursor, metadata and frame input caps stay per
-    /// frame.
+    /// These per-frame limits for `frames` frames executed in one branch.
+    /// Its delta, reads, metadata and registry additions accumulate across
+    /// them, so those caps scale by `frames`. So does the record cap, since
+    /// a frame's own record adds a key to the largest frame, and the size
+    /// buckets of all applications are one record. Cursor, registry row and
+    /// frame input caps bound one item each and stay.
     pub fn for_frames(mut self, frames: usize) -> Self {
         let frames = frames.max(1);
         let overlay = &mut self.execution.state.overlay;
@@ -48,6 +58,20 @@ impl MaterializerBranchLimits {
         overlay.max_delta_entries = overlay.max_delta_entries.saturating_mul(frames);
         overlay.max_read_bytes = overlay.max_read_bytes.saturating_mul(frames as u64);
         overlay.max_read_operations = overlay.max_read_operations.saturating_mul(frames as u64);
+        let registry = &mut self.execution.registry;
+        for cap in [
+            &mut overlay.max_record_bytes,
+            &mut self.execution.state.max_metadata_entries,
+            &mut self.execution.state.max_metadata_bytes,
+            &mut registry.max_vertices,
+            &mut registry.max_input_bytes,
+            &mut registry.max_cache_entries,
+            &mut registry.max_cache_bytes,
+            &mut self.max_metadata_entries,
+            &mut self.max_metadata_bytes,
+        ] {
+            *cap = cap.saturating_mul(frames);
+        }
         self
     }
 }

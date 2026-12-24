@@ -158,6 +158,278 @@ fn a_state_of_more_applications_than_a_branch_may_add_is_captured() {
     child.overlay.close();
 }
 
+/// What a branch is charged for is its own work: the same frame costs the same
+/// over three applications and over five hundred.
+#[test]
+fn a_branch_is_charged_for_its_changes_and_not_for_what_lives() {
+    let charged = |live: u32| {
+        let fixture = Fixture::new(true, true);
+        deploy(&fixture.crdt, 0..live, 1);
+        let branch = node_capture(&fixture.crdt).unwrap();
+        assert_eq!(
+            branch.metadata.entries, 1,
+            "CAPTURE-CHARGE: only the coverage of a state no branch changed"
+        );
+        deploy(&branch.crdt, 100_000..100_010, 2);
+        let usage = branch.crdt.execution_metadata_usage().unwrap();
+        let child = node_capture(&branch.crdt).unwrap();
+        assert_eq!(child.metadata, usage);
+        assert_eq!(
+            child.crdt.execution_metadata_usage().unwrap().entries,
+            1,
+            "CAPTURE-CHARGE: a child's own work starts at its capture"
+        );
+        usage
+    };
+    let few = charged(3);
+    assert!(few.entries > 10 && few.bytes > 4096, "{few:?}");
+    assert_eq!(charged(500), few, "CAPTURE-CHARGE: what lives is free");
+}
+
+/// A split of an application of many shards counts the shards it adds, not
+/// the list it is written into, whose bytes it does allocate again.
+#[test]
+fn a_split_is_charged_for_the_shards_it_adds() {
+    let fixture = Fixture::new(true, true);
+    fixture.seed();
+    let mut paths: Vec<Vec<u32>> = (0..1024).map(|n| vec![n / 32, n % 32]).collect();
+    let bits = |paths: &[Vec<u32>]| {
+        let bits = |path: &Vec<u32>| {
+            let step = |step: &u32| {
+                let step = *step;
+                (0..6).map(move |bit| step >> (5 - bit) & 1 == 1)
+            };
+            path.iter().flat_map(step).collect()
+        };
+        paths.iter().map(bits).collect::<Vec<Vec<bool>>>()
+    };
+    fixture
+        .crdt
+        .refresh_app_shard_prefixes(APP, paths.clone())
+        .unwrap();
+    fixture.crdt.set_app_shard_bit_paths(APP, bits(&paths));
+    fixture.crdt.rebucket_app(&APP).unwrap();
+    let branch = capture(&fixture.crdt);
+    let usage = || branch.crdt.execution_metadata_usage().unwrap();
+    let mut before = usage();
+    paths.remove(7);
+    paths.extend([vec![0, 7, 0], vec![0, 7, 32]]);
+    // The application, its list, and two shards.
+    let mut charged = |what: &str| {
+        let after = usage();
+        assert_eq!(after.entries - before.entries, 4, "SPLIT-CHARGE: {what}");
+        assert!(
+            after.bytes - before.bytes > 1024 * std::mem::size_of::<Vec<u32>>(),
+            "SPLIT-CHARGE: {what}: the list is new memory"
+        );
+        before = after;
+    };
+    assert!(branch.crdt.set_app_shard_prefixes(APP, paths.clone()));
+    charged("prefixes");
+    branch.crdt.set_app_shard_bit_paths(APP, bits(&paths));
+    charged("bit paths");
+    branch.overlay.close();
+}
+
+/// The first capture reads every tree head. A later one, and one of a branch,
+/// reads those written since, so its cost follows a frame's work and not what
+/// lives.
+#[test]
+fn a_capture_reads_only_the_heads_written_since_an_earlier_one() {
+    let reads = |live: u32| {
+        let fixture = Fixture::new(true, true);
+        deploy(&fixture.crdt, 0..live, 1);
+        let read = |crdt: &HypergraphCrdt| {
+            let fork = node_capture(crdt).unwrap();
+            let operations = fork.overlay.stats().read_operations;
+            (fork, operations)
+        };
+        let first = read(&fixture.crdt).1;
+        let unchanged = read(&fixture.crdt).1;
+        deploy(&fixture.crdt, 100_000..100_010, 2);
+        let (branch, changed) = read(&fixture.crdt);
+        deploy(&branch.crdt, 200_000..200_010, 3);
+        // A child's overlay also counts one read per row it inherits.
+        let inherited = branch.overlay.stats().delta_entries as u64;
+        let child = read(&branch.crdt).1 - inherited;
+        (first, [unchanged, changed, child])
+    };
+    let (few_first, few) = reads(3);
+    let (many_first, many) = reads(500);
+    assert!(few_first < 500 && many_first >= 1_000, "{many_first}");
+    assert_eq!(few[0], 0, "CAPTURE-READS: nothing was written");
+    assert!(few[1] >= 20 && few[2] >= 20, "{few:?}");
+    assert_eq!(many, few, "CAPTURE-READS: heads nothing wrote are not read");
+}
+
+/// A head another handle moved after a capture is refused by the next one, in
+/// a state and in a branch of it, though the maps themselves did not change.
+#[test]
+fn a_head_moved_after_a_capture_is_refused_by_the_next() {
+    const PHASE: quil_forest::Phase = quil_forest::Phase::VertexAdds;
+    let fixture = Fixture::new(true, true);
+    deploy(&fixture.crdt, 0..20, 1);
+    let branch = node_capture(&fixture.crdt).unwrap();
+    let app = deployed(7).app_address;
+    for (crdt, forest, name) in [
+        (
+            &fixture.crdt,
+            quil_forest::Forest::with_namespace(fixture.db.clone(), FOREST_NAMESPACE),
+            "state",
+        ),
+        (
+            &branch.crdt,
+            quil_forest::Forest::on_overlay(branch.overlay.clone(), FOREST_NAMESPACE),
+            "branch",
+        ),
+    ] {
+        let phase = forest.read_head_version(&app, PHASE).unwrap().unwrap();
+        let global = forest.read_global_head_version(app[0]).unwrap().unwrap();
+        let refused = |what: &str| {
+            let error = node_capture(crdt).err().map(|error| error.to_string());
+            let error = error.unwrap_or_default();
+            assert!(
+                error.contains(&format!("capture {what} version mismatch")),
+                "CAPTURE-MOVED: {what} head of the {name}: {error:?}"
+            );
+        };
+        forest.write_head_version(&app, PHASE, phase + 1).unwrap();
+        refused("phase");
+        // Refused again: a refusal is no proof of the heads it read.
+        refused("phase");
+        forest.write_head_version(&app, PHASE, phase).unwrap();
+        forest
+            .write_global_head_version(app[0], global + 1)
+            .unwrap();
+        refused("global");
+        forest.write_global_head_version(app[0], global).unwrap();
+        node_capture(crdt).unwrap().overlay.close();
+    }
+}
+
+fn size_of(crdt: &HypergraphCrdt, n: u32) -> Option<num_bigint::BigInt> {
+    crdt.shard_metadata_for_address(&deployed(n).app_address)
+        .map(|metadata| metadata.size)
+}
+
+/// Branches share the maps of their source. A write in the source, a branch
+/// or its sibling is seen by none of the others, and an adoption installs the
+/// branch's maps and leaves the sibling what it captured.
+#[test]
+fn branches_sharing_maps_stay_isolated_and_adoption_installs_the_branchs() {
+    let fixture = Fixture::new(true, true);
+    deploy(&fixture.crdt, 0..300, 1);
+    let held = fixture.crdt.total_size();
+    let branch = node_capture(&fixture.crdt).unwrap();
+    let sibling = node_capture(&fixture.crdt).unwrap();
+    let rewritten = b"rewritten to another length";
+    branch.crdt.add_vertex(&deployed(5), rewritten).unwrap();
+    deploy(&branch.crdt, 1_000..1_003, 2);
+    deploy(&sibling.crdt, 2_000..2_001, 2);
+    let roots = |crdt: &HypergraphCrdt| crdt.global_commitments_checked().unwrap();
+    let (branch_roots, sibling_roots) = (roots(&branch.crdt), roots(&sibling.crdt));
+    assert_ne!(branch_roots, sibling_roots);
+    assert_eq!(fixture.crdt.total_size(), held, "CAPTURE-ISOLATED: source");
+    for (crdt, own, name) in [
+        (&fixture.crdt, [false, false], "source"),
+        (&branch.crdt, [true, false], "branch"),
+        (&sibling.crdt, [false, true], "sibling"),
+    ] {
+        for (n, present) in [(1_000, own[0]), (2_000, own[1])] {
+            assert_eq!(
+                size_of(crdt, n).is_some(),
+                present,
+                "CAPTURE-ISOLATED: {n} in {name}"
+            );
+        }
+        assert_eq!(size_of(crdt, 5) == size_of(crdt, 6), !own[0], "{name}");
+    }
+
+    let branch_size = branch.crdt.total_size();
+    {
+        let capture = fixture.crdt.lock_execution_capture().unwrap();
+        let mut adoption = capture
+            .prepare_adoption(&branch.crdt, &branch.overlay, node_limits(), record_store)
+            .unwrap();
+        let plan = branch.overlay.prepare_commit().unwrap();
+        let mut write = fixture.db.lock_writes().unwrap();
+        plan.commit_locked(&mut write).unwrap();
+        adoption.adopt();
+    }
+    assert_eq!(fixture.crdt.total_size(), branch_size, "CAPTURE-ADOPT");
+    assert_eq!(roots(&fixture.crdt), branch_roots);
+    assert_eq!(roots(&sibling.crdt), sibling_roots);
+    // The source goes on: neither branch sees it, and it is no branch.
+    deploy(&fixture.crdt, 3_000..3_002, 3);
+    for (crdt, name) in [(&branch.crdt, "branch"), (&sibling.crdt, "sibling")] {
+        assert_eq!(
+            size_of(crdt, 3_000),
+            None,
+            "CAPTURE-ISOLATED: 3000 in {name}"
+        );
+    }
+    assert_eq!(branch.crdt.total_size(), branch_size);
+    let next = node_capture(&fixture.crdt).unwrap();
+    assert_eq!(next.metadata.entries, 1);
+    assert_eq!(next.crdt.total_size(), fixture.crdt.total_size());
+    for fork in [&branch, &sibling, &next] {
+        fork.overlay.close();
+    }
+}
+
+#[derive(Clone, Default)]
+struct Captures(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Captures {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target().contains("execution_capture") && *metadata.level() == tracing::Level::INFO
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={value:?} ", field.name()));
+            }
+        }
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A state's captures say once that what it holds doubled, with how much and
+/// for how many applications; its branches do not say it again.
+#[test]
+fn a_capture_reports_the_growth_of_what_is_held_once() {
+    let fixture = Fixture::new(true, true);
+    let captures = Captures::default();
+    let lines = tracing::subscriber::with_default(captures.clone(), || {
+        node_capture(&fixture.crdt).unwrap().overlay.close();
+        deploy(&fixture.crdt, 0..1_500, 1);
+        for _ in 0..2 {
+            let branch = node_capture(&fixture.crdt).unwrap();
+            node_capture(&branch.crdt).unwrap().overlay.close();
+            branch.overlay.close();
+        }
+        std::mem::take(&mut *captures.0.lock().unwrap())
+    });
+    let grown: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("applications=1500 "))
+        .collect();
+    assert_eq!(grown.len(), 1, "CAPTURE-LOG: {lines:?}");
+    for field in ["entries=", " bytes=", "elapsed_ms=", "added_entries="] {
+        assert!(grown[0].contains(field), "CAPTURE-LOG: {field} {lines:?}");
+    }
+}
+
 struct Observer(AtomicUsize);
 impl quil_types::store::LocalVertexCommitObserver for Observer {
     fn committed<'a>(&self, _: &mut dyn Iterator<Item = (&'a [u8], &'a [u8])>) {
@@ -346,18 +618,21 @@ fn execution_capture_checks_store_identity_budgets_and_failed_factory_cleanup() 
     let fixture = Fixture::new(true, true);
     fixture.seed();
     let source = &fixture.crdt;
+    // A branch's own work is held to the budget where a child captures it and
+    // where it is adopted.
     let branch = capture(source);
+    deploy(&branch.crdt, 0..20, 2);
+    let added = branch.crdt.execution_metadata_usage().unwrap();
     let mut exact = limits();
-    exact.max_metadata_entries = branch.metadata.entries;
-    exact.max_metadata_bytes = branch.metadata.bytes;
-    branch.overlay.close();
-    source
+    exact.max_metadata_entries = added.entries;
+    exact.max_metadata_bytes = added.bytes;
+    let child = branch
+        .crdt
         .lock_execution_capture()
         .unwrap()
         .fork(exact, record_store)
-        .unwrap()
-        .overlay
-        .close();
+        .expect("CAPTURE-CAP: at the budget");
+    child.overlay.close();
     for limited in [
         ExecutionForkLimits {
             max_metadata_bytes: exact.max_metadata_bytes - 1,
@@ -368,12 +643,35 @@ fn execution_capture_checks_store_identity_budgets_and_failed_factory_cleanup() 
             ..exact
         },
     ] {
-        assert!(source
+        let refused = branch
+            .crdt
             .lock_execution_capture()
             .unwrap()
-            .fork(limited, |_| panic!("must check before cloning/factory"))
-            .is_err());
+            .fork(limited, |_| panic!("CAPTURE-CAP: refused before the store"))
+            .err()
+            .expect("CAPTURE-CAP: one past the budget");
+        let adopted = source
+            .lock_execution_capture()
+            .unwrap()
+            .prepare_adoption(&branch.crdt, &branch.overlay, limited, record_store)
+            .err()
+            .expect("CAPTURE-CAP: adopted one past the budget");
+        for error in [refused, adopted] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("execution metadata budget exceeded"),
+                "CAPTURE-CAP: {error}"
+            );
+        }
     }
+    let adoption = source
+        .lock_execution_capture()
+        .unwrap()
+        .prepare_adoption(&branch.crdt, &branch.overlay, exact, record_store)
+        .is_ok();
+    assert!(adoption, "CAPTURE-CAP: adoption at the budget");
+    branch.overlay.close();
     let mut failed_overlay = None;
     let result = source
         .lock_execution_capture()

@@ -241,6 +241,46 @@ pub const PHASES: [Phase; 4] = [
     Phase::HyperedgeRemoves,
 ];
 
+/// The byte that sets a tree's persisted head apart from the trees' keys.
+pub(crate) const HEAD_MARK: u8 = 0xFE;
+/// Marks the shard id under which a global tree's head is kept.
+const GLOBAL_HEAD: &[u8] = b"__l1_global_head__";
+
+/// A state of one forest's database, from which the heads written later can
+/// be listed ([`Forest::heads_written_since`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadPoint {
+    database: u64,
+    namespace: Vec<u8>,
+    sequence: u64,
+}
+
+/// Tree heads that were written or deleted.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WrittenHeads {
+    /// Per shard id and index into [`PHASES`].
+    pub phases: Vec<(Vec<u8>, usize)>,
+    /// Per global tree index.
+    pub globals: Vec<u8>,
+}
+
+impl WrittenHeads {
+    /// From head keys, whose tree id follows the first `skip` bytes. `None`
+    /// when one names no tree.
+    fn parse(keys: &[Vec<u8>], skip: usize) -> Option<Self> {
+        let mut heads = Self::default();
+        for key in keys {
+            // Level, id length, phase, shard id.
+            let (&phase, shard) = key.get(skip + 2..)?.split_first()?;
+            match shard.strip_prefix(GLOBAL_HEAD) {
+                Some(&[index]) => heads.globals.push(index),
+                _ => heads.phases.push((shard.to_vec(), usize::from(phase))),
+            }
+        }
+        Some(heads)
+    }
+}
+
 /// Domain separator for the shard rollup so a shard commitment can never
 /// collide with a raw JMT root or another protocol's hash.
 const SHARD_ROLLUP_DOMAIN: &[u8] = b"quil-forest:shard-rollup:v1";
@@ -1530,7 +1570,7 @@ impl Forest {
         let tp = TreeId::shard_phase(shard_id, phase).prefix();
         let mut k = Vec::with_capacity(namespace.len() + 1 + tp.len());
         k.extend_from_slice(namespace);
-        k.push(0xFE);
+        k.push(HEAD_MARK);
         k.extend_from_slice(&tp);
         k
     }
@@ -1636,7 +1676,7 @@ impl Forest {
     /// migration and the live commit path address them uniformly. The fixed
     /// marker prefix keeps it disjoint from any real 32-byte shard address.
     fn global_head_shard_id(index: u8) -> Vec<u8> {
-        let mut s = b"__l1_global_head__".to_vec();
+        let mut s = GLOBAL_HEAD.to_vec();
         s.push(index);
         s
     }
@@ -1666,6 +1706,44 @@ impl Forest {
     /// bucket has never been committed (or a mem forest).
     pub fn read_global_head_version(&self, index: u8) -> Result<Option<u64>> {
         self.read_head_version(&Self::global_head_shard_id(index), Phase::VertexAdds)
+    }
+
+    // ---- Which heads were written ----------------------------------------
+
+    /// A point from which [`Self::heads_written_since`] lists this forest's
+    /// heads. `None` without a live database: a branch lists its own.
+    pub fn head_point(&self) -> Result<Option<HeadPoint>> {
+        let Backend::Rocks { db, namespace } = &self.backend else {
+            return Ok(None);
+        };
+        let Some(db) = db.db() else {
+            return Ok(None);
+        };
+        Ok(Some(HeadPoint {
+            database: db.instance(),
+            namespace: namespace.clone(),
+            sequence: db.tree_heads_point(namespace)?,
+        }))
+    }
+
+    /// The heads written after `point`, by any handle of the database; for a
+    /// forest on a branch, all that the branch and its ancestors wrote.
+    /// `None` when they cannot all be listed, or a range of this forest's
+    /// keys was deleted: any head may then have moved or lost its root.
+    pub fn heads_written_since(&self, point: Option<&HeadPoint>) -> Result<Option<WrittenHeads>> {
+        let Backend::Rocks { db, namespace } = &self.backend else {
+            return Ok(None);
+        };
+        let keys = match db {
+            KvStore::Overlay(branch) => branch.tree_heads_written(namespace),
+            KvStore::Rocks(db) => {
+                match point.filter(|p| p.database == db.instance() && p.namespace == *namespace) {
+                    Some(point) => db.tree_heads_since(namespace, point.sequence)?,
+                    None => None,
+                }
+            }
+        };
+        Ok(keys.and_then(|keys| WrittenHeads::parse(&keys, namespace.len() + 1)))
     }
 
     // ---- Level 2: per-app shard-commitment tree --------------------------

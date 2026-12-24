@@ -1,7 +1,7 @@
 //! Host slots for wide private executions.
 //!
-//! A long unfinalized chain, or one of large frames, executes under limits
-//! scaled to its frames, and one such branch holds up to [`WIDE_CHARGE`] bytes
+//! A long unfinalized chain, or one of large frames, executes under the
+//! limits of the longest chain, and one such branch holds up to [`WIDE_CHARGE`] bytes
 //! of memory. Every worker process of a host may need one at once, so the host
 //! admits a number its memory takes: a wide execution, and the branch it
 //! leaves behind for the votes on its child, holds one lock file of the node's
