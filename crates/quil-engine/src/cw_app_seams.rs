@@ -1671,6 +1671,38 @@ impl AppSeamProposer {
             );
             return false;
         }
+        if let Some((latest, rule)) = self.validator.content_rule_escaped_now(&frame) {
+            if let Some(attempts) = crate::bounded_warn::due(
+                "shard proposal: content rule",
+                &self.filter,
+                leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    frame = header.frame_number,
+                    anchor = header.global_frame_number,
+                    latest_global = latest,
+                    rule,
+                    filter = %hex::encode(&self.filter),
+                    leader = %leader.map(hex::encode).unwrap_or_default(),
+                    action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
+                              line with its shard and frame to the maintainer",
+                    "refused to vote for a shard proposal: anchored before the frame a content rule starts at, it \
+                     carries what that rule refuses"
+                );
+            }
+            self.note(
+                Step::Verify,
+                view,
+                "frame anchored before a content rule",
+                format!(
+                    "frame {}, anchor {}, latest GLOBAL frame {latest}, rule {rule}",
+                    header.frame_number, header.global_frame_number
+                ),
+            );
+            return false;
+        }
         let moved = match self.validator.delivery_into_moved_block_now(&frame) {
             Ok(None) => None,
             Ok(Some(block)) => Some(format!("block {block}")),

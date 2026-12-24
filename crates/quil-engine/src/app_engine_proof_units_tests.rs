@@ -13,12 +13,12 @@ use quil_execution::token_engine::{
 use quil_types::consensus::{ProverAllocationInfo, ProverInfo, ProverStatus};
 use quil_types::proto::global::{message_request::Request, MessageBundle, MessageRequest};
 
-const TRANSFER: (u32, &[u8; 8]) = (TYPE_LATTICE_TRANSACTION, b"QCT3TX\0\x02");
+pub(super) const TRANSFER: (u32, &[u8; 8]) = (TYPE_LATTICE_TRANSACTION, b"QCT3TX\0\x02");
 const BATCH_SHIELD: (u32, &[u8; 8]) = (TYPE_LATTICE_SHIELD, b"QCT3SH\0\x03");
 
 /// The carrier of an operation of type and version `tag`, told apart by
 /// `n`: arbitrary bytes follow its header.
-fn carrier(tag: (u32, &[u8; 8]), n: u64) -> Vec<u8> {
+pub(super) fn carrier(tag: (u32, &[u8; 8]), n: u64) -> Vec<u8> {
     let mut inner = tag.0.to_be_bytes().to_vec();
     inner.extend_from_slice(tag.1);
     inner.extend_from_slice(
@@ -35,7 +35,7 @@ fn carrier(tag: (u32, &[u8; 8]), n: u64) -> Vec<u8> {
 
 /// The proof cap frame of the test network; nextest runs each test in its
 /// own process.
-fn cap_from(frame: u64) {
+pub(super) fn cap_from(frame: u64) {
     std::env::set_var("QUIL_PROOF_CAP_FRAME", frame.to_string());
 }
 
@@ -175,12 +175,12 @@ async fn a_leader_proposes_eight_batch_shields() {
     assert_eq!(proposed.len(), 9, "an operation without a proof was held");
 }
 
-/// Below the proof cap frame a bundle of 65 units, which no build refuses
-/// yet, is proposed with no other proof beside it: it is never left to age
-/// out.
+/// While no proof cap frame is set a bundle of 65 units, which no build
+/// refuses yet, is proposed with no other proof beside it: it is never left
+/// to age out.
 #[tokio::test]
-async fn a_bundle_past_the_cap_is_proposed_alone_below_the_frame() {
-    cap_from(101);
+async fn a_bundle_past_the_cap_is_proposed_alone_while_no_frame_is_set() {
+    cap_from(u64::MAX);
     let rig = rig(half(false), Proofs::Unconfigured);
     anchor_at(&rig, 100);
     let large = bundle((0..65).map(|n| carrier(TRANSFER, n)).collect());
@@ -461,9 +461,8 @@ fn nine_batch_shields(rig: &Rig) -> Vec<u8> {
     )
 }
 
-/// Once this node can only anchor proposals at the proof cap frame and
-/// past it, an arriving bundle past the cap is neither collected nor
-/// queued for verification.
+/// Once a proof cap frame is set, an arriving bundle past the cap is neither
+/// collected nor queued for verification.
 #[tokio::test]
 async fn a_bundle_past_the_cap_is_refused_on_arrival() {
     cap_from(100);
@@ -479,12 +478,11 @@ async fn a_bundle_past_the_cap_is_refused_on_arrival() {
     );
 }
 
-/// While this node can still anchor a proposal below the proof cap frame,
-/// an arriving bundle past the cap is taken as before, and proposed at such
-/// an anchor.
+/// While no proof cap frame is set, an arriving bundle past the cap is taken
+/// and proposed.
 #[tokio::test]
-async fn a_bundle_past_the_cap_still_arrives_below_the_frame() {
-    cap_from(100);
+async fn a_bundle_past_the_cap_still_arrives_while_no_frame_is_set() {
+    cap_from(u64::MAX);
     let mut rig = rig(half(false), Proofs::Unconfigured);
     anchor_at(&rig, 99);
     global_frame(&rig, 103);
@@ -494,7 +492,7 @@ async fn a_bundle_past_the_cap_still_arrives_below_the_frame() {
     assert_eq!(
         rig.collector.total_pending(),
         1,
-        "ARRIVAL-GATE: refused while a proposal could carry it"
+        "ARRIVAL-GATE: refused with no proof cap frame set"
     );
     assert_eq!(proposed(&rig, 1), [65]);
 }

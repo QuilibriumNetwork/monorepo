@@ -1714,42 +1714,109 @@ impl AppLeaderProvider {
     }
 
     /// Which of `canonical`, the bundles of a proposal anchored at `anchor`,
-    /// it keeps; `None` keeps them all. From the proof cap frame a bundle
-    /// past the cap by itself ([`crate::frame_bound::unproposable_proof_units`])
-    /// is left out and leaves the mempool for good (`raw(index)` is its
-    /// collected message): no later proposal can carry it either.
-    fn unproposable_proofs_keep(
+    /// it keeps; `None` keeps them all. A bundle
+    /// [`refuses_metadata_write`] finds is left out and leaves the
+    /// mempool for good (`raw(index)` is its collected message): voters at
+    /// the strict validation epoch refuse a proposal carrying it, and no
+    /// frame anchored from there runs it.
+    fn metadata_write_keep(
         &self,
         frame_number: u64,
         anchor: u64,
         canonical: &[Vec<u8>],
         raw: impl Fn(usize) -> Vec<u8>,
     ) -> Option<Vec<bool>> {
-        let units: Vec<Option<usize>> = canonical
+        let keep: Vec<bool> = canonical
             .iter()
-            .map(|bundle| crate::frame_bound::unproposable_proof_units(bundle, anchor))
+            .map(|bundle| {
+                !refuses_metadata_write(self.execution_engine.as_deref(), &self.app_address, bundle)
+            })
             .collect();
-        let largest = units.iter().flatten().max()?;
-        let dropped: Vec<Vec<u8>> = units
+        let dropped: Vec<Vec<u8>> = keep
             .iter()
             .enumerate()
-            .filter(|(_, units)| units.is_some())
+            .filter(|(_, keep)| !**keep)
             .map(|(index, _)| raw(index))
             .collect();
+        if dropped.is_empty() {
+            return None;
+        }
         info!(
             filter = %hex::encode(&self.filter),
             frame = frame_number,
             anchor,
             dropped = dropped.len(),
-            largest_units = largest,
-            limit = crate::frame_bound::MAX_PROOF_UNITS,
             scope = "a submitter",
-            action = "none here: the sender splits its operations over more bundles",
-            "dropping bundles that each carry more proofs than a proposal may: voters refuse a \
-             proposal carrying one"
+            action = "none here: only the application's owner changes its configuration, by an update",
+            "dropping bundles that write an application's metadata vertex: no frame runs one \
+             from the strict validation epoch"
         );
         self.mempool.mark_skipped(&dropped);
-        Some(units.iter().map(Option::is_none).collect())
+        Some(keep)
+    }
+
+    /// Which of `canonical`, the bundles of a proposal anchored at `anchor`,
+    /// it keeps; `None` keeps them all. Once the frame of the proof cap or of
+    /// the delivery cap is set, a bundle past that cap by itself
+    /// ([`crate::frame_bound::unproposable_proof_units`],
+    /// [`crate::frame_bound::unproposable_deliveries`]) is left out and leaves
+    /// the mempool for good (`raw(index)` is its collected message): voters at
+    /// that frame refuse any proposal carrying it.
+    fn unproposable_keep(
+        &self,
+        frame_number: u64,
+        anchor: u64,
+        canonical: &[Vec<u8>],
+        raw: impl Fn(usize) -> Vec<u8>,
+    ) -> Option<Vec<bool>> {
+        use crate::frame_bound::{
+            unproposable_deliveries, unproposable_proof_units, MAX_PROOF_UNITS,
+        };
+        use quil_execution::token_intrinsic::constants::MAX_DELIVERIES_PER_FRAME;
+        type PastCap = fn(&[u8]) -> Option<usize>;
+        let caps: [(&str, usize, PastCap); 2] = [
+            ("proof units", MAX_PROOF_UNITS, unproposable_proof_units),
+            (
+                "coin deliveries",
+                MAX_DELIVERIES_PER_FRAME,
+                unproposable_deliveries,
+            ),
+        ];
+        let mut keep = vec![true; canonical.len()];
+        for (counted, limit, past_cap) in caps {
+            let past: Vec<Option<usize>> =
+                canonical.iter().map(|bundle| past_cap(bundle)).collect();
+            let Some(largest) = past.iter().flatten().max() else {
+                continue;
+            };
+            info!(
+                filter = %hex::encode(&self.filter),
+                frame = frame_number,
+                anchor,
+                counted,
+                dropped = past.iter().flatten().count(),
+                largest,
+                limit,
+                scope = "a submitter",
+                action = "none here: the sender splits its operations over more bundles",
+                "dropping bundles that are each past what a proposal may carry: voters refuse a \
+                 proposal carrying one"
+            );
+            for (keep, past) in keep.iter_mut().zip(&past) {
+                *keep &= past.is_none();
+            }
+        }
+        let dropped: Vec<Vec<u8>> = keep
+            .iter()
+            .enumerate()
+            .filter(|(_, keep)| !**keep)
+            .map(|(index, _)| raw(index))
+            .collect();
+        if dropped.is_empty() {
+            return None;
+        }
+        self.mempool.mark_skipped(&dropped);
+        Some(keep)
     }
 
     /// Which of `canonical` a proposal keeps, and which of the others wait;
@@ -2278,14 +2345,29 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 &mut origins,
             );
         }
-        // From the proof cap frame voters refuse a proposal carrying a bundle
-        // past `MAX_PROOF_UNITS` by itself: it is dropped for good here,
-        // before it can wait for another shard, take the verification budget
-        // or the frame's room from what can be proposed, or have its proofs
-        // verified. One collected here arrived before that frame
-        // (`add_app_message_by`) or with a pool this node took over.
+        // Once the strict validation epoch is set, a write to the
+        // application's metadata vertex is dropped for good the same way.
         if let Some(keep) =
-            self.unproposable_proofs_keep(frame_number, anchor_gfn, &canonical_requests, |index| {
+            self.metadata_write_keep(frame_number, anchor_gfn, &canonical_requests, |index| {
+                raw_messages[origins[index]].clone()
+            })
+        {
+            retain_kept(
+                &keep,
+                &mut request_bundles,
+                &mut canonical_requests,
+                &mut origins,
+            );
+        }
+        // From a cap's frame voters refuse a proposal carrying a bundle past
+        // `MAX_PROOF_UNITS` or `MAX_DELIVERIES_PER_FRAME` by itself: once that
+        // frame is set it is dropped for good here, before it can wait for
+        // another shard, take the verification budget or the frame's room
+        // from what can be proposed, or have its proofs verified. Admission
+        // refuses one (`add_app_message_by`), so one collected here came with
+        // a pool this node took over.
+        if let Some(keep) =
+            self.unproposable_keep(frame_number, anchor_gfn, &canonical_requests, |index| {
                 raw_messages[origins[index]].clone()
             })
         {
@@ -2686,8 +2768,9 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // Members refuse a proposal past `MAX_DELIVERIES_PER_FRAME` from the
         // delivery cap frame: collected deliveries take the room first, and
         // the shard's own pending ones, added below, what they leave. A
-        // bundle past the limit by itself fits no frame, so it is not
-        // carried forward and ages out.
+        // bundle past the limit by itself, which is still here only while the
+        // cap's frame is unset, fits no frame, so it is not carried forward
+        // and ages out.
         let deliveries: Vec<usize> = canonical_requests
             .iter()
             .map(|bundle| crate::frame_bound::bundle_deliveries(bundle))
@@ -4016,6 +4099,8 @@ pub struct AppConsensusEngine {
     shields_elsewhere: ShieldsElsewhere,
     /// Submissions refused because they carry more proofs than a proposal may.
     oversized_arrivals: OversizedArrivals,
+    /// Submissions refused on arrival as writes to a metadata vertex.
+    metadata_arrivals: MetadataArrivals,
     /// Submissions refused because no frame could execute them.
     malformed_arrivals: MalformedArrivals,
     /// Submissions refused because they carry a delivery.
@@ -4493,6 +4578,7 @@ impl AppConsensusEngine {
             routing_seen: Default::default(),
             shields_elsewhere: ShieldsElsewhere::default(),
             oversized_arrivals: OversizedArrivals::default(),
+            metadata_arrivals: MetadataArrivals::default(),
             malformed_arrivals: MalformedArrivals::default(),
             delivery_arrivals: DeliveryArrivals::default(),
             settled_arrivals: SettledArrivals::default(),
@@ -7545,9 +7631,12 @@ impl AppConsensusEngine {
             validator = validator.with_historical_committee_source(source.clone());
         }
         if let Some(manager) = &self.execution_engine {
-            let manager = manager.clone();
+            let (compute, hypergraph) = (manager.clone(), manager.clone());
             validator = validator
-                .with_compute_route(Arc::new(move |address| manager.routes_to_compute(address)));
+                .with_compute_route(Arc::new(move |address| compute.routes_to_compute(address)))
+                .with_hypergraph_route(Arc::new(move |address| {
+                    hypergraph.routes_to_hypergraph(address)
+                }));
         }
         let validator = Arc::new(validator);
         self.app_frame_validator = Some(validator.clone());
@@ -14749,6 +14838,7 @@ impl AppConsensusEngine {
     fn report_arrivals_left(&mut self) {
         self.shields_elsewhere.report(&self.filter);
         self.oversized_arrivals.report(&self.filter);
+        self.metadata_arrivals.report(&self.filter);
         self.malformed_arrivals.report(&self.filter);
         self.delivery_arrivals.report(&self.filter);
         self.settled_arrivals.report(&self.filter);
@@ -14811,19 +14901,16 @@ impl AppConsensusEngine {
             self.shields_elsewhere.note(&self.filter, data.len());
             return;
         }
-        // One past the proofs a proposal may carry, once every anchor this
-        // node can still propose at has voters refuse it: the rule its leader
-        // drops by, at the lowest such anchor, so nothing it could yet
-        // propose is refused. Before that it is collected as any other.
-        if let Some(units) = crate::frame_bound::never_proposable_proof_units(&data, || {
-            self.global_anchor_store
-                .get_latest_global_clock_frame()
-                .ok()
-                .and_then(|frame| frame.header.as_ref().map(|header| header.frame_number))
-                .unwrap_or(0)
-        }) {
+        // One past the proofs a proposal may carry, or writing its
+        // application's metadata vertex, once the rule's frame is set: the
+        // rules this node's leader drops by.
+        if let Some(units) = crate::frame_bound::unproposable_proof_units(&data) {
             self.oversized_arrivals
                 .note(&self.filter, data.len(), units);
+            return;
+        }
+        if refuses_metadata_write(self.execution_engine.as_deref(), &self.app_address, &data) {
+            self.metadata_arrivals.note(&self.filter, data.len());
             return;
         }
         // Refused here it costs no room and no later proposal's time, on the
@@ -16145,10 +16232,10 @@ pub(crate) fn compute_requests_root(
 }
 
 /// The checks of a proposal's body alone: the shard's drain, the proof cap, the
-/// delivery cap and the requests root its header commits to. The body's canonical bundles, or
-/// why it is refused. Of `exec`'s state only the metadata of a deployed
-/// application enters, through its requests' locks: read before the frame that
-/// creates or changes it, it refuses an honest body.
+/// delivery cap and the requests root its header commits to. The body's
+/// canonical bundles, or why it is refused. Of `exec`'s state only the metadata
+/// of a deployed application enters, through its requests' locks: read before
+/// the frame that creates or changes it, it refuses an honest body.
 pub(crate) fn check_requests_body(
     frame: &quil_types::proto::global::AppShardFrame,
     exec: &quil_execution::ExecutionEngineManager,
@@ -16158,7 +16245,7 @@ pub(crate) fn check_requests_body(
     drain: Option<&crate::shard_drain::ShardDrain>,
 ) -> std::result::Result<Vec<Vec<u8>>, crate::cw_app_seams::CheckRefusal> {
     use crate::frame_bound::{
-        bundle_deliveries, bundle_proof_units, delivery_cap_binds_at, proof_cap_binds_at,
+        deliveries_past_cap, delivery_cap_binds_at, proof_cap_binds_at, proof_units_past_cap,
         MAX_PROOF_UNITS, PAST_DELIVERY_CAP, PAST_PROOF_CAP,
     };
     use quil_execution::token_intrinsic::constants::MAX_DELIVERIES_PER_FRAME;
@@ -16190,8 +16277,7 @@ pub(crate) fn check_requests_body(
     // before any work its proofs ask for. Execution never applies it: a
     // finalized frame runs whole.
     if proof_cap_binds_at(anchor) {
-        let units: usize = canonical.iter().map(|b| bundle_proof_units(b)).sum();
-        if units > MAX_PROOF_UNITS {
+        if let Some(units) = proof_units_past_cap(&canonical) {
             let detail = format!(
                 "frame {number}, anchor {anchor}: {units} proof units, limit {MAX_PROOF_UNITS}"
             );
@@ -16200,8 +16286,7 @@ pub(crate) fn check_requests_body(
     }
     // Likewise, over the whole frame however its deliveries are bundled.
     if delivery_cap_binds_at(anchor) {
-        let deliveries: usize = canonical.iter().map(|b| bundle_deliveries(b)).sum();
-        if deliveries > MAX_DELIVERIES_PER_FRAME {
+        if let Some(deliveries) = deliveries_past_cap(&canonical) {
             let detail = format!(
                 "frame {number}, anchor {anchor}: {deliveries} coin deliveries, limit \
                  {MAX_DELIVERIES_PER_FRAME}"
@@ -17719,7 +17804,7 @@ fn shield_proposed_elsewhere(filter: &[u8], operations: usize, source: Option<[u
 
 /// Submissions this shard refused on arrival since its last line because
 /// each carries more proofs than a proposal may
-/// ([`crate::frame_bound::never_proposable_proof_units`]).
+/// ([`crate::frame_bound::unproposable_proof_units`]).
 #[derive(Default)]
 struct OversizedArrivals {
     submissions: u64,
@@ -17807,6 +17892,70 @@ impl DeliveryArrivals {
             scope = "a peer",
             action = "none here: only a shard's leader builds deliveries, in its own proposal",
             "submissions carrying a delivery refused on arrival since the last line"
+        );
+        *self = Self {
+            logged: Some(now),
+            ..Self::default()
+        };
+    }
+}
+
+/// Whether no proposal of application `app_address`'s shards may carry
+/// `bundle`, a canonical message bundle, for a write to the application's
+/// metadata vertex ([`quil_execution::metadata_vertex`]): this network has a
+/// strict validation epoch, reached or not, and `manager` runs the
+/// application on the hypergraph engine. The route is resolved only for a
+/// bundle that carries such a write.
+fn refuses_metadata_write(
+    manager: Option<&quil_execution::ExecutionEngineManager>,
+    app_address: &[u8],
+    bundle: &[u8],
+) -> bool {
+    use quil_execution::metadata_vertex::{strict_validation_scheduled, writes_metadata_vertex};
+    strict_validation_scheduled()
+        && writes_metadata_vertex(app_address, bundle)
+        && manager.is_some_and(|manager| manager.routes_to_hypergraph(app_address))
+}
+
+/// Submissions this shard refused on arrival since its last line because
+/// each writes the application's metadata vertex
+/// ([`refuses_metadata_write`]).
+#[derive(Default)]
+struct MetadataArrivals {
+    submissions: u64,
+    bytes: u64,
+    logged: Option<std::time::Instant>,
+}
+
+impl MetadataArrivals {
+    /// Count one of `bytes`; lines as [`MalformedArrivals::note`]'s.
+    fn note(&mut self, filter: &[u8], bytes: usize) {
+        self.submissions += 1;
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        self.report(filter);
+    }
+
+    /// The line for what is counted, if one is due
+    /// ([`MalformedArrivals::report`]).
+    fn report(&mut self, filter: &[u8]) {
+        if self.submissions == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .logged
+            .is_some_and(|at| now.saturating_duration_since(at) < SHIELDS_ELSEWHERE_LOG_EVERY)
+        {
+            return;
+        }
+        info!(
+            filter = %hex::encode(filter),
+            submissions = self.submissions,
+            bytes = self.bytes,
+            scope = "a submitter",
+            action = "none here: only the application's owner changes its configuration, by an update",
+            "submissions writing an application's metadata vertex refused on arrival since the \
+             last line"
         );
         *self = Self {
             logged: Some(now),
@@ -38128,6 +38277,10 @@ mod compute_domain_tests;
 #[cfg(test)]
 #[path = "app_engine_payment_rule_tests.rs"]
 mod payment_rule_tests;
+
+#[cfg(test)]
+#[path = "app_engine_content_rule_tests.rs"]
+pub(crate) mod content_rule_tests;
 
 #[cfg(test)]
 #[path = "app_engine_cited_frame_fetch_tests.rs"]
