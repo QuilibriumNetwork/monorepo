@@ -34,8 +34,8 @@ use tracing::warn;
 mod fetched_global;
 pub use fetched_global::{
     admit_fetched_global_frame, check_fetched_global_frame, decoded_global_frame,
-    FetchedGlobalRefusal, MAX_GLOBAL_CERTIFICATE_BYTES, MAX_GLOBAL_FRAME_DECODED,
-    MAX_GLOBAL_HEADER_BYTES,
+    FetchedGlobalRefusal, MAX_FETCHED_GLOBAL_BYTES, MAX_GLOBAL_CERTIFICATE_BYTES,
+    MAX_GLOBAL_SIGNER_BYTES,
 };
 
 /// Request bundles and requests one application shard frame may carry,

@@ -451,9 +451,10 @@ pub(crate) type BlockHeld = Arc<dyn Fn(&RocksClockStore, &GlobalFrame) -> bool +
 const MAX_HELD_UNCERTIFIED: usize = 256;
 
 /// Bytes the uncertified frames a poller holds may take decoded: 128 MiB,
-/// eight of the largest frames a committee proposes. The lowest go first; the
-/// highest is kept whatever it takes, as a certified frame links to it next
-/// and it would else never be stored. A fetched frame is bounded by itself.
+/// eight times the largest encoding a committee proposes. The lowest go
+/// first; the highest is kept whatever it takes, as a certified frame links to
+/// it next and it would else never be stored. One frame can take more alone:
+/// a fetched one is bounded by its encoding, not by what it takes decoded.
 const MAX_HELD_UNCERTIFIED_BYTES: u64 = 128 << 20;
 
 /// The validated frames without a certificate a poller holds until a
@@ -1115,7 +1116,8 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
     let mut stall_endpoints: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Distinct archives that served a frame at the stuck height which FAILED
     // validation (forged, or — the real case — a legacy pre-migration frame
-    // whose VDF/allowlist can never pass under the new chain). Tracked apart
+    // whose VDF/allowlist can never pass under the new chain) or was refused
+    // before its decode (`ArchiveClientError::FrameRefused`). Tracked apart
     // from `stall_endpoints` (NotFound) because it's a different failure mode,
     // but it trips the same skip: if enough distinct honest archives all serve
     // an unvalidatable frame at the same height with the head far past, no peer
@@ -1466,9 +1468,9 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
             // transport error / timeout. Only NotFound counts toward
             // declaring a frame permanently unfillable.
             let mut failed_not_found = false;
-            // Whether the failure was a served-but-unvalidatable frame (as
-            // opposed to NotFound / transport). Counts toward the same skip via
-            // its own distinct-endpoint tally.
+            // Whether the failure was a served-but-unvalidatable frame, or one
+            // refused before its decode (as opposed to NotFound / transport).
+            // Counts toward the same skip via its own distinct-endpoint tally.
             let mut failed_validation = false;
             let mut head_stale = false;
             for fn_ in (last_frame + 1)..fill_end {
@@ -1587,6 +1589,7 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                             &e,
                             ArchiveClientError::Rpc(s) if s.code() == tonic::Code::NotFound
                         );
+                        failed_validation = matches!(&e, ArchiveClientError::FrameRefused(_));
                         failed_frame = Some(fn_);
                         break;
                     }
@@ -1607,8 +1610,8 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
             }
             if let Some(bad) = failed_frame {
                 // Track distinct archives that report this exact frame as a
-                // genuine NotFound OR serve an unvalidatable frame at it. A new
-                // stuck frame resets both tallies.
+                // genuine NotFound OR serve an unvalidatable or refused frame at
+                // it. A new stuck frame resets both tallies.
                 if stall_frame != Some(bad) {
                     stall_frame = Some(bad);
                     stall_endpoints.clear();

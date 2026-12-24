@@ -1960,7 +1960,7 @@ impl ArchiveClient {
     }
 
     /// The GLOBAL frame `request` is answered with. One carrying more than a
-    /// GLOBAL frame may, or a header past what one takes
+    /// GLOBAL frame may, or a signature past what one takes
     /// ([`quil_engine::frame_bound::check_fetched_global_frame`]), is refused
     /// before it is decoded ([`ArchiveClientError::FrameRefused`]).
     async fn fetch_global_frame(
@@ -4013,7 +4013,8 @@ mod fetched_global_frame_tests {
                     output: vec![1; 516],
                     global_commitments: vec![vec![2; 74]; 256],
                     public_key_signature_bls48581: Some(Bls48581AggregateSignature {
-                        signature: vec![3; 4096 * 700],
+                        // As a finalizer wraps a certificate.
+                        signature: [b"CWCT".to_vec(), vec![3; 4096 * 700]].concat(),
                         public_key: Some(Bls48581g2PublicKey {
                             key_value: vec![4; key],
                         }),

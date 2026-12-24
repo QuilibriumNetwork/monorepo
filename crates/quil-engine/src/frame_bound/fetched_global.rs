@@ -6,27 +6,36 @@
 use std::sync::LazyLock;
 use std::time::Instant;
 
+use quil_cw_consensus::app_cert::unwrap_cert_from_header;
 use quil_cw_consensus::handoff::MAX_RECORD_BYTES;
-use quil_types::decode_cost::{CostRefusal, DecodeCost};
+use quil_types::decode_cost::DecodeCost;
 use quil_types::proto::global::GlobalFrame;
 use tracing::warn;
 
 use super::{FrameItems, FrameRefusal, RefusalLine, WireReader, MAX_GLOBAL_FRAME_ITEMS};
+use crate::frame_materializer::MAX_GLOBAL_FRAME_BYTES;
 
-/// Bytes a GLOBAL frame's header may take beside its certificate: 64 KiB.
-/// The largest a release writes takes about 21 KiB: 256 commitments and four
-/// prover-tree roots of up to 74 bytes, a 516-byte output, and about 1 KiB
-/// of other roots, addresses, numbers and a legacy signer key.
-pub const MAX_GLOBAL_HEADER_BYTES: usize = 64 << 10;
+/// Bytes a fetched GLOBAL frame may take beside its certificate: the 16 MiB
+/// members hold a proposal to, and every node holds the whole frame to when
+/// it builds a child on it (`check_input_budget`) and executes it. A frame
+/// past that finalizes nowhere, so no node needs it.
+///
+/// Nothing tighter is safe. Members check a proposal's encoded size alone: a
+/// kick's traversal proof decodes to about 70 times its encoding, so a frame
+/// they vote for can count over 1 GiB decoded ([`decoded_global_frame`]), and
+/// its leader chooses how many commitments its header carries. A lower bound
+/// on either could refuse a finalized frame from every archive.
+pub const MAX_FETCHED_GLOBAL_BYTES: usize = MAX_GLOBAL_FRAME_BYTES;
 
-/// Bytes its certificate may take: what the certificate's decoder reads at
-/// most, where one of 4,096 members takes 2.7 MiB.
+/// Bytes a certificate may take: what its decoder reads at most, where one
+/// of 4,096 members takes 2.7 MiB.
 pub const MAX_GLOBAL_CERTIFICATE_BYTES: usize = MAX_RECORD_BYTES;
 
-/// The heap a GLOBAL frame's decode may take: 256 MiB, 16 times the 16 MiB
-/// a member proposes or accepts encoded
-/// ([`crate::frame_materializer::MAX_GLOBAL_FRAME_BYTES`]).
-pub const MAX_GLOBAL_FRAME_DECODED: u64 = 256 << 20;
+/// Bytes the signer key and bitmask beside a certificate may take: 64 KiB.
+/// The certificate does not cover them and a finalizer writes both empty, so
+/// only a peer pads them. Without a certificate they are the leader's, and
+/// members bound them by the frame's size alone.
+pub const MAX_GLOBAL_SIGNER_BYTES: usize = 64 << 10;
 
 /// What decoding a GLOBAL frame takes.
 static GLOBAL_FRAME_COST: LazyLock<DecodeCost> = LazyLock::new(|| {
@@ -43,12 +52,12 @@ pub enum FetchedGlobalRefusal {
     Malformed,
     /// More bundles and requests than [`MAX_GLOBAL_FRAME_ITEMS`].
     TooMany(FrameItems),
-    /// A header past [`MAX_GLOBAL_HEADER_BYTES`] beside its certificate, or
-    /// a certificate past [`MAX_GLOBAL_CERTIFICATE_BYTES`].
-    Header { certificate: usize, other: usize },
-    /// A decode taking more than [`MAX_GLOBAL_FRAME_DECODED`]: at least this
-    /// many bytes.
-    TooLarge(u64),
+    /// A certificate past [`MAX_GLOBAL_CERTIFICATE_BYTES`], or signer fields
+    /// past [`MAX_GLOBAL_SIGNER_BYTES`] beside one.
+    Signature { certificate: usize, signer: usize },
+    /// This many bytes beside its certificate, past
+    /// [`MAX_FETCHED_GLOBAL_BYTES`].
+    TooLarge(usize),
 }
 
 impl From<FrameRefusal> for FetchedGlobalRefusal {
@@ -68,16 +77,18 @@ impl std::fmt::Display for FetchedGlobalRefusal {
                  carries",
                 items.total()
             ),
-            Self::Header { certificate, other } => write!(
+            Self::Signature {
+                certificate,
+                signer,
+            } => write!(
                 f,
-                "a header with a certificate of {certificate} bytes and {other} bytes beside \
-                 it, past the {MAX_GLOBAL_CERTIFICATE_BYTES} and {MAX_GLOBAL_HEADER_BYTES} a \
-                 GLOBAL header takes"
+                "a certificate of {certificate} bytes with signer fields of {signer}, past the \
+                 {MAX_GLOBAL_CERTIFICATE_BYTES} and {MAX_GLOBAL_SIGNER_BYTES} they take"
             ),
-            Self::TooLarge(decoded) => write!(
+            Self::TooLarge(bytes) => write!(
                 f,
-                "a decode of at least {decoded} bytes, past the {MAX_GLOBAL_FRAME_DECODED} a \
-                 GLOBAL frame may take"
+                "{bytes} bytes beside its certificate, past the {MAX_FETCHED_GLOBAL_BYTES} a \
+                 GLOBAL frame takes"
             ),
         }
     }
@@ -85,20 +96,20 @@ impl std::fmt::Display for FetchedGlobalRefusal {
 
 /// Counts what the encoded GLOBAL frame `data` carries, without allocating,
 /// and refuses it past [`MAX_GLOBAL_FRAME_ITEMS`],
-/// [`MAX_GLOBAL_HEADER_BYTES`], [`MAX_GLOBAL_CERTIFICATE_BYTES`] or
-/// [`MAX_GLOBAL_FRAME_DECODED`], or malformed. Every occurrence of a field is
-/// counted, as the decoder merges them.
+/// [`MAX_GLOBAL_CERTIFICATE_BYTES`], [`MAX_GLOBAL_SIGNER_BYTES`] or
+/// [`MAX_FETCHED_GLOBAL_BYTES`], or malformed as far as it reads. Every
+/// occurrence of a field is counted, as the decoder merges them.
 pub fn check_fetched_global_frame(data: &[u8]) -> Result<FrameItems, FetchedGlobalRefusal> {
     let mut items = FrameItems::default();
-    let (mut header_bytes, mut certificate) = (0, 0);
+    let (mut certificate, mut signer) = (0, 0);
     let mut frame = WireReader::new(data);
     while !frame.is_empty() {
         match frame.varint32()? {
             // `header` (1).
             10 => {
-                let header = frame.len_delimited()?;
-                header_bytes += header.len();
-                certificate += certificate_bytes(header)?;
+                let (certified, beside) = signature_bytes(frame.len_delimited()?)?;
+                certificate += certified;
+                signer += beside;
             }
             // `requests` (2): a bundle, whose `requests` (1) are counted.
             18 => {
@@ -120,29 +131,41 @@ pub fn check_fetched_global_frame(data: &[u8]) -> Result<FrameItems, FetchedGlob
     if items.total() > MAX_GLOBAL_FRAME_ITEMS {
         return Err(FetchedGlobalRefusal::TooMany(items));
     }
-    let other = header_bytes - certificate;
-    if certificate > MAX_GLOBAL_CERTIFICATE_BYTES || other > MAX_GLOBAL_HEADER_BYTES {
-        return Err(FetchedGlobalRefusal::Header { certificate, other });
+    if certificate > MAX_GLOBAL_CERTIFICATE_BYTES
+        || (certificate > 0 && signer > MAX_GLOBAL_SIGNER_BYTES)
+    {
+        return Err(FetchedGlobalRefusal::Signature {
+            certificate,
+            signer,
+        });
     }
-    match GLOBAL_FRAME_COST.bytes(data, MAX_GLOBAL_FRAME_DECODED) {
-        Ok(_) => Ok(items),
-        Err(CostRefusal::Malformed) => Err(FetchedGlobalRefusal::Malformed),
-        Err(CostRefusal::Over(decoded)) => Err(FetchedGlobalRefusal::TooLarge(decoded)),
+    let bytes = data.len() - certificate;
+    if bytes > MAX_FETCHED_GLOBAL_BYTES {
+        return Err(FetchedGlobalRefusal::TooLarge(bytes));
     }
+    Ok(items)
 }
 
-/// Bytes of the certificate the encoded GLOBAL header `header` carries: the
-/// `signature` (1) of its `public_key_signature_bls48581` (11).
-fn certificate_bytes(header: &[u8]) -> Result<usize, FrameRefusal> {
-    let mut bytes = 0;
+/// Bytes of the certificate the encoded GLOBAL header `header` carries, the
+/// `signature` (1) of its `public_key_signature_bls48581` (11) when a
+/// finalizer wrapped one there, and of that field's rest.
+fn signature_bytes(header: &[u8]) -> Result<(usize, usize), FrameRefusal> {
+    let (mut certificate, mut all) = (0, 0);
     let mut header = WireReader::new(header);
     while !header.is_empty() {
         match header.varint32()? {
             90 => {
-                let mut signature = WireReader::new(header.len_delimited()?);
+                let field = header.len_delimited()?;
+                all += field.len();
+                let mut signature = WireReader::new(field);
                 while !signature.is_empty() {
                     match signature.varint32()? {
-                        10 => bytes += signature.len_delimited()?.len(),
+                        10 => {
+                            let bytes = signature.len_delimited()?;
+                            if unwrap_cert_from_header(bytes).is_some() {
+                                certificate += bytes.len();
+                            }
+                        }
                         tag => signature.skip(tag)?,
                     }
                 }
@@ -150,7 +173,7 @@ fn certificate_bytes(header: &[u8]) -> Result<usize, FrameRefusal> {
             tag => header.skip(tag)?,
         }
     }
-    Ok(bytes)
+    Ok((certificate, all - certificate))
 }
 
 /// [`check_fetched_global_frame`] for the answer of `endpoint`; a refusal is
@@ -190,16 +213,24 @@ mod tests {
         decode_global_frame, decode_message_bundle_at, encode_global_frame,
         proto_message_bundle_to_canonical_bytes_at,
     };
-    use crate::frame_materializer::MAX_GLOBAL_FRAME_BYTES;
+    use quil_cw_consensus::app_cert::wrap_cert_for_header;
     use quil_types::proto::application::{TraversalProof, TraversalSubProof};
     use quil_types::proto::compute::{CodeExecute, ExecuteOperation};
     use quil_types::proto::global::message_request::Request;
-    use quil_types::proto::global::{GlobalFrameHeader, MessageBundle, MessageRequest, ProverKick};
+    use quil_types::proto::global::{
+        GlobalFrameHeader, MessageBundle, MessageRequest, ProverKick, ProverLeave,
+    };
     use quil_types::proto::keys::{Bls48581AggregateSignature, Bls48581g2PublicKey};
 
     /// The largest header a release writes, with a certificate of
-    /// `certificate` bytes and a signer key of `key`.
+    /// `certificate` bytes, its wrapping included (none for 0), and a signer
+    /// key of `key`.
     fn header(certificate: usize, key: usize) -> GlobalFrameHeader {
+        let wrapping = wrap_cert_for_header(&[]).len();
+        let signature = certificate
+            .checked_sub(wrapping)
+            .map(|bytes| wrap_cert_for_header(&vec![7; bytes]))
+            .unwrap_or_default();
         GlobalFrameHeader {
             frame_number: u64::MAX,
             rank: u64::MAX,
@@ -212,7 +243,7 @@ mod tests {
             requests_root: vec![5; 74],
             prover: vec![6; 32],
             public_key_signature_bls48581: Some(Bls48581AggregateSignature {
-                signature: vec![7; certificate],
+                signature,
                 public_key: Some(Bls48581g2PublicKey {
                     key_value: vec![8; key],
                 }),
@@ -233,27 +264,37 @@ mod tests {
         })
     }
 
+    /// A frame of 100,000 bundles and requests taking `bytes` beside its
+    /// certificate of 4,096 members, under the largest header.
+    fn largest(bytes: usize) -> Vec<u8> {
+        const CERTIFICATE: usize = 4096 * 700;
+        let of = |padding: usize| {
+            let mut requests = vec![MessageRequest::default(); MAX_GLOBAL_FRAME_ITEMS - 1];
+            requests[0].request = Some(Request::CommitteeHandoff(vec![11; padding]));
+            encoded(header(CERTIFICATE, 897), requests)
+        };
+        let near = bytes - (1 << 20);
+        let data = of(near + bytes - (of(near).len() - CERTIFICATE));
+        assert_eq!(data.len() - CERTIFICATE, bytes);
+        data
+    }
+
     /// A frame as large as a committee finalizes on every bound at once is
     /// admitted: 100,000 bundles and requests, the longest encoding, a
-    /// certificate of 4,096 members and the largest header.
+    /// certificate of 4,096 members and the largest header. One byte more
+    /// beside the certificate is refused.
     #[test]
     fn the_largest_genuine_global_frame_is_admitted() {
-        let mut requests = vec![MessageRequest::default(); MAX_GLOBAL_FRAME_ITEMS - 1];
-        let padding = crate::frame_materializer::MAX_GLOBAL_FRAME_BYTES;
-        requests[0].request = Some(Request::CommitteeHandoff(vec![11; padding]));
-        let certificate = 4096 * 700;
-        let data = encoded(header(certificate, 897), requests);
-        let beside = prost::Message::encoded_len(&header(0, 897));
-        eprintln!(
-            "MEASURE largest GLOBAL frame: {} bytes, {} decoded of {MAX_GLOBAL_FRAME_DECODED}; \
-             header beside its certificate {beside} of {MAX_GLOBAL_HEADER_BYTES}",
-            data.len(),
-            GLOBAL_FRAME_COST.bytes(&data, u64::MAX).unwrap()
-        );
         assert_eq!(
-            check_fetched_global_frame(&data).map(|items| items.total()),
+            check_fetched_global_frame(&largest(MAX_FETCHED_GLOBAL_BYTES))
+                .map(|items| items.total()),
             Ok(MAX_GLOBAL_FRAME_ITEMS),
             "GLOBAL-FETCH-HONEST: the largest genuine frame was refused"
+        );
+        assert_eq!(
+            check_fetched_global_frame(&largest(MAX_FETCHED_GLOBAL_BYTES + 1)),
+            Err(FetchedGlobalRefusal::TooLarge(MAX_FETCHED_GLOBAL_BYTES + 1)),
+            "GLOBAL-FETCH-BYTES: a frame past the bound was admitted"
         );
     }
 
@@ -387,9 +428,9 @@ mod tests {
         }
     }
 
-    /// One item past the bound, a header padded in any field beside its
-    /// certificate, a certificate past its decoder's limit and a decode past
-    /// the heap bound are each refused, split over two occurrences or not.
+    /// One item past the bound, a signer key padded beside a certificate and
+    /// a certificate past its decoder's limit are each refused, split over
+    /// two occurrences or not.
     #[test]
     fn a_fetched_global_frame_past_a_bound_is_refused() {
         let over = encoded(
@@ -402,34 +443,34 @@ mod tests {
         ));
 
         for (certificate, key) in [
-            (0, MAX_GLOBAL_HEADER_BYTES),
+            (700, MAX_GLOBAL_SIGNER_BYTES),
             (MAX_GLOBAL_CERTIFICATE_BYTES + 1, 0),
         ] {
             assert!(
                 matches!(
                     check_fetched_global_frame(&encoded(header(certificate, key), Vec::new())),
-                    Err(FetchedGlobalRefusal::Header { .. })
+                    Err(FetchedGlobalRefusal::Signature { .. })
                 ),
-                "a header of a {certificate}-byte certificate and a {key}-byte key was admitted"
+                "GLOBAL-FETCH-SIGNER: a {certificate}-byte certificate beside a {key}-byte key \
+                 was admitted"
             );
         }
         let twice = |key: usize| {
-            let mut data = encoded(header(0, key), Vec::new());
-            data.extend(encoded(header(0, key), Vec::new()));
+            let mut data = encoded(header(700, key), Vec::new());
+            data.extend(encoded(header(700, key), Vec::new()));
             check_fetched_global_frame(&data)
         };
         assert!(twice(0).is_ok());
         assert!(matches!(
-            twice(MAX_GLOBAL_HEADER_BYTES / 2),
-            Err(FetchedGlobalRefusal::Header { .. })
+            twice(MAX_GLOBAL_SIGNER_BYTES / 2),
+            Err(FetchedGlobalRefusal::Signature { .. })
         ));
     }
 
     /// Repeated fields inside a request are what the item count misses: two
-    /// bytes each encoded and a `Vec` decoded.
+    /// bytes each encoded and a `Vec` decoded. The bound on bytes holds them.
     #[test]
-    fn a_fetched_global_frame_past_the_heap_bound_is_refused() {
-        use quil_types::proto::global::ProverLeave;
+    fn a_fetched_global_frame_of_repeated_fields_is_bounded_by_its_bytes() {
         let request = MessageRequest {
             request: Some(Request::Leave(ProverLeave {
                 filters: vec![Vec::new(); 9 << 20],
@@ -444,7 +485,7 @@ mod tests {
                 check_fetched_global_frame(&data),
                 Err(FetchedGlobalRefusal::TooLarge(_))
             ),
-            "GLOBAL-FETCH-HEAP: {} encoded bytes were admitted",
+            "GLOBAL-FETCH-REPEATED: {} encoded bytes were admitted",
             data.len()
         );
     }
