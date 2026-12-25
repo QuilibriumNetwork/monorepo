@@ -128,6 +128,8 @@ fn log_commit_parts(frame_number: u64, parts: &quil_hypergraph::CommitTiming) {
         .map_or((String::new(), 0), |(shard, took)| {
             (shard.clone(), ms(*took))
         });
+    let prover = &parts.prover_parts;
+    let tree = &prover.tree;
     info!(
         frame = frame_number,
         commits = parts.commits,
@@ -136,6 +138,18 @@ fn log_commit_parts(frame_number: u64, parts: &quil_hypergraph::CommitTiming) {
         setup_ms = ms(parts.setup),
         prover_shard_ms = ms(parts.prover_shard),
         prover_deltas = parts.prover_deltas,
+        prover_leaves = prover_leaf_kinds(&prover.leaves),
+        root_read_ms = ms(prover.root_reads),
+        tree_insert_ms = ms(tree.insert),
+        tree_read_ms = ms(tree.node_read),
+        tree_reads = tree.node_reads,
+        size_sums_ms = ms(tree.size_sums),
+        size_sum_reads = tree.size_sum_reads,
+        size_sum_fallbacks = tree.size_sum_fallbacks,
+        value_seeks = tree.value_seeks,
+        node_puts_ms = ms(tree.node_puts),
+        vertex_save_ms = ms(prover.vertex_saves),
+        prover_unnamed_ms = ms(parts.prover_unnamed()),
         other_shards_ms = ms(parts.other_shards),
         other_shards = parts.other_shard_count,
         other_deltas = parts.other_deltas,
@@ -145,8 +159,34 @@ fn log_commit_parts(frame_number: u64, parts: &quil_hypergraph::CommitTiming) {
         records_ms = ms(parts.records),
         write_ms = ms(parts.write),
         after_ms = ms(parts.after),
-        "MAT stage: commit parts (the commit's time by part: phase trees of the prover shard and of the others, level-1 buckets, records and sizes, the write, publication)"
+        "MAT stage: commit parts (the commit's time by part: phase trees of the prover shard and of the others, level-1 buckets, records and sizes, the write, publication; prover_shard_ms is root_read_ms, tree_insert_ms with tree_read_ms inside it, size_sums_ms, node_puts_ms, vertex_save_ms and prover_unnamed_ms)"
     );
+}
+
+/// The changed prover-shard leaves by kind of record, most first.
+fn prover_leaf_kinds(
+    leaves: &std::collections::BTreeMap<quil_hypergraph::ProverLeaf, usize>,
+) -> String {
+    use quil_hypergraph::ProverLeaf;
+    let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
+    for (leaf, count) in leaves {
+        let kind = match leaf {
+            ProverLeaf::Record(hash) => {
+                quil_execution::global_schema::class_for_type_hash(hash).unwrap_or("other")
+            }
+            ProverLeaf::Untyped => "other",
+            ProverLeaf::Removal => "removal",
+            ProverLeaf::Hyperedge => "hyperedge",
+        };
+        *kinds.entry(kind).or_default() += count;
+    }
+    let mut kinds: Vec<_> = kinds.into_iter().collect();
+    kinds.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    let kinds: Vec<_> = kinds
+        .iter()
+        .map(|(kind, count)| format!("{kind} {count}"))
+        .collect();
+    kinds.join(", ")
 }
 
 /// Writers [`log_rows_emptied_by`] logged, and when.
@@ -4277,6 +4317,63 @@ mod tests {
         tracing::subscriber::with_default(subscriber, act);
         let text = lines.0.lock().unwrap().clone();
         String::from_utf8(text).unwrap()
+    }
+
+    /// The commit-parts line names every part of the prover shard's time,
+    /// which add up to it, and its changed leaves by kind, most first.
+    #[test]
+    fn the_commit_line_names_the_prover_shards_parts_and_leaves() {
+        use quil_execution::global_schema::{TYPE_HASH_ALLOCATION, TYPE_HASH_PROVER};
+        use quil_hypergraph::ProverLeaf;
+        let ms = std::time::Duration::from_millis;
+        let parts = quil_hypergraph::CommitTiming {
+            commits: 1,
+            prover_shard: ms(100),
+            prover_deltas: 19,
+            prover_parts: quil_hypergraph::ProverShardTiming {
+                root_reads: ms(1),
+                tree: quil_forest::TreeCommitTiming {
+                    insert: ms(50),
+                    node_read: ms(30),
+                    node_reads: 1_200,
+                    size_sums: ms(10),
+                    size_sum_reads: 90,
+                    size_sum_fallbacks: 4,
+                    value_seeks: 7,
+                    node_puts: ms(20),
+                },
+                vertex_saves: ms(5),
+                leaves: std::collections::BTreeMap::from([
+                    (ProverLeaf::Record(TYPE_HASH_PROVER), 2),
+                    (ProverLeaf::Record(TYPE_HASH_ALLOCATION), 9),
+                    (ProverLeaf::Record([3; 32]), 3),
+                    (ProverLeaf::Untyped, 4),
+                    (ProverLeaf::Removal, 1),
+                ]),
+            },
+            ..Default::default()
+        };
+        let log = logged(|| log_commit_parts(5, &parts));
+        for field in [
+            "prover_shard_ms=100 ",
+            "prover_leaves=\"allocation:ProverAllocation 9, other 7, prover:Prover 2, removal 1\"",
+            "root_read_ms=1 ",
+            "tree_insert_ms=50 ",
+            "tree_read_ms=30 ",
+            "tree_reads=1200 ",
+            "size_sums_ms=10 ",
+            "size_sum_reads=90 ",
+            "size_sum_fallbacks=4 ",
+            "value_seeks=7 ",
+            "node_puts_ms=20 ",
+            "vertex_save_ms=5 ",
+            "prover_unnamed_ms=14 ",
+        ] {
+            assert!(
+                log.contains(field),
+                "commit_line_field: no {field} in {log}"
+            );
+        }
     }
 
     /// Simulated time: a sleep only moves the clock on.

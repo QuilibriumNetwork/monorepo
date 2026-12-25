@@ -3537,11 +3537,13 @@ impl ArchiveAppShardIngest {
                 frame.header.as_ref().map_or(0, |h| h.global_frame_number),
             )?;
             self.set_materialized_height(address, next);
+            let linking = Instant::now();
             if let Some(header) = frame.header.as_ref() {
                 self.check_frame_below(address, header);
             }
             self.links
                 .cursor_known(address, frame.header.as_ref().and_then(frame_identity));
+            let link_check = linking.elapsed();
             #[cfg(test)]
             self.materialized_frames
                 .push((next, frame.header.as_ref().and_then(frame_identity)));
@@ -3591,7 +3593,7 @@ impl ArchiveAppShardIngest {
                 "archive materialized shard frame"
             );
             let took = started.elapsed();
-            record_materialize_steps(requests, took, &materialized.steps);
+            record_materialize_steps(requests, took, link_check, &materialized.steps);
             if took >= self.slow_materialization {
                 let steps = &materialized.steps;
                 // `global_frame` 0: materialized as gossip arrived, not
@@ -6084,6 +6086,28 @@ pub struct MaterializeStepSum {
     pub process: Duration,
     /// The commit step: placed-coin fold, accumulator report, CRDT commit.
     pub commit: Duration,
+    pub fold: Duration,
+    /// The accumulator report, and the state reads it made.
+    pub report: Duration,
+    pub report_reads: u64,
+    /// Whether the frame below is the parent the frame names, and the
+    /// cursor's identity.
+    pub link_check: Duration,
+}
+
+impl MaterializeStepSum {
+    /// The materializations' time that no step, nor their CRDT commits'
+    /// `crdt` within the commit step, names.
+    pub fn unnamed(&self, crdt: Duration) -> Duration {
+        let named = self.preverify
+            + self.pricing
+            + self.process
+            + self.fold
+            + self.report
+            + crdt
+            + self.link_check;
+        self.total.saturating_sub(named)
+    }
 }
 
 thread_local! {
@@ -6094,6 +6118,7 @@ thread_local! {
 fn record_materialize_steps(
     requests: usize,
     took: Duration,
+    link_check: Duration,
     steps: &crate::app_engine::MaterializeSteps,
 ) {
     MATERIALIZE_STEPS.with(|sum| {
@@ -6105,6 +6130,10 @@ fn record_materialize_steps(
         sum.pricing += steps.pricing;
         sum.process += steps.process;
         sum.commit += steps.commit;
+        sum.fold += steps.fold;
+        sum.report += steps.report;
+        sum.report_reads += steps.report_reads;
+        sum.link_check += link_check;
     });
 }
 
@@ -6796,6 +6825,42 @@ pub(crate) mod tests {
             frames.push(frame);
         }
         frames
+    }
+
+    /// The step sum of materialized frames names the commit step's parts and
+    /// the link check, and what no step names.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn materialized_frames_name_the_time_of_their_steps() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (mut ingest, _) = fixture();
+        for frame in chain(&filter, 3) {
+            ingest.admit(&filter, frame, true);
+        }
+        let _ = take_materialize_steps();
+        let _ = quil_hypergraph::take_commit_timing();
+        ingest.retry_pending();
+        assert_eq!(ingest.materialized_height(&filter).unwrap(), 3);
+        let steps = take_materialize_steps();
+        let crdt = quil_hypergraph::take_commit_timing().total();
+        assert_eq!((steps.frames, steps.empty), (3, 3));
+        for (step, took) in [
+            ("fold", steps.fold),
+            ("report", steps.report),
+            ("link_check", steps.link_check),
+        ] {
+            assert!(took > Duration::ZERO, "step_timed: {step} took no time");
+        }
+        assert!(
+            steps.fold + steps.report + crdt <= steps.commit,
+            "the commit step holds its parts: {steps:?}"
+        );
+        let named = steps.preverify + steps.pricing + steps.process;
+        let named = named + steps.fold + steps.report + crdt + steps.link_check;
+        assert_eq!(
+            named + steps.unnamed(crdt),
+            steps.total,
+            "steps_sum_to_the_total: {steps:?}"
+        );
     }
 
     /// A frame the committee notarized and a certified descendant finalized

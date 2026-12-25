@@ -6,6 +6,7 @@
 //! processing, then commits them atomically to the CRDT when the
 //! frame is finalized.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use num_bigint::BigInt;
@@ -131,6 +132,9 @@ enum ExecutionChange {
 pub struct HypergraphState {
     crdt: Arc<HypergraphCrdt>,
     changeset: Mutex<Vec<ExecutionChange>>,
+    /// Reads of [`Self::get`] and [`Self::get_record`] the changeset did not
+    /// answer.
+    crdt_reads: AtomicU64,
 }
 
 impl HypergraphState {
@@ -138,7 +142,13 @@ impl HypergraphState {
         Self {
             crdt,
             changeset: Mutex::new(Vec::new()),
+            crdt_reads: AtomicU64::new(0),
         }
+    }
+
+    /// How many reads this state passed on to the CRDT.
+    pub(crate) fn crdt_reads(&self) -> u64 {
+        self.crdt_reads.load(Ordering::Relaxed)
     }
 
     /// Borrow the underlying CRDT. Needed by executors that have to run
@@ -197,6 +207,7 @@ impl HypergraphState {
 
         // Fall back to CRDT lookup — returns actual vertex/hyperedge data bytes.
         let _step = crate::step_timing::section("state get: crdt");
+        self.crdt_reads.fetch_add(1, Ordering::Relaxed);
         let va_disc = vertex_adds_discriminator()?;
         let ha_disc = hyperedge_adds_discriminator()?;
 
@@ -575,6 +586,7 @@ impl HypergraphState {
                 }
             }
         }
+        self.crdt_reads.fetch_add(1, Ordering::Relaxed);
         self.crdt.read_execution_record(key)
     }
 

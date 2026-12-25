@@ -69,6 +69,30 @@ pub fn serialize_go_tree(root: Option<&VectorCommitmentNode>) -> Result<Vec<u8>>
     Ok(out)
 }
 
+/// The type hash of a serialized vertex tree: the 32-byte value of its
+/// `[0xFF; 32]` leaf, `None` where it has none. No key sorts after that
+/// one, so a scan from the end finds the leaf without a walk of the tree.
+pub fn go_tree_type_hash(data: &[u8]) -> Option<&[u8; 32]> {
+    // The leaf up to its value: tag, key length, key, value length.
+    let mut leaf = [0xFF; 1 + 8 + 32 + 8];
+    leaf[0] = TYPE_LEAF;
+    leaf[1..9].copy_from_slice(&32u64.to_be_bytes());
+    leaf[41..].copy_from_slice(&32u64.to_be_bytes());
+    let mut at = data.len().checked_sub(1)?;
+    loop {
+        if data[at] == 0xFF {
+            // The byte before this run of 0xFF ends the key's length.
+            at = data[..at].iter().rposition(|byte| *byte != 0xFF)?;
+            let start = at.checked_sub(8)?;
+            if data[start..].starts_with(&leaf) {
+                return data[start + leaf.len()..].first_chunk();
+            }
+        }
+        // A key's run is 32 bytes, so no step passes one.
+        at = at.checked_sub(32)?;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Reader
 // ---------------------------------------------------------------------------
@@ -355,6 +379,46 @@ mod tests {
                 assert!(b.children[63].is_some());
             }
             _ => panic!("expected branch"),
+        }
+    }
+
+    #[test]
+    fn a_type_hash_is_found_from_the_trees_end() {
+        let leaf = |key: u8, value: Vec<u8>, tail: usize| {
+            Some(Box::new(VectorCommitmentNode::Leaf(LeafNode {
+                key: vec![key; 32],
+                value,
+                hash_target: vec![],
+                commitment: vec![0xAA; tail],
+                size: BigInt::from(300u64),
+            })))
+        };
+        let tree = |last, tail| {
+            let mut inner = BranchNode::new(vec![5, 6]);
+            // A value of 0xFF bytes is no key.
+            inner.children[9] = leaf(9, vec![0xFF; 32], tail);
+            inner.commitment = vec![0xFF; 40];
+            let mut root = BranchNode::new(vec![]);
+            root.children[0] = Some(Box::new(VectorCommitmentNode::Branch(inner)));
+            root.children[63] = last;
+            root.commitment = vec![0xCC; 74];
+            serialize_go_tree(Some(&VectorCommitmentNode::Branch(root))).unwrap()
+        };
+        // Wherever the scan's steps fall in the key.
+        for tail in 0..80 {
+            let typed = tree(leaf(0xFF, vec![7; 32], tail), tail);
+            let found = go_tree_type_hash(&typed);
+            assert_eq!(found, Some(&[7; 32]), "type_hash_found: {tail}");
+            let untyped = tree(None, tail);
+            assert_eq!(go_tree_type_hash(&untyped), None, "no_type_hash: {tail}");
+        }
+        let short = tree(leaf(0xFF, vec![7; 31], 64), 64);
+        assert_eq!(go_tree_type_hash(&short), None, "not a hash");
+        let typed = serialize_go_tree(leaf(0xFF, vec![7; 32], 64).as_deref()).unwrap();
+        assert_eq!(go_tree_type_hash(&typed), Some(&[7; 32]));
+        for cut in 0..1 + 8 + 32 + 8 + 32 {
+            assert_eq!(go_tree_type_hash(&typed[..cut]), None, "cut at {cut}");
+            assert_eq!(go_tree_type_hash(&[0xFF; 81][..cut]), None);
         }
     }
 

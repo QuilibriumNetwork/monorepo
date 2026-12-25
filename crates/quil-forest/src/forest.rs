@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::Result;
 use jmt::storage::{
@@ -18,6 +19,7 @@ use jmt::storage::{
 use jmt::{KeyHash, OwnedValue, Sha256Jmt, Version};
 use sha2::{Digest, Sha256};
 
+use crate::commit_timing::{TimedReader, TreeCommitTiming};
 use crate::overlay::KvStore;
 use crate::store::SizeIndex;
 use crate::{commit_pruning, ForestStore, MemTreeStore, RocksTreeStore, TreeId};
@@ -554,6 +556,9 @@ pub struct Forest {
     backend: Backend,
 }
 
+/// A tree commit's root, and the raw `(key, value)` puts that persist it.
+pub type StagedCommit = ([u8; 32], Vec<(Vec<u8>, Vec<u8>)>);
+
 impl Forest {
     /// A standalone forest DB (no namespace) — e.g. the converter's fresh
     /// destination DB.
@@ -956,6 +961,34 @@ impl Forest {
             TreeStore::Rocks(s) => Ok((root.0, s.update_puts(&batch)?)),
             TreeStore::Mem(_) => {
                 store.apply_update(&batch)?;
+                Ok((root.0, Vec::new()))
+            }
+        }
+    }
+
+    /// [`commit_shard_phase_raw_staged`](Self::commit_shard_phase_raw_staged),
+    /// adding its parts to `timing`.
+    pub fn commit_shard_phase_raw_timed(
+        &self,
+        shard_id: &[u8],
+        phase: Phase,
+        version: u64,
+        leaves: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
+        timing: &mut TreeCommitTiming,
+    ) -> Result<StagedCommit> {
+        let store = self.store(&TreeId::shard_phase(shard_id, phase));
+        let reader = TimedReader::new(&store);
+        let inserting = Instant::now();
+        let (root, batch) = crate::commit_update_raw(&reader, version, leaves)?;
+        timing.insert += inserting.elapsed();
+        timing.node_read += reader.time.get();
+        timing.node_reads += reader.reads.get();
+        match &store {
+            TreeStore::Rocks(s) => Ok((root.0, s.update_puts_timed(&batch, timing)?)),
+            TreeStore::Mem(_) => {
+                let applying = Instant::now();
+                store.apply_update(&batch)?;
+                timing.node_puts += applying.elapsed();
                 Ok((root.0, Vec::new()))
             }
         }
@@ -1953,6 +1986,83 @@ mod tests {
                 .unwrap(),
             [0; 32]
         );
+    }
+
+    /// A timed commit writes what the staged one does, and counts the reads
+    /// and time of its parts.
+    #[test]
+    fn a_timed_commit_writes_the_same_and_counts_its_reads() {
+        let (app, phase) = ([7; 32], Phase::VertexAdds);
+        let key = |first: u8, last: u8| {
+            let mut key = vec![0; 32];
+            (key[0], key[31]) = (first, last);
+            key
+        };
+        let open = |dir: &tempfile::TempDir| {
+            let db = crate::CoordinatedDb::new(rocksdb::DB::open_default(dir.path()).unwrap());
+            let forest = Forest::with_namespace(db.clone(), b"timed-commit-test/");
+            let leaves = vec![(key(0, 1), vec![1]), (key(0x80, 1), vec![2])];
+            forest
+                .commit_shard_phase_raw(&app, phase, 0, leaves)
+                .unwrap();
+            (db, forest)
+        };
+        // Splits the first leaf's place, moving that leaf without its value.
+        let change = || vec![(key(0, 2), vec![3])];
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (_, staged) = open(&dirs[0]);
+        let expected = staged
+            .commit_shard_phase_raw_staged(&app, phase, 1, change())
+            .unwrap();
+        let (db, timed) = open(&dirs[1]);
+        let mut parts = TreeCommitTiming::default();
+        let written = timed
+            .commit_shard_phase_raw_timed(&app, phase, 1, change(), &mut parts)
+            .unwrap();
+        assert_eq!(written, expected, "timed_commit_same");
+        assert!(
+            parts.node_reads > 0 && parts.node_read > std::time::Duration::ZERO,
+            "node_reads_counted: {parts:?}"
+        );
+        assert!(
+            parts.node_read <= parts.insert,
+            "the reads are inside the insert: {parts:?}"
+        );
+        assert_eq!(
+            (
+                parts.value_seeks,
+                parts.size_sum_reads,
+                parts.size_sum_fallbacks
+            ),
+            (1, 1, 0),
+            "size_reads_counted: the moved leaf's value and the untouched leaf's sum"
+        );
+        assert_eq!(
+            parts.total(),
+            parts.insert + parts.size_sums + parts.node_puts
+        );
+        assert!(parts.size_sums > std::time::Duration::ZERO);
+        assert!(parts.node_puts > std::time::Duration::ZERO);
+
+        // A tree without its stored sums walks for them.
+        let mut sizes = b"timed-commit-test/".to_vec();
+        sizes.extend_from_slice(&TreeId::shard_phase(&app, phase).prefix());
+        sizes.push(b'z');
+        let rows: Vec<_> = db
+            .prefix_iterator(&sizes)
+            .map(|row| row.unwrap().0)
+            .take_while(|key| key.starts_with(&sizes))
+            .collect();
+        assert!(!rows.is_empty(), "premise: the first commit stored sums");
+        for row in rows {
+            db.delete(row).unwrap();
+        }
+        let mut parts = TreeCommitTiming::default();
+        let written = timed
+            .commit_shard_phase_raw_timed(&app, phase, 1, change(), &mut parts)
+            .unwrap();
+        assert_eq!(written, expected, "the walked sums are the stored ones");
+        assert_eq!(parts.size_sum_fallbacks, 1, "fallbacks_counted: {parts:?}");
     }
 
     /// A proof whose sibling the store lost (the width-1 sibling of the

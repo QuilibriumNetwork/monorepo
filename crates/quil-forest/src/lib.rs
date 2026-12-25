@@ -34,6 +34,7 @@ use sha2::Sha256;
 
 #[cfg(any(test, feature = "test-utils"))]
 mod commit_gate;
+mod commit_timing;
 mod database;
 mod forest;
 mod membership_proof;
@@ -52,6 +53,7 @@ mod view_life;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use commit_gate::CommitGate;
+pub use commit_timing::TreeCommitTiming;
 pub use forest::tree_generation;
 pub use forest::{
     node_size_sum, rollup_phase_roots, subtree_leaf_count, subtree_size, Forest, HeadPoint, Phase,

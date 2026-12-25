@@ -41,6 +41,17 @@ pub struct ExecutionForkContext {
     pub prover_registry: Arc<dyn quil_types::consensus::ProverRegistry>,
 }
 
+/// What [`ExecutionEngineManager::commit_frame_with_app_history`] committed.
+pub struct AppHistoryCommit {
+    /// The frame's encoded accumulator report.
+    pub report: Vec<u8>,
+    /// Folding the coins the frame placed.
+    pub fold: std::time::Duration,
+    /// Making the report, and the state reads it made.
+    pub report_took: std::time::Duration,
+    pub report_reads: u64,
+}
+
 /// Manages multiple execution engines and routes messages to the
 /// appropriate engine based on domain address.
 pub struct ExecutionEngineManager {
@@ -2356,16 +2367,20 @@ impl ExecutionEngineManager {
         settlements: &[crate::token_intrinsic::settlement_record::SettlementEntry],
         spends: &[Vec<u8>],
         anchor: u64,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<AppHistoryCommit> {
         use crate::token_intrinsic::{accumulator_header, settlement_record, spend_relay};
         use quil_store::encoding;
 
         let settlements = settlement_record::encode_entries(settlements)?;
         let spends = spend_relay::encode_frame_entries(spends)?;
+        let started = std::time::Instant::now();
         self.fold_placed_coins(frame_number, filter)?;
+        let fold = started.elapsed();
         // HypergraphState includes this frame's staged blobs. Computing after
         // commit would leave a cursor with no report if construction failed.
-        let report = self.shard_accumulator_report(filter, anchor)?;
+        let started = std::time::Instant::now();
+        let (report, report_reads) = self.accumulator_report(filter, anchor)?;
+        let report_took = started.elapsed();
         let digest = accumulator_header::report_digest(&report);
         let mut records = vec![
             (
@@ -2398,7 +2413,12 @@ impl ExecutionEngineManager {
                 .commit_with_frame_cursor_and_records(frame_number, &cursor, &records);
         crate::metrics::observe_execution_duration("crdt", "commit", start.elapsed().as_secs_f64());
         result?;
-        Ok(report)
+        Ok(AppHistoryCommit {
+            report,
+            fold,
+            report_took,
+            report_reads,
+        })
     }
 
     /// Fold the coins this application frame's deliveries placed into their
@@ -2849,10 +2869,16 @@ impl ExecutionEngineManager {
     /// `anchor`: the GLOBAL frame the reported frame cites; from the orphan
     /// re-placement frame the report also attests held blocks.
     pub fn shard_accumulator_report(&self, filter: &[u8], anchor: u64) -> Result<Vec<u8>> {
+        self.accumulator_report(filter, anchor)
+            .map(|(report, _)| report)
+    }
+
+    /// [`Self::shard_accumulator_report`] and the state reads it made.
+    fn accumulator_report(&self, filter: &[u8], anchor: u64) -> Result<(Vec<u8>, u64)> {
         #[cfg(not(feature = "confidential-tokens"))]
         {
             let _ = (filter, anchor);
-            Ok(Vec::new())
+            Ok((Vec::new(), 0))
         }
         #[cfg(feature = "confidential-tokens")]
         {
@@ -2878,16 +2904,17 @@ impl ExecutionEngineManager {
             }
             let attest =
                 anchor >= crate::token_intrinsic::global_commit::orphan_replacement_frame();
-            match crate::token_intrinsic::shard_accumulator::shard_report(
+            let report = match crate::token_intrinsic::shard_accumulator::shard_report(
                 &state,
                 &network,
                 &application,
                 &shard,
                 attest,
             )? {
-                Some(report) => report.encode(),
-                None => Ok(Vec::new()),
-            }
+                Some(report) => report.encode()?,
+                None => Vec::new(),
+            };
+            Ok((report, state.crdt_reads()))
         }
     }
 
@@ -4458,11 +4485,13 @@ mod tests {
                 .unwrap()
                 .is_none());
             store.fail_commit_for_test(false);
-            assert_eq!(
-                manager
-                    .commit_frame_with_app_history(1, &application, 123, &settlements, &spends, 0)
-                    .unwrap(),
-                expected_report
+            let committed = manager
+                .commit_frame_with_app_history(1, &application, 123, &settlements, &spends, 0)
+                .unwrap();
+            assert_eq!(committed.report, expected_report);
+            assert!(
+                committed.report_reads > 0,
+                "report_reads_counted: the report read the summary and its blocks"
             );
             assert_eq!(
                 manager.shard_accumulator_report(&application, 0).unwrap(),
@@ -4656,7 +4685,8 @@ mod tests {
         assert_eq!(
             recovered
                 .commit_frame_with_app_history(76, &filter, 0, &[], &[], 0)
-                .unwrap(),
+                .unwrap()
+                .report,
             expected,
             "the first replay after sync must record the inherited coins"
         );
