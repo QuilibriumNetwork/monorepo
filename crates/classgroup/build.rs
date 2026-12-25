@@ -25,15 +25,13 @@ fn main() {
     // FLINT references GMP-internal `__gmpn_*` symbols that aren't
     // part of GMP's public ABI, so linking the same source-built
     // static GMP that FLINT was built against avoids runtime
-    // `undefined symbol: __gmpn_modexact_1_odd`. `mpfr` stays
-    // DYNAMIC on Linux: every working Linux build prior to the
-    // macOS-self-contained-binary work was `static=flint`,
-    // `mpfr` (dynamic), `static=gmp`. Forcing `static=mpfr` here
-    // pulled GMP's public exports in twice (once through
-    // `libmpfr.a`'s internal copy, once through the explicit
-    // `static=gmp`) and produced `__gmpz_export redeclared` link
-    // failures on Linux. (The macOS path is fine with all three
-    // static because Homebrew's `libmpfr.a` doesn't repackage GMP.)
+    // `undefined symbol: __gmpn_modexact_1_odd`. MPFR is static where
+    // `libmpfr.a` is installed (Debian and Ubuntu ship it in
+    // `libmpfr-dev`), so the binary runs on hosts without the MPFR
+    // package. That archive holds no GMP objects, only references that
+    // `static=gmp` resolves. Where only the shared library exists the
+    // link falls back to it, and the binary needs `libmpfr.so.6` at
+    // runtime.
     //
     // macOS: GMP and MPFR are unconditionally static (Homebrew ships
     // `.a` for both). FLINT is conditionally static — Homebrew's
@@ -94,8 +92,10 @@ fn main() {
         println!("cargo:rustc-link-lib=static=mpfr");
         println!("cargo:rustc-link-lib=static=gmp");
     } else if target == "aarch64-unknown-linux-gnu" {
-        println!("cargo:rustc-link-search=native=/usr/local/lib");
-        println!("cargo:rustc-link-search=native=/usr/lib/aarch64-linux-gnu/");
+        let lib_dirs = ["/usr/local/lib", "/usr/lib/aarch64-linux-gnu/"];
+        for dir in lib_dirs {
+            println!("cargo:rustc-link-search=native={dir}");
+        }
         cc::Build::new()
             .cpp(true)
             .std("c++11")
@@ -104,16 +104,17 @@ fn main() {
             .flag("-lmpfr")
             .compile("vdf");
         println!("cargo:rustc-link-lib=static=flint");
-        println!("cargo:rustc-link-lib=mpfr");
+        link_mpfr_linux(&lib_dirs);
         println!("cargo:rustc-link-lib=static=gmp");
     } else if target == "x86_64-unknown-linux-gnu" {
         // Ubuntu/Debian put apt's libgmp.a under the multiarch dir
         // (/usr/lib/x86_64-linux-gnu/), not directly in /usr/lib. Without
         // this search path rustc fails with "could not find native static
         // library `gmp`". Mirrors the aarch64 branch above.
-        println!("cargo:rustc-link-search=native=/usr/local/lib");
-        println!("cargo:rustc-link-search=native=/usr/lib/x86_64-linux-gnu/");
-        println!("cargo:rustc-link-search=native=/usr/lib/");
+        let lib_dirs = ["/usr/local/lib", "/usr/lib/x86_64-linux-gnu/", "/usr/lib/"];
+        for dir in lib_dirs {
+            println!("cargo:rustc-link-search=native={dir}");
+        }
         cc::Build::new()
             .cpp(true)
             .std("c++11")
@@ -122,10 +123,30 @@ fn main() {
             .flag("-lmpfr")
             .compile("vdf");
         println!("cargo:rustc-link-lib=static=flint");
-        println!("cargo:rustc-link-lib=mpfr");
+        link_mpfr_linux(&lib_dirs);
         println!("cargo:rustc-link-lib=static=gmp");
     } else {
         panic!("unsupported target {target}", target = target);
+    }
+}
+
+/// Link MPFR statically when one of `lib_dirs`, the search directories
+/// given to rustc, holds `libmpfr.a`; else dynamically, with a warning.
+fn link_mpfr_linux(lib_dirs: &[&str]) {
+    let archive = lib_dirs
+        .iter()
+        .map(|dir| Path::new(dir).join("libmpfr.a"))
+        .find(|path| path.exists());
+    if let Some(archive) = archive {
+        println!("cargo:rerun-if-changed={}", archive.display());
+        println!("cargo:rustc-link-lib=static=mpfr");
+    } else {
+        println!(
+            "cargo:warning=no libmpfr.a in {}: linking MPFR dynamically, so \
+             the binary needs libmpfr.so.6 at runtime",
+            lib_dirs.join(", ")
+        );
+        println!("cargo:rustc-link-lib=mpfr");
     }
 }
 

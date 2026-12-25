@@ -242,8 +242,6 @@ FROM ubuntu:24.04 AS final
 
 RUN apt-get update && apt-get install -y \
     ca-certificates \
-    libgmp10 \
-    libmpfr6 \
     && rm -rf /var/lib/apt/lists/*
 
 # Source builds aren't signed, so signature check is off for node and qclient.
