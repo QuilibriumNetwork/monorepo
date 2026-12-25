@@ -366,7 +366,11 @@ fn captured_materializer_matches_durable_execution_without_publication() {
     let key = quil_crypto::FalconSigner::generate().public_key().to_vec();
     let mut primary = Fixture::new(Some(&key));
     let expected = Fixture::new(Some(&key));
-    primary.source.flag_prover_root_mismatch(vec![77; 32]);
+    let target = ForkTarget {
+        root: vec![77; 32],
+        frame: 0,
+    };
+    primary.source.flag_prover_root_mismatch(target.clone());
     primary
         .source
         .set_coverage_halt_durations(std::collections::HashMap::from([(vec![6; 32], 41)]));
@@ -419,7 +423,7 @@ fn captured_materializer_matches_durable_execution_without_publication() {
     assert_eq!(primary.notifications.load(Ordering::SeqCst), notifications);
     assert!(primary.catchup.try_recv().is_err());
     assert!(primary.source.prover_root_mismatch_detected());
-    assert_eq!(primary.source.fork_target_root(), Some(vec![77; 32]));
+    assert_eq!(primary.source.fork_target(), Some(target));
     assert!(primary
         .source
         .execution_manager

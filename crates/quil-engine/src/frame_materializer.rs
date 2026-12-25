@@ -310,6 +310,25 @@ fn note_unpackable_header(frame_number: u64, prover: &[u8], error: &QuilError) {
     }
 }
 
+/// A prover state a refused GLOBAL proposal declared: the root, and the frame
+/// whose state it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForkTarget {
+    pub root: Vec<u8>,
+    pub frame: u64,
+}
+
+impl ForkTarget {
+    /// The state `header` declares: a GLOBAL header commits the state before
+    /// its own frame, that of the frame below.
+    pub fn declared_by(header: &quil_types::proto::global::GlobalFrameHeader) -> Self {
+        Self {
+            root: header.prover_tree_commitment.clone(),
+            frame: header.frame_number.saturating_sub(1),
+        }
+    }
+}
+
 /// Frame materializer state. Tracks which frames have been materialized
 /// to ensure idempotency, and manages prover root synchronization.
 pub struct FrameMaterializer {
@@ -375,12 +394,12 @@ pub struct FrameMaterializer {
     prover_root_mismatch: AtomicBool,
     /// Frame number at which prover root was last verified.
     prover_root_verified_frame: AtomicU64,
-    /// The DECLARED prover root from the most recent vote-time FORK nullify — the lineage
+    /// The DECLARED prover state from the most recent vote-time FORK nullify — the lineage
     /// the proposers agree on. The archive reconcile pins its sync to THIS, not to
     /// this node's own finalized-header root: a forked OUTLIER's finalized root is
     /// a lineage no peer holds ("no reachable peer holds the finalized prover
     /// root"), so it must instead converge to the proposers' root.
-    fork_target_root: std::sync::RwLock<Option<Vec<u8>>>,
+    fork_target: std::sync::RwLock<Option<ForkTarget>>,
     /// Whether a prover sync is currently in progress.
     prover_sync_in_progress: AtomicBool,
 
@@ -706,7 +725,7 @@ impl FrameMaterializer {
             prover_status: std::sync::Mutex::new(()),
             prover_root_mismatch: AtomicBool::new(false),
             prover_root_verified_frame: AtomicU64::new(0),
-            fork_target_root: std::sync::RwLock::new(None),
+            fork_target: std::sync::RwLock::new(None),
             prover_sync_in_progress: AtomicBool::new(false),
             _prover_address: prover_address,
             archive_mode,
@@ -2481,22 +2500,23 @@ impl FrameMaterializer {
     /// the archive reconcile loop (which gates on `prover_root_mismatch_detected`)
     /// would sit idle forever, never healing the fork. This routes the vote-time
     /// fork detection to the same flag so the reconcile fires DURING the halt.
-    pub fn flag_prover_root_mismatch(&self, declared_target_root: Vec<u8>) {
+    pub fn flag_prover_root_mismatch(&self, declared: ForkTarget) {
         let _status = self.prover_status.lock().unwrap();
         self.prover_root_synced.store(false, Ordering::Relaxed);
         self.prover_root_mismatch.store(true, Ordering::Relaxed);
         self.prover_root_verified_frame.store(0, Ordering::Relaxed);
         // The proposers' root — the lineage the reconcile should converge onto.
-        if !declared_target_root.is_empty() {
-            *self.fork_target_root.write().unwrap() = Some(declared_target_root);
+        if !declared.root.is_empty() {
+            *self.fork_target.write().unwrap() = Some(declared);
         }
     }
 
-    /// The DECLARED root the archive reconcile should converge to (set by the
+    /// The DECLARED state the archive reconcile should converge to (set by the
     /// vote-time FORK nullify via [`Self::flag_prover_root_mismatch`]). `None` until a fork
-    /// is detected.
-    pub fn fork_target_root(&self) -> Option<Vec<u8>> {
-        self.fork_target_root.read().unwrap().clone()
+    /// is detected. Only an atomic publication clears it, so it can be older
+    /// than the stored frames.
+    pub fn fork_target(&self) -> Option<ForkTarget> {
+        self.fork_target.read().unwrap().clone()
     }
 
     /// Whether a prover-root mismatch has been positively detected and not yet

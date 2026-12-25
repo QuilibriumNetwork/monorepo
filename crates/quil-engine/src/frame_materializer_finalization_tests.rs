@@ -112,7 +112,10 @@ fn finalized_deployment_adopts_live_state_and_supports_the_next_frame_and_replay
     let current = rig.source.current_frame.as_ref().unwrap().clone();
     let registry = rig.source.eviction_registry.as_ref().unwrap().clone();
     let fee_manager = rig.source.execution_manager.clone();
-    rig.source.flag_prover_root_mismatch(vec![77; 32]);
+    rig.source.flag_prover_root_mismatch(ForkTarget {
+        root: vec![77; 32],
+        frame: 0,
+    });
     let result = rig
         .executor
         .finalize_frame(&input, &rig.verifier)
@@ -145,7 +148,7 @@ fn finalized_deployment_adopts_live_state_and_supports_the_next_frame_and_replay
     );
     assert!(fee_manager.global_venue_fee_snapshot(1).unwrap().is_some());
     assert!(!rig.source.prover_root_mismatch_detected());
-    assert_eq!(rig.source.fork_target_root(), None);
+    assert_eq!(rig.source.fork_target(), None);
     let addresses = |registry: &dyn ProverRegistry| {
         registry
             .get_active_provers(&[], 1)

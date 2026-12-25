@@ -34,6 +34,7 @@ use quil_types::store::{ClockStore, Transaction};
 use crate::consensus_types::GlobalState;
 use crate::consensus_wire::{decode_global_frame, encode_global_frame};
 use crate::cw_app_seams::timed_write;
+use crate::frame_materializer::ForkTarget;
 use crate::frame_validator::GlobalFrameVerifier;
 
 /// No-op transaction for the non-batched clock-store writes on the consensus
@@ -149,7 +150,7 @@ pub struct GlobalSeamProposer {
     /// — still sets the mismatch flag the archive prover-tree reconcile gates on.
     /// Without it, the vote-time check halts on the fork but the reconcile never
     /// hears about it → permanent stall. `None` in tests / non-archive nodes.
-    on_prover_fork: Option<Arc<dyn Fn(Vec<u8>) + Send + Sync>>,
+    on_prover_fork: Option<Arc<dyn Fn(ForkTarget) + Send + Sync>>,
     /// Proposals declaring a parent state other than this node's own
     /// execution of it ([`Self::note_own_parent_state`]).
     own_state_differs: Mutex<crate::bounded_warn::WarnLimiter<()>>,
@@ -294,7 +295,7 @@ impl GlobalSeamProposer {
         verifier: Arc<GlobalFrameVerifier>,
         filter: Vec<u8>,
         clock_store: Arc<dyn ClockStore>,
-        on_prover_fork: Option<Arc<dyn Fn(Vec<u8>) + Send + Sync>>,
+        on_prover_fork: Option<Arc<dyn Fn(ForkTarget) + Send + Sync>>,
     ) -> Self {
         Self {
             leader_provider,
@@ -1346,7 +1347,7 @@ impl GlobalProposer for GlobalSeamProposer {
                         "cw verify: unreceipted local prover tree differs from the proposal's parent — reconciling toward it");
                 }
                 if let Some(cb) = self.on_prover_fork.as_ref() {
-                    cb(declared);
+                    cb(ForkTarget::declared_by(header));
                 }
             }
             return Ok(false);
@@ -1645,11 +1646,11 @@ impl GlobalProposer for GlobalSeamProposer {
                             // self-healing (fork → flag → reconcile → converge →
                             // unhalt) instead of a permanent stall.
                             if let Some(cb) = self.on_prover_fork.as_ref() {
-                                // Pass the DECLARED root (the proposers' lineage) so
+                                // Pass the DECLARED state (the proposers' lineage) so
                                 // the archive reconcile targets it — a forked outlier
                                 // must converge to the proposers, not to its own
                                 // finalized root (which no peer holds).
-                                cb(header.prover_tree_commitment.clone());
+                                cb(ForkTarget::declared_by(header));
                             }
                             return false;
                         }
@@ -2337,7 +2338,7 @@ pub fn activate_global_consensus_cw(
     // Called from the vote seam's `verify` when it nullifies on a prover-tree
     // FORK — wired to the materializer's `flag_prover_root_mismatch` so the
     // archive reconcile fires during the halt. `None` disables (tests/regulars).
-    on_prover_fork: Option<Arc<dyn Fn(Vec<u8>) + Send + Sync>>,
+    on_prover_fork: Option<Arc<dyn Fn(ForkTarget) + Send + Sync>>,
     selected_execution: Arc<crate::frame_materializer::GlobalParentExecutor>,
     // Atomic finalization: the finalizer queues certified bodies for the
     // materializer worker instead of writing the canonical clock first.

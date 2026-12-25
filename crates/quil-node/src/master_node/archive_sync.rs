@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use quil_engine::frame_materializer::ForkTarget;
 use quil_types::thread_probe::{self as probe, Section as ProbeSection};
 use tracing::{debug, info, warn};
 
@@ -32,17 +33,32 @@ const SHARD_INFO: &str = "shard info refresh";
 #[derive(Clone)]
 struct RegistrySyncAnchor {
     root: Vec<u8>,
+    /// The frame whose state `root` is, as the latest stored header commits it.
     cursor: Option<u64>,
+    /// The frame whose state `root` is, on that header's word or, for a fork
+    /// target it does not cite, the proposal's.
+    synced: Option<u64>,
 }
 
 impl RegistrySyncAnchor {
-    fn capture(clock: &dyn quil_types::store::ClockStore, fork_target: Option<Vec<u8>>) -> Self {
+    fn capture(clock: &dyn quil_types::store::ClockStore, fork_target: Option<ForkTarget>) -> Self {
         let header = clock
             .get_latest_global_clock_frame()
             .ok()
             .and_then(|frame| frame.header);
-        let root = fork_target
-            .filter(|root| !root.is_empty())
+        // While no frame finalizes, only the proposals declare the state after
+        // the latest one. A header above the target's frame commits a state at
+        // least as new, so it is the authority and the target is stale.
+        let target = fork_target
+            .filter(|target| !target.root.is_empty())
+            .filter(|target| {
+                !header.as_ref().is_some_and(|header| {
+                    header.frame_number > target.frame && !header.prover_tree_commitment.is_empty()
+                })
+            });
+        let root = target
+            .as_ref()
+            .map(|target| target.root.clone())
             .or_else(|| {
                 header
                     .as_ref()
@@ -54,7 +70,12 @@ impl RegistrySyncAnchor {
         let cursor = header
             .filter(|header| !root.is_empty() && header.prover_tree_commitment == root)
             .map(|header| header.frame_number.saturating_sub(1));
-        Self { root, cursor }
+        let synced = cursor.or(target.map(|target| target.frame));
+        Self {
+            root,
+            cursor,
+            synced,
+        }
     }
 }
 
@@ -1053,19 +1074,32 @@ fn prover_tree_pull(
     }
 }
 
-/// The frame whose state a verified reconcile pinned to `anchor` synced. A
-/// header commits the state before its own frame, so that is the frame below
-/// the pinned header: the pinned frame itself, and any stored since, is still
-/// to execute. A fork target no header commits is the root a proposal over
-/// the latest frame declared for its parent, so that latest frame's state.
-fn synced_head(anchor: &RegistrySyncAnchor, clock: &quil_store::RocksClockStore) -> u64 {
-    anchor.cursor.unwrap_or_else(|| {
-        clock
-            .get_latest_global_frame()
-            .ok()
-            .and_then(|f| f.header.map(|h| h.frame_number))
-            .unwrap_or(0)
-    })
+/// Adopt the frame whose state a verified reconcile pinned to `anchor`
+/// synced. A header commits the state before its own frame, and a proposal
+/// declares its parent's, so every later frame, stored before the sync or
+/// during it, is still to execute. With no such frame known nothing is
+/// adopted, and the mismatch stays for a later cycle.
+fn adopt_synced_state(
+    m: &quil_engine::frame_materializer::FrameMaterializer,
+    anchor: &RegistrySyncAnchor,
+) {
+    if let Some(head) = anchor.synced {
+        return adopt_synced_head(m, head);
+    }
+    if let Some(attempts) =
+        quil_engine::bounded_warn::due("reconcile: the synced state names no frame", &[], &[])
+    {
+        warn!(
+            attempts,
+            cursor = m.last_materialized_frame(),
+            scope = "this node",
+            action = "none once a GLOBAL frame arrives; if this repeats, check \
+                      that this archive receives GLOBAL frames",
+            "reconcile: no stored GLOBAL header or proposal says which frame's \
+             state was synced; no frame is adopted, and the next cycle \
+             reconciles again",
+        );
+    }
 }
 
 /// Adopt `head`, the frame a verified prover-tree reconcile synced to
@@ -6734,11 +6768,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 on_prover_fork: frame_materializer
                                                     .clone()
                                                     .map(|fm| {
-                                                        std::sync::Arc::new(move |declared: Vec<u8>| {
+                                                        std::sync::Arc::new(move |declared: ForkTarget| {
                                                             fm.flag_prover_root_mismatch(declared)
                                                         })
                                                             as std::sync::Arc<
-                                                                dyn Fn(Vec<u8>) + Send + Sync,
+                                                                dyn Fn(ForkTarget) + Send + Sync,
                                                             >
                                                     }),
                                             };
@@ -6944,7 +6978,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 // mismatch, and its store must be restored instead.
                                 if let Some(m) = sync_mat.as_ref() {
                                     let cursor = m.last_materialized_frame();
-                                    let head = sync_cs.get_latest_frame_number().unwrap_or(0);
+                                    // The reconcile may adopt a fork target's frame.
+                                    let target = m.fork_target().map_or(0, |target| target.frame);
+                                    let head = sync_cs.get_latest_frame_number().unwrap_or(0).max(target);
                                     let (clock, shards) = (sync_cs.clone(), sync_shards_store.clone());
                                     let change = tokio::task::spawn_blocking(move || {
                                         grid_change_between(&clock, shards.as_ref(), cursor, head)
@@ -6989,7 +7025,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             let registry_sync = sync_pl.begin_registry_sync();
                             let anchor = RegistrySyncAnchor::capture(
                                 sync_cs.as_ref(),
-                                sync_mat.as_ref().and_then(|m| m.fork_target_root()),
+                                sync_mat.as_ref().and_then(|m| m.fork_target()),
                             );
                             // Running until this pass ends: sessions asking for a
                             // later frame are told the next pull starts after it.
@@ -6998,6 +7034,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 info!(registry_sync, frame = frame.saturating_add(1),
                                     root = hex::encode(&anchor.root),
                                     "prover registry reconcile pinned snapshot");
+                            } else if let Some(state_of) = anchor.synced {
+                                info!(registry_sync, state_of, root = hex::encode(&anchor.root),
+                                    "prover registry reconcile pinned to the parent state a proposal declared");
                             }
                             let expected_root = anchor.root.clone();
                             // From a random archive, recently failed ones
@@ -7192,7 +7231,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 // marker names, and nothing then recovers it. The
                                                 // mismatch stays, so the next cycle after the
                                                 // hold reconciles again.
-                                                adopt_synced_head(m, synced_head(&anchor, &sync_cs));
+                                                adopt_synced_state(m, &anchor);
                                             }
                                         }
 
@@ -8137,10 +8176,12 @@ mod validation_tests {
             RegistrySyncAnchor {
                 root: vec![],
                 cursor: Some(2159),
+                synced: Some(2159),
             },
             RegistrySyncAnchor {
                 root: vec![9; 32],
                 cursor: None,
+                synced: None,
             },
         ] {
             assert_eq!(
@@ -8226,6 +8267,7 @@ mod validation_tests {
         let anchor = RegistrySyncAnchor {
             root: vec![9; 32],
             cursor: Some(3),
+            synced: Some(3),
         };
         reconcile_workers_after_registry_sync(&allocator, &anchor, false).unwrap();
         assert_eq!(workers.range_workers().unwrap()[0].filter, session.filter);
@@ -8253,6 +8295,7 @@ mod validation_tests {
             &RegistrySyncAnchor {
                 root: vec![9; 32],
                 cursor: Some(4),
+                synced: Some(4),
             },
             false,
         )
@@ -8333,6 +8376,7 @@ mod validation_tests {
         RegistrySyncAnchor {
             root: vec![9; 32],
             cursor: Some(frame),
+            synced: Some(frame),
         }
     }
 
@@ -8512,10 +8556,12 @@ mod validation_tests {
             RegistrySyncAnchor {
                 root: vec![],
                 cursor: Some(2101),
+                synced: Some(2101),
             },
             RegistrySyncAnchor {
                 root: vec![9; 32],
                 cursor: None,
+                synced: None,
             },
         ] {
             assert!(!reconciles.owe(SyncPass {
@@ -9233,6 +9279,14 @@ mod validation_tests {
         );
     }
 
+    /// A fork target: the root of `byte`s as the state of `frame`.
+    fn fork_target(byte: u8, frame: u64) -> Option<ForkTarget> {
+        Some(ForkTarget {
+            root: vec![byte; 32],
+            frame,
+        })
+    }
+
     #[test]
     fn registry_sync_anchor_survives_a_received_head_change() {
         use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
@@ -9261,11 +9315,10 @@ mod validation_tests {
         put(425, vec![2; 32]);
         assert_eq!(anchor.root, vec![1; 32]);
         assert_eq!(anchor.cursor, Some(423));
-        // The old completion-time lookup lost the citation for this root.
-        assert_eq!(
-            RegistrySyncAnchor::capture(&clock, Some(anchor.root)).cursor,
-            None
-        );
+        // A fork target of that older state gives way to the newer header.
+        let anchor = RegistrySyncAnchor::capture(&clock, fork_target(1, 423));
+        assert_eq!(anchor.root, vec![2; 32]);
+        assert_eq!(anchor.cursor, Some(424));
         assert_eq!(RegistrySyncAnchor::capture(&clock, None).cursor, Some(424));
     }
 
@@ -9294,15 +9347,15 @@ mod validation_tests {
             .unwrap();
         txn.commit().unwrap();
         assert_eq!(
-            RegistrySyncAnchor::capture(&clock, Some(vec![2; 32])).cursor,
+            RegistrySyncAnchor::capture(&clock, fork_target(2, 50)).cursor,
             None
         );
         assert_eq!(
-            RegistrySyncAnchor::capture(&clock, Some(vec![1; 32])).cursor,
+            RegistrySyncAnchor::capture(&clock, fork_target(1, 49)).cursor,
             Some(49)
         );
         assert_eq!(
-            RegistrySyncAnchor::capture(&clock, Some(Vec::new())).cursor,
+            RegistrySyncAnchor::capture(&clock, Some(Default::default())).cursor,
             Some(49)
         );
     }

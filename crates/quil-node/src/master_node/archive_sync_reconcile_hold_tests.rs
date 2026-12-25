@@ -2,11 +2,11 @@
 //! execution holds, and the frame it adopts.
 use std::sync::Arc;
 
-use quil_engine::frame_materializer::{FrameMaterializer, HeldBoundary};
+use quil_engine::frame_materializer::{ForkTarget, FrameMaterializer, HeldBoundary};
 use quil_types::store::HypergraphStore as _;
 
 use super::{
-    adopt_synced_head, fh_r1_tests::Rig, prover_tree_pull, synced_head, ProverTreePull,
+    adopt_synced_head, adopt_synced_state, fh_r1_tests::Rig, prover_tree_pull, ProverTreePull,
     RegistrySyncAnchor,
 };
 
@@ -82,7 +82,10 @@ fn a_diverged_archive_reconciles_again_once_a_held_frame_recovers() {
         Some(boundary),
         "SETUP: held"
     );
-    materializer.flag_prover_root_mismatch(vec![7; 32]);
+    materializer.flag_prover_root_mismatch(ForkTarget {
+        root: vec![7; 32],
+        frame: 4,
+    });
     assert_eq!(
         prover_tree_pull(Some(&materializer), true),
         ProverTreePull::Held(boundary),
@@ -159,7 +162,10 @@ fn a_diverged_archive_pulls_nothing_while_an_unfinished_execution_stands() {
         )
         .unwrap();
     let (_crdt, source) = rig.restarted();
-    source.flag_prover_root_mismatch(vec![7; 32]);
+    source.flag_prover_root_mismatch(ForkTarget {
+        root: vec![7; 32],
+        frame: 4,
+    });
     assert_eq!(
         source.boundary_held_frame(),
         None,
@@ -205,12 +211,12 @@ fn a_reconcile_leaves_the_frame_of_its_pinned_header_to_execute() {
             .unwrap()
             .map(|marker| u64::from_be_bytes(marker[..8].try_into().unwrap()))
     };
-    rig.source.flag_prover_root_mismatch(Vec::new());
-    let anchor = RegistrySyncAnchor::capture(rig.clock.as_ref(), rig.source.fork_target_root());
+    rig.source.flag_prover_root_mismatch(ForkTarget::default());
+    let anchor = RegistrySyncAnchor::capture(rig.clock.as_ref(), rig.source.fork_target());
     let synced = rig.crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
     assert_eq!(anchor.root, synced, "SETUP: synced to the pinned root");
 
-    adopt_synced_head(&rig.source, synced_head(&anchor, &rig.clock));
+    adopt_synced_state(&rig.source, &anchor);
     assert_eq!(
         rig.source.last_materialized_frame(),
         boundary - 1,
@@ -236,13 +242,120 @@ fn a_reconcile_leaves_the_frame_of_its_pinned_header_to_execute() {
     assert_eq!(marked_epoch(), Some(epoch), "its boundary pass ran");
 }
 
-/// A fork target no stored header commits is the root a proposal over the
-/// latest frame declared for its parent: the reconcile adopts that frame.
-#[test]
-fn a_reconcile_to_an_uncited_fork_target_adopts_the_latest_frame() {
+/// Store frame `number`, whose header commits `commitment` as the state before
+/// it, as this archive's latest frame, and return it.
+fn latest_frame(
+    rig: &Rig,
+    number: u64,
+    commitment: Vec<u8>,
+) -> quil_types::proto::global::GlobalFrame {
+    let mut frame = rig.genesis.clone();
+    let header = frame.header.as_mut().unwrap();
+    header.frame_number = number;
+    header.prover_tree_commitment = commitment;
+    rig.clock.put_global_frame(&frame, None).unwrap();
+    frame
+}
+
+/// An archive told by a proposal over its latest frame of that frame's state
+/// reconciles to it. The next frame, `offset` frames into its epoch, is stored
+/// during the pull: the archive adopts the frame whose state it synced, and
+/// still executes the next one.
+fn adopts_the_declared_parent_of_a_frame_at(offset: u64) {
     let rig = Rig::new();
-    let first = rig.next_frame(&rig.genesis, Vec::new());
-    rig.clock.put_global_frame(&first, None).unwrap();
-    let anchor = RegistrySyncAnchor::capture(rig.clock.as_ref(), Some(vec![7; 32]));
-    assert_eq!(synced_head(&anchor, &rig.clock), 1);
+    let latest = quil_types::consensus::epoch_start_frame(940) + offset - 1;
+    let parent = latest_frame(&rig, latest, vec![7; 32]);
+    let synced = rig.crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
+    rig.source.flag_prover_root_mismatch(ForkTarget {
+        root: synced.to_vec(),
+        frame: latest,
+    });
+    let anchor = RegistrySyncAnchor::capture(rig.clock.as_ref(), rig.source.fork_target());
+    assert_eq!(anchor.root, synced, "SETUP: pinned to the declared root");
+    assert_eq!(anchor.cursor, None, "SETUP: no stored header cites it");
+
+    let next = rig.next_frame(&parent, Vec::new());
+    rig.clock.put_global_frame(&next, None).unwrap();
+    adopt_synced_state(&rig.source, &anchor);
+    assert_eq!(
+        rig.source.last_materialized_frame(),
+        latest,
+        "ADOPTS_UNEXECUTED: the reconcile adopted a frame stored during its pull, \
+         whose state it did not sync"
+    );
+    assert_eq!(rig.clock.get_global_materialized_cursor(), Some(latest));
+    let marked_epoch = || {
+        rig.db
+            .inner()
+            .get(quil_store::encoding::global_boundary_pass_key())
+            .unwrap()
+            .map(|marker| u64::from_be_bytes(marker[..8].try_into().unwrap()))
+    };
+    let epoch_of = |frame| frame / quil_types::consensus::epoch_length_frames();
+    assert_eq!(marked_epoch(), Some(epoch_of(latest)));
+
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(Some(epoch_of(
+        latest + 1,
+    )));
+    let executed = rig.source.materialize(&next);
+    quil_types::consensus::set_seniority_penalty_and_succession_epoch_for_thread(None);
+    assert!(executed.unwrap().prover_root_matched);
+    assert_eq!(rig.source.last_materialized_frame(), latest + 1);
+    assert_eq!(marked_epoch(), Some(epoch_of(latest + 1)));
+}
+
+#[test]
+fn a_frame_stored_during_a_reconcile_to_a_proposals_parent_still_executes() {
+    adopts_the_declared_parent_of_a_frame_at(10);
+}
+
+/// The same where the next frame starts an epoch: its boundary pass, which no
+/// other frame runs, is not marked done by the reconcile.
+#[test]
+fn an_epoch_start_stored_during_a_reconcile_to_a_proposals_parent_still_executes() {
+    adopts_the_declared_parent_of_a_frame_at(0);
+}
+
+/// Execution in place leaves the fork target standing. Once a header above the
+/// target's frame is stored, the reconcile follows that header: the old target
+/// would put an old state under the latest frames.
+#[test]
+fn a_reconcile_follows_a_stored_header_past_an_older_fork_target() {
+    let rig = Rig::new();
+    let target = quil_types::consensus::epoch_start_frame(940) + 9;
+    rig.source.adopt_reconciled_head(target + 2).unwrap();
+    let synced = rig.crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
+    latest_frame(&rig, target + 30, synced.to_vec());
+    rig.source.flag_prover_root_mismatch(ForkTarget {
+        root: vec![7; 32],
+        frame: target,
+    });
+    let anchor = RegistrySyncAnchor::capture(rig.clock.as_ref(), rig.source.fork_target());
+    adopt_synced_state(&rig.source, &anchor);
+    assert_eq!(
+        (
+            hex::encode(&anchor.root),
+            rig.source.last_materialized_frame()
+        ),
+        (hex::encode(synced), target + 29),
+        "FOLLOWS_STALE_TARGET: the root pulled and the frame adopted are not the \
+         state the latest header commits"
+    );
+}
+
+/// With no header or proposal naming the synced state's frame, nothing is
+/// adopted and the mismatch stays for a later cycle.
+#[test]
+fn a_reconcile_whose_state_names_no_frame_adopts_nothing() {
+    let rig = Rig::new();
+    latest_frame(&rig, 12, Vec::new());
+    rig.source.flag_prover_root_mismatch(ForkTarget::default());
+    let anchor = RegistrySyncAnchor::capture(rig.clock.as_ref(), rig.source.fork_target());
+    adopt_synced_state(&rig.source, &anchor);
+    assert_eq!(
+        rig.source.last_materialized_frame(),
+        0,
+        "ADOPTS_UNNAMED: a reconcile adopted a frame nothing says it synced"
+    );
+    assert!(rig.source.prover_root_mismatch_detected());
 }

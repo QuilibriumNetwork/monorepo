@@ -267,7 +267,7 @@ impl FrameMaterializer {
             .prover_root_verified_frame
             .load(Ordering::Relaxed);
         let mut fork_target = quil_types::lock_patience::Patience::new()
-            .write(&self.fork_target_root)
+            .write(&self.fork_target)
             .ok_or_else(|| unavailable("canonical fork diagnostics are busy or poisoned"))?;
         let mut snapshot = self.hypergraph.prepare_snapshot_publication(
             result.prover_root.to_vec(),
