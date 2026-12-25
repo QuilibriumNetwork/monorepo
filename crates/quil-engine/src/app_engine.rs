@@ -26440,7 +26440,7 @@ mod tests {
             let work = move || {
                 let _memory = crate::storage_jobs::reserve(1 << 20);
                 granted_tx.send(()).unwrap();
-                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(60));
+                let _ = held.lock().unwrap().recv();
                 Ok(())
             };
             if slot == 0 {
@@ -26469,16 +26469,16 @@ mod tests {
             .count()
     }
 
-    /// Wait up to 20 s for `count` settlements sent alone.
-    fn until_settlements_sent(published: &std::sync::Mutex<Vec<Vec<u8>>>, count: usize) -> bool {
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while settlements_sent_alone(published) < count {
-            if std::time::Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        true
+    /// Wait for a settlement sent alone, as long as the seat's storage jobs
+    /// make progress; the error names what they do.
+    fn until_settlement_sent(
+        engine: &AppConsensusEngine,
+        published: &std::sync::Mutex<Vec<Vec<u8>>>,
+    ) -> std::result::Result<(), String> {
+        let settlement_lane = [b"settlement ".as_slice(), &engine.filter].concat();
+        crate::storage_snapshot::tests::lanes_until(&[&engine.filter, &settlement_lane], &|| {
+            settlements_sent_alone(published) > 0
+        })
     }
 
     /// A settlement sent again is prepared and sent while its seal still
@@ -26494,13 +26494,13 @@ mod tests {
             &mut engine,
             from + 1 + crate::storage_snapshot::seal_retry_frames(),
         );
-        let sent = until_settlements_sent(&published, 1);
+        let sent = until_settlement_sent(&engine, &published);
         drop(release);
         seat_lanes_idle(&engine);
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
         assert!(
-            sent,
-            "the settlement sent again waited behind its seal in the seat's lane: GLOBAL withholds the member's storage share for roots it never proved"
+            sent.is_ok(),
+            "the settlement sent again waited behind its seal in the seat's lane: GLOBAL withholds the member's storage share for roots it never proved: {sent:?}"
         );
     }
 
@@ -27385,13 +27385,13 @@ mod tests {
         let (mut engine, published, (_, until)) = engine_owing_a_settlement(5, false, true);
         let release = seals_holding_the_lane_and_every_slot(&engine.filter);
         at_global_frame(&mut engine, until - 1);
-        let sent = until_settlements_sent(&published, 1);
+        let sent = until_settlement_sent(&engine, &published);
         drop(release);
         seat_lanes_idle(&engine);
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
         assert!(
-            sent,
-            "the settlement owed at GLOBAL frame {}, its window's last before {until}, was not sent: GLOBAL withholds the member's storage share for roots it never proved",
+            sent.is_ok(),
+            "the settlement owed at GLOBAL frame {}, its window's last before {until}, was not sent: GLOBAL withholds the member's storage share for roots it never proved: {sent:?}",
             until - 1
         );
     }

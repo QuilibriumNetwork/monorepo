@@ -1001,10 +1001,7 @@ mod tests {
         crate::storage_jobs::spawn_in_epoch(&filter, "member", Some(epoch), move || {
             Err(quil_types::error::QuilError::StorageWaiting(why.into()))
         });
-        assert!(crate::storage_jobs::wait_lane_idle(
-            &filter,
-            std::time::Duration::from_secs(30)
-        ));
+        crate::storage_snapshot::tests::lanes_end(&[&filter]);
         let grace_frame = renewal_grace_frame(epoch);
         let replicas = quil_store::replica_store::ReplicaStore::new(Arc::new(
             quil_store::RocksDb::open_in_memory().unwrap(),

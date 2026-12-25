@@ -5511,10 +5511,7 @@ mod tests {
             1500,
             vec![source],
         );
-        assert!(crate::storage_jobs::wait_lane_idle(
-            &app,
-            std::time::Duration::from_secs(60)
-        ));
+        super::super::tests::lanes_end(&[&app]);
         gates(false);
         let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
         let lane = format!("lane={}", hex::encode(app));
@@ -6001,7 +5998,6 @@ mod tests {
     /// the wait's seconds counted the encode).
     #[test]
     fn a_seat_wait_ends_when_its_gate_opens() {
-        use std::time::{Duration, Instant};
         let logs = super::super::tests::capture_logs();
         let text = || String::from_utf8(logs.lock().unwrap().clone()).unwrap();
         gates(true);
@@ -6020,10 +6016,7 @@ mod tests {
         crate::storage_jobs::spawn_in_epoch(&app, "member", Some(epoch), || {
             Err(waiting(UNCERTIFIED))
         });
-        assert!(crate::storage_jobs::wait_lane_idle(
-            &app,
-            Duration::from_secs(60)
-        ));
+        super::super::tests::lanes_end(&[&app]);
         let lane = format!("lane={}", hex::encode(app));
         let lines = |what: &str| {
             text()
@@ -6044,10 +6037,9 @@ mod tests {
             epoch,
             vec![source],
         );
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while lines("storage snapshot taken") == 0 {
-            assert!(Instant::now() < deadline, "the encode starts:\n{}", text());
-            std::thread::sleep(Duration::from_millis(5));
+        let started = || lines("storage snapshot taken") > 0;
+        if let Err(state) = super::super::tests::lanes_until(&[&app], &started) {
+            panic!("the encode did not start: {state}\n{}", text());
         }
         let ended = lines("waits no more");
         let renewal = crate::storage_jobs::take_wait(&app, epoch);
@@ -6081,10 +6073,7 @@ mod tests {
         crate::storage_jobs::spawn_in_epoch(&app, "member", Some(epoch), || {
             Err(waiting(UNCERTIFIED))
         });
-        assert!(crate::storage_jobs::wait_lane_idle(
-            &app,
-            std::time::Duration::from_secs(60)
-        ));
+        super::super::tests::lanes_end(&[&app]);
         super::super::note_grace_passed(&member, epoch);
         let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
         super::super::request_member(
@@ -6096,10 +6085,7 @@ mod tests {
             epoch,
             vec![source],
         );
-        assert!(crate::storage_jobs::wait_lane_idle(
-            &app,
-            std::time::Duration::from_secs(60)
-        ));
+        super::super::tests::lanes_end(&[&app]);
         let all = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
         assert!(
             all.contains("the renewal's grace frame passed"),
