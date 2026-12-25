@@ -263,6 +263,33 @@ impl FrameMaterializer {
             .ok_or_else(|| unavailable("unfinished GLOBAL execution marker has a retired encoding"))
     }
 
+    /// The frame the unfinished-execution marker names, if one stands
+    /// (`u64::MAX`: a marker of a retired encoding, which names none).
+    fn standing_marker(&self) -> Result<Option<u64>> {
+        let pending = self
+            .hypergraph
+            .read_execution_record(&quil_store::encoding::global_execution_pending_key())?;
+        pending
+            .map(|pending| {
+                Ok(GlobalExecutionCheckpoint::decode(&pending)?
+                    .map_or(u64::MAX, |marked| marked.frame_number))
+            })
+            .transpose()
+    }
+
+    /// The frame GLOBAL execution holds, for which
+    /// [`Self::adopt_reconciled_head`] adopts nothing: at its epoch boundary
+    /// pass, or by an unfinished-execution marker nothing here is resolving.
+    /// Every execution in place writes that marker while it runs, so none is
+    /// reported while the frame lock is taken.
+    pub fn execution_held_frame(&self) -> Option<u64> {
+        if let Some(frame) = self.boundary_held_frame() {
+            return Some(frame);
+        }
+        let _idle = self.frame_execution.try_lock().ok()?;
+        self.standing_marker().ok().flatten()
+    }
+
     /// Resolve the unfinished-execution marker a process leaves when it stops
     /// inside the in-place path. Call at startup, before any execution.
     ///
@@ -380,11 +407,12 @@ impl FrameMaterializer {
     }
 
     /// Adopt the state a verified prover-tree reconcile left in the forest,
-    /// pinned to the QC'd root of `head`: record the live prover root at the
-    /// cursor (the vote gate reads it), then, in one store batch, move the
-    /// durable cursor up to `head` and mark the boundary pass of the cursor's
-    /// epoch done. The synced state already holds that pass; a marker left
-    /// from this node's own run would describe a state it no longer has.
+    /// which is the state after `head`: in one store batch, move the durable
+    /// cursor up to `head` and mark the boundary pass of the cursor's epoch
+    /// done, then record the live prover root at the cursor (the vote gate
+    /// and the next frame's check read it there). The synced state already
+    /// holds that pass; a marker left from this node's own run would describe
+    /// a state it no longer has.
     ///
     /// Nothing is recorded while GLOBAL execution holds a frame, at its
     /// epoch boundary pass or by its unfinished-execution marker: moving the
@@ -401,16 +429,10 @@ impl FrameMaterializer {
         if let Some(frame) = self.boundary_held_frame() {
             return Ok(ReconciledHead::Held(frame));
         }
-        let pending = self
-            .hypergraph
-            .read_execution_record(&quil_store::encoding::global_execution_pending_key())?;
-        if let Some(pending) = pending {
-            let frame = GlobalExecutionCheckpoint::decode(&pending)?
-                .map_or(u64::MAX, |marked| marked.frame_number);
+        if let Some(frame) = self.standing_marker()? {
             return Ok(ReconciledHead::Held(frame));
         }
-        self.record_current_prover_root();
-        let _forest = self.hypergraph.lock_forest_writes();
+        let forest = self.hypergraph.lock_forest_writes();
         let txn = self.hypergraph_store.new_transaction(false)?;
         let cursor_key = quil_store::encoding::global_materialized_cursor_key();
         let from = match txn.get(&cursor_key)? {
@@ -435,7 +457,9 @@ impl FrameMaterializer {
             ),
         )?;
         txn.commit()?;
+        drop(forest);
         self.last_materialized_frame.fetch_max(to, Ordering::SeqCst);
+        self.record_current_prover_root();
         if let Some(cf) = &self.current_frame {
             cf.materialize(to);
         }

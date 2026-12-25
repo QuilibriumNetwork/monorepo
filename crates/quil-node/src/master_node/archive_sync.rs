@@ -1029,9 +1029,10 @@ fn grid_change_between(
 enum ProverTreePull {
     /// An archive whose prover root matches the network: nothing to pull.
     Healthy,
-    /// GLOBAL execution holds this frame at its epoch boundary pass: its
-    /// retry runs on the state its batch committed, so nothing is pulled.
-    /// The pull resumes at the first cycle after the hold ends.
+    /// GLOBAL execution holds this frame, at its epoch boundary pass or by
+    /// its unfinished-execution marker: its recovery runs on the state its
+    /// batch committed, and a synced head would not be adopted, so nothing is
+    /// pulled. The pull resumes at the first cycle after the hold ends.
     Held(u64),
     /// Pull, reconciling a mismatched prover root on an archive.
     Pull { mismatch_recovery: bool },
@@ -1046,10 +1047,25 @@ fn prover_tree_pull(
     if archive_mode && !mismatch_recovery {
         return ProverTreePull::Healthy;
     }
-    match materializer.and_then(|m| m.boundary_held_frame()) {
+    match materializer.and_then(|m| m.execution_held_frame()) {
         Some(held) => ProverTreePull::Held(held),
         None => ProverTreePull::Pull { mismatch_recovery },
     }
+}
+
+/// The frame whose state a verified reconcile pinned to `anchor` synced. A
+/// header commits the state before its own frame, so that is the frame below
+/// the pinned header: the pinned frame itself, and any stored since, is still
+/// to execute. A fork target no header commits is the root a proposal over
+/// the latest frame declared for its parent, so that latest frame's state.
+fn synced_head(anchor: &RegistrySyncAnchor, clock: &quil_store::RocksClockStore) -> u64 {
+    anchor.cursor.unwrap_or_else(|| {
+        clock
+            .get_latest_global_frame()
+            .ok()
+            .and_then(|f| f.header.map(|h| h.frame_number))
+            .unwrap_or(0)
+    })
 }
 
 /// Adopt `head`, the frame a verified prover-tree reconcile synced to
@@ -2571,7 +2587,7 @@ async fn run_state_jump(
                 }
             }
             let cursor_frame = prover_pinned_frame.min(target);
-            if let Err(e) = clock_store.put_global_materialized_cursor(cursor_frame) {
+            if let Err(e) = clock_store.put_state_jump_cursor(cursor_frame) {
                 if let Some(attempts) =
                     quil_engine::bounded_warn::due("state-jump: cursor advance failed", &[], &[])
                 {
@@ -6894,18 +6910,20 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             // path (the previous unconditional skip). Skip only
                             // while healthy.
                             //
-                            // A frame held at its epoch boundary pass is retried on
-                            // the state its batch committed; a pull now would change
-                            // that state under its pass. The reconcile resumes at the
-                            // first cycle after the hold ends.
+                            // A frame held at its epoch boundary pass, or by its
+                            // unfinished-execution marker, is recovered on the state
+                            // its batch committed; a pull now would change that state
+                            // under it, and its head would not be adopted. The
+                            // reconcile resumes at the first cycle after the hold ends.
                             let mismatch_recovery = match prover_tree_pull(sync_mat.as_deref(), sync_archive_mode) {
                                 ProverTreePull::Healthy => continue,
                                 ProverTreePull::Held(held) => {
                                     if let Some(attempts) = quil_engine::bounded_warn::due("reconcile: waits for a held boundary frame", &[], &[]) {
                                         warn!(attempts, held, scope = "this node",
-                                            action = "none while the held frame's retries are logged",
-                                            "reconcile: GLOBAL execution holds a frame at its epoch boundary pass; \
-                                             the prover tree is not pulled until the hold ends");
+                                            action = "none while the held frame's retries are logged; \
+                                                      else see its recovery error",
+                                            "reconcile: GLOBAL execution holds a frame, at its epoch boundary pass or \
+                                             by an unfinished execution; the prover tree is not pulled until the hold ends");
                                     }
                                     continue;
                                 }
@@ -7132,11 +7150,6 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 || (sync_archive_mode && mismatch_recovery))
                                         {
                                             if let Some(m) = sync_mat.as_ref() {
-                                                let vf = sync_cs
-                                                    .get_latest_global_frame()
-                                                    .ok()
-                                                    .and_then(|f| f.header.map(|h| h.frame_number))
-                                                    .unwrap_or(0);
                                                 // BRIDGE THE FOREST SYNC TO THE VOTE GATE. The
                                                 // trust-sync updated the forest TREE, but #1 (the
                                                 // vote seam) and the producer read the IN-MEMORY
@@ -7164,7 +7177,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 // so the prover tree diverges AGAIN and the
                                                 // mismatch loop never breaks. Advance the cursor
                                                 // to the synced head so no stale replay runs
-                                                // against the ahead shard. The archive still
+                                                // against the ahead shard, and no further: the
+                                                // pinned header commits the state before its own
+                                                // frame, which still executes. The archive still
                                                 // serves history from the frame RECORDS (kept by
                                                 // the poller); only the re-derivation of
                                                 // already-committed state is skipped — exactly
@@ -7177,7 +7192,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 // marker names, and nothing then recovers it. The
                                                 // mismatch stays, so the next cycle after the
                                                 // hold reconciles again.
-                                                adopt_synced_head(m, vf);
+                                                adopt_synced_head(m, synced_head(&anchor, &sync_cs));
                                             }
                                         }
 

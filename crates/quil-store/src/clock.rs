@@ -1325,10 +1325,9 @@ impl RocksClockStore {
 
     /// Advance the durable global materialized cursor to `frame_number`.
     /// Normally the cursor is written atomically inside the CRDT commit batch
-    /// (one frame at a time); a state-jump syncs the CRDT state WHOLESALE from
-    /// a peer snapshot (bypassing per-frame materialize), so it uses this to
-    /// move the cursor straight to the synced head — otherwise the startup
-    /// re-materialize would try (and fail) to replay `[old_cursor+1..=synced]`.
+    /// (one frame at a time); a migration builds the state at its head
+    /// WHOLESALE, so it uses this to move the cursor straight there. A state
+    /// jump uses [`Self::put_state_jump_cursor`].
     /// Monotonic: never regresses the cursor (a stale/lower value is ignored),
     /// mirroring the `update_latest` guard on the frame index.
     pub fn put_global_materialized_cursor(&self, frame_number: u64) -> Result<()> {
@@ -1340,6 +1339,33 @@ impl RocksClockStore {
         let key = encoding::global_materialized_cursor_key();
         self.db
             .put(&key, frame_number.to_be_bytes())
+            .map_err(|e| QuilError::Store(e.to_string()))
+    }
+
+    /// Advance the durable global materialized cursor to `frame_number`, the
+    /// frame a state jump synced the CRDT state to from a peer — otherwise
+    /// the startup re-materialize would try (and fail) to replay
+    /// `[old_cursor+1..=synced]` — and, in the same batch, delete the
+    /// unfinished-execution marker: it names a frame of the state the jump
+    /// replaced, and past it no recovery would match it to the cursor, so
+    /// GLOBAL execution would stay refused. Monotonic, as
+    /// [`Self::put_global_materialized_cursor`]; a jump that moves nothing
+    /// leaves the marker too.
+    pub fn put_state_jump_cursor(&self, frame_number: u64) -> Result<()> {
+        if self
+            .get_global_materialized_cursor()
+            .is_some_and(|existing| existing >= frame_number)
+        {
+            return Ok(());
+        }
+        let mut batch = rocksdb::WriteBatch::default();
+        batch.put(
+            encoding::global_materialized_cursor_key(),
+            frame_number.to_be_bytes(),
+        );
+        batch.delete(encoding::global_execution_pending_key());
+        self.db
+            .write(batch)
             .map_err(|e| QuilError::Store(e.to_string()))
     }
 
@@ -2221,6 +2247,24 @@ mod tests {
         // A malformed (wrong-length) value is ignored (treated as absent).
         db.put(&key, [0u8; 3]).unwrap();
         assert_eq!(store.get_global_materialized_cursor(), None);
+    }
+
+    /// A state jump's cursor takes the unfinished-execution marker of the
+    /// state it replaced with it; one that moves nothing replaced none.
+    #[test]
+    fn a_state_jump_cursor_clears_the_execution_marker_only_when_it_moves() {
+        let s = test_db();
+        let pending = encoding::global_execution_pending_key();
+        s.put_global_materialized_cursor(5).unwrap();
+        s.db.put(&pending, [1]).unwrap();
+        for reached in [4, 5] {
+            s.put_state_jump_cursor(reached).unwrap();
+            assert_eq!(s.get_global_materialized_cursor(), Some(5));
+            assert!(s.db.get(&pending).unwrap().is_some(), "at {reached}");
+        }
+        s.put_state_jump_cursor(9).unwrap();
+        assert_eq!(s.get_global_materialized_cursor(), Some(9));
+        assert_eq!(s.db.get(&pending).unwrap(), None);
     }
 
     #[test]

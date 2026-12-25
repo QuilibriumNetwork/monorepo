@@ -1925,6 +1925,27 @@ fn startup_recovers_an_unfinished_execution_by_its_cursor() {
     assert!(pending(&fixture).is_some());
 }
 
+/// Every execution in place writes its marker while it runs, under the frame
+/// lock: only one that stands with nothing running is a held frame.
+#[test]
+fn a_running_execution_is_not_reported_as_a_held_frame() {
+    let fixture = Fixture::new(None);
+    let source = &fixture.source;
+    let root = source
+        .hypergraph
+        .current_forest_phase_root(&[0xff; 32], 0)
+        .unwrap();
+    source.begin_execution_checkpoint(&frame(1, root)).unwrap();
+    let running = source.frame_execution.lock().unwrap();
+    assert_eq!(
+        source.execution_held_frame(),
+        None,
+        "RUNNING_AS_HELD: the marker of a running execution was reported as a hold"
+    );
+    drop(running);
+    assert_eq!(source.execution_held_frame(), Some(1));
+}
+
 /// In-place execution reads the prover rows written since the canonical
 /// registry's last scan, as an atomic capture would, without reading every
 /// row again. Until then a capture would read them all, which an archive
