@@ -20,8 +20,9 @@ use jmt::{KeyHash, OwnedValue, Sha256Jmt, Version};
 use sha2::{Digest, Sha256};
 
 use crate::commit_timing::{TimedReader, TreeCommitTiming};
+use crate::lost_nodes::{LostNodes, LostRoot, RebuildLimits, RecoveredSize, Recovery};
 use crate::overlay::KvStore;
-use crate::store::{stored_leaf_size, SizeIndex};
+use crate::store::{stored_leaf_size, SizeIndex, Sweep};
 use crate::{commit_pruning, ForestStore, MemTreeStore, RocksTreeStore, TreeId};
 
 /// A per-tree store the forest opens on demand, over either RocksDB or an
@@ -74,6 +75,29 @@ impl TreeStore {
             TreeStore::Mem(s) => {
                 s.leaves_between(version, first, last, after, max_leaves, max_bytes)
             }
+        }
+    }
+
+    /// See [`RocksTreeStore::sweep_leaves`].
+    pub(crate) fn sweep_leaves(
+        &self,
+        version: Version,
+        first: &[u8; 32],
+        last: &[u8; 32],
+        after: Option<&[u8; 32]>,
+        limits: &RebuildLimits,
+    ) -> Result<Sweep> {
+        match self {
+            TreeStore::Rocks(s) => s.sweep_leaves(version, first, last, after, limits),
+            TreeStore::Mem(s) => s.sweep_leaves(version, first, last, after, limits),
+        }
+    }
+
+    /// Whether this store is an execution overlay.
+    pub(crate) fn in_overlay(&self) -> bool {
+        match self {
+            TreeStore::Rocks(s) => s.in_overlay(),
+            TreeStore::Mem(_) => false,
         }
     }
 }
@@ -330,7 +354,7 @@ fn leaf_if_under(leaf: &LeafNode, bit_path: &[bool]) -> [u8; 32] {
 
 /// Count counterpart of [`leaf_if_under`]: `1` iff the single leaf's address
 /// carries `bit_path`, else `0`.
-fn leaf_count_if_under(leaf: &LeafNode, bit_path: &[bool]) -> u64 {
+pub(crate) fn leaf_count_if_under(leaf: &LeafNode, bit_path: &[bool]) -> u64 {
     let key = leaf.key_hash().0;
     let under = bit_path.iter().enumerate().all(|(i, &want)| {
         let byte = i / 8;
@@ -439,7 +463,7 @@ pub struct TreeGap {
 }
 
 impl TreeGap {
-    fn at(missing: MissingPart, key: &NodeKey) -> Self {
+    pub(crate) fn at(missing: MissingPart, key: &NodeKey) -> Self {
         Self {
             missing,
             version: key.version(),
@@ -1734,6 +1758,52 @@ impl Forest {
     ) -> Result<(u128, Option<TreeGap>)> {
         let store = self.store(&TreeId::shard_phase(app_address, phase));
         subtree_size_with_gap(&store, version, bit_path)
+    }
+
+    /// [`Self::app_subtree_size`], where the part under a lost or unreadable
+    /// node is summed from the stored leaf values, if those give the hash
+    /// recorded of the node ([`LostNodes`]). A subtree the store holds whole
+    /// is read as [`Self::app_subtree_size`] reads it. `root` tells of a root
+    /// the store does not hold, given whether its read failed.
+    ///
+    /// Only leaf values that cannot be read are an error; in an execution
+    /// overlay any failed read is, as it discards the branch.
+    pub fn app_subtree_size_recovered(
+        &self,
+        app_address: &[u8],
+        phase: Phase,
+        version: u64,
+        bit_path: &[bool],
+        memory: &LostNodes,
+        root: &dyn Fn(bool) -> LostRoot,
+    ) -> Result<RecoveredSize> {
+        let id = TreeId::shard_phase(app_address, phase);
+        let (store, tree) = (self.store(&id), id.prefix());
+        if !memory.knows(&tree) {
+            match subtree_size_with_gap(&store, version, bit_path) {
+                Ok((size, None)) => {
+                    return Ok(RecoveredSize {
+                        size,
+                        ..RecoveredSize::default()
+                    })
+                }
+                Err(error) if store.in_overlay() => return Err(error),
+                Ok((_, Some(_))) | Err(_) => {}
+            }
+        }
+        Recovery::size(&store, tree, memory, version, bit_path, root)
+    }
+
+    /// Count this forest's database as damaged until a restart: it lost data
+    /// that nothing else in it can stand in for.
+    pub fn note_lost_data(&self) {
+        let role = match &self.backend {
+            Backend::Rocks { db, .. } => db.store_role(),
+            Backend::Mem(_) => None,
+        };
+        if let Some(role) = role {
+            crate::storage_health::note_lost_data(role);
+        }
     }
 
     /// [`Self::app_subtree_leaf_count`] and [`Self::app_subtree_size`] in one

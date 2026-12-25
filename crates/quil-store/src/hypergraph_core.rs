@@ -956,6 +956,47 @@ macro_rules! impl_hypergraph_storage {
                 }
             }
 
+            fn root_at_version(
+                &self,
+                set_type: &str,
+                phase_type: &str,
+                shard_id: &[u8],
+                version: u64,
+            ) -> Result<Option<[u8; 32]>> {
+                // An empty root leaves the tree's own prefix; a longer key
+                // belongs to a longer id this one prefixes.
+                let prefix = crate::encoding::hypergraph_root_version_key(
+                    set_type,
+                    phase_type,
+                    shard_id,
+                    &[],
+                );
+                let mut newest: Option<(u64, [u8; 32])> = None;
+                for entry in self.db.iterator(rocksdb::IteratorMode::From(
+                    &prefix,
+                    rocksdb::Direction::Forward,
+                )) {
+                    let (key, value) = entry.map_err(|e| QuilError::Store(e.to_string()))?;
+                    let Some(root) = key.strip_prefix(prefix.as_slice()) else {
+                        break;
+                    };
+                    let (Ok(root), Ok(record)) =
+                        (<[u8; 32]>::try_from(root), <[u8; 16]>::try_from(&value[..]))
+                    else {
+                        continue;
+                    };
+                    let (at, frame) = record.split_at(8);
+                    if at != version.to_be_bytes() {
+                        continue;
+                    }
+                    let frame = u64::from_be_bytes(frame.try_into().unwrap());
+                    if newest.is_none_or(|(newest, _)| newest <= frame) {
+                        newest = Some((frame, root));
+                    }
+                }
+                Ok(newest.map(|(_, root)| root))
+            }
+
             fn put_app_manifest(
                 &self,
                 txn: &dyn Transaction,

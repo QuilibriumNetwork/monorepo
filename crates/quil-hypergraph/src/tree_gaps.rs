@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use quil_forest::{MissingPart, TreeGap};
+use quil_forest::{LostNode, MissingPart, TreeGap};
 
 /// Places counted apart; the others share one count, so the log stays small
 /// however much of a store is lost.
@@ -60,6 +60,65 @@ impl TreeGapLog {
              shard again (repeats count this place, or with shared every place past the first \
              ones)"
         );
+    }
+
+    /// Count one read of `phase` of `application` that met the lost `node`,
+    /// and tell of it at its 1st, 2nd, 4th, 8th ... time.
+    pub(super) fn note_lost(
+        &self,
+        frame: Option<u64>,
+        application: &[u8; 32],
+        phase: usize,
+        node: &LostNode,
+    ) {
+        let place = (application.to_vec(), phase, node.gap.path.clone());
+        let (repeats, shared) = self.count(place);
+        if !repeats.is_power_of_two() {
+            return;
+        }
+        let application = hex::encode(application);
+        let (version, path) = (node.gap.version, node.gap.path.as_str());
+        let depth = path.len();
+        let (reason, error) = match &node.unreadable {
+            Some(error) => ("unreadable", Some(error.as_str())),
+            None => ("missing", None),
+        };
+        match &node.found {
+            Ok(proven) => tracing::warn!(
+                frame,
+                application,
+                phase,
+                version,
+                depth,
+                path,
+                leaves = proven.leaves,
+                rows = proven.rows,
+                elapsed_ms = proven.elapsed_ms,
+                reason,
+                error,
+                repeats,
+                shared,
+                "a stored tree node is missing; its size was recomputed from this node's own \
+                 leaves and matches the committed hash (repeats count this node, or with shared \
+                 every one past the first ones)"
+            ),
+            Err(why) => tracing::error!(
+                frame,
+                application,
+                phase,
+                version,
+                depth,
+                path,
+                reason,
+                error,
+                why,
+                repeats,
+                shared,
+                "a stored tree node is missing and this node's leaves do not match the committed \
+                 hash; sizes here may be wrong: restore this archive's store from a healthy \
+                 archive (repeats count this node, or with shared every one past the first ones)"
+            ),
+        }
     }
 
     /// How often `place` was met, this time included, and whether it shares

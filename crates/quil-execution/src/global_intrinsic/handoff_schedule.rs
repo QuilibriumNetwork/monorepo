@@ -108,24 +108,26 @@ pub fn split_assignment(
     change: &PendingShardChange,
     frame: u64,
     even: bool,
-) -> Vec<Vec<Vec<u8>>> {
-    split_assignment_sized(scan, change, frame, even, &|_| 0)
+) -> Result<Vec<Vec<Vec<u8>>>> {
+    split_assignment_sized(scan, change, frame, even, &|_| Ok(0))
 }
 
 /// [`split_assignment`] with each child's reward basis (`size`, its state
 /// size now). Under the seniority ring rule the most senior provers move
 /// together onto the most valuable child (`prover_rings::split_groups`).
+/// A size that cannot be read is an error: ordering by a guess would name
+/// other committees than the rest of the network.
 pub fn split_assignment_sized(
     scan: &CommittedProverScan,
     change: &PendingShardChange,
     frame: u64,
     even: bool,
-    size: &dyn Fn(&[u8]) -> u128,
-) -> Vec<Vec<Vec<u8>>> {
+    size: &dyn Fn(&[u8]) -> Result<u128>,
+) -> Result<Vec<Vec<Vec<u8>>>> {
     let k = change.children.len();
     let mut children = vec![Vec::new(); k];
     if k == 0 {
-        return children;
+        return Ok(children);
     }
     if super::super::prover_rings::governs(frame) {
         let provers: Vec<(Vec<u8>, Vec<u8>)> = scan
@@ -145,9 +147,9 @@ pub fn split_assignment_sized(
                 (public_key.clone(), address.as_slice(), key)
             })
             .collect();
-        let order = super::super::prover_rings::children_by_value(&change.children, size);
+        let order = super::super::prover_rings::children_by_value(&change.children, size)?;
         let Ok(groups) = super::super::prover_rings::split_groups(keyed, k) else {
-            return children;
+            return Ok(children);
         };
         for (group, index) in groups.into_iter().zip(order) {
             children[index] = group;
@@ -156,7 +158,7 @@ pub fn split_assignment_sized(
             members.sort();
             members.dedup();
         }
-        return children;
+        return Ok(children);
     }
     let mut provers = scan.active_on_filter(&change.parent, frame);
     if even {
@@ -176,7 +178,7 @@ pub fn split_assignment_sized(
         members.sort();
         members.dedup();
     }
-    children
+    Ok(children)
 }
 
 fn topology_key(change: &PendingShardChange) -> Vec<u8> {
@@ -348,7 +350,7 @@ pub fn gate_topology_change(
         change,
         ready.as_ref().map(|f| f as _),
         even,
-        &|_| 0,
+        &|_| Ok(0),
     )
 }
 
@@ -364,7 +366,7 @@ pub fn gate_topology_change_sized<'s>(
     change: &PendingShardChange,
     scan: Option<&dyn Fn() -> Result<&'s CommittedProverScan>>,
     even: bool,
-    size: &dyn Fn(&[u8]) -> u128,
+    size: &dyn Fn(&[u8]) -> Result<u128>,
 ) -> Result<TopologyGate> {
     if frame < policy.activation_frame {
         return Ok(TopologyGate::Apply);
@@ -411,7 +413,7 @@ pub fn gate_topology_change_sized<'s>(
     let scan = scan()?;
     let targets: Vec<DesiredCommittee> = match change.kind {
         ShardChangeKind::Split => {
-            let assigned = split_assignment_sized(scan, change, frame, even, size);
+            let assigned = split_assignment_sized(scan, change, frame, even, size)?;
             new.into_iter()
                 .map(|filter| {
                     let members = change

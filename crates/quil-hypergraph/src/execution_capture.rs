@@ -358,6 +358,7 @@ impl ExecutionCapture<'_> {
                 sub_meta: RwLock::new(maps.sizes.clone()),
                 capture_reports: source.capture_reports.clone(),
                 tree_gaps: source.tree_gaps.clone(),
+                lost_nodes: source.lost_nodes.clone(),
                 staged_sizes_base: RwLock::new(Default::default()),
                 sizes_warmed: AtomicBool::new(true),
                 exact_sizes: AtomicBool::new(source.exact_sizes.load(Ordering::Acquire)),

@@ -130,16 +130,23 @@ pub fn assign(members: &[(&[u8], RingKey)], one_cohort: bool) -> Vec<u8> {
 }
 
 /// The children of a split, most valuable first: by reward basis (`size`,
-/// the child's state size at the split frame), then filter bytes.
-pub fn children_by_value(children: &[Vec<u8>], size: impl Fn(&[u8]) -> u128) -> Vec<usize> {
-    let sizes: Vec<u128> = children.iter().map(|child| size(child)).collect();
+/// the child's state size at the split frame), then filter bytes. An error of
+/// any size is the answer's.
+pub fn children_by_value(
+    children: &[Vec<u8>],
+    size: impl Fn(&[u8]) -> Result<u128>,
+) -> Result<Vec<usize>> {
+    let sizes = children
+        .iter()
+        .map(|child| size(child))
+        .collect::<Result<Vec<u128>>>()?;
     let mut order: Vec<usize> = (0..children.len()).collect();
     order.sort_by(|&a, &b| {
         sizes[b]
             .cmp(&sizes[a])
             .then_with(|| children[a].cmp(&children[b]))
     });
-    order
+    Ok(order)
 }
 
 /// A split's provers in `k` groups, the most senior together: group `i` goes
@@ -235,15 +242,19 @@ mod tests {
         assert!(split_groups(Vec::<(u8, &[u8], RingKey)>::new(), 0).is_err());
 
         let children = vec![vec![0xa1], vec![0xa0], vec![0xa2]];
-        let sizes = |child: &[u8]| -> u128 {
-            if child == [0xa2] {
-                5
-            } else {
-                9
-            }
-        };
+        let sizes = |child: &[u8]| Ok(if child == [0xa2] { 5 } else { 9 });
         // Equal sizes fall back to filter order.
-        assert_eq!(children_by_value(&children, sizes), vec![1, 0, 2]);
+        assert_eq!(children_by_value(&children, sizes).unwrap(), vec![1, 0, 2]);
+        // No order is made of a size that could not be read.
+        let unread = |child: &[u8]| match child {
+            [0xa2] => Err(QuilError::ExecutionUnavailable("unread".into())),
+            _ => Ok(9),
+        };
+        let order = children_by_value(&children, unread);
+        assert!(
+            matches!(order, Err(QuilError::ExecutionUnavailable(_))),
+            "CHILD-UNREAD: an unread size was ordered: {order:?}"
+        );
     }
 
     #[test]

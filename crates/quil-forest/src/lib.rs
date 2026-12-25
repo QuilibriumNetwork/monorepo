@@ -37,6 +37,7 @@ mod commit_gate;
 mod commit_timing;
 mod database;
 mod forest;
+mod lost_nodes;
 mod membership_proof;
 mod overlay;
 mod scope;
@@ -60,6 +61,7 @@ pub use forest::{
     MissingPart, Phase, ShardRoots, SplitBifurcation, SubtreeRootMismatch, TreeGap, WrittenHeads,
     PHASES,
 };
+pub use lost_nodes::{LostNode, LostNodes, LostRoot, Proven, RebuildLimits, RecoveredSize};
 pub use scope::ScopeDeletion;
 pub use storage_health::{DiskThresholds, StoreRole};
 pub use sync::{

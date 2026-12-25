@@ -141,7 +141,7 @@ fn rebuilt_internal(
 /// The commitment `leaves` give the subtree under `bit_path`, computed as
 /// [`subtree_root`] reads it from a tree holding exactly them below the
 /// prefix. Keys must be strictly increasing and under the prefix.
-fn listed_subtree_root(
+pub(crate) fn listed_subtree_root(
     leaves: &[(KeyHash, OwnedValue)],
     bit_path: &[bool],
 ) -> anyhow::Result<[u8; 32]> {
@@ -489,7 +489,7 @@ fn descend_nibbles<R: TreeReader>(
 }
 
 /// The hash of an empty tree or child range.
-const PLACEHOLDER: [u8; 32] = *b"SPARSE_MERKLE_PLACEHOLDER_HASH__";
+pub(crate) const PLACEHOLDER: [u8; 32] = *b"SPARSE_MERKLE_PLACEHOLDER_HASH__";
 
 /// The Merkle hash of a node (matching the forest's `Sha256Jmt`).
 fn node_hash(node: &Node) -> [u8; 32] {

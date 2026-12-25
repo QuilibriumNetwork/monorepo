@@ -30,7 +30,7 @@ use num_traits::Zero;
 
 use quil_forest::{
     app_membership_path_dynamic, app_root_from_shard_paths, canonical_shard_bit_paths,
-    rollup_phase_roots, Forest, PHASES,
+    rollup_phase_roots, Forest, LostRoot, PHASES,
 };
 use quil_types::crypto::InclusionProver;
 use quil_types::error::{QuilError, Result};
@@ -1613,6 +1613,9 @@ pub struct HypergraphCrdt {
     capture_reports: Arc<execution_capture::CaptureReports>,
     /// What size reads found the store had lost, shared with its branches.
     tree_gaps: Arc<tree_gaps::TreeGapLog>,
+    /// What the leaves under lost tree nodes proved, shared with its branches:
+    /// each proof is paid for once, whichever of them asks first.
+    lost_nodes: Arc<quil_forest::LostNodes>,
     /// Each `sub_meta` bucket staging changed since the last commit, with its
     /// value before (`None`: absent), so discarding staged mutations restores
     /// the sizes they counted ([`Self::discard_staged_mutations`]).
@@ -1812,6 +1815,7 @@ impl HypergraphCrdt {
             captured_heads: Default::default(),
             capture_reports: Default::default(),
             tree_gaps: Default::default(),
+            lost_nodes: Default::default(),
             staged_sizes_base: RwLock::new(HashMap::new()),
             sizes_warmed: AtomicBool::new(false),
             exact_sizes: AtomicBool::new(false),
@@ -2515,14 +2519,85 @@ impl HypergraphCrdt {
         phase_idx: usize,
         reason: tree_gaps::Reason,
     ) {
-        // Callers hold the forest lock: never wait for this one under it.
-        let frame = self
-            .world_size_by_frame
-            .try_read()
-            .ok()
-            .and_then(|sizes| sizes.keys().next_back().copied());
         let shard = quil_forest::encode_shard_bit_path(app, bits);
-        self.tree_gaps.note(frame, shard, phase_idx, reason);
+        self.tree_gaps
+            .note(self.last_sized_frame(), shard, phase_idx, reason);
+    }
+
+    /// The last global frame whose sizes are recorded, for a log line; `None`
+    /// while that record is being written. Callers hold the forest lock, so
+    /// this never waits.
+    fn last_sized_frame(&self) -> Option<u64> {
+        let sizes = self.world_size_by_frame.try_read().ok()?;
+        sizes.keys().next_back().copied()
+    }
+
+    /// The size of one phase of `app`'s unified tree under `bits`, for
+    /// consensus. The part under a node the store lost or cannot read is
+    /// summed from the leaves this store holds, if they give the node's
+    /// committed hash; otherwise the size is what it was without this, which
+    /// other nodes may not share, and the store counts as damaged. Either is
+    /// logged. Only leaf values that cannot be read are an error (in an
+    /// execution branch, any failed read, which discards the branch).
+    fn phase_size_recovered(
+        &self,
+        forest: &Forest,
+        app: &[u8; 32],
+        phase_idx: usize,
+        bits: &[bool],
+    ) -> Result<u128> {
+        let fault =
+            |e| QuilError::ExecutionUnavailable(format!("size read of the committed state: {e:#}"));
+        let head = match self.resolve_phase_version_checked(forest, app, phase_idx) {
+            Ok(head) => head,
+            Err(error) => {
+                self.note_size_gap(app, bits, phase_idx, tree_gaps::Reason::Unreadable(&error));
+                // A branch may have failed by its own limits.
+                if forest.db().is_some() {
+                    forest.note_lost_data();
+                }
+                None
+            }
+        };
+        let version = head.unwrap_or_else(|| self.forest_version.load(Ordering::SeqCst));
+        let root = |unreadable: bool| {
+            if !unreadable && Self::tree_is_empty(forest, app, phase_idx, head) {
+                return LostRoot::Empty;
+            }
+            let (set, phase) = PHASE_STR[phase_idx];
+            match self.store.root_at_version(set, phase, app, version) {
+                Ok(Some(root)) => LostRoot::Recorded(root),
+                Ok(None) => LostRoot::Unrecorded,
+                Err(error) => LostRoot::Unread(error.to_string()),
+            }
+        };
+        let read = forest
+            .app_subtree_size_recovered(
+                app,
+                PHASES[phase_idx],
+                version,
+                bits,
+                &self.lost_nodes,
+                &root,
+            )
+            .map_err(fault)?;
+        for node in &read.lost {
+            self.tree_gaps
+                .note_lost(self.last_sized_frame(), app, phase_idx, node);
+            if node.found.is_err() {
+                forest.note_lost_data();
+            }
+        }
+        if let Some(gap) = &read.value_gap {
+            self.note_size_gap(app, bits, phase_idx, tree_gaps::Reason::Absent(gap));
+        }
+        Ok(read.size)
+    }
+
+    /// How many times this state and its branches read leaves to prove a lost
+    /// tree node.
+    pub fn lost_node_rebuilds(&self) -> u64 {
+        self.lost_nodes.rebuilds()
     }
 
     /// The head a retention pass judges a tree's index by. An unreadable one
@@ -4429,38 +4504,19 @@ impl HypergraphCrdt {
     /// [`Self::forest_app_buckets`]), or `None` off the unified tree. For a
     /// subtree this node received by sync or inherited at a split or merge,
     /// the CRDT's size metadata was never written; the forest still knows.
-    /// Consensus sizes split children by it: a part the store lost counts as
-    /// nothing and is logged. [`Self::unified_live_size_checked`] refuses it.
-    pub fn unified_live_size_at_bits(&self, app: &[u8; 32], bits: &[bool]) -> Option<u64> {
+    /// Consensus orders split children by it, so a node the store lost must
+    /// not change it ([`Self::phase_size_recovered`], which also says what is
+    /// an error). [`Self::unified_live_size_checked`] refuses such a tree.
+    pub fn unified_live_size_at_bits(&self, app: &[u8; 32], bits: &[bool]) -> Result<Option<u64>> {
         if !self.unified_tree() {
-            return None;
+            return Ok(None);
         }
-        let forest = self.forest.read().ok()?;
-        let fallback_ver = self.forest_version.load(Ordering::SeqCst);
-        let size = |ph: usize| {
-            let unreadable = |error: QuilError| {
-                self.note_size_gap(app, bits, ph, tree_gaps::Reason::Unreadable(&error));
-            };
-            let head = self
-                .resolve_phase_version_checked(&forest, app, ph)
-                .unwrap_or_else(|error| {
-                    unreadable(error);
-                    None
-                });
-            match self.phase_size_read(&forest, app, ph, (head, fallback_ver), bits) {
-                Ok((size, gap)) => {
-                    if let Some(gap) = &gap {
-                        self.note_size_gap(app, bits, ph, tree_gaps::Reason::Absent(gap));
-                    }
-                    size as i128
-                }
-                Err(error) => {
-                    unreadable(error);
-                    0
-                }
-            }
-        };
-        Some(live_size([size(0), size(1), size(2), size(3)]))
+        let forest = self.forest.read().unwrap_or_else(|e| e.into_inner());
+        let mut sizes = [0i128; 4];
+        for (ph, size) in sizes.iter_mut().enumerate() {
+            *size = self.phase_size_recovered(&forest, app, ph, bits)? as i128;
+        }
+        Ok(Some(live_size(sizes)))
     }
 
     /// [`Self::unified_live_size_at_bits`] for this node's own decisions: a
