@@ -370,6 +370,20 @@ pub enum ConfidentialStanding {
     NoVerifier,
 }
 
+/// Where the long confidential operations of an app-shard bundle stand on
+/// this node ([`ExecutionEngineManager::long_standing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LongStanding {
+    /// It has none, or one the current state refuses before its proof.
+    None,
+    /// This node has no proof worker: it gets no verdict on them.
+    NoWorker,
+    /// Each has its verdict here.
+    Cached,
+    /// One still needs its proof verified here.
+    Unverified,
+}
+
 /// One confidential operation as its verification estimate sees it: its
 /// bytes, and the least time its verification takes by its structure (a
 /// shield's sources), which no measurement lowers.
@@ -955,6 +969,61 @@ impl ExecutionEngineManager {
         }
     }
 
+    /// Where the long confidential operations of a canonical bundle for the
+    /// token application at `address` stand on this node. Long: large, or a
+    /// batch shield (`dispatch::is_long_operation`, which
+    /// [`Self::operation_known_to_fit`] never lets fit). Read from the bytes
+    /// and the type alone, so every node calls the same bundles long, one
+    /// without a proof worker or a measurement of their size class too.
+    pub fn long_standing(&self, address: &[u8], bundle_bytes: &[u8]) -> LongStanding {
+        #[cfg(feature = "native-proof")]
+        {
+            use crate::token_intrinsic::dispatch;
+            let Some(application) = address.get(..32) else {
+                return LongStanding::None;
+            };
+            if !self
+                .select_engine(application)
+                .is_ok_and(|name| name == "token")
+            {
+                return LongStanding::None;
+            }
+            let pair = [(application.to_vec(), bundle_bytes.to_vec())];
+            let long: Vec<_> = TokenExecutionEngine::confidential_operations(&pair)
+                .into_iter()
+                .filter(|(_, bytes, tp)| {
+                    let floor_secs = dispatch::verify_floor_secs(bytes, *tp);
+                    dispatch::is_long_operation(bytes.len(), floor_secs)
+                })
+                .collect();
+            if long.is_empty() {
+                return LongStanding::None;
+            }
+            let Some((policy, _)) = self.bundle_operations(application, bundle_bytes) else {
+                return LongStanding::NoWorker;
+            };
+            let unverified = self.unverified_confidential_operations(&pair);
+            if unverified
+                .iter()
+                .any(|operation| dispatch::is_long_operation(operation.bytes, operation.floor_secs))
+            {
+                LongStanding::Unverified
+            } else if long
+                .iter()
+                .all(|(address, bytes, tp)| policy.verdict_cached(address, bytes, *tp))
+            {
+                LongStanding::Cached
+            } else {
+                LongStanding::None
+            }
+        }
+        #[cfg(not(feature = "native-proof"))]
+        {
+            let _ = (address, bundle_bytes);
+            LongStanding::None
+        }
+    }
+
     /// Whether a canonical bundle holds confidential operations and each has
     /// passed verification on this node: an accepted verdict, or no worker
     /// proof to verify and no refusal before native work. False without a
@@ -1114,10 +1183,9 @@ impl ExecutionEngineManager {
     }
 
     /// Whether verifying confidential operation `operation` is known to take
-    /// at most `budget_secs` on this node: it is below the size verified in
-    /// the background whatever was measured, its structure's floor fits, and
-    /// its size class was measured from accepted verdicts and fits. Always
-    /// without the native prover.
+    /// at most `budget_secs` on this node: it is not long, whatever was
+    /// measured ([`Self::long_standing`]), and its size class was measured
+    /// from accepted verdicts and fits. Always without the native prover.
     pub fn operation_known_to_fit(operation: &OperationEstimate, budget_secs: f64) -> bool {
         #[cfg(feature = "native-proof")]
         {

@@ -158,10 +158,14 @@ async fn a_leader_proposes_sixty_four_one_proof_bundles() {
 #[tokio::test]
 async fn a_leader_proposes_eight_batch_shields() {
     let rig = rig(half(false), Proofs::Unconfigured);
+    // Past the time a leader holds a long bundle for its committee.
+    let arrived = std::time::Instant::now()
+        .checked_sub(super::MAX_PROOF_HOLD)
+        .unwrap();
     for n in 0..9 {
-        assert!(rig
-            .collector
-            .add_message(0, bundle(vec![carrier(BATCH_SHIELD, n)])));
+        let shield = bundle(vec![carrier(BATCH_SHIELD, n)]);
+        super::stamp_arrival(&rig.leader.routing_seen, &shield, arrived, &|_| false);
+        assert!(rig.collector.add_message(0, shield));
     }
     // A request of a type no converter reads carries no proof.
     let mut unproven = 0x0000_0201u32.to_be_bytes().to_vec();

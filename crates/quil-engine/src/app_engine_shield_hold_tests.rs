@@ -31,6 +31,8 @@ pub(super) enum Proofs {
     /// A policy over a worker that accepts any proof after 0.3 s, one at a
     /// time.
     Accepting,
+    /// [`Proofs::Accepting`], ten at a time.
+    AcceptingTen,
 }
 
 /// What a proof holds for the [`Proofs::Refuting`] worker to reject it.
@@ -95,12 +97,20 @@ pub(super) fn rig(filter: Vec<u8>, proofs: Proofs) -> Rig {
                 .unwrap()
                 .with_concurrency(8)
                 .unwrap()
-        } else if proofs == Proofs::Accepting {
+        } else if matches!(proofs, Proofs::Accepting | Proofs::AcceptingTen) {
             use std::os::unix::fs::PermissionsExt;
             let script = dir.join("accepting-worker");
             std::fs::write(&script, "#!/bin/sh\ncat > /dev/null\nsleep 0.3\nexit 80\n").unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-            WorkerVerifier::new(script, 1, std::time::Duration::from_secs(30)).unwrap()
+            let slots = if proofs == Proofs::AcceptingTen {
+                10
+            } else {
+                1
+            };
+            WorkerVerifier::new(script, 1, std::time::Duration::from_secs(30))
+                .unwrap()
+                .with_concurrency(slots)
+                .unwrap()
         } else if proofs == Proofs::Busy {
             let path = dir.join("slots");
             let worker = worker
@@ -1070,6 +1080,13 @@ async fn control_what_nobody_holds_back_ages_out() {
     rig.engine
         .handle_prover_message(&bundle(vec![junk_shield(1, [0xbf; 32], 1024)]));
     assert_eq!(rig.collector.total_pending(), 3);
+    // Past the time a leader holds a long bundle for its committee.
+    let earlier = std::time::Instant::now()
+        .checked_sub(MAX_PROOF_HOLD)
+        .unwrap();
+    for seen in rig.leader.routing_seen.lock().unwrap().values_mut() {
+        seen.arrived = earlier;
+    }
     for rank in [1000, 2000, 3000] {
         turn(&rig.leader, rank);
     }
@@ -1276,7 +1293,8 @@ async fn a_transfer_of_another_shard_is_held_only_until_its_routing_fallback() {
     {
         let mut seen = rig.leader.routing_seen.lock().unwrap();
         let earlier = std::time::Instant::now()
-            .checked_sub(ROUTED_FALLBACK * 2)
+            // Its turn here, and the hold a long bundle has from then on.
+            .checked_sub(ROUTED_FALLBACK + MAX_PROOF_HOLD)
             .unwrap();
         for hash in &taken {
             seen.get_mut(hash).unwrap().arrived = earlier;

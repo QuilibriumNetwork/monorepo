@@ -18,6 +18,7 @@ use tracing::{debug, error, info, warn};
 
 use quil_consensus::models::{Identity, State, Unique};
 use quil_execution::global_intrinsic::storage_seat;
+use quil_execution::manager::LongStanding;
 
 use quil_types::consensus::{AppFrameValidator, ProverRegistry};
 use quil_types::crypto::FrameProver;
@@ -2351,6 +2352,10 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 )
             })
             .collect();
+        // Each confidential bundle's stamped arrival (`None`: its stamp was
+        // pruned) and how long after it this shard's turn to propose it comes.
+        let mut arrivals: HashMap<[u8; 32], (Option<std::time::Instant>, std::time::Duration)> =
+            HashMap::new();
         if operations.iter().any(|ops| *ops > 0) {
             let listed = self
                 .prover_registry
@@ -2385,6 +2390,26 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 .map(|canon| quil_execution::ExecutionEngineManager::shield_source(canon))
                 .collect();
             let now = std::time::Instant::now();
+            // Before `routing_waits`, which stamps the missing ones now.
+            {
+                let seen = self.routing_seen.lock().unwrap_or_else(|e| e.into_inner());
+                for ((hash, ops), source) in hashes.iter().zip(&operations).zip(&sources) {
+                    if *ops > 0 {
+                        let turn = if source.is_some() || shards.is_empty() {
+                            0
+                        } else {
+                            routing_offset(&self.filter, &shards, hash).unwrap_or(1)
+                        };
+                        arrivals.insert(
+                            *hash,
+                            (
+                                seen.get(hash).map(|entry| entry.arrived),
+                                ROUTED_FALLBACK * turn as u32,
+                            ),
+                        );
+                    }
+                }
+            }
             // A private parent's collector is a copy, which may lack what the
             // engine's holds: it expires no stamp.
             let (waited, first_seen) = routing_waits(
@@ -2475,42 +2500,100 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // next, so arrivals queued ahead of it never hold it longer): a frame
         // carrying it held every member's materialization, and nobody
         // proposes past a frame it has not materialized (1,150 s without a
-        // QUIL frame on a devnet, 2026-10-29). Members verify in arrival
-        // order, so they hold its verdict when its leader does. The rest are
-        // carried while their estimated verification fits the per-frame
-        // budget, the first even when it alone exceeds it, and verify when
-        // the frame executes, as before. A bundle whose background verification failed
-        // `admission_verify::MAX_FAILURES` times on this node is left out and
-        // ages out of the pool; one that cannot be queued is budgeted as
-        // before. Held bundles are carried forward to this rank, not dropped,
-        // so waiting never ages them out of retention.
+        // QUIL frame on a devnet, 2026-10-29). Members verify it at their own
+        // pace, many after their leader, so a long bundle whose verdict is
+        // cached is held further, until its committee has likely verified it
+        // too (`LongHolds`); a leader without a proof worker holds it for the
+        // longest hold. The rest are carried while their estimated
+        // verification fits the per-frame budget, the first even when it alone
+        // exceeds it, and verify when the frame executes, as before. A bundle
+        // whose background verification failed `admission_verify::MAX_FAILURES`
+        // times on this node is left out and ages out of the pool; a long one
+        // that cannot be queued is held too, and offered to the queue again.
+        // Held bundles are carried forward to this rank, not dropped, so
+        // waiting never ages them out of retention.
+        // The long bundles this proposal's holds let through: age and verdict.
+        let mut long_carried: HashMap<[u8; 32], (Option<std::time::Duration>, &'static str)> =
+            HashMap::new();
         if let Some(manager) = self.execution_engine.as_ref() {
-            if let Some(budget_secs) = manager.token_verification_budget() {
+            // Without a proof worker nothing verifies here, so nothing is
+            // budgeted; a long bundle is still held for the committee.
+            let budget = manager.token_verification_budget();
+            if budget.is_some() || !arrivals.is_empty() {
+                let budget_secs = budget.unwrap_or(f64::INFINITY);
                 let application = &self.app_address[..self.app_address.len().min(32)];
                 let queue = crate::admission_verify::global();
-                let proofs: Vec<BundleProofs> = canonical_requests
+                let mut proofs: Vec<BundleProofs> = canonical_requests
                     .iter()
-                    .map(|canon| bundle_proofs(manager, queue, application, canon, budget_secs))
+                    .map(|canon| {
+                        budget.map_or_else(BundleProofs::default, |budget_secs| {
+                            bundle_proofs(manager, queue, application, canon, budget_secs)
+                        })
+                    })
                     .collect();
+                let now = std::time::Instant::now();
+                let (indices, bundles): (Vec<usize>, Vec<LongBundle>) = canonical_requests
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !proofs[*index].released)
+                    .filter_map(|(index, canon)| {
+                        let standing = manager.long_standing(application, canon);
+                        if standing == LongStanding::None {
+                            return None;
+                        }
+                        let digest = crate::admission_verify::digest(canon);
+                        let (arrived, turn) = arrivals.get(&digest).copied().unwrap_or_default();
+                        let bundle = LongBundle {
+                            digest,
+                            arrived,
+                            turn,
+                            standing,
+                            took: queue.check_took(&digest),
+                        };
+                        Some((index, bundle))
+                    })
+                    .unzip();
+                let (choices, ended) = LONG_HOLDS.lock().unwrap_or_else(|e| e.into_inner()).turn(
+                    &self.filter,
+                    &bundles,
+                    committee_hold(active_count),
+                    now,
+                );
+                for ((index, bundle), choice) in indices.iter().zip(&bundles).zip(&choices) {
+                    proofs[*index].held = !choice.carry;
+                    if choice.carry {
+                        long_carried.insert(bundle.digest, (choice.age, choice.verdict));
+                    }
+                }
+                note_long_holds(&self.filter, frame_number, &bundles, &choices, &ended);
                 let selection = verification_budget_selection(&proofs, budget_secs);
-                // A long bundle held past `MAX_PROOF_HOLD` verifies next on
-                // this node, behind the frames waiting and ahead of the
-                // arrivals, one per shard at a time: the queue may hold
-                // arrivals ahead of it for longer than any one of them takes.
-                let held_long: Vec<[u8; 32]> = selection
+                // A long bundle its committee may have verified by now, or
+                // another held past `MAX_PROOF_HOLD`, verifies next on this
+                // node, behind the frames waiting and ahead of the arrivals,
+                // one per shard at a time: the queue may hold arrivals ahead
+                // of it for longer than any one of them takes, or be full.
+                let ahead_from: HashMap<[u8; 32], std::time::Instant> = bundles
+                    .iter()
+                    .zip(&choices)
+                    .filter_map(|(bundle, choice)| Some((bundle.digest, choice.ahead_from?)))
+                    .collect();
+                let held_long: Vec<([u8; 32], Option<std::time::Instant>)> = selection
                     .iter()
                     .zip(&proofs)
                     .zip(&canonical_requests)
                     .filter(|((choice, proofs), _)| {
-                        **choice == Budgeted::Hold && proofs.long && proofs.verifying
+                        **choice == Budgeted::Hold
+                            && proofs.long
+                            && (proofs.held || proofs.verifying)
                     })
                     .map(|(_, canon)| crate::admission_verify::digest(canon))
+                    .map(|digest| (digest, ahead_from.get(&digest).copied()))
                     .collect();
                 let due = PROOF_HOLDS.lock().unwrap_or_else(|e| e.into_inner()).due(
                     &self.filter,
                     &held_long,
                     |digest| queue.pending(digest),
-                    std::time::Instant::now(),
+                    now,
                 );
                 if let Some((digest, held_for)) = due {
                     if let Some(canon) = canonical_requests
@@ -2532,8 +2615,8 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                             verifying,
                             scope = "this node",
                             action = "an expected wait: a later proposal carries it once it verified",
-                            "confidential bundle held for its background verification past the hold bound \
-                             verifies next on this node"
+                            "confidential bundle held for its background verification past the time its \
+                             committee needs, or the hold bound, verifies next on this node"
                         );
                     }
                 }
@@ -2547,7 +2630,6 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 let materialized = self
                     .shard_mat_frame
                     .load(std::sync::atomic::Ordering::SeqCst);
-                let now = std::time::Instant::now();
                 let verified: Vec<(usize, [u8; 32])> = selection
                     .iter()
                     .zip(&origins)
@@ -2602,17 +2684,20 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                         .zip(&proofs)
                         .filter(|(choice, proofs)| **choice == Budgeted::Hold && proofs.verifying)
                         .count();
-                    if budget_note_due(&self.filter, std::time::Instant::now()) {
+                    let for_committee = proofs.iter().filter(|proofs| proofs.held).count();
+                    if budget_note_due(&self.filter, now) {
                         info!(
                             frame = frame_number,
                             rank,
                             deferred = held.len(),
                             verifying,
+                            for_committee,
                             released,
                             budget_secs,
                             "deferring confidential token bundles: proofs verifying in the background \
-                             (verifying) or beyond the proof-verification budget ride a later frame; \
-                             released ones failed to verify on this node and are left out"
+                             (verifying), long ones the committee may still be verifying (for_committee) \
+                             or beyond the proof-verification budget ride a later frame; released ones \
+                             failed to verify on this node and are left out"
                         );
                     }
                     held_back.extend(held);
@@ -2763,6 +2848,15 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 &self.mempool,
                 self.execution_engine.as_ref(),
             );
+        }
+        // Past every bound above, so each line is of a bundle in the frame.
+        if !long_carried.is_empty() {
+            for canon in &canonical_requests {
+                let digest = crate::admission_verify::digest(canon);
+                if let Some((age, verdict)) = long_carried.get(&digest) {
+                    note_long_carried(&self.filter, frame_number, &digest, *age, verdict);
+                }
+            }
         }
         // The leader executes these after finalization like every member;
         // start verifying their proofs now.
@@ -5625,11 +5719,12 @@ impl AppConsensusEngine {
     /// shield held every member's engine for 5-14 min, and the members, who
     /// built no storage snapshot meanwhile, were kicked (devnet, 2026-10-29).
     /// The caller keeps the frame and retries (`PROOF_VERIFICATION_PENDING`).
-    /// A leader carries such an operation only once it verified it, and
-    /// members verify in arrival order, so a member waits here only when it
-    /// trails the leader; the queue then verifies what frames wait on first,
-    /// ahead of vote-time warm-ups and arrivals, and its background work
-    /// leaves the first node-wide worker slot to frames.
+    /// A leader carries a long operation only once it verified it and its
+    /// committee had time to ([`LongHolds::turn`]), so a member waits here
+    /// when it is slower than that, or when the leader holds it for less; the
+    /// queue then verifies what frames wait on first, ahead of vote-time
+    /// warm-ups and arrivals, and its background work leaves the first
+    /// node-wide worker slot to frames.
     /// The wait lasts until the verdicts are cached, warning every
     /// [`PROOF_DEFERRAL_OVERRUN`]. `None`: materialize now — every verdict is
     /// cached, the operations left are known to verify within the budget
@@ -5708,10 +5803,20 @@ impl AppConsensusEngine {
             );
         match decision {
             Deferral::Wait { first: true, .. } => {
+                let header = self
+                    .clock_store
+                    .get_shard_clock_frame_header(&self.filter, frame_number)
+                    .ok();
                 info!(
                     core_id = self.core_id,
                     filter = %hex::encode(&self.filter),
                     frame = frame_number,
+                    prover = header.as_ref().map(|header| {
+                        hex::encode(&header.prover[..header.prover.len().min(8)])
+                    }),
+                    prover_age_secs = header
+                        .as_ref()
+                        .and_then(|header| carried_at_age(&waiting, header.timestamp)),
                     operations = unverified.len(),
                     estimate_secs = estimate_secs.round() as u64,
                     queued_ahead,
@@ -5722,7 +5827,8 @@ impl AppConsensusEngine {
                     scope = "this worker",
                     action = "an expected wait: the frame materializes once its proofs verify; this worker keeps \
                               voting and serving its seats meanwhile; bundles says when each first reached this \
-                              node and whether it was verified on arrival",
+                              node and whether it was verified on arrival, prover_age_secs how long after the \
+                              newest of them did its prover carried it",
                     "app-shard frame materialization waits for its proof verification on a background thread"
                 );
                 Some(QuilError::ExecutionUnavailable(
@@ -17879,6 +17985,9 @@ struct BundleProofs {
     /// Its background verification failed `admission_verify::MAX_FAILURES`
     /// times on this node.
     released: bool,
+    /// It is long, and its committee may still be verifying it
+    /// ([`LongHolds::turn`]).
+    held: bool,
 }
 
 /// Whether a bundle whose unverified confidential operations are
@@ -17944,15 +18053,17 @@ fn bundle_proofs(
         long,
         verifying,
         released,
+        held: false,
     }
 }
 
 /// What a proposal does with each collected bundle under the
-/// proof-verification budget (`budget_secs` worker-seconds). Bundles whose
-/// proofs need no more verification are carried. A released bundle is left
-/// out. A long one verifying in the background is held until it is
-/// verified; held past [`MAX_PROOF_HOLD`], it verifies next on this node
-/// ([`ProofHolds::due`]). The rest are taken in collection
+/// proof-verification budget (`budget_secs` worker-seconds). A long bundle
+/// the committee may still be verifying is held ([`LongHolds::turn`]).
+/// Others whose proofs need no more verification are carried. A released
+/// bundle is left out. One of an unmeasured size verifying in the background
+/// is held until it is verified; held past [`MAX_PROOF_HOLD`], it verifies
+/// next on this node ([`ProofHolds::due`]). The rest are taken in collection
 /// (arrival) order while their estimated verification fits the budget, the
 /// first even when it alone exceeds it. Every shard of the application
 /// collects the same submissions in much the same order, so the shards a
@@ -17964,6 +18075,9 @@ fn verification_budget_selection(bundles: &[BundleProofs], budget_secs: f64) -> 
     bundles
         .iter()
         .map(|bundle| {
+            if bundle.held {
+                return Budgeted::Hold;
+            }
             if bundle.unverified == 0 {
                 return Budgeted::Carry;
             }
@@ -18369,11 +18483,318 @@ impl ShieldsElsewhere {
     }
 }
 
-/// Whether a proposal of shard `filter` may log the bundles it defers: at
-/// most once a minute per shard, since a held bundle is deferred by every
-/// proposal while it verifies.
-/// How long a proposal holds a long bundle verifying in the background
-/// before this node verifies it next ([`ProofHolds::due`]). Two batch-shield
+/// How long after a long bundle reached this shard its leader carries it,
+/// verified here: its members verify it at their own pace, and one that has
+/// not materializes no frame past the one carrying it. A quorum has it by
+/// then, where the committee can miss a member; and where it cannot, all of
+/// them ([`LongHolds::turn`]).
+const COMMITTEE_HOLD: std::time::Duration = std::time::Duration::from_secs(150);
+const COMMITTEE_HOLD_NO_MARGIN: std::time::Duration = std::time::Duration::from_secs(300);
+/// What separates the long bundles a shard's leaders carry: a member
+/// verifies them in turn.
+const LONG_HOLD_SPACING: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a long bundle no proposal collects is remembered.
+const LONG_HOLD_MEMORY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// How long a committee of `members` is given to verify a long bundle.
+fn committee_hold(members: usize) -> std::time::Duration {
+    // How many members may be missing from a quorum.
+    if members.saturating_sub(1) / 3 == 0 {
+        COMMITTEE_HOLD_NO_MARGIN
+    } else {
+        COMMITTEE_HOLD
+    }
+}
+
+/// One long bundle as a proposal collected it.
+#[derive(Clone, Copy, Debug)]
+struct LongBundle {
+    digest: [u8; 32],
+    /// Its stamped arrival at this shard; `None` when the stamp was pruned.
+    arrived: Option<std::time::Instant>,
+    /// How long after its arrival this shard's turn to propose it comes.
+    turn: std::time::Duration,
+    standing: LongStanding,
+    /// How long verifying it took on this node, once it did.
+    took: Option<std::time::Duration>,
+}
+
+/// What a proposal does with one long bundle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LongChoice {
+    carry: bool,
+    /// Since it reached this shard; `None` when that is not known.
+    age: Option<std::time::Duration>,
+    /// What this node knows of its proofs, for the line of a carried one.
+    verdict: &'static str,
+    /// From when it verifies ahead of the arrivals, not verified here yet.
+    ahead_from: Option<std::time::Instant>,
+    /// It reached [`MAX_PROOF_HOLD`] unverified; set once.
+    overdue: bool,
+}
+
+/// A hold that reached [`MAX_PROOF_HOLD`] unverified ended: the bundle, how
+/// long after its arrival, and whether it verified here.
+type LongHoldEnd = ([u8; 32], std::time::Duration, bool);
+
+#[derive(Clone, Copy, Debug)]
+struct LongHold {
+    arrived: std::time::Instant,
+    /// Nothing says when it arrived, and it is verified: never held.
+    arrival_unknown: bool,
+    turn: std::time::Duration,
+    hold: std::time::Duration,
+    /// Verified here, or no proof worker to verify it with.
+    ready: bool,
+    /// How long after its start it was due, set once carried: it stays so,
+    /// whatever arrives later.
+    carried: Option<std::time::Duration>,
+    /// It was reported held past [`MAX_PROOF_HOLD`], and that this ended.
+    overdue: bool,
+    ended: bool,
+    seen: std::time::Instant,
+}
+
+impl LongHold {
+    fn start(&self) -> std::time::Instant {
+        self.arrived + self.turn
+    }
+}
+
+/// The long bundles each shard's leaders on this node hold for their
+/// committee, by `(filter, submission)`. It keeps its own start of each hold:
+/// the arrival clock may drop a stamp while the bundle is held.
+#[derive(Default)]
+struct LongHolds {
+    held: HashMap<(Vec<u8>, [u8; 32]), LongHold>,
+}
+
+static LONG_HOLDS: std::sync::LazyLock<std::sync::Mutex<LongHolds>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl LongHolds {
+    /// What a proposal of shard `filter` at `now` does with each of the long
+    /// bundles it collected, all of them in `bundles`, and the reported holds
+    /// that ended. A bundle's hold starts when it arrived, or at this shard's
+    /// turn when another is designated for it, which so keeps its head start.
+    ///
+    /// - Not verified here: held, however long.
+    /// - Verified here: carried `base` after the start, or 1.25 times what
+    ///   verifying it took here if that is longer, at most
+    ///   [`MAX_PROOF_HOLD`]; at once when nothing says when it arrived.
+    /// - No proof worker: carried [`MAX_PROOF_HOLD`] after the start.
+    /// - Several: each at least [`LONG_HOLD_SPACING`] after the one before
+    ///   it, of `bundles` and those carried here, still within
+    ///   [`MAX_PROOF_HOLD`] of its own start.
+    fn turn(
+        &mut self,
+        filter: &[u8],
+        bundles: &[LongBundle],
+        base: std::time::Duration,
+        now: std::time::Instant,
+    ) -> (Vec<LongChoice>, Vec<LongHoldEnd>) {
+        self.held
+            .retain(|_, hold| now.saturating_duration_since(hold.seen) < LONG_HOLD_MEMORY);
+        for bundle in bundles {
+            let arrived = bundle.arrived.unwrap_or(now);
+            let hold = self
+                .held
+                .entry((filter.to_vec(), bundle.digest))
+                .or_insert(LongHold {
+                    arrived,
+                    arrival_unknown: bundle.arrived.is_none()
+                        && bundle.standing == LongStanding::Cached,
+                    turn: bundle.turn,
+                    hold: MAX_PROOF_HOLD,
+                    ready: false,
+                    carried: None,
+                    overdue: false,
+                    ended: false,
+                    seen: now,
+                });
+            hold.arrived = hold.arrived.min(arrived);
+            hold.turn = hold.turn.min(bundle.turn);
+            hold.ready = bundle.standing != LongStanding::Unverified;
+            hold.hold = match bundle.standing {
+                LongStanding::NoWorker => MAX_PROOF_HOLD,
+                _ => bundle
+                    .took
+                    .map_or(base, |took| base.max(took.mul_f64(1.25)))
+                    .min(MAX_PROOF_HOLD),
+            };
+            hold.seen = now;
+        }
+        if self.held.len() > PROOF_HOLD_ENTRIES {
+            let mut by_seen: Vec<_> = self
+                .held
+                .iter()
+                .map(|(key, hold)| (hold.seen, key.clone()))
+                .collect();
+            by_seen.sort_by_key(|(seen, _)| *seen);
+            let excess = self.held.len() - PROOF_HOLD_ENTRIES;
+            for (_, key) in by_seen.into_iter().take(excess) {
+                self.held.remove(&key);
+            }
+        }
+        // One carried here spaces those after it whether this turn collected
+        // it or not, as its frame may not have finalized; the others only
+        // while they are collected.
+        let mut ready: Vec<([u8; 32], &mut LongHold)> = self
+            .held
+            .iter_mut()
+            .filter(|((shard, _), hold)| {
+                let waiting = hold.ready && hold.seen == now;
+                shard == filter && !hold.arrival_unknown && (waiting || hold.carried.is_some())
+            })
+            .map(|((_, digest), hold)| (*digest, hold))
+            .collect();
+        ready.sort_by_key(|(digest, hold)| (hold.start(), *digest));
+        let mut previous: Option<std::time::Instant> = None;
+        for (_, hold) in ready {
+            let start = hold.start();
+            let due = hold.carried.map_or_else(
+                || {
+                    let spaced = previous.map(|due| due + LONG_HOLD_SPACING);
+                    (start + hold.hold)
+                        .max(spaced.unwrap_or(start))
+                        .min(start + MAX_PROOF_HOLD)
+                },
+                |after| start + after,
+            );
+            if now >= due {
+                hold.carried = Some(due.saturating_duration_since(start));
+            }
+            previous = previous.max(Some(due));
+        }
+        let choices = bundles
+            .iter()
+            .map(|bundle| {
+                let key = (filter.to_vec(), bundle.digest);
+                let Some(hold) = self.held.get_mut(&key) else {
+                    // Past the entries kept: held until a turn has room.
+                    return LongChoice {
+                        carry: false,
+                        age: None,
+                        verdict: "not_queued",
+                        ahead_from: None,
+                        overdue: false,
+                    };
+                };
+                let bound = hold.start() + MAX_PROOF_HOLD;
+                let unverified = bundle.standing == LongStanding::Unverified;
+                let overdue = unverified && !hold.overdue && now >= bound;
+                hold.overdue |= overdue;
+                LongChoice {
+                    // Never unverified where this node can verify it.
+                    carry: (hold.arrival_unknown || hold.carried.is_some()) && !unverified,
+                    age: (!hold.arrival_unknown)
+                        .then(|| now.saturating_duration_since(hold.arrived)),
+                    verdict: match bundle.standing {
+                        LongStanding::NoWorker => "no_worker",
+                        LongStanding::Cached if hold.arrival_unknown || now >= bound => {
+                            "hold_ended"
+                        }
+                        LongStanding::Cached => "cached",
+                        _ => "not_queued",
+                    },
+                    ahead_from: unverified.then(|| hold.start() + hold.hold),
+                    overdue,
+                }
+            })
+            .collect();
+        let held: std::collections::HashSet<&[u8; 32]> = bundles
+            .iter()
+            .filter(|bundle| bundle.standing == LongStanding::Unverified)
+            .map(|bundle| &bundle.digest)
+            .collect();
+        let mut ends = Vec::new();
+        for ((shard, digest), hold) in &mut self.held {
+            if shard == filter && hold.overdue && !hold.ended && !held.contains(digest) {
+                hold.ended = true;
+                let age = now.saturating_duration_since(hold.arrived);
+                ends.push((*digest, age, hold.ready));
+            }
+        }
+        (choices, ends)
+    }
+}
+
+/// Report the holds that reached [`MAX_PROOF_HOLD`] unverified, once each,
+/// and their end.
+fn note_long_holds(
+    filter: &[u8],
+    frame: u64,
+    bundles: &[LongBundle],
+    choices: &[LongChoice],
+    ended: &[LongHoldEnd],
+) {
+    for (bundle, choice) in bundles.iter().zip(choices) {
+        if choice.overdue {
+            warn!(
+                filter = %hex::encode(filter),
+                frame,
+                bundle = %hex::encode(&bundle.digest[..4]),
+                age_secs = choice.age.map(|age| age.as_secs()),
+                scope = "this process's proof worker",
+                action = "it stays held and verifies ahead of the arrivals; if this repeats, check the proof \
+                          worker (proofWorker settings, memory, CPU)",
+                "confidential bundle not verified on this node within the hold bound"
+            );
+        }
+    }
+    for (digest, age, verified) in ended {
+        info!(
+            filter = %hex::encode(filter),
+            frame,
+            bundle = %hex::encode(&digest[..4]),
+            age_secs = age.as_secs(),
+            verified,
+            scope = "this node",
+            "confidential bundle held past the hold bound is no longer held (verified: it verified here; \
+             else it failed to verify or left this shard's pool)"
+        );
+    }
+}
+
+/// Seconds from the arrival here of the newest of the submissions `digests`
+/// to `timestamp` (Unix milliseconds) of the frame carrying them: 0 when the
+/// frame is older, `None` when none arrived here.
+fn carried_at_age(digests: &[[u8; 32]], timestamp: i64) -> Option<u64> {
+    let newest = digests
+        .iter()
+        .filter_map(crate::admission_verify::arrival)
+        .map(|(at, _)| at.elapsed())
+        .min()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let arrived_ms = now.checked_sub(newest)?.as_millis();
+    let timestamp = u128::try_from(timestamp).ok()?;
+    u64::try_from(timestamp.saturating_sub(arrived_ms) / 1000).ok()
+}
+
+/// Report that a proposal carries a long bundle: `age` since it reached this
+/// shard and what this node knew of its proofs.
+fn note_long_carried(
+    filter: &[u8],
+    frame: u64,
+    digest: &[u8; 32],
+    age: Option<std::time::Duration>,
+    verdict: &'static str,
+) {
+    info!(
+        filter = %hex::encode(filter),
+        frame,
+        bundle = %hex::encode(&digest[..4]),
+        age_secs = age.map(|age| age.as_secs()),
+        verdict,
+        "confidential bundle carried"
+    );
+}
+
+/// The longest a proposal holds a long bundle verified here, and how long one
+/// of an unmeasured size verifies in the background before this node verifies
+/// it next ([`ProofHolds::due`]). Two batch-shield
 /// verifications and more (240-470 s each, mainnet and devnet,
 /// 2026-10-29..31), well under the 30 min a frame waits between warnings.
 const MAX_PROOF_HOLD: std::time::Duration = std::time::Duration::from_secs(600);
@@ -18396,18 +18817,19 @@ static PROOF_HOLDS: std::sync::LazyLock<std::sync::Mutex<ProofHolds>> =
 
 impl ProofHolds {
     /// Note that a proposal of shard `filter` holds the long bundles `held`
-    /// at `now`; the one to verify next, and how long it was held: the
-    /// longest held at least [`MAX_PROOF_HOLD`], unless the one this shard
+    /// at `now`, each with when it verifies next (`None`: once held for
+    /// [`MAX_PROOF_HOLD`]); the one to verify next, and how long it was held:
+    /// the longest held of those whose time came, unless the one this shard
     /// sent ahead is still held and verifying (`pending`). A bundle not held
     /// for [`MAX_PROOF_HOLD`] is forgotten.
     fn due(
         &mut self,
         filter: &[u8],
-        held: &[[u8; 32]],
+        held: &[([u8; 32], Option<std::time::Instant>)],
         pending: impl Fn(&[u8; 32]) -> bool,
         now: std::time::Instant,
     ) -> Option<([u8; 32], std::time::Duration)> {
-        for digest in held {
+        for (digest, _) in held {
             self.held
                 .entry((filter.to_vec(), *digest))
                 .and_modify(|(_, seen)| *seen = now)
@@ -18428,19 +18850,17 @@ impl ProofHolds {
             }
         }
         if let Some(promoted) = self.promoted.get(filter) {
-            if held.contains(promoted) && pending(promoted) {
+            if held.iter().any(|(digest, _)| digest == promoted) && pending(promoted) {
                 return None;
             }
             self.promoted.remove(filter);
         }
         let (digest, since) = held
             .iter()
-            .filter_map(|digest| {
-                self.held
-                    .get(&(filter.to_vec(), *digest))
-                    .map(|(since, _)| (*digest, *since))
+            .filter_map(|(digest, ahead_from)| {
+                let (since, _) = self.held.get(&(filter.to_vec(), *digest))?;
+                (now >= ahead_from.unwrap_or(*since + MAX_PROOF_HOLD)).then_some((*digest, *since))
             })
-            .filter(|(_, since)| now.saturating_duration_since(*since) >= MAX_PROOF_HOLD)
             .min_by_key(|(_, since)| *since)?;
         self.promoted.insert(filter.to_vec(), digest);
         Some((digest, now.saturating_duration_since(since)))
@@ -18595,6 +19015,9 @@ fn oldest_arrival(
         .unwrap_or_default()
 }
 
+/// Whether a proposal of shard `filter` may log the bundles it defers: at
+/// most once a minute per shard, since a held bundle is deferred by every
+/// proposal while it verifies.
 fn budget_note_due(filter: &[u8], now: std::time::Instant) -> bool {
     static NOTES: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<Vec<u8>, std::time::Instant>>,
@@ -30362,7 +30785,7 @@ mod tests {
             unverified_secs: 300.0,
             long: true,
             verifying: true,
-            released: false,
+            ..Default::default()
         };
         assert_eq!(
             verification_budget_selection(&[long, BundleProofs::default()], 6.0),
@@ -30430,6 +30853,7 @@ mod tests {
                     long: true,
                     verifying: queue.pending(&digest),
                     released: queue.released(&digest),
+                    held: false,
                 }
             }
         };
@@ -30458,6 +30882,7 @@ mod tests {
                 long: true,
                 verifying: queue.pending(&other),
                 released: queue.released(&other),
+                held: false,
             };
             let expected = if runs < MAX_FAILURES as usize {
                 Budgeted::Hold
@@ -30780,53 +31205,257 @@ mod tests {
         let (a, b, c) = ([0xa; 32], [0xb; 32], [0xc; 32]);
         let mut holds = ProofHolds::default();
         let pending = |digest: &[u8; 32]| digest == &a;
-        assert_eq!(holds.due(&shard, &[a], pending, at(0)), None);
-        assert_eq!(holds.due(&shard, &[a, b], pending, at(60)), None);
-        assert_eq!(holds.due(&other, &[c], pending, at(60)), None);
-        assert_eq!(holds.due(&shard, &[a, b], pending, at(bound - 1)), None);
-        assert_eq!(holds.due(&other, &[c], pending, at(bound - 1)), None);
+        assert_eq!(holds.due(&shard, &[(a, None)], pending, at(0)), None);
         assert_eq!(
-            holds.due(&shard, &[a, b], pending, at(bound)),
+            holds.due(&shard, &[(a, None), (b, None)], pending, at(60)),
+            None
+        );
+        assert_eq!(holds.due(&other, &[(c, None)], pending, at(60)), None);
+        assert_eq!(
+            holds.due(&shard, &[(a, None), (b, None)], pending, at(bound - 1)),
+            None
+        );
+        assert_eq!(
+            holds.due(&other, &[(c, None)], pending, at(bound - 1)),
+            None
+        );
+        assert_eq!(
+            holds.due(&shard, &[(a, None), (b, None)], pending, at(bound)),
             Some((a, std::time::Duration::from_secs(bound))),
             "a bundle held past the bound stays behind the queue's arrivals"
         );
         // One per shard while it still verifies; other shards go on.
-        assert_eq!(holds.due(&shard, &[a, b], pending, at(bound + 70)), None);
         assert_eq!(
-            holds.due(&other, &[c], pending, at(bound + 70)),
+            holds.due(&shard, &[(a, None), (b, None)], pending, at(bound + 70)),
+            None
+        );
+        assert_eq!(
+            holds.due(&other, &[(c, None)], pending, at(bound + 70)),
             Some((c, std::time::Duration::from_secs(bound + 10)))
         );
         // Once it verified (no longer held), the next longest held goes.
         assert_eq!(
-            holds.due(&shard, &[b], pending, at(bound + 80)),
+            holds.due(&shard, &[(b, None)], pending, at(bound + 80)),
             Some((b, std::time::Duration::from_secs(bound + 20)))
         );
         // Released or verified elsewhere: no longer pending, the next goes
         // even while it is still held.
         let mut holds = ProofHolds::default();
-        assert_eq!(holds.due(&shard, &[a, b], |_| false, at(0)), None);
+        assert_eq!(
+            holds.due(&shard, &[(a, None), (b, None)], |_| false, at(0)),
+            None
+        );
         assert_eq!(
             holds
-                .due(&shard, &[a, b], |_| false, at(bound))
+                .due(&shard, &[(a, None), (b, None)], |_| false, at(bound))
                 .map(|d| d.0),
             Some(a)
         );
         assert_eq!(
             holds
-                .due(&shard, &[a, b], |_| false, at(bound + 1))
+                .due(&shard, &[(a, None), (b, None)], |_| false, at(bound + 1))
                 .map(|d| d.0),
             Some(a)
         );
         // A bundle not held for the bound is forgotten.
         let mut holds = ProofHolds::default();
-        assert_eq!(holds.due(&shard, &[a], pending, at(0)), None);
+        assert_eq!(holds.due(&shard, &[(a, None)], pending, at(0)), None);
         assert_eq!(holds.due(&shard, &[], pending, at(bound)), None);
         assert!(holds.held.is_empty());
-        assert_eq!(holds.due(&shard, &[a], pending, at(bound + 1)), None);
-        assert_eq!(holds.due(&shard, &[a], pending, at(2 * bound)), None);
+        assert_eq!(
+            holds.due(&shard, &[(a, None)], pending, at(bound + 1)),
+            None
+        );
+        assert_eq!(
+            holds.due(&shard, &[(a, None)], pending, at(2 * bound)),
+            None
+        );
         assert!(holds
-            .due(&shard, &[a], pending, at(2 * bound + 1))
+            .due(&shard, &[(a, None)], pending, at(2 * bound + 1))
             .is_some());
+        // One with a time of its own goes from then on.
+        let mut holds = ProofHolds::default();
+        let early = [(b, None), (a, Some(at(150)))];
+        assert_eq!(holds.due(&shard, &early, pending, at(0)), None);
+        assert_eq!(holds.due(&shard, &early, pending, at(149)), None);
+        assert_eq!(
+            holds.due(&shard, &early, pending, at(150)),
+            Some((a, std::time::Duration::from_secs(150)))
+        );
+    }
+
+    /// The hold of one long bundle: `base` after it arrived, 1.25 times what
+    /// verifying it took here if that is longer, never past
+    /// [`MAX_PROOF_HOLD`]; that long without a proof worker; without end
+    /// while it is not verified here, reported once at the bound and once
+    /// when it ends.
+    #[test]
+    fn a_long_bundle_is_held_for_its_committee_within_the_bound() {
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + std::time::Duration::from_secs(secs);
+        let secs = std::time::Duration::from_secs;
+        let shard = [1u8; 4];
+        let bundle = |standing, took: Option<u64>| LongBundle {
+            digest: [0xa; 32],
+            arrived: Some(start),
+            turn: secs(0),
+            standing,
+            took: took.map(secs),
+        };
+        for (standing, took, members, hold, verdict) in [
+            (LongStanding::Cached, None, 19, 150, "cached"),
+            (LongStanding::Cached, None, 4, 150, "cached"),
+            (LongStanding::Cached, None, 3, 300, "cached"),
+            (LongStanding::Cached, Some(100), 19, 150, "cached"),
+            (LongStanding::Cached, Some(200), 19, 250, "cached"),
+            (LongStanding::Cached, Some(3000), 19, 600, "hold_ended"),
+            (LongStanding::NoWorker, None, 19, 600, "no_worker"),
+        ] {
+            let mut holds = LongHolds::default();
+            let base = committee_hold(members);
+            let one = [bundle(standing, took)];
+            let (choices, _) = holds.turn(&shard, &one, base, at(hold - 1));
+            assert!(!choices[0].carry, "{standing:?} {took:?} {members}");
+            let (choices, _) = holds.turn(&shard, &one, base, at(hold));
+            assert_eq!(
+                choices[0],
+                LongChoice {
+                    carry: true,
+                    age: Some(secs(hold)),
+                    verdict,
+                    ahead_from: None,
+                    overdue: false,
+                },
+                "{standing:?} {took:?} {members}"
+            );
+        }
+        // Not verified here: held past the bound, reported once, and its end.
+        let mut holds = LongHolds::default();
+        let base = committee_hold(19);
+        let one = [bundle(LongStanding::Unverified, None)];
+        for (age, overdue) in [(599, false), (600, true), (610, false), (4000, false)] {
+            let (choices, ended) = holds.turn(&shard, &one, base, at(age));
+            assert!(!choices[0].carry, "carried unverified at {age} s");
+            assert_eq!(choices[0].ahead_from, Some(at(150)));
+            assert_eq!(choices[0].overdue, overdue, "{age} s");
+            assert!(ended.is_empty());
+        }
+        let one = [bundle(LongStanding::Cached, None)];
+        let (choices, ended) = holds.turn(&shard, &one, base, at(4010));
+        assert!(choices[0].carry);
+        assert_eq!(ended, [([0xa; 32], secs(4010), true)]);
+        assert!(holds.turn(&shard, &one, base, at(4020)).1.is_empty());
+    }
+
+    /// Long bundles ready together are carried [`LONG_HOLD_SPACING`] apart,
+    /// each within [`MAX_PROOF_HOLD`] of its own arrival, one carried stays
+    /// so, and one that does not verify delays none; the holds kept are
+    /// bounded.
+    #[test]
+    fn long_bundles_are_spaced_within_their_own_bound() {
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + std::time::Duration::from_secs(secs);
+        let secs = std::time::Duration::from_secs;
+        let shard = [1u8; 4];
+        let base = committee_hold(19);
+        let bundle = |n: u8, standing| LongBundle {
+            digest: [n; 32],
+            arrived: Some(start),
+            turn: secs(0),
+            standing,
+            took: None,
+        };
+        let mut holds = LongHolds::default();
+        let mut all = vec![bundle(0, LongStanding::Unverified)];
+        all.extend((1..=12).map(|n| bundle(n, LongStanding::Cached)));
+        let mut carried = |age: u64| {
+            let (choices, _) = holds.turn(&shard, &all, base, at(age));
+            assert!(!choices[0].carry);
+            choices.iter().filter(|choice| choice.carry).count()
+        };
+        assert_eq!(carried(149), 0);
+        assert_eq!(carried(150), 1);
+        assert_eq!(carried(209), 1);
+        assert_eq!(carried(210), 2);
+        assert_eq!(carried(599), 8);
+        assert_eq!(carried(600), 12, "held past the bound");
+        // One that arrived earlier is seen late: what was carried stays so.
+        let mut holds = LongHolds::default();
+        let later = LongBundle {
+            arrived: Some(at(100)),
+            ..bundle(2, LongStanding::Cached)
+        };
+        assert!(holds.turn(&shard, &[later], base, at(250)).0[0].carry);
+        let both = [later, bundle(1, LongStanding::Cached)];
+        assert!(holds.turn(&shard, &both, base, at(251)).0[0].carry);
+        // Bounded, the least recently seen dropped first.
+        let many: Vec<LongBundle> = (0..PROOF_HOLD_ENTRIES as u64)
+            .map(|n| {
+                let mut one = bundle(9, LongStanding::Cached);
+                one.digest[..8].copy_from_slice(&n.to_be_bytes());
+                one
+            })
+            .collect();
+        holds.turn(&shard, &many, base, at(300));
+        assert_eq!(holds.held.len(), PROOF_HOLD_ENTRIES);
+        assert!(!holds.held.contains_key(&(shard.to_vec(), [1; 32])));
+    }
+
+    /// Long bundles that left the pool uncarried here, each verified and
+    /// waiting its turn, delay none that comes after them.
+    #[test]
+    fn a_long_bundle_is_not_spaced_from_those_that_left_the_pool() {
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + std::time::Duration::from_secs(secs);
+        let shard = [1u8; 4];
+        let base = committee_hold(19);
+        let bundle = |n: u8, arrived| LongBundle {
+            digest: [n; 32],
+            arrived: Some(arrived),
+            turn: std::time::Duration::ZERO,
+            standing: LongStanding::Cached,
+            took: None,
+        };
+        let mut holds = LongHolds::default();
+        let left: Vec<LongBundle> = (1..=10).map(|n| bundle(n, start)).collect();
+        let (choices, _) = holds.turn(&shard, &left, base, at(100));
+        assert!(choices.iter().all(|choice| !choice.carry));
+        let newcomer = [bundle(11, at(100))];
+        assert!(!holds.turn(&shard, &newcomer, base, at(249)).0[0].carry);
+        assert!(
+            holds.turn(&shard, &newcomer, base, at(250)).0[0].carry,
+            "HELD BEHIND THE DEPARTED: a verified long bundle is not carried at its own time"
+        );
+    }
+
+    /// A long bundle carried here still spaces the next one when its frame
+    /// did not finalize and this turn did not collect it.
+    #[test]
+    fn a_long_bundle_carried_here_spaces_the_next_when_its_frame_is_lost() {
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + std::time::Duration::from_secs(secs);
+        let shard = [1u8; 4];
+        let base = committee_hold(19);
+        let bundle = |n: u8| LongBundle {
+            digest: [n; 32],
+            arrived: Some(start),
+            turn: std::time::Duration::ZERO,
+            standing: LongStanding::Cached,
+            took: None,
+        };
+        let mut holds = LongHolds::default();
+        let both = [bundle(1), bundle(2)];
+        let (choices, _) = holds.turn(&shard, &both, base, at(150));
+        assert!(choices[0].carry && !choices[1].carry);
+        for age in [151, 209] {
+            assert!(
+                !holds.turn(&shard, &both[1..], base, at(age)).0[0].carry,
+                "NOT SPACED: carried at {age} s, the one before it at 150 s"
+            );
+        }
+        assert!(holds.turn(&shard, &both[1..], base, at(210)).0[0].carry);
+        // Collected again, the first stays carried.
+        assert!(holds.turn(&shard, &both, base, at(211)).0[0].carry);
     }
 
     /// The collector holds a submission in the encoding a finalized frame's
@@ -38457,6 +39086,10 @@ mod seat_prewarm_tests;
 #[cfg(test)]
 #[path = "app_engine_shield_hold_tests.rs"]
 mod shield_hold_tests;
+
+#[cfg(test)]
+#[path = "app_engine_long_bundle_hold_tests.rs"]
+mod long_bundle_hold_tests;
 
 #[cfg(test)]
 #[path = "app_engine_proof_units_tests.rs"]
