@@ -3,7 +3,7 @@
 //! signed release files, it stands for a release. The rest of the signed
 //! path is covered in `quil_crypto::release_check`.
 
-use quil_config::release_source::{load_release_source_at, owner_and_mode, RELEASE_SOURCE_FILE};
+use quil_config::release_source::RELEASE_SOURCE_FILE;
 use quil_config::VERSION_STRING;
 use quil_crypto::release_check::{release_file_name, NAME_MISMATCH_HINT};
 use quil_types::crypto::Signer;
@@ -149,20 +149,33 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Set the permission bits of `path` to `mode`, whatever the umask.
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
 /// This qclient binary installed as `<root>/bin/qclient/<VERSION>/qclient`,
 /// as installers name it, its `.dgst` labelled `label` and signed by the one
-/// key of a release source stored in `root`; `None` where that source cannot
-/// be trusted (it must be owned and writable only by root up to `/`, as the
-/// build tree's scratch directory is when tests run as root, in the
-/// project's test image).
-fn installed_qclient(root: &Path, label: &str) -> Option<PathBuf> {
+/// key of a release source stored in `root`. All of it belongs to the
+/// account running the tests, so the directories above the build tree must
+/// be its own or root's and closed to others; the refusal names one that is
+/// not.
+fn installed_qclient(root: &Path, label: &str) -> PathBuf {
     let dir = root.join("bin").join("qclient").join(VERSION_STRING);
     std::fs::create_dir_all(&dir).unwrap();
-    let exe = dir.join("qclient");
-    let built = Path::new(env!("CARGO_BIN_EXE_qclient"));
-    if std::fs::hard_link(built, &exe).is_err() {
-        std::fs::copy(built, &exe).unwrap();
+    for made in dir.ancestors().take_while(|d| *d != root) {
+        set_mode(made, 0o755);
     }
+    let exe = dir.join("qclient");
+    // A copy: a mode set on a hard link would change the built file's.
+    std::fs::copy(env!("CARGO_BIN_EXE_qclient"), &exe).unwrap();
+    set_mode(&exe, 0o755);
     let digest = Sha3_256::digest(std::fs::read(&exe).unwrap());
     let dgst = format!("SHA3-256({label})= {}\n", hex::encode(digest));
     std::fs::write(with_suffix(&exe, ".dgst"), &dgst).unwrap();
@@ -180,14 +193,8 @@ fn installed_qclient(root: &Path, label: &str) -> Option<PathBuf> {
         ),
     )
     .unwrap();
-    match load_release_source_at(&source, &owner_and_mode) {
-        Ok(Some(_)) => Some(exe),
-        Err(e) if e.contains("must be owned by root") => {
-            println!("skip: the release source cannot be trusted here: {e}");
-            None
-        }
-        other => panic!("premise: the stored release source loads: {other:?}"),
-    }
+    set_mode(&source, 0o644);
+    exe
 }
 
 /// A scratch install root in the build tree.
@@ -204,9 +211,7 @@ fn install_root() -> (tempfile::TempDir, PathBuf) {
 fn a_renamed_signed_qclient_release_runs() {
     let (_scratch, root) = install_root();
     let release = release_file_name("qclient");
-    let Some(exe) = installed_qclient(&root, &release) else {
-        return;
-    };
+    let exe = installed_qclient(&root, &release);
     let home = tempfile::TempDir::new().unwrap();
     let out = qclient_at(&exe, home.path(), None, &["config", "print"]);
     println!("REACH release label check: {release} run as qclient");
@@ -218,6 +223,25 @@ fn a_renamed_signed_qclient_release_runs() {
     );
 }
 
+/// An install directory made under umask 002 is refused with the command
+/// that closes it, and starts once that is done.
+#[cfg(unix)]
+#[test]
+fn a_release_in_a_group_writable_directory_names_the_fix() {
+    let (_scratch, root) = install_root();
+    let exe = installed_qclient(&root, &release_file_name("qclient"));
+    let home = tempfile::TempDir::new().unwrap();
+    set_mode(&root, 0o775);
+    let out = qclient_at(&exe, home.path(), None, &["config", "print"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "group_writable_started: {err}");
+    let fix = format!("chmod g-w {}'", root.display());
+    assert!(err.contains(&fix), "group_writable_unnamed: {err}");
+    set_mode(&root, 0o755);
+    let out = qclient_at(&exe, home.path(), None, &["config", "print"]);
+    assert!(out.status.success(), "closed_dir_refused: {}", stderr(&out));
+}
+
 /// A signed release whose label names another release, here the node's,
 /// stays refused under any name, and the refusal says what the operator
 /// does about it instead of suggesting a build from source.
@@ -225,9 +249,7 @@ fn a_renamed_signed_qclient_release_runs() {
 fn a_qclient_release_labelled_for_another_release_names_the_action() {
     let (_scratch, root) = install_root();
     let label = release_file_name("node");
-    let Some(exe) = installed_qclient(&root, &label) else {
-        return;
-    };
+    let exe = installed_qclient(&root, &label);
     let home = tempfile::TempDir::new().unwrap();
     let out = qclient_at(&exe, home.path(), None, &["config", "print"]);
     println!("REACH release label check: {label} run as qclient");

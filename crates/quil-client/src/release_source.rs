@@ -14,24 +14,26 @@
 //! `--release-source` on `node auto-update enable` is stored in
 //! `<install root>/release-source.yaml`, which the auto-update job and
 //! every later install naming no source then use. The file decides what
-//! root installs, so it is used only while root owns it, and the
-//! directories above it, and no one else can write them
-//! ([`quil_config::release_source`], whose rules the node's and qclient's
-//! startup checks apply too). Those checks start a release the official
-//! signatories do not sign only under the stored source, so an install
-//! from a custom source links a release only once that check, run on it,
-//! starts it, and the stored source is not changed or removed while a
-//! linked release starts only under it. On `qclient
+//! root installs, so an install follows it only while root owns it, and
+//! the directories above it, and no one else can write them. The node's
+//! and qclient's startup checks also take a source of the binary's own
+//! owner ([`quil_config::release_source`] has both rules). Those checks
+//! start a release the official signatories do not sign only under the
+//! stored source, so an install from a custom source links a release only
+//! once that check, run on it, starts it, and the stored source is not
+//! changed or removed while a linked release starts only under it. On `qclient
 //! update`, `node install` and `node update` the flag picks where that
 //! run downloads from.
 
 use std::path::{Path, PathBuf};
 
 use quil_config::release_source::{
-    check_release_keys, load_release_source_at, owner_and_mode, ReleaseSourceFile,
+    check_release_keys, load_release_source_at, owner_and_mode, ReleaseSourceFile, StartCheck,
 };
 use quil_config::{signatory_quorum, SIGNATORIES};
-use quil_crypto::release_check::{verify_release, verify_release_signatures_quorum, SelfCheck};
+use quil_crypto::release_check::{
+    verify_release_signatures_quorum, verify_release_to_start, SelfCheck,
+};
 
 use crate::system;
 
@@ -291,9 +293,11 @@ pub fn guarded_links() -> Vec<PathBuf> {
 /// Refuse to change the source stored at `path` to `next` (`None`: the
 /// official source alone) while a release linked at one of `links` starts
 /// only under the stored one, by the startup check itself
-/// ([`verify_release`]): after the change that check would refuse it,
-/// stopping the node at its next start and qclient at its next command.
-/// Official releases start under any source.
+/// ([`verify_release_to_start`]): after the change that check would refuse
+/// it, stopping the node at its next start and qclient at its next command.
+/// Official releases start under any source. The start in question is the
+/// operator's, not this process's: root itself would not start a release
+/// under its owner's source, and must not strand it either.
 fn check_linked_still_start(
     path: &Path,
     next: Option<&ReleaseSource>,
@@ -303,11 +307,15 @@ fn check_linked_still_start(
     let Ok(file) = std::fs::canonicalize(path) else {
         return Ok(()); // nothing stored: nothing starts under it
     };
+    let start = StartCheck {
+        is_root: false,
+        ..StartCheck::host(stat)
+    };
     for link in links {
         let Ok(bin) = std::fs::canonicalize(link) else {
             continue;
         };
-        let under = match verify_release(&bin, &SIGNATORIES, stat) {
+        let under = match verify_release_to_start(&bin, &SIGNATORIES, start) {
             Ok(SelfCheck::VerifiedBySource { file: under, .. }) => under,
             _ => continue, // official, or not started now either
         };
@@ -1099,6 +1107,40 @@ mod tests {
         let back = store_at(&path, Some(ReleaseSource::official()), &root_only, &links).unwrap();
         assert_eq!(back, ReleaseSource::official());
         assert!(!path.exists());
+    }
+
+    /// Root does not follow a user's source, but a change of it that would
+    /// stop that user's linked release from starting is refused all the
+    /// same.
+    #[cfg(unix)]
+    #[test]
+    fn a_users_source_still_holds_its_linked_release() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (signer, keys) = signers(&[7]);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("q");
+        let path = root.join(quil_config::release_source::RELEASE_SOURCE_FILE);
+        let bin = installed_node(&root, &signer[0], &keys[0]);
+        let source = ReleaseSource::custom("https://releases.example.org", &keys, None).unwrap();
+        store_at(&path, Some(source), &root_only, &[]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = root.join("quilibrium-node");
+        std::os::unix::fs::symlink(&bin, &link).unwrap();
+        let user = std::fs::metadata(&path).unwrap().uid();
+        let users = |p: &Path| -> std::io::Result<(u32, u32)> {
+            Ok((if p.starts_with(&root) { user } else { 0 }, 0o755))
+        };
+        if user != 0 {
+            assert!(load_stored_at(&path, &users).is_err(), "an install");
+        }
+        match store_at(&path, Some(ReleaseSource::official()), &users, &[link]) {
+            Ok(s) => panic!("users_release_stranded: {s:?}"),
+            Err(e) => assert!(
+                e.to_string().contains("starts only under it"),
+                "users_release_stranded: {e}"
+            ),
+        }
+        assert!(path.exists(), "the stored source is kept");
     }
 
     /// A stored file the startup check uses though qclient refuses its URL

@@ -99,6 +99,12 @@ const OTHER_WRITES: &[(&str, &str, &str, &str)] = &[
         "the atomic replacement's new temporary file, off Unix",
     ),
     (
+        "quil-config/src/release_source.rs",
+        "open_regular",
+        "OpenOptions::new(",
+        "a read-only open of the release source, no link followed",
+    ),
+    (
         "quil-client/src/release_source.rs",
         "write_checked",
         "OpenOptions::new(",
