@@ -8450,6 +8450,64 @@ impl HypergraphCrdt {
         ))
     }
 
+    /// The committed versions of `app`'s unified vertex and hyperedge add
+    /// trees, by phase index, one absent when nothing was ever added to it.
+    /// A head whose root the store does not hold is an error.
+    pub fn unified_added_versions_checked(
+        &self,
+        app: &[u8; 32],
+    ) -> Result<[(usize, Option<u64>); 2]> {
+        let forest = self
+            .forest
+            .read()
+            .map_err(|_| QuilError::ExecutionUnavailable("forest lock poisoned".into()))?;
+        let mut versions = [(0, None), (2, None)];
+        for (phase_idx, version) in &mut versions {
+            let head = self.resolve_phase_version_checked(&forest, app, *phase_idx)?;
+            // A migrated tree has no head marker: see `read_shard_phase_root`.
+            let at = head.unwrap_or_else(|| self.forest_version.load(Ordering::SeqCst));
+            let root = forest
+                .shard_phase_root(app, PHASES[*phase_idx], at)
+                .map_err(|e| QuilError::ExecutionUnavailable(format!("read phase root: {e}")))?;
+            *version = match (root, head) {
+                (Some(_), _) => Some(at),
+                (None, None) => None,
+                (None, Some(_)) => {
+                    return Err(QuilError::ExecutionUnavailable(format!(
+                        "the store holds no root of phase {phase_idx} at its head version {at}"
+                    )))
+                }
+            };
+        }
+        Ok(versions)
+    }
+
+    /// [`Self::unified_phase_layout_at`], where a root, node or value the
+    /// store does not hold is an error, not an empty subtree.
+    pub fn unified_phase_layout_checked(
+        &self,
+        app: &[u8; 32],
+        phase_idx: usize,
+        version: u64,
+        bits: &[bool],
+    ) -> Result<(u64, u128)> {
+        let phase = *PHASES
+            .get(phase_idx)
+            .ok_or_else(|| QuilError::InvalidArgument("snapshot phase".into()))?;
+        let forest = self
+            .forest
+            .read()
+            .map_err(|_| QuilError::ExecutionUnavailable("forest lock poisoned".into()))?;
+        forest
+            .app_subtree_layout_checked(app, phase, version, bits)
+            .map_err(|e| QuilError::ExecutionUnavailable(format!("phase {phase_idx}: {e}")))?
+            .ok_or_else(|| {
+                QuilError::ExecutionUnavailable(format!(
+                    "the store holds no root of phase {phase_idx} at version {version}"
+                ))
+            })
+    }
+
     /// A raw-key proof of `key` in phase `phase_idx` of `app`'s unified tree
     /// at `version`, for a key present or not (storage bindings).
     pub fn unified_phase_proof_at(

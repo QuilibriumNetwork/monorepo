@@ -515,6 +515,97 @@ pub fn subtree_size<S: TreeReader + SizeIndex>(
     })
 }
 
+/// [`node_size_sum`], where a node or value the store does not hold is an
+/// error instead of nothing. A sum memoized earlier is trusted; only a
+/// complete one is memoized.
+fn node_size_sum_checked<S: TreeReader + SizeIndex>(store: &S, node_key: &NodeKey) -> Result<u128> {
+    if let Some(sum) = store.get_size_sum(node_key)? {
+        return Ok(sum);
+    }
+    let sum = match referenced_node(store, node_key)? {
+        Node::Null => 0,
+        Node::Leaf(leaf) => store
+            .get_value_option(node_key.version(), leaf.key_hash())?
+            .map(|value| crate::vertex_leaf_size(&value))
+            .ok_or_else(|| {
+                anyhow::anyhow!("no value for the leaf at version {}", node_key.version())
+            })?,
+        Node::Internal(int) => {
+            let mut sum = 0u128;
+            for (nibble, child) in int.children_sorted() {
+                let child = node_key.gen_child_node_key(child.version, nibble);
+                sum = sum.saturating_add(node_size_sum_checked(store, &child)?);
+            }
+            sum
+        }
+    };
+    store.put_size_sum(node_key, sum)?;
+    Ok(sum)
+}
+
+/// A node its parent names, so one the store must hold.
+fn referenced_node<R: TreeReader>(reader: &R, key: &NodeKey) -> Result<Node> {
+    reader.get_node_option(key)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "the tree names a node the store does not hold: version {}, depth {}",
+            key.version(),
+            key.nibble_path().num_nibbles()
+        )
+    })
+}
+
+/// The leaf count and summed leaf size under `bit_path` in one descent:
+/// [`subtree_leaf_count`] and [`subtree_size`], where a node or value the
+/// tree names and the store does not hold is an error, not an empty subtree.
+/// `None` when the store holds no root at `version`; a path with no branch
+/// is honestly `(0, 0)`.
+fn subtree_layout_checked<S: TreeReader + SizeIndex>(
+    store: &S,
+    version: u64,
+    bit_path: &[bool],
+) -> Result<Option<(u64, u128)>> {
+    let mut key = NodeKey::new(version, NibblePath::new(vec![]));
+    let Some(mut node) = store.get_node_option(&key)? else {
+        return Ok(None);
+    };
+    for bits in bit_path.chunks_exact(4) {
+        let Node::Internal(int) = &node else {
+            break;
+        };
+        let wanted = bits_to_nibble(bits);
+        let Some((nibble, child)) = int
+            .children_sorted()
+            .find(|(nibble, _)| nibble.as_usize() as u8 == wanted)
+        else {
+            return Ok(Some((0, 0)));
+        };
+        key = key.gen_child_node_key(child.version, nibble);
+        node = referenced_node(store, &key)?;
+    }
+    Ok(Some(match node {
+        Node::Null => (0, 0),
+        Node::Leaf(leaf) if leaf_count_if_under(&leaf, bit_path) == 0 => (0, 0),
+        Node::Leaf(_) => (1, node_size_sum_checked(store, &key)?),
+        Node::Internal(int) => {
+            let partial = bit_path.chunks_exact(4).remainder();
+            if partial.is_empty() {
+                (int.leaf_count() as u64, node_size_sum_checked(store, &key)?)
+            } else {
+                let width = 16u8 >> partial.len();
+                let start = bits_to_nibble(partial) << (4 - partial.len());
+                let mut size = 0u128;
+                for (nibble, child) in int.children_sorted() {
+                    if (start..start + width).contains(&(nibble.as_usize() as u8)) {
+                        let child = key.gen_child_node_key(child.version, nibble);
+                        size = size.saturating_add(node_size_sum_checked(store, &child)?);
+                    }
+                }
+                (int.subtree_leaf_count(start, width) as u64, size)
+            }
+        }
+    }))
+}
+
 /// A shard's committed state after one frame: the four phase roots (the
 /// header `state_roots`) and their rollup (the app-level commitment).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1468,6 +1559,21 @@ impl Forest {
         subtree_size(&store, version, bit_path)
     }
 
+    /// [`Self::app_subtree_leaf_count`] and [`Self::app_subtree_size`] in one
+    /// read that never takes a missing node or value for an empty subtree
+    /// ([`subtree_layout_checked`]). `None` when the tree has no root at
+    /// `version`.
+    pub fn app_subtree_layout_checked(
+        &self,
+        app_address: &[u8],
+        phase: Phase,
+        version: u64,
+        bit_path: &[bool],
+    ) -> Result<Option<(u64, u128)>> {
+        let store = self.store(&TreeId::shard_phase(app_address, phase));
+        subtree_layout_checked(&store, version, bit_path)
+    }
+
     /// One-time backfill: force-populate the memoized [`crate::SizeIndex`] for
     /// the ENTIRE phase tree at `version`, walking every reachable node once and
     /// memoizing its size sum. Equivalent to `app_subtree_size(.., &[])` but
@@ -2063,6 +2169,88 @@ mod tests {
             .unwrap();
         assert_eq!(written, expected, "the walked sums are the stored ones");
         assert_eq!(parts.size_sum_fallbacks, 1, "fallbacks_counted: {parts:?}");
+    }
+
+    /// The checked layout reads what the count and the size read of a whole
+    /// tree, at any path, and is an error, never a smaller subtree, once a
+    /// node or value under the path is lost. No root is no layout.
+    #[test]
+    fn a_checked_layout_is_the_count_and_size_or_an_error() {
+        let namespace = b"checked-layout-test/";
+        let (app, phase) = ([7; 32], Phase::VertexAdds);
+        let leaves: Vec<(Vec<u8>, Vec<u8>)> = (0u8..64)
+            .map(|i| {
+                let mut key = vec![i; 32];
+                key[0] = i.wrapping_mul(37);
+                key[1] = i.wrapping_mul(91);
+                (key, vec![i; 1 + i as usize])
+            })
+            .collect();
+        let build = || {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::CoordinatedDb::new(rocksdb::DB::open_default(dir.path()).unwrap());
+            let forest = Forest::with_namespace(db.clone(), namespace);
+            forest
+                .commit_shard_phase_raw(&app, phase, 0, leaves.clone())
+                .unwrap();
+            (dir, db, forest)
+        };
+        let bits = |first: u8, depth: usize| -> Vec<bool> {
+            (0..depth).map(|at| first >> (7 - at) & 1 == 1).collect()
+        };
+        let (_dir, _db, forest) = build();
+        for first in 0..=255u8 {
+            for depth in 0..=8 {
+                let bits = bits(first, depth);
+                let count = forest
+                    .app_subtree_leaf_count(&app, phase, 0, &bits)
+                    .unwrap();
+                let size = forest.app_subtree_size(&app, phase, 0, &bits).unwrap();
+                assert_eq!(
+                    forest
+                        .app_subtree_layout_checked(&app, phase, 0, &bits)
+                        .unwrap(),
+                    Some((count, size)),
+                    "path {bits:?}"
+                );
+            }
+        }
+        assert_eq!(
+            forest
+                .app_subtree_layout_checked(&app, phase, 9, &[])
+                .unwrap(),
+            None,
+            "no root"
+        );
+
+        // Lose each child of the root, then each leaf's value.
+        let root_key = NodeKey::new(0, NibblePath::new(vec![]));
+        let Node::Internal(root) = forest
+            .shard_phase_reader(&app, phase)
+            .get_node_option(&root_key)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected branch");
+        };
+        let mut tree = namespace.to_vec();
+        tree.extend_from_slice(&TreeId::shard_phase(&app, phase).prefix());
+        for (nibble, child) in root.children_sorted() {
+            let (_dir, db, forest) = build();
+            let mut lost = tree.clone();
+            lost.push(b'n');
+            let key = root_key.gen_child_node_key(child.version, nibble);
+            lost.extend_from_slice(&borsh::to_vec(&key).unwrap());
+            assert!(db.get(&lost).unwrap().is_some());
+            db.delete(lost).unwrap();
+            let bits = bits((nibble.as_usize() as u8) << 4, 4);
+            assert!(
+                forest
+                    .app_subtree_layout_checked(&app, phase, 0, &bits)
+                    .is_err(),
+                "LOST-NODE: a subtree the store lost was read"
+            );
+        }
     }
 
     /// A proof whose sibling the store lost (the width-1 sibling of the
