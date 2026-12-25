@@ -1372,6 +1372,35 @@ impl BlsAppFrameValidator {
             .then_some(latest)
     }
 
+    /// This node's latest GLOBAL frame, when it has reached the owner key
+    /// frame ([`quil_execution::owner_key`]) while `frame`, judged as by
+    /// [`Self::config_replay_stale_now`], executes before it and carries a
+    /// deploy naming an owner: execution would store that deploy without its
+    /// owner, at the address of an application nobody can update. A voter
+    /// refuses it, so no leader makes one by citing an older anchor. `None`
+    /// otherwise, and without a clock.
+    pub fn ownerless_deploy_now(&self, frame: &AppShardFrame) -> Option<u64> {
+        use quil_execution::owner_key::{carries_owned_deploy, owner_key_stored_at};
+        let header = frame.header.as_ref()?;
+        let judged = match header.global_frame_number {
+            0 => header.frame_number,
+            anchor => anchor,
+        };
+        if owner_key_stored_at(judged) {
+            return None;
+        }
+        let latest = latest_global_frame_number(self.clock_store.as_ref()?.as_ref())?;
+        if !owner_key_stored_at(latest) {
+            return None;
+        }
+        frame
+            .requests
+            .iter()
+            .filter_map(|bundle| crate::consensus_wire::app_bundle_to_canonical_bytes(bundle).ok())
+            .any(|bytes| carries_owned_deploy(&bytes))
+            .then_some(latest)
+    }
+
     /// This node's latest GLOBAL frame, when it has reached the compute
     /// domain frame ([`quil_execution::compute_domain`]) while `frame` is
     /// anchored before it (or names no anchor) and carries a compute op

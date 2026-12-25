@@ -565,6 +565,11 @@ async fn node_main() -> anyhow::Result<ExitCode> {
         compute_domain_frame = %if compute_domain_from == u64::MAX { "never".to_string() } else { compute_domain_from.to_string() },
         "compute ops refused outside the application they are routed to"
     );
+    let owner_key_from = quil_execution::owner_key::init_owner_key_frame(args.network);
+    info!(
+        owner_key_frame = %if owner_key_from == u64::MAX { "never".to_string() } else { owner_key_from.to_string() },
+        "hypergraph and compute deploys stored with the owner key they name"
+    );
     let proof_cap_from = quil_engine::frame_bound::init_proof_cap_frame(args.network);
     info!(
         proof_cap_frame = %if proof_cap_from == u64::MAX { "never".to_string() } else { proof_cap_from.to_string() },

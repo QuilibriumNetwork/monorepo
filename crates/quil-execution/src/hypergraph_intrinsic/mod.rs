@@ -34,9 +34,12 @@ pub fn hypergraph_base_domain() -> [u8; 32] {
 
 /// Build the hypergraph configuration metadata tree — Go
 /// `newHypergraphConfigurationMetadata` (hypergraph_intrinsic.go:242-272):
-/// read key at `[0<<2]`, write key at `[1<<2]`, each sized `57`.
-pub fn build_hypergraph_configuration_metadata_tree(
+/// read key at `[0<<2]`, write key at `[1<<2]` sized `57`; with `store_owner`
+/// also the owner key, if the configuration names one
+/// ([`crate::owner_key::OWNER_KEY_ENTRY`]).
+fn build_hypergraph_configuration_metadata_tree(
     config: &types::HypergraphConfiguration,
+    store_owner: bool,
 ) -> quil_types::error::Result<quil_tries::VectorCommitmentTree> {
     use num_bigint::BigInt;
     let mut tree = quil_tries::VectorCommitmentTree::new();
@@ -52,21 +55,34 @@ pub fn build_hypergraph_configuration_metadata_tree(
         &[],
         &BigInt::from(57),
     )?;
+    if store_owner && !config.owner_public_key.is_empty() {
+        tree.insert(
+            &crate::owner_key::OWNER_KEY_ENTRY,
+            &config.owner_public_key,
+            &[],
+            &BigInt::from(config.owner_public_key.len()),
+        )?;
+    }
     Ok(tree)
 }
 
-/// The domain a HypergraphDeploy of `config` creates:
-/// `poseidon(prefix ‖ SHA-512(config content))` — retired from the KZG commit;
-/// PQ-safe, no BLS48-581. Mirrors the token/compute deploy domains.
-pub fn hypergraph_deploy_domain(
+/// What a HypergraphDeploy of `config` creates: the configuration tree it
+/// stores and its domain, `poseidon(prefix ‖ SHA-512(config content))` —
+/// retired from the KZG commit; PQ-safe, no BLS48-581. Mirrors the
+/// token/compute deploy domains. `store_owner` is whether the frame it
+/// executes in stores owner keys ([`crate::owner_key::owner_key_stored`]);
+/// every site that needs the domain or the tree derives both here.
+pub fn hypergraph_deployment(
     config: &types::HypergraphConfiguration,
-) -> quil_types::error::Result<[u8; 32]> {
-    let config_tree = build_hypergraph_configuration_metadata_tree(config)?;
+    store_owner: bool,
+) -> quil_types::error::Result<(quil_tries::VectorCommitmentTree, [u8; 32])> {
+    let config_tree = build_hypergraph_configuration_metadata_tree(config, store_owner)?;
     let config_commit = crate::hypergraph_state::tree_content_digest(&config_tree);
     let mut preimage = Vec::with_capacity(RAW_HYPERGRAPH_PREFIX.len() + config_commit.len());
     preimage.extend_from_slice(RAW_HYPERGRAPH_PREFIX);
     preimage.extend_from_slice(&config_commit);
-    quil_crypto::poseidon::hash_bytes_to_32(&preimage)
+    let domain = quil_crypto::poseidon::hash_bytes_to_32(&preimage)?;
+    Ok((config_tree, domain))
 }
 
 /// Materialize a **new** HypergraphDeploy — Go `HypergraphIntrinsic.Deploy`
@@ -76,16 +92,17 @@ pub fn hypergraph_deploy_domain(
 /// `init_metadata_vertex` (empty consensus + sumcheck, supplied RDF
 /// schema, config at `additionalData[13]`, type-domain
 /// `HYPERGRAPH_BASE_DOMAIN`). `rdf_schema` is supplied by the deploy
-/// message. Returns the derived domain.
+/// message; `store_owner` as in [`hypergraph_deployment`]. Returns the
+/// derived domain.
 pub fn materialize_hypergraph_deploy_init(
     state: &crate::hypergraph_state::HypergraphState,
     config: &types::HypergraphConfiguration,
     rdf_schema: &[u8],
+    store_owner: bool,
     frame_number: u64,
     inclusion_prover: &(dyn quil_types::crypto::InclusionProver + Sync),
 ) -> quil_types::error::Result<[u8; 32]> {
-    let config_tree = build_hypergraph_configuration_metadata_tree(config)?;
-    let domain = hypergraph_deploy_domain(config)?;
+    let (config_tree, domain) = hypergraph_deployment(config, store_owner)?;
 
     let rdf = std::str::from_utf8(rdf_schema).map_err(|_| {
         quil_types::error::QuilError::InvalidArgument(
@@ -117,9 +134,10 @@ pub fn materialize_hypergraph_deploy_init(
 /// branch (hypergraph_intrinsic.go:560-630). Loads the existing metadata
 /// vertex at `address`, re-seals the config sub-tree at `[16<<2]` (if a
 /// config is supplied), and writes a new RDF schema at `[3<<2]` (if
-/// supplied), with the only-adds evolution check against the existing
-/// `[2<<2]` schema. Byte-parity with Go (incl. the `[3<<2]` write key).
-/// Caller has already verified the owner-key signature.
+/// supplied), with the only-adds evolution check against the schema in force
+/// ([`crate::owner_key::effective_rdf_schema`]). The config names the owner
+/// from then on. Caller has already verified the update
+/// ([`crate::owner_key::verify_update`]).
 pub fn materialize_hypergraph_update(
     state: &crate::hypergraph_state::HypergraphState,
     address: &[u8],
@@ -145,10 +163,10 @@ pub fn materialize_hypergraph_update(
         })?,
     };
 
-    let existing_rdf = outer.get(&[2u8 << 2]).map(|b| b.to_vec());
+    let existing_rdf = crate::owner_key::effective_rdf_schema(&outer).map(|b| b.to_vec());
 
     if let Some(cfg) = config {
-        let mut config_tree = build_hypergraph_configuration_metadata_tree(cfg)?;
+        let mut config_tree = build_hypergraph_configuration_metadata_tree(cfg, true)?;
         crate::hypergraph_state::seal_metadata_state_at_index(
             &mut outer,
             &mut config_tree,
@@ -159,7 +177,7 @@ pub fn materialize_hypergraph_update(
 
     if !rdf_schema.is_empty() {
         dispatch::validate_rdf_schema_bytes(rdf_schema)?;
-        if let Some(old) = existing_rdf.as_ref().filter(|o| !o.is_empty()) {
+        if let Some(old) = &existing_rdf {
             dispatch::validate_rdf_schema_evolution(old, rdf_schema)?;
         }
         outer

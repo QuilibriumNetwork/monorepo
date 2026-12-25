@@ -80,18 +80,14 @@ fn prover_pubkey(km: &FileKeyManager) -> Vec<u8> {
 }
 
 /// Test resolver: the deployment is known and resolves the domain to the given
-/// write + owner keys. Models the "valid precondition" — a deployed domain whose
+/// write key. Models the "valid precondition" — a deployed domain whose
 /// authority is the signer.
 struct StaticResolver {
     write: Vec<u8>,
-    owner: Vec<u8>,
 }
 impl HypergraphConfigResolver for StaticResolver {
     fn write_public_key(&self, _domain: &[u8]) -> Option<Vec<u8>> {
         Some(self.write.clone())
-    }
-    fn owner_public_key(&self, _domain: &[u8]) -> Option<Vec<u8>> {
-        Some(self.owner.clone())
     }
 }
 
@@ -104,10 +100,8 @@ impl HypergraphConfigResolver for UnknownResolver {
 }
 
 fn resolver_for(km: &FileKeyManager) -> Arc<dyn HypergraphConfigResolver> {
-    let pk = prover_pubkey(km);
     Arc::new(StaticResolver {
-        write: pk.clone(),
-        owner: pk,
+        write: prover_pubkey(km),
     })
 }
 
@@ -198,7 +192,6 @@ fn hypergraph_op_rejected_under_wrong_write_key() {
     // Resolver returns a DIFFERENT domain write key → signature must fail.
     let resolver: Arc<dyn HypergraphConfigResolver> = Arc::new(StaticResolver {
         write: prover_pubkey(&other),
-        owner: vec![],
     });
     assert_eq!(
         verify_op_signature(&resolver, &OpForAuth::VertexRemove(&internal)).unwrap(),
@@ -403,9 +396,9 @@ fn hypergraph_update_is_accepted() {
         .to_canonical_bytes_without_signature()
         .unwrap();
 
-    // The node's verify_update_signature validates the Falcon owner sig under
-    // `domain ‖ "HYPERGRAPH_UPDATE"` against the resolved owner key — the same
-    // underlying check as falcon_ok here (with owner = the resolved key).
+    // The node validates the Falcon owner sig under `domain ‖
+    // "HYPERGRAPH_UPDATE"` against the stored owner key — the same underlying
+    // check as falcon_ok here (with owner = the stored key).
     let mut sep = DOMAIN.to_vec();
     sep.extend_from_slice(b"HYPERGRAPH_UPDATE");
     assert!(falcon_ok(&km, &owner, &msg, &sig, &sep));
@@ -570,7 +563,6 @@ fn a_client_signed_token_update_applies_only_to_the_configuration_it_replaces() 
 /// The compute update the client signs over the stored metadata verifies
 /// under the separator the node's compute engine uses from the config replay
 /// frame, and an unbound one does not; before the frame the reverse.
-/// (Compute updates do not apply today, so this checks the separator alone.)
 #[test]
 fn a_client_signed_compute_update_binds_the_metadata_it_replaces() {
     use quil_execution::config_replay::{stored_binding, update_separator, COMPUTE_UPDATE_TAG};
@@ -599,6 +591,7 @@ fn a_client_signed_compute_update_binds_the_metadata_it_replaces() {
         &state,
         &canonical,
         schema,
+        true,
         1,
         &quil_types::crypto::NoopInclusionProver,
     )
@@ -644,4 +637,147 @@ fn a_client_signed_compute_update_binds_the_metadata_it_replaces() {
          unbound update"
     );
     quil_execution::config_replay::set_config_replay_frame_for_thread(None);
+}
+
+/// The deploy the client builds creates the application at the address the
+/// client prints, naming its owner or not; and the update the client then
+/// signs passes the node's own engine (validate and process, real Falcon
+/// verification) when, and only when, the application holds the owner key.
+#[test]
+fn a_client_deploy_lands_at_its_address_and_its_owner_can_update_it() {
+    use quil_execution::compute_intrinsic::config::ComputeDeploy as CanonicalComputeDeploy;
+    use quil_execution::config_replay::stored_binding;
+    use quil_execution::engines::{
+        ComputeExecutionEngine, ExecutionMode, HypergraphExecutionEngine,
+    };
+    use quil_execution::hypergraph_intrinsic::{
+        hypergraph_base_domain, CrdtHypergraphConfigResolver, HypergraphDeploy,
+    };
+    use quil_execution::hypergraph_state::HypergraphState;
+    use quil_execution::message_envelope::CanonicalMessageRequest;
+    use quil_types::execution::ShardExecutionEngine;
+
+    use crate::commands::deploy::{
+        compute::build_compute_deploy, hypergraph::build_hypergraph_deploy, DeployKeys,
+    };
+
+    let schema = b"@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+        @prefix qcl: <https://types.quilibrium.com/qcl/> .\n\
+        :Note a rdfs:Class .\n:Field a rdfs:Property ;\n  rdfs:domain qcl:Uint ;\n  \
+        qcl:size 8 ;\n  qcl:order 0 ;\n  rdfs:range :Note .\n"
+        .to_vec();
+    for compute in [false, true] {
+        for names_owner in [false, true] {
+            // Nodes store owner keys from frame 0, or not at all.
+            quil_execution::owner_key::set_owner_key_frame_for_thread(Some(match names_owner {
+                true => 0,
+                false => u64::MAX,
+            }));
+            let km = make_km();
+            let owner = prover_pubkey(&km);
+            let read = own_read_key(&km).unwrap();
+            let keys = DeployKeys {
+                read: read.clone(),
+                write: owner.clone(),
+                owner: owner.clone(),
+            };
+            let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+                Arc::new(quil_hypergraph::testing::MemStore::new()),
+                Arc::new(quil_types::crypto::NoopInclusionProver),
+            ));
+            let node_keys = Arc::new(quil_crypto::DefaultKeyManager::new());
+            let (engine, base, deploy, domain): (Box<dyn ShardExecutionEngine>, _, _, _) =
+                if compute {
+                    let (deploy, domain) =
+                        build_compute_deploy(keys, schema.clone(), names_owner).unwrap();
+                    let config =
+                        quil_execution::compute_intrinsic::conversions::compute_config_from_proto(
+                            deploy.config.as_ref().unwrap(),
+                        );
+                    let deploy = CanonicalComputeDeploy {
+                        config: config.to_canonical_bytes().unwrap(),
+                        rdf_schema: deploy.rdf_schema,
+                    };
+                    let engine = ComputeExecutionEngine::new_with_state(
+                        ExecutionMode::Application,
+                        crdt.clone(),
+                        node_keys,
+                        quil_execution::testing::NoopExecutionCrypto::new().circuit_compiler,
+                    );
+                    (
+                        Box::new(engine),
+                        quil_execution::domains::COMPUTE,
+                        deploy.to_canonical_bytes().unwrap(),
+                        domain,
+                    )
+                } else {
+                    let (deploy, domain) =
+                        build_hypergraph_deploy(keys, schema.clone(), names_owner).unwrap();
+                    let deploy = HypergraphDeploy::from_proto(&deploy).unwrap();
+                    let engine = HypergraphExecutionEngine::new_with_state(
+                        ExecutionMode::Application,
+                        crdt.clone(),
+                        Arc::new(CrdtHypergraphConfigResolver::new(crdt.clone())),
+                    )
+                    .with_key_manager(node_keys);
+                    (
+                        Box::new(engine),
+                        hypergraph_base_domain(),
+                        deploy.to_canonical_bytes().unwrap(),
+                        domain,
+                    )
+                };
+            let apply = |frame: u64, address: &[u8], inner: Vec<u8>| {
+                let message = CanonicalMessageRequest::wrap(inner)?.to_canonical_bytes()?;
+                engine.validate_message(frame, address, &message)?;
+                engine
+                    .process_message(frame, &num_bigint::BigInt::from(0), address, &message)
+                    .map(|_| ())
+            };
+            let case = format!("compute {compute}, names owner {names_owner}");
+            apply(10, &base, deploy)
+                .unwrap_or_else(|e| panic!("harness: the deploy is refused ({case}): {e}"));
+            let binding = stored_binding(&HypergraphState::new(crdt.clone()), &domain).unwrap();
+            assert!(
+                binding.is_some(),
+                "CLIENT-ADDRESS ({case}): no application at the address the client prints"
+            );
+
+            let update = if compute {
+                let config = ComputeConfiguration {
+                    read_public_key: read,
+                    write_public_key: owner.clone(),
+                    owner_public_key: owner,
+                };
+                let update =
+                    build_compute_update(&km, &domain, config, Vec::new(), binding.as_deref())
+                        .unwrap();
+                compute_update_from_proto(&update)
+                    .unwrap()
+                    .to_canonical_bytes()
+                    .unwrap()
+            } else {
+                let config = HypergraphConfiguration {
+                    read_public_key: read,
+                    write_public_key: owner.clone(),
+                    owner_public_key: owner,
+                };
+                let update =
+                    build_hypergraph_update(&km, &domain, config, Vec::new(), binding.as_deref())
+                        .unwrap();
+                CanonicalHypergraphUpdate::from_proto(&update)
+                    .unwrap()
+                    .to_canonical_bytes()
+                    .unwrap()
+            };
+            let result: quil_types::error::Result<()> = apply(11, &domain, update);
+            assert_eq!(
+                result.is_ok(),
+                names_owner,
+                "CLIENT-UPDATE ({case}): the update the owner's client signed: {result:?}"
+            );
+        }
+    }
+    quil_execution::owner_key::set_owner_key_frame_for_thread(None);
 }

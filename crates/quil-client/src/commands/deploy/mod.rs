@@ -24,12 +24,12 @@ use quil_types::proto::node::node_service_client::NodeServiceClient;
 use crate::context::{Context, GlobalArgs};
 use crate::rpc::ConnectOpts;
 
-mod compute;
+pub(crate) mod compute;
 pub(crate) mod compute_update;
 mod file;
 mod file_index;
 mod get;
-mod hypergraph;
+pub(crate) mod hypergraph;
 pub(crate) mod hypergraph_update;
 mod token;
 pub(crate) mod token_update;
@@ -189,14 +189,7 @@ impl DeployCtx {
     ) -> anyhow::Result<Option<Vec<u8>>> {
         let network = self.node_config.p2p.network;
         let from = quil_execution::config_replay::init_config_replay_frame(network);
-        let head = client
-            .get_node_info(tonic::Request::new(
-                quil_types::proto::node::GetNodeInfoRequest::default(),
-            ))
-            .await
-            .map_err(|e| anyhow::anyhow!("get node info: {e}"))?
-            .into_inner()
-            .last_global_head_frame;
+        let head = global_head(client).await?;
         let binds = if network == 0 {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -211,6 +204,25 @@ impl DeployCtx {
         quil_execution::config_replay::metadata_vertex_binding(vertex)
             .map(Some)
             .map_err(|e| anyhow::anyhow!("could not read the application's metadata: {e}"))
+    }
+
+    /// Whether a hypergraph or compute deploy sent now names its owner; if
+    /// not, prints why. Nodes store the owner key from the owner key frame
+    /// only: a deploy naming one earlier would be stored without it.
+    pub(super) async fn deploy_names_owner(
+        &self,
+        client: &mut NodeServiceClient<Channel>,
+    ) -> anyhow::Result<bool> {
+        let from = quil_execution::owner_key::init_owner_key_frame(self.node_config.p2p.network);
+        let head = match from {
+            0 | u64::MAX => 0,
+            _ => global_head(client).await?,
+        };
+        let withheld = owner_withheld(head, from);
+        if let Some(reason) = &withheld {
+            println!("{reason}");
+        }
+        Ok(withheld.is_none())
     }
 
     /// Read+write+owner public keys for a deploy config.
@@ -344,6 +356,37 @@ pub async fn run(global: GlobalArgs, cmd: &DeployCommand) -> anyhow::Result<()> 
             compute_update::run(&dc, domain, args).await
         }
     }
+}
+
+/// The GLOBAL head frame the node reports, 0 before it has one.
+async fn global_head(client: &mut NodeServiceClient<Channel>) -> anyhow::Result<u64> {
+    let info = client
+        .get_node_info(tonic::Request::new(
+            quil_types::proto::node::GetNodeInfoRequest::default(),
+        ))
+        .await
+        .map_err(|e| anyhow::anyhow!("get node info: {e}"))?;
+    Ok(info.into_inner().last_global_head_frame)
+}
+
+/// Why a deploy sent at GLOBAL head `head` names no owner, for owner key
+/// frame `from` (`u64::MAX`: unset); `None` once the head reached it.
+fn owner_withheld(head: u64, from: u64) -> Option<String> {
+    if head >= from {
+        return None;
+    }
+    let when = match (from, head) {
+        (u64::MAX, _) => "this network does not store owner keys yet".to_string(),
+        (_, 0) => format!(
+            "nodes store owner keys from GLOBAL frame {from}, and the node reports no \
+             GLOBAL head yet"
+        ),
+        _ => format!("nodes store owner keys from GLOBAL frame {from}, and the head is {head}"),
+    };
+    Some(format!(
+        "Deploying without an owner key: {when}. This application can never be updated; for \
+         one that can, deploy again once owner keys are stored, with a fresh read key."
+    ))
 }
 
 /// The fastest GLOBAL frame time, in seconds.
@@ -516,6 +559,30 @@ const OWNER_UNREAD: &str = "The owner key is not confirmed: the network does not
 
 #[cfg(test)]
 mod tests {
+    /// A deploy names its owner exactly when the node's GLOBAL head has
+    /// reached the owner key frame, and otherwise says why it does not.
+    #[test]
+    fn a_deploy_names_its_owner_from_the_owner_key_frame() {
+        use super::owner_withheld;
+        for (head, from, why) in [
+            (5_000, u64::MAX, "does not store owner keys yet"),
+            (0, u64::MAX, "does not store owner keys yet"),
+            (0, 1_000, "reports no GLOBAL head"),
+            (999, 1_000, "the head is 999"),
+        ] {
+            let reason = owner_withheld(head, from);
+            assert!(
+                reason
+                    .as_ref()
+                    .is_some_and(|text| text.contains(why) && text.contains("fresh read key")),
+                "OWNER-SENT-EARLY: head {head}, frame {from}: {reason:?}"
+            );
+        }
+        for (head, from) in [(1_000, 1_000), (0, 0)] {
+            assert_eq!(owner_withheld(head, from), None, "OWNER-NOT-SENT");
+        }
+    }
+
     #[test]
     fn an_update_near_the_config_replay_frame_is_not_signed() {
         use super::{binds_update, SIGNING_BINDING_MARGIN_FRAMES as MARGIN};
@@ -665,6 +732,7 @@ mod tests {
                         owner_public_key: owner,
                     },
                     &keys.rdf_schema,
+                    false,
                     1,
                     &prover,
                 ),
@@ -676,6 +744,7 @@ mod tests {
                         owner_public_key: owner,
                     },
                     &keys.rdf_schema,
+                    false,
                     1,
                     &prover,
                 ),

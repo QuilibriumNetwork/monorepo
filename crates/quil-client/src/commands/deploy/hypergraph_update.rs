@@ -5,7 +5,7 @@
 //! cleared) with the Falcon `q-prover-key` under domain
 //! `address ‖ "HYPERGRAPH_UPDATE"`, followed from the config replay frame by
 //! the digest of the metadata vertex it replaces, and the raw Falcon bytes go in the proto's
-//! `signature` field (see `hypergraph_intrinsic/auth.rs::verify_update_signature`).
+//! `signature` field (see `quil_execution::owner_key::verify_update`).
 //!
 //! Config-only updates (key rotation) omit `rdf=`; a schema evolution supplies
 //! `rdf=<file>` (the node enforces the strict-superset evolution check).
@@ -23,7 +23,7 @@ use super::DeployCtx;
 /// canonical `HypergraphUpdate` with the signature cleared (via
 /// `to_canonical_bytes_without_signature`); the Falcon `q-prover-key` signs it
 /// under `domain ‖ "HYPERGRAPH_UPDATE"` — matching
-/// `hypergraph_intrinsic/auth.rs::verify_update_signature`.
+/// `quil_execution::owner_key::verify_update`.
 pub(crate) fn build_hypergraph_update(
     key_manager: &FileKeyManager,
     domain: &[u8],

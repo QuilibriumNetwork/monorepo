@@ -1577,6 +1577,37 @@ impl AppSeamProposer {
             );
             return false;
         }
+        if let Some(latest) = self.validator.ownerless_deploy_now(&frame) {
+            if let Some(attempts) = crate::bounded_warn::due(
+                "shard proposal: owner key",
+                &self.filter,
+                leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+            ) {
+                tracing::warn!(
+                    attempts,
+                    view,
+                    frame = header.frame_number,
+                    anchor = header.global_frame_number,
+                    latest_global = latest,
+                    filter = %hex::encode(&self.filter),
+                    leader = %leader.map(hex::encode).unwrap_or_default(),
+                    action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
+                              line with its shard and frame to the maintainer",
+                    "refused to vote for a shard proposal: anchored before the owner key frame, it carries a \
+                     deploy naming an owner"
+                );
+            }
+            self.note(
+                Step::Verify,
+                view,
+                "frame deploys without the owner",
+                format!(
+                    "frame {}, anchor {}, latest GLOBAL frame {latest}",
+                    header.frame_number, header.global_frame_number
+                ),
+            );
+            return false;
+        }
         if let Some(latest) = self.validator.cross_domain_compute_now(&frame) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: cross-domain compute",
@@ -6685,11 +6716,17 @@ mod tests {
         /// Whether it votes for `frame` in view 43. A refusal must be the
         /// config replay check's.
         fn votes_for(&self, frame: &AppShardFrame) -> bool {
+            self.votes_unless(frame, "frame replays a configuration op")
+        }
+
+        /// Whether it votes for `frame` in view 43. A refusal must be for
+        /// `reason`.
+        fn votes_unless(&self, frame: &AppShardFrame, reason: &str) -> bool {
             let refusals = || {
                 self.liveness
                     .decisions()
                     .refused
-                    .get("frame replays a configuration op")
+                    .get(reason)
                     .copied()
                     .unwrap_or_default()
             };
@@ -6894,6 +6931,74 @@ mod tests {
                 "voter refused a {name} anchored at the replay frame"
             );
         }
+        quil_execution::config_replay::set_config_replay_frame_for_thread(None);
+    }
+
+    /// Once a voter's GLOBAL head reached the owner key frame it refuses a
+    /// proposal anchored before it that carries a hypergraph or compute
+    /// deploy naming an owner, in any bundle: execution would store the
+    /// deploy without its owner. It votes for the same deploy anchored at
+    /// the frame and, whatever the anchor, for anything else.
+    #[test]
+    fn a_stale_anchor_deploys_no_application_without_its_owner() {
+        use quil_execution::compute_intrinsic::config::{ComputeConfiguration, ComputeDeploy};
+        use quil_execution::hypergraph_intrinsic::types::{
+            HypergraphConfiguration, HypergraphDeploy,
+        };
+        const REASON: &str = "frame deploys without the owner";
+        // Only the owner key frame lies past the anchors here.
+        quil_execution::config_replay::set_config_replay_frame_for_thread(Some(0));
+        quil_execution::owner_key::set_owner_key_frame_for_thread(Some(100));
+        let voter = ReplayVoter::new();
+        let deploys = |owner_public_key: Vec<u8>| {
+            let hypergraph = HypergraphDeploy {
+                config: Some(HypergraphConfiguration {
+                    read_public_key: vec![0x11; 1158],
+                    write_public_key: vec![0x22; 897],
+                    owner_public_key: owner_public_key.clone(),
+                }),
+                rdf_schema: b"schema".to_vec(),
+            };
+            let compute = ComputeDeploy {
+                config: ComputeConfiguration {
+                    read_public_key: vec![0x11; 1158],
+                    write_public_key: vec![0x22; 897],
+                    owner_public_key,
+                }
+                .to_canonical_bytes()
+                .unwrap(),
+                rdf_schema: b"schema".to_vec(),
+            };
+            [
+                ("hypergraph", hypergraph.to_canonical_bytes().unwrap()),
+                ("compute", compute.to_canonical_bytes().unwrap()),
+            ]
+        };
+        let execute = replay_bundle(replay_free_execute());
+        for (name, op) in deploys(vec![0x33; 897]) {
+            let bundles = [execute.clone(), replay_bundle(op)];
+            assert!(
+                !voter.votes_unless(&replay_frame(7, 99, &bundles), REASON),
+                "OWNER-STALE-ANCHOR: a voter took a {name} deploy that loses its owner"
+            );
+            assert!(
+                voter.votes_unless(&replay_frame(7, 100, &bundles), REASON),
+                "OWNER-AT-FRAME: a voter refused a {name} deploy anchored at the frame"
+            );
+        }
+        let [_, _, _, _, _, (_, update)] = configuration_ops();
+        let [(_, ownerless), (_, ownerless_compute)] = deploys(Vec::new());
+        let others = [
+            execute,
+            replay_bundle(ownerless),
+            replay_bundle(ownerless_compute),
+            replay_bundle(update),
+        ];
+        assert!(
+            voter.votes_unless(&replay_frame(7, 99, &others), REASON),
+            "OWNER-OTHERS: a voter refused a stale anchor without a deploy naming an owner"
+        );
+        quil_execution::owner_key::set_owner_key_frame_for_thread(None);
         quil_execution::config_replay::set_config_replay_frame_for_thread(None);
     }
 

@@ -47,35 +47,6 @@ fn separator(
     crate::config_replay::update_signing_domain(domain, tag, Some(&binding))
 }
 
-/// Resolves a hypergraph's write key and schema from committed state, as the
-/// production resolver does, and its owner key from `owner`: the production
-/// resolver resolves none, so it authorizes no update at all.
-struct OwnerResolver {
-    inner: crate::hypergraph_intrinsic::CrdtHypergraphConfigResolver,
-    owner: Vec<u8>,
-}
-
-impl crate::hypergraph_intrinsic::HypergraphConfigResolver for OwnerResolver {
-    fn for_execution_context(
-        &self,
-        crdt: Arc<quil_hypergraph::HypergraphCrdt>,
-    ) -> Result<Arc<dyn crate::hypergraph_intrinsic::HypergraphConfigResolver>> {
-        Ok(Arc::new(Self {
-            inner: crate::hypergraph_intrinsic::CrdtHypergraphConfigResolver::new(crdt),
-            owner: self.owner.clone(),
-        }))
-    }
-    fn write_public_key(&self, domain: &[u8]) -> Option<Vec<u8>> {
-        self.inner.write_public_key(domain)
-    }
-    fn owner_public_key(&self, _domain: &[u8]) -> Option<Vec<u8>> {
-        Some(self.owner.clone())
-    }
-    fn prior_rdf_schema(&self, domain: &[u8]) -> Option<Vec<u8>> {
-        self.inner.prior_rdf_schema(domain)
-    }
-}
-
 fn schema() -> Vec<u8> {
     b"@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
       @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
@@ -124,33 +95,21 @@ type Deployed = (
     [u8; 32],
 );
 
-/// A hypergraph deployed by `owner` with write key `write`, on an engine
-/// whose resolver resolves `resolver_owner` as its owner (none: the
-/// production resolver).
-fn deployed_hypergraph(
-    owner: &FalconSigner,
-    write: &FalconSigner,
-    resolver_owner: Option<Vec<u8>>,
-) -> Deployed {
+/// A hypergraph deployed by `owner` with write key `write`.
+fn deployed_hypergraph(owner: &FalconSigner, write: &FalconSigner) -> Deployed {
     let crdt = crdt();
-    let resolver: Arc<dyn crate::hypergraph_intrinsic::HypergraphConfigResolver> =
-        match resolver_owner {
-            Some(owner) => Arc::new(OwnerResolver {
-                inner: crate::hypergraph_intrinsic::CrdtHypergraphConfigResolver::new(crdt.clone()),
-                owner,
-            }),
-            None => Arc::new(
-                crate::hypergraph_intrinsic::CrdtHypergraphConfigResolver::new(crdt.clone()),
-            ),
-        };
     let engine = HypergraphExecutionEngine::new_with_state(
         ExecutionMode::Application,
         crdt.clone(),
-        resolver,
+        Arc::new(crate::hypergraph_intrinsic::CrdtHypergraphConfigResolver::new(crdt.clone())),
     )
     .with_key_manager(Arc::new(quil_crypto::DefaultKeyManager::new()));
     let cfg = hypergraph_config(owner, write);
-    let domain = crate::hypergraph_intrinsic::hypergraph_deploy_domain(&cfg).unwrap();
+    let (_, domain) = crate::hypergraph_intrinsic::hypergraph_deployment(
+        &cfg,
+        crate::owner_key::owner_key_stored_at(10),
+    )
+    .unwrap();
     let deploy = crate::hypergraph_intrinsic::HypergraphDeploy {
         config: Some(cfg),
         rdf_schema: schema(),
@@ -177,8 +136,7 @@ fn write_key(crdt: &Arc<quil_hypergraph::HypergraphCrdt>, domain: &[u8; 32]) -> 
 
 /// Sibling: an owner-signed hypergraph update binds only (domain,
 /// update), so the owner's earlier update applied again restores the write
-/// key a later one replaced. Latent: the production resolver resolves no
-/// owner key, so no hypergraph update applies on a regular node today.
+/// key a later one replaced.
 #[test]
 fn reproduces_a_replayed_hypergraph_update_restoring_a_superseded_write_key() {
     let owner = FalconSigner::generate();
@@ -187,8 +145,7 @@ fn reproduces_a_replayed_hypergraph_update_restoring_a_superseded_write_key() {
         FalconSigner::generate(),
         FalconSigner::generate(),
     );
-    let (engine, crdt, domain) =
-        deployed_hypergraph(&owner, &w0, Some(owner.public_key().to_vec()));
+    let (engine, crdt, domain) = deployed_hypergraph(&owner, &w0);
     let state = engine.state.clone().unwrap();
     let sep = separator(&state, &domain, b"HYPERGRAPH_UPDATE");
     let first = hypergraph_update(&hypergraph_config(&owner, &w1), &owner, &sep);
@@ -334,8 +291,7 @@ fn reproduces_a_replayed_token_update_returning_from_an_identical_configuration(
 fn hypergraph_admission_takes_either_form_and_execution_only_the_bound_one() {
     let owner = FalconSigner::generate();
     let (w0, w1) = (FalconSigner::generate(), FalconSigner::generate());
-    let (engine, crdt, domain) =
-        deployed_hypergraph(&owner, &w0, Some(owner.public_key().to_vec()));
+    let (engine, crdt, domain) = deployed_hypergraph(&owner, &w0);
     let state = engine.state.clone().unwrap();
     let cfg = hypergraph_config(&owner, &w1);
     let bound = hypergraph_update(
@@ -449,7 +405,7 @@ fn signed_vertex_remove(write: &FalconSigner, domain: &[u8; 32], address: &[u8; 
 fn the_write_key_cannot_replace_the_metadata_vertex() {
     strict_writes_from_genesis();
     let (owner, write) = (FalconSigner::generate(), FalconSigner::generate());
-    let (engine, crdt, domain) = deployed_hypergraph(&owner, &write, None);
+    let (engine, crdt, domain) = deployed_hypergraph(&owner, &write);
     apply(
         &engine,
         11,
@@ -479,7 +435,7 @@ fn the_write_key_cannot_replace_the_metadata_vertex() {
 fn the_write_key_cannot_remove_the_metadata_vertex() {
     strict_writes_from_genesis();
     let (owner, write) = (FalconSigner::generate(), FalconSigner::generate());
-    let (engine, crdt, domain) = deployed_hypergraph(&owner, &write, None);
+    let (engine, crdt, domain) = deployed_hypergraph(&owner, &write);
     apply(
         &engine,
         11,
@@ -515,10 +471,12 @@ fn the_write_key_cannot_remove_the_metadata_vertex() {
 /// Until the strict validation epoch a vertex write or removal at the
 /// metadata address applies as before, so every build executes a frame
 /// alike until then; an application frame is judged by its GLOBAL anchor,
-/// not its own number.
+/// not its own number. This holds for an application without an owner key;
+/// one holding it is never open to such an op.
 #[test]
 fn metadata_vertex_ops_apply_as_before_until_the_strict_epoch() {
     quil_types::consensus::set_strict_validation_epoch_for_thread(Some(10));
+    crate::owner_key::set_owner_key_frame_for_thread(Some(u64::MAX));
     let first = 10 * quil_types::consensus::epoch_length_frames();
     let metadata = crate::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS;
     let at_anchor = |engine: &HypergraphExecutionEngine, domain: &[u8; 32], anchor, inner| {
@@ -546,14 +504,14 @@ fn metadata_vertex_ops_apply_as_before_until_the_strict_epoch() {
                 signed_vertex_add(&write, domain, &metadata)
             }
         };
-        let (engine, crdt, domain) = deployed_hypergraph(&owner, &write, None);
+        let (engine, crdt, domain) = deployed_hypergraph(&owner, &write);
         let before = at_anchor(&engine, &domain, first - 1, op(&domain));
         assert!(
             resolved_write_key(&crdt, &domain).is_none(),
             "STRICT-GATE-EDGE: before the epoch the op (remove {remove}) applies as before: \
              {before:?}"
         );
-        let (engine, crdt, domain) = deployed_hypergraph(&owner, &write, None);
+        let (engine, crdt, domain) = deployed_hypergraph(&owner, &write);
         let from = at_anchor(&engine, &domain, first, op(&domain));
         assert!(
             from.is_err()

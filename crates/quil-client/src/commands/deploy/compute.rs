@@ -20,7 +20,7 @@ use quil_types::proto::compute::{CodeDeployment, ComputeConfiguration, ComputeDe
 use quil_types::proto::global::{message_request::Request, MessageRequest};
 use quil_types::proto::node::node_service_client::NodeServiceClient;
 
-use super::DeployCtx;
+use super::{DeployCtx, DeployKeys};
 
 pub async fn run(
     dc: &DeployCtx,
@@ -32,6 +32,30 @@ pub async fn run(
         return deploy_code_to_existing_domain(dc, domain_arg, qcl_file).await;
     }
     deploy_new_compute_intrinsic(dc, qcl_file, rdf_file).await
+}
+
+/// The deploy of `keys`, naming the owner only if `names_owner`, and the
+/// domain it creates.
+pub(crate) fn build_compute_deploy(
+    keys: DeployKeys,
+    rdf_schema: Vec<u8>,
+    names_owner: bool,
+) -> anyhow::Result<(ComputeDeploy, [u8; 32])> {
+    let config = ComputeConfiguration {
+        read_public_key: keys.read,
+        write_public_key: keys.write,
+        owner_public_key: if names_owner { keys.owner } else { Vec::new() },
+    };
+    let canonical =
+        quil_execution::compute_intrinsic::conversions::compute_config_from_proto(&config);
+    let (_, domain) =
+        quil_execution::compute_intrinsic::materialize::compute_deployment(&canonical, names_owner)
+            .map_err(|e| anyhow::anyhow!("deploy domain: {e}"))?;
+    let deploy = ComputeDeploy {
+        config: Some(config),
+        rdf_schema,
+    };
+    Ok((deploy, domain))
 }
 
 /// Deploy a new compute intrinsic (no domain) — `ComputeDeploy` on zero domain.
@@ -64,25 +88,9 @@ async fn deploy_new_compute_intrinsic(
     };
 
     let keys = dc.deploy_keys()?;
-    let deploy = ComputeDeploy {
-        config: Some(ComputeConfiguration {
-            read_public_key: keys.read,
-            write_public_key: keys.write,
-            owner_public_key: keys.owner,
-        }),
-        rdf_schema,
-    };
-
-    let domain = deploy
-        .config
-        .as_ref()
-        .map(quil_execution::compute_intrinsic::conversions::compute_config_from_proto)
-        .ok_or_else(|| anyhow::anyhow!("compute configuration missing"))
-        .and_then(|config| {
-            quil_execution::compute_intrinsic::materialize::compute_deploy_domain(&config)
-                .map_err(|e| anyhow::anyhow!("deploy domain: {e}"))
-        })?;
     let mut client = dc.connect().await?;
+    let names_owner = dc.deploy_names_owner(&mut client).await?;
+    let (deploy, domain) = build_compute_deploy(keys, rdf_schema, names_owner)?;
     let request = MessageRequest {
         request: Some(Request::ComputeDeploy(deploy)),
         timestamp: 0,

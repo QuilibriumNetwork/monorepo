@@ -293,7 +293,11 @@ fn reproduces_a_redeployed_hypergraph_rewriting_its_schema() {
         write_public_key: owner.public_key().to_vec(),
         owner_public_key: owner.public_key().to_vec(),
     };
-    let domain = crate::hypergraph_intrinsic::hypergraph_deploy_domain(&cfg).unwrap();
+    let (_, domain) = crate::hypergraph_intrinsic::hypergraph_deployment(
+        &cfg,
+        crate::owner_key::owner_key_stored_at(10),
+    )
+    .unwrap();
     let base = crate::hypergraph_intrinsic::hypergraph_base_domain();
     let deploy = |rdf_schema: Vec<u8>| {
         crate::hypergraph_intrinsic::HypergraphDeploy {
@@ -320,8 +324,7 @@ fn reproduces_a_redeployed_hypergraph_rewriting_its_schema() {
     );
 }
 
-/// The same for a compute application, whose domain covers only its
-/// read and write keys.
+/// The same for a compute application.
 #[test]
 fn reproduces_a_redeployed_compute_application_rewriting_its_schema() {
     let stubs = crate::testing::NoopExecutionCrypto::new();
@@ -337,12 +340,11 @@ fn reproduces_a_redeployed_compute_application_rewriting_its_schema() {
         write_public_key: owner.public_key().to_vec(),
         owner_public_key: owner.public_key().to_vec(),
     };
-    let tree =
-        crate::compute_intrinsic::materialize::build_compute_configuration_metadata_tree(&cfg)
-            .unwrap();
-    let mut preimage = crate::domains::COMPUTE.to_vec();
-    preimage.extend_from_slice(&crate::hypergraph_state::tree_content_digest(&tree));
-    let domain = quil_crypto::poseidon::hash_bytes_to_32(&preimage).unwrap();
+    let (_, domain) = crate::compute_intrinsic::materialize::compute_deployment(
+        &cfg,
+        crate::owner_key::owner_key_stored_at(10),
+    )
+    .unwrap();
     let deploy = |rdf_schema: Vec<u8>| {
         crate::compute_intrinsic::config::ComputeDeploy {
             config: cfg.to_canonical_bytes().unwrap(),

@@ -50,30 +50,16 @@ pub trait HypergraphConfigResolver: Send + Sync {
     }
 
     fn write_public_key(&self, domain: &[u8]) -> Option<Vec<u8>>;
-    /// The BLS48-581 G1 owner public key for `domain`, used to verify
-    /// `HypergraphUpdate` signatures. `None` means either the
-    /// deployment isn't known, or no owner key was set at deploy time
-    /// (immutable hypergraph — all updates rejected). Default returns
-    /// `None` so existing test resolvers compile unchanged.
-    fn owner_public_key(&self, _domain: &[u8]) -> Option<Vec<u8>> {
-        None
-    }
-    /// The prior RDF schema bytes for `domain`. Returned for
-    /// `HypergraphUpdate` schema-evolution checks: new schema must be
-    /// a strict superset (no removed classes/fields, no changed
-    /// field metadata). `None` means no prior schema is recorded
-    /// (deploy-style first update — evolution check is skipped).
-    fn prior_rdf_schema(&self, _domain: &[u8]) -> Option<Vec<u8>> {
-        None
-    }
 }
 
 /// Resolves hypergraph write keys from committed state: the deployed
 /// application's metadata vertex (`HYPERGRAPH_METADATA_ADDRESS`) carries its
 /// configuration tree at additional-data index 16, whose field `[1 << 2]` is the
-/// Falcon write key and `[0 << 2]` the read key, and its RDF schema at
-/// `[2 << 2]`. Only applications whose type domain is the hypergraph base domain
-/// resolve. No owner key is stored at deploy, so updates stay unauthorized.
+/// Falcon write key and `[0 << 2]` the read key. Only applications whose type
+/// domain is the hypergraph base domain resolve. An application holding an owner
+/// key is read by [`crate::owner_key::stored_application`] instead, which also
+/// sees changes of the message being executed; this path stays for the others,
+/// whose history was judged by committed state alone.
 pub struct CrdtHypergraphConfigResolver {
     crdt: Arc<quil_hypergraph::HypergraphCrdt>,
 }
@@ -117,12 +103,6 @@ impl HypergraphConfigResolver for CrdtHypergraphConfigResolver {
             .map(|key| key.to_vec())
             .filter(|key| !key.is_empty())
     }
-
-    fn prior_rdf_schema(&self, domain: &[u8]) -> Option<Vec<u8>> {
-        self.metadata(domain)?
-            .get(&[2u8 << 2])
-            .map(|schema| schema.to_vec())
-    }
 }
 
 /// Outcome of [`verify_op_signature`].
@@ -159,11 +139,14 @@ pub fn verify_op_signature(
     resolver: &Arc<dyn HypergraphConfigResolver>,
     op: &OpForAuth<'_>,
 ) -> Result<AuthCheck> {
-    let domain = op.domain();
-    let Some(write_key) = resolver.write_public_key(domain) else {
-        return Ok(AuthCheck::UnknownDomain);
-    };
+    match resolver.write_public_key(op.domain()) {
+        Some(write_key) => verify_op_signature_with_key(&write_key, op),
+        None => Ok(AuthCheck::UnknownDomain),
+    }
+}
 
+/// [`verify_op_signature`] against a write key the caller resolved.
+pub fn verify_op_signature_with_key(write_key: &[u8], op: &OpForAuth<'_>) -> Result<AuthCheck> {
     let (separator, message, signature) = match op {
         OpForAuth::VertexAdd(v) => {
             let chunks = split_vertex_add_proof_chunks(&v.data)?;
@@ -230,59 +213,7 @@ pub fn verify_op_signature(
     // Post-quantum write-key authorization: a FALCON (FN-DSA-512) signature over
     // `separator || message` (the op separator already carries the domain
     // separation, so the FN-DSA context is empty). Replaces the Ed448 write sig.
-    if quil_crypto::falcon_verify(&write_key, signature, &signed, &[]) {
-        Ok(AuthCheck::Verified)
-    } else {
-        Ok(AuthCheck::Invalid)
-    }
-}
-
-/// Verify the BLS48-581 aggregate signature on a `HypergraphUpdate`
-/// against the owner public key resolved for `domain`. Mirrors Go's
-/// `HypergraphIntrinsic.Deploy` path for the "existing hypergraph,
-/// update path" branch:
-///
-/// ```go
-/// validSig, err := h.keyManager.ValidateSignature(
-/// crypto.KeyTypeBLS48581G1,
-/// h.config.OwnerPublicKey,
-///     message, // canonical bytes with sig nilified
-/// updatePb.PublicKeySignatureBls48581.Signature,
-/// slices.Concat(domain[:], []byte("HYPERGRAPH_UPDATE")),
-/// )
-/// ```
-///
-/// `update_bytes_without_sig` must be the canonical-bytes encoding of
-/// the `HypergraphUpdate` with its `public_key_signature_bls48581`
-/// field cleared. Callers produce this via
-/// `HypergraphUpdate.to_canonical_bytes_without_signature()`. From the
-/// config replay frame the separator ends with `binding`, the digest of the
-/// metadata vertex the update replaces
-/// ([`crate::config_replay::update_signing_domain`]).
-pub fn verify_update_signature(
-    resolver: &Arc<dyn HypergraphConfigResolver>,
-    domain: &[u8],
-    update_bytes_without_sig: &[u8],
-    signature: &[u8],
-    key_manager: &dyn quil_types::crypto::KeyManager,
-    binding: Option<&[u8]>,
-) -> Result<AuthCheck> {
-    let Some(owner_key) = resolver.owner_public_key(domain) else {
-        return Ok(AuthCheck::UnknownDomain);
-    };
-    let domain_sep = crate::config_replay::update_signing_domain(
-        domain,
-        crate::config_replay::HYPERGRAPH_UPDATE_TAG,
-        binding,
-    );
-    let ok = key_manager.validate_signature(
-        quil_types::crypto::KeyType::Falcon512,
-        &owner_key,
-        update_bytes_without_sig,
-        signature,
-        &domain_sep,
-    )?;
-    if ok {
+    if quil_crypto::falcon_verify(write_key, signature, &signed, &[]) {
         Ok(AuthCheck::Verified)
     } else {
         Ok(AuthCheck::Invalid)
@@ -354,6 +285,7 @@ mod tests {
             &state,
             &config,
             schema,
+            false,
             1,
             &quil_types::crypto::NoopInclusionProver,
         )
@@ -367,7 +299,6 @@ mod tests {
             resolver.write_public_key(&domain).unwrap(),
             signer.public_key().to_vec()
         );
-        assert_eq!(resolver.prior_rdf_schema(&domain).unwrap(), schema.to_vec());
         assert!(resolver.write_public_key(&[9; 32]).is_none());
         // A signed vertex removal now verifies through the resolver.
         let data_address = vec![0x42u8; 32];

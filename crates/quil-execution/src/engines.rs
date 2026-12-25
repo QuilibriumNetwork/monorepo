@@ -2442,7 +2442,7 @@ impl ShardExecutionEngine for ComputeExecutionEngine {
         }
     }
 
-    fn validate_message(&self, _: u64, _: &[u8], message: &[u8]) -> Result<()> {
+    fn validate_message(&self, _: u64, address: &[u8], message: &[u8]) -> Result<()> {
         if message.len() < 4 {
             return Ok(());
         }
@@ -2453,18 +2453,13 @@ impl ShardExecutionEngine for ComputeExecutionEngine {
             TYPE_MESSAGE_BUNDLE => {
                 let bundle = CanonicalMessageBundle::from_canonical_bytes(message)?;
                 for r in bundle.requests.iter().flatten() {
-                    if crate::compute_engine::is_compute_type_prefix(r.inner_type_prefix) {
-                        crate::compute_engine::peek_compute_message_kind(&r.inner_bytes)?;
-                    }
+                    self.validate_inner_op(address, r.inner_type_prefix, &r.inner_bytes)?;
                 }
                 Ok(())
             }
             TYPE_MESSAGE_REQUEST => {
                 let req = CanonicalMessageRequest::from_canonical_bytes(message)?;
-                if crate::compute_engine::is_compute_type_prefix(req.inner_type_prefix) {
-                    crate::compute_engine::peek_compute_message_kind(&req.inner_bytes)?;
-                }
-                Ok(())
+                self.validate_inner_op(address, req.inner_type_prefix, &req.inner_bytes)
             }
             _ => Err(QuilError::InvalidArgument(
                 "compute: unsupported message type".into(),
@@ -2503,6 +2498,73 @@ impl ShardExecutionEngine for ComputeExecutionEngine {
 }
 
 impl ComputeExecutionEngine {
+    /// What admission checks of one op: its kind, and for an update whether
+    /// the stored owner signed it. An engine without state cannot tell, and
+    /// executes no update either.
+    fn validate_inner_op(&self, address: &[u8], inner_tp: u32, inner_bytes: &[u8]) -> Result<()> {
+        if !crate::compute_engine::is_compute_type_prefix(inner_tp) {
+            return Ok(());
+        }
+        crate::compute_engine::peek_compute_message_kind(inner_bytes)?;
+        if inner_tp == crate::compute_intrinsic::config::TYPE_COMPUTE_UPDATE {
+            if let Some(state) = self.state.as_deref() {
+                self.verified_update(state, address, inner_bytes, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode a compute update of the application at `address` and verify it
+    /// ([`crate::owner_key::verify_update`]); return it with its new
+    /// configuration, if it names one.
+    fn verified_update(
+        &self,
+        state: &crate::hypergraph_state::HypergraphState,
+        address: &[u8],
+        inner_bytes: &[u8],
+        context: Option<quil_types::execution::FrameExecutionContext>,
+    ) -> Result<(
+        crate::compute_intrinsic::config::ComputeUpdate,
+        Option<crate::compute_intrinsic::config::ComputeConfiguration>,
+    )> {
+        use crate::compute_intrinsic::config::{ComputeConfiguration, ComputeUpdate};
+        let update = ComputeUpdate::from_canonical_bytes(inner_bytes)?;
+        if address.len() != 32 {
+            return Err(QuilError::InvalidArgument(
+                "compute update: address must be 32 bytes".into(),
+            ));
+        }
+        if update.public_key_signature_bls48581.is_empty() {
+            return Err(QuilError::InvalidArgument(
+                "compute update: missing signature".into(),
+            ));
+        }
+        let config = if update.config.is_empty() {
+            None
+        } else {
+            Some(ComputeConfiguration::from_canonical_bytes(&update.config)?)
+        };
+        let mut without_sig = update.clone();
+        without_sig.public_key_signature_bls48581 = Vec::new();
+        crate::owner_key::verify_update(
+            state,
+            address,
+            &crate::owner_key::COMPUTE_UPDATE,
+            &crate::owner_key::SignedUpdate {
+                config_owner: config.as_ref().map(|c| c.owner_public_key.as_slice()),
+                rdf_schema: &update.rdf_schema,
+                message: &without_sig.to_canonical_bytes()?,
+                signature: &update.public_key_signature_bls48581,
+            },
+            self.key_manager.as_ref(),
+            context,
+        )?;
+        if let Some(config) = &config {
+            config.check_key_lengths()?;
+        }
+        Ok((update, config))
+    }
+
     fn process_unpaid(
         &self,
         context: quil_types::execution::FrameExecutionContext,
@@ -2651,14 +2713,14 @@ impl ComputeExecutionEngine {
                                 "compute deploy: hypergraph state not installed".into(),
                             )
                         })?;
+                        let store_owner = crate::owner_key::owner_key_stored(context);
                         if crate::config_replay::config_replay_guarded(context) {
-                            crate::config_replay::refuse_redeploy(
-                                s,
-                                &crate::compute_intrinsic::materialize::compute_deploy_domain(
+                            let (_, domain) =
+                                crate::compute_intrinsic::materialize::compute_deployment(
                                     &cfg,
-                                )?,
-                                "compute",
-                            )?;
+                                    store_owner,
+                                )?;
+                            crate::config_replay::refuse_redeploy(s, &domain, "compute")?;
                         }
                         // The compute engine has no inclusion_prover field
                         // of its own; commit metadata sub-trees with the
@@ -2669,88 +2731,24 @@ impl ComputeExecutionEngine {
                                 s,
                                 &cfg,
                                 &deploy.rdf_schema,
+                                store_owner,
                                 frame_number,
                                 prover.as_ref(),
                             )?;
                     }
                 }
                 crate::compute_intrinsic::config::TYPE_COMPUTE_UPDATE => {
-                    // BLS owner-key signature gate. Mirrors Go
-                    // `ComputeIntrinsic.Deploy` update branch at
-                    // `compute_intrinsic.go:404-413`. Signed message =
-                    // canonical bytes of ComputeUpdate with signature
-                    // field cleared, domain = `address || "COMPUTE_UPDATE"`.
-                    let update =
-                        crate::compute_intrinsic::config::ComputeUpdate::from_canonical_bytes(
-                            inner_bytes,
-                        )?;
-                    if address.len() != 32 {
-                        return Err(QuilError::InvalidArgument(
-                            "compute update: address must be 32 bytes".into(),
-                        ));
-                    }
-                    // Load prior config from compute metadata vertex.
+                    // Only the stored owner updates an application: a FALCON
+                    // signature over the update with its signature cleared.
+                    // From the config replay frame it also covers the digest
+                    // of the metadata vertex the update replaces.
                     let s = state.ok_or_else(|| {
                         QuilError::InvalidArgument(
                             "compute update: hypergraph state not installed".into(),
                         )
                     })?;
-                    let va_disc = crate::hypergraph_state::vertex_adds_discriminator()?;
-                    let metadata_addr = crate::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS;
-                    let prior_blob =
-                        s.get(address, &metadata_addr, &va_disc)?.ok_or_else(|| {
-                            QuilError::InvalidArgument(
-                                "compute update: prior config not found".into(),
-                            )
-                        })?;
-                    let prior_owner_key = crate::compute_intrinsic::config::ComputeConfiguration::from_canonical_bytes(&prior_blob)
-                        .map(|c| c.owner_public_key)
-                        .unwrap_or_default();
-                    if prior_owner_key.is_empty() {
-                        return Err(QuilError::InvalidArgument(
-                            "compute update: prior config has empty owner_public_key".into(),
-                        ));
-                    }
-                    // Re-encode without signature for verify.
-                    let mut without_sig = update.clone();
-                    without_sig.public_key_signature_bls48581 = Vec::new();
-                    let signed_message = without_sig.to_canonical_bytes()?;
-                    if update.public_key_signature_bls48581.is_empty() {
-                        return Err(QuilError::InvalidArgument(
-                            "compute update: missing signature".into(),
-                        ));
-                    }
-                    // Post-quantum owner auth: a single FALCON signature.
-                    // From the config replay frame the owner signs the
-                    // digest of the metadata vertex the update replaces.
-                    let guarded = crate::config_replay::config_replay_guarded(context);
-                    let domain_bytes = crate::config_replay::update_separator(
-                        s,
-                        address,
-                        crate::config_replay::COMPUTE_UPDATE_TAG,
-                        context,
-                    )?;
-                    let ok = km.validate_signature(
-                        quil_types::crypto::KeyType::Falcon512,
-                        &prior_owner_key,
-                        &signed_message,
-                        &update.public_key_signature_bls48581,
-                        &domain_bytes,
-                    )?;
-                    if !ok {
-                        return Err(QuilError::InvalidArgument(
-                            "compute update: signature does not verify against \
-                             prior config's owner public key"
-                                .into(),
-                        ));
-                    }
-                    // Signature verified — materialize the config/RDF
-                    // update into the existing metadata vertex.
-                    let cfg = if update.config.is_empty() {
-                        None
-                    } else {
-                        Some(crate::compute_intrinsic::config::ComputeConfiguration::from_canonical_bytes(&update.config)?)
-                    };
+                    let (update, cfg) =
+                        self.verified_update(s, address, inner_bytes, Some(context))?;
                     let prover = s.crdt().prover().clone();
                     crate::compute_intrinsic::materialize::materialize_compute_update(
                         s,
@@ -2760,7 +2758,7 @@ impl ComputeExecutionEngine {
                         frame_number,
                         prover.as_ref(),
                     )?;
-                    if guarded {
+                    if crate::config_replay::config_replay_guarded(context) {
                         crate::config_replay::advance_update_sequence(s, address, frame_number)?;
                     }
                 }
@@ -2941,7 +2939,15 @@ impl HypergraphExecutionEngine {
                 hex::encode(inner_domain),
             )));
         }
-        self.verify_op_authority(&msg)?;
+        // An application holding an owner key, changes of this message
+        // included: a write key its owner replaced signs nothing further.
+        let owned = crate::owner_key::stored_application(
+            state,
+            domain,
+            &crate::hypergraph_intrinsic::hypergraph_base_domain(),
+        )?
+        .filter(|application| application.owner_public_key().is_some());
+        self.verify_op_authority(&msg, owned.as_ref())?;
 
         let va_disc = crate::hypergraph_state::vertex_adds_discriminator()?;
         let vr_disc = crate::hypergraph_state::vertex_removes_discriminator()?;
@@ -2967,8 +2973,9 @@ impl HypergraphExecutionEngine {
         {
             // The metadata vertex holds the configuration and schema the
             // owner deployed: only the owner's update changes it, as code
-            // execute already refuses that address.
-            if strict
+            // execute already refuses that address. Where the application
+            // holds an owner key this rests on that alone, not on the epoch.
+            if (strict || owned.is_some())
                 && data_address.as_slice()
                     == &crate::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS[..]
             {
@@ -3046,25 +3053,38 @@ impl HypergraphExecutionEngine {
     /// - `Some` but `write_public_key(domain) == None`: rejects.
     ///   An op against an undeployed hypergraph is always invalid.
     /// - `Some` and key resolves: rejects on signature mismatch.
-    fn verify_op_authority(&self, msg: &hg_dispatch::DispatchedMessage) -> Result<()> {
-        use crate::hypergraph_intrinsic::auth::{verify_op_signature, OpForAuth};
+    ///
+    /// `owned` is the application when it holds an owner key; its own write
+    /// key then decides, not the resolver's.
+    fn verify_op_authority(
+        &self,
+        msg: &hg_dispatch::DispatchedMessage,
+        owned: Option<&crate::owner_key::StoredApplication>,
+    ) -> Result<()> {
+        use crate::hypergraph_intrinsic::auth::{
+            verify_op_signature, verify_op_signature_with_key, AuthCheck, OpForAuth,
+        };
+        let verify = |op: &OpForAuth<'_>| match owned {
+            Some(application) => match application.write_public_key() {
+                Some(key) => verify_op_signature_with_key(key, op),
+                None => Ok(AuthCheck::UnknownDomain),
+            },
+            None => verify_op_signature(&self.config_resolver, op),
+        };
         let op = match msg {
             hg_dispatch::DispatchedMessage::VertexAdd(v) => OpForAuth::VertexAdd(v),
             hg_dispatch::DispatchedMessage::VertexRemove(v) => OpForAuth::VertexRemove(v),
             hg_dispatch::DispatchedMessage::HyperedgeAdd(h) => {
                 let commit = self.compute_hyperedge_commit(&h.value)?;
-                let check = verify_op_signature(
-                    &self.config_resolver,
-                    &OpForAuth::HyperedgeAdd {
-                        op: h,
-                        commit: &commit,
-                    },
-                )?;
+                let check = verify(&OpForAuth::HyperedgeAdd {
+                    op: h,
+                    commit: &commit,
+                })?;
                 return Self::auth_check_to_result(check, "hyperedge_add");
             }
             hg_dispatch::DispatchedMessage::HyperedgeRemove(h) => OpForAuth::HyperedgeRemove(h),
         };
-        let check = verify_op_signature(&self.config_resolver, &op)?;
+        let check = verify(&op)?;
         let label = match msg {
             hg_dispatch::DispatchedMessage::VertexAdd(_) => "vertex_add",
             hg_dispatch::DispatchedMessage::VertexRemove(_) => "vertex_remove",
@@ -3128,17 +3148,17 @@ impl HypergraphExecutionEngine {
                 if let (Some(cfg), Some(state)) =
                     (dispatched.deploy.config.as_ref(), self.state.as_ref())
                 {
+                    let store_owner = crate::owner_key::owner_key_stored(context);
                     if crate::config_replay::config_replay_guarded(context) {
-                        crate::config_replay::refuse_redeploy(
-                            state,
-                            &crate::hypergraph_intrinsic::hypergraph_deploy_domain(cfg)?,
-                            "hypergraph",
-                        )?;
+                        let (_, domain) =
+                            crate::hypergraph_intrinsic::hypergraph_deployment(cfg, store_owner)?;
+                        crate::config_replay::refuse_redeploy(state, &domain, "hypergraph")?;
                     }
                     let _derived = crate::hypergraph_intrinsic::materialize_hypergraph_deploy_init(
                         state,
                         cfg,
                         &dispatched.deploy.rdf_schema,
+                        store_owner,
                         frame_number,
                         self.inclusion_prover.as_ref(),
                     )?;
@@ -3248,16 +3268,10 @@ impl HypergraphExecutionEngine {
         }
     }
 
-    /// HypergraphUpdate verify path. Mirrors the Go branch in
-    /// `HypergraphIntrinsic.Deploy` (lines 495-548) where an update
-    /// against an existing hypergraph is gated by a BLS48-581 G1
-    /// signature against the current `OwnerPublicKey` over the canonical
-    /// bytes of the update with its signature field cleared, plus
-    /// `domain || "HYPERGRAPH_UPDATE"` as the BLS domain separator.
-    /// `domain` is the routing address — the hypergraph being updated.
-    /// The resolver looks up the existing owner key for that domain.
-    /// Verify a hypergraph update. In a frame (`context`) the owner's
-    /// signature must bind exactly as the frame requires: from the config
+    /// HypergraphUpdate verify path: the application at `domain`, the routing
+    /// address, must hold an owner key, and that owner must have signed the
+    /// update ([`crate::owner_key::verify_update`]). In a frame (`context`)
+    /// the signature must bind exactly as the frame requires: from the config
     /// replay frame, to the digest of the metadata vertex the update
     /// replaces. Admission, which knows no frame, accepts either form.
     fn validate_hypergraph_update(
@@ -3266,7 +3280,6 @@ impl HypergraphExecutionEngine {
         inner_bytes: &[u8],
         context: Option<quil_types::execution::FrameExecutionContext>,
     ) -> Result<()> {
-        use crate::hypergraph_intrinsic::auth::{verify_update_signature, AuthCheck};
         let dispatched = crate::hypergraph_intrinsic::decode_and_validate_update(inner_bytes)?;
         let update = &dispatched.update;
         // Re-assert config key lengths after dispatch's structural
@@ -3287,47 +3300,25 @@ impl HypergraphExecutionEngine {
                 "hypergraph update: key_manager not installed — cannot verify signature".into(),
             )
         })?;
-        let bytes_without_sig = update.to_canonical_bytes_without_signature()?;
-        let stored = || match self.state.as_ref() {
-            Some(state) => crate::config_replay::stored_binding(state, domain),
-            None => Ok(None),
-        };
-        let bindings = match context.map(crate::config_replay::config_replay_guarded) {
-            Some(true) => vec![Some(stored()?.ok_or_else(|| {
-                QuilError::InvalidArgument("hypergraph update: no metadata vertex to bind".into())
-            })?)],
-            Some(false) => vec![None],
-            None => vec![None, stored()?],
-        };
-        let mut check = AuthCheck::Invalid;
-        for binding in &bindings {
-            check = verify_update_signature(
-                &self.config_resolver,
-                domain,
-                &bytes_without_sig,
-                &sig.signature,
-                key_manager.as_ref(),
-                binding.as_deref(),
-            )?;
-            if check == AuthCheck::Verified {
-                break;
-            }
-        }
-        Self::auth_check_to_result(check, "hypergraph_update")?;
-        // Schema-evolution check. The new schema must be a strict
-        // superset of the prior schema (no removed classes or fields,
-        // no changed field metadata). When the resolver reports no
-        // prior schema, the check is skipped — matches Go's "first
-        // update treated as deploy" branch.
-        if !update.rdf_schema.is_empty() {
-            if let Some(prior) = self.config_resolver.prior_rdf_schema(domain) {
-                crate::hypergraph_intrinsic::dispatch::validate_rdf_schema_evolution(
-                    &prior,
-                    &update.rdf_schema,
-                )?;
-            }
-        }
-        Ok(())
+        let state = self.state.as_ref().ok_or_else(|| {
+            QuilError::InvalidArgument("hypergraph update: hypergraph state not installed".into())
+        })?;
+        crate::owner_key::verify_update(
+            state,
+            domain,
+            &crate::owner_key::HYPERGRAPH_UPDATE,
+            &crate::owner_key::SignedUpdate {
+                config_owner: update
+                    .config
+                    .as_ref()
+                    .map(|c| c.owner_public_key.as_slice()),
+                rdf_schema: &update.rdf_schema,
+                message: &update.to_canonical_bytes_without_signature()?,
+                signature: &sig.signature,
+            },
+            key_manager.as_ref(),
+            context,
+        )
     }
 
     /// Commit the extrinsic tree carried in a hyperedge atom's `value`.
@@ -5634,6 +5625,14 @@ mod token_bundle_refusal_tests;
 #[cfg(test)]
 #[path = "update_replay_tests.rs"]
 mod update_replay_tests;
+
+#[cfg(test)]
+#[path = "owner_update_tests.rs"]
+mod owner_update_tests;
+
+#[cfg(test)]
+#[path = "owner_key_tests.rs"]
+mod owner_key_tests;
 
 #[cfg(all(test, feature = "confidential-tokens"))]
 #[path = "creation_floor_engine_tests.rs"]

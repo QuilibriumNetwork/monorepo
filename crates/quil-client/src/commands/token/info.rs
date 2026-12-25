@@ -423,6 +423,7 @@ mod tests {
             &state,
             &config,
             b"@prefix qcl: <https://types.quilibrium.com/qcl/> .",
+            false,
             1,
             &quil_tries::ShaInclusionProver,
         )

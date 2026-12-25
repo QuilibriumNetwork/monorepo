@@ -37,6 +37,36 @@ impl ComputeConfiguration {
             owner_public_key: read_lp(data, &mut c)?,
         })
     }
+
+    /// Refuse keys that no signature or encryption could use: the read key an
+    /// sntrup761 one, the write and owner keys Falcon-512 ones.
+    pub fn check_key_lengths(&self) -> Result<()> {
+        for (name, key, expected) in [
+            (
+                "read",
+                &self.read_public_key,
+                quil_crypto::SNTRUP761_PUBLIC_KEY_LEN,
+            ),
+            (
+                "write",
+                &self.write_public_key,
+                quil_crypto::FALCON_PUBLIC_KEY_LEN,
+            ),
+            (
+                "owner",
+                &self.owner_public_key,
+                quil_crypto::FALCON_PUBLIC_KEY_LEN,
+            ),
+        ] {
+            if key.len() != expected {
+                return Err(quil_types::error::QuilError::InvalidArgument(format!(
+                    "ComputeConfiguration: {name} public key is {} bytes, expected {expected}",
+                    key.len()
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
