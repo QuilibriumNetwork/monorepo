@@ -18097,8 +18097,9 @@ struct LongHold {
     hold: std::time::Duration,
     /// Verified here, or no proof worker to verify it with.
     ready: bool,
-    /// Once carried it stays so, whatever arrives later.
-    carry: bool,
+    /// How long after its start it was due, set once carried: it stays so,
+    /// whatever arrives later.
+    carried: Option<std::time::Duration>,
     /// It was reported held past [`MAX_PROOF_HOLD`], and that this ended.
     overdue: bool,
     ended: bool,
@@ -18134,7 +18135,8 @@ impl LongHolds {
     ///   [`MAX_PROOF_HOLD`]; at once when nothing says when it arrived.
     /// - No proof worker: carried [`MAX_PROOF_HOLD`] after the start.
     /// - Several: each at least [`LONG_HOLD_SPACING`] after the one before
-    ///   it, still within [`MAX_PROOF_HOLD`] of its own start.
+    ///   it, of `bundles` and those carried here, still within
+    ///   [`MAX_PROOF_HOLD`] of its own start.
     fn turn(
         &mut self,
         filter: &[u8],
@@ -18156,7 +18158,7 @@ impl LongHolds {
                     turn: bundle.turn,
                     hold: MAX_PROOF_HOLD,
                     ready: false,
-                    carry: false,
+                    carried: None,
                     overdue: false,
                     ended: false,
                     seen: now,
@@ -18171,7 +18173,6 @@ impl LongHolds {
                     .map_or(base, |took| base.max(took.mul_f64(1.25)))
                     .min(MAX_PROOF_HOLD),
             };
-            hold.carry |= hold.arrival_unknown;
             hold.seen = now;
         }
         if self.held.len() > PROOF_HOLD_ENTRIES {
@@ -18186,21 +18187,35 @@ impl LongHolds {
                 self.held.remove(&key);
             }
         }
+        // One carried here spaces those after it whether this turn collected
+        // it or not, as its frame may not have finalized; the others only
+        // while they are collected.
         let mut ready: Vec<([u8; 32], &mut LongHold)> = self
             .held
             .iter_mut()
-            .filter(|((shard, _), hold)| shard == filter && hold.ready && !hold.arrival_unknown)
+            .filter(|((shard, _), hold)| {
+                let waiting = hold.ready && hold.seen == now;
+                shard == filter && !hold.arrival_unknown && (waiting || hold.carried.is_some())
+            })
             .map(|((_, digest), hold)| (*digest, hold))
             .collect();
         ready.sort_by_key(|(digest, hold)| (hold.start(), *digest));
         let mut previous: Option<std::time::Instant> = None;
         for (_, hold) in ready {
-            let spaced = previous.map(|due| due + LONG_HOLD_SPACING);
-            let due = (hold.start() + hold.hold)
-                .max(spaced.unwrap_or(hold.start()))
-                .min(hold.start() + MAX_PROOF_HOLD);
-            hold.carry |= now >= due;
-            previous = Some(due);
+            let start = hold.start();
+            let due = hold.carried.map_or_else(
+                || {
+                    let spaced = previous.map(|due| due + LONG_HOLD_SPACING);
+                    (start + hold.hold)
+                        .max(spaced.unwrap_or(start))
+                        .min(start + MAX_PROOF_HOLD)
+                },
+                |after| start + after,
+            );
+            if now >= due {
+                hold.carried = Some(due.saturating_duration_since(start));
+            }
+            previous = previous.max(Some(due));
         }
         let choices = bundles
             .iter()
@@ -18222,7 +18237,7 @@ impl LongHolds {
                 hold.overdue |= overdue;
                 LongChoice {
                     // Never unverified where this node can verify it.
-                    carry: hold.carry && !unverified,
+                    carry: (hold.arrival_unknown || hold.carried.is_some()) && !unverified,
                     age: (!hold.arrival_unknown)
                         .then(|| now.saturating_duration_since(hold.arrived)),
                     verdict: match bundle.standing {

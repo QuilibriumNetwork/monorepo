@@ -959,11 +959,11 @@ impl ExecutionEngineManager {
     }
 
     /// Where the long confidential operations of a canonical bundle for the
-    /// token application at `address` stand on this node. Long: of at least
-    /// `BACKGROUND_VERIFY_BYTES`, or taking more than the verification budget
-    /// by its structure (a batch shield). Read from the bytes and the type
-    /// alone, so every node calls the same bundles long, one without a proof
-    /// worker or a measurement of their size class too.
+    /// token application at `address` stand on this node. Long: large, or a
+    /// batch shield (`dispatch::is_long_operation`, which
+    /// [`Self::operation_known_to_fit`] never lets fit). Read from the bytes
+    /// and the type alone, so every node calls the same bundles long, one
+    /// without a proof worker or a measurement of their size class too.
     pub fn long_standing(&self, address: &[u8], bundle_bytes: &[u8]) -> LongStanding {
         #[cfg(feature = "native-proof")]
         {
@@ -978,14 +978,11 @@ impl ExecutionEngineManager {
                 return LongStanding::None;
             }
             let pair = [(application.to_vec(), bundle_bytes.to_vec())];
-            let budget_secs = dispatch::verification_budget_secs();
-            let is_long = |bytes: usize, floor_secs: f64| {
-                bytes >= dispatch::BACKGROUND_VERIFY_BYTES || floor_secs > budget_secs
-            };
             let long: Vec<_> = TokenExecutionEngine::confidential_operations(&pair)
                 .into_iter()
                 .filter(|(_, bytes, tp)| {
-                    is_long(bytes.len(), dispatch::verify_floor_secs(bytes, *tp))
+                    let floor_secs = dispatch::verify_floor_secs(bytes, *tp);
+                    dispatch::is_long_operation(bytes.len(), floor_secs)
                 })
                 .collect();
             if long.is_empty() {
@@ -997,7 +994,7 @@ impl ExecutionEngineManager {
             let unverified = self.unverified_confidential_operations(&pair);
             if unverified
                 .iter()
-                .any(|operation| is_long(operation.bytes, operation.floor_secs))
+                .any(|operation| dispatch::is_long_operation(operation.bytes, operation.floor_secs))
             {
                 LongStanding::Unverified
             } else if long
@@ -1175,10 +1172,9 @@ impl ExecutionEngineManager {
     }
 
     /// Whether verifying confidential operation `operation` is known to take
-    /// at most `budget_secs` on this node: it is below the size verified in
-    /// the background whatever was measured, its structure's floor fits, and
-    /// its size class was measured from accepted verdicts and fits. Always
-    /// without the native prover.
+    /// at most `budget_secs` on this node: it is not long, whatever was
+    /// measured ([`Self::long_standing`]), and its size class was measured
+    /// from accepted verdicts and fits. Always without the native prover.
     pub fn operation_known_to_fit(operation: &OperationEstimate, budget_secs: f64) -> bool {
         #[cfg(feature = "native-proof")]
         {

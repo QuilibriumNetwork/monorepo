@@ -1112,14 +1112,24 @@ pub fn verify_floor_secs(bytes: &[u8], tp: u32) -> f64 {
     }
 }
 
+/// Whether a confidential operation of `operation_bytes` bytes, taking at
+/// least `floor_secs` by its structure ([`verify_floor_secs`]), is long: of
+/// at least [`BACKGROUND_VERIFY_BYTES`], or its floor is above one worker
+/// slot's budget. The one definition for what a leader holds for its
+/// committee and what verifies in the background, so whatever is held is
+/// also offered. It counts neither this node's slots nor its measurements,
+/// so every node calls the same operations long.
+pub fn is_long_operation(operation_bytes: usize, floor_secs: f64) -> bool {
+    operation_bytes >= BACKGROUND_VERIFY_BYTES || floor_secs > verification_budget_secs()
+}
+
 /// Whether verifying one confidential operation of `operation_bytes` bytes,
 /// taking at least `floor_secs` by its structure ([`verify_floor_secs`]),
-/// is known to take at most `budget_secs`: it is smaller than
-/// [`BACKGROUND_VERIFY_BYTES`], its floor fits, and its size class was
+/// is known to take at most `budget_secs`, the budget of one worker slot or
+/// more: it is not long ([`is_long_operation`]), and its size class was
 /// measured and fits ([`verification_known_to_fit`]).
 pub fn operation_known_to_fit(operation_bytes: usize, floor_secs: f64, budget_secs: f64) -> bool {
-    operation_bytes < BACKGROUND_VERIFY_BYTES
-        && floor_secs <= budget_secs
+    !is_long_operation(operation_bytes, floor_secs)
         && verification_known_to_fit(operation_bytes, budget_secs)
 }
 
