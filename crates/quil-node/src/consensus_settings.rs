@@ -214,6 +214,13 @@ pub(crate) fn initialize(network: u8) {
             "QUIL_LATE_HEADER_CREDIT_EPOCH override active (localnet only)"
         );
     }
+    let named_beacon_epoch = quil_types::consensus::init_named_storage_beacon_epoch(network);
+    if network != 0 && named_beacon_epoch != u64::MAX {
+        tracing::warn!(
+            epoch = named_beacon_epoch,
+            "QUIL_NAMED_STORAGE_BEACON_EPOCH override active (localnet only)"
+        );
+    }
     let sync_authentication = quil_types::consensus::init_global_sync_authentication_frame(network);
     if network != 0 && sync_authentication != u64::MAX {
         tracing::warn!(

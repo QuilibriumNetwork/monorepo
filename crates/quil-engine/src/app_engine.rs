@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use quil_consensus::models::{Identity, State, Unique};
+use quil_execution::global_intrinsic::storage_seat;
 
 use quil_types::consensus::{AppFrameValidator, ProverRegistry};
 use quil_types::crypto::FrameProver;
@@ -1321,6 +1322,60 @@ fn cw_session_parent(
         })?;
     let output = header.output.clone();
     Ok((Some(header), output))
+}
+
+/// The GLOBAL frame, with its output, whose beacon chooses the openings of a
+/// proposal anchored at `anchor_gfn` (output `anchor_output`), from the
+/// proposer's GLOBAL `store`. From the named storage beacon epoch it is the
+/// one the parent, anchored at `parent_anchor`, fixes
+/// (`storage_seat::named_beacon`): voters refuse a frame whose root names
+/// another. `None` when it is before the anchor or this node lacks it: the
+/// frame then commits no root, which its voters accept and which costs its
+/// proposer that root alone.
+///
+/// Before the epoch, and after a parent without an anchor (0), it is this
+/// node's freshest GLOBAL frame, not the anchor: the root counts only if
+/// GLOBAL executes it within the response window of that frame
+/// (`storage_seat::RESPONSE_WINDOW_MS`). From the epoch on it is no later
+/// than GLOBAL chains without a record of the parent
+/// (`storage_seat::unrecorded_parent_beacons`); a head that moved on since
+/// the anchor was read would be.
+pub fn storage_beacon_frame(
+    store: &dyn ClockStore,
+    anchor_gfn: u64,
+    anchor_output: &[u8],
+    parent_anchor: u64,
+) -> Option<(u64, Vec<u8>)> {
+    let held = |number: u64| store.get_global_clock_frame_header(number).ok();
+    let freshest = || {
+        store
+            .get_latest_global_clock_frame()
+            .ok()
+            .and_then(|frame| frame.header)
+            .filter(|header| header.frame_number >= anchor_gfn)
+    };
+    let header = if !quil_types::consensus::named_storage_beacon_active(anchor_gfn) {
+        freshest()
+    } else if parent_anchor > 0 {
+        let named = storage_seat::named_beacon(parent_anchor);
+        return (named >= anchor_gfn)
+            .then(|| held(named))
+            .flatten()
+            .map(|header| (named, header.output));
+    } else {
+        let latest = *storage_seat::unrecorded_parent_beacons(anchor_gfn, 0).end();
+        freshest().and_then(|header| {
+            if header.frame_number > latest {
+                held(latest)
+            } else {
+                Some(header)
+            }
+        })
+    };
+    Some(header.map_or_else(
+        || (anchor_gfn, anchor_output.to_vec()),
+        |header| (header.frame_number, header.output),
+    ))
 }
 
 /// How a proposer attests its storage on an app frame anchored at GLOBAL
@@ -2993,25 +3048,33 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         if attestation == ProposerStorageAttestation::Hash {
             // Hash storage proofs (decided 2026-10-21): the frame commits one
             // root over the replica nodes a beacon chose, which this member's
-            // epoch proof proves later; no openings ride the frame. The beacon
-            // is this node's freshest GLOBAL frame's, not the anchor's: the
-            // root counts only if GLOBAL executes it within the response
-            // window of that frame (`storage_seat::RESPONSE_WINDOW_MS`).
-            let (beacon_frame, beacon_output) = self
-                .global_anchor_store
-                .get_latest_global_clock_frame()
-                .ok()
-                .and_then(|frame| frame.header)
-                .map(|header| (header.frame_number, header.output))
-                .filter(|(number, _)| *number >= anchor_gfn)
-                .unwrap_or((anchor_gfn, anchor_output.clone()));
-            let beacon = quil_crypto::porep::derive_storage_beacon(beacon_frame, &beacon_output);
-            if let Some(root) = self.storage_commitment(storage_epoch, frame_number, &beacon) {
-                header.storage_attestation_root =
-                    quil_execution::global_intrinsic::storage_seat::encode_commitment(
-                        &root,
-                        beacon_frame,
-                    );
+            // epoch proof proves later; no openings ride the frame. The parent
+            // of a session's first frame is the previous session's last one,
+            // which its voters hold too.
+            if let Some((beacon_frame, beacon_output)) = storage_beacon_frame(
+                self.global_anchor_store.as_ref(),
+                anchor_gfn,
+                &anchor_output,
+                parent_anchor_gfn,
+            ) {
+                let beacon =
+                    quil_crypto::porep::derive_storage_beacon(beacon_frame, &beacon_output);
+                if let Some(root) = self.storage_commitment(storage_epoch, frame_number, &beacon) {
+                    header.storage_attestation_root =
+                        storage_seat::encode_commitment(&root, beacon_frame);
+                }
+            } else {
+                info!(
+                    frame = frame_number,
+                    filter = %hex::encode(&self.filter),
+                    anchor = anchor_gfn,
+                    parent_anchor = parent_anchor_gfn,
+                    named_beacon = storage_seat::named_beacon(parent_anchor_gfn),
+                    "app-shard proof: the beacon the parent frame fixes is before this frame's \
+                     anchor (a pause between frames) or not held here — frame commits no \
+                     openings root and counts as one missed proposal; repeated without a pause, \
+                     check this node's GLOBAL sync"
+                );
             }
         } else if attestation == ProposerStorageAttestation::Paused {
             // Paused KZG epochs (`MAINNET_STORAGE_ATTESTATION_PAUSE`): build
@@ -16137,7 +16200,8 @@ pub(crate) fn build_requests_root_check(
                 // under rules the chain already left (an update or deploy
                 // replayed from before the config replay frame, say). A
                 // parent this member does not hold is no floor; nor is
-                // one its store fails to read, which warns.
+                // one its store fails to read, which warns. The storage
+                // root's beacon is checked against the same parent.
                 let floor_key = ("anchor-floor-parent", filter_for_fees.clone(), 0, 0);
                 match clock_for_verify.get_shard_clock_frame_header(&filter_for_fees, n - 1) {
                     Ok(parent) => {
@@ -16145,12 +16209,29 @@ pub(crate) fn build_requests_root_check(
                             info!(
                                 frame = n, filter = %hex::encode(&filter_for_fees), attempts,
                                 duration_secs = duration.as_secs(),
-                                "cw app verify: parent frame header readable again; anchor floor checked",
+                                "cw app verify: parent frame header readable again; anchor floor and storage beacon checked",
                             );
                         }
                         if under_anchor_floor(header.global_frame_number, n - 1, parent.global_frame_number) {
                             return Err(("not anchored above the parent frame's anchor", format!(
                                 "frame {n}, anchor {}, parent anchor {}",
+                                header.global_frame_number, parent.global_frame_number,
+                            )));
+                        }
+                        // The storage root answers for the beacon the parent
+                        // fixes, whichever its leader picks. GLOBAL checks it
+                        // too, but where it skipped the parent only these
+                        // voters know its anchor.
+                        if storage_seat::names_other_beacon(
+                            &header.storage_attestation_root,
+                            header.global_frame_number,
+                            parent.global_frame_number,
+                        ) {
+                            return Err(("storage root names another beacon than the parent fixes", format!(
+                                "frame {n}, beacon {:?}, named {}, anchor {}, parent anchor {}",
+                                storage_seat::decode_commitment(&header.storage_attestation_root)
+                                    .map(|(_, beacon)| beacon),
+                                storage_seat::named_beacon(parent.global_frame_number),
                                 header.global_frame_number, parent.global_frame_number,
                             )));
                         }
@@ -16162,7 +16243,7 @@ pub(crate) fn build_requests_root_check(
                                 frame = n, filter = %hex::encode(&filter_for_fees), attempts,
                                 ongoing_secs = duration.as_secs(), %error,
                                 "cw app verify: parent frame header unreadable, proposal passes \
-                                 without the anchor floor; check this node's store",
+                                 without the anchor floor and storage beacon checks; check this node's store",
                             );
                         }
                     }

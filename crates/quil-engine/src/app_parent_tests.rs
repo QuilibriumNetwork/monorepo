@@ -1298,6 +1298,258 @@ fn a_leader_extends_an_anchored_parent_only_from_above_its_anchor() {
     );
 }
 
+/// The hash storage proofs and the named storage beacon rule on this thread,
+/// off again once dropped.
+struct BeaconEpoch;
+
+impl BeaconEpoch {
+    fn from(epoch: u64) -> Self {
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(0));
+        quil_types::consensus::set_named_storage_beacon_epoch_for_thread(Some(epoch));
+        Self
+    }
+}
+
+impl Drop for BeaconEpoch {
+    fn drop(&mut self) {
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        quil_types::consensus::set_named_storage_beacon_epoch_for_thread(None);
+    }
+}
+
+/// `frame` executed by this member, with nothing in it: the canonical tip,
+/// and the records its child's header repeats.
+fn execute_empty(rig: &Rig, frame: &AppShardFrame) {
+    let number = frame.header.as_ref().unwrap().frame_number;
+    let (outflows, clock) = (rig.outflows.as_ref(), rig.clock.as_ref());
+    record_fee_total(outflows, clock, &rig.filter, number, 0);
+    record_frame_settlements(outflows, clock, &rig.filter, number, &[]);
+    record_frame_accumulator(outflows, clock, &rig.filter, number, &[]);
+    record_frame_spends(outflows, clock, &rig.filter, number, &[]);
+    materialize(rig, frame);
+}
+
+/// From the named storage beacon epoch a voter refuses a frame whose storage
+/// root names another beacon than its parent's anchor fixes, over a private
+/// parent and on the canonical state alike. It votes for the named one and
+/// for a frame without a root, and before the epoch, or without the parent's
+/// header or anchor, for what it voted for before.
+#[test]
+fn a_storage_root_for_another_beacon_than_the_parent_fixes_is_refused() {
+    const OTHER: &str = "storage root names another beacon than the parent fixes";
+    const ANCHOR: u64 = 6;
+    let rig = rig();
+    hold_global_frames(&rig, 12);
+    let executor = executor(
+        &rig,
+        rig.clock.clone(),
+        true,
+        Arc::new(|_: &AppShardFrame| Ok(())),
+    );
+    let reason = |verdict: std::result::Result<(), crate::cw_app_seams::CheckRefusal>| {
+        verdict.map_err(|(reason, _)| reason)
+    };
+    let committing = |child: &AppShardFrame, beacon: Option<u64>| {
+        let mut child = child.clone();
+        child.header.as_mut().unwrap().storage_attestation_root = beacon
+            .map(|beacon| storage_seat::encode_commitment(&[0x11; 32], beacon))
+            .unwrap_or_default();
+        child
+    };
+    let judge = |check: &AppRequestsRootCheck, child: &AppShardFrame, path: &str| {
+        {
+            let _active = BeaconEpoch::from(0);
+            for beacon in [6, 8, 10, 11] {
+                assert_eq!(
+                    reason(check(&committing(child, Some(beacon)))),
+                    Err(OTHER),
+                    "other_beacon_voted: {path}, beacon {beacon}, the parent's anchor is 4"
+                );
+            }
+            for beacon in [Some(9), None] {
+                assert_eq!(
+                    reason(check(&committing(child, beacon))),
+                    Ok(()),
+                    "honest_root_refused: {path}, beacon {beacon:?}"
+                );
+            }
+        }
+        // Unset, and in the epoch before it.
+        for epoch in [u64::MAX, 1] {
+            let _inactive = BeaconEpoch::from(epoch);
+            for beacon in [Some(6), Some(9), Some(10), None] {
+                assert_eq!(
+                    reason(check(&committing(child, beacon))),
+                    Ok(()),
+                    "rule_before_epoch: {path}, epoch {epoch}, beacon {beacon:?}"
+                );
+            }
+        }
+    };
+
+    let (frame, digest) = parent(&rig, 4);
+    offer(&rig, &frame);
+    let prepared = executor.prepare(digest, RANK).unwrap();
+    let child = child_with(&rig, &prepared, digest, RANK + 1, ANCHOR, &[]);
+    judge(&prepared.check, &child, "private parent");
+    drop(prepared);
+
+    // At the parent frame without its header: no rule, as for the floor.
+    rig.materialized.store(1, Ordering::SeqCst);
+    let canonical = canonical_check(&rig);
+    let active = BeaconEpoch::from(0);
+    assert_ne!(
+        reason(canonical(&committing(&child, Some(10)))),
+        Err(OTHER),
+        "HALT: a voter without the parent's header refused its child by the rule"
+    );
+    drop(active);
+    execute_empty(&rig, &frame);
+    judge(&canonical, &child, "canonical state");
+
+    // A parent without an anchor fixes no beacon.
+    let (mut unanchored, _) = parent(&rig, 0);
+    unanchored.header.as_mut().unwrap().output = vec![8; 32];
+    commit_canonical_parent(&rig, &unanchored);
+    let _active = BeaconEpoch::from(0);
+    for beacon in [6, 10] {
+        assert_eq!(
+            reason(canonical(&committing(&child, Some(beacon)))),
+            Ok(()),
+            "a parent without an anchor fixed a beacon"
+        );
+    }
+}
+
+/// A leader with a sealed seat and its voter agree on every frame of a run
+/// at an uneven GLOBAL pace, so no view is lost to the beacon rule: the root
+/// names the beacon the parent fixes, or, where a pause left the anchor past
+/// it, the frame commits none and is voted all the same.
+#[test]
+fn a_leader_past_the_named_beacon_commits_no_root_and_gets_the_votes() {
+    use quil_consensus::leader_provider::LeaderProvider as _;
+    use quil_crypto::storage_proof::{MerkleTree, Tree, CAP_HEIGHT, NODE_BYTES};
+    use quil_types::consensus::{ProverAllocationInfo, ProverInfo, ProverStatus};
+    let _active = BeaconEpoch::from(0);
+    let rig = rig();
+    let registry = Arc::new(crate::test_support::TestProverRegistry::with_prover(
+        ProverInfo {
+            public_key: Vec::new(),
+            address: vec![1; 32],
+            status: ProverStatus::Active,
+            kick_frame_number: 0,
+            allocations: vec![ProverAllocationInfo {
+                status: ProverStatus::Active,
+                confirmation_filter: rig.filter.clone(),
+                rejection_filter: Vec::new(),
+                join_frame_number: 0,
+                leave_frame_number: 0,
+                pause_frame_number: 0,
+                resume_frame_number: 0,
+                kick_frame_number: 0,
+                join_confirm_frame_number: 0,
+                join_reject_frame_number: 0,
+                leave_confirm_frame_number: 0,
+                leave_reject_frame_number: 0,
+                last_active_frame_number: 0,
+                last_signed_frame_number: 0,
+                epoch: 0,
+                ring: 0,
+                vertex_address: Vec::new(),
+            }],
+            available_storage: 0,
+            seniority: 0,
+            delegate_address: Vec::new(),
+        },
+    ));
+    let prefix = vec![0u32];
+    registry.set_storage_seat_slot(
+        &[1; 32],
+        &rig.filter,
+        quil_types::consensus::StorageSeatSlot {
+            epoch: 0,
+            leaves: vec![prefix.clone()],
+            registered_at: 1,
+            sealed_at: Some(1),
+            frames: 0,
+            accumulator: [0; 32],
+            chained: vec![],
+            open: true,
+        },
+    );
+    // One replica, of canonical nodes (every element below 2^30).
+    let nodes: Vec<u8> = (0..(64 * NODE_BYTES / 4) as u32)
+        .flat_map(|word| word.wrapping_mul(7).to_le_bytes())
+        .collect();
+    let tree = MerkleTree::from_nodes(&nodes).unwrap();
+    let mut registered = vec![0; 2 * NODE_BYTES];
+    registered.extend_from_slice(&tree.commitment(Tree::Replica));
+    quil_store::replica_store::ReplicaStore::new(rig.db.clone())
+        .put_hash(
+            0,
+            &quil_execution::global_intrinsic::leaf_id_bytes(&rig.filter, &prefix),
+            &nodes,
+            &tree.cap(CAP_HEIGHT).to_bytes(),
+            &registered,
+        )
+        .unwrap();
+
+    let (mut tip, _) = parent(&rig, 4);
+    execute_empty(&rig, &tip);
+    let voter = canonical_check(&rig);
+    let mut roots = Vec::new();
+    // The leader's GLOBAL head at each frame; it anchors 4 below. The fourth
+    // comes after a pause, and the frames after it name beacons again.
+    for (view, head) in [9u64, 11, 15, 22, 23, 26].into_iter().enumerate() {
+        hold_global_frames(&rig, head);
+        let above = tip.header.as_ref().unwrap();
+        let parent_id: quil_consensus::models::Identity =
+            quil_crypto::poseidon::hash_bytes_to_32(&above.output)
+                .unwrap()
+                .to_vec();
+        let (number, parent_anchor) = (above.frame_number, above.global_frame_number);
+        let mut led = leader_with(&rig, rig.clock.clone(), registry.clone());
+        Arc::get_mut(&mut led).unwrap().kv_db = Some(rig.db.clone());
+        let state = led
+            .prove_next_state(RANK + 1 + view as u64, &rig.filter, number, &parent_id)
+            .unwrap();
+        let frame = crate::cw_app_seams::app_frame_from_state(&state, vec![], vec![]);
+        let header = frame.header.as_ref().unwrap();
+        let anchor = header.global_frame_number;
+        assert_eq!(
+            (header.frame_number, anchor),
+            (number + 1, head - 4),
+            "harness: the leader extends the tip at its head's anchor"
+        );
+        let beacon = storage_seat::decode_commitment(&header.storage_attestation_root)
+            .map(|(_, beacon)| beacon);
+        assert_eq!(
+            voter(&frame).map_err(|(reason, _)| reason),
+            Ok(()),
+            "view_lost: GLOBAL head {head}, parent anchor {parent_anchor}, beacon {beacon:?}"
+        );
+        let named = storage_seat::named_beacon(parent_anchor);
+        assert_eq!(
+            beacon,
+            (named >= anchor).then_some(named),
+            "GLOBAL head {head}, parent anchor {parent_anchor}"
+        );
+        assert_eq!(
+            header.storage_attestation_root.is_empty(),
+            beacon.is_none(),
+            "a frame without a usable beacon commits nothing"
+        );
+        roots.push(beacon);
+        execute_empty(&rig, &frame);
+        tip = frame;
+    }
+    assert_eq!(
+        roots,
+        [Some(9), Some(10), Some(12), None, Some(23), Some(24)],
+        "harness: one frame of the run is past its named beacon"
+    );
+}
+
 #[test]
 fn a_thread_worker_parent_reads_global_frames_through_a_bounded_anchor() {
     let mut rig = rig();

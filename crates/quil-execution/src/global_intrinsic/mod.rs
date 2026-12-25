@@ -54,6 +54,7 @@ pub mod seniority_merge;
 pub mod seniority_restoration;
 pub mod seniority_succession;
 pub mod sig_with_pop;
+pub mod storage_beacons;
 pub mod storage_binding;
 pub mod storage_epoch_proof;
 pub mod storage_seat;
