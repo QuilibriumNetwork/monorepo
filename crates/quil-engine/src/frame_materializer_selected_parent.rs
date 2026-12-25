@@ -578,6 +578,10 @@ pub struct GlobalParentExecutor {
     /// frame report besides its own ([`Self::plant_seat_parts`]).
     #[cfg(test)]
     planted: std::sync::Mutex<Vec<quil_types::execution::SeatPartChange>>,
+    /// What a test runs in each round [`Self::settle_ingest`] waits
+    /// ([`Self::while_settling`]).
+    #[cfg(test)]
+    settling: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 /// Ancestors an earlier preparation executed above the published base,
@@ -1606,7 +1610,16 @@ impl GlobalParentExecutor {
             ingest: Default::default(),
             #[cfg(test)]
             planted: Default::default(),
+            #[cfg(test)]
+            settling: Default::default(),
         }
+    }
+
+    /// Run `round` in each round the wait for an unfinished ingest
+    /// ([`Self::settle_ingest`]) goes on for.
+    #[cfg(test)]
+    pub(crate) fn while_settling(&self, round: impl FnMut() + Send + 'static) {
+        *self.settling.lock().unwrap() = Some(Box::new(round));
     }
 
     /// Time the trials of this executor's proposals with `clock`.
@@ -1649,17 +1662,22 @@ impl GlobalParentExecutor {
         debug_assert!(Arc::ptr_eq(kept, &marks), "one ingest per executor");
     }
 
-    /// The highest canonical frame in this node's clock, or 0. Sync, gossip
-    /// and polls write a frame canonically without noting it as finalized
-    /// ([`Self::note_finalized`]); it is final all the same, and its ingest
-    /// may not have started. Reading it here covers every such writer. A
-    /// failed read counts as none: the private execution reads the clock too
-    /// and reports the error.
-    fn canonical_head(&self) -> u64 {
-        self.source
+    /// The highest canonical frame in this node's clock, or 0 while it holds
+    /// none. Sync, gossip and polls write a frame canonically without noting
+    /// it as finalized ([`Self::note_finalized`]); it is final all the same,
+    /// and its ingest may not have started. Reading it here covers every such
+    /// writer. A failed read is an error, never 0: the head it hides may be
+    /// such a frame.
+    fn canonical_head(&self) -> Result<u64> {
+        match self
+            .source
             .clock_store
             .get_latest_global_clock_frame_header()
-            .map_or(0, |header| header.frame_number)
+        {
+            Ok(header) => Ok(header.frame_number),
+            Err(QuilError::NotFound(_)) => Ok(0),
+            Err(error) => Err(error),
+        }
     }
 
     /// `Some((published, finalized))` while executing the parent `number`
@@ -1697,58 +1715,92 @@ impl GlobalParentExecutor {
             }
         }
         if finalized <= published {
-            finalized = self.canonical_head();
+            // A failed read holds nothing back here: the execution it lets
+            // start reads the clock too ([`Self::executed_base`]), and its
+            // result stands only once the head was read
+            // ([`Self::settle_ingest`]).
+            finalized = self.canonical_head().unwrap_or(0);
         }
         (finalized > published).then_some((published, finalized))
     }
 
     /// Wait up to [`INGEST_SETTLE`] for the ingest of a finalized frame that
-    /// is running, whoever runs it, or about to run: `Some(frame)` when its
+    /// is running, whoever runs it, or about to run: `Some((frame, why))` when
     /// application frames may still be missing afterwards. A frame whose
     /// ingest started counts until it completes or the frame publishes, also
     /// when that call failed: a frame written canonically is not always noted
     /// as finalized. A canonical frame counts before its ingest starts too
-    /// ([`Self::canonical_head`]). A frame is not waited for once its ingest
-    /// stopped running: only a later call or its publication completes it. The
-    /// ingest needs no execution lease, so it ends while the caller holds one;
-    /// the ingest after it does not start before the frame in between
-    /// publishes, which needs the lease.
-    fn settle_ingest(&self) -> Option<u64> {
+    /// ([`Self::canonical_head`]), and a head that cannot be read counts as
+    /// one until a read succeeds. The ingest needs no execution lease, so it
+    /// ends while the caller holds one; the ingest after it does not start
+    /// before the frame in between publishes, which needs the lease.
+    ///
+    /// The last ingest that started ended without completing when `started`
+    /// is above what settled and nothing runs: an ingest marks itself running
+    /// before started, and done before it stops running, and the marks are
+    /// read in that order. Its frame publishes only after another call of it
+    /// completes, and no higher frame's ingest starts before that. So while a
+    /// higher frame is pending there is nothing to wait for, and none about
+    /// to start is cut off. With no higher frame, the wait goes on for one
+    /// noted as finalized, whose ingest finalization soon runs again.
+    fn settle_ingest(&self) -> Option<(u64, String)> {
         let marks = self.ingest.get()?;
-        // Once: a frame written after this read is a finalization after the
-        // decision, as in `application_changed`.
-        let canonical = self.canonical_head();
+        // Read again only while it fails: a frame written after the read that
+        // succeeds is a finalization after the decision, as in
+        // `application_changed`.
+        let mut canonical = self.canonical_head();
         let since = Instant::now();
         loop {
-            // `started`, then `running`, then `done`: an ingest marks itself
-            // running before started, and sets `done` before clearing
-            // `running`. Finalization runs a frame's ingest again on every
-            // attempt to publish it; once complete, that changes nothing.
+            // `started`, then `running`, then `done`: see above. Finalization
+            // runs a frame's ingest again on every attempt to publish it;
+            // once complete, that changes nothing.
             let started = marks.started();
             let running = marks.running();
             let ingested = marks.done();
             let published = self.source.last_materialized_frame();
             let finalized = self.finalized.load(Ordering::SeqCst);
-            let pending = finalized.max(running).max(started).max(canonical);
+            let head = canonical.as_ref().map_or(0, |head| *head);
+            let pending = finalized.max(running).max(started).max(head);
             let settled = ingested.max(published);
-            if pending <= settled {
-                return None;
-            }
+            let unread = match &canonical {
+                Err(error) if pending <= settled => Some(error),
+                Ok(_) if pending <= settled => return None,
+                _ => None,
+            };
             let blocked = ingested > published && running <= ingested;
-            let stopped = running == 0 && finalized <= settled && canonical <= settled.max(started);
-            if blocked || stopped || since.elapsed() >= INGEST_SETTLE {
-                return Some(pending);
+            let stopped =
+                running == 0 && started > settled && (pending > started || finalized <= settled);
+            if (unread.is_none() && (blocked || stopped)) || since.elapsed() >= INGEST_SETTLE {
+                return Some(match unread {
+                    Some(error) => (
+                        settled,
+                        format!("the canonical GLOBAL head could not be read: {error}"),
+                    ),
+                    None => (
+                        pending,
+                        format!(
+                            "the application frames of finalized frame {pending} are not all ingested"
+                        ),
+                    ),
+                });
+            }
+            #[cfg(test)]
+            if let Some(round) = self.settling.lock().unwrap().as_mut() {
+                round();
             }
             std::thread::sleep(Duration::from_millis(10));
+            if canonical.is_err() {
+                canonical = self.canonical_head();
+            }
         }
     }
 
     /// What makes a private execution over the application state `captured`
     /// differ from the published one: `Some((finalized, why))` once ingest
     /// changed that state, or while a finalized frame's ingest that may change
-    /// it has not finished, nor the frame published ([`Self::settle_ingest`]).
-    /// A finalization whose ingest changes nothing leaves the execution
-    /// correct.
+    /// it has not finished, nor the frame published, or while the canonical
+    /// head cannot be read ([`Self::settle_ingest`]). A finalization whose
+    /// ingest changes nothing leaves the execution correct.
     ///
     /// No change is missed: `captured` was taken from the fork itself, under
     /// the locks every application commit takes, and the live values are read
@@ -1761,7 +1813,7 @@ impl GlobalParentExecutor {
         let pending = self.settle_ingest();
         let why = match self.source.hypergraph.application_state() {
             Err(error) => error.to_string(),
-            Ok(live) => match (captured.change(&live), pending) {
+            Ok(live) => match (captured.change(&live), &pending) {
                 (Some(change), _) => format!(
                     "ingest changed the size of {} shards and the content of {} applications, first {}; world size {} -> {}",
                     change.resized,
@@ -1770,9 +1822,7 @@ impl GlobalParentExecutor {
                     change.world_size.0,
                     change.world_size.1,
                 ),
-                (None, Some(frame)) => {
-                    format!("the application frames of finalized frame {frame} are not all ingested")
-                }
+                (None, Some((_, why))) => why.clone(),
                 (None, None) => return None,
             },
         };
@@ -1780,7 +1830,7 @@ impl GlobalParentExecutor {
             .finalized_frame()
             .max(self.ingest.get().map_or(0, |marks| marks.done()))
             .max(self.source.last_materialized_frame())
-            .max(pending.unwrap_or(0));
+            .max(pending.map_or(0, |(frame, _)| frame));
         Some((finalized, why))
     }
 
