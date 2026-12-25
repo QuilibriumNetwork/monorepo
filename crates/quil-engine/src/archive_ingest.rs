@@ -4760,16 +4760,25 @@ pub enum FrameCheck {
 
 impl ArchiveFrameVerifier {
     /// Whether the message loop queues gossiped `data` for [`ingest_gossiped`]:
-    /// its header, decoded alone, names a shard this archive tracks as last
-    /// read ([`TrackedShards`]). Never waits: while the shards are read, or
+    /// its header's address, decoded alone, names a shard this archive tracks
+    /// as last read ([`TrackedShards`]). Never waits: while the shards are read, or
     /// before they were first read, a frame is queued, and checked again
     /// there. A frame not queued is counted and summarized, and asked for when
     /// a GLOBAL frame needs it, like a frame the full queue dropped.
     pub fn may_queue(&self, data: &[u8]) -> bool {
+        // The frame bound runs after this, so the header's other fields are
+        // skipped: an entry of a repeated one takes heap however few bytes
+        // encode it.
         #[derive(Clone, PartialEq, prost::Message)]
         struct HeaderOnly {
             #[prost(message, optional, tag = "1")]
-            header: Option<quil_types::proto::global::FrameHeader>,
+            header: Option<AddressOnly>,
+        }
+        /// `FrameHeader.address`.
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct AddressOnly {
+            #[prost(bytes = "vec", tag = "1")]
+            address: Vec<u8>,
         }
         let queued = match <HeaderOnly as prost::Message>::decode(data) {
             Ok(HeaderOnly {
@@ -13006,6 +13015,31 @@ pub(crate) mod tests {
         );
         ingest_gossiped(&ingest, &verifier, &bytes);
         assert!(ingest.lock().unwrap().awaiting_anchor.contains_key(&held));
+    }
+
+    /// Whether the message loop queues a gossiped frame is decided from its
+    /// header's address alone, before the frame bound runs: a header of 2^20
+    /// empty state roots, two bytes each, takes no heap for them there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queueing_a_frame_reads_only_its_header_address() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (ingest, _db, _registry, _requests) = tracking_fixture(&[]);
+        let verifier = ingest.verifier();
+        let mut frame = verified_frame(&filter, 1);
+        frame.header.as_mut().unwrap().state_roots = vec![Vec::new(); 1 << 20];
+        let data = prost::Message::encode_to_vec(&frame);
+        // One-time state is set up before the measurement.
+        assert!(
+            verifier.may_queue(&data),
+            "ADDRESS-UNREAD: a frame is queued before the registry is first read"
+        );
+        let (queued, held) = crate::test_alloc::peak_by(|| verifier.may_queue(&data));
+        assert!(queued);
+        assert!(
+            held < isize::try_from(data.len()).unwrap(),
+            "HEADER-DECODED: deciding on a frame of {} bytes held {held} bytes",
+            data.len()
+        );
     }
 
     /// A gossiped frame of a tracked shard carrying 16,385 bundles and

@@ -6295,9 +6295,17 @@ impl MessageCollector {
     /// Admitting `data` from `peer` would verify what it carries: shard frames
     /// ([`Self::requires_verification`]) or a precommit's signature
     /// ([`precommit_copy`]). A caller on an async runtime admits it off the
-    /// runtime.
+    /// runtime. A bundle no GLOBAL block carries is refused before either, so
+    /// it is not decoded to look.
     pub fn requires_verification_by(&self, data: &[u8], peer: &[u8]) -> bool {
-        self.requires_verification(data) || self.requires_copy_check(data, peer)
+        !self.unproposable(data)
+            && (self.requires_verification(data) || self.requires_copy_check(data, peer))
+    }
+
+    /// This is a GLOBAL collector and `data` a bundle no GLOBAL block
+    /// carries, which it refuses for good. Read in place, not decoded.
+    fn unproposable(&self, data: &[u8]) -> bool {
+        self.class_shares() && crate::frame_bound::unproposable_global_message(data)
     }
 
     /// `data` carries shard frames this collector would verify before holding
@@ -6669,6 +6677,15 @@ impl MessageCollector {
             }
         }
 
+        // Held, a bundle no GLOBAL block carries took room until it aged
+        // out, and one past a block's items, copied whole, made a block
+        // every member refused. Its sender gains nothing by sending it again.
+        // Before the key: every check from there on decodes the bundle, a
+        // request slot for as little as four of its bytes.
+        if self.unproposable(&data) {
+            return SubmitOutcome::Filtered(Refusal::UnproposableBundle);
+        }
+
         // Before any lookup or verification: what is held has the bytes its
         // key stands for.
         let Some(key) = admission_key(&data) else {
@@ -6678,13 +6695,6 @@ impl MessageCollector {
             );
             return SubmitOutcome::Filtered(Refusal::NotCanonical);
         };
-
-        // Held, a bundle no GLOBAL block carries took room until it aged
-        // out, and one past a block's items, copied whole, made a block
-        // every member refused. Its sender gains nothing by sending it again.
-        if self.class_shares() && crate::frame_bound::unproposable_global_message(&data) {
-            return SubmitOutcome::Filtered(Refusal::UnproposableBundle);
-        }
 
         // Execution does not verify this op: only a message nothing else may
         // carry stops here. No duty, frame or reader waits on one, so refusing
