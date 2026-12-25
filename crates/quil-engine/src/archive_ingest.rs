@@ -2446,6 +2446,11 @@ impl ArchiveAppShardIngest {
     /// header's other fields, never the cleared `storage_attestation`, so the
     /// stored copy materializes as the one received.
     fn store_body(&self, frame: &AppShardFrame) -> Option<[u8; 32]> {
+        self.store_body_as(frame, frame_identity(frame.header.as_ref()?)?)
+    }
+
+    /// [`Self::store_body`] of the frame of identity `selector`.
+    fn store_body_as(&self, frame: &AppShardFrame, selector: [u8; 32]) -> Option<[u8; 32]> {
         if frame
             .header
             .as_ref()
@@ -2455,10 +2460,9 @@ impl ArchiveAppShardIngest {
             if let Some(header) = cleared.header.as_mut() {
                 header.storage_attestation.clear();
             }
-            return self.store_body(&cleared);
+            return self.store_body_as(&cleared, selector);
         }
         let header = frame.header.as_ref()?;
-        let selector = quil_crypto::poseidon::hash_bytes_to_32(&header.output).ok()?;
         // Outside every GLOBAL execution footprint, so it does not make a
         // concurrent atomic execution stale.
         if let Err(error) = self
@@ -2772,6 +2776,7 @@ impl ArchiveAppShardIngest {
         &mut self,
         address: &[u8],
         header: &quil_types::proto::global::FrameHeader,
+        identity: Option<[u8; 32]>,
     ) {
         let below = header.frame_number.saturating_sub(1);
         let served = self
@@ -2783,7 +2788,7 @@ impl ArchiveAppShardIngest {
         if served.is_some_and(|served| header.parent_selector != served) {
             self.owe_below(address, header);
         }
-        match frame_identity(header) {
+        match identity {
             Some(identity) => {
                 self.last_identity
                     .insert(address.to_vec(), (header.frame_number, identity));
@@ -3417,6 +3422,54 @@ impl ArchiveAppShardIngest {
             .note_sequencing(&self.hypergraph, g, cleared);
     }
 
+    /// Frame `number` of `address` to materialize: the held copy, unless the
+    /// chain names (`named`) another, which drops it; else the frame GLOBAL
+    /// committed; else one rebuilt from its `vouched` header. `None` while
+    /// none is at hand.
+    fn next_frame(
+        &mut self,
+        address: &[u8],
+        number: u64,
+        named: Option<[u8; 32]>,
+        vouched: &HashMap<u64, quil_types::proto::global::FrameHeader>,
+        committed: &CommittedOnce,
+    ) -> Option<NextFrame> {
+        // Hashed once per frame, and of the frame returned: a dropped
+        // copy's identity is not its replacement's.
+        let whole = |frame: AppShardFrame, rebuilt| NextFrame {
+            identity: frame.header.as_ref().and_then(frame_identity),
+            frame,
+            rebuilt,
+        };
+        let buffered = self
+            .buffered
+            .get(address)
+            .and_then(|m| m.get(&number))
+            .cloned();
+        let held = buffered.or_else(|| self.read_back_stored(address, number));
+        if let Some(held) = held.map(|frame| whole(frame, None)) {
+            match named {
+                Some(named) if held.identity != Some(named) => {
+                    if !self.drop_sibling(address, number, named, Some(held.frame), false) {
+                        return None;
+                    }
+                }
+                _ => return Some(held),
+            }
+        }
+        if let Some(frame) = self.committed_held(address, number, committed) {
+            let next = whole(frame, None);
+            if let Some(identity) = next.identity {
+                self.store_body_as(&next.frame, identity);
+            }
+            info!(address = %hex::encode(address), frame = number,
+                "archive sequences the frame GLOBAL committed without a certificate of its own (a sealed session's last frame)");
+            return Some(next);
+        }
+        let (frame, rebuilt) = self.empty_frame_from_header(address, number, vouched)?;
+        Some(whole(frame, Some(rebuilt)))
+    }
+
     /// `global_frame`: the GLOBAL frame whose execution sequences these
     /// frames, if any; named by the slow-frame line.
     fn materialize_in_order(
@@ -3465,38 +3518,14 @@ impl ArchiveAppShardIngest {
             // A parent held below the frame GLOBAL committed is taken first.
             let committed = self.committed_once();
             self.buffer_held_below_committed(address, next, &committed);
-            // `rebuilt`: rebuilt from its header, and whether whole.
-            let buffered = self
-                .buffered
-                .get(address)
-                .and_then(|m| m.get(&next))
-                .cloned();
-            let held = buffered.or_else(|| self.read_back_stored(address, next));
-            let held = match (held, carried.get(&next)) {
-                (Some(frame), Some(&identity))
-                    if frame.header.as_ref().and_then(frame_identity) != Some(identity) =>
-                {
-                    if !self.drop_sibling(address, next, identity, Some(frame), false) {
-                        break false;
-                    }
-                    None
-                }
-                (held, _) => held,
-            };
-            let (frame, rebuilt) = match held {
-                Some(f) => (f, None),
-                None => match self.committed_held(address, next, &committed) {
-                    Some(frame) => {
-                        self.store_for_serving(&frame);
-                        info!(address = %hex::encode(address), frame = next,
-                            "archive sequences the frame GLOBAL committed without a certificate of its own (a sealed session's last frame)");
-                        (frame, None)
-                    }
-                    None => match self.empty_frame_from_header(address, next, vouched) {
-                        Some((frame, whole)) => (frame, Some(whole)),
-                        None => break false, // gap — wait for the missing frame (or sync)
-                    },
-                },
+            let named = carried.get(&next).copied();
+            let Some(NextFrame {
+                frame,
+                identity,
+                rebuilt,
+            }) = self.next_frame(address, next, named, vouched, &committed)
+            else {
+                break false; // gap — wait for the missing frame (or sync)
             };
             // Named while it materializes: a frame that does not finish
             // holds the ingest, and the watchdog names it.
@@ -3537,14 +3566,14 @@ impl ArchiveAppShardIngest {
                 frame.header.as_ref().map_or(0, |h| h.global_frame_number),
             )?;
             self.set_materialized_height(address, next);
+            let linking = Instant::now();
             if let Some(header) = frame.header.as_ref() {
-                self.check_frame_below(address, header);
+                self.check_frame_below(address, header, identity);
             }
-            self.links
-                .cursor_known(address, frame.header.as_ref().and_then(frame_identity));
+            self.links.cursor_known(address, identity);
+            let link_check = linking.elapsed();
             #[cfg(test)]
-            self.materialized_frames
-                .push((next, frame.header.as_ref().and_then(frame_identity)));
+            self.materialized_frames.push((next, identity));
             if let Some(m) = self.buffered.get_mut(address) {
                 m.remove(&next);
             }
@@ -3552,13 +3581,12 @@ impl ArchiveAppShardIngest {
             // without it owes its body, still sought, to serve.
             match rebuilt {
                 Some(true) => {
-                    self.store_for_serving(&frame);
+                    if let Some(identity) = identity {
+                        self.store_body_as(&frame, identity);
+                    }
                 }
                 Some(false) => {
-                    let selector = frame.header.as_ref().and_then(|header| {
-                        quil_crypto::poseidon::hash_bytes_to_32(&header.output).ok()
-                    });
-                    if let Some(selector) = selector {
+                    if let Some(selector) = identity {
                         // A copy of another frame stored at this number is
                         // not the frame executed here: no longer served.
                         if let Some(stored) = self
@@ -3591,7 +3619,7 @@ impl ArchiveAppShardIngest {
                 "archive materialized shard frame"
             );
             let took = started.elapsed();
-            record_materialize_steps(requests, took, &materialized.steps);
+            record_materialize_steps(requests, took, link_check, &materialized.steps);
             if took >= self.slow_materialization {
                 let steps = &materialized.steps;
                 // `global_frame` 0: materialized as gossip arrived, not
@@ -5884,6 +5912,14 @@ struct CarriedChain {
     hold: Option<u64>,
 }
 
+/// The frame [`ArchiveAppShardIngest::next_frame`] found to materialize.
+struct NextFrame {
+    frame: AppShardFrame,
+    identity: Option<[u8; 32]>,
+    /// Rebuilt from its header, and whether whole.
+    rebuilt: Option<bool>,
+}
+
 /// What [`walk_carried_chain`]'s `visit` found at a frame: the copy held
 /// there, the identity the frame has, and whether the walk stops.
 #[derive(Clone, Copy)]
@@ -6084,6 +6120,28 @@ pub struct MaterializeStepSum {
     pub process: Duration,
     /// The commit step: placed-coin fold, accumulator report, CRDT commit.
     pub commit: Duration,
+    pub fold: Duration,
+    /// The accumulator report, and the state reads it made.
+    pub report: Duration,
+    pub report_reads: u64,
+    /// Whether the frame below is the parent the frame names, and the
+    /// cursor's identity.
+    pub link_check: Duration,
+}
+
+impl MaterializeStepSum {
+    /// The materializations' time that no step, nor their CRDT commits'
+    /// `crdt` within the commit step, names.
+    pub fn unnamed(&self, crdt: Duration) -> Duration {
+        let named = self.preverify
+            + self.pricing
+            + self.process
+            + self.fold
+            + self.report
+            + crdt
+            + self.link_check;
+        self.total.saturating_sub(named)
+    }
 }
 
 thread_local! {
@@ -6094,6 +6152,7 @@ thread_local! {
 fn record_materialize_steps(
     requests: usize,
     took: Duration,
+    link_check: Duration,
     steps: &crate::app_engine::MaterializeSteps,
 ) {
     MATERIALIZE_STEPS.with(|sum| {
@@ -6105,6 +6164,10 @@ fn record_materialize_steps(
         sum.pricing += steps.pricing;
         sum.process += steps.process;
         sum.commit += steps.commit;
+        sum.fold += steps.fold;
+        sum.report += steps.report;
+        sum.report_reads += steps.report_reads;
+        sum.link_check += link_check;
     });
 }
 
@@ -6313,9 +6376,22 @@ pub fn admit_fetched(
     outcome
 }
 
+#[cfg(test)]
+thread_local! {
+    /// This thread's [`frame_identity`] hashes, by the output hashed.
+    static FRAME_HASHES: std::cell::RefCell<HashMap<Vec<u8>, usize>> = Default::default();
+}
+
 /// A shard frame's identity, `Poseidon(output)`: what its certificate signs
 /// and what its child names as `parent_selector`.
 fn frame_identity(header: &quil_types::proto::global::FrameHeader) -> Option<[u8; 32]> {
+    #[cfg(test)]
+    FRAME_HASHES.with(|hashes| {
+        *hashes
+            .borrow_mut()
+            .entry(header.output.clone())
+            .or_default() += 1;
+    });
     quil_crypto::poseidon::hash_bytes_to_32(&header.output).ok()
 }
 
@@ -6796,6 +6872,117 @@ pub(crate) mod tests {
             frames.push(frame);
         }
         frames
+    }
+
+    /// The step sum of materialized frames names the commit step's parts and
+    /// the link check, and what no step names.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn materialized_frames_name_the_time_of_their_steps() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (mut ingest, _) = fixture();
+        for frame in chain(&filter, 3) {
+            ingest.admit(&filter, frame, true);
+        }
+        let _ = take_materialize_steps();
+        let _ = quil_hypergraph::take_commit_timing();
+        ingest.retry_pending();
+        assert_eq!(ingest.materialized_height(&filter).unwrap(), 3);
+        let steps = take_materialize_steps();
+        let crdt = quil_hypergraph::take_commit_timing().total();
+        assert_eq!((steps.frames, steps.empty), (3, 3));
+        for (step, took) in [
+            ("fold", steps.fold),
+            ("report", steps.report),
+            ("link_check", steps.link_check),
+        ] {
+            assert!(took > Duration::ZERO, "step_timed: {step} took no time");
+        }
+        assert!(
+            steps.fold + steps.report + crdt <= steps.commit,
+            "the commit step holds its parts: {steps:?}"
+        );
+        let named = steps.preverify + steps.pricing + steps.process;
+        let named = named + steps.fold + steps.report + crdt + steps.link_check;
+        assert_eq!(
+            named + steps.unnamed(crdt),
+            steps.total,
+            "steps_sum_to_the_total: {steps:?}"
+        );
+    }
+
+    /// A held frame is hashed once to materialize it; where the chain's
+    /// headers name the frames, reading the chain hashes each copy once more
+    /// and the header the GLOBAL frame carries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_frame_is_hashed_once_to_materialize() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let top = 5;
+        let frames = chain(&filter, top);
+        let hashes = |ingest: &mut ArchiveAppShardIngest, vouched: &HashMap<_, _>| {
+            FRAME_HASHES.with(|hashes| hashes.borrow_mut().clear());
+            assert!(ingest
+                .materialize_in_order(&filter, top, vouched, None)
+                .unwrap());
+            FRAME_HASHES.with(|hashes| {
+                let hashes = hashes.borrow();
+                let of = |frame: &AppShardFrame| {
+                    let output = &frame.header.as_ref().unwrap().output;
+                    hashes.get(output).copied().unwrap_or(0)
+                };
+                frames[1..].iter().map(of).collect::<Vec<usize>>()
+            })
+        };
+        let held = || {
+            let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+            let mut ingest = fixture_with_clock(Some(clock)).0.sequenced();
+            ingest.admit(&filter, frames[0].clone(), true);
+            assert!(ingest.materialize_through(&filter, 1).unwrap());
+            for frame in &frames[1..] {
+                ingest.admit(&filter, frame.clone(), true);
+            }
+            ingest
+        };
+        let gossiped = hashes(&mut held(), &HashMap::new());
+        let vouched = HashMap::from([(top, frames[top as usize - 1].header.clone().unwrap())]);
+        let sequenced = hashes(&mut held(), &vouched);
+        println!("REACH frame hashes gossiped {gossiped:?} sequenced {sequenced:?}");
+        assert_eq!(
+            (gossiped, sequenced),
+            (vec![1, 1, 1, 1], vec![2, 2, 2, 3]),
+            "frame_hashed_again"
+        );
+    }
+
+    /// Where the held copy is dropped for the frame the chain names, that
+    /// frame's identity is used, not the dropped copy's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_siblings_replacement_has_its_own_identity() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (mut ingest, frames, sibling) = sibling_fixture(&filter, 2, 2);
+        ingest.skip_header_authentication = true;
+        ingest.empty_body_grace = Duration::ZERO;
+        ingest
+            .missing_since
+            .insert(filter.clone(), (2, Instant::now(), false));
+        let header = quil_types::proto::global::FrameHeader {
+            requests_root: vec![0; 32],
+            ..frames[1].header.clone().unwrap()
+        };
+        let named = identity_of(&frames[1]);
+        assert_ne!(named, identity_of(&sibling), "premise");
+        let vouched = HashMap::from([(2, header)]);
+        let committed = ingest.committed_once();
+        let next = ingest
+            .next_frame(&filter, 2, Some(named), &vouched, &committed)
+            .expect("rebuilt from the vouched header");
+        assert_eq!(dropped_frames(&ingest, &filter), vec![2]);
+        assert_eq!(next.frame.header, vouched.get(&2).cloned(), "premise");
+        println!("REACH replacement identity");
+        assert_eq!(
+            next.identity,
+            Some(named),
+            "replacement_identity: the dropped copy's was kept"
+        );
     }
 
     /// A frame the committee notarized and a certified descendant finalized

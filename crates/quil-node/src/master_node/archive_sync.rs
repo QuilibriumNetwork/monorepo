@@ -3203,6 +3203,11 @@ fn log_sequenced_parts(
         app_pricing_ms = ms(steps.pricing),
         app_process_ms = ms(steps.process),
         app_commit_ms = ms(steps.commit),
+        app_fold_ms = ms(steps.fold),
+        app_report_ms = ms(steps.report),
+        app_report_reads = steps.report_reads,
+        app_link_check_ms = ms(steps.link_check),
+        app_unnamed_ms = ms(steps.unnamed(commits.total())),
         crdt_commits = commits.commits,
         crdt_commit_ms = ms(commits.total()),
         crdt_lock_wait_ms = ms(commits.lock_wait),
@@ -3213,7 +3218,7 @@ fn log_sequenced_parts(
         crdt_records_ms = ms(commits.records),
         crdt_write_ms = ms(commits.write),
         crdt_after_ms = ms(commits.after),
-        "MAT stage: application frames sequenced before this GLOBAL frame (header checks, proof preverify, ingest lock wait, materializations; app_commit_ms less crdt_commit_ms is the placed-coin fold and accumulator reports)"
+        "MAT stage: application frames sequenced before this GLOBAL frame (header checks, proof preverify, ingest lock wait, materializations; app_frames_ms is preverify, pricing, process, fold, report, link check, crdt_commit_ms and app_unnamed_ms)"
     );
 }
 
@@ -10526,6 +10531,55 @@ mod publish_tests {
             assert!(
                 region.contains("mc.learn_published(") && region.contains(parts),
                 "{dropped}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod sequenced_parts_tests {
+    use super::*;
+
+    /// The application-frames line names the parts of the commit step and
+    /// the link check, and what no part names.
+    #[test]
+    fn the_application_frames_line_names_every_step() {
+        let ms = std::time::Duration::from_millis;
+        let steps = quil_engine::archive_ingest::MaterializeStepSum {
+            frames: 150,
+            empty: 140,
+            total: ms(200),
+            preverify: ms(1),
+            pricing: ms(2),
+            process: ms(3),
+            commit: ms(170),
+            fold: ms(20),
+            report: ms(30),
+            report_reads: 450,
+            link_check: ms(10),
+        };
+        let commits = quil_hypergraph::CommitTiming {
+            write: ms(110),
+            ..Default::default()
+        };
+        let capture = crate::util::log_capture::Capture::default();
+        {
+            let _guard = capture.install();
+            log_sequenced_parts(5, 150, [ms(1); 4], &steps, &commits);
+        }
+        let lines = capture.lines_with("application frames sequenced");
+        assert_eq!(lines.len(), 1, "one line: {lines:?}");
+        for field in [
+            "app_fold_ms=20 ",
+            "app_report_ms=30 ",
+            "app_report_reads=450 ",
+            "app_link_check_ms=10 ",
+            "app_unnamed_ms=24 ",
+        ] {
+            assert!(
+                lines[0].contains(field),
+                "frames_line_field: no {field} in {}",
+                lines[0]
             );
         }
     }

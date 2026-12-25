@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
+use std::time::Instant;
 
 use anyhow::Result;
 use jmt::storage::{
@@ -21,6 +22,7 @@ use jmt::storage::{
 };
 use jmt::{KeyHash, OwnedValue, Version};
 
+use crate::commit_timing::TreeCommitTiming;
 use crate::overlay::{KvIterator, KvStore};
 use crate::TreeId;
 
@@ -169,7 +171,7 @@ impl TreeWriter for MemTreeStore {
         drop(values);
         // Maintain the size index in lockstep (nodes + values are now visible
         // to the child/value lookups inside `batch_size_sums`).
-        let sums = batch_size_sums(self, batch)?;
+        let sums = batch_size_sums(self, batch, &mut TreeCommitTiming::default())?;
         let mut sizes = self.sizes.write().unwrap();
         for (nk, s) in sums {
             sizes.insert(nk, s);
@@ -281,9 +283,11 @@ pub trait SizeIndex {
 /// before the one-time [`crate::Forest::seed_size_index`] backfill has run over
 /// a pre-existing tree; it self-heals by memoizing what it visits. Once the
 /// tree is seeded, every child is a hit and this is O(nodes written per frame).
+/// The store reads it makes are counted in `timing`.
 pub(crate) fn batch_size_sums<S: TreeReader + SizeIndex>(
     store: &S,
     batch: &NodeBatch,
+    timing: &mut TreeCommitTiming,
 ) -> Result<Vec<(NodeKey, u128)>> {
     // Deepest nibble path first: a child's path is its parent's + one nibble,
     // so processing longest paths first guarantees each internal node's
@@ -307,7 +311,10 @@ pub(crate) fn batch_size_sums<S: TreeReader + SizeIndex>(
                 let val = match batch.values().get(&(nk.version(), kh)) {
                     Some(Some(v)) => Some(v.clone()),
                     Some(None) => None, // tombstone written this commit
-                    None => store.get_value_option(nk.version(), kh)?,
+                    None => {
+                        timing.value_seeks += 1;
+                        store.get_value_option(nk.version(), kh)?
+                    }
                 };
                 val.map(|b| crate::vertex_leaf_size(&b)).unwrap_or(0)
             }
@@ -317,10 +324,16 @@ pub(crate) fn batch_size_sums<S: TreeReader + SizeIndex>(
                     let ck = nk.gen_child_node_key(child.version, nibble);
                     let cs = match computed.get(&ck) {
                         Some(v) => *v,
-                        None => match store.get_size_sum(&ck)? {
-                            Some(v) => v,
-                            None => crate::node_size_sum(store, &ck)?,
-                        },
+                        None => {
+                            timing.size_sum_reads += 1;
+                            match store.get_size_sum(&ck)? {
+                                Some(v) => v,
+                                None => {
+                                    timing.size_sum_fallbacks += 1;
+                                    crate::node_size_sum(store, &ck)?
+                                }
+                            }
+                        }
                     };
                     acc = acc.saturating_add(cs);
                 }
@@ -966,7 +979,7 @@ impl TreeWriter for RocksTreeStore {
             wb.put(k, payload);
         }
         // Maintain the Merkle-sum size index in lockstep with the nodes.
-        for (nk, s) in batch_size_sums(self, batch)? {
+        for (nk, s) in batch_size_sums(self, batch, &mut TreeCommitTiming::default())? {
             wb.put(self.size_key_bytes(&nk), s.to_be_bytes());
         }
         self.db.write(wb)?;
@@ -983,6 +996,17 @@ impl RocksTreeStore {
     /// type. This is how forest writes join the CRDT's atomic batch (the one
     /// that also carries the durable materialization cursor).
     pub fn update_puts(&self, batch: &TreeUpdateBatch) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.update_puts_timed(batch, &mut TreeCommitTiming::default())
+    }
+
+    /// [`update_puts`](Self::update_puts), adding the size sums' and the
+    /// encoding's time to `timing`.
+    pub(crate) fn update_puts_timed(
+        &self,
+        batch: &TreeUpdateBatch,
+        timing: &mut TreeCommitTiming,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let started = Instant::now();
         let mut out = Vec::new();
         for (node_key, node) in batch.node_batch.nodes() {
             out.push((self.node_key_bytes(node_key), borsh::to_vec(node)?));
@@ -1008,9 +1032,14 @@ impl RocksTreeStore {
         // Stage the Merkle-sum size index alongside the nodes/values so the
         // side column is written in the SAME atomic batch as the commit it
         // summarizes (the CRDT's cursor-carrying write). Keeps head warm.
-        for (nk, s) in batch_size_sums(self, &batch.node_batch)? {
+        let summing = Instant::now();
+        let sums = batch_size_sums(self, &batch.node_batch, timing)?;
+        let summed = summing.elapsed();
+        for (nk, s) in sums {
             out.push((self.size_key_bytes(&nk), s.to_be_bytes().to_vec()));
         }
+        timing.size_sums += summed;
+        timing.node_puts += started.elapsed().saturating_sub(summed);
         Ok(out)
     }
 

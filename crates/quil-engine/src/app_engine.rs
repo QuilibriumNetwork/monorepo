@@ -18863,6 +18863,11 @@ pub(crate) struct MaterializeSteps {
     pub(crate) pricing: std::time::Duration,
     pub(crate) process: std::time::Duration,
     pub(crate) commit: std::time::Duration,
+    /// Within `commit`: the placed-coin fold, and the accumulator report
+    /// with the state reads it made.
+    pub(crate) fold: std::time::Duration,
+    pub(crate) report: std::time::Duration,
+    pub(crate) report_reads: u64,
     /// Pricing and processing the bundles, on this thread.
     pub(crate) execute_thread: crate::replay_split::ThreadStep,
     /// The commit, on this thread.
@@ -19211,7 +19216,7 @@ pub(crate) fn materialize_app_shard_requests_until(
     settlements.sort();
     let committing = crate::replay_split::ThreadStepTimer::start();
     let commit = StepTimer::start(&mut steps.commit, probe::Section::AppFrameCommit);
-    let accumulator_report = execution_manager.commit_frame_with_app_history(
+    let committed = execution_manager.commit_frame_with_app_history(
         frame_number,
         app_address,
         fee_total,
@@ -19221,6 +19226,9 @@ pub(crate) fn materialize_app_shard_requests_until(
     )?;
     drop(commit);
     steps.commit_thread = committing.end();
+    steps.fold = committed.fold;
+    steps.report = committed.report_took;
+    steps.report_reads = committed.report_reads;
     staged.committed();
     Ok(MaterializedAppFrame {
         processed,
@@ -19231,7 +19239,7 @@ pub(crate) fn materialize_app_shard_requests_until(
         fee_total,
         settlements,
         spends,
-        accumulator_report,
+        accumulator_report: committed.report,
         steps,
     })
 }

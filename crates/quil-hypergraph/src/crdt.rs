@@ -41,6 +41,7 @@ use quil_types::store::{
 use quil_types::thread_probe::Section;
 
 use crate::addressing::{shard_key_for_location, Location};
+use crate::commit_timing::ProverShardTiming;
 use crate::shared_map::SharedMap;
 
 pub use crate::snapshot::{GenerationHandle, SnapshotManager};
@@ -2334,6 +2335,8 @@ impl HypergraphCrdt {
     /// so per-tree versions MUST be contiguous. A single global counter (which
     /// other trees also bump) would leave gaps, and JMT would then build on a
     /// missing base and silently drop the tree's prior leaves.
+    ///
+    /// Of the prover shard, also what the commit's parts took.
     fn commit_one_shard_phase(
         &self,
         forest: &Forest,
@@ -2342,7 +2345,11 @@ impl HypergraphCrdt {
         phase_idx: usize,
         leaves: Vec<(Vec<u8>, Vec<u8>)>,
         versions: &mut HashMap<(Vec<u8>, usize), u64>,
-    ) -> Result<([u8; 32], u64)> {
+    ) -> Result<([u8; 32], u64, Option<ProverShardTiming>)> {
+        let mut parts = shard_id
+            .starts_with(&crate::committed_rows::PROVER_SHARD)
+            .then(ProverShardTiming::default);
+        let reading = std::time::Instant::now();
         let mut head = self.resolve_phase_version_checked(forest, shard_id, phase_idx)?;
         if head.is_some() {
             self.read_shard_phase_root_checked(forest, shard_id, phase_idx)?;
@@ -2369,17 +2376,27 @@ impl HypergraphCrdt {
             })
             .transpose()?
             .unwrap_or(0);
-        let (root, puts) = forest
-            .commit_shard_phase_raw_staged(shard_id, PHASES[phase_idx], ver, leaves)
-            .map_err(|e| forest_commit_error("forest commit", e))?;
+        let phase = PHASES[phase_idx];
+        let (root, puts) = match &mut parts {
+            Some(parts) => {
+                parts.root_reads = reading.elapsed();
+                forest.commit_shard_phase_raw_timed(shard_id, phase, ver, leaves, &mut parts.tree)
+            }
+            None => forest.commit_shard_phase_raw_staged(shard_id, phase, ver, leaves),
+        }
+        .map_err(|e| forest_commit_error("forest commit", e))?;
         versions.insert((shard_id.to_vec(), phase_idx), ver);
+        let staging = std::time::Instant::now();
         for (k, v) in puts {
             txn.set(&k, &v)?;
         }
-        if let Some((hk, hv)) = forest.head_version_put(shard_id, PHASES[phase_idx], ver) {
+        if let Some((hk, hv)) = forest.head_version_put(shard_id, phase, ver) {
             txn.set(&hk, &hv)?;
         }
-        Ok((root, ver))
+        if let Some(parts) = &mut parts {
+            parts.tree.node_puts += staging.elapsed();
+        }
+        Ok((root, ver, parts))
     }
 
     /// [`resolve_phase_version`] but reading `read_head_version` off the caller's
@@ -3209,6 +3226,8 @@ impl HypergraphCrdt {
             ];
             let mut va_leaf_count: u64 = 0;
             let mut va_size = BigInt::zero();
+            let is_prover = shard.l2 == crate::committed_rows::PROVER_SHARD;
+            let prover_parts = &mut timing.prover_parts;
 
             for phase_idx in 0..4 {
                 let (set, phase) = PHASE_STR[phase_idx];
@@ -3218,11 +3237,19 @@ impl HypergraphCrdt {
                 if deltas.is_none() {
                     // Nothing staged: read the current root, a single tree's or
                     // the aggregate of the app's sub-shard roots.
+                    let reading = std::time::Instant::now();
                     roots[phase_idx] = self
                         .current_app_phase_root_checked(&forest, &shard.l2, &prefixes, phase_idx)?;
+                    if is_prover {
+                        prover_parts.root_reads += reading.elapsed();
+                    }
                     continue;
                 }
                 let deltas = deltas.unwrap();
+                if is_prover {
+                    let blobs = blobs.into_iter().flat_map(|blobs| blobs.values());
+                    prover_parts.count_leaves(phase_idx, deltas.len(), blobs.map(Vec::as_slice));
+                }
 
                 // Commit the phase's per-vertex deltas FIRST (staging forest writes
                 // into the same txn), because the versioned blob writes below need
@@ -3249,7 +3276,7 @@ impl HypergraphCrdt {
                 if single_shard {
                     let leaves: Vec<(Vec<u8>, Vec<u8>)> =
                         deltas.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    let (root, ver) = self.commit_one_shard_phase(
+                    let (root, ver, parts) = self.commit_one_shard_phase(
                         &forest,
                         txn.as_ref(),
                         &shard.l2,
@@ -3257,6 +3284,7 @@ impl HypergraphCrdt {
                         leaves,
                         &mut phase_versions,
                     )?;
+                    prover_parts.add(parts.unwrap_or_default());
                     app_root = root;
                     sub_vers = vec![ver];
                     self.store.put_root_version(
@@ -3284,14 +3312,18 @@ impl HypergraphCrdt {
                     for (i, prefix) in prefixes.iter().enumerate() {
                         let shard_id = Forest::addr_path_shard_id(&shard.l2, prefix);
                         let (root, ver) = match by_shard.remove(&i) {
-                            Some(leaves) => self.commit_one_shard_phase(
-                                &forest,
-                                txn.as_ref(),
-                                &shard_id,
-                                phase_idx,
-                                leaves,
-                                &mut phase_versions,
-                            )?,
+                            Some(leaves) => {
+                                let (root, ver, parts) = self.commit_one_shard_phase(
+                                    &forest,
+                                    txn.as_ref(),
+                                    &shard_id,
+                                    phase_idx,
+                                    leaves,
+                                    &mut phase_versions,
+                                )?;
+                                prover_parts.add(parts.unwrap_or_default());
+                                (root, ver)
+                            }
                             None => (
                                 self.read_shard_phase_root_checked(&forest, &shard_id, phase_idx)?,
                                 self.resolve_phase_version_checked(&forest, &shard_id, phase_idx)?
@@ -3331,6 +3363,7 @@ impl HypergraphCrdt {
                 // version. Blobs stay keyed by the app ShardKey (reads use it); for
                 // a split app each blob routes to its sub-shard's version.
                 if let Some(blobs) = blobs {
+                    let saving = std::time::Instant::now();
                     for (id, blob) in blobs {
                         let ver = if single_shard {
                             sub_vers[0]
@@ -3349,6 +3382,9 @@ impl HypergraphCrdt {
                             blob,
                             ver,
                         )?;
+                    }
+                    if is_prover {
+                        prover_parts.vertex_saves += saving.elapsed();
                     }
                 }
 
@@ -3406,7 +3442,7 @@ impl HypergraphCrdt {
             }
             result.insert(shard.clone(), roots.to_vec());
             let took = lap();
-            if shard.l2 == crate::committed_rows::PROVER_SHARD {
+            if is_prover {
                 timing.prover_shard += took;
                 timing.prover_deltas += shard_deltas;
             } else {
