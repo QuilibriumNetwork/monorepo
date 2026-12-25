@@ -137,7 +137,7 @@ pub use self::{
         WhitelistSubscriptionFilter,
     },
     topic::{Hasher, Topic, TopicHash},
-    traffic::{TrafficKind, TrafficObserver},
+    traffic::{CopyEvent, MessageOrigin, TrafficKind, TrafficObserver},
     transform::{DataTransform, IdentityTransform},
     types::{FailedMessages, Message, MessageAcceptance, MessageId, RawMessage},
 };

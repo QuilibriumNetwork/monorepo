@@ -16,6 +16,7 @@ pub mod handler;
 pub mod metrics;
 pub mod node;
 pub mod onion;
+mod own_frames;
 pub mod peer_authenticator;
 pub mod peer_info;
 pub mod pqnoise;

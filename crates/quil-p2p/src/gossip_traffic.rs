@@ -15,7 +15,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use libp2p::gossipsub::{TopicHash, TrafficObserver};
+use libp2p::gossipsub::{CopyEvent, MessageOrigin, RawMessage, TopicHash, TrafficObserver};
 
 pub use libp2p::gossipsub::TrafficKind;
 
@@ -218,6 +218,8 @@ struct ClassCounters {
 pub struct GossipTraffic {
     started: Instant,
     classes: [ClassCounters; CLASSES],
+    /// The large GLOBAL frames this process published, copy by copy.
+    pub(crate) own_frames: crate::own_frames::OwnFrames,
 }
 
 impl Default for GossipTraffic {
@@ -225,6 +227,7 @@ impl Default for GossipTraffic {
         Self {
             started: Instant::now(),
             classes: Default::default(),
+            own_frames: Default::default(),
         }
     }
 }
@@ -261,6 +264,18 @@ impl GossipTraffic {
 impl TrafficObserver for GossipTraffic {
     fn observe(&self, kind: TrafficKind, topic: &TopicHash, data: &[u8], bytes: usize) {
         self.record(kind, GossipClass::of_topic(topic.as_str(), data), bytes);
+    }
+
+    fn publishing(&self, message: &RawMessage) {
+        self.own_frames.publishing(message, Instant::now());
+    }
+
+    fn follows(&self, message: &RawMessage) -> bool {
+        self.own_frames.follows(message)
+    }
+
+    fn copy(&self, message: MessageOrigin, event: CopyEvent) {
+        self.own_frames.copy(message, event, Instant::now());
     }
 }
 

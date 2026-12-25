@@ -1092,6 +1092,9 @@ impl P2PNode {
                     _ = traffic_timer.tick() => {
                         let now = loop_gossip_traffic.snapshot();
                         crate::gossip_traffic::log_interval(&now.since(&traffic_logged));
+                        if let Some(own) = loop_gossip_traffic.own_frames.take(std::time::Instant::now()) {
+                            own.log(crate::gossip_traffic::LOG_INTERVAL);
+                        }
                         traffic_logged = now;
                         dial_guard_stats.log_interval(crate::gossip_traffic::LOG_INTERVAL);
                     }

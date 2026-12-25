@@ -68,7 +68,7 @@ use crate::{
     subscription_filter::{AllowAllSubscriptionFilter, TopicSubscriptionFilter},
     time_cache::DuplicateCache,
     topic::{Hasher, Topic, TopicHash},
-    traffic::{TrafficKind, TrafficObserver},
+    traffic::{CopyEvent, MessageOrigin, TrafficKind, TrafficObserver},
     transform::{DataTransform, IdentityTransform},
     types::{
         ControlAction, Graft, IDontWant, IHave, IWant, Message, MessageAcceptance, MessageId,
@@ -952,6 +952,10 @@ where
         // Send to peers we know are subscribed to the topic.
         let mut publish_failed = true;
         let raw_protobuf_len = raw_message.raw_protobuf_len();
+        if let Some(traffic) = &self.traffic {
+            traffic.publishing(&raw_message);
+        }
+        let followed = self.followed(&raw_message);
         for peer_id in recipient_peers.iter() {
             tracing::trace!(peer=%peer_id, "Sending message to peer");
             // If enabled, Send first an IDONTWANT so that if we are slower than forwarders
@@ -974,7 +978,10 @@ where
                     timeout: Delay::new(self.config.publish_queue_duration()),
                 },
             ) {
-                publish_failed = false
+                publish_failed = false;
+                if let Some((traffic, message)) = &followed {
+                    traffic.copy(*message, CopyEvent::Published);
+                }
             }
         }
         // QUILIBRIUM: counted once the message is queued for a peer, before
@@ -1614,6 +1621,15 @@ where
         }
     }
 
+    /// QUILIBRIUM: the observer and `message`'s origin, when it follows the
+    /// message's copies.
+    fn followed(&self, message: &RawMessage) -> Option<(Arc<dyn TrafficObserver>, MessageOrigin)> {
+        let traffic = self.traffic.as_ref()?;
+        traffic
+            .follows(message)
+            .then(|| (traffic.clone(), message.into()))
+    }
+
     /// Handles an IWANT control message. Checks our cache of messages. If the message exists it is
     /// forwarded to the requesting peer.
     fn handle_iwant(&mut self, peer_id: &PeerId, iwant_msgs: Vec<MessageId>) {
@@ -1655,13 +1671,17 @@ where
                     }
 
                     tracing::debug!(peer=%peer_id, "IWANT: Sending cached messages to peer");
-                    self.send_message(
+                    let followed = self.followed(&msg);
+                    let queued = self.send_message(
                         *peer_id,
                         RpcOut::Forward {
                             message: msg,
                             timeout: Delay::new(self.config.forward_queue_duration()),
                         },
                     );
+                    if let (true, Some((traffic, message))) = (queued, followed) {
+                        traffic.copy(message, CopyEvent::Answered);
+                    }
                 }
             } else if self.mcache.byte_evicted(&id) {
                 // QUILIBRIUM: a promise that breaks at the asking peer.
@@ -3866,6 +3886,7 @@ where
         Ok(Handler::new(
             self.config.protocol_config(),
             connected_peer.sender.new_receiver(),
+            self.traffic.clone(),
         ))
     }
 
@@ -3893,6 +3914,7 @@ where
         Ok(Handler::new(
             self.config.protocol_config(),
             connected_peer.sender.new_receiver(),
+            self.traffic.clone(),
         ))
     }
 
@@ -3951,6 +3973,16 @@ where
                         failed_messages.forward += 1;
                     }
                     _ => {}
+                }
+                let timed_out = match &rpc {
+                    RpcOut::Publish { message, .. } => Some((message, CopyEvent::PublishTimedOut)),
+                    RpcOut::Forward { message, .. } => Some((message, CopyEvent::ForwardTimedOut)),
+                    _ => None,
+                };
+                if let Some((message, event)) = timed_out {
+                    if let Some((traffic, message)) = self.followed(message) {
+                        traffic.copy(message, event);
+                    }
                 }
 
                 // Record metrics on the failure.
