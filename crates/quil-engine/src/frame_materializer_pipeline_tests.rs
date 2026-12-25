@@ -2293,35 +2293,155 @@ fn a_decision_waits_for_a_canonical_frame_whose_ingest_did_not_complete() {
 
 /// An ingest that did not complete and is no longer running cannot complete
 /// within the settle wait (2 s): only another call or the frame's publication
-/// ends it. A proposal or vote over the state before it is refused at once,
-/// not after that wait, which cost about 4 s of each 30 s view.
+/// ends it. The check of a decision made over the state before it refuses at
+/// once, not after that wait, and names the frame it refuses for.
 #[test]
-fn a_decision_after_a_failed_ingest_is_refused_without_waiting() {
+fn the_check_after_a_failed_ingest_refuses_without_waiting() {
     const WELL_UNDER_SETTLE: Duration = Duration::from_secs(1);
     for outcome in [MISSING, REFUSED] {
         let rewarded = RewardedParent::new();
         rewarded.app_frame.store(outcome, Ordering::SeqCst);
+        let captured = rewarded.rig.source.hypergraph.application_state().unwrap();
+        assert!(!matches!((rewarded.ingest)(&rewarded.parent), Ok(true)));
+        let since = std::time::Instant::now();
+        let changed = rewarded.rig.executor.application_changed(&captured);
+        let waited = since.elapsed();
+        assert!(
+            waited < WELL_UNDER_SETTLE,
+            "WAITED-ON-FAILED-INGEST: outcome {outcome}: refused after {waited:?}"
+        );
+        let (finalized, why) = changed.expect("the ingest did not complete");
+        assert_eq!(
+            finalized, 1,
+            "UNNAMED-FRAME: outcome {outcome}: refused for frame 1: {why}"
+        );
+    }
+}
+
+/// While the last ingest of a frame failed, every private execution above it
+/// is discarded: a proposal or vote waits without executing, until that
+/// ingest completes.
+#[test]
+fn a_decision_does_not_execute_while_the_last_ingest_failed() {
+    use crate::outage::test_logs::CapturedLogs;
+    for outcome in [MISSING, REFUSED] {
+        let logs = CapturedLogs::default();
+        let _logs = logs.install();
+        let rewarded = RewardedParent::new();
+        rewarded.app_frame.store(outcome, Ordering::SeqCst);
+        let published_root = declared_root(&rewarded.child(true));
         let stale_child = rewarded.child(false);
         let context = rewarded.rig.context(&rewarded.parent);
         let seam = rewarded.rig.seam(&rewarded.parent);
-        rewarded.prover.while_proving({
-            let (ingest, parent) = (rewarded.ingest.clone(), rewarded.parent.clone());
-            move || {
-                let ingested = ingest(&parent);
-                assert!(!matches!(ingested, Ok(true)), "{ingested:?}");
-            }
-        });
-        let since = std::time::Instant::now();
-        assert!(proposed(seam.propose_with_context(context)).is_none());
-        let proposal = since.elapsed();
-        let since = std::time::Instant::now();
-        assert!(vote_on(&seam, context, &stale_child).is_err());
-        let vote = since.elapsed();
+        assert!(!matches!((rewarded.ingest)(&rewarded.parent), Ok(true)));
+        for _ in 0..2 {
+            assert!(proposed(seam.propose_with_context(context)).is_none());
+            assert!(vote_on(&seam, context, &stale_child).is_err());
+        }
+        let discarded = logs.lines_with(DISCARDED);
         assert!(
-            proposal < WELL_UNDER_SETTLE && vote < WELL_UNDER_SETTLE,
-            "WAITED-ON-FAILED-INGEST: outcome {outcome}: proposal refused after {proposal:?}, vote after {vote:?}"
+            rewarded.prover.proofs() == 0 && discarded.is_empty(),
+            "EXECUTED-AFTER-FAILED-INGEST: outcome {outcome}: {} proofs, {discarded:?}",
+            rewarded.prover.proofs()
+        );
+
+        rewarded.app_frame.store(HELD, Ordering::SeqCst);
+        assert!(matches!((rewarded.ingest)(&rewarded.parent), Ok(true)));
+        let frame =
+            proposed(seam.propose_with_context(context)).expect("once ingested it proposes");
+        assert_eq!(declared_root(&frame), published_root);
+    }
+}
+
+impl RewardedParent {
+    /// Frame 1 reaches the canonical clock with no report to finalization, as
+    /// from gossip or a poll; its ingest has not started.
+    fn write_canonically(&self) -> impl FnOnce() + Send + 'static {
+        let (clock, parent) = (self.rig.clock.clone(), self.parent.clone());
+        move || save(clock.as_ref(), &parent)
+    }
+
+    /// The catch-up worker ingests for the canonical frame 1 and executes it.
+    fn catch_up(&self) {
+        assert!(matches!((self.ingest)(&self.parent), Ok(true)));
+        self.rig.source.materialize(&self.parent).unwrap();
+    }
+}
+
+/// The parent is written canonically while the leader proves on it, and the
+/// worker has not begun its ingest: the proposal misses the application
+/// frames that ingest will bring.
+#[test]
+fn a_leader_discards_a_proposal_whose_parent_became_canonical_while_it_proved() {
+    let rewarded = RewardedParent::new();
+    let published_root = declared_root(&rewarded.child(true));
+    let context = rewarded.rig.context(&rewarded.parent);
+    let seam = rewarded.rig.seam(&rewarded.parent);
+    rewarded.prover.while_proving(rewarded.write_canonically());
+    if let Some(stale) = proposed(seam.propose_with_context(context)) {
+        panic!(
+            "STALE-CANONICAL-PROPOSAL: proposed on prover root {}, the published parent has {published_root}",
+            declared_root(&stale)
         );
     }
+    assert!(seam.propose_with_context(context).is_none(), "it waits");
+    assert_eq!(rewarded.prover.proofs(), 1, "without proving again");
+    rewarded.catch_up();
+    let frame = proposed(seam.propose_with_context(context)).expect("then it proposes");
+    assert_eq!(declared_root(&frame), published_root);
+}
+
+/// The same for a vote.
+#[test]
+fn a_vote_whose_parent_became_canonical_while_it_executed_is_retried() {
+    for ingested in [true, false] {
+        let rewarded = RewardedParent::new();
+        let child = rewarded.child(ingested);
+        let context = rewarded.rig.context(&rewarded.parent);
+        let seam = rewarded.rig.seam(&rewarded.parent);
+        rewarded
+            .prover
+            .while_verifying(1, rewarded.write_canonically());
+        let vote = vote_on(&seam, context, &child);
+        assert!(
+            vote.is_err(),
+            "STALE-CANONICAL-VOTE: {vote:?} where the proposal declares the published root: {ingested}"
+        );
+        rewarded.catch_up();
+        assert_eq!(
+            vote_on(&seam, context, &child),
+            Ok(ingested),
+            "once published it votes"
+        );
+    }
+}
+
+/// A parent already canonical and not yet executed cannot be executed
+/// privately: its execution base is behind the clock. The vote is retried
+/// once the worker executed it, not declined, and tries no execution before.
+#[test]
+fn a_vote_on_a_canonical_parent_waits_for_its_publication() {
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rewarded = RewardedParent::new();
+    let child = rewarded.child(true);
+    let context = rewarded.rig.context(&rewarded.parent);
+    let seam = rewarded.rig.seam(&rewarded.parent);
+    rewarded.write_canonically()();
+    let vote = vote_on(&seam, context, &child);
+    assert!(
+        vote.is_err(),
+        "DECLINED-CANONICAL-PARENT: {vote:?} before frame 1 published"
+    );
+    assert!(seam.propose_with_context(context).is_none());
+    let discarded = logs.lines_with(DISCARDED);
+    assert!(
+        discarded.is_empty(),
+        "EXECUTED-BEHIND-THE-CLOCK: {discarded:?}"
+    );
+    rewarded.catch_up();
+    assert_eq!(vote_on(&seam, context, &child), Ok(true));
 }
 
 /// The mark of an ingest that did not complete ends once its frame publishes
