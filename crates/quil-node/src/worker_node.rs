@@ -904,6 +904,35 @@ mod tests {
         );
     }
 
+    /// A worker process that cannot read its stored application sizes stops
+    /// its start: it could execute no selected parent.
+    #[test]
+    fn a_worker_process_without_its_sizes_does_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(quil_store::RocksDb::open(dir.path()).unwrap());
+        let record = quil_crypto::poseidon::hash_bytes_to_32(&[2; 40]).unwrap();
+        db.inner().put(b"hgsz:buckets", record).unwrap();
+        db.inner().flush().unwrap();
+        let mut damaged = 0;
+        for entry in std::fs::read_dir(db.inner().path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "sst") {
+                continue;
+            }
+            let mut bytes = std::fs::read(&path).unwrap();
+            if let Some(at) = bytes.windows(32).position(|window| window == record) {
+                bytes[at] ^= 0xff;
+                std::fs::write(&path, &bytes).unwrap();
+                damaged += 1;
+            }
+        }
+        assert_eq!(damaged, 1, "premise: the record is in one table file");
+        assert!(
+            super::open_hypergraph(&db, Arc::new(quil_tries::ShaInclusionProver), false).is_err(),
+            "a worker process started without its application sizes"
+        );
+    }
+
     /// R112-D-2: a cluster worker process dials archives with its own pin
     /// map; the master's pins do not reach it. On mainnet it pins each
     /// genesis archive's static endpoint to that archive, as the master
