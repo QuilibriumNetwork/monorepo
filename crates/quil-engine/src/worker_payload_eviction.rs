@@ -1564,6 +1564,62 @@ mod tests {
         filters
     }
 
+    /// A subtree the store lost a node of is not an empty one: the
+    /// confinement that drops it records its lineage.
+    #[test]
+    fn a_lineage_whose_subtree_lost_a_node_gets_its_drop_record() {
+        let (db, _, crdt) = open();
+        for key in [1, 2, 129, 130] {
+            crdt.add_vertex(&location(key), &[key; 48]).unwrap();
+        }
+        crdt.commit(1).unwrap();
+        let served = lower_half();
+        let dropped = quil_forest::encode_shard_bit_path(&APP, &[true, false, false, false]);
+        for (filter, cursor) in [(&served[0], 40u64), (&dropped, 31)] {
+            db.inner()
+                .put(
+                    quil_store::encoding::consensus_materialized_cursor_key(filter),
+                    cursor.to_be_bytes(),
+                )
+                .unwrap();
+        }
+        let mut both = vec![served[0].clone(), dropped.clone()];
+        both.sort();
+        assert_eq!(drop_record_filters(&crdt), both);
+        // The node at the dropped shard's path: the last one level deep.
+        let mut prefix = quil_store::FOREST_NAMESPACE.to_vec();
+        prefix.extend_from_slice(&[3, 33, quil_forest::Phase::VertexAdds as u8]);
+        prefix.extend_from_slice(&APP);
+        prefix.push(b'n');
+        // Then the node's version and its depth, eight bytes each.
+        let depth = prefix.len() + 8;
+        let node = db
+            .inner()
+            .iterator(rocksdb::IteratorMode::From(
+                &prefix,
+                rocksdb::Direction::Forward,
+            ))
+            .map(|row| row.unwrap().0)
+            .take_while(|key| key.starts_with(&prefix))
+            .filter(|key| key[depth..depth + 8] == 1u64.to_le_bytes())
+            .last()
+            .expect("a node one level deep");
+        db.inner().delete(&node).unwrap();
+        assert_eq!(
+            drop_record_filters(&crdt),
+            both,
+            "LOST-LINEAGE: an unreadable subtree was taken for an empty one"
+        );
+
+        evict_outside(&crdt, &served).unwrap();
+        let records = lineage_drop_records(&crdt).unwrap();
+        let confined = crdt
+            .confine_forest_recording(&served, 1, &records, &|| true)
+            .unwrap();
+        assert_eq!(confined.dropped_lineages, vec![dropped]);
+        assert_eq!(drop_record_filters(&crdt), served, "now it is empty");
+    }
+
     /// A lineage whose subtree holds no leaf gets no dropped-lineage record.
     #[test]
     fn a_lineage_whose_subtree_is_empty_gets_no_drop_record() {

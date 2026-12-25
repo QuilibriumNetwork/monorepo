@@ -6713,8 +6713,9 @@ impl HypergraphCrdt {
     }
 
     /// [`Self::unified_subtree_leaf_count`], where a legacy tree, an unknown
-    /// phase or a failed read (of the head version or of a node) is `None`
-    /// (unknown) rather than zero. An absent tree or subtree is zero.
+    /// phase, a failed read (of the head version or of a node) or a node the
+    /// store lost is `None` (unknown) rather than zero. An absent tree or
+    /// subtree is zero.
     pub fn unified_subtree_leaf_count_checked(
         &self,
         set_type: &str,
@@ -6739,8 +6740,9 @@ impl HypergraphCrdt {
             Err(_) => return None,
         };
         forest
-            .app_subtree_leaf_count(app, PHASES[phase_idx], ver, bit_path)
+            .app_subtree_leaf_count_checked(app, PHASES[phase_idx], ver, bit_path)
             .ok()
+            .flatten()
     }
 
     /// DEEP-BIFURCATION split PROPOSAL: compute a shard's MEANINGFUL
@@ -6753,7 +6755,8 @@ impl HypergraphCrdt {
     /// caller then proposes nothing (the empty-split guard: not
     /// a one-sided cut but a real bifurcation) — or when the descent would pass
     /// an empty side that `reachable` says outputs can still land in (it would
-    /// become a spine with no committee). Only meaningful under unified (the
+    /// become a spine with no committee), or when the tree could not be read
+    /// whole. Only meaningful under unified (the
     /// app tree is the data source); returns `None` otherwise.
     pub fn propose_split_children(
         &self,
@@ -6799,20 +6802,19 @@ impl HypergraphCrdt {
             .ok()
             .flatten();
         let forest_ver = self.forest_version.load(Ordering::SeqCst);
-        let bifurcation = forest
-            .first_split_bifurcation(
-                app,
-                PHASES[phase_idx],
-                ver,
-                shard_bits,
-                max_extra_bits,
-                reachable,
-            )
-            .ok();
-        let (children_bits, withheld) = match bifurcation {
-            Some(quil_forest::SplitBifurcation::Children(children)) => (Some(children), None),
-            Some(quil_forest::SplitBifurcation::Withheld(side)) => (None, Some(side)),
-            _ => (None, None),
+        let bifurcation = forest.first_split_bifurcation(
+            app,
+            PHASES[phase_idx],
+            ver,
+            shard_bits,
+            max_extra_bits,
+            reachable,
+        );
+        let (children_bits, withheld, unreadable) = match bifurcation {
+            Ok(quil_forest::SplitBifurcation::Children(children)) => (Some(children), None, None),
+            Ok(quil_forest::SplitBifurcation::Withheld(side)) => (None, Some(side), None),
+            Ok(quil_forest::SplitBifurcation::Unsplittable) => (None, None, None),
+            Err(error) => (None, None, Some(error)),
         };
         // Split-proposer diagnostic: pins WHY an over-crowded shard does / doesn't
         // produce children. `resolved_version=None` ⇒ version fell back to 0 (an
@@ -6820,7 +6822,8 @@ impl HypergraphCrdt {
         // instead falls back to forest_version); `parent_leaves<2` ⇒ empty-split
         // guard fired; `children=0` with parent_leaves≥2 ⇒ data too clustered to
         // bifurcate within the bit budget, or `withheld_empty_side` names the
-        // empty side outputs can still reach (the split waits for data there).
+        // empty side outputs can still reach (the split waits for data there);
+        // `unreadable` names a node the store lost (no split until it is back).
         tracing::info!(
             app = hex::encode(app),
             shard_bits_len = shard_bits.len(),
@@ -6836,6 +6839,7 @@ impl HypergraphCrdt {
                 .as_ref()
                 .map(|side| side.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>())
                 .unwrap_or_default(),
+            unreadable = %unreadable.map(|error| error.to_string()).unwrap_or_default(),
             "split-proposer: bifurcation probe"
         );
         Some(

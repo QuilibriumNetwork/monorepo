@@ -554,18 +554,17 @@ fn referenced_node<R: TreeReader>(reader: &R, key: &NodeKey) -> Result<Node> {
     })
 }
 
-/// The leaf count and summed leaf size under `bit_path` in one descent:
-/// [`subtree_leaf_count`] and [`subtree_size`], where a node or value the
-/// tree names and the store does not hold is an error, not an empty subtree.
-/// `None` when the store holds no root at `version`; a path with no branch
-/// is honestly `(0, 0)`.
-fn subtree_layout_checked<S: TreeReader + SizeIndex>(
-    store: &S,
+/// The deepest node on the way to `bit_path`: the one at its last whole
+/// nibble, or the leaf the way ends at. A node the tree names and the store
+/// does not hold is an error. `None` when the store holds no root at
+/// `version`; a path with no branch ends at [`Node::Null`].
+fn descend_checked<R: TreeReader>(
+    reader: &R,
     version: u64,
     bit_path: &[bool],
-) -> Result<Option<(u64, u128)>> {
+) -> Result<Option<(NodeKey, Node)>> {
     let mut key = NodeKey::new(version, NibblePath::new(vec![]));
-    let Some(mut node) = store.get_node_option(&key)? else {
+    let Some(mut node) = reader.get_node_option(&key)? else {
         return Ok(None);
     };
     for bits in bit_path.chunks_exact(4) {
@@ -577,11 +576,53 @@ fn subtree_layout_checked<S: TreeReader + SizeIndex>(
             .children_sorted()
             .find(|(nibble, _)| nibble.as_usize() as u8 == wanted)
         else {
-            return Ok(Some((0, 0)));
+            return Ok(Some((key, Node::Null)));
         };
         key = key.gen_child_node_key(child.version, nibble);
-        node = referenced_node(store, &key)?;
+        node = referenced_node(reader, &key)?;
     }
+    Ok(Some((key, node)))
+}
+
+/// [`subtree_leaf_count`], where a node the tree names and the store does not
+/// hold is an error, not an empty subtree. `None` when the store holds no
+/// root at `version`.
+fn subtree_leaf_count_checked<R: TreeReader>(
+    reader: &R,
+    version: u64,
+    bit_path: &[bool],
+) -> Result<Option<u64>> {
+    let Some((_, node)) = descend_checked(reader, version, bit_path)? else {
+        return Ok(None);
+    };
+    Ok(Some(match node {
+        Node::Null => 0,
+        Node::Leaf(leaf) => leaf_count_if_under(&leaf, bit_path),
+        Node::Internal(int) => {
+            let partial = bit_path.chunks_exact(4).remainder();
+            if partial.is_empty() {
+                int.leaf_count() as u64
+            } else {
+                let start = bits_to_nibble(partial) << (4 - partial.len());
+                int.subtree_leaf_count(start, 16u8 >> partial.len()) as u64
+            }
+        }
+    }))
+}
+
+/// The leaf count and summed leaf size under `bit_path` in one descent:
+/// [`subtree_leaf_count`] and [`subtree_size`], where a node or value the
+/// tree names and the store does not hold is an error, not an empty subtree.
+/// `None` when the store holds no root at `version`; a path with no branch
+/// is honestly `(0, 0)`.
+fn subtree_layout_checked<S: TreeReader + SizeIndex>(
+    store: &S,
+    version: u64,
+    bit_path: &[bool],
+) -> Result<Option<(u64, u128)>> {
+    let Some((key, node)) = descend_checked(store, version, bit_path)? else {
+        return Ok(None);
+    };
     Ok(Some(match node {
         Node::Null => (0, 0),
         Node::Leaf(leaf) if leaf_count_if_under(&leaf, bit_path) == 0 => (0, 0),
@@ -1541,6 +1582,20 @@ impl Forest {
         subtree_leaf_count(&store, version, bit_path)
     }
 
+    /// [`Self::app_subtree_leaf_count`], where a node the tree names and the
+    /// store does not hold is an error, not an empty subtree. `None` when the
+    /// tree has no root at `version`.
+    pub fn app_subtree_leaf_count_checked(
+        &self,
+        app_address: &[u8],
+        phase: Phase,
+        version: u64,
+        bit_path: &[bool],
+    ) -> Result<Option<u64>> {
+        let store = self.store(&TreeId::shard_phase(app_address, phase));
+        subtree_leaf_count_checked(&store, version, bit_path)
+    }
+
     /// Summed leaf `size` under `bit_path` in the app's phase tree — the SIZE
     /// counterpart of [`Self::app_subtree_leaf_count`], via the memoized
     /// [`crate::subtree_size`] Merkle-sum side index. `bit_path == []` is the
@@ -1632,6 +1687,8 @@ impl Forest {
     /// Both returned children are guaranteed non-empty, so a split at these
     /// prefixes never produces an empty child. `max_extra_bits` bounds the descent
     /// (a shard prefix + this many bits); keep it modest (the split cost is O(bits)).
+    ///
+    /// A node the store lost is an error, never an empty side.
     pub fn first_split_bifurcation(
         &self,
         app_address: &[u8],
@@ -1641,8 +1698,13 @@ impl Forest {
         max_extra_bits: usize,
         reachable: &dyn Fn(&[bool]) -> bool,
     ) -> Result<SplitBifurcation> {
+        let leaves = |bits: &[bool]| -> Result<u64> {
+            Ok(self
+                .app_subtree_leaf_count_checked(app_address, phase, version, bits)?
+                .unwrap_or(0))
+        };
         // Empty-split guard: a shard with <2 leaves can't split meaningfully.
-        if self.app_subtree_leaf_count(app_address, phase, version, shard_bits)? < 2 {
+        if leaves(shard_bits)? < 2 {
             return Ok(SplitBifurcation::Unsplittable);
         }
         let mut prefix = shard_bits.to_vec();
@@ -1651,8 +1713,8 @@ impl Forest {
             p0.push(false);
             let mut p1 = prefix.clone();
             p1.push(true);
-            let c0 = self.app_subtree_leaf_count(app_address, phase, version, &p0)?;
-            let c1 = self.app_subtree_leaf_count(app_address, phase, version, &p1)?;
+            let c0 = leaves(&p0)?;
+            let c1 = leaves(&p1)?;
             let (kept, empty) = match (c0 > 0, c1 > 0) {
                 (true, true) => return Ok(SplitBifurcation::Children(vec![p0, p1])),
                 (true, false) => (p0, p1), // all data on the 0 side — descend
@@ -2251,6 +2313,161 @@ mod tests {
                 "LOST-NODE: a subtree the store lost was read"
             );
         }
+    }
+
+    /// No split point is chosen over a node the store lost: the side it
+    /// roots is not an empty one to pass, nor to wait for data in.
+    #[test]
+    fn a_split_point_over_a_lost_node_is_an_error() {
+        let namespace = b"lost-split-side-test/";
+        let (app, phase) = ([7; 32], Phase::VertexAdds);
+        let key = |first: u8| {
+            let mut key = vec![0; 32];
+            key[0] = first;
+            key
+        };
+        // Both sides of bit 3 hold data, and each divides again below it.
+        let split = SplitBifurcation::Children(vec![bit_path("0000"), bit_path("0001")]);
+        for lost in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::CoordinatedDb::new(rocksdb::DB::open_default(dir.path()).unwrap());
+            let forest = Forest::with_namespace(db.clone(), namespace);
+            let leaves = [0x00, 0x08, 0x10, 0x18].map(|first| (key(first), vec![first]));
+            forest
+                .commit_shard_phase_raw(&app, phase, 0, leaves)
+                .unwrap();
+            let point = |reachable: bool| {
+                forest.first_split_bifurcation(&app, phase, 0, &[], 16, &|side: &[bool]| {
+                    reachable && side.len() == 4
+                })
+            };
+            assert_eq!(point(false).unwrap(), split);
+            assert_eq!(point(true).unwrap(), split);
+            let root_key = NodeKey::new(0, NibblePath::new(vec![]));
+            let Node::Internal(root) = forest
+                .shard_phase_reader(&app, phase)
+                .get_node_option(&root_key)
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected branch");
+            };
+            let (nibble, child) = root.children_sorted().nth(lost).unwrap();
+            let node = root_key.gen_child_node_key(child.version, nibble);
+            let mut encoded = namespace.to_vec();
+            encoded.extend_from_slice(&TreeId::shard_phase(&app, phase).prefix());
+            encoded.push(b'n');
+            encoded.extend_from_slice(&borsh::to_vec(&node).unwrap());
+            assert!(db.get(&encoded).unwrap().is_some());
+            db.delete(encoded).unwrap();
+            for reachable in [false, true] {
+                let point = point(reachable);
+                assert!(
+                    point.is_err(),
+                    "LOST-SIDE: a split point was read over lost child {lost}: {point:?}"
+                );
+            }
+        }
+    }
+
+    /// Over a whole tree the checked count is the count, and a split point is
+    /// the one the counts give, on random shards of trees of every shape.
+    #[test]
+    fn checked_counts_and_split_points_equal_the_old_ones_on_whole_trees() {
+        const BUDGET: usize = 24;
+        let (app, phase) = ([7; 32], Phase::VertexAdds);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % below
+        };
+        let bit = |key: &[u8], i: usize| key[i / 8] >> (7 - i % 8) & 1 == 1;
+        // Children, withheld and unsplittable points, all to be met.
+        let mut met = [0usize; 3];
+        for tree in 0..150 {
+            let forest = Forest::in_memory();
+            // Keys that share prefixes of random lengths, so that branches
+            // fall at every depth.
+            let mut keys: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..2 + random(40) {
+                let mut key: Vec<u8> = (0..32).map(|_| random(256) as u8).collect();
+                if !keys.is_empty() {
+                    let near = keys[random(keys.len() as u64) as usize].clone();
+                    let shared = random(5) as usize;
+                    key[..shared].copy_from_slice(&near[..shared]);
+                    let mask = 0xffu8 << random(8);
+                    key[shared] = near[shared] & mask | key[shared] & !mask;
+                }
+                keys.push(key);
+            }
+            keys.sort();
+            keys.dedup();
+            // Two commits, so that nodes stand at different versions.
+            let (first, second) = keys.split_at(keys.len() / 2);
+            for (version, keys) in [first, second].into_iter().enumerate() {
+                let leaves = keys.iter().map(|key| (key.clone(), key.clone()));
+                forest
+                    .commit_shard_phase_raw(&app, phase, version as u64, leaves)
+                    .unwrap();
+            }
+            for _ in 0..40 {
+                let depth = random(34) as usize;
+                let shard: Vec<bool> = if random(4) == 0 {
+                    (0..depth).map(|_| random(2) == 1).collect()
+                } else {
+                    let near = &keys[random(keys.len() as u64) as usize];
+                    (0..depth).map(|i| bit(near, i)).collect()
+                };
+                let count =
+                    |bits: &[bool]| forest.app_subtree_leaf_count(&app, phase, 1, bits).unwrap();
+                assert_eq!(
+                    forest
+                        .app_subtree_leaf_count_checked(&app, phase, 1, &shard)
+                        .unwrap(),
+                    Some(count(&shard)),
+                    "COUNT-DIFFERS: tree {tree}, shard {shard:?}"
+                );
+                let salt = random(4) as usize;
+                let reach = |side: &[bool]| salt == 0 && side.len().is_multiple_of(3);
+                let mut expected = SplitBifurcation::Unsplittable;
+                let mut prefix = shard.clone();
+                for _ in 0..BUDGET {
+                    if count(&shard) < 2 {
+                        break;
+                    }
+                    let sides = [false, true].map(|bit| [&prefix[..], &[bit]].concat());
+                    let empty = match [count(&sides[0]) > 0, count(&sides[1]) > 0] {
+                        [true, true] => {
+                            expected = SplitBifurcation::Children(sides.to_vec());
+                            break;
+                        }
+                        [true, false] => 1,
+                        [false, true] => 0,
+                        [false, false] => break,
+                    };
+                    if reach(&sides[empty]) {
+                        expected = SplitBifurcation::Withheld(sides[empty].clone());
+                        break;
+                    }
+                    prefix = sides[1 - empty].clone();
+                }
+                met[match expected {
+                    SplitBifurcation::Children(_) => 0,
+                    SplitBifurcation::Withheld(_) => 1,
+                    SplitBifurcation::Unsplittable => 2,
+                }] += 1;
+                assert_eq!(
+                    forest
+                        .first_split_bifurcation(&app, phase, 1, &shard, BUDGET, &reach)
+                        .unwrap(),
+                    expected,
+                    "SPLIT-DIFFERS: tree {tree}, shard {shard:?}"
+                );
+            }
+        }
+        assert!(met.iter().all(|met| *met >= 100), "{met:?}");
     }
 
     /// A proof whose sibling the store lost (the width-1 sibling of the
