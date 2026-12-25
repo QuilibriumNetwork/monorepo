@@ -3996,9 +3996,11 @@ impl BusyWaitClock for SystemBusyClock {
     }
 }
 
-/// A proof-worker refusal a finalized frame's message waits out in place.
+/// A proof-worker refusal a finalized frame's message waits out in place,
+/// and an app-shard frame waits out on the retry timer
+/// (`app_engine::ProofWait`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TransientRefusal {
+pub(crate) enum TransientRefusal {
     /// No free slot within the admission wait.
     Busy,
     /// The verification overran its deadline and its child was killed.
@@ -4006,7 +4008,7 @@ enum TransientRefusal {
 }
 
 impl TransientRefusal {
-    fn of(error: &QuilError) -> Option<Self> {
+    pub(crate) fn of(error: &QuilError) -> Option<Self> {
         use quil_execution::token_intrinsic::{is_proof_worker_busy, is_proof_worker_timeout};
         if is_proof_worker_busy(error) {
             Some(Self::Busy)
@@ -4017,10 +4019,18 @@ impl TransientRefusal {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Busy => "busy",
             Self::Timeout => "timeout",
+        }
+    }
+
+    /// The refusal's error text, which [`Self::of`] reads back.
+    pub(crate) fn error_text(self) -> &'static str {
+        match self {
+            Self::Busy => quil_execution::token_intrinsic::PROOF_WORKER_BUSY,
+            Self::Timeout => quil_execution::token_intrinsic::PROOF_WORKER_TIMEOUT,
         }
     }
 

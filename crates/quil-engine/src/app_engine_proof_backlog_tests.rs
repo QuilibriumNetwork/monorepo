@@ -751,6 +751,42 @@ fn a_frame_of_known_to_fit_operations_materializes_at_no_headroom() {
     );
 }
 
+/// A proof check that times out while a finalized frame executes reaches the
+/// follower materializer as the exact error it keeps the frame on
+/// (`TransientRefusal::of` compares the whole text): nothing between the
+/// proof worker and the frame's result wraps it. The worker here outlives
+/// its wall timeout.
+#[test]
+fn a_frames_timed_out_proof_check_reaches_the_materializer_unwrapped() {
+    let voter = voter_with(|dir| {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("hanging-worker");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let worker = WorkerVerifier::new(script, 1, Duration::from_millis(200)).unwrap();
+        (worker, Vec::new())
+    });
+    // Above its dynamic cost, so the frame does not skip it before its proof.
+    let bundle = shield_bundle_with_fee(&voter, 1, 1 << 24);
+    let Err(error) = materialize_app_shard_requests(
+        &voter.manager,
+        &[bundle],
+        1,
+        50_000,
+        0,
+        1,
+        &voter.filter,
+        0,
+    ) else {
+        panic!("setup: the frame's proof check had a verdict");
+    };
+    assert_eq!(
+        crate::frame_materializer::TransientRefusal::of(&error),
+        Some(crate::frame_materializer::TransientRefusal::Timeout),
+        "TIMEOUT-WRAPPED: {error}"
+    );
+}
+
 /// The admission queue tells the proof worker's memory admission, from its
 /// own threads, which check a finalized frame waits on: one queued for a
 /// frame (`offer_frame_submission`) may wait in its place and run alone,

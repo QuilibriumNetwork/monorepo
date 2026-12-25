@@ -7774,7 +7774,7 @@ impl AppConsensusEngine {
         let wait = self
             .proof_wait
             .filter(|wait| wait.frame == self.last_materialized_frame + 1)?;
-        self.log_proof_wait(std::time::Instant::now());
+        self.log_proof_wait(ProofWaitPath::Replay, proof_wait_now());
         Some(wait.frame)
     }
 
@@ -7783,7 +7783,7 @@ impl AppConsensusEngine {
     fn proof_wait_queue(&self, wait: &ProofWait) -> crate::admission_verify::ProofQueueWait {
         crate::admission_verify::proof_queue_wait(
             self.proof_wait_queued_ahead(wait.frame),
-            wait.busy,
+            wait.busy(),
         )
     }
 
@@ -7803,22 +7803,38 @@ impl AppConsensusEngine {
         crate::admission_verify::global().queued_ahead_of_any(&digests)
     }
 
-    /// Log [`Self::proof_wait`] for an archive recovery: when it starts,
-    /// then every [`PROOF_WAIT_REPEAT`] with the time waited; the frame's
-    /// materialization logs its end.
-    fn log_proof_wait(&mut self, now: std::time::Instant) {
-        self.log_proof_wait_starved(now, crate::storage_jobs::verifier_starved_secs());
+    /// Log [`Self::proof_wait`], found by `path`, when due
+    /// ([`ProofWait::due`]): for an archive recovery when it starts, on
+    /// either path when it overruns, then every [`PROOF_WAIT_REPEAT`], with
+    /// the time waited. [`Self::log_proof_wait_end`] logs its end.
+    fn log_proof_wait(&mut self, path: ProofWaitPath, now: std::time::Instant) {
+        self.log_proof_wait_starved(path, now, crate::storage_jobs::verifier_starved_secs());
     }
 
     /// [`Self::log_proof_wait`] with this process's proof checks starved
     /// in their memory admission for `memory_starved_secs`.
-    fn log_proof_wait_starved(&mut self, now: std::time::Instant, memory_starved_secs: u64) {
-        let Some(wait) = self.proof_wait.filter(|wait| {
-            wait.logged
-                .is_none_or(|at| now.saturating_duration_since(at) >= PROOF_WAIT_REPEAT)
-        }) else {
+    fn log_proof_wait_starved(
+        &mut self,
+        path: ProofWaitPath,
+        now: std::time::Instant,
+        memory_starved_secs: u64,
+    ) {
+        let Some(wait) = self.proof_wait.as_mut() else {
             return;
         };
+        // A recovery that found the wait has it from then on: the retries
+        // between its own still count as its lines.
+        let path = match wait.logged {
+            Some((_, ProofWaitPath::Replay)) => ProofWaitPath::Replay,
+            _ => path,
+        };
+        if !wait.due(path, now) {
+            if let Some((_, logged)) = wait.logged.as_mut() {
+                *logged = path;
+            }
+            return;
+        }
+        let wait = *wait;
         let operations = match (
             self.execution_engine.as_ref(),
             self.received_full_frames.get(&wait.frame),
@@ -7843,7 +7859,7 @@ impl AppConsensusEngine {
         let waited = now.saturating_duration_since(wait.since);
         if proof_wait_overruns(waited) {
             let proof_queue = self.proof_wait_queue(&wait);
-            let action = format!("{PROOF_WAIT_ACTION}; {REPLAY_PROOF_WAIT_RECOVERY}");
+            let action = format!("{PROOF_WAIT_ACTION}; {}", path.recovery());
             warn!(core_id = self.core_id, filter = hex::encode(&self.filter), frame = wait.frame, operations,
                 waited_secs = waited.as_secs(),
                 memory_starved_secs,
@@ -7858,7 +7874,7 @@ impl AppConsensusEngine {
                 cause = wait.cause(), class = crate::worker_execution::PROOF_VERIFICATION,
                 scope = "this process's proof worker",
                 action = action.as_str(),
-                "archive replay frame still waits for its proof verification");
+                "{} still waits for its proof verification", path.frame());
         } else {
             let action = format!(
                 "an expected wait: the frame is authenticated and committed, and materializes once its \
@@ -7881,7 +7897,46 @@ impl AppConsensusEngine {
             );
         }
         if let Some(wait) = self.proof_wait.as_mut() {
-            wait.logged = Some(now);
+            wait.logged = Some((now, path));
+        }
+    }
+
+    /// Log the end of `wait`, a proof wait the last materialization attempt
+    /// began with, the cursor then at `cursor`, once it no longer holds:
+    /// every logged one its frame's materialization ended, and one that was
+    /// warned about however it ended.
+    fn log_proof_wait_end(&self, wait: ProofWait, cursor: u64, now: std::time::Instant) {
+        let Some((_, path)) = wait.logged else {
+            return;
+        };
+        if self.proof_wait.is_some_and(|held| held.frame == wait.frame) {
+            return;
+        }
+        let waited_secs = now.saturating_duration_since(wait.since).as_secs();
+        let passed = self.last_materialized_frame >= wait.frame;
+        if passed && cursor < wait.frame {
+            info!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                frame = wait.frame,
+                waited_secs,
+                "{} materialized after its proof verification wait",
+                path.frame()
+            );
+        } else if wait.warned() {
+            info!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                frame = wait.frame,
+                waited_secs,
+                outcome = if passed {
+                    "the shard's state passed the frame without it"
+                } else {
+                    "the frame's latest attempt stopped for another reason"
+                },
+                "{} no longer waits for its proof verification",
+                path.frame()
+            );
         }
     }
 
@@ -8136,8 +8191,8 @@ impl AppConsensusEngine {
             // proofs verify, on the retry timer or at the next recovery's
             // `retry_proof_wait`, without being fetched again.
             if let Some(wait) = self.proof_wait.filter(|wait| wait.frame == number) {
-                let now = std::time::Instant::now();
-                self.log_proof_wait(now);
+                let now = proof_wait_now();
+                self.log_proof_wait(ProofWaitPath::Replay, now);
                 self.step_catch_up_prewarm(crate::admission_verify::global(), now);
                 return Err(QuilError::ExecutionUnavailable(wait.reason()));
             }
@@ -14916,13 +14971,19 @@ impl AppConsensusEngine {
     /// frame). Out-of-order frames stay buffered until the gap fills
     /// (or a future sync resolves it). Then the catch-up prewarm steps
     /// ([`Self::step_catch_up_prewarm`]): one begins when an archive
-    /// recovery's frame waits for proofs.
+    /// recovery's frame waits for proofs. A frame kept for its proofs warns
+    /// once it overruns, and logs its end ([`Self::log_proof_wait`]).
     async fn try_materialize_follower_frames(&mut self) {
+        let (waiting, cursor) = (self.proof_wait, self.last_materialized_frame);
         self.materialize_follower_frames().await;
+        if let Some(wait) = waiting {
+            self.log_proof_wait_end(wait, cursor, proof_wait_now());
+        }
         self.step_catch_up_prewarm(crate::admission_verify::global(), std::time::Instant::now());
     }
 
-    /// [`Self::try_materialize_follower_frames`] without the prewarm's step.
+    /// [`Self::try_materialize_follower_frames`] without the prewarm's step
+    /// and the end of a wait.
     async fn materialize_follower_frames(&mut self) {
         if let Some((height, frame)) = self.pending_follower_clock.as_ref() {
             if self.commit_shard_clock_head(frame, *height).is_err() {
@@ -15077,15 +15138,6 @@ impl AppConsensusEngine {
                     }
                     self.received_full_frames.remove(&next);
                     self.materialize_failures.remove(&next);
-                    if let Some(wait) = waiting.filter(|wait| wait.logged.is_some()) {
-                        info!(
-                            core_id = self.core_id,
-                            filter = hex::encode(&self.filter),
-                            frame = next,
-                            waited_secs = wait.since.elapsed().as_secs(),
-                            "archive replay frame materialized after its proof verification wait"
-                        );
-                    }
                     debug!(
                         core_id = self.core_id,
                         frame = next,
@@ -15095,26 +15147,33 @@ impl AppConsensusEngine {
                     );
                 }
                 // Its proofs verify in the background: the frame is kept and
-                // retried on the retry timer; the wait is logged where it starts.
+                // retried on the retry timer; the wait is logged where it starts,
+                // and here once it overruns.
                 Err(e) if quil_execution::token_intrinsic::is_proof_verification_pending(&e) => {
-                    self.proof_wait = Some(ProofWait::at(next, false, waiting));
+                    self.proof_wait = Some(ProofWait::at(next, None, waiting));
+                    self.log_proof_wait(ProofWaitPath::Live, proof_wait_now());
                     break;
                 }
                 // Logged by the hold itself; the import fast-forwards past
                 // the frame or a later attempt materializes it.
                 Err(e) if awaits_data_import(&e) => break,
-                Err(e) if quil_execution::token_intrinsic::is_proof_worker_busy(&e) => {
-                    self.proof_wait = Some(ProofWait::at(next, true, waiting));
-                    // Local contention for the proof worker: the frame is
-                    // fine and a shard sync would not relieve it. Keep the
-                    // frame and retry without counting toward the drop;
-                    // shards sharing a node's single slot hit this while
-                    // verifying different submissions.
+                Err(e) if crate::frame_materializer::TransientRefusal::of(&e).is_some() => {
+                    let refused = crate::frame_materializer::TransientRefusal::of(&e);
+                    self.proof_wait = Some(ProofWait::at(next, refused, waiting));
+                    // The proof worker refused the frame busy (local
+                    // contention: shards sharing a node's single slot hit
+                    // this while verifying different submissions) or its
+                    // check timed out (this node's load; the next check
+                    // gets the whole wall timeout). The frame is fine and a
+                    // shard sync would not relieve either: keep the frame
+                    // and retry without counting toward the drop.
                     info!(
                         core_id = self.core_id,
                         frame = next,
+                        refusal = refused.map(|refused| refused.label()),
                         "materialize of received shard frame waits for the proof worker"
                     );
+                    self.log_proof_wait(ProofWaitPath::Live, proof_wait_now());
                     break;
                 }
                 Err(e) => {
@@ -22658,9 +22717,9 @@ impl UnrewindableFenceBlock {
     }
 }
 
-/// How often an archive recovery that keeps finding its frame waiting for
-/// this node's proof verification logs the wait again; a wait this long
-/// warns ([`proof_wait_overruns`]).
+/// How often a frame still waiting for this node's proof verification logs
+/// the wait again, however often it is retried; a wait this long warns
+/// ([`proof_wait_overruns`]).
 const PROOF_WAIT_REPEAT: Duration = Duration::from_secs(10 * 60);
 
 /// The action of the warnings of a frame still waiting for its proof
@@ -22669,12 +22728,12 @@ const PROOF_WAIT_REPEAT: Duration = Duration::from_secs(10 * 60);
 /// sources. `memory_starved_secs` counts only proof checks waiting in the
 /// memory admission, which only macOS nodes ask: it never counts a wait for
 /// a proof worker slot (mainnet, 2026-11-22: 1086 of 1086 lines said 0
-/// while frames waited behind the proof queue). Both warnings share it, so
-/// it claims nothing that holds on one path only: a worker replaying
+/// while frames waited behind the proof queue). Every such warning shares
+/// it, so it claims nothing that holds on one path only: a worker replaying
 /// archive frames is behind and may abstain
-/// ([`AppConsensusEngine::publish_lagging_voter`]), and only the replay
-/// warning logs from a recovery's retry or replay, so only it says that
-/// recovery defers ([`REPLAY_PROOF_WAIT_RECOVERY`]).
+/// ([`AppConsensusEngine::publish_lagging_voter`]), and only a wait an
+/// archive recovery found says that recovery defers
+/// ([`ProofWaitPath::recovery`]).
 const PROOF_WAIT_ACTION: &str = "the frame is kept and materializes once its proofs verify; \
     proof_slots is this process's count of the node's shared proof worker slots (a process takes \
     at most its own count; the node's processes together run at most the largest), \
@@ -22722,52 +22781,136 @@ fn proof_slots_check(
 /// What the archive replay frame's proof-wait warning adds to
 /// [`PROOF_WAIT_ACTION`]: the shard recovery asks the engine to retry the
 /// frame first (`retry_proof_wait`) and, finding it still waiting, defers
-/// without fetching it again; the warning logs from that retry or from the
-/// replay that kept the frame.
+/// without fetching it again; the frame is one such a retry or a replay
+/// found waiting.
 const REPLAY_PROOF_WAIT_RECOVERY: &str =
     "an archive recovery finding this frame still waiting defers without fetching it again";
 
-/// Whether an archive replay frame waiting `waited` for this node's proof
-/// verification warns: from [`PROOF_WAIT_REPEAT`], its second line on.
+/// What a received frame's proof-wait warning adds to
+/// [`PROOF_WAIT_ACTION`]: no recovery has found it waiting.
+const LIVE_PROOF_WAIT_RECOVERY: &str =
+    "this worker retries the frame on its retry timer, and a shard sync would not relieve the wait";
+
+/// Whether a frame waiting `waited` for this node's proof verification
+/// warns: from [`PROOF_WAIT_REPEAT`], an archive replay frame's second line
+/// on and a received frame's first.
 fn proof_wait_overruns(waited: Duration) -> bool {
     waited >= PROOF_WAIT_REPEAT
 }
 
+/// The time a proof wait starts, logs and ends by.
+#[cfg(not(test))]
+fn proof_wait_now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+#[cfg(test)]
+fn proof_wait_now() -> std::time::Instant {
+    std::time::Instant::now() + PROOF_WAIT_AHEAD.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How far a test on this thread has moved [`proof_wait_now`] ahead.
+    static PROOF_WAIT_AHEAD: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// Who found a frame waiting for its proofs: what its lines call the frame
+/// and say of recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProofWaitPath {
+    /// The follower materializer, of a frame consensus finalized and this
+    /// worker received.
+    Live,
+    /// An archive recovery, by its replay of the frame or its retry.
+    Replay,
+}
+
+impl ProofWaitPath {
+    fn frame(self) -> &'static str {
+        match self {
+            Self::Live => "received shard frame",
+            Self::Replay => "archive replay frame",
+        }
+    }
+
+    fn recovery(self) -> &'static str {
+        match self {
+            Self::Live => LIVE_PROOF_WAIT_RECOVERY,
+            Self::Replay => REPLAY_PROOF_WAIT_RECOVERY,
+        }
+    }
+}
+
 /// The frame after the cursor whose materialization stopped to wait for this
 /// node's proof verification: its proofs verify in the background
-/// (`PROOF_VERIFICATION_PENDING`) or the proof worker refused it busy
-/// (`PROOF_WORKER_BUSY`). Kept by
-/// [`AppConsensusEngine::try_materialize_follower_frames`] only while each
-/// attempt stops so again.
+/// (`PROOF_VERIFICATION_PENDING`), or the proof worker refused it busy
+/// (`PROOF_WORKER_BUSY`) or its check timed out (`PROOF_WORKER_TIMEOUT`).
+/// Kept by [`AppConsensusEngine::try_materialize_follower_frames`] only
+/// while each attempt stops so again.
 #[derive(Clone, Copy, Debug)]
 struct ProofWait {
     frame: u64,
     /// When the frame first stopped so.
     since: std::time::Instant,
-    /// The proof worker refused it busy.
-    busy: bool,
-    /// When an archive recovery last logged the wait.
-    logged: Option<std::time::Instant>,
+    /// The proof worker's refusal; `None` while its proofs verify in the
+    /// background.
+    refused: Option<crate::frame_materializer::TransientRefusal>,
+    /// When the wait was last logged, and as whose: an archive recovery's
+    /// once one has found it.
+    logged: Option<(std::time::Instant, ProofWaitPath)>,
 }
 
 impl ProofWait {
+    /// Whether `path` logs the wait at `now`: a recovery when it starts,
+    /// either when it overruns, then every [`PROOF_WAIT_REPEAT`].
+    fn due(&self, path: ProofWaitPath, now: std::time::Instant) -> bool {
+        let overruns = proof_wait_overruns(now.saturating_duration_since(self.since));
+        match self.logged {
+            None => overruns || path == ProofWaitPath::Replay,
+            Some((at, _)) => {
+                now.saturating_duration_since(at) >= PROOF_WAIT_REPEAT
+                    || (overruns && !self.warned())
+            }
+        }
+    }
+
+    /// Whether the last line logged was a warning.
+    fn warned(&self) -> bool {
+        self.logged
+            .is_some_and(|(at, _)| proof_wait_overruns(at.saturating_duration_since(self.since)))
+    }
+
+    /// An archive recovery found the frame waiting.
+    fn recovering(&self) -> bool {
+        matches!(self.logged, Some((_, ProofWaitPath::Replay)))
+    }
+
     /// `frame` stops to wait now; `previous`, its wait so far, keeps its start.
-    fn at(frame: u64, busy: bool, previous: Option<ProofWait>) -> Self {
+    fn at(
+        frame: u64,
+        refused: Option<crate::frame_materializer::TransientRefusal>,
+        previous: Option<ProofWait>,
+    ) -> Self {
         let previous = previous.filter(|wait| wait.frame == frame);
         Self {
             frame,
-            since: previous.map_or_else(std::time::Instant::now, |wait| wait.since),
-            busy,
+            since: previous.map_or_else(proof_wait_now, |wait| wait.since),
+            refused,
             logged: previous.and_then(|wait| wait.logged),
         }
     }
 
     fn cause(&self) -> &'static str {
-        if self.busy {
-            quil_execution::token_intrinsic::PROOF_WORKER_BUSY
-        } else {
-            quil_execution::token_intrinsic::PROOF_VERIFICATION_PENDING
-        }
+        self.refused.map_or(
+            quil_execution::token_intrinsic::PROOF_VERIFICATION_PENDING,
+            crate::frame_materializer::TransientRefusal::error_text,
+        )
+    }
+
+    /// The proof worker refused it busy.
+    fn busy(&self) -> bool {
+        self.refused == Some(crate::frame_materializer::TransientRefusal::Busy)
     }
 
     /// The replay's error, which names the cause
@@ -22784,39 +22927,33 @@ impl ProofWait {
 #[cfg(test)]
 thread_local! {
     /// Frames whose materialization a test on this thread holds as a proof
-    /// verification would: `(filter, frame, busy)`.
-    static HELD_FOR_PROOFS: std::cell::RefCell<Vec<(Vec<u8>, u64, bool)>> =
+    /// verification would: `(filter, frame, error)`, `error` the text of the
+    /// `ExecutionUnavailable` the hold returns.
+    static HELD_FOR_PROOFS: std::cell::RefCell<Vec<(Vec<u8>, u64, &'static str)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Hold (`Some(busy)`) or release (`None`) the materialization of `frame`
-/// of `filter`.
+/// Hold (`Some(error)`: `PROOF_VERIFICATION_PENDING`, `PROOF_WORKER_BUSY` or
+/// `PROOF_WORKER_TIMEOUT`) or release (`None`) the materialization of
+/// `frame` of `filter`.
 #[cfg(test)]
-fn hold_for_proofs(filter: &[u8], frame: u64, held: Option<bool>) {
+fn hold_for_proofs(filter: &[u8], frame: u64, held: Option<&'static str>) {
     HELD_FOR_PROOFS.with_borrow_mut(|frames| {
         frames.retain(|(f, n, _)| !(f == filter && *n == frame));
-        if let Some(busy) = held {
-            frames.push((filter.to_vec(), frame, busy));
+        if let Some(error) = held {
+            frames.push((filter.to_vec(), frame, error));
         }
     });
 }
 
 #[cfg(test)]
 fn held_for_proofs(filter: &[u8], frame: u64) -> Option<QuilError> {
-    let busy = HELD_FOR_PROOFS.with_borrow(|frames| {
+    HELD_FOR_PROOFS.with_borrow(|frames| {
         frames
             .iter()
             .find(|(f, n, _)| f == filter && *n == frame)
-            .map(|(_, _, busy)| *busy)
-    })?;
-    Some(QuilError::ExecutionUnavailable(
-        if busy {
-            quil_execution::token_intrinsic::PROOF_WORKER_BUSY
-        } else {
-            quil_execution::token_intrinsic::PROOF_VERIFICATION_PENDING
-        }
-        .to_string(),
-    ))
+            .map(|(_, _, error)| QuilError::ExecutionUnavailable(error.to_string()))
+    })
 }
 
 /// Failed replays of one archive frame onto this worker's trees, and how
@@ -23329,6 +23466,9 @@ fn reanchor_wait(
 #[cfg(test)]
 mod fence_reanchor_tests {
     use super::*;
+    use quil_execution::token_intrinsic::{
+        PROOF_VERIFICATION_PENDING, PROOF_WORKER_BUSY, PROOF_WORKER_TIMEOUT,
+    };
 
     const MINUTE: Duration = Duration::from_secs(60);
 
@@ -23920,7 +24060,7 @@ mod fence_reanchor_tests {
         let (mut engine, _events, crdt) = shard_engine();
         let frame = first_frame(&engine, &crdt).await;
         let filter = engine.filter.clone();
-        hold_for_proofs(&filter, 1, Some(false));
+        hold_for_proofs(&filter, 1, Some(PROOF_VERIFICATION_PENDING));
         for _ in 0..12 {
             let error = engine
                 .replay_archive_frame_with(frame.clone(), None, |_| Ok(true))
@@ -23937,7 +24077,7 @@ mod fence_reanchor_tests {
         assert_eq!(engine.last_materialized_frame, 0);
         assert!(engine.received_full_frames.contains_key(&1), "kept");
         let wait = engine.proof_wait.expect("the wait is noted");
-        assert_eq!((wait.frame, wait.busy), (1, false));
+        assert_eq!((wait.frame, wait.refused), (1, None));
         assert!(wait.logged.is_some(), "the replay logged the wait");
         assert_eq!(engine.replay_mismatch.failures, 0, "no mismatch counted");
         assert!(engine.replay_mismatch.since.is_none());
@@ -23945,10 +24085,10 @@ mod fence_reanchor_tests {
             !matches!(engine.fence_reanchor.marker, Some(Some(_))),
             "no re-anchor recorded"
         );
-        hold_for_proofs(&filter, 1, Some(true));
+        hold_for_proofs(&filter, 1, Some(PROOF_WORKER_BUSY));
         assert_eq!(engine.retry_proof_wait().await, Some(1));
         let busy = engine.proof_wait.unwrap();
-        assert!(busy.busy);
+        assert!(busy.busy());
         assert_eq!(busy.since, wait.since, "the wait keeps its start");
         hold_for_proofs(&filter, 1, None);
         assert_eq!(engine.retry_proof_wait().await, None, "the verdicts are in");
@@ -23964,7 +24104,7 @@ mod fence_reanchor_tests {
 
         let (mut engine, _events, crdt) = shard_engine();
         let frame = first_frame(&engine, &crdt).await;
-        hold_for_proofs(&engine.filter.clone(), 1, Some(false));
+        hold_for_proofs(&engine.filter.clone(), 1, Some(PROOF_VERIFICATION_PENDING));
         assert!(engine
             .replay_archive_frame_with(frame, None, |_| Ok(true))
             .await
@@ -23978,6 +24118,241 @@ mod fence_reanchor_tests {
         );
         assert!(engine.proof_wait.is_none());
         hold_for_proofs(&engine.filter.clone(), 1, None);
+    }
+
+    /// A frame whose proof check timed out on this node waits as one the
+    /// proof worker refused busy: the timeout is this node's, caches no
+    /// verdict, and the next check gets the whole wall timeout. The frame is
+    /// kept and retried in place, its recovery defers, and however often it
+    /// times out it never counts toward the drop that discards it for a
+    /// shard sync; it materializes once a check finishes.
+    #[tokio::test]
+    async fn a_frame_whose_proof_check_timed_out_is_kept_and_retried() {
+        let (mut engine, mut events, crdt) = shard_engine();
+        let frame = first_frame(&engine, &crdt).await;
+        let filter = engine.filter.clone();
+        hold_for_proofs(&filter, 1, Some(PROOF_WORKER_TIMEOUT));
+        let error = engine
+            .replay_archive_frame_with(frame, None, |_| Ok(true))
+            .await
+            .unwrap_err()
+            .to_string();
+        for _ in 0..=MAX_MATERIALIZE_RETRIES {
+            engine.try_materialize_follower_frames().await;
+        }
+        let mut syncs = 0;
+        while let Ok(event) = events.try_recv() {
+            syncs += usize::from(matches!(
+                event,
+                AppEngineEvent::AncestorSyncRequested { .. }
+            ));
+        }
+        assert!(
+            engine.received_full_frames.contains_key(&1)
+                && !engine.materialize_failures.contains_key(&1)
+                && syncs == 0,
+            "TIMEOUT-DROPS-FRAME: a frame whose proof check timed out was counted toward the \
+             drop ({syncs} shard syncs requested)"
+        );
+        assert_eq!(
+            crate::worker_execution::failure_class(&error),
+            crate::worker_execution::PROOF_VERIFICATION,
+            "TIMEOUT-FAILS-RECOVERY: a replayed frame whose proof check timed out failed its \
+             recovery: {error}"
+        );
+        assert!(error.contains(PROOF_WORKER_TIMEOUT), "{error}");
+        hold_for_proofs(&filter, 1, None);
+        assert_eq!(engine.retry_proof_wait().await, None, "the check finished");
+        assert_eq!(engine.last_materialized_frame, 1, "materialized in place");
+    }
+
+    /// Shard frame 1 as consensus finalized it and this worker received it:
+    /// kept, and no recovery replaying it.
+    async fn receive_first_frame(
+        engine: &mut AppConsensusEngine,
+        crdt: &quil_hypergraph::HypergraphCrdt,
+    ) {
+        let frame = first_frame(engine, crdt).await;
+        engine.commit_shard_clock_head(&frame, 1).unwrap();
+        let root = frame.header.as_ref().unwrap().requests_root.clone();
+        engine.finalized_requests_roots.insert(1, root);
+        engine.received_full_frames.insert(1, frame);
+    }
+
+    /// The lines of `log` that name a proof verification wait.
+    fn proof_wait_lines(log: &std::sync::Mutex<Vec<u8>>) -> Vec<String> {
+        String::from_utf8(log.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("its proof verification"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Whether `line` says the wait lasted `ahead`, or up to a minute more:
+    /// the real time the test took to get there.
+    fn logged_wait(line: &str, ahead: Duration) -> bool {
+        line.split(" waited_secs=")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next()?.parse().ok())
+            .is_some_and(|secs: u64| {
+                (ahead.as_secs()..ahead.as_secs() + MINUTE.as_secs()).contains(&secs)
+            })
+    }
+
+    /// Try the received frame three times, `ahead` into its wait: the lines
+    /// that name the wait.
+    async fn wait_lines_at(
+        engine: &mut AppConsensusEngine,
+        log: &std::sync::Mutex<Vec<u8>>,
+        ahead: Duration,
+    ) -> Vec<String> {
+        PROOF_WAIT_AHEAD.set(ahead);
+        log.lock().unwrap().clear();
+        for _ in 0..3 {
+            engine.try_materialize_follower_frames().await;
+        }
+        proof_wait_lines(log)
+    }
+
+    /// A received frame held for its proofs by `held` warns once when its
+    /// wait overruns, again only [`PROOF_WAIT_REPEAT`] later, names a
+    /// received frame and no recovery, and logs its end once.
+    async fn a_live_wait_warns_at_its_overrun(held: &'static str, unwarned: &str) {
+        let log = super::tests::capture_lines(tracing::Level::INFO);
+        let (mut engine, _events, crdt) = shard_engine();
+        receive_first_frame(&mut engine, &crdt).await;
+        let filter = engine.filter.clone();
+        hold_for_proofs(&filter, 1, Some(held));
+        for ahead in [Duration::ZERO, PROOF_WAIT_REPEAT - MINUTE] {
+            let lines = wait_lines_at(&mut engine, &log, ahead).await;
+            assert!(
+                lines.is_empty(),
+                "LIVE-WAIT-EARLY: a wait of {ahead:?} logged {lines:?}"
+            );
+        }
+        for overrun in [PROOF_WAIT_REPEAT, PROOF_WAIT_REPEAT * 2] {
+            let lines = wait_lines_at(&mut engine, &log, overrun + MINUTE).await;
+            let [line] = &lines[..] else {
+                panic!("{unwarned}: three tries {overrun:?} into the wait logged {lines:?}");
+            };
+            assert!(
+                line.contains(" WARN ")
+                    && line.contains("received shard frame still waits for its proof verification")
+                    && line.contains(held)
+                    && logged_wait(line, overrun + MINUTE),
+                "LIVE-WAIT-MISNAMED: {line}"
+            );
+            let action = super::tests::action_of(line);
+            assert!(
+                action.contains(LIVE_PROOF_WAIT_RECOVERY) && !action.contains("recovery"),
+                "LIVE-WAIT-CLAIMS-RECOVERY: {line}"
+            );
+            super::tests::assert_action_names_its_fields(line);
+            let lines = wait_lines_at(&mut engine, &log, overrun + MINUTE * 9).await;
+            assert!(
+                lines.is_empty(),
+                "LIVE-WAIT-REPEATED: within the interval it logged {lines:?}"
+            );
+        }
+        assert!(
+            !engine.seat_prewarm.running(),
+            "a wait no recovery found began a catch-up prewarm"
+        );
+        hold_for_proofs(&filter, 1, None);
+        let lines = wait_lines_at(&mut engine, &log, PROOF_WAIT_REPEAT * 3).await;
+        assert_eq!(engine.last_materialized_frame, 1);
+        assert!(
+            matches!(&lines[..], [line] if logged_wait(line, PROOF_WAIT_REPEAT * 3)
+                && line.contains("received shard frame materialized after")),
+            "LIVE-WAIT-END-UNLOGGED: {lines:?}"
+        );
+    }
+
+    /// A received frame whose proof check keeps timing out logged one info
+    /// line per try and never a warning, however long it waited.
+    #[tokio::test]
+    async fn a_live_frame_whose_proof_check_times_out_warns_at_its_overrun() {
+        a_live_wait_warns_at_its_overrun(PROOF_WORKER_TIMEOUT, "LIVE-TIMEOUT-UNWARNED").await;
+    }
+
+    /// The same for one the proof worker keeps refusing busy.
+    #[tokio::test]
+    async fn a_live_frame_the_proof_worker_refuses_busy_warns_at_its_overrun() {
+        a_live_wait_warns_at_its_overrun(PROOF_WORKER_BUSY, "LIVE-BUSY-UNWARNED").await;
+    }
+
+    /// The same for one whose proofs verify in the background.
+    #[tokio::test]
+    async fn a_live_frame_whose_proofs_are_pending_warns_at_its_overrun() {
+        a_live_wait_warns_at_its_overrun(PROOF_VERIFICATION_PENDING, "LIVE-PENDING-UNWARNED").await;
+    }
+
+    /// A live wait that was warned about and ends without its frame
+    /// materializing says so once; one never warned about says nothing.
+    #[tokio::test]
+    async fn a_warned_wait_that_ends_without_its_frame_logs_its_end() {
+        let log = super::tests::capture_lines(tracing::Level::INFO);
+        for (waited, ends) in [(MINUTE, 0), (PROOF_WAIT_REPEAT + MINUTE, 1)] {
+            for passed in [false, true] {
+                PROOF_WAIT_AHEAD.set(Duration::ZERO);
+                let (mut engine, _events, crdt) = shard_engine();
+                receive_first_frame(&mut engine, &crdt).await;
+                let filter = engine.filter.clone();
+                hold_for_proofs(&filter, 1, Some(PROOF_WORKER_TIMEOUT));
+                wait_lines_at(&mut engine, &log, Duration::ZERO).await;
+                wait_lines_at(&mut engine, &log, waited).await;
+                engine.received_full_frames.remove(&1);
+                if passed {
+                    engine.set_materialized_frame(1);
+                }
+                let lines = wait_lines_at(&mut engine, &log, waited).await;
+                let outcome = if passed {
+                    "passed the frame"
+                } else {
+                    "stopped for another reason"
+                };
+                assert!(
+                    lines.len() == ends
+                        && lines
+                            .iter()
+                            .all(|line| line.contains(outcome) && logged_wait(line, waited)),
+                    "WARNED-WAIT-END-UNLOGGED: {waited:?} passed {passed}: {lines:?}"
+                );
+                hold_for_proofs(&filter, 1, None);
+            }
+        }
+    }
+
+    /// A recovery finding a frame that was already warned about as a live
+    /// one adds no line within the interval, and has the wait from then on:
+    /// the next line is its own, and its catch-up prewarm may begin.
+    #[tokio::test]
+    async fn a_recovery_joining_a_warned_live_wait_keeps_its_interval() {
+        let log = super::tests::capture_lines(tracing::Level::INFO);
+        let (mut engine, _events, crdt) = shard_engine();
+        receive_first_frame(&mut engine, &crdt).await;
+        let filter = engine.filter.clone();
+        hold_for_proofs(&filter, 1, Some(PROOF_WORKER_TIMEOUT));
+        wait_lines_at(&mut engine, &log, Duration::ZERO).await;
+        let warned = wait_lines_at(&mut engine, &log, PROOF_WAIT_REPEAT).await;
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(!engine.proof_wait.unwrap().recovering());
+        log.lock().unwrap().clear();
+        assert_eq!(engine.retry_proof_wait().await, Some(1));
+        let lines = proof_wait_lines(&log);
+        assert!(lines.is_empty(), "JOINED-WAIT-REPEATED: {lines:?}");
+        assert!(
+            engine.proof_wait.unwrap().recovering(),
+            "JOINED-WAIT-NOT-RECOVERING"
+        );
+        let lines = wait_lines_at(&mut engine, &log, PROOF_WAIT_REPEAT * 2).await;
+        assert!(
+            matches!(&lines[..], [line] if line.contains("archive replay frame still waits")
+                && line.contains(REPLAY_PROOF_WAIT_RECOVERY)),
+            "JOINED-WAIT-MISNAMED: {lines:?}"
+        );
+        hold_for_proofs(&filter, 1, None);
     }
 
     /// A persistent mismatch records a re-anchor at the frame GLOBAL
@@ -25014,15 +25389,18 @@ mod tests {
         let registry = Arc::new(crate::test_support::TestProverRegistry::new());
         let (mut engine, _handle, _events) = test_engine(registry);
         let since = std::time::Instant::now();
-        let warn_at = |engine: &mut AppConsensusEngine, busy| {
+        let warn_at = |engine: &mut AppConsensusEngine, busy: bool| {
             warnings.lock().unwrap().clear();
             engine.proof_wait = Some(ProofWait {
                 frame: 1,
                 since,
-                busy,
+                refused: busy.then_some(crate::frame_materializer::TransientRefusal::Busy),
                 logged: None,
             });
-            engine.log_proof_wait(since + PROOF_WAIT_REPEAT + Duration::from_secs(60));
+            engine.log_proof_wait(
+                ProofWaitPath::Replay,
+                since + PROOF_WAIT_REPEAT + Duration::from_secs(60),
+            );
             let text = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
             text.lines()
                 .find(|line| {
@@ -25079,7 +25457,7 @@ mod tests {
     /// Every field-like word (snake_case) in `line`'s action is a field of
     /// `line`: an action shared by several warnings names only the fields
     /// each carries.
-    fn assert_action_names_its_fields(line: &str) {
+    pub(super) fn assert_action_names_its_fields(line: &str) {
         for word in action_of(line)
             .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
             .filter(|word| word.contains('_'))
@@ -25154,10 +25532,10 @@ mod tests {
             engine.proof_wait = Some(ProofWait {
                 frame: 1,
                 since,
-                busy: false,
+                refused: None,
                 logged: None,
             });
-            engine.log_proof_wait_starved(since, starved);
+            engine.log_proof_wait_starved(ProofWaitPath::Replay, since, starved);
             let text = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
             let line = text
                 .lines()
@@ -25177,7 +25555,7 @@ mod tests {
     }
 
     /// The `action` field of a captured warning `line`.
-    fn action_of(line: &str) -> &str {
+    pub(super) fn action_of(line: &str) -> &str {
         line.split("action=\"")
             .nth(1)
             .and_then(|rest| rest.split('"').next())
@@ -25198,10 +25576,13 @@ mod tests {
         engine.proof_wait = Some(ProofWait {
             frame: 1,
             since,
-            busy: false,
+            refused: None,
             logged: None,
         });
-        engine.log_proof_wait(since + PROOF_WAIT_REPEAT + Duration::from_secs(60));
+        engine.log_proof_wait(
+            ProofWaitPath::Replay,
+            since + PROOF_WAIT_REPEAT + Duration::from_secs(60),
+        );
         engine.warn_proof_deferral_overrun(
             1,
             2,
@@ -25259,7 +25640,7 @@ mod tests {
         engine.proof_wait = Some(ProofWait {
             frame: 1,
             since,
-            busy: false,
+            refused: None,
             logged: None,
         });
         let named = engine.behind_on_proof_wait(0, now);
@@ -25271,7 +25652,7 @@ mod tests {
         engine.proof_wait = Some(ProofWait {
             frame: 1,
             since,
-            busy: true,
+            refused: Some(crate::frame_materializer::TransientRefusal::Busy),
             logged: None,
         });
         let busy = engine.behind_on_proof_wait(0, now);
@@ -25385,10 +25766,13 @@ mod tests {
         engine.proof_wait = Some(ProofWait {
             frame: 1,
             since,
-            busy: false,
+            refused: None,
             logged: None,
         });
-        engine.log_proof_wait(since + PROOF_WAIT_REPEAT + Duration::from_secs(60));
+        engine.log_proof_wait(
+            ProofWaitPath::Replay,
+            since + PROOF_WAIT_REPEAT + Duration::from_secs(60),
+        );
         engine.warn_proof_deferral_overrun(
             1,
             2,
@@ -25442,10 +25826,14 @@ mod tests {
         engine.proof_wait = Some(ProofWait {
             frame: 1,
             since,
-            busy: false,
+            refused: None,
             logged: None,
         });
-        engine.log_proof_wait_starved(since + PROOF_WAIT_REPEAT + Duration::from_secs(60), 5);
+        engine.log_proof_wait_starved(
+            ProofWaitPath::Replay,
+            since + PROOF_WAIT_REPEAT + Duration::from_secs(60),
+            5,
+        );
         engine.warn_proof_deferral_overrun(
             1,
             2,
@@ -25488,7 +25876,7 @@ mod tests {
         engine.proof_wait = Some(ProofWait {
             frame: 1,
             since: start,
-            busy: true,
+            refused: Some(crate::frame_materializer::TransientRefusal::Busy),
             logged: None,
         });
         engine.log_behind(true, 1, 5, start);
@@ -27224,7 +27612,7 @@ mod tests {
 
     /// The lines logged at `level` or above from now on, by any thread
     /// ([`capture_warnings`]).
-    fn capture_lines(level: tracing::Level) -> Arc<std::sync::Mutex<Vec<u8>>> {
+    pub(super) fn capture_lines(level: tracing::Level) -> Arc<std::sync::Mutex<Vec<u8>>> {
         #[derive(Clone)]
         struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Sink {
