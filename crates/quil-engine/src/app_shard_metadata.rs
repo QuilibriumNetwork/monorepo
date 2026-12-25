@@ -1406,6 +1406,90 @@ mod tests {
         );
     }
 
+    /// A download interrupted at a child, then at its parent, is listed at
+    /// both. One that completes at the parent (as after a merge) ends both,
+    /// and one that completes at the child ends the parent's claim on it
+    /// alone. Each stayed listed, and gated the shard at its next start.
+    #[test]
+    fn a_completed_download_ends_an_interrupted_one_of_the_same_data() {
+        use quil_forest::{SubtreeSyncAnchor, PHASES};
+        let open = || {
+            let db = quil_store::RocksDb::open_in_memory().unwrap();
+            let store: Arc<dyn HypergraphStore> =
+                Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+            let crdt = HypergraphCrdt::new(store, Arc::new(StubProver));
+            crdt.set_forest(quil_forest::Forest::with_namespace(
+                db.inner(),
+                quil_store::FOREST_NAMESPACE.to_vec(),
+            ));
+            crdt.set_unified_tree(true);
+            (db, crdt)
+        };
+        let app = [0x72; 32];
+        let (source_db, source) = open();
+        // Two leaves under 101, two under 100; 10 is their parent.
+        for first in [0xa1u8, 0xa2, 0x83, 0x84] {
+            let mut address = [first; 32];
+            address[1] = 1;
+            let at = Location {
+                app_address: app,
+                data_address: address,
+            };
+            source.add_vertex(&at, &[first; 40]).unwrap();
+        }
+        source.commit(1).unwrap();
+        let (version, _) = source.serve_forest_head(&app, 0).unwrap();
+        let source_forest = quil_forest::Forest::with_namespace(
+            source_db.inner(),
+            quil_store::FOREST_NAMESPACE.to_vec(),
+        );
+        let reader = source_forest.shard_phase_reader(&app, PHASES[0]);
+        let filter = |bits: &[bool]| quil_forest::encode_shard_bit_path(&app, bits);
+        let download = |target: &HypergraphCrdt, bits: &[bool], leaves: usize| {
+            let root = source.sub_shard_commitment_for_filter("vertex", "adds", &filter(bits));
+            let pinned = SubtreeSyncAnchor::SubtreeRoot(root.as_slice().try_into().unwrap());
+            let mut plan = target
+                .prepare_phase_sync(&reader, version, &app, 0, bits, Some(pinned))
+                .unwrap();
+            let blobs: Vec<_> = plan
+                .remaining()
+                .iter()
+                .take(leaves)
+                .map(|(key, _)| vec![key[0]; 40])
+                .collect();
+            if !blobs.is_empty() {
+                target.apply_sync_chunk(&mut plan, &blobs).unwrap();
+            }
+            if plan.remaining().is_empty() {
+                target.finish_phase_sync(&plan).unwrap();
+            }
+        };
+        let (parent, child, sibling) = ([true, false], [true, false, true], [true, false, false]);
+
+        let (_db, merged) = open();
+        download(&merged, &child, 1);
+        assert!(!has_committed_shard_data(&merged, &filter(&parent)));
+        download(&merged, &parent, 4);
+        assert!(
+            has_committed_shard_data(&merged, &filter(&parent)),
+            "the parent's download covers the child's"
+        );
+
+        let (_db, split) = open();
+        download(&split, &parent, 1);
+        download(&split, &child, 4);
+        assert!(
+            has_committed_shard_data(&split, &filter(&child)),
+            "the child is whole"
+        );
+        assert!(
+            split.sync_incomplete(&app, &sibling).unwrap(),
+            "its sibling is not"
+        );
+        download(&split, &sibling, 4);
+        assert!(has_committed_shard_data(&split, &filter(&parent)));
+    }
+
     #[test]
     fn a_partly_downloaded_subtree_is_not_staged_until_its_download_completes() {
         use quil_forest::{SubtreeSyncAnchor, PHASES};

@@ -5573,6 +5573,26 @@ pub(crate) mod successor_tests {
     /// [`past_fence`], with GLOBAL fencing the predecessor (requested at
     /// frame 3) at `due` and not at the frame before it.
     fn past_fence_due(due: u64) -> PastFence {
+        past_fence_from(
+            due,
+            quil_types::proto::global::FrameHeader {
+                address: vec![0x02; 32],
+                frame_number: 3,
+                rank: 5,
+                output: vec![0x33; 32],
+                ..Default::default()
+            },
+            true,
+        )
+    }
+
+    /// [`past_fence_due`] with frame 3 as `fence`, and without any vertex
+    /// unless `rows`.
+    fn past_fence_from(
+        due: u64,
+        fence: quil_types::proto::global::FrameHeader,
+        rows: bool,
+    ) -> PastFence {
         let (global, state) = global_state();
         let filter = vec![0x02; 32];
         let (source, _, _) = closing_session(&global, &state, &filter);
@@ -5585,28 +5605,23 @@ pub(crate) mod successor_tests {
             app_address: [0x02; 32],
             data_address: [byte; 32],
         };
-        shard.add_vertex(&at(1), b"one").unwrap();
+        if rows {
+            shard.add_vertex(&at(1), b"one").unwrap();
+        }
         shard
             .commit_with_frame_cursor_and_records(3, &cursor_key, &outflow_records(&filter, 3))
             .unwrap();
         let fenced_roots = shard.capture_committed_shard(&filter).unwrap().roots;
-        shard
-            .add_vertex(&at(1), b"one, changed after the fence")
-            .unwrap();
+        if rows {
+            shard
+                .add_vertex(&at(1), b"one, changed after the fence")
+                .unwrap();
+        }
         shard
             .commit_with_frame_cursor_and_records(4, &cursor_key, &outflow_records(&filter, 4))
             .unwrap();
-        let fenced_digest = quil_crypto::poseidon::hash_bytes_to_32(&[0x33; 32]).unwrap();
-        store_header(
-            &clock,
-            quil_types::proto::global::FrameHeader {
-                address: filter.clone(),
-                frame_number: 3,
-                rank: 5,
-                output: vec![0x33; 32],
-                ..Default::default()
-            },
-        );
+        let fenced_digest = quil_crypto::poseidon::hash_bytes_to_32(&fence.output).unwrap();
+        store_header(&clock, fence);
         store_header(
             &clock,
             quil_types::proto::global::FrameHeader {
@@ -5656,9 +5671,75 @@ pub(crate) mod successor_tests {
         }
     }
 
+    /// `header` of a frame without requests, with the output it produces.
+    fn sealed_header(
+        mut header: quil_types::proto::global::FrameHeader,
+    ) -> quil_types::proto::global::FrameHeader {
+        header.requests_root = vec![0; 32];
+        header.output = quil_crypto::porep::deterministic_app_frame_output(
+            &header.parent_selector,
+            &header.requests_root,
+            &header.state_roots,
+            &quil_crypto::porep::derive_storage_beacon(0, &[]),
+            header.frame_number,
+            header.rank,
+            &header.prover,
+            header.difficulty,
+            header.fee_multiplier_vote,
+            header.timestamp,
+            &header.storage_attestation_root,
+            quil_execution::global_intrinsic::frame_header::fee_total_from_bytes(&header.fee_total),
+            &header.settlements,
+            &header.accumulator,
+            &header.spends,
+        )
+        .to_vec();
+        header
+    }
+
+    /// A member whose cursor and clock head, frame 4, are the frame GLOBAL
+    /// last committed for the current session: that session's first frame,
+    /// over frame 3 where it was authorized. Frame 4 has no requests. With
+    /// `rows` the shard holds one vertex, whose blob was since written over
+    /// by an edit that is no frame's; without, nothing.
+    pub(crate) fn at_committed_tip(rows: bool) -> PastFence {
+        let address = vec![0x02; 32];
+        let past = past_fence_from(
+            3 + schedule::FENCE_AFTER_EPOCHS * quil_types::consensus::epoch_length_frames(),
+            sealed_header(quil_types::proto::global::FrameHeader {
+                address: address.clone(),
+                frame_number: 3,
+                rank: 5,
+                state_roots: vec![vec![1; 32]; 4],
+                ..Default::default()
+            }),
+            rows,
+        );
+        let tip = sealed_header(quil_types::proto::global::FrameHeader {
+            address,
+            frame_number: 4,
+            rank: 6,
+            parent_selector: past.successor.genesis.to_vec(),
+            state_roots: past.fenced_roots.iter().map(|root| root.to_vec()).collect(),
+            ..Default::default()
+        });
+        past.clock
+            .delete_shard_clock_frame_range(&past.filter, 4, 5)
+            .unwrap();
+        past.execute_successor_at(quil_crypto::poseidon::hash_bytes_to_32(&tip.output).unwrap());
+        store_header(&past.clock, tip);
+        past
+    }
+
     impl PastFence {
         /// GLOBAL executes the successor through frame 4, whose output is `output`.
         pub(crate) fn execute_successor(&self, output: u8) {
+            self.execute_successor_at(
+                quil_crypto::poseidon::hash_bytes_to_32(&[output; 32]).unwrap(),
+            );
+        }
+
+        fn execute_successor_at(&self, digest: [u8; 32]) {
             handoff::record_session_tip(
                 &self.state,
                 self.due + 1,
@@ -5666,7 +5747,7 @@ pub(crate) mod successor_tests {
                 &Checkpoint {
                     frame: 4,
                     view: 9,
-                    digest: quil_crypto::poseidon::hash_bytes_to_32(&[output; 32]).unwrap(),
+                    digest,
                     state_roots: [[3; 32]; 4],
                     history_root: [0; 32],
                 },

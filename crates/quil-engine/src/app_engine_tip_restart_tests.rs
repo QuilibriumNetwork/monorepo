@@ -1,0 +1,471 @@
+//! A worker restarted while its shard's head is the frame GLOBAL last
+//! committed: no frame above it comes to open the propose/vote gate, so its
+//! own state or an archive's copy of that frame has to.
+
+use super::anchor_wait_tests::{fence_engine, install_policy};
+use super::*;
+use crate::app_handoff::successor_tests::{at_committed_tip, store_header, PastFence};
+use crate::outage::test_logs::CapturedLogs;
+use quil_types::store::HypergraphStore as _;
+
+/// `past`'s filter: one whole application.
+const APP: [u8; 32] = [2; 32];
+
+/// List `(phase, bit path)` as interrupted downloads of `past`'s shard, as
+/// a sync does: phase, bit length and packed bits of each.
+fn list_incomplete(past: &PastFence, scopes: &[(u8, &[bool])]) {
+    let mut key = b"quil/forest-sync/incomplete/v1/".to_vec();
+    key.extend_from_slice(&32u16.to_be_bytes());
+    key.extend_from_slice(&APP);
+    let mut value = Vec::new();
+    for (phase, bits) in scopes {
+        value.push(*phase);
+        value.extend_from_slice(&(bits.len() as u16).to_be_bytes());
+        let mut packed = vec![0u8; bits.len().div_ceil(8)];
+        for (i, _) in bits.iter().enumerate().filter(|(_, bit)| **bit) {
+            packed[i / 8] |= 0x80 >> (i % 8);
+        }
+        value.extend_from_slice(&packed);
+    }
+    let store = quil_store::RocksHypergraphStore::new(past._clock_db.inner());
+    let txn = store.new_transaction(false).unwrap();
+    txn.set(&key, &value).unwrap();
+    txn.commit().unwrap();
+    assert!(
+        scopes.is_empty() || past.shard.sync_incomplete(&APP, &[]).unwrap(),
+        "tip_restart_setup: listed"
+    );
+}
+
+/// A worker on `past`'s stores as a restart leaves it: nothing in memory,
+/// its gate shut.
+fn restarted(past: &PastFence) -> (AppConsensusEngine, tempfile::TempDir) {
+    let (mut engine, base) = fence_engine(past, past.shard.clone(), 5);
+    engine.received_full_frames.clear();
+    engine.anchor_waits.clear();
+    engine.hypergraph = Some(past.shard.clone());
+    let cursor = engine.load_materialized_cursor().unwrap();
+    engine.set_materialized_frame(cursor);
+    assert_eq!(cursor, 4, "tip_restart_setup");
+    assert!(!ready(&engine), "tip_restart_setup: the gate starts shut");
+    (engine, base)
+}
+
+fn ready(engine: &AppConsensusEngine) -> bool {
+    engine.data_ready.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// One start of consensus, as the retry timer makes them. The fixture's
+/// session need not come up: the gate is what is asked about.
+async fn start(engine: &mut AppConsensusEngine) -> Result<()> {
+    let private = [7; 57];
+    let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+    let signer = quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap();
+    match engine.start_consensus_cw(Box::new(signer)).await {
+        Ok(handle) => {
+            engine.cw_handle = Some(handle);
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn stop(mut engine: AppConsensusEngine) {
+    if let Some(handle) = engine.cw_handle.take() {
+        let _ = handle.shutdown_and_join().await;
+    }
+}
+
+/// `past`'s stored frame `number`.
+fn frame(past: &PastFence, number: u64) -> quil_types::proto::global::AppShardFrame {
+    past.clock
+        .get_shard_clock_frame(&past.filter, number, false)
+        .unwrap()
+}
+
+/// Take `past`'s shard back to the state its tip names, then drop the data
+/// of its one leaf, its download listed as interrupted.
+fn lose_its_blob(past: &PastFence) {
+    let named: Vec<[u8; 32]> = frame(past, 4)
+        .header
+        .unwrap()
+        .state_roots
+        .iter()
+        .map(|root| root.as_slice().try_into().unwrap())
+        .collect();
+    past.shard
+        .rewind_app_shard(&past.filter, &named.try_into().unwrap())
+        .unwrap();
+    list_incomplete(past, &[(0, &[])]);
+    let store = quil_store::RocksHypergraphStore::new(past._clock_db.inner());
+    let shard_key = quil_types::store::ShardKey {
+        l1: quil_hypergraph::addressing::get_bloom_filter_indices(&APP, 256, 3),
+        l2: APP,
+    };
+    let vertex = [APP, [1; 32]].concat();
+    let txn = store.new_transaction(false).unwrap();
+    store
+        .delete_vertex_underlying_versions_from(
+            txn.as_ref(),
+            "vertex",
+            "adds",
+            &shard_key,
+            &vertex,
+            0,
+        )
+        .unwrap();
+    txn.commit().unwrap();
+}
+
+/// Download what [`lose_its_blob`] dropped, as a shard sync does.
+fn download_its_blob(past: &PastFence) {
+    let source_db = quil_store::RocksDb::open_in_memory().unwrap();
+    let forest =
+        quil_forest::Forest::with_namespace(source_db.inner(), quil_store::FOREST_NAMESPACE);
+    let source = quil_hypergraph::HypergraphCrdt::new(
+        Arc::new(quil_store::RocksHypergraphStore::new(source_db.inner())),
+        Arc::new(quil_hypergraph::testing::StubProver),
+    );
+    source.set_forest(quil_forest::Forest::with_namespace(
+        source_db.inner(),
+        quil_store::FOREST_NAMESPACE,
+    ));
+    source.set_unified_tree(true);
+    let at = quil_hypergraph::Location {
+        app_address: APP,
+        data_address: [1; 32],
+    };
+    source.add_vertex(&at, b"one").unwrap();
+    source.commit(1).unwrap();
+    let (version, _) = source.serve_forest_head(&APP, 0).unwrap();
+    let reader = forest.shard_phase_reader(&APP, quil_forest::PHASES[0]);
+    let mut plan = past
+        .shard
+        .prepare_phase_sync(&reader, version, &APP, 0, &[], None)
+        .unwrap();
+    past.shard
+        .apply_sync_chunk(&mut plan, &[b"one".to_vec()])
+        .unwrap();
+    past.shard.finish_phase_sync(&plan).unwrap();
+}
+
+/// Store `below` under `past`'s tip in place of frame 3. A tip that does not
+/// follow it cannot be installed.
+fn store_below_the_tip(past: &PastFence, below: quil_types::proto::global::FrameHeader) {
+    let tip = frame(past, 4).header.unwrap();
+    past.clock
+        .delete_shard_clock_frame_range(&past.filter, 3, 5)
+        .unwrap();
+    store_header(&past.clock, below);
+    store_header(&past.clock, tip);
+}
+
+/// Start a worker on `past` whose state proves whole and whose tip is then
+/// refused, by a frame below it that the tip does not follow: the re-anchor
+/// is recorded, the state is the one the tip names, and nothing was
+/// installed. A process that stops between the two leaves the same.
+/// Returns the worker and the frame to put back below the tip.
+async fn refused_after_the_check(
+    past: &PastFence,
+) -> (
+    AppConsensusEngine,
+    tempfile::TempDir,
+    quil_types::proto::global::FrameHeader,
+) {
+    list_incomplete(past, &[(0, &[])]);
+    let right = frame(past, 3).header.unwrap();
+    let mut other = right.clone();
+    other.output = vec![0x5a; right.output.len()];
+    store_below_the_tip(past, other);
+    let (mut engine, base) = restarted(past);
+    let refused = start(&mut engine).await;
+    assert!(refused.is_err() && !ready(&engine), "tip_retry_setup: shut");
+    assert!(
+        !past.shard.sync_incomplete(&APP, &[]).unwrap(),
+        "tip_retry_setup: the state proved whole"
+    );
+    let (marker, _) = crate::app_handoff::load_reanchor_marker(&past.clock, &past.filter).unwrap();
+    assert!(marker.is_some(), "tip_retry_setup: the re-anchor is owed");
+    (engine, base, right)
+}
+
+/// The restarted worker opens its gate at a start, at the same frame, with
+/// the state that frame's execution gives and nothing owed.
+async fn votes_again_at_the_tip(past: &PastFence, why: &str) {
+    let (mut engine, _base) = restarted(past);
+    let started = start(&mut engine).await;
+    // A later check of a running host opens a gate whose data is staged.
+    engine.request_data_bootstrap_if_unstaged();
+    assert!(
+        ready(&engine),
+        "tip_restart_gate_opens: {why} (start: {started:?})"
+    );
+    assert_eq!(engine.last_materialized_frame, 4, "no new frame");
+    let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(&past.filter);
+    assert_eq!(past.shard.read_frame_cursor(&cursor_key).unwrap(), 4);
+    assert!(engine.fence_reanchor.owed().is_none(), "nothing is owed");
+    let head = past.clock.get_latest_shard_clock_frame(&past.filter);
+    let head = head.unwrap().header.unwrap();
+    assert_eq!(head.frame_number, 4);
+    let roots = past
+        .shard
+        .capture_committed_shard(&past.filter)
+        .unwrap()
+        .roots;
+    assert_eq!(
+        roots.map(|root| root.to_vec()).to_vec(),
+        head.state_roots,
+        "a frame without requests leaves the state before it"
+    );
+    stop(engine).await;
+}
+
+/// A download listed as interrupted over state that is whole: the listing
+/// outlived the data it was about, while the worker, its gate opened before,
+/// went on voting until it restarted.
+#[tokio::test]
+async fn a_worker_restarted_at_the_tip_votes_again_over_a_stale_interrupted_download() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    list_incomplete(&past, &[(0, &[]), (2, &[true, false])]);
+    votes_again_at_the_tip(&past, "every leaf has its data").await;
+    assert!(!past.shard.sync_incomplete(&APP, &[]).unwrap());
+}
+
+/// The same with a held sync listed.
+#[tokio::test]
+async fn a_worker_restarted_at_the_tip_votes_again_over_a_stale_held_sync() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    list_incomplete(&past, &[(0xff, &[])]);
+    votes_again_at_the_tip(&past, "every leaf has its data").await;
+    assert!(!past.shard.sync_incomplete(&APP, &[]).unwrap());
+}
+
+/// A subtree the committed frame names empty, empty here, is whole.
+#[tokio::test]
+async fn a_worker_restarted_at_the_tip_votes_again_over_an_empty_subtree() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(false);
+    votes_again_at_the_tip(&past, "nothing is missing from an empty subtree").await;
+}
+
+/// Leaves without the data they commit to have the committed roots all the
+/// same. The worker does not vote on them, owes the committed frame's
+/// installation, and votes once a download brought the data and that frame
+/// was installed.
+#[tokio::test]
+async fn a_worker_restarted_at_the_tip_without_all_its_data_votes_only_once_it_is_installed() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let (tip, before) = (frame(&past, 4), frame(&past, 3));
+    lose_its_blob(&past);
+    let (mut engine, _base) = restarted(&past);
+    for _ in 0..2 {
+        let refused = start(&mut engine).await;
+        engine.request_data_bootstrap_if_unstaged();
+        assert!(!ready(&engine), "tip_restart_partial_state_does_not_vote");
+        assert!(refused.is_err(), "tip_restart_partial: not started");
+    }
+    assert!(past.shard.sync_incomplete(&APP, &[]).unwrap());
+    assert!(
+        engine.fence_reanchor.owed().is_some(),
+        "tip_restart_partial: the committed frame's installation is owed"
+    );
+
+    download_its_blob(&past);
+    assert!(engine.install_archive_bootstrap(tip, Some(before)).await);
+    assert!(ready(&engine), "tip_restart_installed");
+    stop(engine).await;
+}
+
+/// GLOBAL's view reaches the worker's head only after its host started with
+/// the gate shut: the host is due for the start that opens it, once per look.
+#[tokio::test]
+async fn a_host_started_before_globals_view_reached_the_tip_is_started_again() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    list_incomplete(&past, &[(0, &[])]);
+    let (mut engine, _base) = restarted(&past);
+    let view = engine.global_hypergraph.take();
+    engine.cw_handle = Some(crate::cw_app_seams::AppConsensusCwHandle::idle_for_test());
+    let now = std::time::Instant::now();
+    engine.tip_gate.look_again();
+    assert!(!engine.host_shut_at_tip(now), "GLOBAL's tip is not known");
+    engine.global_hypergraph = view;
+    // Taking the tip's state back would discard a frame known above it.
+    let (mut above, _above_base) = fence_engine(&past, past.shard.clone(), 5);
+    std::mem::swap(
+        &mut engine.received_full_frames,
+        &mut above.received_full_frames,
+    );
+    engine.tip_gate.look_again();
+    assert!(
+        !engine.host_shut_at_tip(now),
+        "tip_restart_a_frame_above_is_kept"
+    );
+    engine.received_full_frames.clear();
+    assert!(!engine.host_shut_at_tip(now), "looked at a moment ago");
+    engine.tip_gate.look_again();
+    assert!(
+        engine.host_shut_at_tip(now),
+        "tip_restart_shut_host_is_restarted"
+    );
+    let old = engine.cw_handle.take().unwrap();
+    old.shutdown_and_join().await.unwrap();
+    let started = start(&mut engine).await;
+    assert!(ready(&engine), "tip_restart_shut_host: {started:?}");
+    stop(engine).await;
+}
+
+/// A process that stops after the state proved whole and before the tip is
+/// installed leaves state that reads as staged under an owed re-anchor. The
+/// next start finishes it from here, without an archive.
+#[tokio::test]
+async fn a_worker_stopped_between_the_check_and_the_install_finishes_at_its_next_start() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let (engine, base, right) = refused_after_the_check(&past).await;
+    stop(engine).await;
+    drop(base);
+    store_below_the_tip(&past, right);
+    votes_again_at_the_tip(&past, "tip_retry_after_a_stop").await;
+}
+
+/// The timer's check may come before that next start: the state before the
+/// tip is not the state to vote on.
+#[tokio::test]
+async fn staged_data_under_an_owed_reanchor_does_not_open_the_gate() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let (engine, base, _) = refused_after_the_check(&past).await;
+    stop(engine).await;
+    drop(base);
+    let (mut engine, _base) = restarted(&past);
+    engine.request_data_bootstrap_if_unstaged();
+    assert!(!ready(&engine), "tip_retry_owed_state_does_not_vote");
+    stop(engine).await;
+}
+
+/// The same within one process: a refusal that passes is tried again.
+#[tokio::test]
+async fn a_tip_whose_install_was_refused_for_a_while_is_installed_at_a_later_look() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let (mut engine, _base, right) = refused_after_the_check(&past).await;
+    store_below_the_tip(&past, right);
+    let again = start(&mut engine).await;
+    assert!(
+        again.is_err() && !ready(&engine),
+        "tip_retry_is_paced: tried a moment ago"
+    );
+    engine.tip_gate.look_again();
+    let started = start(&mut engine).await;
+    assert!(ready(&engine), "tip_retry_after_a_refusal: {started:?}");
+    assert!(engine.fence_reanchor.owed().is_none(), "nothing is owed");
+    stop(engine).await;
+}
+
+/// Data that was missing at the first check and then came, from an archive
+/// that no longer serves the tip itself, ends the wait from here.
+#[tokio::test]
+async fn a_worker_whose_missing_data_came_installs_the_tip_it_holds() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    lose_its_blob(&past);
+    let (mut engine, _base) = restarted(&past);
+    let logs = CapturedLogs::default();
+    let _guard = logs.install();
+    let started = std::time::Instant::now();
+    let after = |secs| started + std::time::Duration::from_secs(secs);
+    assert!(start(&mut engine).await.is_err());
+    assert!(!ready(&engine));
+    engine.reopen_at_tip(after(600)).await;
+    let lines = logs.lines_with("held here is not whole at its committed tip");
+    assert_eq!(lines.len(), 1, "tip_not_whole_is_logged_once: {lines:?}");
+    let filter = hex::encode(&past.filter);
+    for part in ["WARN", filter.as_str(), "check_secs="] {
+        assert!(lines[0].contains(part), "{part}: {}", lines[0]);
+    }
+    download_its_blob(&past);
+    engine.reopen_at_tip(after(1000)).await;
+    assert!(!ready(&engine), "tip_retry_backs_off");
+    engine.reopen_at_tip(after(1500)).await;
+    assert!(ready(&engine), "tip_retry_after_a_download");
+    assert!(engine.fence_reanchor.owed().is_none(), "nothing is owed");
+    stop(engine).await;
+}
+
+/// What a download has staged since the first check is not undone by a
+/// later one. The state proved whole at the first, so everything a rewind
+/// needs is here and one would succeed.
+#[tokio::test]
+async fn a_later_look_keeps_what_a_download_staged() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let (mut engine, _base, _) = refused_after_the_check(&past).await;
+    let logs = CapturedLogs::default();
+    let _guard = logs.install();
+    let staged = || {
+        past.shard
+            .capture_committed_shard(&past.filter)
+            .unwrap()
+            .roots
+    };
+    let named = staged();
+    let at = quil_hypergraph::Location {
+        app_address: APP,
+        data_address: [2; 32],
+    };
+    past.shard.add_vertex(&at, b"two").unwrap();
+    past.shard.commit(5).unwrap();
+    let partial = staged();
+    assert_ne!(partial, named, "the download moved the state");
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    engine.reopen_at_tip(later).await;
+    assert_eq!(staged(), partial, "tip_retry_keeps_a_download");
+    let checked = logs.lines_with("held here is not whole at its committed tip");
+    assert_eq!(checked.len(), 1, "the later look checked the state");
+    assert!(!ready(&engine), "nothing was installed");
+    stop(engine).await;
+}
+
+/// Recoveries that keep ending at the committed tip with the gate shut are
+/// warned about, with the reason, once per interval.
+#[tokio::test]
+async fn recoveries_ending_at_the_tip_with_the_gate_shut_are_warned_about() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    list_incomplete(&past, &[(0, &[])]);
+    let (mut engine, _base) = restarted(&past);
+    let logs = CapturedLogs::default();
+    let _guard = logs.install();
+    const LINE: &str = "recoveries keep ending at the shard's committed tip";
+    let since = std::time::Instant::now();
+    let after = |secs| since + std::time::Duration::from_secs(secs);
+    for _ in 0..3 {
+        engine.tip_gate.recovery(4, since);
+    }
+    engine.watch_tip_gate(after(299));
+    assert!(logs.lines_with(LINE).is_empty(), "under five minutes");
+    engine.watch_tip_gate(after(300));
+    engine.watch_tip_gate(after(301));
+    let lines = logs.lines_with(LINE);
+    assert_eq!(lines.len(), 1, "tip_gate_shut_is_warned_once: {lines:?}");
+    let filter = hex::encode(&past.filter);
+    for part in [
+        "WARN",
+        filter.as_str(),
+        "vertex adds at depth 0",
+        "recoveries=3",
+        "shut_secs=300",
+    ] {
+        assert!(lines[0].contains(part), "{part}: {}", lines[0]);
+    }
+    engine
+        .data_ready
+        .store(true, std::sync::atomic::Ordering::Release);
+    engine.watch_tip_gate(after(400));
+    let ends = logs.lines_with("no longer stays shut at its committed tip");
+    assert_eq!(ends.len(), 1, "tip_gate_end_is_logged");
+}

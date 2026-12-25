@@ -1663,6 +1663,37 @@ impl ProdProverTreeSyncer {
         Ok(true)
     }
 
+    /// Whether no download of `filter`'s subtree is listed as interrupted,
+    /// after unlisting those the local state shows to be whole at
+    /// `expected_roots`
+    /// ([`quil_hypergraph::HypergraphCrdt::settle_synced_subtree`]). Reads
+    /// the subtree's blobs only while one is listed.
+    async fn settle_incomplete(&self, filter: &[u8], expected_roots: &[Vec<u8>]) -> Result<bool> {
+        if !self.crdt.unified_tree() || filter.len() < 32 {
+            return Ok(true);
+        }
+        let Some(bits) = self.crdt.canonical_bits_for_filter(filter) else {
+            return Ok(false);
+        };
+        if !self.crdt.sync_incomplete(&filter[..32], &bits)? {
+            return Ok(true);
+        }
+        let mut roots = [[0u8; 32]; 4];
+        if expected_roots.len() != roots.len() {
+            return Ok(false);
+        }
+        for (root, expected) in roots.iter_mut().zip(expected_roots) {
+            let Ok(expected) = <[u8; 32]>::try_from(expected.as_slice()) else {
+                return Ok(false);
+            };
+            *root = expected;
+        }
+        let (crdt, app) = (self.crdt.clone(), filter[..32].to_vec());
+        tokio::task::spawn_blocking(move || crdt.settle_synced_subtree(&app, &bits, &roots))
+            .await
+            .map_err(|e| QuilError::Internal(format!("subtree check: {e}")))?
+    }
+
     /// True when every phase's LOCAL root already equals the header anchor's
     /// — the node is caught up and a sync would pull nothing, so the whole cycle
     /// (gRPC connect + per-phase head round-trips + diff) can be skipped. Requires
@@ -1751,7 +1782,10 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
 
     async fn sync_shard_tree(&self, filter: &[u8], expected_roots: &[Vec<u8>]) -> Result<bool> {
         // Skip when already caught up (works for single-shard and QUIL split).
-        if self.caught_up_to_anchor(filter, expected_roots) {
+        // An interrupted download listed over such a subtree ends with it.
+        if self.caught_up_to_anchor(filter, expected_roots)
+            && self.settle_incomplete(filter, expected_roots).await?
+        {
             return Ok(true);
         }
         // Counted in the archive's share, untimed: a tree takes minutes.
@@ -1771,6 +1805,10 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
             share.given_up();
         } else {
             share.answered();
+        }
+        // A phase pinned empty downloads nothing and so unlists nothing.
+        if matches!(synced, Ok(true)) {
+            self.settle_incomplete(filter, expected_roots).await?;
         }
         synced
     }
@@ -2770,6 +2808,146 @@ mod archive_routing_tests {
             "TAG-ENDED-READ-COUNTED"
         );
         silent.abort();
+    }
+
+    /// A shard whose roots are the expected ones, over data once found
+    /// whole, asks no archive, and ends an interrupted download's listing.
+    #[tokio::test]
+    async fn equal_roots_over_whole_data_end_an_interrupted_downloads_listing() {
+        use quil_types::store::HypergraphStore as _;
+        // Bound and never listening: a read of an archive fails.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let hg_store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            hg_store.clone(),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        ));
+        crdt.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        crdt.set_unified_tree(true);
+        let app = [5u8; 32];
+        let at = quil_hypergraph::Location {
+            app_address: app,
+            data_address: [1; 32],
+        };
+        crdt.add_vertex(&at, b"one").unwrap();
+        crdt.commit(1).unwrap();
+        let roots = crdt.capture_committed_shard(&app).unwrap().roots;
+        assert!(crdt.settle_synced_subtree(&app, &[], &roots).unwrap());
+        let roots = roots.map(|root| root.to_vec()).to_vec();
+        let syncer = ProdProverTreeSyncer {
+            master_stream_addr: closed.local_addr().unwrap().to_string(),
+            hg_store: hg_store.clone(),
+            crdt: crdt.clone(),
+            falcon_signing_key: quil_p2p::generate_falcon_signing_key(),
+            archive_pool: None,
+            discover_archives_from_master: false,
+        };
+        // One vertex adds download of the whole application, interrupted.
+        let mut listed = b"quil/forest-sync/incomplete/v1/".to_vec();
+        listed.extend_from_slice(&32u16.to_be_bytes());
+        listed.extend_from_slice(&app);
+        let txn = hg_store.new_transaction(false).unwrap();
+        txn.set(&listed, &[0, 0, 0]).unwrap();
+        txn.commit().unwrap();
+        assert!(crdt.sync_incomplete(&app, &[]).unwrap());
+        assert!(syncer.sync_shard_tree(&app, &roots).await.unwrap());
+        assert!(
+            !crdt.sync_incomplete(&app, &[]).unwrap(),
+            "equal_roots_over_whole_data_end_the_listing"
+        );
+    }
+
+    /// An archive's peer listener serving `source`'s trees.
+    async fn archive_of(source: Arc<quil_hypergraph::HypergraphCrdt>) -> String {
+        use quil_types::proto::global::{global_service_server::GlobalServiceServer, GlobalFrame};
+        struct NoFrames;
+        impl quil_rpc::FrameLookup for NoFrames {
+            fn get_latest_frame(&self) -> std::result::Result<GlobalFrame, String> {
+                Err("no frames".into())
+            }
+            fn get_frame(&self, _: u64) -> std::result::Result<GlobalFrame, String> {
+                Err("no frames".into())
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let key = quil_p2p::generate_falcon_signing_key();
+        let incoming = futures::stream::unfold((listener, key), |(listener, key)| async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let stream = quil_rpc::pqnoise_channel::pq_server_handshake(tcp, &key).await;
+            Some((stream, (listener, key)))
+        });
+        let service = quil_rpc::GlobalRpcServer::new(Arc::new(NoFrames))
+            .with_forest_server(Arc::new(crate::master_node::grpc::CrdtForestServer(source)));
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(GlobalServiceServer::new(service))
+                .serve_with_incoming(incoming),
+        );
+        addr
+    }
+
+    /// A download from an archive ends the listing of an interrupted one of
+    /// a phase the frame names empty, for which it downloads nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_download_ends_an_interrupted_one_of_an_empty_phase() {
+        use quil_types::store::HypergraphStore as _;
+        let app = [6u8; 32];
+        let tree = || {
+            let db = quil_store::RocksDb::open_in_memory().unwrap();
+            let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+            let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+                store.clone(),
+                Arc::new(quil_types::crypto::NoopInclusionProver),
+            ));
+            crdt.set_forest(quil_forest::Forest::with_namespace(
+                db.inner(),
+                quil_store::FOREST_NAMESPACE,
+            ));
+            crdt.set_unified_tree(true);
+            (db, store, crdt)
+        };
+        let (_source_db, _, source) = tree();
+        let at = quil_hypergraph::Location {
+            app_address: app,
+            data_address: [1; 32],
+        };
+        source.add_vertex(&at, b"one").unwrap();
+        source.commit(1).unwrap();
+        let roots = source.capture_committed_shard(&app).unwrap().roots;
+        let roots = roots.map(|root| root.to_vec()).to_vec();
+
+        let (_db, hg_store, crdt) = tree();
+        // One hyperedge adds download of half the application, interrupted.
+        let mut listed = b"quil/forest-sync/incomplete/v1/".to_vec();
+        listed.extend_from_slice(&32u16.to_be_bytes());
+        listed.extend_from_slice(&app);
+        let txn = hg_store.new_transaction(false).unwrap();
+        txn.set(&listed, &[2, 0, 1, 0x80]).unwrap();
+        txn.commit().unwrap();
+        assert!(crdt.sync_incomplete(&app, &[]).unwrap());
+        let syncer = ProdProverTreeSyncer {
+            master_stream_addr: archive_of(source).await,
+            hg_store,
+            crdt: crdt.clone(),
+            falcon_signing_key: quil_p2p::generate_falcon_signing_key(),
+            archive_pool: None,
+            discover_archives_from_master: false,
+        };
+        assert!(syncer.sync_shard_tree(&app, &roots).await.unwrap());
+        assert_eq!(
+            crdt.get_vertex_data_checked(&at).unwrap(),
+            Some(b"one".to_vec())
+        );
+        assert!(
+            !crdt.sync_incomplete(&app, &[]).unwrap(),
+            "a_download_ends_the_listing_of_an_empty_phase"
+        );
     }
 
     /// A failed GLOBAL prover-tree sync passes its archive over, as a failed

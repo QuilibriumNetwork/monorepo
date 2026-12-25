@@ -578,6 +578,20 @@ impl FinalizedRecords {
         }
     }
 
+    /// Whether a frame above `frame_number` is recorded as finalized here,
+    /// or that cannot be told.
+    pub(crate) fn any_above(&self, frame_number: u64) -> bool {
+        match std::fs::read_dir(&self.directory) {
+            Ok(mut entries) => entries.any(|entry| {
+                entry.map_or(true, |entry| {
+                    Self::record_name(&entry.path())
+                        .is_some_and(|(number, _)| number > frame_number)
+                })
+            }),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
     /// Drop the records above `fence` of a fenced session, which a member at
     /// or below the fence never applied: each that extends the frame
     /// `fenced` names, or a dropped one, and each whose certificate claims a

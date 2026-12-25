@@ -146,7 +146,6 @@ impl AnchorWaits {
     }
 
     /// Frames waiting now.
-    #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
         self.held.len()
     }
