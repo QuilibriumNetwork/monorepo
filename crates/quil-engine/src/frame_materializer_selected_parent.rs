@@ -1124,6 +1124,8 @@ impl PreparedGlobalParent {
                 self.set_aside_oversized(frame);
                 return Err("GLOBAL proposal is over the frame byte limit".into());
             }
+            #[cfg(test)]
+            trial_fault::raise()?;
             let clock = trial.execution().clock_store().clone();
             let txn = clock.new_transaction(false).map_err(|e| e.to_string())?;
             clock
@@ -1194,11 +1196,19 @@ impl PreparedGlobalParent {
                 (None, error, by_entries)
             }
             Err(error) => {
-                tracing::debug!(
-                    frame = frame.header.as_ref().map_or(0, |h| h.frame_number),
-                    %error,
-                    "GLOBAL proposal write trial failed; proposing it as proved",
-                );
+                if let Some(since_last) =
+                    crate::bounded_warn::due("GLOBAL proposal write trial failed", &[], &[])
+                {
+                    tracing::warn!(
+                        frame = frame.header.as_ref().map_or(0, |h| h.frame_number),
+                        rank = self.context.view,
+                        carried = frame.requests.len(),
+                        %error,
+                        since_last,
+                        check = "no action if rare: this node could not measure its own proposal; if it repeats, check this node's store and proof worker, and report the error",
+                        "GLOBAL proposal write trial failed; proposing it as proved, its writes unmeasured",
+                    );
+                }
                 return WriteTrial::Fits;
             }
         };
@@ -1234,6 +1244,22 @@ impl PreparedGlobalParent {
             stopped_at,
             costs,
         })
+    }
+}
+
+/// An error a test has the trials on its thread end with.
+#[cfg(test)]
+pub(super) mod trial_fault {
+    thread_local! {
+        static FAULT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn set(error: Option<&'static str>) {
+        FAULT.set(error);
+    }
+
+    pub(super) fn raise() -> std::result::Result<(), String> {
+        FAULT.get().map_or(Ok(()), |error| Err(error.into()))
     }
 }
 
