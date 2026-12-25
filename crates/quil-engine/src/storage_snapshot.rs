@@ -42,7 +42,9 @@ use quil_execution::global_intrinsic::storage_binding::{
     self as binding, Entry, LeafBinding, LeafClaim,
 };
 
+mod leaves;
 mod persistent;
+pub use leaves::merge_leaf_counter;
 pub use persistent::readiness::{
     measure_allocation, measure_snapshot, BenchmarkInput, BenchmarkOptions, RoundMeasurement,
     SnapshotMeasurement,
@@ -203,7 +205,7 @@ pub fn capture_at(
         plan: sources.to_vec(),
     };
     captured.prefixes = captured
-        .partition(crate::app_shard_metadata::LEAF_MAX_BYTES as u128)?
+        .partition(leaves::leaf_caps())?
         .iter()
         .map(|relative| leaf_prefix(relative))
         .collect();
@@ -243,10 +245,10 @@ impl Captured {
         Ok(total)
     }
 
-    /// The leaves, as bits below the shard's: a subtree of at most `max`
-    /// bytes is one (an empty one too), a larger one splits in two, so they
+    /// The leaves, as bits below the shard's: a subtree within `caps`
+    /// is one (an empty one too), a larger one splits in two, so they
     /// tile the shard; an empty shard has none.
-    fn partition(&self, max: u128) -> Result<Vec<Vec<bool>>> {
+    fn partition(&self, caps: leaves::LeafCaps) -> Result<Vec<Vec<bool>>> {
         if self.size(&self.bits)? == 0 {
             // Empty ranges still need an identity-bound, verifiable seal once
             // storage is mandatory. Bind their canonical empty snapshot too.
@@ -258,22 +260,14 @@ impl Captured {
                 },
             );
         }
-        let mut leaves = Vec::new();
-        let mut pending = vec![Vec::new()];
-        while let Some(relative) = pending.pop() {
-            let bits = [self.bits.as_slice(), &relative].concat();
-            let fits = self.size(&bits)? <= max
-                && (!quil_types::consensus::persistent_storage_at(self.epoch)
-                    || self.node_count(&leaf_prefix(&relative))? <= WORKER_SECTOR_NODES * 3 / 4);
-            if bits.len() >= 256 || fits {
-                leaves.push(relative);
-                continue;
-            }
-            pending.push([relative.as_slice(), &[true]].concat());
-            pending.push([relative.as_slice(), &[false]].concat());
-        }
-        leaves.sort();
-        Ok(leaves)
+        let leaves = leaves::tile(self.bits.len(), usize::MAX, |relative| {
+            caps.hold(
+                self.epoch,
+                self.size(&[self.bits.as_slice(), relative].concat())?,
+                || self.node_count(&leaf_prefix(relative)),
+            )
+        })?;
+        Ok(leaves.unwrap_or_default())
     }
 
     /// A leaf's absolute bits.
@@ -356,16 +350,7 @@ impl Captured {
                 }
             }
         }
-        if count > u32::MAX as u64 {
-            return Err(unavailable("snapshot has too many records".into()));
-        }
-        let bytes =
-            u64::try_from(bytes).map_err(|_| unavailable("snapshot is too large".into()))?;
-        Ok(binding::node_count(
-            binding::header_nodes(&self.filter, prefix),
-            count,
-            bytes,
-        ))
+        leaves::layout_nodes(&self.filter, prefix, count, bytes)
     }
 
     fn fingerprint(&self, member: &[u8], prefix: &[u32]) -> [u8; 32] {
@@ -1884,6 +1869,7 @@ pub fn request_member(
             return Ok(());
         }
         let captured = capture_at(&crdt, &filter, epoch, &sources)?;
+        leaves::note_seal_size(&member, &captured);
         // A seat waiting on its sectors logs only its wait, through its
         // job: each retry, once a minute, logged an encode start and end
         // besides (2026-11-19: up to 1,080 lines an hour on 9 seats).
@@ -3260,7 +3246,7 @@ pub(crate) mod tests {
         let mut captured = capture_at(&crdt, &app, 3, &[current_source(&crdt, &app, 3)]).unwrap();
         let whole = captured.size(&[]).unwrap();
         captured.prefixes = captured
-            .partition(whole / 5)
+            .partition(leaves::LeafCaps::bytes(whole / 5))
             .unwrap()
             .iter()
             .map(|relative| leaf_prefix(relative))
@@ -6312,7 +6298,7 @@ pub(crate) mod tests {
         crdt.commit(2).unwrap();
         let mut captured = capture_at(&crdt, &app, 9, &[source]).unwrap();
         captured.prefixes = captured
-            .partition(80_000)
+            .partition(leaves::LeafCaps::bytes(80_000))
             .unwrap()
             .iter()
             .map(|b| leaf_prefix(b))
@@ -7262,7 +7248,7 @@ pub(crate) mod tests {
     pub(super) fn split(mut captured: Captured) -> Captured {
         let whole = captured.size(&[]).unwrap();
         captured.prefixes = captured
-            .partition(whole / 5)
+            .partition(leaves::LeafCaps::bytes(whole / 5))
             .unwrap()
             .iter()
             .map(|relative| leaf_prefix(relative))

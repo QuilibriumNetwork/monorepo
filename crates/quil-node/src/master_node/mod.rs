@@ -800,6 +800,11 @@ pub(crate) async fn start(
         coverage_monitor.set_unified_provider(std::sync::Arc::new(move || crdt_um.unified_tree()));
     }
 
+    // Bound a merge by the storage leaves the resulting shard would have.
+    coverage_monitor.set_merge_leaf_counter(quil_engine::storage_snapshot::merge_leaf_counter(
+        crdt.clone(),
+    ));
+
     // Idempotent split/merge emission: report the parents that already have a
     // staged PendingShardChange so the proposer doesn't re-emit every frame (which
     // otherwise records a conflicting later-epoch duplicate that overlaps on apply).

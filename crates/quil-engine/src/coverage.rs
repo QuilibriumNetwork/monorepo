@@ -461,6 +461,9 @@ pub struct CoverageMonitor {
     /// (overlapping grid children). Consulting committed pending state makes
     /// emission idempotent. Unset ⇒ no suppression (legacy / no shards store).
     pending_change_provider: std::sync::RwLock<Option<PendingChangeProvider>>,
+    /// Counts the storage leaves a merged shard would have. Unset, no merge is
+    /// proposed: an unknown count is not a small one.
+    merge_leaf_counter: std::sync::RwLock<Option<MergeLeafCounter>>,
 }
 
 /// See [`CoverageMonitor::split_feasibility`]: `(filter, factor) →` per-child
@@ -476,7 +479,17 @@ pub type SplitProposalProvider = Arc<dyn Fn(&[u8]) -> Option<Vec<Vec<u8>>> + Sen
 /// parents (`ShardInfo`/filter bytes) that already have a staged pending change.
 pub type PendingChangeProvider = Arc<dyn Fn() -> std::collections::HashSet<Vec<u8>> + Send + Sync>;
 
-/// Frames to wait before re-proposing a split/merge for the same shard.
+/// See [`CoverageMonitor::set_merge_leaf_counter`]: `(parent, children,
+/// frame)` to the merged shard's storage leaves, `None` when they are more
+/// than [`MERGE_MAX_LEAVES`]. An error when this node cannot read them.
+pub type MergeLeafCounter = Arc<
+    dyn Fn(&[u8], [&ShardCoverageEntry; 2], u64) -> quil_types::error::Result<Option<usize>>
+        + Send
+        + Sync,
+>;
+
+/// Frames to wait before re-proposing a split/merge for the same shard, or
+/// judging again a merge that was refused.
 const REBALANCE_COOLDOWN_FRAMES: u64 = 30;
 
 /// Assemble the per-shard inventory `propose_merge_rebalance` needs:
@@ -632,6 +645,13 @@ fn drop_split_away(entries: Vec<ShardCoverageEntry>, live: &[Vec<u8>]) -> Vec<Sh
 /// (no per-node size verify, which would fork under partial coverage).
 pub const MERGE_MAX_SIZE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
+/// The most storage leaves a merged shard may have: the most, by powers of
+/// two, whose seal fits a GLOBAL frame. The leaves of an evenly filled shard
+/// double together. A leader-side gate like [`MERGE_MAX_SIZE_BYTES`], which
+/// does not bound them: leaves hold removed values too, and skewed addresses
+/// leave some empty.
+pub const MERGE_MAX_LEAVES: usize = 16;
+
 impl CoverageMonitor {
     pub fn new(
         prover_registry: Arc<dyn ProverRegistry>,
@@ -653,6 +673,7 @@ impl CoverageMonitor {
             unified_provider: std::sync::RwLock::new(None),
             last_rebalance_frame: Mutex::new(std::collections::HashMap::new()),
             pending_change_provider: std::sync::RwLock::new(None),
+            merge_leaf_counter: std::sync::RwLock::new(None),
         }
     }
 
@@ -682,6 +703,13 @@ impl CoverageMonitor {
     /// a shard is proposed at most once until its change applies at E+2.
     pub fn set_pending_change_provider(&self, provider: PendingChangeProvider) {
         *self.pending_change_provider.write().unwrap() = Some(provider);
+    }
+
+    /// Install the count of a merged shard's storage leaves
+    /// ([`crate::storage_snapshot::merge_leaf_counter`]), which bounds the
+    /// merges [`Self::propose_merge_rebalance`] proposes.
+    pub fn set_merge_leaf_counter(&self, counter: MergeLeafCounter) {
+        *self.merge_leaf_counter.write().unwrap() = Some(counter);
     }
 
     /// Install the unified-tree state provider (see [`Self::unified_provider`]).
@@ -1279,6 +1307,7 @@ impl CoverageMonitor {
             .clone()
             .map(|p| p())
             .unwrap_or_default();
+        let leaf_counter = self.merge_leaf_counter.read().unwrap().clone();
 
         for entry in inventory {
             let f = &entry.filter;
@@ -1319,6 +1348,14 @@ impl CoverageMonitor {
             if combined_active > self.thresholds.max_provers {
                 continue;
             }
+            // Per-shard cooldown. A refusal below starts it too, for the
+            // parent alone, so a refused pair is judged and logged once in it.
+            if last
+                .get(&parent)
+                .is_some_and(|&lf| frame_number < lf + REBALANCE_COOLDOWN_FRAMES)
+            {
+                continue;
+            }
             // SIZE gate: never merge into an over-large shard.
             let combined_size = e0.size.saturating_add(e1.size);
             if combined_size > MERGE_MAX_SIZE_BYTES {
@@ -1327,14 +1364,42 @@ impl CoverageMonitor {
                     combined_size,
                     "merge skipped — resulting shard would exceed the 16GiB gate"
                 );
+                last.insert(parent, frame_number);
                 continue;
             }
-            // Per-shard cooldown.
-            if last
-                .get(&parent)
-                .map_or(false, |&lf| frame_number < lf + REBALANCE_COOLDOWN_FRAMES)
-            {
-                continue;
+            // LEAF gate: the merged shard's seal must fit a GLOBAL frame.
+            let leaves = match &leaf_counter {
+                Some(count) => count(&parent, [*e0, *e1], frame_number),
+                None => Err(quil_types::error::QuilError::ExecutionUnavailable(
+                    "no storage leaf counter installed".into(),
+                )),
+            };
+            match leaves {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    tracing::info!(
+                        parent = hex::encode(&parent),
+                        combined_size,
+                        max_leaves = MERGE_MAX_LEAVES,
+                        frame = frame_number,
+                        "merge skipped — resulting shard would have too many storage leaves"
+                    );
+                    last.insert(parent, frame_number);
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        parent = hex::encode(&parent),
+                        combined_size,
+                        frame = frame_number,
+                        %error,
+                        "merge not proposed: this node could not count the resulting shard's \
+                         storage leaves; if it repeats, check this node's store for read errors \
+                         or an incomplete sync (another leader may still propose the merge)"
+                    );
+                    last.insert(parent, frame_number);
+                    continue;
+                }
             }
 
             self.event_distributor.publish(ControlEvent {
@@ -1612,7 +1677,7 @@ pub enum ShardAction {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn summary_with_active(filter: &[u8], active: u32) -> ProverShardSummary {
@@ -1918,7 +1983,9 @@ mod tests {
     /// a Receiver from a fresh channel (sender dropped immediately,
     /// so recv yields None) — coverage monitor only uses `publish`
     /// in `check`.
-    struct CapturingDistributor(std::sync::Mutex<Vec<quil_types::consensus::ControlEvent>>);
+    pub(crate) struct CapturingDistributor(
+        std::sync::Mutex<Vec<quil_types::consensus::ControlEvent>>,
+    );
     impl quil_types::consensus::EventDistributor for CapturingDistributor {
         fn subscribe(
             &self,
@@ -2532,8 +2599,10 @@ mod tests {
     /// Build a monitor with an empty registry + capturing distributor.
     /// `propose_merge_rebalance` takes its inventory as a parameter, so no
     /// inventory provider is needed.
-    fn build_merge_monitor() -> (CoverageMonitor, Arc<CapturingDistributor>) {
-        build_monitor_with_inventory(Arc::new(|_frame: u64| Vec::new()))
+    pub(crate) fn build_merge_monitor() -> (CoverageMonitor, Arc<CapturingDistributor>) {
+        let (monitor, dist) = build_monitor_with_inventory(Arc::new(|_frame: u64| Vec::new()));
+        monitor.set_merge_leaf_counter(Arc::new(|_, _, _| Ok(Some(1))));
+        (monitor, dist)
     }
 
     fn entry(filter: Vec<u8>, size: u64, active: u64) -> ShardCoverageEntry {
@@ -2551,7 +2620,7 @@ mod tests {
         c
     }
 
-    fn merge_events(dist: &Arc<CapturingDistributor>) -> Vec<(Vec<Vec<u8>>, Vec<u8>)> {
+    pub(crate) fn merge_events(dist: &Arc<CapturingDistributor>) -> Vec<(Vec<Vec<u8>>, Vec<u8>)> {
         dist.0
             .lock()
             .unwrap()
@@ -2725,6 +2794,58 @@ mod tests {
             1,
             "exactly-16GiB merge is allowed"
         );
+    }
+
+    /// A merge whose storage leaves nobody counted is not proposed: an
+    /// unknown count is not a small one.
+    #[test]
+    fn merge_skipped_when_its_leaves_are_not_counted() {
+        let parent = vec![0xB2u8; 32];
+        let inv = vec![
+            entry(child(&parent, 0x00), 1 << 20, 1),
+            entry(child(&parent, 0x80), 1 << 20, 1),
+        ];
+        let (monitor, dist) = build_monitor_with_inventory(Arc::new(|_frame: u64| Vec::new()));
+        monitor.propose_merge_rebalance(100, &inv);
+        assert!(
+            merge_events(&dist).is_empty(),
+            "a merge with uncounted leaves was proposed"
+        );
+    }
+
+    /// The leaves are counted only for a pair the trigger and the other gates
+    /// let through, and a refusal by either gate is judged once a cooldown.
+    #[test]
+    fn merge_leaves_are_counted_last_and_a_refusal_starts_the_cooldown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let parent = vec![0xB3u8; 32];
+        let pair = |size, active| {
+            [
+                entry(child(&parent, 0x00), size, 1),
+                entry(child(&parent, 0x80), size, active),
+            ]
+        };
+        let (monitor, dist) = build_merge_monitor();
+        let counted = Arc::new(AtomicUsize::new(0));
+        let count = counted.clone();
+        monitor.set_merge_leaf_counter(Arc::new(move |_, _, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }));
+        monitor.propose_merge_rebalance(100, &pair(1 << 20, 6));
+        monitor.propose_merge_rebalance(101, &pair(MERGE_MAX_SIZE_BYTES, 1));
+        assert_eq!(counted.load(Ordering::Relaxed), 0, "counted too early");
+        // The size gate's refusal at 101 holds the pair back.
+        let small = pair(1 << 20, 1);
+        monitor.propose_merge_rebalance(100 + REBALANCE_COOLDOWN_FRAMES, &small);
+        assert_eq!(counted.load(Ordering::Relaxed), 0, "no size cooldown");
+        for frame in 131..131 + REBALANCE_COOLDOWN_FRAMES {
+            monitor.propose_merge_rebalance(frame, &small);
+        }
+        assert_eq!(counted.load(Ordering::Relaxed), 1, "no leaf cooldown");
+        monitor.propose_merge_rebalance(131 + REBALANCE_COOLDOWN_FRAMES, &small);
+        assert_eq!(counted.load(Ordering::Relaxed), 2, "judged again after it");
+        assert!(merge_events(&dist).is_empty());
     }
 
     #[test]
