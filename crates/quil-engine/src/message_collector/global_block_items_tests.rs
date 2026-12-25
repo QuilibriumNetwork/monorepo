@@ -108,6 +108,63 @@ fn a_global_collector_refuses_bundles_no_block_carries() {
     );
 }
 
+/// An archive's collector, which verifies shard frames and checks the
+/// signatures of precommit copies, and two bundles no block carries: one of
+/// 2^20 empty requests, and one of a storage epoch proof before as many.
+fn collector_and_unproposable() -> (MessageCollector, [Vec<u8>; 2]) {
+    let mc = archive();
+    mc.set_shard_frame_verifier(std::sync::Arc::new(|_: &[u8]| ShardFrameVerdict::Valid));
+    mc.set_precommit_signed(|_| true);
+    let empties = 1 << 20;
+    let mut proof = CanonicalMessageBundle::from_canonical_bytes(&settlement(1, 650_000))
+        .unwrap()
+        .requests;
+    proof.resize(proof.len() + empties, None);
+    (mc, [bundle(0, empties), bundled(proof, 0)])
+}
+
+/// Whether to admit a message off the runtime is decided without decoding a
+/// bundle no block carries: decoded, each empty request, four bytes of the
+/// message, takes a whole request slot.
+#[test]
+fn a_look_at_a_bundle_no_block_carries_decodes_nothing() {
+    let (mc, unproposable) = collector_and_unproposable();
+    for data in &unproposable {
+        let (verifies, held) =
+            crate::test_alloc::peak_by(|| mc.requires_verification_by(data, b"peer"));
+        assert!(
+            held < isize::try_from(data.len()).unwrap(),
+            "LOOK-DECODED: a look at a bundle of {} bytes held {held} bytes",
+            data.len()
+        );
+        assert!(!verifies, "its refusal verifies nothing");
+    }
+    assert!(
+        mc.requires_verification_by(&bundled(vec![header(1, 0)], 0), b"peer"),
+        "LOOK-SKIPPED: a shard frame a block carries is verified on the runtime"
+    );
+}
+
+/// The GLOBAL collector refuses such a bundle without decoding it.
+#[test]
+fn a_bundle_no_block_carries_is_refused_undecoded() {
+    let (mc, unproposable) = collector_and_unproposable();
+    for data in unproposable {
+        let bytes = data.len();
+        let (outcome, held) = crate::test_alloc::peak_by(|| {
+            mc.add_message_outcome_by(1, data, Provenance::Other, b"peer")
+        });
+        assert!(
+            held < isize::try_from(bytes).unwrap(),
+            "ADMIT-DECODED: refusing a bundle of {bytes} bytes held {held} bytes"
+        );
+        assert_eq!(
+            outcome,
+            SubmitOutcome::Filtered(Refusal::UnproposableBundle)
+        );
+    }
+}
+
 /// The frame [`archive`]'s next proposal makes.
 fn next_frame() -> u64 {
     settlement_window(1478).0 + 1
