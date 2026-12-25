@@ -38,6 +38,7 @@ pub(crate) fn err_line(text: String) {
 /// [`line`] under `-v/--verbose` only: how a result was derived. A sink
 /// in scope gets it either way: the node manager shows each line as its
 /// action's progress, not beside the result.
+#[cfg(any(test, feature = "confidential-tokens"))]
 pub(crate) fn detail(text: String) {
     if crate::verbosity::on() || captured() {
         line(text);
@@ -46,6 +47,7 @@ pub(crate) fn detail(text: String) {
 
 /// [`err_line`] under `-v/--verbose` only: where a phase's time went. A
 /// sink in scope gets it either way, as with [`detail`].
+#[cfg(any(test, feature = "confidential-tokens"))]
 pub(crate) fn err_detail(text: String) {
     if crate::verbosity::on() || captured() {
         err_line(text);
@@ -63,6 +65,7 @@ pub(crate) const SLOW_PHASE: std::time::Duration = std::time::Duration::from_sec
 /// wraps (proofs, scans) are large futures, and holding one inline in this
 /// future and again in the caller's overflowed a 2 MiB test thread's stack
 /// in a debug build (`token mint`).
+#[cfg(any(test, feature = "confidential-tokens"))]
 pub(crate) fn slow_phase<F: std::future::Future>(
     label: &'static str,
     work: F,
@@ -70,6 +73,7 @@ pub(crate) fn slow_phase<F: std::future::Future>(
     slow_phase_after(label, SLOW_PHASE, crate::verbosity::on(), Box::pin(work))
 }
 
+#[cfg(any(test, feature = "confidential-tokens"))]
 async fn slow_phase_after<F: std::future::Future>(
     label: &str,
     after: std::time::Duration,
@@ -98,6 +102,7 @@ pub(crate) fn captured() -> bool {
 }
 
 /// Run `work` with its progress lines sent to `sink`.
+#[cfg(any(test, feature = "confidential-tokens"))]
 pub(crate) async fn capture<F: std::future::Future>(
     sink: UnboundedSender<String>,
     work: F,

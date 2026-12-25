@@ -164,10 +164,20 @@ jobs:
 
       # The client and the node also build without default features,
       # which compiles out code behind `native-proof`; an import from
-      # that code breaks only this build. Warnings stay allowed here:
-      # code used only by the default build goes unused.
+      # that code breaks only this build. Warnings fail it too: gate code
+      # that only the default build uses with its callers' feature. The
+      # flags match the step above, so both share its dependencies.
       - name: cargo check -p quil-client -p quil-node --no-default-features
+        env:
+          RUSTFLAGS: -D warnings
         run: cargo check -p quil-client -p quil-node --locked --no-default-features
+
+      # The workspace check enables every member's features at once, which
+      # hides a crate that needs one it does not enable itself.
+      - name: cargo check -p quil-rpc
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check -p quil-rpc --locked
 
   # -----------------------------------------------------------------
   # clippy — lint the workspace. [workspace.lints.clippy] in Cargo.toml

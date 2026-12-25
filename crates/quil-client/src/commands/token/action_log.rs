@@ -13,8 +13,11 @@
 //! `--no-action-log` (node manager) or `noActionLog: true` in the qclient
 //! config turns it off.
 
-use std::io::{BufRead, Read, Write};
+use std::io::Read;
+#[cfg(any(test, feature = "native-proof"))]
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "native-proof"))]
 use std::time::Duration;
 
 /// The log's directory under the node config directory, and its file.
@@ -25,6 +28,7 @@ pub(crate) const FILE: &str = "actions.jsonl";
 pub(crate) const MAX_BYTES: u64 = 4 << 20;
 
 /// How long a record is kept.
+#[cfg(any(test, feature = "native-proof"))]
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// The action log of one node config directory.
@@ -32,6 +36,7 @@ pub(crate) const MAX_AGE: Duration = Duration::from_secs(365 * 24 * 3600);
 pub(crate) struct ActionLog {
     dir: PathBuf,
     max_bytes: u64,
+    #[cfg(any(test, feature = "native-proof"))]
     max_age: Duration,
 }
 
@@ -46,6 +51,7 @@ impl ActionLog {
         Self {
             dir: config_dir.join(DIR),
             max_bytes: MAX_BYTES,
+            #[cfg(any(test, feature = "native-proof"))]
             max_age: MAX_AGE,
         }
     }
@@ -84,6 +90,7 @@ impl ActionLog {
 
     /// Append one record of `kind` and `phase` with `fields` (an object),
     /// stamped with the time (`ts`, Unix seconds).
+    #[cfg(any(test, feature = "native-proof"))]
     pub(crate) fn append(
         &self,
         kind: &str,
@@ -108,6 +115,7 @@ impl ActionLog {
     /// Drop records older than the age bound, and the oldest beyond half
     /// the size bound when `adding` bytes would pass it, by an atomic
     /// rewrite.
+    #[cfg(any(test, feature = "native-proof"))]
     fn bound(&self, path: &Path, now: u64, adding: u64) -> anyhow::Result<()> {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return Ok(());
@@ -136,6 +144,7 @@ impl ActionLog {
 }
 
 /// A record's `ts`, or `None` for a line that is no record.
+#[cfg(any(test, feature = "native-proof"))]
 fn record_ts(line: &str) -> Option<u64> {
     serde_json::from_str::<serde_json::Value>(line)
         .ok()?
@@ -143,6 +152,7 @@ fn record_ts(line: &str) -> Option<u64> {
         .as_u64()
 }
 
+#[cfg(any(test, feature = "native-proof"))]
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -154,7 +164,7 @@ fn unix_now() -> u64 {
 #[cfg(unix)]
 mod private {
     use std::fs::{File, OpenOptions};
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
 
     /// The path as named under the config directory: no private path
@@ -180,7 +190,9 @@ mod private {
 
     /// Create `dir` 0700 unless it exists; refuse one that is a link or
     /// open to others.
+    #[cfg(any(test, feature = "native-proof"))]
     pub(super) fn ensure_dir(dir: &Path) -> anyhow::Result<()> {
+        use std::os::unix::fs::DirBuilderExt as _;
         let meta = match std::fs::symlink_metadata(dir) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -238,6 +250,7 @@ mod private {
 
     /// Open for appending, created 0600 if missing, through no link: one
     /// swapped in after the check fails the open and creates nothing.
+    #[cfg(any(test, feature = "native-proof"))]
     pub(super) fn open_append(path: &Path) -> anyhow::Result<File> {
         check(path)?;
         let file = quil_config::open_private_create(path, quil_config::PrivateCreate::Append)
@@ -265,6 +278,7 @@ mod private {
 
     /// Replace `path` with `body` through [`quil_config::atomic_write`]:
     /// a new 0600 file renamed over it, with its owner kept.
+    #[cfg(any(test, feature = "native-proof"))]
     pub(super) fn replace(path: &Path, body: &[u8]) -> anyhow::Result<()> {
         Ok(quil_config::atomic_write(path, body, 0o600)?)
     }
@@ -278,6 +292,7 @@ mod private {
 
     const REFUSED: &str = "this platform has no owner-only file modes";
 
+    #[cfg(any(test, feature = "native-proof"))]
     pub(super) fn ensure_dir(_dir: &Path) -> anyhow::Result<()> {
         anyhow::bail!(REFUSED)
     }
@@ -289,6 +304,7 @@ mod private {
         Ok(false)
     }
 
+    #[cfg(any(test, feature = "native-proof"))]
     pub(super) fn open_append(_path: &Path) -> anyhow::Result<File> {
         anyhow::bail!(REFUSED)
     }
@@ -297,6 +313,7 @@ mod private {
         anyhow::bail!(REFUSED)
     }
 
+    #[cfg(any(test, feature = "native-proof"))]
     pub(super) fn replace(_path: &Path, _body: &[u8]) -> anyhow::Result<()> {
         anyhow::bail!(REFUSED)
     }

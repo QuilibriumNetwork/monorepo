@@ -61,6 +61,13 @@ pub struct Preview {
 }
 
 /// What a running shield reports. Batches count from 1.
+#[cfg_attr(
+    not(feature = "native-proof"),
+    allow(
+        dead_code,
+        reason = "only native-proof runs report these; the panel handles them in every build"
+    )
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
     Proving {
