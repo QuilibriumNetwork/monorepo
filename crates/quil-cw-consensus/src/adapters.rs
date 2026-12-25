@@ -1585,6 +1585,14 @@ pub trait GlobalProposer: Send + Sync + 'static {
         None
     }
 
+    /// After `propose` declined and [`Self::propose_retry`] asks again:
+    /// whether the turn lacks the selected parent itself. A session's
+    /// proposer asks the one it wraps, to hold the turn for the parent once
+    /// and not once in each of the two.
+    fn lacks_parent(&self) -> bool {
+        false
+    }
+
     /// How long this node paces itself before it produces the proposal for
     /// `context`. The adapter waits it out before each call of
     /// [`Self::propose_with_context`], so nothing the proposal holds (an

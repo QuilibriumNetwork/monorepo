@@ -605,7 +605,23 @@ impl AppParentExecutor {
     /// True when the selected parent is the materialized tip: use the
     /// canonical leader and checks.
     pub(crate) fn is_canonical_parent(&self, parent: Digest) -> Result<bool> {
-        Ok(self.tip()?.digest == parent.0)
+        Ok(self.materialized_height(parent)?.is_some())
+    }
+
+    /// The height of the selected parent when it is the materialized tip,
+    /// whether or not this member ever verified it as a proposal: the cursor
+    /// this shard's state was committed at, never a number a peer claimed
+    /// ([`Self::read_tip`] checks the frame stored there against it).
+    pub(crate) fn materialized_height(&self, parent: Digest) -> Result<Option<u64>> {
+        let tip = self.tip()?;
+        Ok((tip.digest == parent.0).then_some(tip.cursor))
+    }
+
+    /// Whether any body is held under `parent`'s digest, checked or not.
+    pub(crate) fn holds_body(&self, parent: Digest) -> bool {
+        self.blocks
+            .get()
+            .is_some_and(|blocks| blocks.get(&parent).is_some())
     }
 
     /// Whether a leader can build on `parent`, certified at `view` and also

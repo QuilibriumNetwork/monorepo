@@ -11019,7 +11019,7 @@ impl AppConsensusEngine {
                     materialized = self.last_materialized_frame, scope = "this node's worker",
                     action = "no action needed: consensus skips a refused proposal's view and the \
                               next leader proposes; 'not at the parent frame', 'block not \
-                              delivered' and 'parent block unknown' end once this worker catches up",
+                              delivered' and 'parent body not held' end once this worker catches up",
                     "this worker refused some proposals or skipped leader turns on its shard; \
                      consensus moved on without them");
             }
