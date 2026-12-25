@@ -404,3 +404,201 @@ async fn a_shard_keeps_finalizing_while_its_committee_verifies_a_long_bundle() {
     );
     set_batch_shield_frame_for_thread(None);
 }
+
+/// Move the start of `data`'s hold on `rig`'s shard to `secs` seconds ago.
+fn held_for(rig: &Rig, data: &[u8], secs: u64) {
+    LONG_HOLDS
+        .lock()
+        .unwrap()
+        .held
+        .get_mut(&(rig.leader.filter.clone(), key(data)))
+        .expect("setup: the bundle is held")
+        .arrived = Instant::now()
+        .checked_sub(Duration::from_secs(secs))
+        .unwrap();
+}
+
+/// The arrival clock may drop the stamp of a bundle still held: its hold
+/// keeps its own start, so it ends when it would have. A verified bundle
+/// nothing says the arrival of is carried at once.
+#[tokio::test]
+async fn a_held_long_bundle_keeps_its_age_when_its_arrival_stamp_is_dropped() {
+    set_batch_shield_frame_for_thread(Some(0));
+    let mut rig = rig(half(false), Proofs::Accepting);
+    committee(&rig, 19);
+    let data = long_shield(&mut rig, b"PRUNED");
+    verify(&rig, &data);
+    aged(&rig, &data, 12);
+    assert!(carried_at(&rig, 1).is_empty(), "setup: held");
+    held_for(&rig, &data, HOLD - 5);
+    rig.leader.routing_seen.lock().unwrap().clear();
+    assert!(
+        carried_at(&rig, 2).is_empty(),
+        "carried before its hold ended"
+    );
+    held_for(&rig, &data, HOLD + 1);
+    rig.leader.routing_seen.lock().unwrap().clear();
+    assert_eq!(
+        carried_at(&rig, 3),
+        vec![key(&data)],
+        "HOLD RESTARTED: a verified long bundle is held past its age once its stamp is dropped"
+    );
+    let unknown = long_shield(&mut rig, b"UNKNOWN");
+    verify(&rig, &unknown);
+    rig.leader.routing_seen.lock().unwrap().clear();
+    assert!(
+        carried_at(&rig, 4).contains(&key(&unknown)),
+        "a verified long bundle of unknown arrival is held"
+    );
+    set_batch_shield_frame_for_thread(None);
+}
+
+/// A bundle whose verification took this node 400 s takes its committee
+/// longer than most: it is carried from 1.25 times that, within the bound.
+#[tokio::test]
+async fn a_long_bundle_slow_to_verify_here_is_held_longer() {
+    set_batch_shield_frame_for_thread(Some(0));
+    let mut rig = rig(half(false), Proofs::Accepting);
+    committee(&rig, 19);
+    let data = long_shield(&mut rig, b"SLOW");
+    verify(&rig, &data);
+    crate::admission_verify::global().note_check_took(key(&data), Duration::from_secs(400));
+    for (rank, age) in [(1, HOLD + 1), (2, 495)] {
+        aged(&rig, &data, age);
+        assert!(
+            carried_at(&rig, rank).is_empty(),
+            "EARLY CARRY: carried at {age} s of age, verified here in 400 s"
+        );
+    }
+    aged(&rig, &data, BOUND);
+    assert_eq!(carried_at(&rig, 3), vec![key(&data)], "held past the bound");
+    set_batch_shield_frame_for_thread(None);
+}
+
+/// The one line logged since the last call that holds every one of `texts`.
+fn line(lines: &Mutex<Vec<u8>>, texts: &[&str]) -> String {
+    let lines = String::from_utf8(std::mem::take(&mut *lines.lock().unwrap())).unwrap();
+    let found: Vec<&str> = lines
+        .lines()
+        .filter(|line| texts.iter().all(|text| line.contains(text)))
+        .collect();
+    assert_eq!(found.len(), 1, "NO LINE: one with {texts:?} in {lines}");
+    found[0].to_string()
+}
+
+/// A leader reports each long bundle it carries, with its age and what it
+/// knew of the proofs.
+#[tokio::test]
+async fn a_carried_long_bundle_is_reported_with_its_age_and_verdict() {
+    const CARRIED: &str = "confidential bundle carried";
+    set_batch_shield_frame_for_thread(Some(0));
+    let lines = super::tests::capture_lines(tracing::Level::INFO);
+    let named = |data: &[u8]| format!("bundle={}", hex::encode(&key(data)[..4]));
+    let reports = |of: &str, age: u64, verdict: &str| {
+        assert!(of.contains(&format!("verdict=\"{verdict}\"")), "{of}");
+        let secs = |secs: u64| of.contains(&format!("age_secs={secs} "));
+        assert!((age..age + 10).any(secs), "{of}");
+    };
+    let mut verified = rig(half(false), Proofs::Accepting);
+    committee(&verified, 19);
+    for (rank, tail, age, verdict) in [
+        (1, &b"ENDED"[..], BOUND + 20, "hold_ended"),
+        (2, b"CACHED", HOLD + 20, "cached"),
+    ] {
+        let data = long_shield(&mut verified, tail);
+        verify(&verified, &data);
+        aged(&verified, &data, age);
+        lines.lock().unwrap().clear();
+        assert!(carried_at(&verified, rank).contains(&key(&data)));
+        reports(&line(&lines, &[CARRIED, &named(&data)]), age, verdict);
+    }
+    let mut unverified = rig(half(true), Proofs::Unconfigured);
+    committee(&unverified, 19);
+    let data = long_transfer(9);
+    submit(&mut unverified, &data);
+    aged(&unverified, &data, BOUND + 20);
+    lines.lock().unwrap().clear();
+    assert_eq!(carried_at(&unverified, 1), vec![key(&data)]);
+    reports(&line(&lines, &[CARRIED]), BOUND + 20, "no_worker");
+    // No proposal carries one it could have verified and did not; the line
+    // would say so.
+    let (choices, _) = LongHolds::default().turn(
+        &[1],
+        &[LongBundle {
+            digest: [7; 32],
+            arrived: Some(Instant::now()),
+            turn: Duration::ZERO,
+            standing: LongStanding::Unverified,
+            took: None,
+        }],
+        COMMITTEE_HOLD,
+        Instant::now(),
+    );
+    note_long_carried(&[1], 5, &[7; 32], None, choices[0].verdict);
+    let of = line(&lines, &[CARRIED, "verdict=\"not_queued\""]);
+    assert!(!of.contains("age_secs"), "an unknown age is left out: {of}");
+    set_batch_shield_frame_for_thread(None);
+}
+
+/// A frame waiting for its proof verification is reported with its prover
+/// and how long after the bundle arrived here that prover carried it.
+#[tokio::test]
+async fn a_waiting_frame_is_reported_with_its_prover_and_the_age_it_carried_at() {
+    const NUMBER: u64 = 9;
+    set_batch_shield_frame_for_thread(Some(0));
+    let lines = super::tests::capture_lines(tracing::Level::INFO);
+    let mut rig = rig(half(false), Proofs::Absent);
+    let data = long_shield(&mut rig, b"WAITS");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let requests = vec![
+        crate::consensus_wire::decode_app_message_bundle(&canonical_app_message(&data)).unwrap(),
+    ];
+    let header = quil_types::proto::global::FrameHeader {
+        address: rig.engine.filter.clone(),
+        frame_number: NUMBER,
+        rank: NUMBER,
+        timestamp: now_ms + 70_500,
+        output: vec![9; 516],
+        prover: vec![0xab; 32],
+        ..Default::default()
+    };
+    let selector = quil_crypto::poseidon::hash_bytes_to_32(&header.output).unwrap();
+    let frame = quil_types::proto::global::AppShardFrame {
+        header: Some(header),
+        requests: requests.clone(),
+        ..Default::default()
+    };
+    let clock = rig.engine.clock_store.clone();
+    let txn = clock.new_transaction(false).unwrap();
+    clock
+        .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+    let txn = clock.new_transaction(false).unwrap();
+    clock
+        .commit_shard_clock_frame(&rig.engine.filter, NUMBER, &selector, txn.as_ref(), false)
+        .unwrap();
+    txn.commit().unwrap();
+    let exec = rig.engine.execution_engine.clone().unwrap();
+    lines.lock().unwrap().clear();
+    assert!(
+        rig.engine
+            .defer_for_proof_verification(&exec, &requests, NUMBER, Some(1))
+            .is_some(),
+        "setup: the frame waits for its proof"
+    );
+    let of = line(
+        &lines,
+        &["materialization waits for its proof verification"],
+    );
+    assert!(
+        of.contains("prover=\"abababababababab\""),
+        "NO PROVER: {of}"
+    );
+    let age = |secs: u64| of.contains(&format!("prover_age_secs={secs} "));
+    assert!((69..90).any(age), "NO PROVER AGE: {of}");
+    set_batch_shield_frame_for_thread(None);
+}

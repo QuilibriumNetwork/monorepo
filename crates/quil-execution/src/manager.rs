@@ -359,6 +359,20 @@ pub enum ConfidentialStanding {
     NoVerifier,
 }
 
+/// Where the long confidential operations of an app-shard bundle stand on
+/// this node ([`ExecutionEngineManager::long_standing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LongStanding {
+    /// It has none, or one the current state refuses before its proof.
+    None,
+    /// This node has no proof worker: it gets no verdict on them.
+    NoWorker,
+    /// Each has its verdict here.
+    Cached,
+    /// One still needs its proof verified here.
+    Unverified,
+}
+
 /// One confidential operation as its verification estimate sees it: its
 /// bytes, and the least time its verification takes by its structure (a
 /// shield's sources), which no measurement lowers.
@@ -941,6 +955,64 @@ impl ExecutionEngineManager {
         {
             let _ = (frame, bundles);
             ConfidentialStanding::Clear
+        }
+    }
+
+    /// Where the long confidential operations of a canonical bundle for the
+    /// token application at `address` stand on this node. Long: of at least
+    /// `BACKGROUND_VERIFY_BYTES`, or taking more than the verification budget
+    /// by its structure (a batch shield). Read from the bytes and the type
+    /// alone, so every node calls the same bundles long, one without a proof
+    /// worker or a measurement of their size class too.
+    pub fn long_standing(&self, address: &[u8], bundle_bytes: &[u8]) -> LongStanding {
+        #[cfg(feature = "native-proof")]
+        {
+            use crate::token_intrinsic::dispatch;
+            let Some(application) = address.get(..32) else {
+                return LongStanding::None;
+            };
+            if !self
+                .select_engine(application)
+                .is_ok_and(|name| name == "token")
+            {
+                return LongStanding::None;
+            }
+            let pair = [(application.to_vec(), bundle_bytes.to_vec())];
+            let budget_secs = dispatch::verification_budget_secs();
+            let is_long = |bytes: usize, floor_secs: f64| {
+                bytes >= dispatch::BACKGROUND_VERIFY_BYTES || floor_secs > budget_secs
+            };
+            let long: Vec<_> = TokenExecutionEngine::confidential_operations(&pair)
+                .into_iter()
+                .filter(|(_, bytes, tp)| {
+                    is_long(bytes.len(), dispatch::verify_floor_secs(bytes, *tp))
+                })
+                .collect();
+            if long.is_empty() {
+                return LongStanding::None;
+            }
+            let Some((policy, _)) = self.bundle_operations(application, bundle_bytes) else {
+                return LongStanding::NoWorker;
+            };
+            let unverified = self.unverified_confidential_operations(&pair);
+            if unverified
+                .iter()
+                .any(|operation| is_long(operation.bytes, operation.floor_secs))
+            {
+                LongStanding::Unverified
+            } else if long
+                .iter()
+                .all(|(address, bytes, tp)| policy.verdict_cached(address, bytes, *tp))
+            {
+                LongStanding::Cached
+            } else {
+                LongStanding::None
+            }
+        }
+        #[cfg(not(feature = "native-proof"))]
+        {
+            let _ = (address, bundle_bytes);
+            LongStanding::None
         }
     }
 

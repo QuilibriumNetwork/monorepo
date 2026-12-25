@@ -255,6 +255,9 @@ struct State {
     /// Digest → verifications of it that failed in the worker, oldest first.
     failures: HashMap<[u8; 32], u8>,
     failure_order: VecDeque<[u8; 32]>,
+    /// Digest → how long its verifications here took, oldest first.
+    took: HashMap<[u8; 32], Duration>,
+    took_order: VecDeque<[u8; 32]>,
     /// Shard filter → the latest frame it materialized: warm-ups of it and
     /// earlier frames are no longer needed.
     ended: HashMap<Vec<u8>, u64>,
@@ -287,6 +290,20 @@ impl State {
         let count = self.failures.entry(digest).or_insert(0);
         *count = count.saturating_add(1);
         *count
+    }
+
+    /// Add `elapsed` to what verifying `digest` took here, remembering the
+    /// newest `capacity` submissions.
+    fn note_took(&mut self, digest: [u8; 32], elapsed: Duration, capacity: usize) {
+        if !self.took.contains_key(&digest) {
+            while self.took_order.len() >= capacity.max(1) {
+                if let Some(oldest) = self.took_order.pop_front() {
+                    self.took.remove(&oldest);
+                }
+            }
+            self.took_order.push_back(digest);
+        }
+        *self.took.entry(digest).or_default() += elapsed;
     }
 
     fn forget_failures(&mut self, digest: &[u8; 32]) {
@@ -722,6 +739,24 @@ impl AdmissionQueue {
             .unwrap_or_else(|p| p.into_inner())
             .failed(digest)
             >= MAX_FAILURES
+    }
+
+    /// How long this queue took to verify `digest`'s proofs, its wait for a
+    /// thread not counted; `None` when it verified none of them (or forgot).
+    pub fn check_took(&self, digest: &[u8; 32]) -> Option<Duration> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .took
+            .get(digest)
+            .copied()
+    }
+
+    /// Note that verifying `digest` took `elapsed` here.
+    #[cfg(test)]
+    pub(crate) fn note_check_took(&self, digest: [u8; 32], elapsed: Duration) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.note_took(digest, elapsed, self.failure_entries);
     }
 
     /// Queue a submission's verification of `operations` confidential
@@ -1244,6 +1279,7 @@ impl AdmissionQueue {
         // A panicking verification counts as one failed in the worker, so
         // the thread keeps verifying the queue frames wait on.
         let previous = FOR_FRAME.with(|cell| cell.replace(for_frame));
+        let started = Instant::now();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (item.job)()));
         FOR_FRAME.with(|cell| cell.set(previous));
         let counts = outcome.unwrap_or_else(|_| {
@@ -1263,6 +1299,12 @@ impl AdmissionQueue {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.window.counts.add(counts);
+        // An attempt that found no worker slot, or its verdict cached, says
+        // nothing of how long the proofs take.
+        if counts.verified > 0 {
+            let elapsed = now.saturating_duration_since(started);
+            state.note_took(item.digest, elapsed, self.failure_entries);
+        }
         let wanted = state.wanted.contains(&item.digest);
         // A warm-up or seat prewarm no frame waits on goes back only while
         // worth verifying, and within its lane's bound; an ancestor's proof
