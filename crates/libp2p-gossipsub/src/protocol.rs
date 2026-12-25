@@ -447,9 +447,9 @@ pub struct GossipsubCodec {
     /// QUILIBRIUM: entries whose signatures verified (see [`VerifiedSignatures`]).
     verified_signatures: Arc<VerifiedSignatures>,
     /// QUILIBRIUM: the stream's buffer of bytes received and not yet decoded.
-    read_buffer: HeldBuffer,
+    pub(crate) read_buffer: HeldBuffer,
     /// QUILIBRIUM: the stream's buffer of bytes encoded and not yet sent.
-    write_buffer: HeldBuffer,
+    pub(crate) write_buffer: HeldBuffer,
     /// QUILIBRIUM: bytes to send when the last message was encoded.
     encoded: usize,
 }

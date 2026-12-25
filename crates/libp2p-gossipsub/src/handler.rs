@@ -99,15 +99,17 @@ pub enum Handler {
 }
 
 /// Protocol Handler that manages a single long-lived substream with a peer.
-pub struct EnabledHandler {
+// QUILIBRIUM: generic over the substream, as only a swarm can make a `Stream` and the tests poll
+// the handler over an in-memory pipe.
+pub struct EnabledHandler<S = Stream> {
     /// Upgrade configuration for the gossipsub protocol.
     listen_protocol: ProtocolConfig,
 
     /// The single long-lived outbound substream.
-    outbound_substream: Option<OutboundSubstreamState>,
+    outbound_substream: Option<OutboundSubstreamState<S>>,
 
     /// The single long-lived inbound substream.
-    inbound_substream: Option<InboundSubstreamState>,
+    inbound_substream: Option<InboundSubstreamState<S>>,
 
     /// Queue of values that we want to send to the remote
     send_queue: Receiver,
@@ -150,23 +152,23 @@ pub enum DisabledHandler {
 }
 
 /// State of the inbound substream, opened either by us or by the remote.
-enum InboundSubstreamState {
+enum InboundSubstreamState<S> {
     /// Waiting for a message from the remote. The idle state for an inbound substream.
-    WaitingInput(Framed<Stream, GossipsubCodec>),
+    WaitingInput(Framed<S, GossipsubCodec>),
     /// The substream is being closed.
-    Closing(Framed<Stream, GossipsubCodec>),
+    Closing(Framed<S, GossipsubCodec>),
     /// An error occurred during processing.
     Poisoned,
 }
 
 /// State of the outbound substream, opened either by us or by the remote.
-enum OutboundSubstreamState {
+enum OutboundSubstreamState<S> {
     /// Waiting for the user to send a message. The idle state for an outbound substream.
-    WaitingOutput(Framed<Stream, GossipsubCodec>),
+    WaitingOutput(Framed<S, GossipsubCodec>),
     /// Waiting to send a message to the remote.
-    PendingSend(Framed<Stream, GossipsubCodec>, proto::RPC),
+    PendingSend(Framed<S, GossipsubCodec>, proto::RPC),
     /// Waiting to flush the substream so that the data arrives to the remote.
-    PendingFlush(Framed<Stream, GossipsubCodec>),
+    PendingFlush(Framed<S, GossipsubCodec>),
     /// An error occurred during processing.
     Poisoned,
 }
@@ -224,7 +226,12 @@ impl EnabledHandler {
         );
         self.outbound_substream = Some(OutboundSubstreamState::WaitingOutput(substream));
     }
+}
 
+impl<S> EnabledHandler<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
@@ -578,5 +585,142 @@ impl ConnectionHandler for Handler {
             }
             Handler::Disabled(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use futures::task::noop_waker_ref;
+    use futures_timer::Delay;
+
+    use super::*;
+    use crate::{
+        rpc::Sender,
+        stream_buffer_tests::{codec, data, send, Pipe, TestStream},
+        stream_buffers::StreamBufferBytes,
+        topic::TopicHash,
+    };
+
+    const LARGE: usize = 2 * 1024 * 1024;
+    /// A stream that gave its large buffer up holds less than this.
+    const RELEASED: usize = 128 * 1024;
+
+    /// A handler without streams, and the sender of its queue.
+    fn handler() -> (EnabledHandler<Pipe>, Sender) {
+        let sender = Sender::new(10);
+        let handler = EnabledHandler {
+            listen_protocol: ProtocolConfig::default(),
+            outbound_substream: None,
+            inbound_substream: None,
+            send_queue: sender.new_receiver(),
+            // The first poll of a new handler asks for the outbound stream.
+            outbound_substream_establishing: true,
+            outbound_substream_attempts: 0,
+            inbound_substream_attempts: 0,
+            peer_kind: None,
+            peer_kind_sent: false,
+            last_io_activity: Instant::now(),
+            in_mesh: false,
+        };
+        (handler, sender)
+    }
+
+    /// The handler's end of `pipe`, and the count of the bytes its buffers hold.
+    fn counted_stream(pipe: Pipe) -> (TestStream, Arc<StreamBufferBytes>) {
+        let held = Arc::new(StreamBufferBytes::default());
+        let stream = Framed::new(pipe, codec().with_stream_buffers(held.clone()));
+        (stream, held)
+    }
+
+    fn poll_idle(handler: &mut EnabledHandler<Pipe>) {
+        let polled = handler.poll(&mut Context::from_waker(noop_waker_ref()));
+        assert!(polled.is_pending(), "the handler has an event");
+    }
+
+    /// Times of the last large message for which a stream is not quiet yet, and quiet.
+    fn active_and_quiet() -> (Instant, Instant) {
+        let now = Instant::now();
+        (now + Duration::from_secs(3600), now - QUIET)
+    }
+
+    #[test]
+    fn an_idle_poll_releases_the_quiet_outbound_buffer() {
+        let (mut handler, queue) = handler();
+        let (stream, held) = counted_stream(Pipe::new(usize::MAX));
+        handler.outbound_substream = Some(OutboundSubstreamState::WaitingOutput(stream));
+        let message = RawMessage {
+            source: None,
+            data: data(LARGE, 1),
+            sequence_number: None,
+            topic: TopicHash::from_raw("test"),
+            signature: None,
+            key: None,
+            validated: false,
+        };
+        let timeout = Delay::new(Duration::from_secs(3600));
+        assert!(queue
+            .send_message(RpcOut::Publish { message, timeout })
+            .is_ok());
+        poll_idle(&mut handler);
+
+        let mut poll_with_last_filled = |at| {
+            let Some(OutboundSubstreamState::WaitingOutput(stream)) =
+                handler.outbound_substream.as_mut()
+            else {
+                panic!("the outbound stream is not idle");
+            };
+            stream.codec_mut().write_buffer.set_last_filled(at);
+            poll_idle(&mut handler);
+            held.get()
+        };
+        let (active, quiet) = active_and_quiet();
+        let kept = poll_with_last_filled(active);
+        assert!(kept >= LARGE, "{kept} bytes held before the quiet period");
+        let kept = poll_with_last_filled(quiet);
+        assert!(
+            kept < RELEASED,
+            "the quiet outbound stream still holds {kept} bytes"
+        );
+    }
+
+    #[test]
+    fn an_idle_poll_releases_the_quiet_inbound_buffer() {
+        let (mut handler, _queue) = handler();
+        let pipe = Pipe::new(usize::MAX);
+        let (_remote, sent) = send(Framed::new(pipe.clone(), codec()), data(LARGE, 1));
+        assert!(sent);
+        let (stream, held) = counted_stream(pipe);
+        handler.inbound_substream = Some(InboundSubstreamState::WaitingInput(stream));
+        let polled = handler.poll(&mut Context::from_waker(noop_waker_ref()));
+        assert!(
+            matches!(
+                polled,
+                Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(
+                    HandlerEvent::Message { .. }
+                ))
+            ),
+            "the large message did not arrive"
+        );
+
+        let mut poll_with_last_filled = |at| {
+            let Some(InboundSubstreamState::WaitingInput(stream)) =
+                handler.inbound_substream.as_mut()
+            else {
+                panic!("the inbound stream is not idle");
+            };
+            stream.codec_mut().read_buffer.set_last_filled(at);
+            poll_idle(&mut handler);
+            held.get()
+        };
+        let (active, quiet) = active_and_quiet();
+        let kept = poll_with_last_filled(active);
+        assert!(kept >= LARGE, "{kept} bytes held before the quiet period");
+        let kept = poll_with_last_filled(quiet);
+        assert!(
+            kept < RELEASED,
+            "the quiet inbound stream still holds {kept} bytes"
+        );
     }
 }
