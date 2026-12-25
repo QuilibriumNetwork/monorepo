@@ -622,11 +622,7 @@ impl RocksClockStore {
     /// (one whose frame's body this store never received), never its
     /// request bundles.
     pub fn get_global_frame_header(&self, frame_number: u64) -> Result<global::GlobalFrameHeader> {
-        let cached = {
-            let cache = self.global_memory.read_cache();
-            cache.enabled.then(|| cache.get(frame_number)).flatten()
-        };
-        if let Some(header) = cached.and_then(|frame| frame.header.clone()) {
+        if let Some(header) = self.cached_global_header(frame_number) {
             return Ok(header);
         }
         let read = |key: Vec<u8>| {
@@ -1123,10 +1119,43 @@ impl RocksClockStore {
 
     /// Get the latest global frame.
     pub fn get_latest_global_frame(&self) -> Result<global::GlobalFrame> {
-        let frame_number = self
-            .get_latest_frame_number()
-            .ok_or_else(|| QuilError::NotFound("no global frames stored".into()))?;
-        self.get_global_frame(frame_number)
+        self.get_global_frame(self.latest_global_number()?)
+    }
+
+    /// The header of [`Self::get_latest_global_frame`], without reading the
+    /// frame's requests. A header kept apart, whose frame this store lacks,
+    /// is not the latest frame's.
+    pub fn get_latest_global_frame_header(&self) -> Result<global::GlobalFrameHeader> {
+        let frame_number = self.latest_global_number()?;
+        if let Some(header) = self.cached_global_header(frame_number) {
+            return Ok(header);
+        }
+        let header_bytes = self
+            .db
+            .get(encoding::clock_global_frame_key(frame_number))
+            .map_err(|e| QuilError::Store(e.to_string()))?
+            .ok_or_else(|| {
+                QuilError::NotFound(format!("global frame {} not found", frame_number))
+            })?;
+        global::GlobalFrameHeader::decode(header_bytes.as_slice())
+            .map_err(|e| QuilError::Serialization(e.to_string()))
+    }
+
+    /// The latest global frame's number. `NotFound` only while no frame is
+    /// stored: a failed read is its own error, so a caller that takes
+    /// `NotFound` for an empty clock never takes a failing one for it.
+    fn latest_global_number(&self) -> Result<u64> {
+        self.read_u64_index_checked(&encoding::clock_global_latest_index())?
+            .ok_or_else(|| QuilError::NotFound("no global frames stored".into()))
+    }
+
+    /// The header of the global frame `frame_number` if the cache holds it.
+    fn cached_global_header(&self, frame_number: u64) -> Option<global::GlobalFrameHeader> {
+        let cached = {
+            let cache = self.global_memory.read_cache();
+            cache.enabled.then(|| cache.get(frame_number)).flatten()
+        };
+        cached.and_then(|frame| frame.header.clone())
     }
 
     /// Get the earliest global frame.
@@ -2693,6 +2722,76 @@ mod tests {
         let earliest = store.get_earliest_global_frame().unwrap();
         assert_eq!(earliest.header.unwrap().frame_number, 5);
     }
+
+    /// The latest header read alone is the latest whole frame's, whether the
+    /// cache holds that frame or only the store does.
+    #[test]
+    fn the_latest_global_header_is_the_latest_frames() {
+        use store::ClockStore;
+        let written = test_db();
+        for n in [10, 20, 5] {
+            let mut frame = cached_frame(n);
+            frame.header.as_mut().unwrap().output = vec![n as u8; 516];
+            written.put_global_frame(&frame, None).unwrap();
+        }
+        let reopened = RocksClockStore::new(written.db.clone());
+        for (store, name) in [(&reopened, "store"), (&written, "cache")] {
+            let header = store.get_latest_global_clock_frame_header().unwrap();
+            assert_eq!(header.frame_number, 20, "NOT-THE-LATEST-HEADER: {name}");
+            let frame = store.get_latest_global_clock_frame().unwrap();
+            assert_eq!(Some(header), frame.header, "{name}");
+        }
+    }
+
+    /// The latest header read alone reads no request row: a row that does
+    /// not decode fails the whole frame's read only.
+    #[test]
+    fn the_latest_global_header_is_read_without_its_requests() {
+        use store::ClockStore;
+        let written = test_db();
+        written.put_global_frame(&cached_frame(7), None).unwrap();
+        set_request_row(&written, 7, 0, &[0xff]);
+        let reopened = RocksClockStore::new(written.db.clone());
+        assert!(
+            reopened.get_latest_global_clock_frame().is_err(),
+            "premise: the row does not decode"
+        );
+        let header = reopened.get_latest_global_clock_frame_header();
+        assert_eq!(
+            header.ok().map(|header| header.frame_number),
+            Some(7),
+            "READ-THE-REQUESTS: the header's own record is whole"
+        );
+    }
+
+    /// Where the store holds no latest frame, neither read finds one: with
+    /// nothing stored, or with that height's header kept apart alone.
+    #[test]
+    fn the_latest_global_header_is_not_found_where_the_frame_is_not() {
+        use store::ClockStore;
+        let s = test_db();
+        let missing = |s: &RocksClockStore, case: &str| {
+            let frame = s.get_latest_global_clock_frame().map(|frame| frame.header);
+            assert!(matches!(frame, Err(QuilError::NotFound(_))), "{case}");
+            let header = s.get_latest_global_clock_frame_header();
+            assert!(
+                matches!(header, Err(QuilError::NotFound(_))),
+                "HEADER-OF-NO-FRAME: {case}: {header:?}"
+            );
+        };
+        missing(&s, "nothing stored");
+        let apart = cached_frame(9).header.unwrap();
+        s.put_global_header_apart(&apart).unwrap();
+        s.db.put(encoding::clock_global_latest_index(), 9u64.to_be_bytes())
+            .unwrap();
+        assert_eq!(
+            s.get_global_clock_frame_header(9).unwrap(),
+            apart,
+            "premise: the header is kept apart"
+        );
+        missing(&s, "a header kept apart");
+    }
+
     /// Frame records used by the gap-scan tests: only the frame number
     /// matters, but `put_global_frame` needs a well-formed header.
     fn gap_test_frame(n: u64) -> global::GlobalFrame {
@@ -2916,6 +3015,9 @@ impl store::ClockStore for RocksClockStore {
     }
     fn get_latest_global_clock_frame(&self) -> Result<proto::global::GlobalFrame> {
         self.get_latest_global_frame()
+    }
+    fn get_latest_global_clock_frame_header(&self) -> Result<proto::global::GlobalFrameHeader> {
+        self.get_latest_global_frame_header()
     }
     fn get_earliest_global_clock_frame(&self) -> Result<proto::global::GlobalFrame> {
         self.get_earliest_global_frame()

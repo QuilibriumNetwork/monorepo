@@ -6,6 +6,7 @@ use crate::global_finalization::{
     FinalizationStep, FinalizedFrameAnnouncer, GlobalFinalizationLimits,
     GlobalFinalizationPipeline, SequencedIngest,
 };
+use quil_hypergraph::ApplicationState;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
@@ -2442,6 +2443,189 @@ fn a_vote_on_a_canonical_parent_waits_for_its_publication() {
     );
     rewarded.catch_up();
     assert_eq!(vote_on(&seam, context, &child), Ok(true));
+}
+
+impl RewardedParent {
+    /// The canonical clock names frame 1 as its latest, whose header does not
+    /// decode: every read of the head fails, not for want of a frame.
+    fn break_head(&self) -> impl FnOnce() + Send + 'static {
+        let db = self.rig.db.inner();
+        move || {
+            use quil_store::encoding;
+            db.put(encoding::clock_global_frame_key(1), [0xff]).unwrap();
+            db.put(encoding::clock_global_latest_index(), 1u64.to_be_bytes())
+                .unwrap();
+        }
+    }
+
+    /// How many rounds a check of a decision made on `captured` waited, and
+    /// what it found.
+    fn settle(&self, captured: &ApplicationState) -> (usize, Option<(u64, String)>) {
+        settle(&self.rig, captured, || {})
+    }
+}
+
+/// Check a decision made on `captured`, with `first` run in the first round
+/// it waits: the rounds it waited, and what it found.
+fn settle(
+    rig: &Rig,
+    captured: &ApplicationState,
+    first: impl FnOnce() + Send + 'static,
+) -> (usize, Option<(u64, String)>) {
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let mut first = Some(first);
+    rig.executor.while_settling({
+        let rounds = rounds.clone();
+        move || {
+            rounds.fetch_add(1, Ordering::SeqCst);
+            if let Some(first) = first.take() {
+                first();
+            }
+        }
+    });
+    let changed = rig.executor.application_changed(captured);
+    (rounds.load(Ordering::SeqCst), changed)
+}
+
+/// A canonical head that cannot be read may be a frame whose ingest has not
+/// started: a decision over the state before it is refused once the wait
+/// ends, not kept as if the clock held no frame.
+#[test]
+fn a_decision_is_refused_while_the_canonical_head_cannot_be_read() {
+    let rewarded = RewardedParent::new();
+    let captured = rewarded.rig.source.hypergraph.application_state().unwrap();
+    let stale_child = rewarded.child(false);
+    let context = rewarded.rig.context(&rewarded.parent);
+    let seam = rewarded.rig.seam(&rewarded.parent);
+    rewarded.prover.while_verifying(1, rewarded.break_head());
+    let vote = vote_on(&seam, context, &stale_child);
+    assert!(
+        vote.is_err(),
+        "STALE-UNREAD-HEAD: {vote:?} on the state before the unread head"
+    );
+    let (rounds, changed) = rewarded.settle(&captured);
+    let (_, why) = changed.expect("STALE-UNREAD-HEAD: the head is unread");
+    assert!(
+        rounds > 0 && why.contains("canonical GLOBAL head could not be read"),
+        "UNNAMED-UNREAD-HEAD: after {rounds} rounds: {why}"
+    );
+}
+
+/// A head read that failed once is made again while the check waits: once it
+/// succeeds, and that frame's ingest completed, the decision stands.
+#[test]
+fn a_decision_stands_once_a_failed_head_read_succeeds() {
+    let rewarded = RewardedParent::ingesting(8, |_| Ok(()));
+    let captured = rewarded.rig.source.hypergraph.application_state().unwrap();
+    rewarded.break_head()();
+    let (repair, ingest) = (rewarded.write_canonically(), rewarded.ingest.clone());
+    let parent = rewarded.parent.clone();
+    let (rounds, changed) = settle(&rewarded.rig, &captured, move || {
+        repair();
+        assert!(matches!(ingest(&parent), Ok(true)));
+    });
+    assert_eq!(
+        (rounds, changed),
+        (1, None),
+        "HEAD-READ-ONCE: the read succeeds after the first round"
+    );
+}
+
+/// A clock that holds no frame has no canonical frame to wait for.
+#[test]
+fn a_decision_stands_at_once_over_an_empty_clock() {
+    let rewarded = RewardedParent::new();
+    let captured = rewarded.rig.source.hypergraph.application_state().unwrap();
+    rewarded.rig.clock.delete_global_frame_range(0, 9).unwrap();
+    rewarded
+        .rig
+        .db
+        .inner()
+        .delete(quil_store::encoding::clock_global_latest_index())
+        .unwrap();
+    assert!(
+        matches!(
+            rewarded.rig.clock.get_latest_global_clock_frame(),
+            Err(quil_types::error::QuilError::NotFound(_))
+        ),
+        "premise: the clock is empty"
+    );
+    assert_eq!(
+        rewarded.settle(&captured),
+        (0, None),
+        "WAITED-ON-NO-FRAME: nothing is canonical"
+    );
+}
+
+/// A canonical frame's ingest that starts within the wait and changes nothing
+/// leaves the decision correct: the check waits for it although no ingest
+/// runs yet, rather than discard the decision.
+#[test]
+fn a_canonical_frame_whose_ingest_has_not_started_is_waited_for() {
+    let rewarded = RewardedParent::ingesting(8, |_| Ok(()));
+    let captured = rewarded.rig.source.hypergraph.application_state().unwrap();
+    rewarded.write_canonically()();
+    let (ingest, parent) = (rewarded.ingest.clone(), rewarded.parent.clone());
+    let (rounds, changed) = settle(&rewarded.rig, &captured, move || {
+        assert!(matches!(ingest(&parent), Ok(true)));
+    });
+    assert_eq!(
+        (rounds, changed),
+        (1, None),
+        "UNSTARTED-NOT-WAITED-FOR: its ingest completes in the first round"
+    );
+}
+
+/// Above a frame whose ingest failed none can start: that frame publishes
+/// first. The check refuses at once, whether the higher frame is canonical or
+/// noted as finalized.
+#[test]
+fn a_failed_ingest_below_a_higher_frame_is_not_waited_for() {
+    for canonical in [true, false] {
+        let signer = Arc::new(quil_crypto::FalconSigner::generate());
+        let rig = Rig::over(signer.clone(), Fixture::new(Some(signer.public_key())));
+        let frames = three_frames(&rig);
+        let ingest = sequenced(|_: &GlobalFrame| Ok(false));
+        let (pipeline, _) = pipeline(&rig, prover(&frames[0]), 8);
+        let _pipeline = pipeline.with_sequenced_ingest(ingest.clone());
+        let captured = rig.source.hypergraph.application_state().unwrap();
+        if canonical {
+            save(rig.clock.as_ref(), &frames[0]);
+            save(rig.clock.as_ref(), &frames[1]);
+        } else {
+            rig.executor.note_finalized(2);
+        }
+        assert!(matches!(ingest(&frames[0]), Ok(false)));
+        let (rounds, changed) = settle(&rig, &captured, || {});
+        assert_eq!(
+            rounds, 0,
+            "WAITED-BELOW-A-FAILED-INGEST: canonical: {canonical}"
+        );
+        let (finalized, why) = changed.expect("frame 1's ingest did not complete");
+        assert_eq!(finalized, 2, "canonical: {canonical}: {why}");
+    }
+}
+
+/// Finalization ingests again for a frame it holds: that retry needs no other
+/// frame to publish first, so the check waits for it.
+#[test]
+fn the_retry_of_a_finalized_frames_failed_ingest_is_waited_for() {
+    let rewarded = RewardedParent::ingesting(8, |_| Ok(()));
+    let captured = rewarded.rig.source.hypergraph.application_state().unwrap();
+    rewarded.app_frame.store(MISSING, Ordering::SeqCst);
+    rewarded.rig.executor.note_finalized(1);
+    assert!(matches!((rewarded.ingest)(&rewarded.parent), Ok(false)));
+    let (ingest, parent) = (rewarded.ingest.clone(), rewarded.parent.clone());
+    let app_frame = rewarded.app_frame.clone();
+    let (rounds, changed) = settle(&rewarded.rig, &captured, move || {
+        app_frame.store(HELD, Ordering::SeqCst);
+        assert!(matches!(ingest(&parent), Ok(true)));
+    });
+    assert_eq!(
+        (rounds, changed),
+        (1, None),
+        "RETRY-NOT-WAITED-FOR: it completes in the first round"
+    );
 }
 
 /// The mark of an ingest that did not complete ends once its frame publishes
