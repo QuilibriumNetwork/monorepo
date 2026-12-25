@@ -2162,11 +2162,21 @@ const SETTLEMENT_PROOF_BASE_BYTES: u64 = 64 << 20;
 
 /// Peak admission for the actual proof dimensions. Native persistent seals
 /// do not enter the legacy AIR; settlement frames still do. A proof of
-/// several settlements takes more than its AIR estimate, up to 1.37 times it
-/// at 12 and 24 seats: it reserves the larger of the measured model
-/// ([`SETTLEMENT_SEAT_PROVING_BYTES`] a seat) and one and a half times the
-/// estimate, for seats heavier than those measured. One seat's estimate is
-/// above what it takes, and stands.
+/// settlements alone takes more than its estimate, so it reserves one and a
+/// half times it. One seat's proof, on 4 CPUs, one run each:
+///
+/// | leaves x frames | peak RSS, GB | estimate, GB | ratio |
+/// |---|---|---|---|
+/// | 16 x 720 | 11.48 | 9.97 | 1.15 |
+/// | 16 x 480 | 5.89 | 5.02 | 1.17 |
+/// | 16 x 240 | 2.99 | 2.54 | 1.18 |
+/// | 7 x 720 | 4.26 | 3.00 | 1.42 |
+/// | 4 x 26 | 0.133 | 0.145 | 0.92 |
+///
+/// Several seats took up to 1.37 times theirs, at 12 and 24 seats: they
+/// reserve the measured model ([`SETTLEMENT_SEAT_PROVING_BYTES`] a seat)
+/// where that is larger. A proof with a part that seals was not measured,
+/// and reserves its estimate.
 pub(crate) fn proving_bytes<'a>(seats: impl IntoIterator<Item = &'a PreparedSeat>) -> Result<u64> {
     let seats: Vec<&PreparedSeat> = seats.into_iter().collect();
     let member = seats
@@ -2199,17 +2209,20 @@ pub(crate) fn proving_bytes<'a>(seats: impl IntoIterator<Item = &'a PreparedSeat
         16 << 20
     };
     let estimate = native.saturating_add(traces);
-    if seats.len() < 2
-        || !seats
-            .iter()
-            .all(|seat| seat.part.settles && !seat.part.seals)
+    if !seats
+        .iter()
+        .all(|seat| seat.part.settles && !seat.part.seals)
     {
         return Ok(estimate);
+    }
+    let margin = estimate.saturating_mul(3) / 2;
+    if seats.len() < 2 {
+        return Ok(margin);
     }
     let measured = SETTLEMENT_SEAT_PROVING_BYTES
         .saturating_mul(seats.len() as u64)
         .saturating_add(SETTLEMENT_PROOF_BASE_BYTES);
-    Ok(measured.max(estimate.saturating_mul(3) / 2))
+    Ok(measured.max(margin))
 }
 
 /// One proof over `seats` (one member's, distinct shards), as GLOBAL takes it.
@@ -3261,7 +3274,7 @@ fn proof_lane(seats: &[PreparedSeat], alone: bool, persistent: bool) -> Vec<u8> 
 }
 
 /// The memory proving `seats` reserves: on persistent storage's schedule
-/// its AIR estimate ([`proving_bytes`]); before it, four times the native
+/// what its AIR takes ([`proving_bytes`]); before it, four times the native
 /// parts' bytes plus [`PROVING_BYTES_PER_SEALED_LEAF`] per leaf sealed
 /// without a sector, at least one when the proof seals or settles any.
 fn proof_reservation(seats: &[PreparedSeat], persistent: bool) -> Result<u64> {
@@ -3733,7 +3746,7 @@ mod tests {
     /// of GLOBAL's 4 MiB a frame, and at a settlement window's opening
     /// archives refused them for 10 to 25 minutes (mainnet, 2026-11-09). A
     /// part that seals and settles still proves alone, and a settlement of
-    /// another epoch apart. The proof reserves its AIR's estimate.
+    /// another epoch apart. Each proof has a reservation.
     #[test]
     fn due_settlements_of_one_epoch_share_a_proof_once_persistent_storage_holds() {
         let mut joint = sealing_and_settling(15);
@@ -3857,7 +3870,9 @@ mod tests {
 
     /// A settlement proof stays within [`SETTLEMENT_PROOF_BYTES`] of proving
     /// memory: one that alone needs more proves alone, and the others share
-    /// a proof beside it.
+    /// a proof beside it. One seat's proof reserves what it was measured to
+    /// take at 7 leaves and 720 frames, 4.26 GB, where its estimate is 3.00
+    /// GB; the same seat with a part that seals reserves its estimate.
     #[test]
     fn a_settlement_proof_stays_within_its_proving_memory() {
         let mut heavy = settling(31, 1500, true);
@@ -3890,6 +3905,21 @@ mod tests {
             shards,
             vec![vec![32], vec![31], vec![33]],
             "settlement_over_memory: a settlement proof took more than its proving memory"
+        );
+        let mut one = settlement_of_size([0x3d; 32], 0, 720, 7);
+        let reserved = proving_bytes([&one]).expect("a reservation");
+        one.part.seals = true;
+        let estimate = proving_bytes([&one]).expect("an estimate");
+        eprintln!("ONE-SEAT reserved={reserved} estimate={estimate}");
+        assert!(
+            reserved >= 4_260_000_000,
+            "one_settlement_under_reserved: 7 leaves at 720 frames reserve {reserved} bytes, \
+             measured to take 4.26 GB"
+        );
+        assert_eq!(
+            reserved,
+            estimate.saturating_mul(3) / 2,
+            "one_settlement_margin: not one and a half times the estimate {estimate}"
         );
     }
 
@@ -5609,16 +5639,15 @@ mod tests {
 
     /// The `i`th of `member`'s settlements of mainnet's size, at epoch 1500.
     fn mainnet_settlement(member: [u8; 32], i: usize) -> PreparedSeat {
+        settlement_of_size(member, i, MAINNET_FRAMES, MAINNET_HELD)
+    }
+
+    /// The `i`th of `member`'s settlements at epoch 1500, of `held` leaves
+    /// of mainnet's size opened at `frames` frames.
+    fn settlement_of_size(member: [u8; 32], i: usize, frames: usize, held: usize) -> PreparedSeat {
         let mut filter = vec![0x11; 33];
         filter.extend_from_slice(&(i as u16).to_be_bytes());
-        provable_settlement(
-            member,
-            filter,
-            1500,
-            MAINNET_FRAMES,
-            MAINNET_HELD,
-            MAINNET_NODES,
-        )
+        provable_settlement(member, filter, 1500, frames, held, MAINNET_NODES)
     }
 
     /// A proof of a member's settlements reserves at least the memory it
@@ -5686,6 +5715,8 @@ mod tests {
     /// 692,872-byte message. Runs only with `QUIL_SETTLE_MEASURE` set to the
     /// seats to prove, or `max` for the first proof [`chunks`] makes of the
     /// largest mainnet member's 109 seats; prints one `SETTLE-MEASURE` line.
+    /// `QUIL_SETTLE_HELD` and `QUIL_SETTLE_FRAMES` give each seat other
+    /// leaves and frames. Fails when the peak passes the reservation.
     #[test]
     fn measure_settlements_proved_together_at_mainnet_size() {
         let Ok(want) = std::env::var("QUIL_SETTLE_MEASURE") else {
@@ -5693,7 +5724,12 @@ mod tests {
             return;
         };
         let member = [0x3e; 32];
-        let seat = |i: usize| mainnet_settlement(member, i);
+        let size = |name: &str, mainnet: usize| {
+            std::env::var(name).map_or(mainnet, |n| n.parse().expect("a count"))
+        };
+        let frames = size("QUIL_SETTLE_FRAMES", MAINNET_FRAMES);
+        let held = size("QUIL_SETTLE_HELD", MAINNET_HELD);
+        let seat = |i: usize| settlement_of_size(member, i, frames, held);
         let seats: Vec<PreparedSeat> = if want == "max" {
             quil_types::consensus::set_persistent_storage_epoch_for_thread(Some(1500));
             let first = chunks((0..109).map(seat).collect(), chunk_leaves(), chunk_bytes())
@@ -5727,7 +5763,7 @@ mod tests {
         claim.verify(&proof.proof).expect("the proof verifies");
         let verify_ms = started.elapsed().as_millis();
         println!(
-            "SETTLE-MEASURE k={k} frames={MAINNET_FRAMES} held={MAINNET_HELD} nodes={MAINNET_NODES} message_bytes={} \
+            "SETTLE-MEASURE k={k} frames={frames} held={held} nodes={MAINNET_NODES} message_bytes={} \
              stark_bytes={} part_bytes={part_bytes} worker_part_bytes={worker_bytes} \
              message_per_seat={} prove_ms={prove_ms} verify_ms={verify_ms} peak_rss_bytes={peak_rss} \
              base_rss_bytes={base_rss} rss_reset={reset} estimate_bytes={estimate} \
@@ -5741,6 +5777,11 @@ mod tests {
             quil_crypto::storage_proof::encoding_owned_with_labels_bytes(MAINNET_NODES),
             MAINNET_NODES * 32,
             std::thread::available_parallelism().map_or(0, usize::from),
+        );
+        assert!(
+            peak_rss > 0 && peak_rss <= estimate,
+            "settle_measure_over: {held} leaves at {frames} frames peaked at {peak_rss} bytes, \
+             {estimate} reserved"
         );
     }
 
