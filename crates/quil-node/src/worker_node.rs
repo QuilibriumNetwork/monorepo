@@ -612,9 +612,13 @@ pub(crate) async fn start(
                 match rx.recv().await {
                     // `msg.from` is the gossip sender's PeerId — needed to
                     // resolve the committee key for inbound app-shard CW.
-                    Some(msg) => {
-                        route_worker.route_message(&msg.data, &msg.bitmask, &msg.from, &msg.via)
-                    }
+                    Some(msg) => route_worker.route_message(
+                        &msg.data,
+                        &msg.bitmask,
+                        &msg.from,
+                        &msg.via,
+                        msg.received,
+                    ),
                     None => break,
                 }
             }

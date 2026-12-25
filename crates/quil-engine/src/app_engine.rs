@@ -258,10 +258,12 @@ pub enum AppEngineMessage {
     /// sender's committee Falcon public-key bytes (resolved by the master from
     /// the gossip sender); `data` = the CW message. Fed into the simplex engine
     /// via the `AppConsensusCwHandle` (channels 0/1/2 → `inbound[ch]`, 3 → block).
+    /// `received` = when this node read it off its connection, if known.
     CwIn {
         channel: u64,
         from: Vec<u8>,
         data: Vec<u8>,
+        received: Option<std::time::Instant>,
     },
     /// The master installed the CW subscription and observed a connected peer.
     /// Do not start simplex before this barrier: earlier messages failed with
@@ -9657,8 +9659,9 @@ impl AppConsensusEngine {
                                 self.handle_cw_sealed(&seal, cert, implied).await;
                             }
                         }
-                        Some(AppEngineMessage::CwIn { channel, from, data }) => {
-                            self.count_cw_inbound(channel, data.len());
+                        Some(AppEngineMessage::CwIn { channel, from, data, received }) => {
+                            let waited = received.map(|at| at.elapsed());
+                            self.count_cw_inbound(channel, data.len(), waited);
                             if quil_cw_consensus::falcon_base::FalconPublicKey::from_bytes(&from).is_none() {
                                 self.cw_unresolved += 1;
                             } else {
@@ -9699,7 +9702,7 @@ impl AppConsensusEngine {
                                                 AncestorSync::Hold { .. } => {}
                                             }
                                         }
-                                        (h.ingest_block)(data, &from);
+                                        (h.ingest_block)(data, &from, waited);
                                     } else {
                                         tracing::debug!(
                                             core_id = self.core_id,
@@ -10335,13 +10338,19 @@ impl AppConsensusEngine {
             "consensus messages for this worker were dropped: its engine's queue was full");
     }
 
-    /// Count one inbound consensus message of `bytes` on `channel`.
-    fn count_cw_inbound(&mut self, channel: u64, bytes: usize) {
+    /// Count one inbound consensus message of `bytes` on `channel`, which
+    /// waited inside this node for `waited`, if known.
+    fn count_cw_inbound(
+        &mut self,
+        channel: u64,
+        bytes: usize,
+        waited: Option<std::time::Duration>,
+    ) {
         if let Some(count) = self.cw_inbound.get_mut(channel as usize) {
             *count += 1;
         }
         if channel == crate::cw_app_seams::CW_APP_BLOCK_CHANNEL {
-            self.body_delivery.block_in(bytes);
+            self.body_delivery.block_in(bytes, waited);
         }
     }
 
@@ -10378,7 +10387,8 @@ impl AppConsensusEngine {
         }
         if let Some(signal) = signal {
             let window = self.body_delivery.refused_within(now);
-            crate::app_body_delivery::log_share(&self.filter, &signal, &window);
+            let late = self.body_delivery.late_within(now);
+            crate::app_body_delivery::log_share(&self.filter, &signal, &window, &late);
         }
     }
 
@@ -10511,7 +10521,8 @@ impl AppConsensusEngine {
     /// keeps.
     fn watch_view_stall(&mut self) {
         use crate::app_stall::{
-            indices, listed_labels, stall_votes, Look, StallCause, StallLog, ViewVotes, VoteCounts,
+            indices, listed_labels, no_proposal_action, scanned_views, stall_votes, Look,
+            StallCause, StallLog, ViewVotes, VoteCounts,
         };
         let now = std::time::Instant::now();
         self.global_sync_installs.poll(now);
@@ -10566,6 +10577,9 @@ impl AppConsensusEngine {
         let votes = stall_votes(members, since_view, seen.view, |view| {
             liveness.view_signers(view)
         });
+        let bodies_arrived = self
+            .body_delivery
+            .bodies_in(scanned_views(since_view, seen.view));
         let me = self.session_silent.me;
         let cause = StallCause::of(
             &votes,
@@ -10616,10 +10630,7 @@ impl AppConsensusEngine {
         let (scope, action, message) = match cause {
             StallCause::NoProposal => (
                 "network",
-                "its leaders did not propose, or their proposals did not reach this node; own_declined and \
-                 last_declined say why this node skipped its own turns ('leader not ready to build on the parent' \
-                 waits for the parent frame or for the GLOBAL head to advance); check that GLOBAL advances; ends when \
-                 a view finalizes (logged)",
+                no_proposal_action(bodies_arrived),
                 "app shard consensus stalled: no proposal drew a vote in its recent views",
             ),
             StallCause::NotFinalizing => (
@@ -10649,7 +10660,7 @@ impl AppConsensusEngine {
             notarized_members = %indices(&votes.notarized), nullified_members = %indices(&votes.nullified),
             silent_members = %indices(&votes.silent),
             member = %me.map_or_else(|| "none".to_string(), |me| me.to_string()), holding_back = %holding_back,
-            views = votes.views, proposed_views = votes.proposed_views, own_accepted = own.accepted,
+            views = votes.views, proposed_views = votes.proposed_views, bodies_arrived, own_accepted = own.accepted,
             own_refused = %by_reason(&own.refused), own_proposed = own.proposed,
             own_declined = %by_reason(&own.declined), last_refused = %in_stall(&decided.last_refused),
             last_declined = %in_stall(&decided.last_declined), cause = cause.label(), scope, action,
@@ -19652,6 +19663,7 @@ mod start_pace_tests {
             channel: 3,
             from: Vec::new(),
             data: vec![1],
+            received: None,
         };
         for _ in 0..16 {
             handle.send(cw());
@@ -30524,8 +30536,12 @@ mod tests {
         let _guard = logs.install();
         let start = std::time::Instant::now();
         engine.log_body_delivery(start);
-        engine.count_cw_inbound(crate::cw_app_seams::CW_APP_BLOCK_CHANNEL, 700);
-        engine.count_cw_inbound(0, 500);
+        engine.count_cw_inbound(
+            crate::cw_app_seams::CW_APP_BLOCK_CHANNEL,
+            700,
+            Some(Duration::from_millis(40)),
+        );
+        engine.count_cw_inbound(0, 500, Some(Duration::from_secs(50)));
         refuse(1, BLOCK_NOT_DELIVERED);
         refuse(2, BLOCK_NOT_DELIVERED);
         engine.log_body_delivery(start + Duration::from_secs(299));
@@ -30544,6 +30560,7 @@ mod tests {
         );
         assert!(lines[0].contains("mesh_peers=unknown"), "{}", lines[0]);
         assert!(lines[0].contains("block_bytes_in=700"), "{}", lines[0]);
+        assert!(lines[0].contains("body_wait_max_ms=40"), "{}", lines[0]);
         assert!(
             lines[1].contains("refused_block_not_delivered=1"),
             "{}",
@@ -36948,6 +36965,7 @@ mod gossip_frame_tests {
             channel: 0,
             from: vec![5; 897],
             data: b"vote".to_vec(),
+            received: None,
         });
         let frames = engine.frame_rx.as_mut().unwrap();
         let mut queued = 0;

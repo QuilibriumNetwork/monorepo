@@ -629,6 +629,8 @@ impl Decoder for GossipsubCodec {
             return Ok(None);
         }
         src.advance(prefix_len);
+        // QUILIBRIUM: the whole frame is here, before its signatures are verified.
+        let received = Instant::now();
         let frame = src.split_to(frame_len);
         // QUILIBRIUM: a buffer much larger than the frame is given up.
         if self.read_buffer.outgrown_by(frame_len) {
@@ -990,6 +992,7 @@ impl Decoder for GossipsubCodec {
                 control_msgs,
             },
             invalid_messages,
+            received,
         }))
     }
 }
@@ -1408,6 +1411,7 @@ mod tests {
             Some(HandlerEvent::Message {
                 rpc,
                 invalid_messages,
+                ..
             }) => (rpc.messages.len(), invalid_messages.len()),
             _ => panic!("must decode an RPC"),
         }
@@ -1643,6 +1647,7 @@ mod tests {
             HandlerEvent::Message {
                 rpc,
                 invalid_messages,
+                ..
             } => {
                 assert!(invalid_messages.is_empty());
                 assert_eq!(rpc.messages.len(), 1);
@@ -1789,6 +1794,7 @@ mod tests {
         if let HandlerEvent::Message {
             rpc,
             invalid_messages,
+            ..
         } = event
         {
             let decoded = rpc.messages.len() + invalid_messages.len();
@@ -1882,6 +1888,7 @@ mod tests {
             Some(HandlerEvent::Message {
                 rpc,
                 invalid_messages,
+                ..
             }) => {
                 assert!(rpc.messages.is_empty());
                 assert_eq!(invalid_messages.len(), budget as usize + 4);

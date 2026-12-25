@@ -10,7 +10,7 @@
 //! 4. Monitors parent process and exits if master dies
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -1851,7 +1851,17 @@ impl WorkerOnlyNode {
     /// `via` is the connected peer it arrived from (gossip's propagation
     /// source), empty when unknown or this node's own: a submission's share
     /// of its shard's mempool is charged to it.
-    pub fn route_message(&self, data: &[u8], bitmask: &[u8], from: &[u8], via: &[u8]) {
+    ///
+    /// `received` is when this process read it off its connection; `None`
+    /// from the master, whose stream does not say.
+    pub fn route_message(
+        &self,
+        data: &[u8],
+        bitmask: &[u8],
+        from: &[u8],
+        via: &[u8],
+        received: Option<Instant>,
+    ) {
         // Learn peer-id → committee key from PeerInfo regardless of engine state,
         // so the mapping is warm before this shard's CW traffic arrives. The
         // peer_id + public_key live INSIDE the PeerInfo payload (not the transport
@@ -1938,6 +1948,7 @@ impl WorkerOnlyNode {
                     channel,
                     from: from_key,
                     data: cw_bytes.to_vec(),
+                    received,
                 });
             }
         }
@@ -2521,6 +2532,10 @@ fn deliver_to_engine(
         channel: request.channel,
         from: request.from,
         data: request.data,
+        // An earlier master sends no wait: unknown, not zero.
+        received: request
+            .waited_ms
+            .and_then(|ms| Instant::now().checked_sub(Duration::from_millis(ms))),
     })
 }
 
@@ -3066,7 +3081,7 @@ async fn stream_global_messages_from_master(
                                             // it fans out GLOBAL_* traffic only, so
                                             // shard-CW (which needs `from`) never
                                             // arrives here — an empty sender is fine.
-                                            worker.route_message(&resp.data, &resp.bitmask, &[], &[]);
+                                            worker.route_message(&resp.data, &resp.bitmask, &[], &[], None);
                                         }
                                         Ok(None) => {
                                             info!("master stream ended");
@@ -3418,6 +3433,7 @@ mod tests {
             channel: 2,
             data: b"certificate".to_vec(),
             from: vec![5; 897],
+            waited_ms: None,
         };
         let (handle, mut engine) = crate::app_engine::AppEngineHandle::for_test(vec![1; 32]);
         assert!(!deliver_to_engine(None, request(vec![1; 32])), "no engine");
@@ -3432,6 +3448,7 @@ mod tests {
                 channel,
                 from,
                 data,
+                ..
             } => {
                 assert_eq!(
                     (channel, from, data),
@@ -3440,6 +3457,41 @@ mod tests {
             }
             _ => panic!("expected CwIn"),
         }
+    }
+
+    /// The master's wait counts on in the worker; an earlier master sends
+    /// none, on the wire too, and the worker does not know it.
+    #[test]
+    fn a_delivery_carries_the_masters_wait_and_none_from_an_earlier_master() {
+        use prost::Message as _;
+        let received = |waited_ms| {
+            let request = quil_types::proto::node::DeliverShardConsensusRequest {
+                filter: vec![1; 32],
+                channel: 3,
+                data: b"body".to_vec(),
+                from: vec![5; 897],
+                waited_ms,
+            };
+            let request = quil_types::proto::node::DeliverShardConsensusRequest::decode(
+                request.encode_to_vec().as_slice(),
+            )
+            .unwrap();
+            let (handle, mut engine) = crate::app_engine::AppEngineHandle::for_test(vec![1; 32]);
+            assert!(deliver_to_engine(Some(handle), request));
+            match engine.try_recv().unwrap() {
+                crate::app_engine::AppEngineMessage::CwIn { received, .. } => received,
+                _ => panic!("expected CwIn"),
+            }
+        };
+        assert!(
+            received(Some(7000)).is_some_and(|at| at.elapsed() >= Duration::from_secs(7)),
+            "the worker counts the master's wait"
+        );
+        assert!(
+            received(Some(0)).is_some(),
+            "a wait under a millisecond is known"
+        );
+        assert_eq!(received(None), None, "no stamp is unknown");
     }
 
     /// A vote relayed through `relay`: false sends it to the topic.
@@ -3806,6 +3858,7 @@ mod tests {
             channel: 0,
             data: b"vote".to_vec(),
             from: vec![5; 897],
+            waited_ms: None,
         };
         let (handle, _engine) = crate::app_engine::AppEngineHandle::for_test(vec![1; 32]);
         let mut taken = 0;
@@ -4427,7 +4480,7 @@ mod respawn_queue_tests {
             ..Default::default()
         };
         let wire = quil_p2p::encode_canonical_peer_info(&forged, attacker.public_key(), &[]);
-        worker.route_message(&wire, crate::bitmasks::GLOBAL_PEER_INFO, &[], &[]);
+        worker.route_message(&wire, crate::bitmasks::GLOBAL_PEER_INFO, &[], &[], None);
         assert!(
             !worker
                 .peer_key_by_id
@@ -4464,6 +4517,7 @@ mod respawn_queue_tests {
             channel: 0,
             data: vec![0x5a; 4_887_812],
             from: vec![9; 57],
+            waited_ms: None,
         };
         let answer = tokio::time::timeout(
             Duration::from_secs(60),

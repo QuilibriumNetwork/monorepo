@@ -4,11 +4,16 @@
 //! later finalizations until the body arrives or archive replay passes the
 //! frame, and its seat signs little meanwhile. One such wait is ordinary: this
 //! module counts them, per shard, into one bounded summary line that separates
-//! a thin mesh, loss on the link and one silent sender, and warns only when
-//! they take a real share of the worker's time, naming the reason this worker
-//! refused proposals most in the same hour.
+//! a thin mesh, loss on the link, a wait inside this node and one silent
+//! sender, and warns only when they take a real share of the worker's time,
+//! naming the reason this worker refused proposals most in the same hour.
+//!
+//! A body's wait inside this node runs from when its last byte was read off
+//! its connection to when the engine takes it from its queue. A master that
+//! hands it to a standalone worker sends the wait so far, so the call between
+//! the two is not counted; one that sends none leaves the wait unknown.
 
-use quil_cw_consensus::adapters::Liveness;
+use quil_cw_consensus::adapters::{Liveness, BODY_WAIT};
 use quil_cw_consensus::handoff::automaton::BLOCK_NOT_DELIVERED;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,12 +33,23 @@ const SHARE_REPEAT: Duration = Duration::from_secs(1800);
 /// A stall starting this soon after a consensus host starts is its catch-up,
 /// which brings most stalls on a healthy node: it takes no part in the share.
 const HOST_START_GRACE: Duration = Duration::from_secs(1800);
+/// Waits kept per interval for the typical one; far above a shard's bodies in
+/// [`SUMMARY_EVERY`].
+const MAX_WAITS: usize = 1024;
+/// Views of the latest bodies kept ([`BodyDelivery::bodies_in`]).
+const MAX_BODY_VIEWS: usize = 64;
 
 const LINK_ACTION: &str = "frame bodies are not reaching this worker: check that this node's line \
     can carry its shard traffic and that its p2p port is forwarded, or run fewer workers; \
     'app shard body delivery summary' lines tell a thin mesh (mesh_peers under 3) from loss on \
-    the link (mesh_peers 6 or more with body_never high) and from one sender (top_leader_missing \
+    the link (mesh_peers 6 or more with body_never high), from bodies this node held too long \
+    itself (arrived_late_held near arrived_late) and from one sender (top_leader_missing \
     dominant)";
+const HOST_ACTION: &str =
+    "frame bodies reach this node but wait inside it longer than a vote waits \
+    for them (arrived_late_held of arrived_late), so its line is not the cause: check this \
+    machine's load (CPU, memory pressure, other programs) and run fewer workers if it has too many \
+    for its cores; body_wait_max_ms in 'app shard body delivery summary' lines shows it recover";
 const GLOBAL_ACTION: &str = "this worker refuses proposals mostly because this node's GLOBAL \
     view lacks what they build on (their parent's state or GLOBAL anchor), usually while a GLOBAL \
     state sync from an archive installs its chunks: check that no 'archive connection still \
@@ -47,13 +63,14 @@ const OTHER_ACTION: &str = "refused_mostly names a reason other than a missing b
     maintainer";
 const NO_REFUSAL_ACTION: &str = "this worker refused no proposals in the window, so no refusal \
     names the cause: 'reason' in 'waiting for a pending finalization' lines names what held the \
-    frames; 'frame body not held by this worker' points at this node's link ('app shard body \
-    delivery summary' lines)";
+    frames; for 'frame body not held by this worker', 'app shard body delivery summary' lines tell \
+    this node's link from its load (arrived_late_held near arrived_late)";
 
 /// What a refusal reason points this node's operator at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cause {
-    /// A body that did not arrive: the link.
+    /// A body that did not arrive in time: the link, or a wait in this node
+    /// ([`LateBodies::held_here`]).
     Link,
     /// A parent or GLOBAL anchor this node's GLOBAL view lacks.
     GlobalView,
@@ -87,6 +104,57 @@ fn commonest(refused: &Refusals) -> Option<(&'static str, u64)> {
         .map(|(reason, n)| (*reason, *n))
 }
 
+/// Bodies that arrived after this worker's vote gave up on them or after
+/// their finalization, each counted once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LateBodies {
+    pub arrived: u64,
+    /// Those whose wait inside this node is known.
+    pub timed: u64,
+    /// Those that waited inside this node for [`BODY_WAIT`] or longer.
+    pub held: u64,
+}
+
+impl LateBodies {
+    fn add(&mut self, waited: Option<Duration>) {
+        self.arrived += 1;
+        if let Some(waited) = waited {
+            self.timed += 1;
+            self.held += u64::from(waited >= BODY_WAIT);
+        }
+    }
+
+    /// `held` for the operator: `unknown` when no late body's wait is known.
+    fn held_shown(&self) -> String {
+        if self.arrived > 0 && self.timed == 0 {
+            return "unknown".to_string();
+        }
+        self.held.to_string()
+    }
+
+    /// Whether waits inside this node explain most of the late bodies and of
+    /// the `not_delivered` refusals, which count those that never came too.
+    fn held_here(&self, not_delivered: u64) -> bool {
+        self.held * 2 > self.arrived.max(not_delivered)
+    }
+}
+
+/// The waits inside this node of an interval's bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BodyWaits {
+    pub longest: Duration,
+    /// The median.
+    pub typical: Duration,
+}
+
+/// A wait in milliseconds, or `unknown`.
+fn wait_shown(wait: Option<Duration>) -> String {
+    wait.map_or_else(
+        || "unknown".to_string(),
+        |wait| wait.as_millis().to_string(),
+    )
+}
+
 #[derive(Default)]
 struct Inner {
     since: Option<Instant>,
@@ -94,6 +162,15 @@ struct Inner {
     body_late: u64,
     body_never: u64,
     block_bytes_in: u64,
+    /// The interval's first [`MAX_WAITS`] known waits, and its longest.
+    waits: Vec<Duration>,
+    longest_wait: Duration,
+    /// The interval's late bodies.
+    late: LateBodies,
+    /// Late bodies within [`SHARE_WINDOW`] with their waits, oldest first.
+    late_window: VecDeque<(Instant, Option<Duration>)>,
+    /// Views the running host's latest bodies name, oldest first.
+    body_views: VecDeque<u64>,
     missing_by_leader: BTreeMap<u32, u64>,
     host_started: Option<Instant>,
     /// The noted stall still open, by when it began.
@@ -112,6 +189,15 @@ struct Inner {
 }
 
 impl Inner {
+    /// The interval's waits, `None` when none is known.
+    fn take_waits(&mut self) -> Option<BodyWaits> {
+        let mut waits = std::mem::take(&mut self.waits);
+        let longest = std::mem::take(&mut self.longest_wait);
+        waits.sort_unstable();
+        let typical = *waits.get(waits.len() / 2)?;
+        Some(BodyWaits { longest, typical })
+    }
+
     /// Forget the refusals read before the window ending `now`.
     fn forget_refusals(&mut self, now: Instant) {
         let Some(start) = now.checked_sub(SHARE_WINDOW) else {
@@ -119,6 +205,16 @@ impl Inner {
         };
         while self.refusals.front().is_some_and(|(at, ..)| *at <= start) {
             self.refusals.pop_front();
+        }
+    }
+
+    /// Forget the late bodies of before the window ending `now`.
+    fn forget_late(&mut self, now: Instant) {
+        let Some(start) = now.checked_sub(SHARE_WINDOW) else {
+            return;
+        };
+        while self.late_window.front().is_some_and(|(at, _)| *at <= start) {
+            self.late_window.pop_front();
         }
     }
 
@@ -160,6 +256,8 @@ pub(crate) struct BodySummary {
     pub body_never: u64,
     pub top_leader: Option<(u32, u64)>,
     pub block_bytes_in: u64,
+    pub waits: Option<BodyWaits>,
+    pub late: LateBodies,
 }
 
 impl BodySummary {
@@ -190,7 +288,9 @@ impl BodyDelivery {
     /// A consensus host starts: a stall its predecessor left open ended.
     pub(crate) fn host_started(&self, now: Instant) {
         self.stall_ended(now);
-        self.inner().host_started = Some(now);
+        let mut inner = self.inner();
+        inner.host_started = Some(now);
+        inner.body_views.clear();
     }
 
     pub(crate) fn finalized(&self) {
@@ -214,8 +314,60 @@ impl BodyDelivery {
         self.inner().body_never += dropped;
     }
 
-    pub(crate) fn block_in(&self, bytes: usize) {
-        self.inner().block_bytes_in += bytes as u64;
+    /// A block message of `bytes` reached the engine after `waited` inside
+    /// this node, if known.
+    pub(crate) fn block_in(&self, bytes: usize, waited: Option<Duration>) {
+        let mut inner = self.inner();
+        inner.block_bytes_in += bytes as u64;
+        if let Some(waited) = waited {
+            inner.longest_wait = inner.longest_wait.max(waited);
+            if inner.waits.len() < MAX_WAITS {
+                inner.waits.push(waited);
+            }
+        }
+    }
+
+    /// The first body of a proposal of `view` arrived at `now`, after
+    /// `waited` inside this node, if known; `late` when a vote had given up on
+    /// it or its frame had finalized. Called once per proposal.
+    pub(crate) fn body_arrived(
+        &self,
+        now: Instant,
+        view: u64,
+        late: bool,
+        waited: Option<Duration>,
+    ) {
+        let mut inner = self.inner();
+        if inner.body_views.len() == MAX_BODY_VIEWS {
+            inner.body_views.pop_front();
+        }
+        inner.body_views.push_back(view);
+        if late {
+            inner.late.add(waited);
+            inner.late_window.push_back((now, waited));
+        }
+    }
+
+    /// How many of `views` a body arrived for from a peer, by the view its
+    /// header names, since the running host started.
+    pub(crate) fn bodies_in(&self, views: std::ops::RangeInclusive<u64>) -> usize {
+        self.inner()
+            .body_views
+            .iter()
+            .filter(|view| views.contains(*view))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
+    /// The late bodies of the window ending `now`.
+    pub(crate) fn late_within(&self, now: Instant) -> LateBodies {
+        let mut inner = self.inner();
+        inner.forget_late(now);
+        let mut late = LateBodies::default();
+        for (_, waited) in &inner.late_window {
+            late.add(*waited);
+        }
+        late
     }
 
     /// A stall that began at `since` lasted long enough to be logged.
@@ -246,6 +398,7 @@ impl BodyDelivery {
             return None;
         }
         inner.since = Some(now);
+        inner.forget_late(now);
         let top_leader = std::mem::take(&mut inner.missing_by_leader)
             .into_iter()
             .max_by_key(|(leader, missing)| (*missing, std::cmp::Reverse(*leader)));
@@ -256,6 +409,8 @@ impl BodyDelivery {
             body_never: std::mem::take(&mut inner.body_never),
             top_leader,
             block_bytes_in: std::mem::take(&mut inner.block_bytes_in),
+            waits: inner.take_waits(),
+            late: std::mem::take(&mut inner.late),
         })
     }
 
@@ -362,9 +517,12 @@ impl MeshPeerSampler {
 }
 
 /// One shard's interval, bounded by [`SUMMARY_EVERY`]. `mesh_peers` under 3 is
-/// a thin mesh; 6 or more with `body_never` high is loss on the link or a
-/// queue; `top_leader_missing` dominant is one sender. A quiet shard logs
-/// nothing.
+/// a thin mesh; 6 or more with `body_never` high is loss on the link or a full
+/// queue; `top_leader_missing` dominant is one sender. `body_wait_max_ms` and
+/// `body_wait_typical_ms` (the median) are the waits inside this node;
+/// `arrived_late_held` near `arrived_late` means this node held the late bodies
+/// too long itself, near 0 that they came late from the network. What no
+/// sender process timed reads `unknown`. A quiet shard logs nothing.
 pub(crate) fn log_summary(
     filter: &[u8],
     summary: &BodySummary,
@@ -381,13 +539,19 @@ pub(crate) fn log_summary(
         finalized = summary.finalized, body_late = summary.body_late,
         body_never = summary.body_never, refused_block_not_delivered, top_leader = %top_leader,
         top_leader_missing, block_bytes_in = summary.block_bytes_in,
+        body_wait_max_ms = %wait_shown(summary.waits.map(|waits| waits.longest)),
+        body_wait_typical_ms = %wait_shown(summary.waits.map(|waits| waits.typical)),
+        arrived_late = summary.late.arrived, arrived_late_timed = summary.late.timed,
+        arrived_late_held = %summary.late.held_shown(),
         "app shard body delivery summary");
 }
 
 /// Which of this node's parts to check, by the reason this worker refused
-/// most in the window, `refused`.
-fn share_action(refused: &Refusals) -> &'static str {
+/// most in the window, `refused`, and by where the window's `late` bodies waited.
+fn share_action(refused: &Refusals, late: &LateBodies) -> &'static str {
+    let not_delivered = refused.get(BLOCK_NOT_DELIVERED).copied().unwrap_or(0);
     match commonest(refused).map(|(reason, _)| cause(reason)) {
+        None | Some(Cause::Link) if late.held_here(not_delivered) => HOST_ACTION,
         None => NO_REFUSAL_ACTION,
         Some(Cause::Link) => LINK_ACTION,
         Some(Cause::GlobalView) => GLOBAL_ACTION,
@@ -404,8 +568,14 @@ fn refused_mostly(refused: &Refusals) -> String {
     )
 }
 
-/// `refused` counts this worker's refusals in the same window as `signal`.
-pub(crate) fn log_share(filter: &[u8], signal: &ShareSignal, refused: &Refusals) {
+/// `refused` counts this worker's refusals in the same window as `signal`, and
+/// `late` its late bodies.
+pub(crate) fn log_share(
+    filter: &[u8],
+    signal: &ShareSignal,
+    refused: &Refusals,
+    late: &LateBodies,
+) {
     match signal {
         ShareSignal::High { stalled, stalls } => {
             let block_not_delivered = refused.get(BLOCK_NOT_DELIVERED).copied().unwrap_or(0);
@@ -415,7 +585,9 @@ pub(crate) fn log_share(filter: &[u8], signal: &ShareSignal, refused: &Refusals)
                 refused_mostly = %refused_mostly(refused),
                 refused_block_not_delivered = block_not_delivered,
                 refused_other = refused.values().sum::<u64>() - block_not_delivered,
-                scope = "this node", action = share_action(refused),
+                arrived_late = late.arrived, arrived_late_timed = late.timed,
+                arrived_late_held = %late.held_shown(),
+                scope = "this node", action = share_action(refused, late),
                 "finalized app frames stalled on this worker for over 1% of the last hour; \
                  its seat signs little during a stall"
             )
@@ -452,7 +624,7 @@ mod tests {
         let mut lines = 0;
         for tick in 1..=3600 {
             delivery.finalized();
-            delivery.block_in(1000);
+            delivery.block_in(1000, None);
             if let Some(summary) = delivery.take_summary(start + secs(tick)) {
                 lines += 1;
                 assert_eq!(summary.finalized, 300, "{tick}");
@@ -494,6 +666,15 @@ mod tests {
             body_never: 1,
             top_leader: Some((4, 3)),
             block_bytes_in: 9000,
+            waits: Some(BodyWaits {
+                longest: secs(8),
+                typical: Duration::from_millis(40),
+            }),
+            late: LateBodies {
+                arrived: 3,
+                timed: 2,
+                held: 1,
+            },
         };
         log_summary(&[0xab], &summary, "7", 5);
         let line = logs.lines_with("app shard body delivery summary");
@@ -510,6 +691,11 @@ mod tests {
             "top_leader=4",
             "top_leader_missing=3",
             "block_bytes_in=9000",
+            "body_wait_max_ms=8000",
+            "body_wait_typical_ms=40",
+            "arrived_late=3",
+            "arrived_late_timed=2",
+            "arrived_late_held=1",
         ] {
             assert!(line[0].contains(field), "{field}: {}", line[0]);
         }
@@ -599,12 +785,13 @@ mod tests {
     fn the_share_warning_routes_its_advice_by_the_hours_commonest_refusal() {
         use crate::app_stall::PARENT_UNAVAILABLE;
         let mix = |counts: &[(&'static str, u64)]| counts.iter().copied().collect::<Refusals>();
-        assert_eq!(share_action(&mix(&[])), NO_REFUSAL_ACTION);
+        let none = LateBodies::default();
+        assert_eq!(share_action(&mix(&[]), &none), NO_REFUSAL_ACTION);
         assert_eq!(
-            share_action(&mix(&[
-                (BLOCK_NOT_DELIVERED, 3),
-                ("not at the parent frame", 2)
-            ])),
+            share_action(
+                &mix(&[(BLOCK_NOT_DELIVERED, 3), ("not at the parent frame", 2)]),
+                &none
+            ),
             LINK_ACTION
         );
         for reason in [
@@ -613,7 +800,7 @@ mod tests {
             "anchored GLOBAL frame not here yet",
         ] {
             assert_eq!(
-                share_action(&mix(&[(reason, 3), (BLOCK_NOT_DELIVERED, 2)])),
+                share_action(&mix(&[(reason, 3), (BLOCK_NOT_DELIVERED, 2)]), &none),
                 GLOBAL_ACTION,
                 "{reason}"
             );
@@ -624,12 +811,15 @@ mod tests {
             "no state to check proposals against",
         ] {
             assert!(
-                share_action(&mix(&[(reason, 3), (BLOCK_NOT_DELIVERED, 2)])) == DISK_ACTION,
+                share_action(&mix(&[(reason, 3), (BLOCK_NOT_DELIVERED, 2)]), &none) == DISK_ACTION,
                 "an unapplied parent frame points at the disk: {reason}"
             );
         }
         assert_eq!(
-            share_action(&mix(&[("digest mismatch", 3), (BLOCK_NOT_DELIVERED, 2)])),
+            share_action(
+                &mix(&[("digest mismatch", 3), (BLOCK_NOT_DELIVERED, 2)]),
+                &none
+            ),
             OTHER_ACTION
         );
         assert_eq!(
@@ -647,6 +837,7 @@ mod tests {
             &[1],
             &high,
             &mix(&[(PARENT_UNAVAILABLE, 10), (BLOCK_NOT_DELIVERED, 2)]),
+            &none,
         );
         let warned = logs.lines_with("over 1% of the last hour");
         assert_eq!(warned.len(), 1);
@@ -660,11 +851,16 @@ mod tests {
         ] {
             assert!(warned[0].contains(field), "{field}: {}", warned[0]);
         }
-        log_share(&[1], &high, &mix(&[]));
+        log_share(&[1], &high, &mix(&[]), &none);
         let warned = logs.lines_with("over 1% of the last hour");
         assert!(warned[1].contains("refused_mostly=none"), "{}", warned[1]);
         assert!(warned[1].contains("refused_other=0"), "{}", warned[1]);
-        log_share(&[1], &ShareSignal::Ended { stalled: secs(1) }, &mix(&[]));
+        log_share(
+            &[1],
+            &ShareSignal::Ended { stalled: secs(1) },
+            &mix(&[]),
+            &none,
+        );
         assert!(logs.lines_with("under 1% of the last hour")[0].contains("INFO"));
     }
 
@@ -708,6 +904,148 @@ mod tests {
             "the first host's refusals left the hour"
         );
         assert!(delivery.refused_within(at(4600)).is_empty());
+    }
+
+    /// The one summary of what `arrive` counts.
+    fn summary_of(arrive: impl Fn(&BodyDelivery, Instant)) -> (BodySummary, String) {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let delivery = BodyDelivery::default();
+        let start = Instant::now();
+        delivery.take_summary(start);
+        arrive(&delivery, start);
+        let summary = delivery.take_summary(start + SUMMARY_EVERY).unwrap();
+        log_summary(&[1], &summary, "7", 0);
+        let line = logs.lines_with("app shard body delivery summary").remove(0);
+        (summary, line)
+    }
+
+    #[test]
+    fn a_late_body_held_inside_this_node_is_counted_as_held() {
+        let (summary, line) = summary_of(|delivery, now| {
+            for waited in [Duration::from_millis(20), Duration::from_millis(30)] {
+                delivery.block_in(10, Some(waited));
+                delivery.body_arrived(now, 1, false, Some(waited));
+            }
+            delivery.block_in(10, Some(BODY_WAIT));
+            delivery.body_arrived(now, 2, true, Some(BODY_WAIT));
+        });
+        assert_eq!(summary.late.held, 1, "a late body held inside is counted");
+        for field in [
+            "body_wait_max_ms=6000",
+            "body_wait_typical_ms=30",
+            "arrived_late=1",
+            "arrived_late_held=1",
+        ] {
+            assert!(line.contains(field), "{field}: {line}");
+        }
+    }
+
+    #[test]
+    fn a_body_late_from_the_network_is_not_counted_as_held() {
+        let quick = Some(Duration::from_millis(20));
+        let (summary, line) = summary_of(|delivery, now| {
+            delivery.block_in(10, quick);
+            delivery.body_arrived(now, 1, true, quick);
+        });
+        assert_eq!(
+            (summary.late.arrived, summary.late.timed),
+            (1, 1),
+            "it came late"
+        );
+        assert_eq!(summary.late.held, 0, "a body late on the link is not held");
+        assert!(line.contains("arrived_late_held=0"), "{line}");
+    }
+
+    #[test]
+    fn a_body_from_a_process_that_sends_no_stamp_reads_unknown() {
+        let (_, line) = summary_of(|delivery, now| {
+            delivery.block_in(10, None);
+            delivery.body_arrived(now, 1, true, None);
+        });
+        for field in [
+            "body_wait_max_ms=unknown",
+            "body_wait_typical_ms=unknown",
+            "arrived_late=1",
+            "arrived_late_timed=0",
+            "arrived_late_held=unknown",
+        ] {
+            assert!(line.contains(field), "no stamp is unknown, {field}: {line}");
+        }
+    }
+
+    /// Waits inside this node point at its load only when they explain most
+    /// of the late bodies; else, and with no stamps, the advice stays with
+    /// the link. Another commonest refusal keeps its own advice.
+    #[test]
+    fn the_share_warning_blames_the_host_only_for_bodies_it_held() {
+        let refused = Refusals::from([(BLOCK_NOT_DELIVERED, 4)]);
+        let late = |waits: &[Option<Duration>]| {
+            let delivery = BodyDelivery::default();
+            let now = Instant::now();
+            for waited in waits {
+                delivery.body_arrived(now, 1, true, *waited);
+            }
+            assert_eq!(
+                delivery.late_within(now + SHARE_WINDOW),
+                LateBodies::default(),
+                "late bodies leave the window with the hour"
+            );
+            let delivery = BodyDelivery::default();
+            for waited in waits {
+                delivery.body_arrived(now, 1, true, *waited);
+            }
+            delivery.late_within(now)
+        };
+        let (held, quick) = (Some(secs(9)), Some(secs(1)));
+        let held_three = late(&[held, held, held, quick]);
+        assert!(
+            share_action(&refused, &held_three) == HOST_ACTION,
+            "held bodies point at the host"
+        );
+        assert!(share_action(&Refusals::new(), &held_three) == HOST_ACTION);
+        for (waits, why) in [
+            (vec![quick; 4], "late on the link"),
+            (vec![held, held], "half never came or came late"),
+            (vec![None; 4], "waits not known"),
+        ] {
+            assert!(
+                share_action(&refused, &late(&waits)) == LINK_ACTION,
+                "the link keeps its advice: {why}"
+            );
+        }
+        let other = Refusals::from([("digest mismatch", 9), (BLOCK_NOT_DELIVERED, 2)]);
+        assert_eq!(share_action(&other, &held_three), OTHER_ACTION);
+
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let high = ShareSignal::High {
+            stalled: secs(40),
+            stalls: 2,
+        };
+        log_share(&[1], &high, &refused, &held_three);
+        let warned = logs.lines_with("over 1% of the last hour").remove(0);
+        for field in ["arrived_late=4", "arrived_late_held=3", "machine's load"] {
+            assert!(warned.contains(field), "{field}: {warned}");
+        }
+    }
+
+    /// Each view counts once, only the asked ones do, and a new host starts
+    /// from none.
+    #[test]
+    fn the_views_bodies_arrived_for_are_counted_once_each() {
+        let delivery = BodyDelivery::default();
+        let now = Instant::now();
+        for view in [3, 5, 5, 6, 40] {
+            delivery.body_arrived(now, view, false, None);
+        }
+        assert_eq!(delivery.bodies_in(5..=20), 2, "views 5 and 6");
+        delivery.host_started(now);
+        assert_eq!(delivery.bodies_in(0..=100), 0);
+        for view in 0..1000 {
+            delivery.body_arrived(now, view, false, None);
+        }
+        assert_eq!(delivery.bodies_in(0..=1000), MAX_BODY_VIEWS);
     }
 
     #[tokio::test(start_paused = true)]

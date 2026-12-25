@@ -82,6 +82,7 @@ pub(super) fn deliver_in_process(
         channel,
         from,
         data,
+        received: received.received,
     });
     received.answer(if taken {
         DirectAnswer::Taken
@@ -100,6 +101,7 @@ pub(super) trait ShardWorkers: Send + Sync {
         channel: u64,
         data: Vec<u8>,
         from: Vec<u8>,
+        received: Option<Instant>,
     ) -> RemoteDelivery;
 }
 
@@ -111,9 +113,10 @@ impl ShardWorkers for quil_engine::remote_worker::RemoteWorkerManager {
         channel: u64,
         data: Vec<u8>,
         from: Vec<u8>,
+        received: Option<Instant>,
     ) -> RemoteDelivery {
         quil_engine::remote_worker::RemoteWorkerManager::deliver_shard_consensus(
-            self, filter, channel, data, from,
+            self, filter, channel, data, from, received,
         )
         .await
     }
@@ -156,18 +159,19 @@ pub(super) fn forward_place(
 }
 
 /// Hand a shard CW message a committee member sent this node directly to
-/// the standalone worker running its shard, and answer the sender
-/// ([`worker_answer`]).
+/// the standalone worker running its shard, with when this node `received`
+/// it, and answer the sender ([`worker_answer`]).
 pub(super) async fn forward_to_worker<W: ShardWorkers + ?Sized>(
     workers: &W,
     filter: &[u8],
     channel: u64,
     data: Vec<u8>,
     from: Vec<u8>,
+    received: Option<Instant>,
     ack: Option<DirectAck>,
 ) -> RemoteDelivery {
     let delivery = workers
-        .deliver_shard_consensus(filter, channel, data, from)
+        .deliver_shard_consensus(filter, channel, data, from, received)
         .await;
     if let Some(ack) = ack {
         ack.answer(worker_answer(delivery));
@@ -205,11 +209,13 @@ mod tests {
     async fn a_direct_sender_is_told_taken_only_when_the_engine_queue_takes_it() {
         let (engine, mut engine_queue) = mpsc::channel(1);
         let deliver = |message| engine.try_send(message).is_ok();
+        let at = Instant::now();
         for (state, taken, answer) in [
             ("take", true, DirectAnswer::Taken),
             ("full", false, DirectAnswer::Refused),
         ] {
-            let (received, answered) = direct();
+            let (mut received, answered) = direct();
+            received.received = Some(at);
             assert_eq!(
                 deliver_in_process(&received, deliver, 0, vec![5], b"vote".to_vec()),
                 taken,
@@ -223,7 +229,7 @@ mod tests {
         }
         assert!(matches!(
             engine_queue.recv().await,
-            Some(AppEngineMessage::CwIn { channel: 0, .. })
+            Some(AppEngineMessage::CwIn { channel: 0, received: Some(stamp), .. }) if stamp == at
         ));
     }
 
@@ -237,6 +243,7 @@ mod tests {
             _: u64,
             _: Vec<u8>,
             _: Vec<u8>,
+            _: Option<Instant>,
         ) -> RemoteDelivery {
             self.0
         }
@@ -261,6 +268,7 @@ mod tests {
                 0,
                 b"vote".to_vec(),
                 vec![5],
+                received.received,
                 received.ack,
             )
             .await;
@@ -311,6 +319,7 @@ mod tests {
             via: Vec::new(),
             direct: false,
             ack: None,
+            received: None,
         }
     }
 
