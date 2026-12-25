@@ -1395,6 +1395,7 @@ pub(super) fn encode_leaf(
         proof::encoding_owned_with_labels_bytes(n),
         stop,
         &|| super::near_grace(captured.epoch),
+        super::near_grace_from(captured.epoch),
     )
     .ok_or_else(|| unavailable("persistent encoding stopped waiting for memory".into()))?;
     let data = captured.leaf_data(prefix)?;

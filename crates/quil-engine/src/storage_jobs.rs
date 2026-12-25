@@ -882,13 +882,27 @@ pub fn reserve_until(bytes: u64, expired: &dyn Fn() -> bool) -> Option<Reservati
 /// nothing else of the node holding memory, strict (macOS) admission starts
 /// it alone on the host within the host's room (pressure not critical, the
 /// job within capacity: `Admission::due_alone_near`) rather than wait for
-/// the pressure to return to normal; never at critical pressure.
+/// the pressure to return to normal; never at critical pressure. Its wait's
+/// line names `near_from`, the GLOBAL frame from which `near` says so.
 pub fn reserve_until_near(
     bytes: u64,
     expired: &dyn Fn() -> bool,
     near: &dyn Fn() -> bool,
+    near_from: u64,
 ) -> Option<Reservation> {
-    admission().reserve_until_near(bytes, Urgency::Due, expired, near)
+    let near = Near {
+        reached: near,
+        from: Some(near_from),
+    };
+    admission().reserve_classed(bytes, Urgency::Due, None, true, false, expired, Some(near))
+}
+
+/// When work due now is near its window's end ([`reserve_until_near`]).
+#[derive(Clone, Copy)]
+struct Near<'a> {
+    reached: &'a dyn Fn() -> bool,
+    /// The GLOBAL frame it is reached at, where known, for the wait's line.
+    from: Option<u64>,
 }
 
 /// How long a verification a finalized frame waits on waits for memory in
@@ -1083,6 +1097,112 @@ struct HostMemory {
     /// Bytes a job running alone may take, where reported (macOS's
     /// `Snapshot::capacity`).
     capacity: Option<u64>,
+}
+
+/// What refused work due now near its window's end at the last pass
+/// ([`State::near_refused`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NearReason {
+    /// It is larger than the host's capacity: waiting does not start it.
+    OverCapacity,
+    /// The kernel's memory pressure is critical.
+    CriticalPressure,
+    /// Another process of the node holds memory for its jobs.
+    HeldElsewhere,
+    /// Another process of the node holds the host's alone lock.
+    AloneLockHeld,
+    /// Jobs of this process hold memory it does not fit beside, or every
+    /// slot.
+    HeldHere,
+    /// Beside a job holding memory, the memory available cannot be read.
+    MemoryUnknown,
+    /// A finalized frame's proof check waits for memory before it.
+    FrameCheckWaits,
+    /// Work due now before it in line holds its place.
+    QueueOrder,
+}
+
+impl NearReason {
+    fn name(self) -> &'static str {
+        match self {
+            Self::OverCapacity => "over_capacity",
+            Self::CriticalPressure => "critical_pressure",
+            Self::HeldElsewhere => "held_elsewhere",
+            Self::AloneLockHeld => "alone_lock_held",
+            Self::HeldHere => "held_here",
+            Self::MemoryUnknown => "memory_unknown",
+            Self::FrameCheckWaits => "frame_check_waits",
+            Self::QueueOrder => "queue_order",
+        }
+    }
+
+    /// What ends the refusal, for the operator.
+    fn action(self) -> &'static str {
+        match self {
+            Self::OverCapacity => {
+                "waiting does not start it: `bytes` is more than `capacity` (physical memory less \
+                 wired memory, this process's footprint and a floor). Lower the database cache \
+                 or the worker count, quit applications that wire memory, or add memory"
+            }
+            Self::CriticalPressure => {
+                "it starts once the kernel's pressure is below critical (4): quit other \
+                 applications, or lower the database cache or the worker count"
+            }
+            Self::HeldElsewhere => {
+                "it starts once the jobs of the node's other processes on this host end; if this \
+                 recurs, run fewer workers on this host"
+            }
+            Self::AloneLockHeld => {
+                "it starts once the job another process of the node runs alone on this host \
+                 ends; if this recurs, run fewer workers on this host"
+            }
+            Self::HeldHere => {
+                "it starts once the jobs this process runs (`jobs`, holding `reserved` bytes) \
+                 end; if this recurs, lower the worker count"
+            }
+            Self::MemoryUnknown => {
+                "this process cannot read the host's available memory, so it starts nothing \
+                 beside a running job; it starts once that job ends. Report it if it recurs"
+            }
+            Self::FrameCheckWaits => {
+                "it starts once the proof check a finalized frame waits on has run; if this \
+                 recurs, free memory on this host"
+            }
+            Self::QueueOrder => {
+                "it starts once the job before it in line starts or gives up: free memory on \
+                 this host (other applications, the database cache, the worker count)"
+            }
+        }
+    }
+}
+
+/// Work due now near its window's end refused by a pass, and the host's
+/// memory as that pass read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NearRefusal {
+    reason: NearReason,
+    memory: HostMemory,
+}
+
+/// Since when a waiting reservation has been refused near its window's end,
+/// and what refused it last.
+#[derive(Clone, Copy, Debug)]
+struct NearWait {
+    since: Instant,
+    reason: NearReason,
+}
+
+/// What refused work due now that fits the host's capacity,
+/// [`frame_alone_allowed`] or the host's alone lock, with `others` bytes
+/// held by other processes.
+fn refused_alone(others: u64, memory: HostMemory) -> NearReason {
+    if memory.pressure == Some(PRESSURE_CRITICAL) {
+        NearReason::CriticalPressure
+    } else if others > 0 {
+        NearReason::HeldElsewhere
+    } else {
+        NearReason::AloneLockHeld
+    }
 }
 
 /// Whether a proof check of `bytes` a finalized frame waits on may run
@@ -1910,6 +2030,12 @@ struct State {
     /// pass, by ticket: frames' checks wait for it while it waits
     /// ([`due_overdue`]).
     overdue: Vec<u64>,
+    /// What refused the work due now near its window's end that the last
+    /// pass left waiting, by ticket.
+    near_refused: HashMap<u64, NearRefusal>,
+    /// What refused the reservation last looked at, where only
+    /// [`Admission::fits`] knows.
+    refused: Option<NearRefusal>,
     /// Whether a reservation was asked for, given back, resized or left
     /// since the last pass.
     stale: bool,
@@ -2386,6 +2512,7 @@ impl Admission {
 
     /// [`Self::reserve_until`] for work that may start alone near its
     /// window's end, as `near` says ([`reserve_until_near`]).
+    #[cfg(test)]
     pub fn reserve_until_near(
         &'static self,
         bytes: u64,
@@ -2393,7 +2520,11 @@ impl Admission {
         expired: &dyn Fn() -> bool,
         near: &dyn Fn() -> bool,
     ) -> Option<Reservation> {
-        self.reserve_classed(bytes, urgency, None, true, false, expired, near)
+        let near = Near {
+            reached: near,
+            from: None,
+        };
+        self.reserve_classed(bytes, urgency, None, true, false, expired, Some(near))
     }
 
     /// What a verifier reservation of `bytes` waiting now sees.
@@ -2473,7 +2604,7 @@ impl Admission {
         yields: bool,
         expired: &dyn Fn() -> bool,
     ) -> Option<Reservation> {
-        self.reserve_classed(bytes, urgency, order, yields, false, expired, &|| false)
+        self.reserve_classed(bytes, urgency, order, yields, false, expired, None)
     }
 
     /// [`Self::reserve_ordered`] for work ahead, in parallel
@@ -2493,7 +2624,7 @@ impl Admission {
             yields,
             parallel,
             expired,
-            &|| false,
+            None,
         )
     }
 
@@ -2509,11 +2640,14 @@ impl Admission {
         yields: bool,
         parallel: bool,
         expired: &dyn Fn() -> bool,
-        near: &dyn Fn() -> bool,
+        near: Option<Near<'_>>,
     ) -> Option<Reservation> {
         let parallel = parallel && urgency == Urgency::Ahead;
+        let near = near.filter(|_| urgency == Urgency::Due);
+        // Strict admission alone waits for it to start work alone.
+        let alone_from_frame = near.filter(|_| self.strict_due).and_then(|near| near.from);
         // Not under the lock, as `expired`.
-        let mut is_near = urgency == Urgency::Due && near();
+        let mut is_near = near.is_some_and(|near| (near.reached)());
         let mut state = self.state();
         self.verifier_wait_lapsed(&mut state, Instant::now());
         let ticket = state.next_ticket;
@@ -2569,6 +2703,7 @@ impl Admission {
             .filter(|_| !urgency.verification());
         let mut seal_wait = None;
         let mut logged = started;
+        let mut near_wait: Option<NearWait> = None;
         while !self.take_grant(&mut state, ticket) {
             if urgency.verification() {
                 // The proof verifier's own lines, not a storage job's: its
@@ -2582,10 +2717,11 @@ impl Admission {
                 let gone = expired();
                 state = self.state();
                 if gone {
-                    self.leave(state, ticket, urgency, bytes, started);
+                    self.leave(state, ticket, urgency, bytes, started, None);
                     return None;
                 }
             }
+            let refusal = state.near_refused.get(&ticket).copied();
             if !waited {
                 waited = true;
                 let limit = self.limit(&state, bytes);
@@ -2609,7 +2745,7 @@ impl Admission {
                          for the memory and cores that work takes; it starts in its order once \
                          one of them ends: an expected wait"
                     );
-                } else {
+                } else if refusal.is_none() {
                     info!(
                         lane = job.as_ref().map(|job| job.lane.as_str()),
                         label = job.as_ref().map(|job| job.label),
@@ -2634,14 +2770,32 @@ impl Admission {
                             .unwrap_or(0),
                         due = urgency != Urgency::Ahead,
                         frame_check_waits = frame_check_waits(&state),
+                        alone_from_frame,
+                        global_frame = crate::storage_snapshot::global_frame(),
                         "storage job waits to start: `limit` is what binds: memory (the \
                          reservations held plus this job exceed the share), job_slots (every \
                          slot is held) or queue_order (it would fit, but a job ahead of it in \
                          order waits for memory and holds its place); work due now also waits \
                          while frame_check_waits (a finalized frame's check, here or in \
                          another process of the node, waits for the memory jobs hold); an \
-                         expected wait that ends when a job ends"
+                         expected wait that ends when a job ends, or, with `alone_from_frame`, \
+                         when the memory pressure returns to normal: else it is tried alone from \
+                         that GLOBAL frame, near its window's end (`global_frame`: the latest \
+                         seen)"
                     );
+                }
+            }
+            if let Some(refusal) = refusal {
+                let now = Instant::now();
+                let begins = near_wait.is_none();
+                let since = near_wait.map_or(now, |wait| wait.since);
+                near_wait = Some(NearWait {
+                    since,
+                    reason: refusal.reason,
+                });
+                if begins || now.saturating_duration_since(logged) >= self.due_wait_repeat {
+                    logged = now;
+                    self.log_near_refused(&state, job.as_ref(), bytes, refusal, since, started);
                 }
             }
             // Read after the pass that refused it: what it waits under now.
@@ -2663,7 +2817,7 @@ impl Admission {
             // Not under the lock: the caller's look may take its own.
             drop(state);
             let gone = expired();
-            let now_near = urgency == Urgency::Due && near();
+            let now_near = near.is_some_and(|near| (near.reached)());
             state = self.state();
             if now_near != is_near {
                 is_near = now_near;
@@ -2687,10 +2841,11 @@ impl Admission {
                 }
             }
             if gone {
-                self.leave(state, ticket, urgency, bytes, started);
+                self.leave(state, ticket, urgency, bytes, started, near_wait);
                 return None;
             }
-            if urgency == Urgency::Due && logged.elapsed() >= self.due_wait_repeat {
+            // Near its window's end, what refuses it is logged instead.
+            if urgency == Urgency::Due && !is_near && logged.elapsed() >= self.due_wait_repeat {
                 logged = Instant::now();
                 let look = state.last_look;
                 let limit = self.limit(&state, bytes);
@@ -2709,9 +2864,12 @@ impl Admission {
                     available = look.map(|look| look.available),
                     share = look.map(|look| look.share),
                     pressure = (self.memory)().pressure,
-                    "storage job due now still waits to start: `limit` is what binds, as in its \
-                     `storage job waits to start` line; its lane's later jobs wait behind it. \
-                     Logged every 10 minutes it waits"
+                    alone_from_frame,
+                    global_frame = crate::storage_snapshot::global_frame(),
+                    "storage job due now still waits to start: `limit` is what binds, and \
+                     `alone_from_frame` when it is tried alone, as in its `storage job waits to \
+                     start` line; its lane's later jobs wait behind it. Logged every 10 minutes \
+                     it waits"
                 );
             }
         }
@@ -2737,13 +2895,16 @@ impl Admission {
                 jobs,
                 due = urgency != Urgency::Ahead,
                 near = is_near,
+                near_refused_by = near_wait.map(|wait| wait.reason.name()),
+                near_refused_seconds = near_wait.map(|wait| wait.since.elapsed().as_secs_f64()),
                 seconds = started.elapsed().as_secs_f64(),
                 pressure = (self.memory)().pressure,
                 available = look.map(|look| look.available),
                 share = look.map(|look| look.share),
                 "storage job has its memory: `pressure` (macOS: normal 1, warning 2, critical \
                  4), `available` and `share` as last looked; `near` work due near its window's \
-                 end may start alone within the host's room"
+                 end may start alone within the host's room; `near_refused_seconds` how long \
+                 it was refused there, last by `near_refused_by`"
             );
         }
         // The next in line may fit beside this one.
@@ -2755,6 +2916,49 @@ impl Admission {
             labelling: false,
             verification: urgency.verification(),
         })
+    }
+
+    /// Warn that work of `bytes` due now, near its window's end, was
+    /// refused by `refusal`, `since` when and waiting since `started`.
+    fn log_near_refused(
+        &self,
+        state: &State,
+        job: Option<&JobName>,
+        bytes: u64,
+        refusal: NearRefusal,
+        since: Instant,
+        started: Instant,
+    ) {
+        let seal = job.and_then(|job| job.seal.as_ref());
+        let look = state.last_look;
+        warn!(
+            lane = job.map(|job| job.lane.as_str()),
+            label = job.map(|job| job.label),
+            epoch = job.and_then(|job| job.epoch),
+            seal_epoch = seal.map(|seal| seal.epoch),
+            filter = seal.map(|seal| seal.shown.as_str()),
+            reason = refusal.reason.name(),
+            bytes,
+            capacity = refusal.memory.capacity,
+            pressure = refusal.memory.pressure,
+            other_processes_bytes = state.others.bytes,
+            alone_lock_elsewhere =
+                state.alone_elsewhere || refusal.reason == NearReason::AloneLockHeld,
+            reserved = state.reserved,
+            jobs = state.holders,
+            slots = self.slots,
+            available = look.map(|look| look.available),
+            share = look.map(|look| look.share),
+            refused_seconds = since.elapsed().as_secs(),
+            waited_seconds = started.elapsed().as_secs(),
+            scope = "this node",
+            action = refusal.reason.action(),
+            "storage job due now is refused near its window's end: `reason` is what refused it, \
+             `action` what ends that. If it lasts, the window passes: a seat renews without its \
+             storage registration, a settlement's storage share is withheld. Logged every 10 \
+             minutes it lasts; the job's next line with `near_refused_seconds` says it started \
+             or gave up"
+        );
     }
 
     /// The [`binding_limit`] of a reservation of `bytes` waiting now.
@@ -2828,6 +3032,7 @@ impl Admission {
             state.passes += 1;
             state.passed_below = state.next_ticket;
         }
+        state.near_refused.clear();
         self.read_others(state);
         self.yield_to_elsewhere(state);
         self.ask_yields(state);
@@ -2850,6 +3055,7 @@ impl Admission {
                 break;
             }
             if holding == Some(rank) {
+                self.near_refused(state, waiting, NearReason::QueueOrder);
                 index += 1;
                 continue;
             }
@@ -2867,6 +3073,7 @@ impl Admission {
                     grants: 0,
                     logged: false,
                 });
+                self.near_refused(state, waiting, NearReason::FrameCheckWaits);
                 index += 1;
                 continue;
             }
@@ -2880,6 +3087,7 @@ impl Admission {
                 continue;
             }
             let alone = state.holders == 0;
+            state.refused = None;
             if self.fits(state, waiting.bytes, waiting.urgency, waiting.near) {
                 ahead_granted |= waiting.urgency == Urgency::Ahead;
                 state.waiting.remove(index);
@@ -2923,6 +3131,14 @@ impl Admission {
                 granted = true;
                 continue;
             }
+            let reason = if !alone {
+                NearReason::HeldHere
+            } else if state.others.bytes > 0 {
+                NearReason::HeldElsewhere
+            } else {
+                NearReason::AloneLockHeld
+            };
+            self.near_refused(state, waiting, reason);
             if alone && waiting.urgency == Urgency::Ahead {
                 alone_short.get_or_insert(waiting.bytes);
             } else if self.holds_place(state, waiting.ticket, waiting.urgency, waiting.bytes) {
@@ -2930,6 +3146,12 @@ impl Admission {
             }
             skipped.push((waiting.ticket, rank));
             index += 1;
+        }
+        // Not looked at: every slot is held.
+        state.refused = None;
+        for unseen in index..state.waiting.len() {
+            let waiting = state.waiting[unseen];
+            self.near_refused(state, waiting, NearReason::HeldHere);
         }
         state.overdue = over
             .into_iter()
@@ -2941,6 +3163,29 @@ impl Admission {
             self.changed.notify_all();
         }
         self.publish(state);
+    }
+
+    /// Note that this pass refused `waiting`, if near its window's end, for
+    /// `reason` or what [`Self::fits`] noted ([`State::refused`]); larger
+    /// than the host's capacity, for that whatever else holds: it stays
+    /// refused once the rest ends.
+    fn near_refused(&self, state: &mut State, waiting: Waiting, reason: NearReason) {
+        let noted = state.refused.take();
+        if !waiting.near {
+            return;
+        }
+        let mut refusal = noted.unwrap_or_else(|| NearRefusal {
+            reason,
+            memory: (self.memory)(),
+        });
+        if refusal
+            .memory
+            .capacity
+            .is_some_and(|capacity| waiting.bytes > capacity)
+        {
+            refusal.reason = NearReason::OverCapacity;
+        }
+        state.near_refused.insert(waiting.ticket, refusal);
     }
 
     /// The work due now held back while frames' checks waited for memory
@@ -3373,7 +3618,8 @@ impl Admission {
 
     /// `ticket`'s reservation leaves the queue: its work's window passed
     /// while it waited ([`reserve_until`]). Granted meanwhile but not taken
-    /// up, its memory is given back.
+    /// up, its memory is given back. `near_wait` is its refusal near its
+    /// window's end, ended here.
     fn leave(
         &self,
         mut state: MutexGuard<'_, State>,
@@ -3381,6 +3627,7 @@ impl Admission {
         urgency: Urgency,
         bytes: u64,
         started: Instant,
+        near_wait: Option<NearWait>,
     ) {
         if let Some(index) = state
             .waiting
@@ -3404,6 +3651,7 @@ impl Admission {
             }
         }
         state.passed.remove(&ticket);
+        state.near_refused.remove(&ticket);
         state.stale = true;
         self.publish(&state);
         if !state
@@ -3427,12 +3675,15 @@ impl Admission {
         info!(
             bytes,
             due = urgency != Urgency::Ahead,
+            near_refused_by = near_wait.map(|wait| wait.reason.name()),
+            near_refused_seconds = near_wait.map(|wait| wait.since.elapsed().as_secs_f64()),
             seconds = started.elapsed().as_secs_f64(),
             waiting,
             jobs,
             "storage job leaves the queue for memory: its work's window passed while it waited, \
              so it takes neither memory nor a place before other jobs (its own line says which \
-             window)"
+             window); `near_refused_seconds` how long it was refused near the window's end, last \
+             by `near_refused_by`"
         );
         self.changed.notify_all();
     }
@@ -3465,7 +3716,11 @@ impl Admission {
         // labelling ahead, rather than bypassing its physical-memory budget;
         // near its window's end it may start alone within the host's room.
         let reservation = if self.strict_due {
-            self.reserve_until_near(bytes, Urgency::Due, expired, near)
+            let near = Near {
+                reached: near,
+                from: Some(crate::storage_snapshot::settlement_near_from(epoch)),
+            };
+            self.reserve_classed(bytes, Urgency::Due, None, true, false, expired, Some(near))
         } else {
             self.settle_beside(bytes)
                 .or_else(|| self.reserve_until(bytes, Urgency::Due, expired))
@@ -3483,7 +3738,7 @@ impl Admission {
                  refuses it and withholds the member's storage share for the epoch's unproven \
                  roots unless an earlier send landed; its lane's next job runs now. The jobs' \
                  memory share stayed below the part: see this lane's `storage job waits to \
-                 start` lines, and free memory (other applications, the database cache, the \
+                 start` and `refused near its window's end` lines, and free memory (other applications, the database cache, the \
                  worker count)"
             );
         }
@@ -3608,9 +3863,14 @@ impl Admission {
         if state.holders >= self.slots {
             return false;
         }
-        self.share(state).is_some_and(|share| {
-            u128::from(state.reserved) + u128::from(others) + u128::from(bytes) <= u128::from(share)
-        })
+        let Some(share) = self.share(state) else {
+            state.refused = Some(NearRefusal {
+                reason: NearReason::MemoryUnknown,
+                memory: (self.memory)(),
+            });
+            return false;
+        };
+        u128::from(state.reserved) + u128::from(others) + u128::from(bytes) <= u128::from(share)
     }
 
     /// Note a proof check of `bytes` waiting now ([`Starved::note`]), its
@@ -3798,6 +4058,10 @@ impl Admission {
         let alone =
             frame_alone_allowed(others, memory, bytes, Duration::ZERO, Duration::MAX, false);
         if alone != FrameAlone::Fits || !self.take_alone(state) {
+            state.refused = Some(NearRefusal {
+                reason: refused_alone(others, memory),
+                memory,
+            });
             return false;
         }
         info!(

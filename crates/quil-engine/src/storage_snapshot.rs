@@ -659,9 +659,15 @@ fn near_grace(epoch: u64) -> bool {
 
 /// [`near_grace`] at GLOBAL frame `frame`.
 fn near_grace_at(epoch: u64, frame: u64) -> bool {
+    frame >= near_grace_from(epoch)
+}
+
+/// The GLOBAL frame from which `epoch`'s renewal's grace frame is near
+/// ([`near_grace`]).
+fn near_grace_from(epoch: u64) -> u64 {
     let grace = crate::app_shard_metadata::storage_snapshot_grace();
     let end = quil_types::consensus::storage_snapshot_frame(epoch).saturating_add(grace);
-    end.saturating_sub(frame) <= (grace / NEAR_GRACE_SHARE).max(1)
+    end.saturating_sub((grace / NEAR_GRACE_SHARE).max(1))
 }
 
 /// The frames left at GLOBAL frame `frame` to the renewal's grace frame for
@@ -1308,6 +1314,7 @@ fn encode_member_until(
             encoding_bytes(planned_nodes),
             &|| stop() || late(),
             &|| near_grace(captured.epoch),
+            near_grace_from(captured.epoch),
         );
         let Some(mut memory) = memory.filter(|_| !stop()) else {
             return Err(stopped());
@@ -1759,9 +1766,14 @@ pub fn settlement_closed(epoch: u64, frame: u64) -> bool {
 /// settlement then may start alone on the host within its room
 /// ([`settlement_memory`]).
 fn settlement_near_end(epoch: u64) -> bool {
+    global_frame().is_some_and(|frame| frame >= settlement_near_from(epoch))
+}
+
+/// The GLOBAL frame from which the settlement window of `epoch` is near its
+/// end ([`settlement_near_end`]).
+pub(crate) fn settlement_near_from(epoch: u64) -> u64 {
     let (from, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
-    let near = (until.saturating_sub(from) / NEAR_GRACE_SHARE).max(1);
-    global_frame().is_some_and(|frame| until.saturating_sub(frame) <= near)
+    until.saturating_sub((until.saturating_sub(from) / NEAR_GRACE_SHARE).max(1))
 }
 
 /// Reserve `bytes` for the settlement of `epoch`
