@@ -251,3 +251,65 @@ async fn the_scan_line_counts_callers_and_names_none() {
         assert!(!line.contains(&name), "a caller is named in {line}");
     }
 }
+
+/// The line of the busiest forest reader, as an operator sees it: every
+/// count, and nothing that names the reader.
+#[test]
+fn the_busiest_forest_reader_has_one_line() {
+    #[derive(Clone, Default)]
+    struct Written(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Written {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let busiest = BusiestReader {
+        readers: 41,
+        more_readers: false,
+        percent_of_bytes: 38,
+        same_as_before: Some(true),
+        blob_keys: 90_000,
+        blob_bytes: 31_000_000,
+        repeated_blob_keys: Some(60_000),
+        node_keys: 1_200,
+        leaves: 88_000,
+        listings_from_start: 3,
+        shards: 2,
+        global_percent: 97,
+        versions: 4,
+    };
+    let written = Written::default();
+    let writer = written.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || log_forest_reader(EVERY, &busiest));
+    let line = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+    println!("{line}");
+    assert_eq!(line.lines().count(), 1, "one line");
+    for field in [
+        "interval_s=600",
+        "callers=41",
+        "percent_of_bytes=38",
+        "same_as_last_interval=true",
+        "blob_keys=90000",
+        "blob_bytes=31000000",
+        "blob_keys_asked_again=60000",
+        "node_keys=1200",
+        "leaves_listed=88000",
+        "listings_from_start=3",
+        "shards=2",
+        "global_percent=97",
+        "tree_versions=4",
+    ] {
+        assert!(
+            line.contains(&format!(" {field} ")) || line.contains(&format!(" {field}\n")),
+            "{field} is missing from: {line}"
+        );
+    }
+}

@@ -10,6 +10,7 @@ use quil_types::proto::global;
 use quil_types::proto::global::global_service_server::GlobalService;
 use quil_types::store::ShardsStore;
 
+use crate::forest_readers::ForestReaders;
 use crate::request_budget;
 
 /// The longest shard key a peer asks `GetAppShards` for: this node's own
@@ -1211,7 +1212,7 @@ fn or_cached_prefix(
 }
 
 /// The GLOBAL prover tree's id, also the app part of its blobs' ShardKey.
-const PROVER_TREE: [u8; 32] = [0xff; 32];
+pub(crate) const PROVER_TREE: [u8; 32] = [0xff; 32];
 
 /// Whether `shard_key` keys the GLOBAL prover tree's blobs. That tree is
 /// never split, so a blob version names one tree's version, whose head says
@@ -2211,6 +2212,8 @@ impl GlobalService for GlobalRpcServer {
             .collect();
         let (deadline, _caller) = BatchDeadline::start(FOREST_BATCH_BUDGET);
         let (shard_id, phase, keys) = (req.shard_id, req.phase, req.node_keys);
+        let readers = ForestReaders::process();
+        let (reader, tree) = (peer.clone(), readers.tree(&shard_id));
         let nodes = if hits.iter().all(Option::is_some) {
             answer_batch(keys, hits, &deadline, |_| None)
         } else {
@@ -2234,6 +2237,7 @@ impl GlobalService for GlobalRpcServer {
                 unserved,
             )?
         };
+        readers.served_nodes(reader.as_deref(), tree, &nodes);
         Ok(Response::new(global::GetForestNodesResponse { nodes }))
     }
 
@@ -2327,6 +2331,9 @@ impl GlobalService for GlobalRpcServer {
             Some(key(&req.after, "after")?)
         };
         let (shard_id, phase, version) = (req.shard_id, req.phase, req.version);
+        let readers = ForestReaders::process();
+        let (reader, tree) = (peer.clone(), readers.tree(&shard_id));
+        let from_start = after.is_none() && first == [0; 32];
         let listed = forest_read(self.forest_server.clone(), peer, move |s| {
             s.serve_leaves(&shard_id, phase, version, &first, &last, after.as_ref())
         })
@@ -2337,6 +2344,18 @@ impl GlobalService for GlobalRpcServer {
             ));
         };
         FOREST_LEAVES_LISTED.fetch_add(leaves.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let bytes = leaves
+            .iter()
+            .map(|(key, value)| (key.len() + value.len()) as u64)
+            .sum();
+        readers.served_leaves(
+            reader.as_deref(),
+            tree,
+            version,
+            from_start,
+            leaves.len(),
+            bytes,
+        );
         Ok(Response::new(global::GetForestLeavesResponse {
             leaves: leaves
                 .into_iter()
@@ -2386,6 +2405,8 @@ impl GlobalService for GlobalRpcServer {
             .collect();
         let (deadline, _caller) = BatchDeadline::start(FOREST_BATCH_BUDGET);
         let (shard_key, phase, keys) = (req.shard_key, req.phase, req.blobs);
+        let readers = ForestReaders::process();
+        let (reader, asked) = (peer.clone(), readers.asked_blobs(&shard_key, phase, &keys));
         let blobs = if hits.iter().all(Option::is_some) {
             answer_batch(keys, hits, &deadline, |_| None)
         } else {
@@ -2421,6 +2442,7 @@ impl GlobalService for GlobalRpcServer {
                 unserved,
             )?
         };
+        readers.served_blobs(reader.as_deref(), &asked, &blobs);
         Ok(Response::new(global::GetVertexBlobsResponse { blobs }))
     }
 
@@ -3880,6 +3902,17 @@ mod forest_read_tests {
             self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Some([id, &version.unwrap_or(0).to_be_bytes()].concat())
         }
+        fn serve_leaves(
+            &self,
+            _: &[u8],
+            _: u32,
+            _: u64,
+            _: &[u8; 32],
+            _: &[u8; 32],
+            _: Option<&[u8; 32]>,
+        ) -> Option<(Vec<([u8; 32], Vec<u8>)>, bool)> {
+            Some((vec![([1; 32], vec![9; 68]); 2], true))
+        }
         fn resolve_root(&self, _: &[u8], _: u32, _: [u8; 32]) -> Option<(u64, u64)> {
             None
         }
@@ -4031,6 +4064,66 @@ mod forest_read_tests {
             .await;
         assert_eq!(refused.unwrap_err().code(), tonic::Code::ResourceExhausted);
         assert_eq!(forest.reads(), 0);
+    }
+
+    /// Listings, node reads and blob reads of one caller, of the GLOBAL tree
+    /// and of an application's, all count for it.
+    #[tokio::test]
+    async fn every_batched_forest_read_counts_for_its_reader() {
+        use crate::peer_auth_middleware::AuthenticatedPeer;
+        let peer = quil_p2p::PeerId::random();
+        fn from<T>(peer: quil_p2p::PeerId, mut request: Request<T>) -> Request<T> {
+            request.extensions_mut().insert(AuthenticatedPeer {
+                peer_id: peer,
+                falcon_public_key: Vec::new(),
+            });
+            request
+        }
+        let server =
+            GlobalRpcServer::new(Arc::new(NoFrames)).with_forest_server(CountingForest::new(7));
+        for after in [Vec::new(), vec![1; 32]] {
+            let listing = Request::new(global::GetForestLeavesRequest {
+                shard_id: PROVER_TREE.to_vec(),
+                phase: 0,
+                version: 7,
+                first: vec![0; 32],
+                last: vec![0xff; 32],
+                after,
+            });
+            server.get_forest_leaves(from(peer, listing)).await.unwrap();
+        }
+        let nodes = Request::new(global::GetForestNodesRequest {
+            shard_id: vec![0x62; 32],
+            phase: 0,
+            node_keys: vec![vec![3; 40]; 3],
+        });
+        server.get_forest_nodes(from(peer, nodes)).await.unwrap();
+        let prover: Vec<u8> = [0x51, 0x52, 0x53].into_iter().chain(PROVER_TREE).collect();
+        for _ in 0..2 {
+            let blobs = blob_request(prover.clone(), &[(&[4; 32], 6), (&[5; 32], 6)]);
+            server.get_vertex_blobs(from(peer, blobs)).await.unwrap();
+        }
+        let busiest = ForestReaders::process().take().unwrap();
+        assert_eq!(
+            busiest,
+            crate::forest_readers::BusiestReader {
+                readers: 1,
+                more_readers: false,
+                percent_of_bytes: 100,
+                same_as_before: None,
+                blob_keys: 4,
+                blob_bytes: 4 * 40,
+                repeated_blob_keys: Some(2),
+                node_keys: 3,
+                leaves: 4,
+                listings_from_start: 1,
+                shards: 2,
+                // 400 bytes of leaves and 160 of blobs, beside 120 of nodes.
+                global_percent: 82,
+                versions: 2,
+            },
+            "what its listings, node reads and blob reads took"
+        );
     }
 }
 
