@@ -50,7 +50,9 @@ Regression tests: `behaviour::tests` (`reproduces_graft_topics_recorded_without_
 
 `src/stream_buffers.rs`, `src/protocol.rs` (`GossipsubCodec`, `poll_flush_outbound`), `src/handler.rs`: `asynchronous_codec::Framed` keeps one buffer per direction for the life of the stream and never shrinks it, so upstream holds, for every peer, up to twice the largest message each stream ever carried. A buffer over 64 KiB is now given up at the first message that takes less than a quarter of it, or when the handler is polled after 10 seconds without a large one; what the last read brought of the next message moves to a small buffer. Large messages in a row reuse the buffer (a fresh one for each halved the throughput at 15 MiB), and so do small ones. An outgoing frame gets its buffer in one allocation of its size, and an incoming one once a quarter of it has arrived. A message the peer has not taken yet stays held, within the send queue's limits. `Behaviour::stream_buffer_bytes` counts what all streams hold, for the node's operator log.
 
-Regression tests: `stream_buffer_tests` and `stream_buffers::tests`.
+`EnabledHandler` is generic over its substream, so that tests can poll it over an in-memory pipe.
+
+Regression tests: `stream_buffer_tests`, `stream_buffers::tests` and `handler::tests`.
 
 ## PRUNE backoffs for topics the node has not joined
 

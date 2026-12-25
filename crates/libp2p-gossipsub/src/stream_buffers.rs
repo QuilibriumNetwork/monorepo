@@ -61,9 +61,10 @@ impl HeldBuffer {
         }
     }
 
-    /// Notes the allocation of `buffer` after bytes were added to it. A buffer's capacity
-    /// shrinks as bytes are taken from its front while the allocation stays, so only a rise
-    /// counts.
+    /// Notes the allocation of `buffer` after bytes were added to it. `capacity()` omits the
+    /// prefix already taken from the buffer's front, while the allocation keeps it. So only a
+    /// rise counts, and a buffer that regrows behind such a prefix counts for less than its
+    /// allocation until its capacity next rises or it is released.
     pub(crate) fn grown(&mut self, buffer: &BytesMut) {
         let capacity = buffer.capacity();
         if capacity > self.bytes {
@@ -95,6 +96,12 @@ impl HeldBuffer {
     /// Whether a large buffer has been of no use for `quiet`.
     pub(crate) fn unused_for(&self, quiet: Duration) -> bool {
         self.is_large() && self.last_filled.is_some_and(|at| at.elapsed() >= quiet)
+    }
+
+    /// Sets when a message last made use of the buffer, for tests of the quiet period.
+    #[cfg(test)]
+    pub(crate) fn set_last_filled(&mut self, at: Instant) {
+        self.last_filled = Some(at);
     }
 
     /// Replaces a large `buffer` whose message has passed with a small one, which takes over
