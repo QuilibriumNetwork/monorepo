@@ -187,7 +187,7 @@ fn recovery_waits(rig: &mut Rig, logged: bool) {
         frame: rig.engine.last_materialized_frame + 1,
         since: now,
         refused: None,
-        logged: logged.then_some(now),
+        logged: logged.then_some((now, ProofWaitPath::Replay)),
     });
 }
 

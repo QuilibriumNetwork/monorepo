@@ -19,7 +19,7 @@
 //! recovery replays one frame at a time, each queueing only its own proofs
 //! when reached, and verdicts live in memory, so a restarted member verifies
 //! every confidential frame of its session again, one after another. Once
-//! its archive recovery's frame waits for proofs ([`ProofWait`]`.logged`),
+//! its archive recovery's frame waits for proofs ([`ProofWait::recovering`]),
 //! the same prewarm runs past that frame ([`Cause::CatchUp`]); it ends once
 //! the cursor passed every frame it fetched with no frame waiting, or past
 //! [`MAX_LIFETIME`]; one runs per waiting frame. A member that waits only on the frame consensus just
@@ -39,15 +39,13 @@
 //! seat goes or past [`MAX_LIFETIME`]; its queued submissions are then
 //! dropped. It logs its start, one line per fetch, an overrun past
 //! [`OVERRUN`] and its end.
-//!
-//! [`ProofWait`]: super::ProofWait
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 
-use super::{AppConsensusEngine, DeliveryFrameSource, SessionWait, StartContext};
+use super::{AppConsensusEngine, DeliveryFrameSource, ProofWait, SessionWait, StartContext};
 use crate::admission_verify::{self, AdmissionQueue, SeatOffer, SeatRun};
 
 /// Frames one fetch reads at most.
@@ -415,13 +413,13 @@ impl AppConsensusEngine {
     /// `queue`'s seat lane.
     pub(super) fn step_catch_up_prewarm(&mut self, queue: &Arc<AdmissionQueue>, now: Instant) {
         let cursor = self.last_materialized_frame;
-        // A wait an archive recovery logged: frames past it are committed
+        // A wait an archive recovery found: frames past it are committed
         // and an archive serves them. One on the frame consensus just
         // finalized has none past it yet.
         let waits = self
             .proof_wait
             .filter(|wait| wait.frame == cursor + 1)
-            .filter(|wait| wait.logged.is_some());
+            .filter(ProofWait::recovering);
         match self.seat_prewarm.run.as_ref().map(|run| run.cause) {
             Some(Cause::Seat) => return,
             Some(Cause::CatchUp) => {}
