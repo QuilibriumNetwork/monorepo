@@ -8,19 +8,25 @@ use std::sync::{MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 
 #[path = "execution_adoption.rs"]
 mod adoption;
+#[path = "captured_maps.rs"]
+mod captured_maps;
 pub use adoption::PreparedCrdtAdoption;
+pub(in crate::crdt) use captured_maps::{CaptureReports, CapturedHeads, CapturedMaps};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExecutionForkLimits {
     pub overlay: quil_forest::OverlayLimits,
-    /// Canonical map entries and nested vectors, checked before cloning.
-    /// Optional observer key journals use remaining headroom and degrade to
+    /// Map entries and nested vectors a branch added or changed since its
+    /// own capture, checked before a capture of it shares them. Entries it
+    /// only holds are not counted: applications only ever add up. Optional
+    /// observer key journals use remaining headroom and degrade to
     /// invalidation instead of contributing to consensus execution budgets.
     pub max_metadata_entries: usize,
     /// Conservative logical allocation estimate, not an allocator/RSS limit.
     pub max_metadata_bytes: usize,
 }
 
+/// What a branch added to or changed of the metadata it was captured with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExecutionMetadataUsage {
     pub entries: usize,
@@ -46,6 +52,14 @@ fn read<T>(lock: &RwLock<T>) -> Result<RwLockReadGuard<'_, T>> {
     lock.read().map_err(|_| {
         QuilError::ExecutionUnavailable("execution capture metadata lock poisoned".into())
     })
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn unread(error: impl std::fmt::Display) -> QuilError {
+    QuilError::ExecutionUnavailable(format!("captured heads: {error}"))
 }
 
 impl HypergraphCrdt {
@@ -117,6 +131,16 @@ impl HypergraphCrdt {
         }
     }
 
+    /// What a capture of this CRDT would charge against
+    /// [`ExecutionForkLimits`] now, without capturing.
+    pub fn execution_metadata_usage(&self) -> Result<ExecutionMetadataUsage> {
+        let mut budget = MetadataBudget::unlimited();
+        let maps = CapturedMaps::of(self)?;
+        let covered = read(&self.covered_prefix)?.len();
+        budget.charge_capture(&maps, self.capture_base.as_deref(), covered)?;
+        Ok(budget.usage)
+    }
+
     pub fn lock_execution_capture(&self) -> Result<ExecutionCapture<'_>> {
         let forest = self.forest_write_lock.lock().map_err(|_| {
             QuilError::ExecutionUnavailable("execution capture forest lock poisoned".into())
@@ -133,20 +157,52 @@ impl HypergraphCrdt {
 }
 
 struct MetadataBudget {
-    limits: ExecutionForkLimits,
+    max_entries: usize,
+    max_bytes: usize,
     usage: ExecutionMetadataUsage,
 }
 
 impl MetadataBudget {
+    fn new(limits: ExecutionForkLimits) -> Self {
+        Self {
+            max_entries: limits.max_metadata_entries,
+            max_bytes: limits.max_metadata_bytes,
+            usage: Default::default(),
+        }
+    }
+
+    fn unlimited() -> Self {
+        Self {
+            max_entries: usize::MAX,
+            max_bytes: usize::MAX,
+            usage: Default::default(),
+        }
+    }
+
+    /// Charge a capture of `maps`, a branch's since `base` found them. A
+    /// state that is no branch has no base and holds nothing of its own.
+    fn charge_capture(
+        &mut self,
+        maps: &CapturedMaps,
+        base: Option<&CapturedMaps>,
+        covered: usize,
+    ) -> Result<()> {
+        self.charge(0, 4096)?;
+        if let Some(base) = base {
+            maps.charge_since(base, self)?;
+        }
+        self.vector(covered, std::mem::size_of::<i32>())
+    }
+
     fn charge(&mut self, entries: usize, bytes: usize) -> Result<()> {
         let next = self
             .usage
             .entries
             .checked_add(entries)
             .zip(self.usage.bytes.checked_add(bytes));
-        let Some((entries, bytes)) = next.filter(|(e, b)| {
-            *e <= self.limits.max_metadata_entries && *b <= self.limits.max_metadata_bytes
-        }) else {
+        let Some((entries, bytes)) =
+            next.filter(|(e, b)| *e <= self.max_entries && *b <= self.max_bytes)
+        else {
             return Err(QuilError::ExecutionUnavailable(
                 "execution metadata budget exceeded".into(),
             ));
@@ -160,13 +216,18 @@ impl MetadataBudget {
     }
 
     fn vector(&mut self, len: usize, width: usize) -> Result<()> {
+        self.vector_of(1, len, width)
+    }
+
+    /// A vector that counts as `entries`.
+    fn vector_of(&mut self, entries: usize, len: usize, width: usize) -> Result<()> {
         let bytes = len
             .checked_mul(width)
             .and_then(|n| n.checked_add(32))
             .ok_or_else(|| {
                 QuilError::ExecutionUnavailable("execution metadata size overflow".into())
             })?;
-        self.charge(1, bytes)
+        self.charge(entries, bytes)
     }
 }
 
@@ -231,122 +292,43 @@ impl ExecutionCapture<'_> {
                 "execution capture forest/record store mismatch".into(),
             ));
         }
-        let roots = read(&source.prover_root_by_frame)?;
-        let world_sizes = read(&source.world_size_by_frame)?;
-        let phase_versions = read(&source.phase_versions)?;
-        let global_versions = read(&source.global_versions)?;
-        let prefixes = read(&source.app_shard_prefixes)?;
-        let bit_paths = read(&source.app_shard_bit_paths)?;
-        let shard_metadata = read(&source.shard_metadata)?;
-        let sizes = read(&source.sub_meta)?;
+        let started = std::time::Instant::now();
+        let maps = Arc::new(CapturedMaps::of(source)?);
         let covered = read(&source.covered_prefix)?;
-        let mut budget = MetadataBudget {
-            limits,
-            usage: Default::default(),
-        };
-        budget.charge(0, 4096)?;
-        for root in roots.values() {
-            budget.entry()?;
-            budget.vector(root.len(), 1)?;
-        }
-        for _ in world_sizes.values() {
-            budget.entry()?;
-        }
-        for (key, _) in phase_versions.keys() {
-            budget.entry()?;
-            budget.vector(key.len(), 1)?;
-        }
-        for _ in global_versions.values() {
-            budget.entry()?;
-        }
-        for paths in prefixes.values() {
-            budget.entry()?;
-            budget.vector(paths.len(), std::mem::size_of::<Vec<u32>>())?;
-            for path in paths {
-                budget.vector(path.len(), std::mem::size_of::<u32>())?;
-            }
-        }
-        for (app, paths) in bit_paths.iter() {
-            if paths.len() != prefixes.get(app).map_or(1, Vec::len) {
-                return Err(QuilError::ExecutionUnavailable(
-                    "execution capture has misaligned bit paths".into(),
-                ));
-            }
-            budget.entry()?;
-            budget.vector(paths.len(), std::mem::size_of::<Vec<bool>>())?;
-            for path in paths {
-                budget.vector(path.len(), std::mem::size_of::<bool>())?;
-            }
-        }
-        for meta in shard_metadata.values() {
-            budget.entry()?;
-            budget.vector(meta.commitment.len(), std::mem::size_of::<Vec<u8>>())?;
-            for root in &meta.commitment {
-                budget.vector(root.len(), 1)?;
-            }
-            let bytes = usize::try_from(meta.size.bits().div_ceil(8)).map_err(|_| {
-                QuilError::ExecutionUnavailable("execution metadata size overflow".into())
-            })?;
-            budget.vector(bytes, 1)?;
-        }
-        for key in sizes.keys() {
-            budget.entry()?;
-            budget.vector(key.len(), 1)?;
-        }
-        budget.vector(covered.len(), std::mem::size_of::<i32>())?;
+        maps.check_alignment()?;
+        let mut budget = MetadataBudget::new(limits);
+        budget.charge_capture(&maps, source.capture_base.as_deref(), covered.len())?;
 
+        let point = forest.head_point().map_err(unread)?;
         let (fork_forest, overlay) =
             forest.fork_execution_overlay(limits.overlay).map_err(|e| {
                 QuilError::ExecutionUnavailable(format!("execution overlay capture: {e}"))
             })?;
         let result = (|| {
             // Cached heads must agree with the captured database, including
-            // after external resets. Never transplant a stale version cache.
-            for ((shard, phase), version) in phase_versions.iter() {
-                if *phase >= PHASES.len()
-                    || fork_forest
-                        .read_head_version(shard, PHASES[*phase])
-                        .map_err(|e| {
-                            QuilError::ExecutionUnavailable(format!("captured phase head: {e}"))
-                        })?
-                        != Some(*version)
-                {
-                    return Err(QuilError::ExecutionUnavailable(
-                        "execution capture phase version mismatch".into(),
-                    ));
-                }
-                if fork_forest
-                    .shard_phase_root(shard, PHASES[*phase], *version)
-                    .map_err(|e| {
-                        QuilError::ExecutionUnavailable(format!("captured phase root: {e}"))
-                    })?
-                    .is_none()
-                {
-                    return Err(QuilError::ExecutionUnavailable(
-                        "execution capture phase head has no root".into(),
-                    ));
-                }
-            }
-            for (bucket, version) in global_versions.iter() {
-                if fork_forest.read_global_head_version(*bucket).map_err(|e| {
-                    QuilError::ExecutionUnavailable(format!("captured global head: {e}"))
-                })? != Some(*version)
-                {
-                    return Err(QuilError::ExecutionUnavailable(
-                        "execution capture global version mismatch".into(),
-                    ));
-                }
-                if fork_forest
-                    .global_root(*bucket, *version)
-                    .map_err(|e| {
-                        QuilError::ExecutionUnavailable(format!("captured global root: {e}"))
-                    })?
-                    .is_none()
-                {
-                    return Err(QuilError::ExecutionUnavailable(
-                        "execution capture global head has no root".into(),
-                    ));
-                }
+            // after external resets. A head an earlier capture read is read
+            // again once it was written, by whatever handle, which is asked
+            // after the view was taken so that no write up to it is missed.
+            let seen = match &source.capture_base {
+                Some(base) => forest
+                    .heads_written_since(None)
+                    .map_err(unread)?
+                    .map(|written| (base.clone(), written)),
+                None => match lock(&source.captured_heads).as_ref() {
+                    Some(heads) => forest
+                        .heads_written_since(Some(&heads.point))
+                        .map_err(unread)?
+                        .map(|written| (heads.maps.clone(), written)),
+                    None => None,
+                },
+            };
+            let seen = seen.as_ref().map(|(maps, written)| (&**maps, written));
+            maps.check_heads(&fork_forest, seen)?;
+            if let Some(point) = point {
+                *lock(&source.captured_heads) = Some(CapturedHeads {
+                    point,
+                    maps: maps.clone(),
+                });
             }
             let store = store_for_overlay(overlay.clone())?;
             if store.backing_store_identity() != Some(BackingStoreIdentity::of(&overlay)) {
@@ -355,8 +337,6 @@ impl ExecutionCapture<'_> {
                 ));
             }
             store.set_covered_prefix(&covered)?;
-            // Collect maps afresh, so sparse capacity retained by the source
-            // cannot bypass the entry/byte bounds checked above.
             let crdt = Arc::new(HypergraphCrdt {
                 store,
                 prover: source.prover.clone(),
@@ -364,38 +344,19 @@ impl ExecutionCapture<'_> {
                 trial: Default::default(),
                 forest_version: AtomicU64::new(source.forest_version.load(Ordering::Acquire)),
                 forest_write_lock: std::sync::Mutex::new(()),
-                prover_root_by_frame: RwLock::new(
-                    roots.iter().map(|(k, v)| (*k, v.clone())).collect(),
-                ),
-                world_size_by_frame: RwLock::new(
-                    world_sizes.iter().map(|(k, v)| (*k, *v)).collect(),
-                ),
-                phase_versions: RwLock::new(
-                    phase_versions
-                        .iter()
-                        .map(|(k, v)| (k.clone(), *v))
-                        .collect(),
-                ),
-                global_versions: RwLock::new(
-                    global_versions.iter().map(|(k, v)| (*k, *v)).collect(),
-                ),
-                app_shard_prefixes: RwLock::new(
-                    prefixes.iter().map(|(k, v)| (*k, v.clone())).collect(),
-                ),
-                app_shard_bit_paths: RwLock::new(
-                    bit_paths.iter().map(|(k, v)| (*k, v.clone())).collect(),
-                ),
+                prover_root_by_frame: RwLock::new(maps.roots.clone()),
+                world_size_by_frame: RwLock::new(maps.world_sizes.clone()),
+                phase_versions: RwLock::new(maps.phase_versions.clone()),
+                global_versions: RwLock::new(maps.global_versions.clone()),
+                app_shard_prefixes: RwLock::new(maps.prefixes.clone()),
+                app_shard_bit_paths: RwLock::new(maps.bit_paths.clone()),
                 layout_rebuilds: RwLock::new(Default::default()),
                 pending: RwLock::new(Default::default()),
                 pending_blobs: RwLock::new(Default::default()),
                 pending_records: RwLock::new(Default::default()),
-                shard_metadata: RwLock::new(
-                    shard_metadata
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                ),
-                sub_meta: RwLock::new(sizes.iter().map(|(k, v)| (k.clone(), *v)).collect()),
+                shard_metadata: RwLock::new(maps.shard_metadata.clone()),
+                sub_meta: RwLock::new(maps.sizes.clone()),
+                capture_reports: source.capture_reports.clone(),
                 staged_sizes_base: RwLock::new(Default::default()),
                 sizes_warmed: AtomicBool::new(true),
                 exact_sizes: AtomicBool::new(source.exact_sizes.load(Ordering::Acquire)),
@@ -450,6 +411,8 @@ impl ExecutionCapture<'_> {
                         .committed_rows()
                         .map(|rows| rows.for_branch(&overlay)),
                 ),
+                capture_base: Some(maps),
+                captured_heads: Default::default(),
             });
             Ok(ExecutionFork {
                 crdt,
@@ -457,8 +420,13 @@ impl ExecutionCapture<'_> {
                 metadata: budget.usage,
             })
         })();
-        if result.is_err() {
-            overlay.close();
+        match &result {
+            Ok(fork) => {
+                if let Some(maps) = &fork.crdt.capture_base {
+                    maps.report(&source.capture_reports, started, budget.usage);
+                }
+            }
+            Err(_) => overlay.close(),
         }
         result
     }

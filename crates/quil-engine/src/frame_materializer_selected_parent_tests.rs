@@ -13,6 +13,8 @@ use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
 mod fh_anchor_repro_tests;
 #[path = "frame_materializer_finalization_tests.rs"]
 mod finalization_tests;
+#[path = "frame_materializer_held_state_tests.rs"]
+mod held_state_tests;
 #[path = "frame_materializer_lease_verify_tests.rs"]
 mod lease_verify_tests;
 #[path = "frame_materializer_pipeline_tests.rs"]
@@ -2546,6 +2548,10 @@ fn executor_within(
     lower: impl FnOnce(&mut quil_forest::OverlayLimits),
 ) -> GlobalParentExecutor {
     let mut branch = limits();
+    // The node's metadata caps: only the overlay's are under test.
+    let node = GlobalParentLimits::default().branch.execution.state;
+    branch.execution.state.max_metadata_entries = node.max_metadata_entries;
+    branch.execution.state.max_metadata_bytes = node.max_metadata_bytes;
     lower(&mut branch.execution.state.overlay);
     GlobalParentExecutor::new(
         rig.source.clone(),
@@ -2995,8 +3001,9 @@ fn messages_behind_a_stopped_one_are_weighed_by_what_they_write() {
 }
 
 /// A frame whose execution a cap other than the delta's refuses (here one
-/// record's) is no more a parent members can execute than one past the
-/// delta cap: the leader proves it again without the message that did it.
+/// record's, for a whole ancestry) is no more a parent members can execute
+/// than one past the delta cap: the leader proves it again without the
+/// message that did it.
 #[test]
 fn a_proposal_past_the_record_cap_is_trimmed_to_one_members_execute() {
     let (rig, raw) = rig_with_paid_bundles(&[&[400_000], &[0], &[0], &[0]]);
@@ -3006,7 +3013,7 @@ fn a_proposal_past_the_record_cap_is_trimmed_to_one_members_execute() {
         assert!(rig.collector.add_message(1, message.clone()));
     }
     let capped = Arc::new(executor_within(&rig, |overlay| {
-        overlay.max_record_bytes = 200_000
+        overlay.max_record_bytes = 200_000 / GlobalParentLimits::default().max_ancestors
     }));
     executes_as_parent(&rig, &capped, &parent).expect("the parent fits the record cap");
     let proposed = proposed_frame(&rig, &capped, &parent);

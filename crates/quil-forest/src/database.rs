@@ -779,6 +779,16 @@ struct WriteLedger {
     /// row. A retention pass can delete 100,000 distinct keys for one row.
     /// Keep the full-key journal and write stamps exact for other readers.
     row_journal: Option<(usize, WatchedJournal)>,
+    /// Per forest namespace, the tree heads written since a reader first
+    /// asked ([`CoordinatedDb::tree_heads_since`]).
+    tree_heads: BTreeMap<Vec<u8>, WatchedJournal>,
+}
+
+/// The prefix of every tree head of the forest in `namespace`.
+pub(crate) fn tree_head_prefix(namespace: &[u8]) -> Vec<u8> {
+    let mut prefix = namespace.to_vec();
+    prefix.push(crate::forest::HEAD_MARK);
+    prefix
 }
 
 /// Distinct watched keys the journal keeps (those written since the reader's
@@ -1129,6 +1139,7 @@ impl CoordinatedDb {
                 watched: general,
                 journal: None,
                 row_journal: None,
+                tree_heads: BTreeMap::new(),
             }),
             projection_namespace: OnceLock::new(),
             state,
@@ -1481,6 +1492,32 @@ impl CoordinatedDb {
         Ok(changed)
     }
 
+    /// The sequence from which [`Self::tree_heads_since`] lists the heads
+    /// written in `namespace`; the first request starts their journal.
+    pub(crate) fn tree_heads_point(&self, namespace: &[u8]) -> Result<u64, DatabaseCommitError> {
+        let mut guard = self.lock_writes()?;
+        let sequence = self.0.db.latest_sequence_number();
+        guard
+            .ledger
+            .tree_heads
+            .entry(namespace.to_vec())
+            .or_insert_with(|| WatchedJournal::starting_at(sequence));
+        Ok(sequence)
+    }
+
+    /// The head keys written in `namespace` after `sequence`, or `None` when
+    /// they cannot all be listed, or a range of the forest's keys, which may
+    /// hold a head's root, was deleted since.
+    pub(crate) fn tree_heads_since(
+        &self,
+        namespace: &[u8],
+        sequence: u64,
+    ) -> Result<Option<Vec<Vec<u8>>>, DatabaseCommitError> {
+        let guard = self.lock_writes()?;
+        let heads = guard.ledger.tree_heads.get(namespace);
+        Ok(heads.and_then(|heads| heads.rows_since(sequence)))
+    }
+
     pub fn snapshot(&self) -> Snapshot<'_> {
         self.0.db.snapshot()
     }
@@ -1735,6 +1772,9 @@ impl CoordinatedDb {
         if let Some((_, rows)) = guard.ledger.row_journal.as_mut() {
             *rows = WatchedJournal::starting_at(sequence);
         }
+        for heads in guard.ledger.tree_heads.values_mut() {
+            *heads = WatchedJournal::starting_at(sequence);
+        }
         caught_up?;
         guard.ledger.general = WriteStamp::at(sequence);
         Ok(())
@@ -1839,12 +1879,31 @@ impl DatabaseWriteGuard<'_> {
             .map_or(WatchedWrite::None, |prefixes| {
                 watched_writes(batch.data(), prefixes, list)
             });
+        let heads: Vec<_> = self
+            .ledger
+            .tree_heads
+            .keys()
+            .map(|namespace| {
+                let ranges = std::slice::from_ref(namespace);
+                writes_under(batch.data(), &[tree_head_prefix(namespace)], ranges, true)
+            })
+            .collect();
         let started = std::time::Instant::now();
         let written = match self.database.0.state.take_fault() {
             Some(fault) => Err(fault),
             None => self.database.0.db.write_opt(batch, options),
         };
         let took = started.elapsed();
+        for (journal, heads) in self.ledger.tree_heads.values_mut().zip(heads) {
+            // Recorded even for a failed write, as the watched keys are.
+            let heads = if written.is_ok() {
+                heads
+            } else {
+                WatchedWrite::Unlisted
+            };
+            let sequence = self.database.0.db.latest_sequence_number();
+            journal.record_rows(sequence, &heads, usize::MAX);
+        }
         THREAD_WRITE_US.with(|us| us.set(us.get().saturating_add(took.as_micros() as u64)));
         self.database.0.times.wrote(took);
         ALL_STORES.wrote(took);
@@ -2059,6 +2118,17 @@ fn batch_may_write_under(batch: &[u8], prefixes: &[Vec<u8>]) -> bool {
 /// record or a count mismatch counts as an unlisted write under every prefix,
 /// as does a range deletion reaching one.
 fn watched_writes(batch: &[u8], prefixes: &[Vec<u8>], list: bool) -> WatchedWrite {
+    writes_under(batch, prefixes, prefixes, list)
+}
+
+/// [`watched_writes`], where a deleted range reaching one of `ranges` counts
+/// as unlisted in place of one reaching `prefixes`.
+fn writes_under(
+    batch: &[u8],
+    prefixes: &[Vec<u8>],
+    ranges: &[Vec<u8>],
+    list: bool,
+) -> WatchedWrite {
     fn varint(rest: &mut &[u8]) -> Option<usize> {
         let mut value = 0u32;
         for shift in (0..35).step_by(7) {
@@ -2095,7 +2165,7 @@ fn watched_writes(batch: &[u8], prefixes: &[Vec<u8>], list: bool) -> WatchedWrit
                 }
             }
         };
-        let mut range = |begin: &[u8], end: &[u8]| unlisted |= range_meets(prefixes, begin, end);
+        let mut range = |begin: &[u8], end: &[u8]| unlisted |= range_meets(ranges, begin, end);
         while let Some((&tag, tail)) = rest.split_first() {
             rest = tail;
             match tag {
@@ -2534,6 +2604,53 @@ mod watched_write_tests {
         journal.record_rows(5, &batch(0, MAX_JOURNALED_KEYS + 1), width);
         assert!(journal.rows_since(4).is_none());
         assert_eq!(journal.rows_since(5), Some(vec![]));
+    }
+
+    /// Every handle's head writes are listed. A deleted range of the forest's
+    /// keys may hold a head's root, so nothing is known after one.
+    #[test]
+    fn written_tree_heads_are_listed_until_a_range_of_the_forest_is_deleted() {
+        use crate::{Forest, HeadPoint, Phase, WrittenHeads};
+        let dir = tempfile::tempdir().unwrap();
+        let db = CoordinatedDb::new(DB::open_default(dir.path()).unwrap());
+        let forest = Forest::with_namespace(db.clone(), b"f/".to_vec());
+        let other = Forest::with_namespace(db.clone(), b"g/".to_vec());
+        let point = forest.head_point().unwrap().unwrap();
+        let since = |point: &HeadPoint| forest.heads_written_since(Some(point)).unwrap();
+        assert_eq!(since(&point), Some(WrittenHeads::default()));
+        assert_eq!(forest.heads_written_since(None).unwrap(), None);
+        let foreign = other.head_point().unwrap().unwrap();
+        assert_eq!(since(&foreign), None, "a point of another forest");
+
+        let handle = Forest::with_namespace(db.clone(), b"f/".to_vec());
+        handle
+            .write_head_version(b"shard", Phase::HyperedgeAdds, 4)
+            .unwrap();
+        handle.write_global_head_version(9, 4).unwrap();
+        other
+            .write_head_version(b"elsewhere", Phase::VertexAdds, 4)
+            .unwrap();
+        db.put(b"f/\x03node", b"value").unwrap();
+        let written = WrittenHeads {
+            phases: vec![(b"shard".to_vec(), Phase::HyperedgeAdds as usize)],
+            globals: vec![9],
+        };
+        let mut heads = since(&point).unwrap();
+        heads.globals.sort_unstable();
+        assert_eq!(heads, written);
+        assert_eq!(
+            since(&forest.head_point().unwrap().unwrap()),
+            Some(WrittenHeads::default())
+        );
+
+        other
+            .reset_shard_phase_tree(b"elsewhere", Phase::VertexAdds)
+            .unwrap();
+        assert_eq!(since(&point), Some(heads), "another forest's range");
+        forest
+            .reset_shard_phase_tree(b"other", Phase::VertexAdds)
+            .unwrap();
+        assert_eq!(since(&point), None, "TREE-HEADS: a range was deleted");
     }
 
     #[test]
