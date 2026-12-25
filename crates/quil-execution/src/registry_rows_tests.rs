@@ -28,14 +28,27 @@ fn random_row(rng: &mut Rng) -> Vec<u8> {
             field_leaf("prover:Prover", "Seniority", rng.below(1000).to_be_bytes().to_vec()),
         ]),
         2..=4 => {
-            let owner = if rng.below(8) == 0 { vec![9u8; 20] } else { row_address(rng.below(10)).to_vec() };
-            build_sub_tree(vec![
+            // An empty owner does not decode.
+            let owner = match rng.below(16) {
+                0 | 1 => vec![9u8; 20],
+                2 => Vec::new(),
+                _ => row_address(rng.below(10)).to_vec(),
+            };
+            let mut fields = vec![
                 type_hash_leaf(cls),
                 field_leaf(cls, "Prover", owner),
                 field_leaf(cls, "Status", vec![rng.below(5) as u8]),
                 field_leaf(cls, "ConfirmationFilter", filters[rng.below(3) as usize].clone()),
                 field_leaf(cls, "LastActiveFrameNumber", rng.below(100).to_be_bytes().to_vec()),
-            ])
+            ];
+            if rng.below(2) == 0 {
+                let release = crate::global_intrinsic::prover_release::Release { version: [2, 1, 0], patch: 26, subpatch: 3 };
+                fields.push(field_leaf(cls, "RingEpoch", rng.below(5).to_be_bytes().to_vec()));
+                fields.push(field_leaf(cls, "RingSeniority", rng.below(5).to_be_bytes().to_vec()));
+                fields.push(field_leaf(cls, "Ring", vec![rng.below(3) as u8]));
+                fields.push(field_leaf(cls, "Release", release.to_bytes().to_vec()));
+            }
+            build_sub_tree(fields)
         }
         5 if rng.below(2) == 0 => {
             // A hash registration (epochs 1 and 2 in these tests), sealed or
@@ -173,6 +186,124 @@ fn row_updates_leave_what_a_full_refresh_leaves() {
         }
     }
     assert!(updates > 250, "updates applied: {updates}");
+    quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+}
+
+/// What the rows of a store hold, read without the row index: every row
+/// charged, each effective one decoded in both passes.
+fn scanned_without_an_index(
+    adds: &std::collections::BTreeMap<[u8; 32], Vec<u8>>,
+    removes: &std::collections::BTreeMap<[u8; 32], Vec<u8>>,
+) -> InMemoryProverRegistry {
+    let shard = quil_store::encoding::prover_registry_shard();
+    let mut budget = RegistryBudget::new(RegistryLimits::UNBOUNDED).unwrap();
+    let mut largest = 0;
+    for value in adds.values().chain(removes.values()) {
+        budget.input(64, value.len(), true).unwrap();
+        largest = largest.max(value.len());
+    }
+    let effective: Vec<(Vec<u8>, Vec<u8>)> = adds
+        .iter()
+        .filter(|(address, _)| !removes.contains_key(*address))
+        .map(|(address, value)| ([&shard.l2[..], &address[..]].concat(), value.clone()))
+        .collect();
+    let mut registry = InMemoryProverRegistry::new();
+    registry.decode_vertices(&effective, &mut budget).unwrap();
+    registry.resource_usage = budget.usage;
+    (registry.largest_row, registry.largest_value) = (64 + largest, largest);
+    registry.from_rows = true;
+    registry
+}
+
+// The index keeps rows that feed no record by kind alone. After a refresh and
+// after every kind of row update the registry must hold what a scan of the
+// same rows without the index gives, and an archive's committee what the scan
+// of the committed tree gives.
+#[test]
+fn indexed_rows_leave_what_a_scan_without_the_index_reads() {
+    use std::collections::BTreeMap;
+    quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(1));
+    let limits = RegistryLimits::UNBOUNDED;
+    for archive in [false, true] {
+        let (_tmp, store) = temp_store();
+        let crdt = quil_hypergraph::HypergraphCrdt::new(store.clone(), Arc::new(quil_types::crypto::NoopInclusionProver));
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let (mut adds, mut removes) = (BTreeMap::new(), BTreeMap::new());
+        let refresh = || {
+            let mut registry = InMemoryProverRegistry::new();
+            let snapshot = store.capture_tree_snapshot().unwrap().unwrap();
+            registry.refresh_rows(snapshot.as_ref(), limits, archive, None).unwrap();
+            registry
+        };
+        for n in 0..24 {
+            let row = random_row(&mut rng);
+            put_row(&store, "adds", &row_address(n), Some(&row));
+            adds.insert(row_address(n), row);
+        }
+        let mut updated = refresh();
+        // Rows added, changed, deleted, tombstoned and untombstoned; then
+        // provers, allocations, rewards, unknown rows, leaf roots, seats and
+        // snapshots compared.
+        let (mut edits, mut kinds, mut scans) = ([0usize; 5], [0usize; 7], 0);
+        for round in 0..200 {
+            let mut written: BTreeMap<[u8; 32], registry_rows::Written> = BTreeMap::new();
+            for _ in 0..1 + rng.below(4) {
+                let address = row_address(rng.below(26));
+                let entry = written.entry(address).or_default();
+                let edit = rng.below(10);
+                let (phase, rows, value) = match edit {
+                    0..=5 => ("adds", &mut adds, Some(random_row(&mut rng))),
+                    6 => ("adds", &mut adds, None),
+                    7 => ("removes", &mut removes, Some(vec![7; 1 + rng.below(9) as usize])),
+                    _ => ("removes", &mut removes, None),
+                };
+                put_row(&store, phase, &address, value.as_deref());
+                let held = match &value {
+                    Some(value) => rows.insert(address, value.clone()).is_some(),
+                    None => rows.remove(&address).is_some(),
+                };
+                match edit {
+                    0..=5 => edits[usize::from(held)] += 1,
+                    6 => edits[2] += usize::from(held),
+                    7 => edits[3] += usize::from(!held && adds.contains_key(&address)),
+                    _ => edits[4] += usize::from(held && adds.contains_key(&address)),
+                }
+                entry.adds |= phase == "adds";
+                entry.removes |= phase == "removes";
+            }
+            let expected = scanned_without_an_index(&adds, &removes);
+            let snapshot = store.capture_tree_snapshot().unwrap().unwrap();
+            assert!(updated.update_rows(snapshot.as_ref(), &written, limits, None).unwrap(), "round {round}");
+            let fresh = refresh();
+            assert_eq!(fresh.content(), expected.content(), "refresh, archive {archive}, round {round}");
+            assert_eq!(updated.content(), expected.content(), "update, archive {archive}, round {round}");
+            for (kind, held) in kinds.iter_mut().zip([
+                expected.prover_vertex_count, expected.allocation_vertex_count, expected.reward_vertex_count,
+                expected.unknown_vertex_count, expected.leaf_root_vertex_count, expected.seat_cache.len(),
+                expected.snapshot_cache.len(),
+            ]) {
+                *kind += held;
+            }
+
+            for registry in [&fresh, &updated] {
+                let indexed = registry.rows.as_ref().unwrap().committee_scan(None).unwrap();
+                assert!(archive || indexed.is_none());
+                // No scan: two rows name one seat, and the reader takes the tree.
+                let Some(indexed) = indexed else { continue };
+                let full = CommittedProverScan::try_scan(&crdt).unwrap();
+                assert_eq!(indexed.addr_to_pubkey, full.addr_to_pubkey, "round {round}");
+                assert_eq!(indexed.seniority, full.seniority, "round {round}");
+                assert_eq!(indexed.ring_keys, full.ring_keys, "round {round}");
+                assert_eq!(indexed.releases, full.releases, "round {round}");
+                assert_eq!(indexed.seats, full.seats, "round {round}");
+                assert_eq!(format!("{:?}", indexed.allocations), format!("{:?}", full.allocations), "round {round}");
+                scans += 1;
+            }
+        }
+        assert!(edits.iter().all(|n| *n > 0), "edits seen: {edits:?}");
+        assert!(kinds.iter().all(|n| *n > 0), "rows seen: {kinds:?}");
+        assert!(!archive || scans > 100, "committees compared: {scans}");
+    }
     quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
 }
 
