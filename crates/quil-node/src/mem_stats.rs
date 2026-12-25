@@ -644,6 +644,11 @@ pub struct JemallocStats {
     /// grows with the address space jemalloc tracks, `retained` included.
     /// `None` when its read failed.
     pub metadata: Option<u64>,
+    /// Bytes purged since the process started, by any arena's decay or a
+    /// purge call: a count that only rises, so unlike `dirty` or
+    /// `resident` its change is not net of concurrent allocation. `None`
+    /// when a read failed.
+    pub purged: Option<u64>,
 }
 
 /// jemalloc's index for "every arena" in `arena.<i>.*` and the merged
@@ -662,10 +667,10 @@ pub fn jemalloc_stats() -> Option<JemallocStats> {
     stats_from(jemalloc_read_usize)
 }
 
-/// The figures as `read` returns them, one `size_t` mallctl each. The
-/// core figures are required; `metadata` is absent when its read fails,
-/// so the stats line and the purge check that needs only the core
-/// figures stay.
+/// The figures as `read` returns them, one word-sized mallctl each. The
+/// core figures are required; `metadata` and `purged` are absent when
+/// their reads fail, so the stats line and the purge check that needs
+/// only the core figures stay.
 #[cfg(not(target_env = "msvc"))]
 fn stats_from(read: impl Fn(&[u8]) -> Option<usize>) -> Option<JemallocStats> {
     let page = read(b"arenas.page\0")?;
@@ -682,13 +687,17 @@ fn stats_from(read: impl Fn(&[u8]) -> Option<usize>) -> Option<JemallocStats> {
         dirty: pages("pdirty")?,
         muzzy: pages("pmuzzy")?,
         metadata: bytes(b"stats.metadata\0"),
+        purged: pages("dirty_purged")
+            .zip(pages("muzzy_purged"))
+            .map(|(dirty, muzzy)| dirty + muzzy),
     })
 }
 
-/// One `size_t` mallctl value, or `None` when the read fails.
+/// One word-sized mallctl value, or `None` when the read fails.
 #[cfg(not(target_env = "msvc"))]
 fn jemalloc_read_usize(name: &[u8]) -> Option<usize> {
-    // SAFETY: callers name only mallctls whose C type is `size_t`.
+    // SAFETY: callers name only mallctls whose C type is `size_t` or
+    // `uint64_t`; jemalloc refuses a read of any other width than its own.
     unsafe { tikv_jemalloc_ctl::raw::read::<usize>(name).ok() }
 }
 
@@ -969,6 +978,32 @@ mod jemalloc_breakdown_tests {
                 !missing,
                 "absent_logged: {}",
                 lines[0]
+            );
+        }
+    }
+
+    /// The purged count adds both kinds of page; without either it is
+    /// unread, and the core figures stay.
+    #[test]
+    fn the_purged_count_needs_both_page_counts() {
+        for missing in [None, Some("dirty_purged"), Some("muzzy_purged")] {
+            let read = |name: &[u8]| {
+                let name = std::str::from_utf8(name).unwrap().trim_end_matches('\0');
+                if missing.is_some_and(|m| name.ends_with(m)) {
+                    return None;
+                }
+                Some(match name.rsplit('.').next() {
+                    Some("page") => 4096,
+                    Some("dirty_purged") => 5,
+                    Some("muzzy_purged") => 2,
+                    _ => 1,
+                })
+            };
+            let j = stats_from(read).expect("purged_dropped_line");
+            assert_eq!(
+                j.purged,
+                missing.is_none().then_some(7 * 4096),
+                "purged_misread without {missing:?}"
             );
         }
     }
