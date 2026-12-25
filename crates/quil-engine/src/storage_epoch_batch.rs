@@ -3302,10 +3302,13 @@ fn proof_reservation(seats: &[PreparedSeat], persistent: bool) -> Result<u64> {
 
 /// Prove `seats` as a storage job (`crate::storage_jobs`), once the memory
 /// proving takes is free, and publish the proof, each seat's settlement once
-/// ([`claim_settlements`]). A settlement alone proves in a moment and seals
-/// nothing: it goes in a lane of its own, never behind the member's sealing
-/// proofs, and its memory never waits behind seals
-/// (`crate::storage_snapshot::settlement_memory`), nor past its window.
+/// ([`claim_settlements`]). A settlement sent alone seals nothing: it goes
+/// in a lane of its own, never behind the member's sealing proofs. Its
+/// memory waits until its window closes at most, and near that end it may
+/// start alone on the host (`crate::storage_snapshot::settlement_memory_in`);
+/// so does that of any proof of settlements only on persistent storage's
+/// schedule. A proof with a part that seals waits for its memory without
+/// end.
 fn prove_and_publish(seats: Vec<PreparedSeat>, publish: Publish) {
     let held = Proving::hold(&seats);
     prove_held(seats, publish, held);
@@ -3313,6 +3316,16 @@ fn prove_and_publish(seats: Vec<PreparedSeat>, publish: Publish) {
 
 /// [`prove_and_publish`], `held` ([`Proving`]) until its job ends.
 fn prove_held(seats: Vec<PreparedSeat>, publish: Publish, held: Arc<Proving>) {
+    prove_held_in(crate::storage_jobs::admission(), seats, publish, held);
+}
+
+/// [`prove_held`], its memory reserved from `admission`.
+fn prove_held_in(
+    admission: &'static crate::storage_jobs::Admission,
+    seats: Vec<PreparedSeat>,
+    publish: Publish,
+    held: Arc<Proving>,
+) {
     let stamped = note_proved(&seats);
     let alone = seats
         .iter()
@@ -3338,17 +3351,20 @@ fn prove_held(seats: Vec<PreparedSeat>, publish: Publish, held: Arc<Proving>) {
             return Ok(());
         }
         let bytes = proof_reservation(&seats, persistent)?;
-        let _memory = if alone && !persistent {
+        let settles_only = seats
+            .iter()
+            .all(|seat| seat.part.settles && !seat.part.seals);
+        let _memory = if alone || (persistent && settles_only) {
             // Its latest epoch's window closes last: GLOBAL refuses every
             // settlement it carries from then.
             let epoch = seats.iter().map(|seat| seat.part.epoch).max().unwrap_or(0);
-            match crate::storage_snapshot::settlement_memory(bytes, epoch) {
+            match crate::storage_snapshot::settlement_memory_in(admission, bytes, epoch) {
                 Some(memory) => memory,
                 // Unpublished, its stamps go back as it drops.
                 None => return Ok(()),
             }
         } else {
-            crate::storage_jobs::reserve(bytes)
+            admission.reserve(bytes)
         };
         // Memory may have taken a while: GLOBAL may have settled more.
         let Some(seats) = rebuilt(seats, &publish) else {
@@ -5447,6 +5463,211 @@ mod tests {
                 opened,
             },
             solo: true,
+        }
+    }
+
+    /// Persistent settlements to prove in one job under a strict (macOS)
+    /// admission whose share is below what they reserve.
+    struct AboveShare {
+        admission: &'static crate::storage_jobs::Admission,
+        seats: Vec<PreparedSeat>,
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        /// The job's hold on its seats, gone once it ended.
+        job: std::sync::Weak<Proving>,
+    }
+
+    impl AboveShare {
+        fn prove(seats: Vec<PreparedSeat>) -> Self {
+            quil_types::consensus::set_persistent_storage_epoch_for_thread(Some(1500));
+            let bytes = proof_reservation(&seats, true).expect("a reservation");
+            // Three quarters of what is available is the jobs' share.
+            let admission = crate::storage_jobs::Admission::strict_with_available_for_tests(bytes);
+            let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+            let publish: Publish = {
+                let sent = sent.clone();
+                Arc::new(move |bytes| sent.lock().unwrap().push(bytes))
+            };
+            let held = Proving::hold(&seats);
+            let job = Arc::downgrade(&held);
+            prove_held_in(admission, seats.clone(), publish, held);
+            quil_types::consensus::set_persistent_storage_epoch_for_thread(None);
+            Self {
+                admission,
+                seats,
+                sent,
+                job,
+            }
+        }
+
+        /// Whether the job ended; false once it waits for its memory
+        /// through passes that began after this call.
+        fn ends(&self) -> bool {
+            let hang = Instant::now() + Duration::from_secs(300);
+            while self.job.strong_count() > 0 {
+                if self.admission.waits_through_for_tests(3) {
+                    return false;
+                }
+                assert!(
+                    Instant::now() < hang,
+                    "setup: the proof job neither waits nor ends"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        }
+
+        /// The settlements that went out, sorted.
+        fn settled(&self) -> Vec<SettlementKey> {
+            let sent = self.sent.lock().unwrap();
+            let mut keys: Vec<_> = sent
+                .iter()
+                .flat_map(|bytes| settlements_in(bytes))
+                .collect();
+            keys.sort();
+            keys
+        }
+    }
+
+    /// A small settlement of `member` at epoch 1500 that proves.
+    fn small_settlement(member: u8, shard: u8, solo: bool) -> PreparedSeat {
+        let mut seat = provable_settlement([member; 32], vec![shard; 35], 1500, 4, 2, 1 << 10);
+        seat.solo = solo;
+        seat
+    }
+
+    /// The first GLOBAL frame of epoch 1500's settlement window, the first
+    /// near its end, and its end.
+    fn window_1500() -> (u64, u64, u64) {
+        let (from, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(1500);
+        let near = crate::storage_snapshot::settlement_near_from(1500);
+        assert!(from < near && near < until, "setup: {from} {near} {until}");
+        (from, near, until)
+    }
+
+    /// On persistent storage's schedule a proof of settlements only, above
+    /// the jobs' share under strict (macOS) admission, starts alone near the
+    /// end of its window: sent alone, sent first through its member's
+    /// collection, or of several. It waited until the window had closed.
+    #[test]
+    fn persistent_settlements_above_the_share_start_alone_near_their_windows_end() {
+        let (_, near, _) = window_1500();
+        crate::storage_snapshot::note_global_frame(near);
+        for (kind, seats) in [
+            ("sent alone", vec![small_settlement(0xb1, 0x70, true)]),
+            ("sent first", vec![small_settlement(0xb2, 0x70, false)]),
+            (
+                "several",
+                vec![
+                    small_settlement(0xb3, 0x70, true),
+                    small_settlement(0xb3, 0x71, true),
+                ],
+            ),
+        ] {
+            let proof = AboveShare::prove(seats);
+            assert!(
+                proof.ends(),
+                "PERSISTENT-NEAR-WAITS: a settlement proof ({kind}) still waits for memory near \
+                 its window's end"
+            );
+            let mut want: Vec<_> = proof.seats.iter().map(settlement_key).collect();
+            want.sort();
+            assert_eq!(
+                proof.settled(),
+                want,
+                "{kind}: each settlement goes out once"
+            );
+        }
+    }
+
+    /// Such a settlement does not start alone before its window's end is
+    /// near: it would push other applications' memory out for nothing.
+    #[test]
+    fn a_persistent_settlement_above_the_share_waits_until_its_windows_end_is_near() {
+        let (_, near, _) = window_1500();
+        crate::storage_snapshot::note_global_frame(near - 1);
+        let proof = AboveShare::prove(vec![small_settlement(0xb4, 0x70, true)]);
+        assert!(
+            !proof.ends(),
+            "PERSISTENT-EARLY: a settlement above the share started before its window's end was \
+             near"
+        );
+        assert_eq!(proof.admission.held_bytes(), 0);
+        assert!(proof.settled().is_empty());
+        crate::storage_snapshot::note_global_frame(near);
+        assert!(proof.ends(), "it still waits near its window's end");
+        assert_eq!(proof.settled().len(), 1);
+    }
+
+    /// Such a settlement stops waiting as its window closes, unsent, and its
+    /// stamps go back: they would drop its worker's next part as one a proof
+    /// on its way covers.
+    #[test]
+    fn a_persistent_settlement_gives_up_as_its_window_closes_and_returns_its_stamps() {
+        let (from, _, until) = window_1500();
+        crate::storage_snapshot::note_global_frame(from);
+        let proof = AboveShare::prove(vec![small_settlement(0xb5, 0x70, true)]);
+        assert!(!proof.ends(), "setup: the settlement did not wait");
+        let stamped = || {
+            let proved = proved().lock().unwrap();
+            proved
+                .iter()
+                .any(|((member, _), stamps)| *member == [0xb5; 32] && !stamps.is_empty())
+        };
+        assert!(
+            stamped(),
+            "setup: the settlement has no stamp while it waits"
+        );
+        crate::storage_snapshot::note_global_frame(until);
+        assert!(
+            proof.ends(),
+            "PERSISTENT-KEPT: a settlement still waits for memory after its window closed"
+        );
+        assert!(proof.settled().is_empty(), "sent after its window closed");
+        assert_eq!(proof.admission.held_bytes(), 0);
+        assert!(
+            !stamped() && !recently_proved(&proof.seats[0]),
+            "PERSISTENT-STAMPS: a settlement given up kept its stamps"
+        );
+    }
+
+    /// The proofs of a member's 109 collected settlements, a lane each,
+    /// together reserve no more than the jobs' share of what is available,
+    /// however many ask at once; the others start as those end. Each judged
+    /// by itself, all five started, on more than the host had available.
+    #[test]
+    fn a_members_collected_settlements_together_stay_within_the_jobs_share() {
+        const GIB: u64 = 1 << 30;
+        let (from, ..) = window_1500();
+        crate::storage_snapshot::note_global_frame(from);
+        quil_types::consensus::set_persistent_storage_epoch_for_thread(Some(1500));
+        let seats = (0..109).map(|shard| small_settlement(0xb6, shard, false));
+        let proofs = chunks(seats.collect(), chunk_leaves(), chunk_bytes());
+        quil_types::consensus::set_persistent_storage_epoch_for_thread(None);
+        let sizes: Vec<_> = proofs.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [23, 23, 23, 23, 17], "setup: the proofs' seats");
+        let admission = crate::storage_jobs::Admission::with_available_for_tests(8 * GIB);
+        let (memory, granted) = std::sync::mpsc::channel();
+        for proof in &proofs {
+            let bytes = proof_reservation(proof, true).expect("a reservation");
+            let memory = memory.clone();
+            std::thread::spawn(move || {
+                let _ = memory.send(crate::storage_snapshot::settlement_memory_in(
+                    admission, bytes, 1500,
+                ));
+            });
+        }
+        admission.waits_of_for_tests(proofs.len());
+        let held = admission.held_bytes();
+        assert!(
+            held <= 6 * GIB,
+            "SETTLEMENTS-OVER-SHARE: {held} bytes reserved at once of a 6 GiB share"
+        );
+        for _ in &proofs {
+            let memory = granted.recv_timeout(Duration::from_secs(120));
+            assert!(
+                memory.is_ok_and(|memory| memory.is_some()),
+                "a settlement never had its turn"
+            );
         }
     }
 

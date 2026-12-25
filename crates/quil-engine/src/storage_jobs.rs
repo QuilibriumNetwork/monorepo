@@ -70,8 +70,9 @@
 //! A node's processes on one host (a master and its standalone workers)
 //! admit their jobs together ([`install_host_ledger`],
 //! [`crate::storage_ledger`]): each counts what the others' reservations
-//! hold against the jobs' share and the others' leaves labelled ahead
-//! against [`ahead_jobs_for`]; work due now waiting in one asks the others'
+//! hold against the jobs' share, what their settlements hold against the
+//! headroom beside it and the others' leaves labelled ahead against
+//! [`ahead_jobs_for`]; work due now waiting in one asks the others'
 //! labelling ahead to give its memory back and start no more; and one
 //! process at a time runs work due now beyond the share alone. Each
 //! process admitting its own, several could hold the share of the host's
@@ -107,6 +108,9 @@ pub(crate) use frame_verifier_tests::VerifierLines;
 
 #[cfg(test)]
 mod due_near_tests;
+
+#[cfg(test)]
+mod settlement_sum_tests;
 
 #[cfg(test)]
 mod settlement_expiry_tests;
@@ -894,7 +898,16 @@ pub fn reserve_until_near(
         reached: near,
         from: Some(near_from),
     };
-    admission().reserve_classed(bytes, Urgency::Due, None, true, false, expired, Some(near))
+    admission().reserve_classed(
+        bytes,
+        Urgency::Due,
+        None,
+        true,
+        false,
+        false,
+        expired,
+        Some(near),
+    )
 }
 
 /// When work due now is near its window's end ([`reserve_until_near`]).
@@ -1764,6 +1777,9 @@ impl Reservation {
         if let Some(yielding) = state.yielding.get_mut(&self.ticket) {
             yielding.bytes = bytes;
         }
+        if let Some(settling) = state.settling.get_mut(&self.ticket) {
+            *settling = bytes;
+        }
         state.stale = true;
         self.admission.publish(&state);
         drop(state);
@@ -1892,6 +1908,7 @@ impl Drop for Reservation {
         }
         state.holders = state.holders.saturating_sub(1);
         state.yielding.remove(&self.ticket);
+        state.settling.remove(&self.ticket);
         if self.labelling {
             state.labelling_now = state.labelling_now.saturating_sub(1);
         }
@@ -2017,6 +2034,8 @@ struct State {
     /// Reservations held for work ahead that gives its memory back when
     /// asked ([`Reservation::yield_requested`]), by ticket.
     yielding: HashMap<u64, Yielding>,
+    /// The bytes settlements hold, by ticket ([`Admission::settle_beside`]).
+    settling: HashMap<u64, u64>,
     /// Tickets granted by a pass over the waiting reservations
     /// ([`Admission::admit_waiting`]) that their jobs have not taken up yet:
     /// counted as held.
@@ -2085,6 +2104,9 @@ struct Waiting {
     /// Whether it is work ahead in parallel ([`ahead_in_parallel`]), not
     /// counted against [`AHEAD_JOBS`].
     parallel: bool,
+    /// Whether it is a settlement's, which may start in the headroom beside
+    /// the jobs' share ([`Admission::settle_beside`]).
+    settles: bool,
     /// Whether its work's window ends soon, as its waiter last looked
     /// ([`reserve_until_near`]).
     near: bool,
@@ -2096,6 +2118,14 @@ impl Waiting {
     fn rank(&self) -> u8 {
         self.place.0
     }
+}
+
+/// Bytes this process's settlements hold.
+fn settling_bytes(state: &State) -> u64 {
+    state
+        .settling
+        .values()
+        .fold(0, |sum, &bytes| sum.saturating_add(bytes))
 }
 
 /// The leaves the host's other processes label ahead.
@@ -2411,6 +2441,7 @@ impl Admission {
                     .iter()
                     .any(|waiting| waiting.urgency == Urgency::FrameVerification),
             due_overdue: for_memory && due_overdue(state),
+            settling: settling_bytes(state),
         };
         if let Err(error) = ledger.publish(held) {
             if !self.ledger_warned.swap(true, Ordering::Relaxed) {
@@ -2524,7 +2555,16 @@ impl Admission {
             reached: near,
             from: None,
         };
-        self.reserve_classed(bytes, urgency, None, true, false, expired, Some(near))
+        self.reserve_classed(
+            bytes,
+            urgency,
+            None,
+            true,
+            false,
+            false,
+            expired,
+            Some(near),
+        )
     }
 
     /// What a verifier reservation of `bytes` waiting now sees.
@@ -2604,7 +2644,7 @@ impl Admission {
         yields: bool,
         expired: &dyn Fn() -> bool,
     ) -> Option<Reservation> {
-        self.reserve_classed(bytes, urgency, order, yields, false, expired, None)
+        self.reserve_classed(bytes, urgency, order, yields, false, false, expired, None)
     }
 
     /// [`Self::reserve_ordered`] for work ahead, in parallel
@@ -2623,6 +2663,7 @@ impl Admission {
             order,
             yields,
             parallel,
+            false,
             expired,
             None,
         )
@@ -2639,6 +2680,7 @@ impl Admission {
         order: Option<AheadOrder>,
         yields: bool,
         parallel: bool,
+        settles: bool,
         expired: &dyn Fn() -> bool,
         near: Option<Near<'_>>,
     ) -> Option<Reservation> {
@@ -2688,6 +2730,7 @@ impl Admission {
                 place,
                 yields: yields && urgency == Urgency::Ahead,
                 parallel,
+                settles,
                 near: is_near,
             },
         );
@@ -3014,6 +3057,9 @@ impl Admission {
     ///   processes, wait until it starts or leaves its queue
     ///   ([`Self::frame_held_over`], [`due_overdue`]).
     ///
+    /// Settlements that fit beside the jobs' share start first, in no
+    /// one's place ([`Self::settle_beside`]).
+    ///
     /// Then asks work ahead holding memory to give it back, as much as the
     /// first in line lack ([`Self::ask_yields`]).
     ///
@@ -3034,6 +3080,7 @@ impl Admission {
         }
         state.near_refused.clear();
         self.read_others(state);
+        let mut granted = self.settle_beside(state);
         self.yield_to_elsewhere(state);
         self.ask_yields(state);
         let asked = state.yielding.values().any(|yielding| yielding.asked);
@@ -3041,7 +3088,6 @@ impl Admission {
         let mut skipped: Vec<(u64, u8)> = Vec::new();
         // The rank of one holding its place: nothing of its rank passes it.
         let mut holding: Option<u8> = None;
-        let mut granted = false;
         // Work ahead granted, and the bytes of work ahead that did not fit
         // with no job holding memory.
         let (mut ahead_granted, mut alone_short) = (false, None);
@@ -3097,6 +3143,9 @@ impl Admission {
                 }
                 state.holders += 1;
                 state.granted.insert(waiting.ticket);
+                if waiting.settles {
+                    state.settling.insert(waiting.ticket, waiting.bytes);
+                }
                 if waiting.urgency == Urgency::FrameVerification {
                     for held in state.frame_held.values_mut() {
                         held.grants = held.grants.saturating_add(1);
@@ -3642,6 +3691,7 @@ impl Admission {
             }
             state.holders = state.holders.saturating_sub(1);
             state.yielding.remove(&ticket);
+            state.settling.remove(&ticket);
             if state
                 .alone
                 .as_ref()
@@ -3690,11 +3740,13 @@ impl Admission {
 
     /// Reserve `bytes` for the work of `epoch`'s storage settlement (opening
     /// its held replicas, or proving it alone), whose window ends at GLOBAL
-    /// frame `window_end`: at once, beside every job and whether or not a
-    /// slot is free, when it fits in the headroom left beside the jobs'
-    /// share of the memory available now (a quarter,
-    /// [`MEMORY_SHARE_PERCENT`]); otherwise as [`reserve_until_near`],
-    /// `near` saying when its window's end is near. `None`, warned here (the
+    /// frame `window_end`: beside every job and whether or not a slot is
+    /// free, as soon as it fits, with every other settlement of the node
+    /// holding memory, in the headroom left beside the jobs' share of the
+    /// memory available now (a quarter, [`MEMORY_SHARE_PERCENT`]); otherwise
+    /// as any work due now, alone if need be. Strict (macOS) admission has no
+    /// such headroom: there as [`reserve_until_near`], `near` saying when
+    /// its window's end is near. `None`, warned here (the
     /// event's one warning), once `expired` says its window closed while it
     /// waited: GLOBAL refuses it from then, and its lane runs one job at a
     /// time, so a wait with no end would hold every later epoch's
@@ -3711,20 +3763,18 @@ impl Admission {
         near: &dyn Fn() -> bool,
     ) -> Option<Reservation> {
         let started = Instant::now();
-        // The old fast lane admits an unbounded settlement when alone. On
-        // macOS use the ordinary urgent queue, which can reclaim memory from
-        // labelling ahead, rather than bypassing its physical-memory budget;
-        // near its window's end it may start alone within the host's room.
-        let reservation = if self.strict_due {
-            let near = Near {
-                reached: near,
-                from: Some(crate::storage_snapshot::settlement_near_from(epoch)),
-            };
-            self.reserve_classed(bytes, Urgency::Due, None, true, false, expired, Some(near))
-        } else {
-            self.settle_beside(bytes)
-                .or_else(|| self.reserve_until(bytes, Urgency::Due, expired))
-        };
+        // On macOS nothing starts beside the share: the ordinary urgent queue
+        // can reclaim memory from labelling ahead without bypassing the
+        // physical-memory budget; near its window's end it may start alone
+        // within the host's room.
+        let beside = !self.strict_due;
+        let near = self.strict_due.then(|| Near {
+            reached: near,
+            from: Some(crate::storage_snapshot::settlement_near_from(epoch)),
+        });
+        let due = Urgency::Due;
+        let reservation =
+            self.reserve_classed(bytes, due, None, true, false, beside, expired, near);
         if reservation.is_none() {
             let job = job_name();
             warn!(
@@ -3752,43 +3802,43 @@ impl Admission {
         reservation.expect("a settlement that never expires does not leave the queue")
     }
 
-    /// A settlement's reservation of `bytes` at once, beside every job and
-    /// whether or not a slot is free, when it fits in the headroom left
-    /// beside the jobs' share ([`Self::reserve_settlement_until`]); `None` when
-    /// it must ask as any job does.
-    fn settle_beside(&'static self, bytes: u64) -> Option<Reservation> {
-        let mut state = self.state();
-        let ticket = state.next_ticket;
-        state.next_ticket += 1;
-        // In this process's turn, as a pass: the others' jobs count as its
-        // own. No turn now: it asks as any job does.
-        let turn = self.grant_turn(&mut state)?;
-        self.read_others(&mut state);
-        let now = (self.available)();
-        let headroom =
-            now.map(|now| u128::from(now) * u128::from(100 - MEMORY_SHARE_PERCENT) / 100);
-        let beside = state.holders > 0 || state.others.bytes > 0;
-        if beside && headroom.is_none_or(|room| u128::from(bytes) > room) {
-            drop(turn);
-            drop(state);
-            return None;
+    /// Grant the waiting settlements ([`Waiting::settles`]) that fit in the
+    /// headroom left beside the jobs' share of the memory available now
+    /// ([`Self::reserve_settlement_until`]), whether or not a slot is free;
+    /// whether any was. Every settlement holding memory counts against it,
+    /// here and in the host's other processes, one that started within the
+    /// share or alone above it too: each judged by itself, the five proofs
+    /// of a member's 109 seats started at once and reserved more than the
+    /// host had available. One that does not fit waits in its place as any
+    /// job does, and is looked at again at each pass.
+    fn settle_beside(&self, state: &mut State) -> bool {
+        if !state.waiting.iter().any(|waiting| waiting.settles) {
+            return false;
         }
-        if state.holders == 0 {
-            state.idle_available = now;
+        let Some(now) = (self.available)() else {
+            return false;
+        };
+        let headroom = u128::from(now) * u128::from(100 - MEMORY_SHARE_PERCENT) / 100;
+        let mut held = u128::from(settling_bytes(state)) + u128::from(state.others.settling);
+        let mut granted = false;
+        let mut index = 0;
+        while let Some(&waiting) = state.waiting.get(index) {
+            if !waiting.settles || held + u128::from(waiting.bytes) > headroom {
+                index += 1;
+                continue;
+            }
+            if state.holders == 0 {
+                state.idle_available = Some(now);
+            }
+            held += u128::from(waiting.bytes);
+            state.waiting.remove(index);
+            state.reserved = state.reserved.saturating_add(waiting.bytes);
+            state.holders += 1;
+            state.granted.insert(waiting.ticket);
+            state.settling.insert(waiting.ticket, waiting.bytes);
+            granted = true;
         }
-        state.reserved = state.reserved.saturating_add(bytes);
-        state.holders += 1;
-        self.publish(&state);
-        drop(turn);
-        drop(state);
-        self.changed.notify_all();
-        Some(Reservation {
-            admission: self,
-            bytes,
-            ticket,
-            labelling: false,
-            verification: false,
-        })
+        granted
     }
 
     /// Whether `bytes` more for work of `urgency` fit beside the reservations
@@ -5808,6 +5858,7 @@ mod tests {
                 place: (0, bytes, ticket, 0, 0),
                 yields: false,
                 parallel: false,
+                settles: false,
                 near: false,
             });
             let held = FrameHeld {
@@ -5852,6 +5903,7 @@ mod tests {
             place: (0, 3 * GIB, u64::MAX, 0, 0),
             yields: false,
             parallel: false,
+            settles: false,
             near: false,
         };
         {

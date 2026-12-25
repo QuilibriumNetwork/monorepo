@@ -1778,16 +1778,14 @@ pub(crate) fn settlement_near_from(epoch: u64) -> u64 {
 
 /// Reserve `bytes` for the settlement of `epoch`
 /// (`crate::storage_jobs::Admission::reserve_settlement_until`) until its
-/// window closes ([`settlement_closed`]); `None`, warned, once it closed
+/// window closes ([`settlement_closed`]); an error, warned, once it closed
 /// first.
-pub(crate) fn settlement_memory(
-    bytes: u64,
-    epoch: u64,
-) -> Option<crate::storage_jobs::Reservation> {
+fn settlement_memory(bytes: u64, epoch: u64) -> Result<crate::storage_jobs::Reservation> {
     settlement_memory_in(crate::storage_jobs::admission(), bytes, epoch)
+        .ok_or_else(|| unavailable(crate::storage_epoch_batch::memory_gave_up_error(epoch)))
 }
 
-/// [`settlement_memory`] under `admission`.
+/// [`settlement_memory`] under `admission`, `None` once the window closed.
 pub(crate) fn settlement_memory_in(
     admission: &'static crate::storage_jobs::Admission,
     bytes: u64,
@@ -2634,12 +2632,7 @@ fn convert_settled_whole(
     else {
         return Ok(());
     };
-    let _memory = if quil_types::consensus::persistent_storage_at(epoch) {
-        crate::storage_jobs::reserve(bytes)
-    } else {
-        settlement_memory(bytes, epoch)
-            .ok_or_else(|| unavailable(crate::storage_epoch_batch::memory_gave_up_error(epoch)))?
-    };
+    let _memory = settlement_memory(bytes, epoch)?;
     for (leaf_id, _) in whole {
         replicas.get_hash_leaf(epoch, &leaf_id)?;
     }
@@ -2735,9 +2728,8 @@ pub fn prepare_member_seat(
     // waits behind seals relabelling: GLOBAL withholds the member's storage
     // share (before epoch 1342: kicks it) when its roots go unproven by the
     // window's end.
-    let _memory = if seal.is_none() && !quil_types::consensus::persistent_storage_at(epoch) {
-        settlement_memory(bytes, epoch)
-            .ok_or_else(|| unavailable(crate::storage_epoch_batch::memory_gave_up_error(epoch)))?
+    let _memory = if seal.is_none() {
+        settlement_memory(bytes, epoch)?
     } else {
         crate::storage_jobs::reserve(bytes)
     };
@@ -3576,6 +3568,96 @@ pub(crate) mod tests {
             &format!("PART-WHOLE: a settlement of {bytes} bytes waits beyond the share"),
         );
         assert!(reservation.is_some(), "the settlement gave up");
+    }
+
+    /// Preparing a persistent settlement's part stops waiting for memory as
+    /// its window closes, as proving it does: GLOBAL refuses it from then.
+    #[test]
+    fn a_persistent_settlement_part_gives_up_memory_as_its_window_closes() {
+        part_gives_up_as_its_window_closes("opening its leaves", false);
+    }
+
+    /// So does converting a leaf an earlier build stored whole, before it.
+    #[test]
+    fn converting_a_persistent_settlements_leaf_gives_up_memory_as_its_window_closes() {
+        part_gives_up_as_its_window_closes("converting a leaf", true);
+    }
+
+    /// A persistent settlement's part, of a leaf stored `whole` or nowhere,
+    /// waits for memory (`what`) and gives up once its window closed.
+    fn part_gives_up_as_its_window_closes(what: &str, whole: bool) {
+        let epoch = 1500;
+        let (from, until) =
+            quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+        note_global_frame(from);
+        // The headroom beside the job holding memory is below the part.
+        crate::storage_jobs::set_available_for_test(Some(1 << 20));
+        let held = crate::storage_jobs::reserve(u64::MAX / 4);
+        let (ended, ended_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            quil_types::consensus::set_persistent_storage_epoch_for_thread(Some(epoch));
+            let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+            if whole {
+                // Its key is all that is looked at before the memory is held.
+                let leaf_id = quil_execution::global_intrinsic::leaf_id_bytes(&[0x6C; 32], &[0]);
+                let key = [
+                    &[quil_store::encoding::STORAGE_REPLICA][..],
+                    &epoch.to_be_bytes(),
+                    &leaf_id,
+                ]
+                .concat();
+                quil_types::store::KvDb::set(&*db, &key, &[1]).unwrap();
+            }
+            let replicas = ReplicaStore::new(db);
+            let slot = quil_types::consensus::StorageSeatSlot {
+                epoch,
+                leaves: vec![vec![0]],
+                registered_at: 1,
+                sealed_at: None,
+                frames: 0,
+                accumulator: [0; 32],
+                chained: Vec::new(),
+                open: true,
+            };
+            let settle = Some((&slot, &[][..]));
+            let part =
+                prepare_member_seat(&replicas, &[0x5D; 32], &[0x6C; 32], epoch, None, settle);
+            let _ = ended.send(part.map(|_| ()).map_err(|error| error.to_string()));
+        });
+        // What the part came to; `None` once it waits through passes after
+        // this call.
+        let part = || {
+            let hang = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            loop {
+                match ended_rx.try_recv() {
+                    Ok(part) => return Some(part),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        panic!("setup: the part's thread ended")
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+                if crate::storage_jobs::admission().waits_through_for_tests(3) {
+                    return None;
+                }
+                assert!(
+                    std::time::Instant::now() < hang,
+                    "setup: the part neither waits nor ends"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        assert_eq!(part(), None, "setup: the part did not wait for its memory");
+        note_global_frame(until);
+        let part = part().unwrap_or_else(|| {
+            panic!("PART-KEPT: {what} still waits for memory after the window closed")
+        });
+        let error = part.expect_err("it had no memory");
+        assert!(
+            crate::storage_epoch_batch::names_window_closed(&error),
+            "{error}"
+        );
+        drop(held);
+        crate::storage_jobs::set_available_for_test(None);
     }
 
     /// A settlement missing a replica names why the worker's store lacks
