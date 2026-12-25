@@ -3,7 +3,10 @@
 # Install script for Quilibrium client
 
 # This is intended to be run via url:
-# curl -sSL https://raw.githubusercontent.com/QuilibriumNetwork/monorepo/refs/heads/v2.1.0.25/install-qclient.sh | sudo bash
+# curl -sSL https://raw.githubusercontent.com/QuilibriumNetwork/monorepo/refs/heads/v2.1.0.26/install-qclient.sh | bash
+#
+# It needs no root: qclient and what it installs go into your own account.
+# Run by root (| sudo bash) it makes the host's install instead.
 #
 # The release is verified before anything is installed: the binary must
 # match its SHA3-256 digest file, a quorum of the release signatories (the
@@ -13,27 +16,38 @@
 # are built here from a validated version; no name from the release server
 # becomes a path. Needs curl and OpenSSL 1.1.1 or later. On Linux with
 # apt-get, dnf or pacman it also installs the shared libraries the node
-# needs (MPFR, GMP, the C++ runtime) where missing.
+# needs (MPFR, GMP, the C++ runtime) where missing; without root it prints
+# the command that does.
 #
-# Installs to <root>/bin/qclient/<version> and links /usr/local/bin/qclient
-# to it. The root is /var/quilibrium on Linux and /opt/quilibrium on macOS,
-# where an earlier install under /var/quilibrium keeps its place while
-# /opt/quilibrium does not exist, as qclient itself decides.
+# Installs to <root>/bin/qclient/<version> and links qclient to it, as
+# qclient itself decides: your account's root is ~/.local/share/quilibrium
+# and its link ~/.local/bin/qclient. The host's root is /var/quilibrium on
+# Linux and /opt/quilibrium on macOS, where an earlier install under
+# /var/quilibrium keeps its place while /opt/quilibrium does not exist, and
+# its link /usr/local/bin/qclient. A host that has an install keeps to it
+# unless your account has its own or --user makes one.
 #
 # Options:
+#   --user             install into your own account though the host has an
+#                      install
+#   --release-source URL, --release-key HEX, --release-quorum N
+#                      install from this https:// source, trusting only the
+#                      given Ed448 signers (one --release-key each, in the
+#                      order of its .dgst.sig.N files), N of which must
+#                      sign (default 1), and store it as the source of
+#                      later installs
 #   --dry-run          download and verify the release in a temporary
 #                      directory and report what would be installed;
 #                      installs nothing and needs no root
-#   --allow-downgrade  install even when /usr/local/bin/qclient links a
-#                      newer release
+#   --allow-downgrade  install even when the qclient link names a newer
+#                      release
 
 set -euo pipefail
 umask 022
 
 BASE_URL="https://releases.quilibrium.com"
-SYMLINK="/usr/local/bin/qclient"
 
-# The install root for the OS named by `uname -s` ($1).
+# The host's install root for the OS named by `uname -s` ($1).
 install_root() {
     if [ "$1" = Darwin ] && { [ -e /opt/quilibrium ] || [ ! -e /var/quilibrium ]; }; then
         echo /opt/quilibrium
@@ -41,15 +55,41 @@ install_root() {
         echo /var/quilibrium
     fi
 }
-ROOT=$(install_root "$(uname -s)")
-INSTALL_ROOT="$ROOT/bin/qclient"
 
-# Create the link directory $1, which a fresh macOS host may lack: owner
-# root, group 0 (wheel on macOS), mode 0755; new parents get the 022 umask.
-# An existing directory is left as it is.
+# The home of the account $1 as the user database names it, which is where
+# qclient looks; $HOME may say otherwise.
+home_of() {
+    [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*$ ]] || return 1
+    eval "printf '%s' ~$1"
+}
+
+# Choose the install for user id $1 on the kernel $2, with the account home
+# $3 (empty or / for none of its own, which leaves the host's); $4 is true
+# to give the account its own beside the host's. Sets ROOT and INSTALL_ROOT,
+# SYMLINK, and ACCOUNT_HOME, empty for the host's.
+choose_install() {
+    local uid=$1 host own="$3/.local/share/quilibrium" user=$4
+    host=$(install_root "$2")
+    ACCOUNT_HOME=""
+    ROOT=$host
+    SYMLINK="/usr/local/bin/qclient"
+    if [ "$uid" -ne 0 ] && [ -n "${3%/}" ] && { [ "$user" = true ] || [ -e "$own" ] || [ ! -e "$host" ]; }; then
+        ACCOUNT_HOME=$3
+        ROOT=$own
+        SYMLINK="$3/.local/bin/qclient"
+    fi
+    INSTALL_ROOT="$ROOT/bin/qclient"
+}
+choose_install "$EUID" "$(uname -s)" "$(home_of "$(id -un)" || true)" false
+
+# Create the link directory $1, which a fresh macOS host may lack: mode
+# 0755 and, for the host's install, owner root, group 0 (wheel on macOS);
+# new parents get the 022 umask. An existing directory is left as it is.
 ensure_link_dir() {
     [ -d "$1" ] && return 0
-    mkdir -p -- "$1" && chown 0:0 -- "$1" && chmod 0755 -- "$1"
+    mkdir -p -- "$1" || return 1
+    if [ -z "$ACCOUNT_HOME" ]; then chown 0:0 -- "$1" || return 1; fi
+    chmod 0755 -- "$1"
 }
 
 # Ed448 public keys (hex) of the release signatories: .dgst.sig.N is signed
@@ -77,6 +117,58 @@ SIGNATORIES=(
 QUORUM=$(((${#SIGNATORIES[@]} - 4) / 2 + (${#SIGNATORIES[@]} - 4) % 2))
 # DER prefix of an Ed448 SubjectPublicKeyInfo (RFC 8410); the key follows.
 ED448_SPKI_PREFIX="3043300506032b6571033a00"
+
+# Take $1 as the release source instead, with the quorum $2 (empty: 1) of
+# the signer keys that follow.
+use_release_source() {
+    local url=${1%/} quorum=${2:-1} key
+    shift 2
+    [[ "$url" =~ ^https://[A-Za-z0-9.:/_~%-]+$ ]] ||
+        die "--release-source takes an https:// URL"
+    [ "$#" -gt 0 ] || die "--release-source needs its signers: give each with --release-key"
+    [[ "$quorum" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$quorum" -le "$#" ] ||
+        die "--release-quorum must be between 1 and the $# key(s) given"
+    SIGNATORIES=()
+    for key in "$@"; do
+        [[ "$key" =~ ^[0-9a-fA-F]{114}$ ]] ||
+            die "--release-key takes an Ed448 public key: 114 hex digits"
+        key=$(printf '%s' "$key" | tr 'A-F' 'a-f')
+        [[ " ${SIGNATORIES[*]-} " != *" $key "* ]] || die "--release-key repeats a key"
+        SIGNATORIES+=("$key")
+    done
+    BASE_URL=$url
+    QUORUM=$quorum
+    CUSTOM_SOURCE=true
+}
+CUSTOM_SOURCE=false
+
+# The release source file, as qclient stores it: qclient and the node start
+# a release of another source than the official one only with it in place.
+release_source_text() {
+    local key
+    printf 'url: %s\nkeys:\n' "$BASE_URL"
+    for key in "${SIGNATORIES[@]}"; do printf -- "- '%s'\n" "$key"; done
+    printf 'quorum: %s\n' "$QUORUM"
+}
+
+# Fail when another source is stored than the one asked for: a release
+# linked now may start only under it, which qclient checks and this script
+# cannot.
+check_stored_source() {
+    local file="$ROOT/release-source.yaml"
+    [ "$CUSTOM_SOURCE" = true ] && [ -e "$file" ] || return 0
+    [ "$(tr -d "'\"" <"$file")" = "$(release_source_text | tr -d "'")" ] ||
+        die "$file names another release source; change it with 'qclient node auto-update enable --release-source', then run this again"
+}
+
+# Store the custom source, before the link that needs it.
+store_release_source() {
+    local file="$ROOT/release-source.yaml"
+    [ "$CUSTOM_SOURCE" = true ] && [ ! -e "$file" ] || return 0
+    release_source_text >"$STAGE/release-source.yaml"
+    chmod 0644 "$STAGE/release-source.yaml"
+    mv -f -- "$STAGE/release-source.yaml" "$file"
+}
 
 # Private download directory, removed on exit.
 STAGE=""
@@ -143,7 +235,7 @@ link_release_files() {
 }
 
 # Point $INSTALL_ROOT/current at the release $2 installed in directory $1,
-# on the platform $3. Root's auto-update cron entry runs this link, which
+# on the platform $3. Auto-update runs this link: for root's cron entry it
 # sits in the root-only install root, never $SYMLINK, whose directory
 # another user may own (Homebrew gives it to the admin user on Intel macOS).
 link_root_current() {
@@ -330,7 +422,7 @@ package_installed() {
 
 # Install the node's runtime packages this host lacks with apt-get, dnf or
 # pacman, so the node qclient installs starts; only report them when $1 is
-# true. A failed install warns: qclient itself does not need them, and
+# true, and without root name the command that installs them. A failed install warns: qclient itself does not need them, and
 # 'qclient node install' refuses a release whose libraries are missing.
 install_runtime_packages() {
     local dry_run=$1 manager="" pkg
@@ -353,6 +445,13 @@ install_runtime_packages() {
     fi
     if [ "$dry_run" = true ]; then
         echo "[DRY RUN] Would install the node's runtime packages: ${missing[*]}"
+        return 0
+    fi
+    if [ -n "$ACCOUNT_HOME" ]; then
+        local install="$manager install"
+        if [ "$manager" = pacman ]; then install="pacman -S"; fi
+        echo "The node needs this host's runtime packages: ${missing[*]}"
+        echo "Before 'qclient node install' run once: sudo $install ${missing[*]}"
         return 0
     fi
     echo "Installing the node's runtime packages: ${missing[*]}"
@@ -404,7 +503,9 @@ install_release() {
 }
 
 main() {
-    local dry_run=false allow_downgrade=false os_arch version base dir linked
+    local dry_run=false allow_downgrade=false user=false os_arch version base dir linked
+    local source="" quorum="" sudo_own=""
+    local keys=()
     while [[ "$#" -gt 0 ]]; do
         case $1 in
             --dry-run)
@@ -412,15 +513,42 @@ main() {
                 echo "[DRY RUN] enabled"
                 ;;
             --allow-downgrade) allow_downgrade=true ;;
+            --user) user=true ;;
+            --release-source | --release-key | --release-quorum)
+                [ "$#" -ge 2 ] || die "$1 needs a value"
+                case $1 in
+                    --release-source) source=$2 ;;
+                    --release-key) keys+=("$2") ;;
+                    --release-quorum) quorum=$2 ;;
+                esac
+                shift
+                ;;
             *) die "Unknown option: $1" ;;
         esac
         shift
     done
 
-    # Check if the script is run with sudo privileges
-    if [ "$dry_run" = false ] && [ "$EUID" -ne 0 ]; then
-        die "This script must be run as root (use sudo) to install the Quilibrium client under $ROOT"
+    if [ -n "$source" ]; then
+        use_release_source "$source" "$quorum" ${keys[@]+"${keys[@]}"}
+    elif [ -n "$quorum" ] || [ "${#keys[@]}" -gt 0 ]; then
+        die "--release-key and --release-quorum need --release-source"
     fi
+    if [ "$EUID" -ne 0 ] && { [ "$dry_run" = false ] || [ "$user" = true ]; } &&
+        [[ "$(home_of "$(id -un)" || true)" != /?* ]]; then
+        die "The user database names no home directory for your account"
+    fi
+    if [ "$user" = true ]; then
+        [ "$EUID" -ne 0 ] || die "--user installs into your own account: run it without sudo"
+        choose_install "$EUID" "$(uname -s)" "$(home_of "$(id -un)" || true)" true
+    fi
+    if [ "$dry_run" = false ] && [ -z "$ACCOUNT_HOME" ] && [ "$EUID" -ne 0 ]; then
+        die "This host has an install in $ROOT, which root updates: use sudo, or --user for one in your own account"
+    fi
+    if [ "$EUID" -eq 0 ] && [ ! -e "$ROOT" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        sudo_own="$(home_of "$SUDO_USER" || true)/.local/share/quilibrium"
+        [ ! -e "$sudo_own" ] || die "The install is your own account's, in $sudo_own: run this without sudo"
+    fi
+    check_stored_source
     echo "Install root: $ROOT"
 
     trap cleanup EXIT
@@ -460,12 +588,13 @@ main() {
         echo "[DRY RUN] Verified $base; would install it to $dir"
         echo "[DRY RUN] Symlink to be created: $SYMLINK -> $dir/$base"
         if [ ! -d "$(dirname "$SYMLINK")" ]; then
-            echo "[DRY RUN] Would create $(dirname "$SYMLINK") (root, mode 0755)"
+            echo "[DRY RUN] Would create $(dirname "$SYMLINK") (mode 0755)"
         fi
         return
     fi
 
     install_release "$dir" "$base"
+    store_release_source
     ensure_link_dir "$(dirname "$SYMLINK")" || die "could not create $(dirname "$SYMLINK")"
     if [ -d "$SYMLINK" ] && [ ! -L "$SYMLINK" ]; then
         die "$SYMLINK is a directory"
@@ -480,6 +609,12 @@ main() {
     esac
     link_root_current "$dir" "$base" "$os_arch"
 
+    if [ -n "$ACCOUNT_HOME" ]; then
+        case ":$PATH:" in
+            *":${SYMLINK%/*}:"*) ;;
+            *) echo "${SYMLINK%/*} is not on PATH; add it: export PATH=\"\$HOME/.local/bin:\$PATH\" (in ~/.profile, to keep it)" ;;
+        esac
+    fi
     echo "Installation complete. You can now start the Quilibrium client with the following command:"
     echo "qclient --version"
 }

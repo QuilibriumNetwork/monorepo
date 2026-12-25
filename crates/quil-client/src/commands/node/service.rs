@@ -2,15 +2,17 @@
 //!
 //! Port of `client/cmd/node/service.go`. Wraps `systemctl` (Linux) /
 //! `launchctl` (macOS) and generates the systemd unit / launchd plist.
-//! Changing the service requires root (invoked via `sudo` unless root
-//! already); reading its state does not on Linux.
+//! Changing the host's service requires root (invoked via `sudo` unless
+//! root already); reading its state does not on Linux. An account's own
+//! install has its own service, which takes no root ([`Manager`]).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use quil_config::release_source::{owner_and_mode, Stat};
 
-use crate::system;
+use super::user_service;
+use crate::system::{self, InstallLayout};
 
 const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/quilibrium-node.service";
 const LAUNCHD_LABEL: &str = "com.quilibrium.quilibrium-node";
@@ -19,24 +21,132 @@ fn launchd_plist_path() -> String {
     format!("/Library/LaunchDaemons/{LAUNCHD_LABEL}.plist")
 }
 
-/// The node service's file on `os`: the launchd plist on macOS, else the
-/// systemd unit.
-pub fn service_file_path(os: &str) -> PathBuf {
-    if os == "darwin" {
-        PathBuf::from(launchd_plist_path())
-    } else {
-        PathBuf::from(SYSTEMD_UNIT_PATH)
+/// Which service manager runs the node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Manager {
+    /// The host's, for the host's install: changing the service takes root.
+    Host,
+    /// The one of the account with this home and user id, for its own
+    /// install ([`InstallLayout::for_user`]).
+    Own { home: PathBuf, uid: u32 },
+}
+
+impl Manager {
+    /// The one of this process's install.
+    pub(crate) fn here() -> Self {
+        Self::of(system::install_layout())
+    }
+
+    /// The one of the install `layout` of this process's account.
+    fn of(layout: &InstallLayout) -> Self {
+        match &layout.user_home {
+            Some(home) => Self::Own {
+                home: home.clone(),
+                uid: system::euid(),
+            },
+            None => Self::Host,
+        }
+    }
+
+    /// The command running `program`, `systemctl` or `launchctl`: through
+    /// `sudo` if the host's service [`needs_sudo`] for it, and as `systemctl
+    /// --user` for an account's own, naming the directory of its systemd's
+    /// socket where the session does not.
+    pub(super) fn command(&self, program: &str, reads: bool) -> Command {
+        let Self::Own { uid, .. } = self else {
+            return service_command(program, reads);
+        };
+        let mut command = Command::new(program);
+        if program == "systemctl" {
+            command.arg("--user");
+            if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+                command.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
+            }
+        }
+        command
+    }
+
+    /// The launchd domain that holds the node's job.
+    pub(super) fn launchd_domain(&self) -> String {
+        match self {
+            Self::Host => "system".into(),
+            Self::Own { uid, .. } => format!("gui/{uid}"),
+        }
+    }
+
+    /// The node service's file on `os`: the launchd plist on macOS, else
+    /// the systemd unit.
+    fn service_file(&self, os: &str) -> PathBuf {
+        match (self, os) {
+            (Self::Host, "darwin") => PathBuf::from(launchd_plist_path()),
+            (Self::Host, _) => PathBuf::from(SYSTEMD_UNIT_PATH),
+            (Self::Own { home, .. }, "darwin") => user_service::agent_path(home, LAUNCHD_LABEL),
+            (Self::Own { home, .. }, _) => user_service::unit_path(home, NODE_UNIT),
+        }
+    }
+
+    /// What a command to this service starts with: `sudo ` or nothing.
+    pub(super) fn sudo(&self) -> &'static str {
+        match self {
+            Self::Host => "sudo ",
+            Self::Own { .. } => "",
+        }
+    }
+
+    /// `systemctl` for this service, as an operator types it.
+    pub(super) fn systemctl(&self) -> &'static str {
+        match self {
+            Self::Host => "sudo systemctl",
+            Self::Own { .. } => "systemctl --user",
+        }
+    }
+
+    /// Remove the service's file at `path`, if there is one: the host's as
+    /// root.
+    pub(super) fn remove_file(&self, path: &Path) -> anyhow::Result<()> {
+        if let Self::Host = self {
+            let path = path.display().to_string();
+            return user_service::run(self, "rm", &["-f", &path]);
+        }
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                anyhow::bail!("remove {}: {e}", path.display())
+            }
+            _ => Ok(()),
+        }
     }
 }
 
+/// The node's unit in an account's own systemd.
+const NODE_UNIT: &str = "quilibrium-node.service";
+
+/// The `journalctl` option before the unit's name: an account's own
+/// units are its user units.
+pub(super) fn journal_unit_flag() -> &'static str {
+    match Manager::here() {
+        Manager::Host => "--unit",
+        Manager::Own { .. } => "--user-unit",
+    }
+}
+
+/// The node service's file on `os` for the install `layout`.
+pub fn service_file_path(layout: &InstallLayout, os: &str) -> PathBuf {
+    Manager::of(layout).service_file(os)
+}
+
 pub fn run(action: &str) -> anyhow::Result<()> {
+    // The host's service may outlive its install, so it can always go.
+    if action != "uninstall" {
+        system::refuse_sudo_on_own_install()?;
+    }
+    let manager = Manager::here();
     match action {
         "start" | "stop" | "restart" | "status" | "enable" | "disable" | "reload" => {
-            control(action)
+            control(&manager, action)
         }
-        "install" => install(),
-        "update" => install(), // regenerate the unit file
-        "uninstall" => uninstall(),
+        // update regenerates the service file
+        "install" | "update" => install(&manager, action),
+        "uninstall" => uninstall(&manager, system::os_type(), user_service::systemd_runs()),
         other => anyhow::bail!(
             "Unknown command: {other}\nAvailable: start, stop, restart, status, \
              enable, disable, reload, install, update, uninstall"
@@ -47,17 +157,20 @@ pub fn run(action: &str) -> anyhow::Result<()> {
 /// The `launchctl` arguments of a lifecycle action. launchctl has no
 /// `restart`: `kickstart -k` restarts a running job (or starts it), as
 /// for `reload`. enable and disable use `load -w` / `unload -w`, which
-/// also record the job as enabled or disabled; `start`, `stop` and `list`
-/// take the label.
-fn launchctl_args(action: &str) -> Vec<String> {
+/// also record the job as enabled or disabled. The job is loaded to start
+/// it, as the install leaves it unloaded, and unloaded to stop it, as
+/// launchd starts a job that only `stop` ended again (`KeepAlive`).
+fn launchctl_args(manager: &Manager, action: &str) -> Vec<String> {
+    let plist = || manager.service_file("darwin").display().to_string();
     match action {
-        "enable" => vec!["load".into(), "-w".into(), launchd_plist_path()],
-        "disable" => vec!["unload".into(), "-w".into(), launchd_plist_path()],
+        "start" | "enable" => vec!["load".into(), "-w".into(), plist()],
+        "stop" => vec!["unload".into(), plist()],
+        "disable" => vec!["unload".into(), "-w".into(), plist()],
         "status" => vec!["list".into(), LAUNCHD_LABEL.into()],
         "restart" | "reload" => vec![
             "kickstart".into(),
             "-k".into(),
-            format!("system/{LAUNCHD_LABEL}"),
+            format!("{}/{LAUNCHD_LABEL}", manager.launchd_domain()),
         ],
         a => vec![a.into(), LAUNCHD_LABEL.into()],
     }
@@ -81,15 +194,70 @@ fn service_command(program: &str, reads: bool) -> Command {
     }
 }
 
+/// What to run where `action` needs the service of an account's own install
+/// and there is none, as after a `node install` that was refused lingering;
+/// `node` names what it would run, and `systemd` tells whether systemd runs
+/// the host.
+fn missing_own_service(
+    manager: &Manager,
+    os: &str,
+    systemd: bool,
+    action: &str,
+    node: &dyn Fn() -> anyhow::Result<OwnNode>,
+) -> anyhow::Result<Option<String>> {
+    let starts = matches!(action, "start" | "restart" | "reload" | "enable");
+    if !starts || *manager == Manager::Host || manager.service_file(os).exists() {
+        return Ok(None);
+    }
+    let node = node()?;
+    if os != "darwin" && !systemd {
+        return Ok(Some(no_systemd(&node.bin, &node.config)));
+    }
+    let linger = if os == "darwin" || user_service::lingers(&node.user)? {
+        String::new()
+    } else {
+        format!("'sudo loginctl enable-linger {}' once, then ", node.user)
+    };
+    Ok(Some(format!(
+        "your account has no node service. Run {linger}'qclient node service install', then \
+         this command again"
+    )))
+}
+
 /// Run a simple lifecycle action via the platform service manager.
-fn control(action: &str) -> anyhow::Result<()> {
+pub(super) fn control(manager: &Manager, action: &str) -> anyhow::Result<()> {
+    let (os, systemd) = (system::os_type(), user_service::systemd_runs());
+    control_on(manager, os, systemd, action, &OwnNode::here)
+}
+
+/// [`control`] on `os`; `systemd` tells whether systemd runs the host and
+/// `node` what an account's own service runs.
+fn control_on(
+    manager: &Manager,
+    os: &str,
+    systemd: bool,
+    action: &str,
+    node: &dyn Fn() -> anyhow::Result<OwnNode>,
+) -> anyhow::Result<()> {
+    if let Some(why) = missing_own_service(manager, os, systemd, action, node)? {
+        anyhow::bail!(why);
+    }
+    // kickstart takes only a job launchd has loaded.
+    let restarts = os == "darwin" && matches!(action, "restart" | "reload");
+    let action = if restarts && !user_service::job_loaded(manager, LAUNCHD_LABEL)? {
+        "start"
+    } else {
+        action
+    };
     let reads = action == "status";
-    let status = if system::os_type() == "darwin" {
-        service_command("launchctl", reads)
-            .args(launchctl_args(action))
+    let status = if os == "darwin" {
+        manager
+            .command("launchctl", reads)
+            .args(launchctl_args(manager, action))
             .status()
     } else {
-        service_command("systemctl", reads)
+        manager
+            .command("systemctl", reads)
             .arg(action)
             .arg(system::NODE_SERVICE_NAME)
             .status()
@@ -98,6 +266,27 @@ fn control(action: &str) -> anyhow::Result<()> {
     if !status.success() {
         anyhow::bail!("service {action} failed ({status})");
     }
+    if os == "darwin" {
+        check_loaded(manager, action)?;
+    }
+    Ok(())
+}
+
+/// Fail unless launchd did what `action` asked: `load` and `unload` succeed
+/// even where it refused.
+fn check_loaded(manager: &Manager, action: &str) -> anyhow::Result<()> {
+    let wanted = match action {
+        "start" | "enable" => true,
+        "stop" | "disable" => false,
+        _ => return Ok(()),
+    };
+    if user_service::job_loaded(manager, LAUNCHD_LABEL)? != wanted {
+        let state = if wanted { "not" } else { "still" };
+        anyhow::bail!(
+            "service {action} failed: launchd has {}/{LAUNCHD_LABEL} {state} loaded",
+            manager.launchd_domain()
+        );
+    }
     Ok(())
 }
 
@@ -105,12 +294,12 @@ fn control(action: &str) -> anyhow::Result<()> {
 /// `systemctl is-active` exits 0 only for an active unit; `launchctl
 /// print` fails for a job launchd has not loaded and else shows its state
 /// ([`query_shows_running`] reads its exit).
-fn running_query_argv(os: &str) -> Vec<String> {
+fn running_query_argv(manager: &Manager, os: &str) -> Vec<String> {
     if os == "darwin" {
         vec![
             "launchctl".into(),
             "print".into(),
-            format!("system/{LAUNCHD_LABEL}"),
+            format!("{}/{LAUNCHD_LABEL}", manager.launchd_domain()),
         ]
     } else {
         vec![
@@ -139,7 +328,7 @@ fn not_running_codes(os: &str) -> &'static [i32] {
 /// codes of a stopped or unknown service ([`not_running_codes`]) mean it
 /// is not; any other failure (sudo refused, no service manager) is an
 /// error, never read as a stopped node.
-fn query_shows_running(os: &str, code: Option<i32>) -> anyhow::Result<bool> {
+pub(super) fn query_shows_running(os: &str, code: Option<i32>) -> anyhow::Result<bool> {
     match code {
         Some(0) => Ok(true),
         Some(c) if not_running_codes(os).contains(&c) => Ok(false),
@@ -157,7 +346,7 @@ fn query_shows_running(os: &str, code: Option<i32>) -> anyhow::Result<bool> {
 /// verb (`kickstart -k` starts a stopped job), so only a job whose own
 /// top-level `state` is `running` is restarted; nested blocks such as
 /// endpoints carry `state` lines of their own.
-fn restart_plan(os: &str, running: bool, stdout: &str) -> Option<Vec<String>> {
+fn restart_plan(manager: &Manager, os: &str, running: bool, stdout: &str) -> Option<Vec<String>> {
     if !running {
         return None;
     }
@@ -170,7 +359,7 @@ fn restart_plan(os: &str, running: bool, stdout: &str) -> Option<Vec<String>> {
     }
     (launchd_field(stdout, "state") == Some("running")).then(|| {
         std::iter::once("launchctl".to_string())
-            .chain(launchctl_args("restart"))
+            .chain(launchctl_args(manager, "restart"))
             .collect()
     })
 }
@@ -194,8 +383,9 @@ fn launchd_field<'a>(stdout: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Run `argv`, a command that only reads the service's state.
-fn read_state(argv: &[String]) -> anyhow::Result<Output> {
-    service_command(&argv[0], true)
+fn read_state(manager: &Manager, argv: &[String]) -> anyhow::Result<Output> {
+    manager
+        .command(&argv[0], true)
         .args(&argv[1..])
         .stderr(Stdio::inherit())
         .output()
@@ -204,15 +394,16 @@ fn read_state(argv: &[String]) -> anyhow::Result<Output> {
 
 /// The state query's output and the restart command ([`restart_plan`]) of
 /// a running node service; `None` for a stopped one.
-fn running_service(os: &str) -> anyhow::Result<Option<(String, Vec<String>)>> {
-    let query = read_state(&running_query_argv(os))?;
+fn running_service(manager: &Manager, os: &str) -> anyhow::Result<Option<(String, Vec<String>)>> {
+    let query = read_state(manager, &running_query_argv(manager, os))?;
     let running = query_shows_running(os, query.status.code())?;
     let stdout = String::from_utf8_lossy(&query.stdout).into_owned();
-    Ok(restart_plan(os, running, &stdout).map(|argv| (stdout, argv)))
+    Ok(restart_plan(manager, os, running, &stdout).map(|argv| (stdout, argv)))
 }
 
-fn run_restart(argv: &[String]) -> anyhow::Result<()> {
-    let status = service_command(&argv[0], false)
+fn run_restart(manager: &Manager, argv: &[String]) -> anyhow::Result<()> {
+    let status = manager
+        .command(&argv[0], false)
         .args(&argv[1..])
         .status()
         .map_err(|e| anyhow::anyhow!("run service manager: {e}"))?;
@@ -241,28 +432,23 @@ pub enum Outdated {
 /// every 10 minutes, so a service that would not run `linked` after a
 /// restart either (an operator's own unit) is left alone, not restarted on
 /// each run.
-pub fn restart_if_outdated(linked: &Path) -> anyhow::Result<Outdated> {
+pub(super) fn restart_if_outdated(manager: &Manager, linked: &Path) -> anyhow::Result<Outdated> {
     let os = system::os_type();
-    let Some((state, restart)) = running_service(os)? else {
+    let Some((state, restart)) = running_service(manager, os)? else {
         return Ok(Outdated::Stopped);
     };
     let (pid, program) = if os == "darwin" {
         launchd_process(&state)
     } else {
-        let show = read_state(&[
-            "systemctl".into(),
-            "show".into(),
-            "--property=MainPID,ExecStart".into(),
-            system::NODE_SERVICE_NAME.into(),
-        ])?;
-        if !show.status.success() {
-            anyhow::bail!("service state query failed ({})", show.status);
-        }
-        systemd_process(&String::from_utf8_lossy(&show.stdout))
+        systemd_process(&show_unit(manager, "MainPID,ExecStart")?)
     };
     let pid = pid.ok_or_else(|| anyhow::anyhow!("the service manager names no node process"))?;
     let runs = process_executable(pid).map_err(|e| {
-        anyhow::anyhow!("read the executable of the node process {pid}: {e} (root required)")
+        let hint = match manager {
+            Manager::Host => " (root required)",
+            Manager::Own { .. } => "",
+        };
+        anyhow::anyhow!("read the executable of the node process {pid}: {e}{hint}")
     })?;
     let linked = std::fs::canonicalize(linked)
         .map_err(|e| anyhow::anyhow!("resolve {}: {e}", linked.display()))?;
@@ -273,8 +459,38 @@ pub fn restart_if_outdated(linked: &Path) -> anyhow::Result<Outdated> {
     if starts.as_ref() != Some(&linked) {
         return Ok(Outdated::StartsOther(runs));
     }
-    run_restart(&restart)?;
+    run_restart(manager, &restart)?;
     Ok(Outdated::Restarted(runs))
+}
+
+/// The unit's `properties`, one `KEY=value` line each, as `systemctl show`
+/// prints them.
+fn show_unit(manager: &Manager, properties: &str) -> anyhow::Result<String> {
+    let show = read_state(
+        manager,
+        &[
+            "systemctl".into(),
+            "show".into(),
+            format!("--property={properties}"),
+            system::NODE_SERVICE_NAME.into(),
+        ],
+    )?;
+    if !show.status.success() {
+        anyhow::bail!("service state query failed ({})", show.status);
+    }
+    Ok(String::from_utf8_lossy(&show.stdout).into_owned())
+}
+
+/// How often systemd restarted the node by itself since the service was
+/// last started or restarted by a command; 0 on macOS, as launchd does not
+/// say.
+pub(super) fn own_restarts(manager: &Manager) -> anyhow::Result<u32> {
+    if system::os_type() == "darwin" {
+        return Ok(0);
+    }
+    let show = show_unit(manager, "NRestarts")?;
+    let count = show.lines().find_map(|l| l.strip_prefix("NRestarts="));
+    Ok(count.and_then(|n| n.trim().parse().ok()).unwrap_or(0))
 }
 
 /// The main process of the unit and the program it starts, from the
@@ -326,11 +542,11 @@ fn process_executable(pid: u32) -> std::io::Result<PathBuf> {
 /// Restart the node service if it runs (`node update --restart`, which
 /// auto-update runs); a stopped service stays stopped. Returns whether
 /// it ran.
-pub fn restart_if_running() -> anyhow::Result<bool> {
-    let Some((_, restart)) = running_service(system::os_type())? else {
+pub(super) fn restart_if_running(manager: &Manager) -> anyhow::Result<bool> {
+    let Some((_, restart)) = running_service(manager, system::os_type())? else {
         return Ok(false);
     };
-    run_restart(&restart)?;
+    run_restart(manager, &restart)?;
     Ok(true)
 }
 
@@ -350,11 +566,138 @@ fn check_root_without_root(root: &Path, stat: Stat) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn install() -> anyhow::Result<()> {
+/// Why this account gets no service for the node: another one that runs it
+/// is installed (`exists` tells whether a path does), as two nodes on one
+/// config would each spoil the other's store. `operator` is the home of
+/// the account the node runs as.
+fn other_service(
+    manager: &Manager,
+    os: &str,
+    operator: &Path,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Option<String> {
+    let other = match manager {
+        Manager::Host => Manager::Own {
+            home: operator.to_path_buf(),
+            uid: 0, // only names the file
+        },
+        Manager::Own { .. } => Manager::Host,
+    };
+    let file = other.service_file(os);
+    exists(&file).then(|| {
+        format!(
+            "{} already runs the node on the same config, and two nodes would spoil each \
+             other's store. To switch, run '{}qclient node service uninstall', then \
+             '{}qclient node service install'",
+            file.display(),
+            other.sudo(),
+            manager.sudo()
+        )
+    })
+}
+
+/// [`other_service`] on this host.
+fn other_service_here(manager: &Manager) -> anyhow::Result<Option<String>> {
+    let operator = system::current_user_home()?;
+    let os = system::os_type();
+    Ok(other_service(manager, os, &operator, &|p| p.exists()))
+}
+
+/// What runs the node of an account's own install on a host without
+/// systemd, such as a container.
+fn no_systemd(link: &Path, config: &Path) -> String {
+    format!(
+        "systemd does not run this host, so no service was installed. Have what starts \
+         programs here run: {} --config {}",
+        crate::install_tree::shell_word(link),
+        crate::install_tree::shell_word(config)
+    )
+}
+
+/// What the service of an account's own install runs, and as whom.
+pub(super) struct OwnNode {
+    pub(super) user: String,
+    pub(super) env: PathBuf,
+    pub(super) bin: PathBuf,
+    pub(super) config: PathBuf,
+    /// Where launchd writes its output; systemd has a journal.
+    pub(super) log_dir: PathBuf,
+}
+
+impl OwnNode {
+    /// The one of this process's install.
+    fn here() -> anyhow::Result<Self> {
+        Ok(Self {
+            user: system::current_user_name()?,
+            env: system::node_env_path(),
+            bin: system::default_node_symlink_path(),
+            config: system::node_config_home_dir()?.join("default"),
+            log_dir: system::service_log_dir()?,
+        })
+    }
+}
+
+/// The service of an account's own install on `os`, run by its own service
+/// manager; `systemd` tells whether systemd runs the host. `install` sets
+/// it to start by itself, and `update` leaves that as it is; neither starts
+/// it now.
+pub(super) fn install_own(
+    manager: &Manager,
+    home: &Path,
+    node: &OwnNode,
+    os: &str,
+    systemd: bool,
+    action: &str,
+) -> anyhow::Result<()> {
+    let file = manager.service_file(os);
+    let enable = action == "install" || !file.exists();
+    let write = |path: &str, text: &str| user_service::write_own_file(Path::new(path), text);
+    if os == "darwin" {
+        ensure_env_file(&node.env, write)?;
+        system::ensure_install_dir(&node.log_dir)?;
+        let env = launchd_environment(&node.env)?;
+        let plist = launchd_plist(None, &node.bin, &node.config, &node.log_dir, &env);
+        user_service::write_own_file(&file, &plist)?;
+    } else if systemd {
+        let unit = user_service::node_unit(&node.env, &node.bin, &node.config);
+        user_service::install_units(manager, home, &node.user, &[(NODE_UNIT, &unit)])?;
+        ensure_env_file(&node.env, write)?;
+    } else {
+        anyhow::bail!(no_systemd(&node.bin, &node.config));
+    }
+    println!(
+        "Created {}: the node runs as your account with config {}",
+        file.display(),
+        node.config.display()
+    );
+    if !enable {
+        return Ok(());
+    }
+    let starts = if os == "darwin" {
+        // Not loaded, which would start it; an earlier `disable` is undone.
+        let job = format!("{}/{LAUNCHD_LABEL}", manager.launchd_domain());
+        user_service::run(manager, "launchctl", &["enable", &job])?;
+        "when you log in, not at boot"
+    } else {
+        user_service::run(manager, "systemctl", &["enable", NODE_UNIT])?;
+        "at boot"
+    };
+    println!("The node starts {starts}; 'qclient node service start' starts it now");
+    Ok(())
+}
+
+fn install(manager: &Manager, action: &str) -> anyhow::Result<()> {
     println!(
         "Installing Quilibrium node service for {}...",
         system::os_type()
     );
+    if let Some(other) = other_service_here(manager)? {
+        anyhow::bail!(other);
+    }
+    if let Manager::Own { home, .. } = manager {
+        let (os, systemd) = (system::os_type(), user_service::systemd_runs());
+        return install_own(manager, home, &OwnNode::here()?, os, systemd, action);
+    }
     // The environment file goes into the install root.
     let root = &system::install_layout().root;
     match crate::install_tree::as_root() {
@@ -377,20 +720,40 @@ fn refuse_root_unit(user: &str, command: &str) -> anyhow::Result<()> {
         anyhow::bail!(
             "the node service would run as root: this is a root shell and no sudo user is \
              known. Run 'sudo qclient {command}' from the operator's account, so the node \
-             runs as that user. Nothing was installed; an existing service is unchanged, and \
-             'qclient node update' still updates its node"
+             runs as that user. With no such account, make one ('useradd -m quil'), log in \
+             as it and install there, without sudo. Nothing was installed; an existing \
+             service is unchanged, and 'qclient node update' still updates its node"
         );
     }
     Ok(())
 }
 
-/// Fail if `node install` could not install the service for this user
-/// ([`refuse_root_unit`]), before it changes the installed release.
-pub fn check_install_user() -> anyhow::Result<()> {
-    if system::os_type() == "linux" {
-        refuse_root_unit(&system::current_user_name()?, "node install")?;
+/// Fail if `node install` could not install the host's service for this
+/// user ([`refuse_root_unit`]), before it changes the installed release.
+/// Returns why the release of an account's own install gets no service,
+/// where it is of use without one. Lingering is not checked here: a host
+/// that refuses it can still run the release from a crontab, so it is
+/// installed first.
+pub(super) fn check_install_user(manager: &Manager) -> anyhow::Result<Option<String>> {
+    let linux = system::os_type() == "linux";
+    let other = other_service_here(manager)?;
+    match manager {
+        Manager::Host => {
+            if linux {
+                refuse_root_unit(&system::current_user_name()?, "node install")?;
+            }
+            match other {
+                Some(other) => anyhow::bail!(other),
+                None => Ok(None),
+            }
+        }
+        Manager::Own { .. } if other.is_some() => Ok(other),
+        Manager::Own { .. } if linux && !user_service::systemd_runs() => Ok(Some(no_systemd(
+            &system::default_node_symlink_path(),
+            &system::node_config_home_dir()?.join("default"),
+        ))),
+        Manager::Own { .. } => Ok(None),
     }
-    Ok(())
 }
 
 /// Install the systemd unit that runs the node as `user`.
@@ -434,7 +797,7 @@ fn install_launchd() -> anyhow::Result<()> {
     }
     ensure_env_file(&env_path, write_root_file)?;
     let env = launchd_environment(&env_path)?;
-    let plist = launchd_plist(&user, &bin, &cfg, &log_dir, &env);
+    let plist = launchd_plist(Some(&user), &bin, &cfg, &log_dir, &env);
     write_root_file(&launchd_plist_path(), &plist)?;
     println!(
         "Created launchd plist at {}: the node runs as {user} with config {}, logs to {} \
@@ -449,13 +812,18 @@ fn install_launchd() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The launchd daemon of the node service. It runs as `user`, as the
-/// systemd unit does: without `UserName` launchd runs a daemon as root,
+/// The launchd daemon of the node service, or with no `user` the agent of
+/// an account's own launchd, which runs it as that account. The daemon
+/// runs as `user`, as the systemd unit does: without `UserName` launchd
+/// runs a daemon as root,
 /// which then ran the node from `/usr/local/bin` (another user may own it:
 /// Homebrew gives it to the admin user on Intel macOS) with the config in
 /// the operator's home, and either lets that user make root run their
 /// code.
-fn launchd_plist(user: &str, bin: &Path, cfg: &Path, log: &Path, env: &str) -> String {
+fn launchd_plist(user: Option<&str>, bin: &Path, cfg: &Path, log: &Path, env: &str) -> String {
+    let user = user.map_or(String::new(), |user| {
+        format!("\t<key>UserName</key>\n\t<string>{user}</string>\n")
+    });
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -463,9 +831,7 @@ fn launchd_plist(user: &str, bin: &Path, cfg: &Path, log: &Path, env: &str) -> S
 <dict>
 	<key>Label</key>
 	<string>{label}</string>
-	<key>UserName</key>
-	<string>{user}</string>
-	<key>ProgramArguments</key>
+{user}	<key>ProgramArguments</key>
 	<array>
 		<string>{bin}</string>
 		<string>--config</string>
@@ -550,23 +916,25 @@ fn launchd_env_dict(vars: &[(String, String)]) -> String {
     if vars.is_empty() {
         return String::new();
     }
-    let escape = |s: &str| {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-            .replace('\'', "&apos;")
-    };
     let mut dict = String::from("\t<key>EnvironmentVariables</key>\n\t<dict>\n");
     for (key, value) in vars {
         dict.push_str(&format!(
             "\t\t<key>{}</key>\n\t\t<string>{}</string>\n",
-            escape(key),
-            escape(value)
+            xml(key),
+            xml(value)
         ));
     }
     dict.push_str("\t</dict>\n");
     dict
+}
+
+/// `text` escaped for a plist.
+pub(super) fn xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 /// Refuse a node service that would let a non-root user make root run
@@ -804,25 +1172,28 @@ mod env_file_tests {
     }
 }
 
-fn uninstall() -> anyhow::Result<()> {
-    if system::os_type() == "darwin" {
-        let plist = launchd_plist_path();
-        let _ = service_command("launchctl", false)
-            .args(["unload", &plist])
-            .status();
-        let _ = service_command("rm", false).args(["-f", &plist]).status();
-        println!("Removed launchd service");
+/// Remove the node service on `os`, and say so once it is gone; `systemd`
+/// tells whether systemd runs the host.
+fn uninstall(manager: &Manager, os: &str, systemd: bool) -> anyhow::Result<()> {
+    let file = manager.service_file(os);
+    let removed = if os == "darwin" {
+        user_service::remove_agent(manager, &file, LAUNCHD_LABEL)?
     } else {
-        let _ = service_command("systemctl", false)
-            .args(["disable", "--now", system::NODE_SERVICE_NAME])
-            .status();
-        let _ = service_command("rm", false)
-            .args(["-f", SYSTEMD_UNIT_PATH])
-            .status();
-        let _ = service_command("systemctl", false)
-            .arg("daemon-reload")
-            .status();
-        println!("Removed systemd service");
+        user_service::remove_units(manager, systemd, &file, &[])?
+    };
+    let whose = match manager {
+        Manager::Host => "This host",
+        Manager::Own { .. } => "Your account",
+    };
+    if !removed {
+        println!("{whose} has no node service");
+    } else if *manager == Manager::Host || os == "darwin" {
+        println!("Removed the node service {}", file.display());
+    } else {
+        println!(
+            "Removed your account's node service. Lingering is left as it is, as other services \
+             of yours may use it; 'loginctl disable-linger' turns it off"
+        );
     }
     Ok(())
 }
@@ -887,7 +1258,7 @@ mod tests {
     /// kickstarts the job.
     #[test]
     fn launchctl_gets_verbs_it_has() {
-        let args = |action| launchctl_args(action).join(" ");
+        let args = |action| launchctl_args(&Manager::Host, action).join(" ");
         let label = "com.quilibrium.quilibrium-node";
         let plist = "/Library/LaunchDaemons/com.quilibrium.quilibrium-node.plist";
         assert_eq!(args("restart"), format!("kickstart -k system/{label}"));
@@ -895,8 +1266,8 @@ mod tests {
         assert_eq!(args("enable"), format!("load -w {plist}"));
         assert_eq!(args("disable"), format!("unload -w {plist}"));
         assert_eq!(args("status"), format!("list {label}"));
-        assert_eq!(args("start"), format!("start {label}"));
-        assert_eq!(args("stop"), format!("stop {label}"));
+        assert_eq!(args("start"), format!("load -w {plist}"));
+        assert_eq!(args("stop"), format!("unload {plist}"));
     }
 
     /// `node update --restart` restarts an active systemd unit with
@@ -904,15 +1275,224 @@ mod tests {
     #[test]
     fn update_restarts_an_active_unit_with_try_restart() {
         assert_eq!(
-            running_query_argv("linux").join(" "),
+            running_query_argv(&Manager::Host, "linux").join(" "),
             "systemctl is-active --quiet quilibrium-node"
         );
-        let plan = restart_plan("linux", true, "").map(|a| a.join(" "));
+        let plan = restart_plan(&Manager::Host, "linux", true, "").map(|a| a.join(" "));
         assert_eq!(
             plan.as_deref(),
             Some("systemctl try-restart quilibrium-node"),
             "active_unit_not_try_restarted"
         );
+    }
+
+    /// An account's own service goes through its own service manager,
+    /// never `sudo`, and is a file in its home.
+    #[test]
+    fn an_own_service_takes_no_sudo() {
+        let own = Manager::Own {
+            home: PathBuf::from("/home/op"),
+            uid: 4242,
+        };
+        let command = own.command("systemctl", false);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            command.get_program(),
+            "systemctl",
+            "own_service_through_sudo"
+        );
+        assert_eq!(args, ["--user"]);
+        let unit = "/home/op/.config/systemd/user/quilibrium-node.service";
+        assert_eq!(own.service_file("linux"), Path::new(unit));
+        let label = "com.quilibrium.quilibrium-node";
+        assert_eq!(
+            launchctl_args(&own, "restart").join(" "),
+            format!("kickstart -k gui/4242/{label}")
+        );
+        assert_eq!(
+            launchctl_args(&own, "enable").join(" "),
+            format!("load -w /home/op/Library/LaunchAgents/{label}.plist")
+        );
+        let plist = launchd_plist(None, Path::new("/n"), Path::new("/c"), Path::new("/l"), "");
+        assert!(!plist.contains("UserName"), "{plist}");
+    }
+
+    /// Starting an account's own agent loads it, as nothing else has since
+    /// its install, and stopping it unloads it.
+    #[test]
+    fn starting_the_own_agent_loads_it() {
+        let own = Manager::Own {
+            home: PathBuf::from("/home/op"),
+            uid: 4242,
+        };
+        let args = |action| launchctl_args(&own, action).join(" ");
+        let plist = "/home/op/Library/LaunchAgents/com.quilibrium.quilibrium-node.plist";
+        assert_eq!(
+            args("start"),
+            format!("load -w {plist}"),
+            "agent_not_loaded"
+        );
+        assert_eq!(args("stop"), format!("unload {plist}"));
+    }
+
+    /// Installing an account's own service sets it to start at boot, once
+    /// its systemd has read it; updating its file leaves that as it is.
+    #[cfg(unix)]
+    #[test]
+    fn installing_the_own_service_sets_it_to_start_at_boot() {
+        let own = user_service::tests::OwnHost::new();
+        own.allow_linger();
+        let install = |action| {
+            own.run(|| {
+                let (manager, home) = (&own.manager, &own.home);
+                install_own(manager, home, &own.node(), "linux", true, action)
+            })
+        };
+        install("install").unwrap();
+        let enable = "--user enable quilibrium-node.service\n";
+        let log = own.log();
+        assert!(
+            log.ends_with(&format!("--user daemon-reload\n{enable}")),
+            "not_started_at_boot: {log}"
+        );
+        install("update").unwrap();
+        assert_eq!(own.log().matches(enable).count(), 1, "update_enabled");
+    }
+
+    /// On macOS too: the service is written and set to start at login, an
+    /// earlier `disable` undone, but not loaded, which would start it.
+    #[cfg(unix)]
+    #[test]
+    fn installing_the_own_agent_sets_it_to_start_at_login() {
+        let own = user_service::tests::OwnHost::new();
+        let (manager, home) = (&own.manager, &own.home);
+        own.run(|| install_own(manager, home, &own.node(), "darwin", false, "install"))
+            .unwrap();
+        assert_eq!(
+            own.log(),
+            format!("enable gui/1000/{LAUNCHD_LABEL}\n"),
+            "agent_not_enabled"
+        );
+        let plist = std::fs::read_to_string(manager.service_file("darwin")).unwrap();
+        for path in [".local/bin/quilibrium-node", "config", "logs/node.log"] {
+            let path = home.join(path);
+            assert!(plist.contains(&*path.to_string_lossy()), "{plist}");
+        }
+        assert!(home.join("logs").is_dir());
+    }
+
+    /// [`control_on`] of the service of `own` on `os` under systemd.
+    #[cfg(unix)]
+    fn control_own(
+        own: &user_service::tests::OwnHost,
+        os: &str,
+        action: &str,
+    ) -> anyhow::Result<()> {
+        own.run(|| control_on(&own.manager, os, true, action, &|| Ok(own.node())))
+    }
+
+    /// A restart after a stop loads the job, which kickstart alone cannot
+    /// start; a job that is loaded is kickstarted.
+    #[cfg(unix)]
+    #[test]
+    fn restarting_a_stopped_agent_loads_it() {
+        let own = user_service::tests::OwnHost::new();
+        let plist = own.manager.service_file("darwin");
+        user_service::write_own_file(&plist, "").unwrap();
+        for action in ["start", "stop", "restart"] {
+            let done = control_own(&own, "darwin", action);
+            assert!(
+                done.is_ok(),
+                "restart_of_an_unloaded_job: {action} {done:?}"
+            );
+        }
+        let load = format!("load -w {}\n", plist.display());
+        assert_eq!(own.log().matches(&load).count(), 2, "{}", own.log());
+        assert!(!own.log().contains("kickstart"), "{}", own.log());
+        control_own(&own, "darwin", "restart").unwrap();
+        assert!(
+            own.log().contains("kickstart -k gui/1000/"),
+            "{}",
+            own.log()
+        );
+    }
+
+    /// `launchctl load` and `unload` succeed even where launchd refuses: a
+    /// start or stop without effect is an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_or_stop_launchd_refuses_is_an_error() {
+        let own = user_service::tests::OwnHost::new();
+        user_service::write_own_file(&own.manager.service_file("darwin"), "").unwrap();
+        own.refuse(true);
+        for (loaded, action) in [(113, "start"), (113, "enable"), (0, "stop"), (0, "disable")] {
+            own.exits("print", loaded);
+            let done = control_own(&own, "darwin", action);
+            assert!(done.is_err(), "refused_action_passed: {action}");
+        }
+    }
+
+    /// Without its service, as after an install that was refused lingering,
+    /// a start names the commands that complete the install.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_without_a_service_names_the_way_to_one() {
+        let own = user_service::tests::OwnHost::new();
+        let install = "'qclient node service install'";
+        for action in ["start", "restart", "enable"] {
+            let done = control_own(&own, "linux", action);
+            let err = done.expect_err("missing_service_unsaid").to_string();
+            let both = format!("'sudo loginctl enable-linger op' once, then {install}");
+            assert!(err.contains(&both), "missing_service_unsaid: {err}");
+        }
+        own.allow_linger();
+        let err = control_own(&own, "linux", "start").unwrap_err().to_string();
+        assert!(err.contains(install) && !err.contains("sudo"), "{err}");
+        assert_eq!(own.log(), "");
+    }
+
+    /// Uninstalling the host's service fails while the node runs on.
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_of_a_running_host_service_fails() {
+        let own = user_service::tests::OwnHost::new();
+        own.exits("is-active", 0);
+        own.exits("stop", 4);
+        let done = own.run(|| uninstall(&Manager::Host, "linux", true));
+        let err = done.expect_err("running_host_service_removed").to_string();
+        assert!(
+            err.contains("'sudo systemctl stop quilibrium-node.service'"),
+            "{err}"
+        );
+        assert!(!own.log().contains("daemon-reload"), "{}", own.log());
+    }
+
+    /// The host's service and an account's own never both run the node: in
+    /// either direction the second is refused, naming the way to switch.
+    #[test]
+    fn a_second_service_is_refused() {
+        let op = Path::new("/home/op");
+        let own = Manager::Own {
+            home: op.to_path_buf(),
+            uid: 4242,
+        };
+        let there = |file: &'static str| move |p: &Path| p == Path::new(file);
+        let host_file = there("/etc/systemd/system/quilibrium-node.service");
+        let own_file = there("/home/op/.config/systemd/user/quilibrium-node.service");
+
+        let line = other_service(&own, "linux", op, &host_file).expect("second_service_allowed");
+        assert!(
+            line.contains("'sudo qclient node service uninstall', then 'qclient node service"),
+            "{line}"
+        );
+        let line =
+            other_service(&Manager::Host, "linux", op, &own_file).expect("second_service_allowed");
+        assert!(
+            line.contains("'qclient node service uninstall', then 'sudo qclient node service"),
+            "{line}"
+        );
+        assert_eq!(other_service(&own, "linux", op, &own_file), None);
+        assert_eq!(other_service(&Manager::Host, "linux", op, &host_file), None);
     }
 
     /// Only root's own commands and, on Linux, reads of the service's
@@ -985,12 +1565,12 @@ mod tests {
     #[test]
     fn update_leaves_a_stopped_service_stopped() {
         assert_eq!(
-            restart_plan("linux", false, ""),
+            restart_plan(&Manager::Host, "linux", false, ""),
             None,
             "stopped_unit_restarted"
         );
         assert_eq!(
-            restart_plan("darwin", false, ""),
+            restart_plan(&Manager::Host, "darwin", false, ""),
             None,
             "unloaded_job_restarted"
         );
@@ -1002,7 +1582,7 @@ mod tests {
     fn update_kickstarts_only_a_running_launchd_job() {
         let label = "com.quilibrium.quilibrium-node";
         assert_eq!(
-            running_query_argv("darwin").join(" "),
+            running_query_argv(&Manager::Host, "darwin").join(" "),
             format!("launchctl print system/{label}")
         );
         let print = |state: &str| {
@@ -1019,7 +1599,9 @@ mod tests {
             ]
             .join("\n")
         };
-        let plan = |state: &str| restart_plan("darwin", true, &print(state)).map(|a| a.join(" "));
+        let plan = |state: &str| {
+            restart_plan(&Manager::Host, "darwin", true, &print(state)).map(|a| a.join(" "))
+        };
         assert_eq!(
             plan("running"),
             Some(format!("launchctl kickstart -k system/{label}"))
@@ -1035,7 +1617,7 @@ mod tests {
     #[test]
     fn launchd_daemon_runs_as_the_given_user() {
         let plist = launchd_plist(
-            "op",
+            Some("op"),
             Path::new("/usr/local/bin/quilibrium-node"),
             Path::new("/Users/op/.quilibrium/configs/default"),
             Path::new("/var/log/quilibrium"),
@@ -1157,7 +1739,7 @@ mod tests {
 
         check_log_dir("op", &log, owner + 1).unwrap();
         let plist = launchd_plist(
-            "op",
+            Some("op"),
             Path::new("/usr/local/bin/quilibrium-node"),
             Path::new("/Users/op/.quilibrium/configs/default"),
             &log,

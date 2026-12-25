@@ -1,7 +1,8 @@
-//! `qclient link` — symlink the qclient binary into `/usr/local/bin` so it can
-//! be run from anywhere. Port of `client/cmd/link.go`.
+//! `qclient link` — symlink the qclient binary into the install's link
+//! directory so it can be run from anywhere. Port of `client/cmd/link.go`.
 //!
-//! Requires write access to `/usr/local/bin` (run with sudo). Unlike the Go
+//! The host's, `/usr/local/bin`, takes sudo; an account's own does not.
+//! Unlike the Go
 //! version we do not offer to relocate the binary into the standard data path;
 //! we symlink the executable wherever it currently lives.
 
@@ -15,23 +16,25 @@ pub fn run() -> anyhow::Result<()> {
 
     let link = system::default_qclient_symlink_path();
     if let Some(dir) = link.parent() {
-        system::ensure_symlink_dir(dir)?;
+        system::ensure_install_dir(dir)?;
     }
 
     // Replace an existing link/file at the target (CreateSymlink semantics).
     if link.exists() || std::fs::symlink_metadata(&link).is_ok() {
         std::fs::remove_file(&link).map_err(|e| {
             anyhow::anyhow!(
-                "failed to remove existing {}: {e} (run with sudo)",
-                link.display()
+                "failed to remove existing {}: {e}{}",
+                link.display(),
+                system::root_hint(&link)
             )
         })?;
     }
 
     std::os::unix::fs::symlink(&exec_path, &link).map_err(|e| {
         anyhow::anyhow!(
-            "failed to create symlink {}: {e} (write access required — run with sudo)",
-            link.display()
+            "failed to create symlink {}: {e}{}",
+            link.display(),
+            system::root_hint(&link)
         )
     })?;
 
@@ -40,5 +43,6 @@ pub fn run() -> anyhow::Result<()> {
         link.display(),
         exec_path.display()
     );
+    system::print_path_note();
     Ok(())
 }

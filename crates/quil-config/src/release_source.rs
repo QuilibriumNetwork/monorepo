@@ -9,16 +9,17 @@
 //! is used:
 //!
 //! - Root's ([`load_release_source_at`]): root owns the file and every
-//!   directory above it and no one else can write them. An installer
-//!   follows no other source.
-//! - The binary owner's ([`load_release_source_to_start`]): a starting
-//!   binary also takes the source of the account that owns the binary
-//!   itself. That account can already replace the binary, so its source
-//!   gives it nothing new; any third account is still refused.
+//!   directory above it and no one else can write them.
+//! - The owner's: a source of one other account, which already decides what
+//!   runs, so its source gives it nothing new; any third account is still
+//!   refused. For a starting binary that account is the binary's owner
+//!   ([`load_release_source_to_start`]); for an install it is the account
+//!   installing ([`load_release_source_to_install`]), which then owns the
+//!   binary, so both agree. Root installs and starts under root's alone.
 //!
 //! Both read owners and mode bits, so neither sees a writer that those do
 //! not show: an access list of macOS or NFSv4, root on an NFS client, or a
-//! mount whose owner is a mount option (vfat, CIFS, FUSE).
+//! mount whose owner is a mount option (vfat, CIFS, FUSE) or an id map.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -231,7 +232,46 @@ pub fn load_release_source_to_start(
     };
     let text = match check_only_root_writes(path, &real, check.stat) {
         Ok(()) => read_source(path, &real)?,
-        Err(not_roots) => read_binary_owners_source(path, &real, exe, check, not_roots)?,
+        Err(not_roots) => {
+            check_not_root(check.is_root, &not_roots)?;
+            let exe = std::fs::canonicalize(exe)
+                .map_err(|e| format!("resolve {}: {e}", exe.display()))?;
+            let (uid, _) =
+                (check.stat)(&exe).map_err(|e| format!("stat {}: {e}", exe.display()))?;
+            let owner = Owner {
+                uid,
+                who: format!("the owner of {}", exe.display()),
+                exe: Some(&exe),
+            };
+            read_owners_source(path, &real, owner, check, not_roots)?
+        }
+    };
+    parse_source(path, &text).map(Some)
+}
+
+/// The release source stored at `path` for an install by the account
+/// `installer`, or `None` when there is no file: root's, else, unless
+/// `installer` is root, one of that account, under the rule of
+/// [`load_release_source_to_start`] for the binary it is about to own.
+pub fn load_release_source_to_install(
+    path: &Path,
+    installer: u32,
+    check: StartCheck,
+) -> Result<Option<TrustedReleaseSource>, String> {
+    let Some(real) = resolve_source(path)? else {
+        return Ok(None);
+    };
+    let text = match check_only_root_writes(path, &real, check.stat) {
+        Ok(()) => read_source(path, &real)?,
+        Err(not_roots) => {
+            check_not_root(installer == 0, &not_roots)?;
+            let owner = Owner {
+                uid: installer,
+                who: "the installing account".into(),
+                exe: None,
+            };
+            read_owners_source(path, &real, owner, check, not_roots)?
+        }
     };
     parse_source(path, &text).map(Some)
 }
@@ -332,24 +372,42 @@ fn open_regular(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-/// The text of the source at `real` under the binary owner's rule of
-/// [`load_release_source_to_start`]; `not_roots` says why it is not root's.
-fn read_binary_owners_source(
-    path: &Path,
-    real: &Path,
-    exe: &Path,
-    check: StartCheck,
-    not_roots: String,
-) -> Result<String, String> {
-    if check.is_root {
+/// Fail for root, which uses no source but root's; `not_roots` says why the
+/// stored one is not.
+fn check_not_root(is_root: bool, not_roots: &str) -> Result<(), String> {
+    if is_root {
         return Err(format!(
             "{not_roots}; as root only root's release source is used: if it is your own \
              account's, run without sudo"
         ));
     }
-    let exe = std::fs::canonicalize(exe).map_err(|e| format!("resolve {}: {e}", exe.display()))?;
-    let stat = |p: &Path| (check.stat)(p).map_err(|e| format!("stat {}: {e}", p.display()));
-    let (owner, _) = stat(&exe)?;
+    Ok(())
+}
+
+/// The account besides root whose source the owner's rule takes.
+struct Owner<'a> {
+    uid: u32,
+    /// What makes it that account, for a refusal.
+    who: String,
+    /// Its binary, which the rule covers too.
+    exe: Option<&'a Path>,
+}
+
+/// The text of the source at `real` under the rule of
+/// [`load_release_source_to_start`] for `owner`; `not_roots` says why it is
+/// not root's.
+fn read_owners_source(
+    path: &Path,
+    real: &Path,
+    owner: Owner,
+    check: StartCheck,
+    not_roots: String,
+) -> Result<String, String> {
+    let Owner {
+        uid: owner,
+        who,
+        exe,
+    } = owner;
     if owner == 0 {
         return Err(not_roots);
     }
@@ -358,9 +416,8 @@ fn read_binary_owners_source(
     })?;
     if unmapped.contains(&owner) {
         return Err(format!(
-            "{not_roots}; the owner of {} shows as uid {owner}, which stands for every account \
-             this system cannot name",
-            exe.display()
+            "{not_roots}; {who} shows as uid {owner}, which stands for every account this \
+             system cannot name"
         ));
     }
     let check_closed = |p: &Path, (uid, mode): (u32, u32)| {
@@ -368,11 +425,10 @@ fn read_binary_owners_source(
             return Ok(());
         }
         Err(format!(
-            "refusing the release source in {}: {} must be owned by root or by uid {owner}, the \
-             owner of {}, and writable by no one else (owner uid {uid}, mode {:o}); {}",
+            "refusing the release source in {}: {} must be owned by root or by uid {owner}, \
+             {who}, and writable by no one else (owner uid {uid}, mode {:o}); {}",
             path.display(),
             p.display(),
-            exe.display(),
             mode & 0o7777,
             fix(p, uid, mode, owner)
         ))
@@ -383,8 +439,10 @@ fn read_binary_owners_source(
         real,
         found.map_err(|e| format!("stat {}: {e}", real.display()))?,
     )?;
-    for p in real.ancestors().skip(1).chain(exe.ancestors()) {
-        check_closed(p, stat(p)?)?;
+    let binary = exe.into_iter().flat_map(Path::ancestors);
+    for p in real.ancestors().skip(1).chain(binary) {
+        let found = (check.stat)(p).map_err(|e| format!("stat {}: {e}", p.display()))?;
+        check_closed(p, found)?;
     }
     let mut text = String::new();
     file.read_to_string(&mut text)

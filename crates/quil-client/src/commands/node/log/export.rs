@@ -19,6 +19,7 @@ use quil_rpc::log_export::{
     ExportOptions, RecordReader, Selection, SourceInfo, BUNDLE_LOG, MAX_WINDOW_SECS,
 };
 
+use crate::commands::node::service;
 use crate::context::GlobalArgs;
 use crate::system;
 
@@ -263,7 +264,7 @@ pub(crate) fn open_source(
                 "-o",
                 "cat",
                 "--no-pager",
-                "-u",
+                service::journal_unit_flag(),
                 system::NODE_SERVICE_NAME,
             ])
             .arg("--since")

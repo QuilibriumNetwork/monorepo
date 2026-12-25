@@ -3,8 +3,75 @@
 ## Quick Start
 
 Running production nodes from source is no longer recommended given build
-complexity. Please refer to our release information to obtain the latest
-version.
+complexity. Install a release instead, into your own account and without
+root:
+
+    curl -sSL https://raw.githubusercontent.com/QuilibriumNetwork/monorepo/refs/heads/v2.1.0.26/install-qclient.sh | bash
+    export PATH="$HOME/.local/bin:$PATH"
+    qclient node install
+    qclient node service start
+    qclient node auto-update enable
+
+This starts with release 2.1.0.26: until it is out, use an install run by
+root, below. The `export` line is for the shell you are in. If a new login
+does not find `qclient`, add that line to your shell's profile.
+
+The install is in `~/.local/share/quilibrium`, its commands in
+`~/.local/bin` and its config in `~/.quilibrium`. On Linux the node runs
+under your account's own systemd from boot on, on macOS as a job that starts
+when you log in. `qclient node service restart` and `qclient node log` work
+the same way.
+
+`qclient node link <version>`, then `qclient node service restart`, rolls
+back to an installed release. Auto-update, and an `update` naming no version,
+do not link the release you left again: they wait for a newer one, or for
+`qclient node update <version>`. On Linux the same holds for a release that
+keeps crashing.
+
+### Steps that take root
+
+| Step | When | What it is for |
+|---|---|---|
+| `sudo loginctl enable-linger <user>` | Your host has no polkit, or it refuses; `qclient node install` then installs the release, not its service, and says so. After this command, `qclient node service install` completes it | Keeping programs running after logout is the host's decision, not one account's |
+| Install MPFR, GMP and the C++ runtime | The installer names what is missing, on Debian 12 and 13 `libmpfr6` | Every account's programs load the host's libraries, so only root writes them |
+| Open the firewall's ports | `qclient node doctor` names the command when peers cannot reach the node | A program must not open the host to the network by itself |
+| Raise the stop limit of `user@.service` | Optional, on Ubuntu: at reboot it stops an account's programs after about 5 s, whatever the node's unit asks | Saves the node a kill in the middle of a store write |
+
+Without root and lingering, a host with cron can start the node at boot with
+the crontab line `@reboot $HOME/.local/bin/quilibrium-node --config
+$HOME/.quilibrium/configs/default`. Nothing restarts it after a crash. The
+line `*/10 * * * * $HOME/.local/bin/qclient node update` links each new
+release, which the node runs from its next start.
+
+### An install run by root
+
+An install in `/var/quilibrium` (`/opt/quilibrium` on macOS) keeps working,
+with `sudo` as before, and a new one is made by running the installer with
+`| sudo bash`. There root owns the node's binary, so no program of the
+account that runs the node can change it. On an install of your own, any
+program running as you can. A release you rolled back from is held there
+too: `sudo qclient node update <version>` takes it again.
+
+To move such a node to your account:
+
+1. Run the installer with `| bash -s -- --user`, then
+   `~/.local/bin/qclient node install`. If you use a release source of your
+   own, give both its `--release-source` and `--release-key`. Without `sudo`,
+   `qclient` below is this new one: log in again if your shell still finds
+   the other.
+2. `sudo qclient node auto-update disable`, then `sudo qclient node service
+   uninstall`. Two services never run on one config: the second install is
+   refused.
+3. `qclient node service install`, `qclient node service start`, `qclient
+   node auto-update enable`.
+4. Optional: `sudo qclient node uninstall`, which removes that install's
+   node releases.
+
+To go back, `qclient node auto-update disable`, `qclient node service
+uninstall`, then `sudo qclient node service install`, or if you did step 4,
+`sudo qclient node install`, which installs the node and its service. Then
+`sudo qclient node service enable`, `sudo qclient node service start` and
+`sudo qclient node auto-update enable`.
 
 ## Running From Source
 

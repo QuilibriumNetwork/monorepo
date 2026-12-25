@@ -61,14 +61,14 @@ fn render(
     client_config: &Path,
 ) -> String {
     let qclient_dir = layout.client_data_path();
-    let qclient_link = system::default_qclient_symlink_path();
+    let qclient_link = layout.link_dir().join(system::RELEASE_TYPE_QCLIENT);
     let lines = [
         ("Install root", layout.root.clone()),
         ("qclient releases", qclient_dir.clone()),
         ("qclient link", qclient_link.clone()),
         ("Node releases", layout.node_data_path()),
         ("Node environment", layout.node_env_path()),
-        ("Node service", service::service_file_path(os)),
+        ("Node service", service::service_file_path(layout, os)),
         ("Service logs", layout.service_log_dir(node_config_dir)),
         ("Node config", node_config_dir.to_path_buf()),
         ("Client config", client_config.to_path_buf()),

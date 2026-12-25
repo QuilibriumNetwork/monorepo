@@ -13,11 +13,10 @@
 //!
 //! `--release-source` on `node auto-update enable` is stored in
 //! `<install root>/release-source.yaml`, which the auto-update job and
-//! every later install naming no source then use. The file decides what
-//! root installs, so an install follows it only while root owns it, and
-//! the directories above it, and no one else can write them. The node's
-//! and qclient's startup checks also take a source of the binary's own
-//! owner ([`quil_config::release_source`] has both rules). Those checks
+//! every later install naming no source then use. The file decides what an
+//! install runs, so root follows only root's, and another account root's or
+//! its own, as the node's and qclient's startup checks do for the binary's
+//! owner ([`quil_config::release_source`] has the rule). Those checks
 //! start a release the official signatories do not sign only under the
 //! stored source, so an install from a custom source links a release only
 //! once that check, run on it, starts it, and the stored source is not
@@ -28,7 +27,8 @@
 use std::path::{Path, PathBuf};
 
 use quil_config::release_source::{
-    check_release_keys, load_release_source_at, owner_and_mode, ReleaseSourceFile, StartCheck,
+    check_release_keys, load_release_source_to_install, owner_and_mode, ReleaseSourceFile,
+    StartCheck,
 };
 use quil_config::{signatory_quorum, SIGNATORIES};
 use quil_crypto::release_check::{
@@ -227,12 +227,22 @@ pub fn load_stored() -> anyhow::Result<Option<ReleaseSource>> {
     load_stored_at(&system::release_source_path(), &owner_and_mode)
 }
 
-/// The source stored at `path`, or `None` when there is no file. Fails
-/// unless root owns the file and each directory above it and no one else
-/// can write them (`stat` reads each `(owner uid, mode)`): whoever can
-/// write the file chooses what root installs.
+/// The source stored at `path`, or `None` when there is no file, for an
+/// install by this process's account ([`load_release_source_to_install`]):
+/// whoever can write the file chooses what it installs. `stat` reads each
+/// `(owner uid, mode)`.
 pub fn load_stored_at(path: &Path, stat: Stat) -> anyhow::Result<Option<ReleaseSource>> {
-    let Some(stored) = load_release_source_at(path, stat).map_err(anyhow::Error::msg)? else {
+    load_stored_by(path, system::euid(), stat)
+}
+
+/// [`load_stored_at`] for an install by the account `installer`.
+fn load_stored_by(
+    path: &Path,
+    installer: u32,
+    stat: Stat,
+) -> anyhow::Result<Option<ReleaseSource>> {
+    let stored = load_release_source_to_install(path, installer, StartCheck::host(stat));
+    let Some(stored) = stored.map_err(anyhow::Error::msg)? else {
         return Ok(None);
     };
     let source = ReleaseSource::custom(&stored.url, &stored.keys, Some(stored.quorum))
@@ -259,7 +269,7 @@ pub fn store_at(
             Some(source) => write_checked(path, &source, stat)?,
             None => match std::fs::remove_file(path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    anyhow::bail!("remove {}: {e} (root required)", path.display())
+                    anyhow::bail!("remove {}: {e}{}", path.display(), system::root_hint(path))
                 }
                 _ => {}
             },
@@ -360,9 +370,12 @@ fn write_checked(path: &Path, source: &ReleaseSource, stat: Stat) -> anyhow::Res
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))?;
+    system::ensure_install_dir(dir)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(".{name}.new-{:016x}", rand::random::<u64>()));
+    let failed = |e: std::io::Error| {
+        anyhow::anyhow!("write {}: {e}{}", path.display(), system::root_hint(path))
+    };
     let written = (|| -> anyhow::Result<()> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -371,9 +384,7 @@ fn write_checked(path: &Path, source: &ReleaseSource, stat: Stat) -> anyhow::Res
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o644);
         }
-        let mut file = options
-            .open(&tmp)
-            .map_err(|e| anyhow::anyhow!("write {}: {e} (root required)", path.display()))?;
+        let mut file = options.open(&tmp).map_err(failed)?;
         file.write_all(text.as_bytes())?;
         // Whatever the umask: a group- or world-writable file is refused.
         #[cfg(unix)]
@@ -386,8 +397,7 @@ fn write_checked(path: &Path, source: &ReleaseSource, stat: Stat) -> anyhow::Res
         if read.as_ref() != Some(source) {
             anyhow::bail!("{} reads back as {read:?}", path.display());
         }
-        std::fs::rename(&tmp, path)
-            .map_err(|e| anyhow::anyhow!("write {}: {e} (root required)", path.display()))
+        std::fs::rename(&tmp, path).map_err(failed)
     })();
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
@@ -1016,7 +1026,7 @@ mod tests {
 
         let with = |set: &[(PathBuf, (u32, u32))]| {
             let facts: HashMap<PathBuf, (u32, u32)> = set.iter().cloned().collect();
-            load_stored_at(&path, &move |p: &Path| {
+            load_stored_by(&path, 0, &move |p: &Path| {
                 Ok(facts.get(p).copied().unwrap_or((0, 0o40755)))
             })
         };
@@ -1035,6 +1045,89 @@ mod tests {
             match with(&set) {
                 Ok(s) => panic!("writable_source_used: {what}: {s:?}"),
                 Err(e) => assert!(e.to_string().contains("writable only by root"), "{e}"),
+            }
+        }
+    }
+
+    /// An installer takes root's source and the one its own account alone
+    /// can write. Root never takes an account's and is told to run without
+    /// sudo; nor does an account take another's, one others can write, one
+    /// whose owner names no single account, or any but root's while the
+    /// system does not say which owner that is.
+    #[test]
+    fn an_installer_takes_only_its_own_accounts_source_or_roots() {
+        const OWN: u32 = 1000;
+        const UNMAPPED: u32 = 65534;
+        let (_, keys) = signers(&[7]);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("q");
+        let path = root.join(quil_config::release_source::RELEASE_SOURCE_FILE);
+        let source = ReleaseSource::custom("https://releases.example.org", &keys, None).unwrap();
+        store_at(&path, Some(source), &root_only, &[]).unwrap();
+        let load = |installer: u32, owner: u32, mode: u32, known: bool| {
+            let stat = |p: &Path| -> std::io::Result<(u32, u32)> {
+                Ok(if p.starts_with(&root) {
+                    (owner, mode)
+                } else {
+                    (0, 0o755)
+                })
+            };
+            let check = StartCheck {
+                stat: &stat,
+                open_stat: &|p, _| stat(p),
+                is_root: installer == 0,
+                unmapped_uids: &|| match known {
+                    true => Ok(vec![UNMAPPED]),
+                    false => Err("read overflowuid: denied".into()),
+                },
+            };
+            load_release_source_to_install(&path, installer, check).map(|s| s.is_some())
+        };
+        for (installer, owner, known) in [(OWN, OWN, true), (OWN, 0, false), (0, 0, false)] {
+            assert_eq!(
+                load(installer, owner, 0o755, known),
+                Ok(true),
+                "source_refused: uid {owner}'s, installed by {installer}"
+            );
+        }
+        for (tag, installer, owner, mode, known, says) in [
+            (
+                "root_took_users_source",
+                0,
+                OWN,
+                0o755,
+                true,
+                "run without sudo",
+            ),
+            (
+                "took_anothers_source",
+                OWN,
+                2000,
+                0o755,
+                true,
+                "owned by root or by uid 1000",
+            ),
+            ("took_open_source", OWN, OWN, 0o775, true, "chmod g-w"),
+            (
+                "took_unnamed_owner",
+                UNMAPPED,
+                UNMAPPED,
+                0o755,
+                true,
+                "stands for every account",
+            ),
+            (
+                "unreadable_overflow_guessed",
+                OWN,
+                OWN,
+                0o755,
+                false,
+                "overflowuid: denied",
+            ),
+        ] {
+            match load(installer, owner, mode, known) {
+                Ok(_) => panic!("{tag}: uid {owner}'s source, installed by {installer}"),
+                Err(e) => assert!(e.contains(says), "{tag}: {e}"),
             }
         }
     }
@@ -1130,8 +1223,11 @@ mod tests {
         let users = |p: &Path| -> std::io::Result<(u32, u32)> {
             Ok((if p.starts_with(&root) { user } else { 0 }, 0o755))
         };
+        let own = load_stored_by(&path, user, &users);
+        assert!(matches!(own, Ok(Some(_))), "own_source_refused: {own:?}");
         if user != 0 {
-            assert!(load_stored_at(&path, &users).is_err(), "an install");
+            let roots = load_stored_by(&path, 0, &users);
+            assert!(roots.is_err(), "users_source_as_root: {roots:?}");
         }
         match store_at(&path, Some(ReleaseSource::official()), &users, &[link]) {
             Ok(s) => panic!("users_release_stranded: {s:?}"),
@@ -1273,7 +1369,7 @@ mod tests {
             Ok(s) => panic!("link_parent_unchecked: {s:?} through {}", linked.display()),
             Err(e) => {
                 let e = e.to_string();
-                assert!(e.contains("writable only by root"), "{e}");
+                assert!(e.contains("mode 777"), "{e}");
                 assert!(e.contains(&real.display().to_string()), "{e}");
             }
         }

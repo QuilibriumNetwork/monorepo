@@ -4,10 +4,9 @@
 //! `download` (and `node download`) only fetches and verifies a release
 //! into a directory ([`release::download_verified`]).
 //! Download the qclient release + its signatory signatures, verify the
-//! quorum, install to `<root>/bin/qclient/{version}`, and symlink
-//! `/usr/local/bin/qclient`. The root is `/var/quilibrium` on Linux and
-//! `/opt/quilibrium` on macOS ([`system::InstallLayout`]). (Install paths
-//! require root.) Nothing reaches the install path before it verifies.
+//! quorum, install to `<root>/bin/qclient/{version}`, and link `qclient`
+//! to it. Root and links are the host's, which take root, or the account's
+//! own ([`system::InstallLayout`]). Nothing reaches the install path before it verifies.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,9 +24,9 @@ fn signature_dir(exe: Option<&Path>, base: &str, install_dir: &Path) -> PathBuf 
 }
 
 /// Point `<install_root>/current` ([`system::QCLIENT_ROOT_LINK`]) at
-/// `installed`, the release `qclient update` verified: root's auto-update
-/// cron entry runs that link, so an update reaches it as it reaches
-/// `/usr/local/bin/qclient`.
+/// `installed`, the release `qclient update` verified: the auto-update job
+/// runs that link, so an update reaches it as it reaches the `qclient` on
+/// `PATH`.
 fn link_root_qclient(installed: &Path, install_root: &Path) -> anyhow::Result<PathBuf> {
     let link = install_root.join(system::QCLIENT_ROOT_LINK);
     release::switch_symlink(installed, &link)?;
@@ -67,16 +66,19 @@ pub async fn download_signatures(version: Option<&str>) -> anyhow::Result<()> {
         );
     }
     release::check_digest_label(&digest, &base)?;
-    // As root, only into a tree no other account can write.
+    // Into an install only under its lock, and as root only into a tree
+    // no other account can write.
     let in_tree = [
         Some(install_dir.clone()),
         std::fs::canonicalize(&install_dir).ok(),
     ]
     .contains(&Some(dest.clone()));
-    let _lock = (in_tree && system::is_root())
+    let own = system::install_layout().user_home.is_some();
+    let _lock = (in_tree && (own || system::is_root()))
         .then(crate::commands::node::lifecycle::lock_host_tree)
         .transpose()?;
-    release::write_signature_files(&dest, &base, &digest, &sigs).map_err(release::root_required)?;
+    release::write_signature_files(&dest, &base, &digest, &sigs)
+        .map_err(|e| release::root_required(e, &dest))?;
     println!("Wrote the signature files to {}", dest.display());
     Ok(())
 }
@@ -156,6 +158,7 @@ pub async fn update(
     } else {
         println!("qclient {version} is already installed; nothing to update");
     }
+    system::print_path_note();
     Ok(())
 }
 

@@ -473,7 +473,10 @@ impl Release {
         quorum: usize,
     ) -> anyhow::Result<(PathBuf, usize)> {
         let count = self.verify_with(signatories, quorum)?;
-        Ok((self.write(dest_dir).map_err(root_required)?, count))
+        let bin = self
+            .write(dest_dir)
+            .map_err(|e| root_required(e, dest_dir))?;
+        Ok((bin, count))
     }
 
     /// Write the release into `dest_dir`, as [`Self::install_with`] does
@@ -501,17 +504,23 @@ impl std::fmt::Display for QuorumShort {
 
 impl std::error::Error for QuorumShort {}
 
-/// `error`, from a write into the install tree, with the hint that the
-/// install tree needs root.
-pub(crate) fn root_required(error: anyhow::Error) -> anyhow::Error {
-    anyhow::anyhow!("{error:#} (root required)")
+/// `error`, from a write into the install tree at `path`, with the hint
+/// that the tree needs root, if it does and `error` does not say so.
+pub(crate) fn root_required(error: anyhow::Error, path: &Path) -> anyhow::Error {
+    let (text, hint) = (format!("{error:#}"), system::root_hint(path));
+    match text.ends_with(hint) {
+        true => error,
+        false => anyhow::anyhow!("{text}{hint}"),
+    }
 }
 
 /// What a refused custom release needs, for its error.
 const START_HINT: &str = "a release the official signatories do not sign starts only under the \
-     release source stored in its install root: store its source with 'qclient node auto-update \
-     enable --release-source <URL> --release-key <HEX>', which also turns the auto-update job on \
-     ('qclient node auto-update disable' turns it off and keeps the source)";
+     release source that root or, for a process not run by root, the release's owner stored in \
+     its install root: store its source with 'qclient node auto-update enable --release-source \
+     <URL> --release-key <HEX>', with sudo for an install run by root and without for your own, \
+     which also turns the auto-update job on ('qclient node auto-update disable' turns it off \
+     and keeps the source)";
 
 /// Fail unless [`verify_release`](quil_crypto::release_check::verify_release),
 /// the node's and qclient's startup check under the file name, starts the
@@ -547,16 +556,18 @@ fn install_startable(release: &Release, dest_dir: &Path, stat: Stat) -> anyhow::
         .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
         .map(Path::to_path_buf)
         .collect();
-    std::fs::create_dir_all(parent)
-        .map_err(|e| anyhow::anyhow!("create {}: {e} (root required)", parent.display()))?;
+    system::ensure_install_dir(parent)?;
     let stage = parent.join(format!(
         ".{}.stage-{:016x}",
         version.to_string_lossy(),
         rand::random::<u64>()
     ));
     let installed = (|| {
-        check_starts(&release.write(&stage).map_err(root_required)?, stat)?;
-        ensure_release_dir(dest_dir).map_err(root_required)?;
+        let staged = release
+            .write(&stage)
+            .map_err(|e| root_required(e, dest_dir))?;
+        check_starts(&staged, stat)?;
+        ensure_release_dir(dest_dir)?;
         for (i, _) in &release.sigs {
             move_into(&stage, dest_dir, &format!("{}.dgst.sig.{i}", release.base))?;
         }
@@ -579,7 +590,7 @@ fn install_startable(release: &Release, dest_dir: &Path, stat: Stat) -> anyhow::
 fn move_into(from: &Path, to: &Path, name: &str) -> anyhow::Result<PathBuf> {
     let dest = to.join(name);
     std::fs::rename(from.join(name), &dest)
-        .map_err(|e| anyhow::anyhow!("move into {}: {e} (root required)", dest.display()))?;
+        .map_err(|e| root_required(anyhow::anyhow!("move into {}: {e}", dest.display()), &dest))?;
     Ok(dest)
 }
 
@@ -606,7 +617,7 @@ pub fn write_signature_files(
 
 /// Create `dir` if absent; fail unless it is a directory, not a link.
 fn ensure_release_dir(dir: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))?;
+    system::ensure_install_dir(dir)?;
     let meta = std::fs::symlink_metadata(dir)
         .map_err(|e| anyhow::anyhow!("stat {}: {e}", dir.display()))?;
     if !meta.is_dir() {
@@ -642,7 +653,12 @@ fn remove_stale_signatures(
 /// Write `bytes` to `dir/name` with `mode`: into a new private temporary
 /// file beside it (created exclusively, 0600), synced, then renamed over
 /// `dir/name`, so the name never holds partial content.
-fn write_atomic(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> anyhow::Result<PathBuf> {
+pub(crate) fn write_atomic(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> anyhow::Result<PathBuf> {
     use std::io::Write;
     let path = dir.join(name);
     let tmp = dir.join(format!(".{name}.tmp-{:016x}", rand::random::<u64>()));
@@ -677,7 +693,7 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> anyhow::Resu
 #[cfg(unix)]
 pub fn switch_symlink(target: &Path, link: &Path) -> anyhow::Result<()> {
     if let Some(dir) = link.parent() {
-        system::ensure_symlink_dir(dir)?;
+        system::ensure_install_dir(dir)?;
     }
     let name = link.file_name().and_then(|n| n.to_str()).unwrap_or("link");
     let tmp = link.with_file_name(format!(".{name}.tmp-{:016x}", rand::random::<u64>()));
@@ -685,7 +701,7 @@ pub fn switch_symlink(target: &Path, link: &Path) -> anyhow::Result<()> {
         .and_then(|()| std::fs::rename(&tmp, link))
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
-            anyhow::anyhow!("symlink {}: {e} (root required)", link.display())
+            root_required(anyhow::anyhow!("symlink {}: {e}", link.display()), link)
         })
 }
 
@@ -768,8 +784,8 @@ pub struct Installed {
 /// Download a release binary from `source`, verify its digest + the
 /// source's signer quorum, install it to
 /// `<binary_path>/<type>/<version>/<file>` (0755), and symlink `symlink` to
-/// it. Shared by `qclient update` and `node install`/`update`. Install
-/// paths require root.
+/// it. Shared by `qclient update` and `node install`/`update`. The host's
+/// install paths require root.
 ///
 /// Refuses a `version` older than the one `symlink` points to, or to
 /// replace a `symlink` naming no release version, unless `overrides` allow
@@ -862,7 +878,9 @@ pub async fn download_and_install_in(
     if source.is_custom() {
         install_startable(&release, &write_dir, stat)?;
     } else {
-        release.write(&write_dir).map_err(root_required)?;
+        release
+            .write(&write_dir)
+            .map_err(|e| root_required(e, &write_dir))?;
     }
 
     // By its path in the tree, as the next run looks for it.
@@ -877,17 +895,19 @@ pub async fn download_and_install_in(
 }
 
 /// Where the release directory `dest_dir` is written: itself or, for a
-/// link to another disk, the directory it leads to, if only root can write
-/// that and every directory above it (`stat` reads owners and modes).
+/// link to another disk, the directory it leads to, if only root and this
+/// process's account can write that and every directory above it (`stat`
+/// reads owners and modes).
 fn release_write_dir(dest_dir: &Path, stat: Stat) -> anyhow::Result<PathBuf> {
     if std::fs::read_link(dest_dir).is_err() {
         return Ok(dest_dir.to_path_buf());
     }
-    crate::install_tree::root_only_path(dest_dir, stat).ok_or_else(|| {
+    crate::install_tree::own_path(dest_dir, system::euid(), stat).ok_or_else(|| {
         anyhow::anyhow!(
             "{} links to a directory that does not exist or that another account can replace; \
-             run 'sudo rm {}', which removes only the link, and retry",
+             run '{}rm {}', which removes only the link, and retry",
             dest_dir.display(),
+            system::sudo_for(dest_dir),
             crate::install_tree::shell_word(dest_dir)
         )
     })

@@ -48,7 +48,9 @@ impl ClientConfig {
     fn default_for_create_in(layout: &InstallLayout) -> Self {
         Self {
             data_dir: layout.client_data_path().to_string_lossy().into_owned(),
-            symlink_path: system::default_qclient_symlink_path()
+            symlink_path: layout
+                .link_dir()
+                .join(system::RELEASE_TYPE_QCLIENT)
                 .to_string_lossy()
                 .into_owned(),
             public_rpc: false,
