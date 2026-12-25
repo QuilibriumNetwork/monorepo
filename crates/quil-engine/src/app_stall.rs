@@ -89,6 +89,55 @@ impl OwnDecisions {
     }
 }
 
+/// A stall warning's scope, action and message for `cause`. While this
+/// worker's own gate is `shut` (why), it casts no vote and proposes nothing,
+/// so the stall is this node's to look at whatever the votes show.
+pub(crate) fn stall_text(
+    cause: StallCause,
+    bodies_arrived: usize,
+    own: &OwnDecisions,
+    shut: Option<&'static str>,
+) -> (&'static str, String, &'static str) {
+    if let Some(shut) = shut {
+        return (
+            "this node",
+            format!(
+                "this worker does not vote or propose: {shut}; it recovers by itself from its own state or from an \
+                 archive; check that an archive is reachable; the line \"recoveries keep ending at the shard's \
+                 committed tip\" names what is missing; holding_back also names the other members that hold back"
+            ),
+            "app shard consensus stalled, and this worker's own gate is shut",
+        );
+    }
+    let (scope, action, message) = match cause {
+        StallCause::NoProposal => (
+            "network",
+            no_proposal_action(bodies_arrived),
+            "app shard consensus stalled: no proposal drew a vote in its recent views",
+        ),
+        StallCause::NotFinalizing => (
+            "network",
+            "the members' finalize votes fall short of the quorum or do not reach this node; check this node's \
+             transport warnings; if it persists, report this line with its shard to the maintainer",
+            "app shard consensus stalled although a proposal drew a quorum of notarize votes",
+        ),
+        StallCause::ThisNode => (
+            "this node",
+            own.refusal_action(),
+            "app shard consensus stalled, and this worker refuses its proposals",
+        ),
+        StallCause::Members => (
+            "peer",
+            "nothing to fix on this node; holding_back names the members that nullified (a nullify vote carries no \
+             reason: most often the member has not applied the parent frame yet, as while it verifies a proof, or \
+             runs another build) and those whose votes did not reach this node; ends when enough of them vote for \
+             a proposal (logged); if it persists, report this line with its shard to the maintainer",
+            "app shard consensus stalled: too few members notarize the proposals this worker accepted",
+        ),
+    };
+    (scope, action.to_string(), message)
+}
+
 /// What [`ViewStall::check`] logs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StallLog {
@@ -225,7 +274,7 @@ pub(crate) fn scanned_views(since_view: u64, view: u64) -> std::ops::RangeInclus
 /// proposal arrives as its own notarize vote, and the body it proposes apart
 /// from it: `bodies_arrived` is how many of the views a body arrived for.
 /// Without the vote this worker has nothing to refuse or decline.
-pub(crate) fn no_proposal_action(bodies_arrived: usize) -> &'static str {
+fn no_proposal_action(bodies_arrived: usize) -> &'static str {
     if bodies_arrived > 0 {
         "leaders proposed: bodies for bodies_arrived of these views reached this node, but no notarize vote did, not \
          even the leaders' own, so this worker had nothing to vote on; check this node's transport warnings and \
@@ -724,6 +773,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(mixed.refusal_action(), THIS_NODE_ACTION);
+    }
+
+    /// A member whose own gate is shut never votes: its stall names the gate
+    /// whatever the votes show, not the other members.
+    #[test]
+    fn a_stall_of_a_worker_whose_gate_is_shut_names_its_gate() {
+        let own = OwnDecisions::default();
+        for cause in [
+            StallCause::NoProposal,
+            StallCause::NotFinalizing,
+            StallCause::ThisNode,
+            StallCause::Members,
+        ] {
+            let (scope, action, message) = stall_text(cause, 0, &own, Some("no committed data"));
+            assert_eq!(scope, "this node", "stall_names_the_shut_gate");
+            assert!(action.contains("no committed data"), "{action}");
+            assert!(!action.contains("nothing to fix"), "{action}");
+            assert!(message.contains("own gate is shut"), "{message}");
+        }
+        let (scope, action, _) = stall_text(StallCause::Members, 0, &own, None);
+        assert_eq!(scope, "peer");
+        assert!(action.starts_with("nothing to fix on this node"));
     }
 
     /// Only the views of the stall that liveness still keeps are examined.

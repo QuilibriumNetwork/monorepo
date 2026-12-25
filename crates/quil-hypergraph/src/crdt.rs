@@ -930,18 +930,6 @@ enum ScopeChange {
     Completed,
 }
 
-/// List or unlist `(phase, bit_path)` among `shard_id`'s incomplete scopes
-/// in `txn`. Callers hold the commit lock, so the read is current.
-fn mark_sync_incomplete(
-    txn: &dyn quil_types::store::Transaction,
-    shard_id: &[u8],
-    phase_idx: usize,
-    bit_path: &[bool],
-    incomplete: bool,
-) -> Result<ScopeChange> {
-    mark_sync_scopes(txn, shard_id, &[(phase_idx, bit_path, incomplete)])
-}
-
 /// Stage [`HypergraphCrdt::checkpoint_synced_view`] in `txn`, under the
 /// commit lock, and what it staged for the shard's incomplete scopes.
 fn stage_synced_view(
@@ -963,8 +951,9 @@ fn stage_synced_view(
     Ok((SyncedViewCheckpoint { previous, held }, change))
 }
 
-/// [`mark_sync_incomplete`] for several scopes in one write: a store
-/// transaction does not read its own writes.
+/// List or unlist each `(phase, bit_path)` among `shard_id`'s incomplete
+/// scopes in `txn`, in one write: a store transaction does not read its own
+/// writes. Callers hold the commit lock, so the read is current.
 fn mark_sync_scopes(
     txn: &dyn quil_types::store::Transaction,
     shard_id: &[u8],
@@ -996,6 +985,63 @@ fn mark_sync_scopes(
         txn.set(&key, &encode_sync_scopes(&scopes))?;
         Ok(ScopeChange::Changed)
     }
+}
+
+/// Unlist in `txn` what a complete subtree at `bit_path` settles of
+/// `shard_id`'s incomplete scopes, in phase `phase_idx` or, with `None`, in
+/// every phase and the hold ([`SYNC_HOLD_SCOPE`]): a scope at or below the
+/// path goes, and one above it keeps its claim on the rest, as the siblings
+/// along the path. A download interrupted at a parent before a split, or at
+/// a child before a merge, otherwise stays listed over data a later download
+/// at another path completed. Callers hold the commit lock.
+fn settle_sync_scopes(
+    txn: &dyn quil_types::store::Transaction,
+    shard_id: &[u8],
+    phase_idx: Option<usize>,
+    bit_path: &[bool],
+) -> Result<ScopeChange> {
+    let key = sync_incomplete_key(shard_id);
+    let listed = txn
+        .get(&key)?
+        .map(|bytes| decode_sync_scopes(&bytes))
+        .unwrap_or_default();
+    let mut kept: Vec<(u8, Vec<bool>)> = Vec::new();
+    for (phase, bits) in &listed {
+        let hold = usize::from(*phase) == SYNC_HOLD_SCOPE;
+        let settles = phase_idx.is_none_or(|settled| settled == usize::from(*phase));
+        let mut left = Vec::new();
+        if !settles || !bits.iter().zip(bit_path).all(|(a, b)| a == b) {
+            left.push(bits.clone());
+        } else if !hold {
+            // Nothing is left of a scope at or below the path.
+            for depth in bits.len()..bit_path.len() {
+                let mut sibling = bit_path[..=depth].to_vec();
+                sibling[depth] = !sibling[depth];
+                left.push(sibling);
+            }
+        }
+        for bits in left {
+            let scope = (*phase, bits);
+            if !kept.contains(&scope) {
+                kept.push(scope);
+            }
+        }
+    }
+    if kept == listed {
+        return Ok(ScopeChange::Unchanged);
+    }
+    if kept.is_empty() {
+        txn.delete(&key)?;
+        Ok(ScopeChange::Completed)
+    } else {
+        txn.set(&key, &encode_sync_scopes(&kept))?;
+        Ok(ScopeChange::Changed)
+    }
+}
+
+/// Whether `root` is an empty phase's: never written, or an empty tree.
+fn empty_phase_root(root: &[u8; 32]) -> bool {
+    *root == [0; 32] || *root == *b"SPARSE_MERKLE_PLACEHOLDER_HASH__"
 }
 
 /// Whether committed snapshot `records` lists any scope of `shard_id` as
@@ -5019,14 +5065,125 @@ impl HypergraphCrdt {
     /// `bit_path` (one path a prefix of the other) partly installed, in any
     /// phase. Such a subtree holds leaves but not the state it commits to.
     pub fn sync_incomplete(&self, shard_id: &[u8], bit_path: &[bool]) -> Result<bool> {
+        Ok(!self.incomplete_scopes(shard_id, bit_path)?.is_empty())
+    }
+
+    /// The scopes [`Self::sync_incomplete`] finds, as `(phase, bit path)`;
+    /// phase 255 is a held sync's.
+    pub fn incomplete_scopes(
+        &self,
+        shard_id: &[u8],
+        bit_path: &[bool],
+    ) -> Result<Vec<(u8, Vec<bool>)>> {
         let txn = self.store.new_transaction(false)?;
         let scopes = txn.get(&sync_incomplete_key(shard_id))?;
         txn.abort()?;
-        Ok(scopes.is_some_and(|bytes| {
-            decode_sync_scopes(&bytes)
-                .iter()
-                .any(|(_, bits)| bits.iter().zip(bit_path).all(|(a, b)| a == b))
-        }))
+        let mut scopes = scopes.map_or_else(Vec::new, |bytes| decode_sync_scopes(&bytes));
+        scopes.retain(|(_, bits)| bits.iter().zip(bit_path).all(|(a, b)| a == b));
+        Ok(scopes)
+    }
+
+    /// Whether the application subtree at `bit_path` holds the state whose
+    /// per-phase roots are `roots`, whole: each phase has its root, and each
+    /// leaf the blob it commits to. If so its incomplete scopes are settled
+    /// ([`settle_sync_scopes`]) and its phases recorded as checked
+    /// ([`Self::sync_data_ready`]); if not, nothing is written. A phase
+    /// recorded as checked at the path or above it is not read again; any
+    /// other has every leaf's blob read, without a write lock, so this is
+    /// for a start or the end of a download, never for a periodic check.
+    pub fn settle_synced_subtree(
+        &self,
+        shard_id: &[u8],
+        bit_path: &[bool],
+        roots: &[[u8; 32]; 4],
+    ) -> Result<bool> {
+        let app = <[u8; 32]>::try_from(shard_id)
+            .ok()
+            .filter(|app| *app != [0xff; 32] && self.unified_tree())
+            .ok_or_else(|| {
+                QuilError::InvalidArgument(
+                    "only an application's unified subtree can be settled".into(),
+                )
+            })?;
+        let shard = ShardKey {
+            l1: crate::addressing::get_bloom_filter_indices(&app, 256, 3),
+            l2: app,
+        };
+        let mut versions = [None; 4];
+        let mut checked = Vec::new();
+        {
+            let forest = self.forest.read().unwrap();
+            for phase_idx in 0..4 {
+                let version = self.resolve_phase_version_with(&forest, &app, phase_idx);
+                versions[phase_idx] = version;
+                let root = forest
+                    .app_subtree_root(&app, PHASES[phase_idx], version.unwrap_or(0), bit_path)
+                    .map_err(|e| QuilError::Internal(format!("settled root: {e}")))?;
+                if root != roots[phase_idx]
+                    && !(empty_phase_root(&root) && empty_phase_root(&roots[phase_idx]))
+                {
+                    return Ok(false);
+                }
+                if empty_phase_root(&root) {
+                    continue;
+                }
+                let mut ready = false;
+                for depth in 0..=bit_path.len() {
+                    ready = ready || self.sync_data_ready(&app, phase_idx, &bit_path[..depth])?;
+                }
+                if ready {
+                    continue;
+                }
+                let reader = forest.shard_phase_reader(&app, PHASES[phase_idx]);
+                let nothing = Forest::in_memory().shard_phase_reader(&app, PHASES[phase_idx]);
+                let (leaves, _) = quil_forest::diff_leaves_under_prefix(
+                    &reader,
+                    version.unwrap_or(0),
+                    &nothing,
+                    0,
+                    bit_path,
+                    None,
+                )
+                .map_err(|e| QuilError::Internal(format!("settled leaves: {e}")))?;
+                for (key, leaf) in leaves {
+                    let mut id = app.to_vec();
+                    id.extend_from_slice(&key.0);
+                    let blob = self
+                        .read_blob_checked(&shard, phase_idx, &id)?
+                        .unwrap_or_default();
+                    if !sync_blob_matches(phase_idx, &leaf, &blob).unwrap_or(false)
+                        || sync_blob_refused_field(phase_idx, &blob).is_some()
+                    {
+                        return Ok(false);
+                    }
+                }
+                checked.push(phase_idx);
+            }
+        }
+        let _forest_guard = self.forest_write_lock.lock().unwrap();
+        let _guard = self.commit_lock.lock().unwrap();
+        let forest = self.forest.read().unwrap();
+        if (0..4).any(|phase_idx| {
+            self.resolve_phase_version_with(&forest, &app, phase_idx) != versions[phase_idx]
+        }) {
+            return Err(QuilError::ExecutionUnavailable(format!(
+                "{SYNC_PHASE_ADVANCED} during its check; retry"
+            )));
+        }
+        let txn = self.store.new_transaction(false)?;
+        for phase_idx in &checked {
+            txn.set(&sync_data_key(&app, *phase_idx, bit_path)?, &[1])?;
+        }
+        let change = settle_sync_scopes(txn.as_ref(), &app, None, bit_path)?;
+        if checked.is_empty() && change == ScopeChange::Unchanged {
+            txn.abort()?;
+            return Ok(true);
+        }
+        txn.commit()?;
+        if change == ScopeChange::Completed {
+            self.sync_completed(&app);
+        }
+        Ok(true)
     }
 
     /// Authenticate and preview a sync before downloading its readable blobs.
@@ -5514,14 +5671,14 @@ impl HypergraphCrdt {
             ));
         }
         // A retry can find nothing left to install (its source already equal
-        // to the partial tree); the scope is complete all the same.
+        // to the partial tree); the scope is complete all the same, and so
+        // is what an earlier download listed of this phase inside it.
         let txn = self.store.new_transaction(false)?;
-        let change = mark_sync_incomplete(
+        let change = settle_sync_scopes(
             txn.as_ref(),
             &plan.shard_id,
-            plan.phase_idx,
+            Some(plan.phase_idx),
             &plan.bit_path,
-            false,
         )?;
         if change == ScopeChange::Unchanged {
             txn.abort()?;
@@ -10015,6 +10172,122 @@ mod committed_view_tests {
         });
     }
 
+    /// What a complete subtree settles: scopes at or below its path go,
+    /// one above keeps its claim on the siblings, another phase's stay
+    /// unless every phase is settled, and with them a held sync.
+    #[test]
+    fn a_complete_subtree_settles_only_the_scopes_it_covers() {
+        let (store, _hg) = crdt();
+        let app = [5; 32];
+        let settle = |phase: Option<usize>, path: &[bool]| {
+            let txn = store.new_transaction(false).unwrap();
+            let listed = [
+                (0u8, vec![true]),
+                (0, vec![true, false, true]),
+                (0, vec![false]),
+                (1, vec![true, false]),
+                (0xff, vec![]),
+            ];
+            txn.set(&sync_incomplete_key(&app), &encode_sync_scopes(&listed))
+                .unwrap();
+            txn.commit().unwrap();
+            let txn = store.new_transaction(false).unwrap();
+            let change = settle_sync_scopes(txn.as_ref(), &app, phase, path).unwrap();
+            txn.commit().unwrap();
+            let txn = store.new_transaction(false).unwrap();
+            let left = txn.get(&sync_incomplete_key(&app)).unwrap();
+            txn.abort().unwrap();
+            (change, left.map(|bytes| decode_sync_scopes(&bytes)))
+        };
+        assert_eq!(
+            settle(Some(0), &[true, false]),
+            (
+                ScopeChange::Changed,
+                Some(vec![
+                    (0, vec![true, true]),
+                    (0, vec![false]),
+                    (1, vec![true, false]),
+                    (0xff, vec![]),
+                ])
+            ),
+            "one phase"
+        );
+        assert_eq!(
+            settle(None, &[true, false]),
+            (
+                ScopeChange::Changed,
+                Some(vec![(0, vec![true, true]), (0, vec![false])])
+            ),
+            "every phase and the hold"
+        );
+        assert_eq!(settle(None, &[]), (ScopeChange::Completed, None));
+    }
+
+    /// Equal roots settle nothing while a leaf's blob is missing, and other
+    /// roots never do.
+    #[test]
+    fn a_subtree_with_a_missing_blob_is_not_settled_by_its_roots() {
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let hg = HypergraphCrdt::new(store.clone(), Arc::new(StubProver));
+        hg.set_forest(Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        hg.set_unified_tree(true);
+        let app = [5; 32];
+        for byte in [1u8, 2] {
+            let at = Location {
+                app_address: app,
+                data_address: [byte; 32],
+            };
+            hg.add_vertex(&at, &[byte; 40]).unwrap();
+        }
+        hg.commit(1).unwrap();
+        let list = || {
+            let txn = store.new_transaction(false).unwrap();
+            mark_sync_scopes(txn.as_ref(), &app, &[(0, &[], true)]).unwrap();
+            txn.commit().unwrap();
+        };
+        let roots = hg.capture_committed_shard(&app).unwrap().roots;
+        list();
+        let mut other = roots;
+        other[0][0] ^= 1;
+        assert!(!hg.settle_synced_subtree(&app, &[], &other).unwrap());
+        let key = ShardKey {
+            l1: crate::addressing::get_bloom_filter_indices(&app, 256, 3),
+            l2: app,
+        };
+        let id = [app, [2; 32]].concat();
+        let blob = store
+            .load_vertex_underlying_raw("vertex", "adds", &key, &id)
+            .unwrap()
+            .unwrap();
+        let txn = store.new_transaction(false).unwrap();
+        store
+            .delete_vertex_underlying_versions_from(txn.as_ref(), "vertex", "adds", &key, &id, 0)
+            .unwrap();
+        txn.commit().unwrap();
+        assert!(
+            !hg.settle_synced_subtree(&app, &[], &roots).unwrap(),
+            "settle_refuses_a_missing_blob"
+        );
+        assert!(hg.sync_incomplete(&app, &[]).unwrap());
+        assert!(!hg.sync_data_ready(&app, 0, &[]).unwrap());
+
+        let txn = store.new_transaction(false).unwrap();
+        store
+            .save_vertex_underlying_versioned(txn.as_ref(), "vertex", "adds", &key, &id, &blob, 1)
+            .unwrap();
+        txn.commit().unwrap();
+        assert!(hg.settle_synced_subtree(&app, &[], &roots).unwrap());
+        assert!(!hg.sync_incomplete(&app, &[]).unwrap());
+        assert!(
+            hg.sync_data_ready(&app, 0, &[]).unwrap(),
+            "not read a second time"
+        );
+    }
+
     #[test]
     fn a_coin_scan_refuses_an_incomplete_sync_but_keeps_an_older_retained_view() {
         let (store, hg) = crdt();
@@ -10026,7 +10299,7 @@ mod committed_view_tests {
         {
             let _guard = hg.commit_lock.lock().unwrap();
             let txn = store.new_transaction(false).unwrap();
-            mark_sync_incomplete(txn.as_ref(), &app, 0, &[], true).unwrap();
+            mark_sync_scopes(txn.as_ref(), &app, &[(0, &[], true)]).unwrap();
             txn.commit().unwrap();
         }
         assert!(hg

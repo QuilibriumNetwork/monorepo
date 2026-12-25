@@ -93,6 +93,7 @@ pub mod storage_readiness;
 pub mod storage_snapshot;
 pub mod thread_worker;
 pub mod time_reel;
+mod tip_gate;
 mod unheld_finalization;
 mod verifier_memory_wait;
 pub mod worker;

@@ -4110,6 +4110,9 @@ pub struct AppConsensusEngine {
     unrewindable_fence: UnrewindableFenceBlock,
     /// The re-anchor at the session fence this shard owes, and its pacing.
     fence_reanchor: FenceReanchor,
+    /// The propose/vote gate while it stays shut at the shard's committed
+    /// tip ([`Self::reopen_at_tip`]).
+    tip_gate: crate::tip_gate::TipGate,
     /// Archive frames that keep failing to replay onto this worker's trees,
     /// which past a bound owe a re-anchor ([`Self::note_replay_mismatch`]).
     replay_mismatch: ReplayMismatch,
@@ -4485,6 +4488,7 @@ impl AppConsensusEngine {
             global_anchor_source: None,
             unrewindable_fence: UnrewindableFenceBlock::default(),
             fence_reanchor: FenceReanchor::default(),
+            tip_gate: crate::tip_gate::TipGate::default(),
             replay_mismatch: ReplayMismatch::default(),
             proof_wait: None,
             historical_committee_source: None,
@@ -6669,6 +6673,9 @@ impl AppConsensusEngine {
             crate::app_handoff::ReanchorCause::ReplayMismatch if self.fence_reanchor.evicted => {
                 EVICTED_REANCHOR_CAUSE
             }
+            crate::app_handoff::ReanchorCause::ReplayMismatch if self.fence_reanchor.at_tip => {
+                TIP_REANCHOR_CAUSE
+            }
             cause => cause.as_str(),
         }
     }
@@ -6952,6 +6959,318 @@ impl AppConsensusEngine {
         Ok(true)
     }
 
+    /// Why this worker's propose/vote gate is shut; `None` while it is open.
+    fn gate_shut(&self) -> Option<crate::tip_gate::Shut> {
+        use crate::tip_gate::Shut;
+        if self.data_ready.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        if self
+            .inherit_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Some(Shut::Inheriting);
+        }
+        if self.covered_data_staged() {
+            return Some(Shut::Unproven);
+        }
+        let scopes = self
+            .hypergraph
+            .as_ref()
+            .filter(|shard| shard.unified_tree() && self.filter.len() >= 32)
+            .and_then(|shard| {
+                let bits = shard.canonical_bits_for_filter(&self.filter)?;
+                shard.incomplete_scopes(&self.filter[..32], &bits).ok()
+            })
+            .unwrap_or_default();
+        if scopes.is_empty() {
+            return Some(Shut::Empty);
+        }
+        Some(Shut::Incomplete(
+            scopes
+                .iter()
+                .map(|(phase, bits)| crate::tip_gate::scope_label(*phase, bits))
+                .collect(),
+        ))
+    }
+
+    /// Warn while recoveries keep ending at the frame GLOBAL committed with
+    /// the gate shut, at a bounded rate, and say when that ends
+    /// ([`crate::tip_gate::TipGate`]).
+    fn watch_tip_gate(&mut self, now: std::time::Instant) {
+        let open = self.data_ready.load(std::sync::atomic::Ordering::Acquire);
+        let cursor = self.last_materialized_frame;
+        if let Some(shut) = self.tip_gate.ended(open, cursor, now) {
+            info!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                frame = cursor,
+                open,
+                shut_secs = shut.as_secs(),
+                "the shard's gate no longer stays shut at its committed tip"
+            );
+        }
+        let Some((recoveries, shut_for)) = self.tip_gate.warn_due(now) else {
+            return;
+        };
+        let Some(shut) = self.gate_shut() else {
+            return;
+        };
+        if self.committed_tip() != Some(cursor) {
+            return;
+        }
+        self.tip_gate.warned(now);
+        warn!(core_id = self.core_id, filter = hex::encode(&self.filter), frame = cursor, reason = shut.reason(),
+            scopes = %shut.scopes(), listed = shut.count(), recoveries, shut_secs = shut_for.as_secs(),
+            scope = "this node",
+            action = "this worker does not vote or propose until its state is proven whole or an archive serves the \
+                committed frame and the state before it; it retries by itself; check that an archive is reachable, \
+                and report this line with its shard if it persists",
+            "recoveries keep ending at the shard's committed tip with this worker's gate shut");
+    }
+
+    /// The committed tip this worker restarted at with its gate shut, as
+    /// stored here: its cursor and clock head are the frame GLOBAL last
+    /// committed for its session, and it knows no frame above, which the
+    /// rebase below the tip would discard. `None` otherwise, for a merge's
+    /// owed inheritance, whose own recovery opens the gate, and while an
+    /// archive attempt runs. An owed re-anchor at the tip keeps the gate
+    /// shut whatever data is staged: the check of the state before the tip
+    /// stages it, and no host starts until the tip is installed.
+    fn shut_at_tip(&mut self) -> Result<Option<quil_types::proto::global::AppShardFrame>> {
+        let tip = self.last_materialized_frame;
+        if tip == 0
+            || self
+                .inherit_pending
+                .load(std::sync::atomic::Ordering::Acquire)
+            || self.fence_reanchor.taken.is_some()
+        {
+            return Ok(None);
+        }
+        let owed = self
+            .owed_reanchor_now()?
+            .is_some_and(|marker| marker.from_cursor == tip && marker.fence == tip);
+        if !owed
+            && (self.data_ready.load(std::sync::atomic::Ordering::Acquire)
+                || self.covered_data_staged())
+        {
+            return Ok(None);
+        }
+        let (Some(global), Some(shard)) = (
+            self.global_hypergraph.clone(),
+            self.execution_engine
+                .as_ref()
+                .map(|manager| manager.crdt())
+                .filter(|shard| shard.unified_tree()),
+        ) else {
+            return Ok(None);
+        };
+        match self.recorded_reanchor()? {
+            Some(marker) if marker.from_cursor != tip || marker.fence != tip => return Ok(None),
+            Some(_) => {}
+            // An evicted lineage owes its own re-anchor
+            // ([`Self::check_evicted_lineage`]).
+            None => {
+                let _barrier = shard.lock_forest_writes();
+                if self.dropped_lineage_record(&shard)?.is_some() {
+                    return Ok(None);
+                }
+            }
+        }
+        if !matches!(self.replay_mismatch_global()?, Some((Some(at), _, true)) if at == tip) {
+            return Ok(None);
+        }
+        let cursor = shard.read_frame_cursor(
+            &quil_store::encoding::consensus_materialized_cursor_key(&self.filter),
+        )?;
+        let head = match self.clock_store.get_latest_shard_clock_frame(&self.filter) {
+            Ok(head) => head.header.map_or(0, |header| header.frame_number),
+            Err(QuilError::NotFound(_)) => 0,
+            Err(error) => return Err(error),
+        };
+        let above = self.received_full_frames.keys().any(|number| *number > tip)
+            || self.anchor_waits.waiting() > 0
+            || self
+                .finalized_records_directory()
+                .filter(|directory| directory.is_dir())
+                .is_some_and(|directory| {
+                    crate::cw_app_seams::FinalizedRecords::open(directory)
+                        .map_or(true, |records| records.any_above(tip))
+                });
+        if cursor != tip || head != tip || above {
+            return Ok(None);
+        }
+        let frame = match self
+            .clock_store
+            .get_shard_clock_frame(&self.filter, tip, false)
+        {
+            Ok(frame) => frame,
+            Err(QuilError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(
+            crate::app_handoff::anchor_is_committed(&global, &self.filter, &frame)?
+                .then_some(frame),
+        )
+    }
+
+    /// Whether the running consensus host is to be started again because its
+    /// gate is shut at the committed tip ([`Self::shut_at_tip`]), looked at
+    /// every five minutes. A failed look is the next start check's to warn
+    /// about.
+    fn host_shut_at_tip(&mut self, now: std::time::Instant) -> bool {
+        if self.cw_handle.is_none()
+            || self.data_ready.load(std::sync::atomic::Ordering::Acquire)
+            || !self.tip_gate.look_due(now)
+            || !matches!(self.shut_at_tip(), Ok(Some(_)))
+        {
+            return false;
+        }
+        self.tip_gate.look_again();
+        true
+    }
+
+    /// A worker restarted at its shard's committed tip with the gate shut
+    /// ([`Self::shut_at_tip`]) voted before the restart, and no frame above
+    /// the tip comes to open the gate: every member restarted there waits
+    /// for the others. End that here. The tip's header names the state
+    /// before the tip, so the shard goes back to that state; if it is whole
+    /// ([`quil_hypergraph::HypergraphCrdt::settle_synced_subtree`]), the
+    /// stored tip is installed and executed again as an archive's copy
+    /// would be, which gives the committed state and opens the gate. A
+    /// subtree with an interrupted download listed is never taken for whole
+    /// by its roots alone, and one that both name empty is whole. If this
+    /// state does not prove whole, the recorded re-anchor has the archive
+    /// recovery install the tip. The re-anchor is recorded before the state
+    /// is touched, so a stop at any point leaves it owed, and while it is
+    /// owed the state here is tried again: a refusal may pass, and a
+    /// download may bring what was missing.
+    async fn reopen_at_tip(&mut self, now: std::time::Instant) {
+        if !self.tip_gate.look_due(now) {
+            return;
+        }
+        if let Err(error) = self.try_reopen_at_tip(now).await {
+            if let Some(attempts) = bounded_warn::due(TIP_REOPEN_FAILED, &self.filter, &[]) {
+                warn!(attempts, core_id = self.core_id, filter = hex::encode(&self.filter), %error, scope = "this node",
+                    action = "it is tried again in five minutes, and an owed re-anchor asks the archives meanwhile; \
+                        report it with this line if it persists",
+                    "{TIP_REOPEN_FAILED}");
+            }
+        }
+    }
+
+    async fn try_reopen_at_tip(&mut self, now: std::time::Instant) -> Result<()> {
+        let Some(tip) = self.shut_at_tip()? else {
+            return Ok(());
+        };
+        let number = self.last_materialized_frame;
+        let owed = self.recorded_reanchor()?;
+        if owed.is_none() {
+            let generation = self
+                .replay_mismatch_global()?
+                .map_or(0, |(_, generation, _)| generation);
+            let Some(marker) =
+                crate::app_handoff::evicted_lineage_reanchor(generation, number, Some(number))
+            else {
+                return Ok(());
+            };
+            let marker = marker.with_head(self.clock_store.as_ref(), &self.filter);
+            crate::app_handoff::write_reanchor_marker(
+                self.clock_store.as_ref(),
+                &self.filter,
+                &marker,
+            )?;
+            self.fence_reanchor.marker = Some(Some(marker));
+            self.fence_reanchor.since.get_or_insert(now);
+            self.fence_reanchor.at_tip = true;
+            info!(core_id = self.core_id, filter = hex::encode(&self.filter), frame = number,
+                reason = self.gate_shut().map_or("none", |shut| shut.reason()),
+                "restarted at the shard's committed tip with the gate shut; checking the state here");
+        }
+        self.data_ready
+            .store(false, std::sync::atomic::Ordering::Release);
+        if !self.tip_gate.try_due(number, now) {
+            return Ok(());
+        }
+        let Some(shard) = self.execution_engine.as_ref().map(|manager| manager.crdt()) else {
+            return Ok(());
+        };
+        let predecessor = if number > 1 {
+            match self
+                .clock_store
+                .get_shard_clock_frame(&self.filter, number - 1, false)
+            {
+                Ok(frame) => Some(frame),
+                Err(QuilError::NotFound(_)) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let mut roots = [[0u8; 32]; 4];
+        let named = tip
+            .header
+            .as_ref()
+            .map_or(&[][..], |header| header.state_roots.as_slice());
+        if named.len() != roots.len() || named.iter().any(|root| root.len() != 32) {
+            self.tip_gate.end_tries(number);
+            return Ok(());
+        }
+        for (root, named) in roots.iter_mut().zip(named) {
+            root.copy_from_slice(named);
+        }
+        let filter = self.filter.clone();
+        let rewound = self.tip_gate.rewound(number);
+        let started = std::time::Instant::now();
+        // The inner result is the check's, once the shard was put back.
+        let check = tokio::task::spawn_blocking(move || -> Result<Result<bool>> {
+            let Some(bits) = shard.canonical_bits_for_filter(&filter) else {
+                return Ok(Ok(false));
+            };
+            if !rewound {
+                shard.rewind_app_shard(&filter, &roots)?;
+            }
+            Ok(shard.settle_synced_subtree(&filter[..32], &bits, &roots))
+        });
+        let (core_id, filter) = (self.core_id, &self.filter);
+        let logged = &mut self.tip_gate.overrun_logged;
+        let whole = crate::tip_gate::watched(check, || {
+            if !std::mem::replace(logged, true) {
+                warn!(core_id, filter = hex::encode(filter), frame = number,
+                    running_secs = started.elapsed().as_secs(), scope = "this node",
+                    action = "wait: this worker does nothing else until every leaf of its shard's state is read; \
+                        a slow or busy disk makes it longer",
+                    "checking the shard's state at its committed tip takes long");
+            }
+        })
+        .await
+        .map_err(|error| QuilError::Internal(format!("shard state check: {error}")))??;
+        let took = started.elapsed();
+        self.tip_gate.set_rewound(number);
+        if !whole? {
+            self.tip_gate.not_whole(number, now + took);
+            if !std::mem::replace(&mut self.tip_gate.not_whole_logged, true) {
+                warn!(core_id = self.core_id, filter = hex::encode(&self.filter), frame = number,
+                    check_secs = took.as_secs(), scope = "this node",
+                    action = "this worker does not vote until an archive sends its shard's state or what is missing \
+                        of it; both are tried again by themselves; check that an archive is reachable",
+                    "the shard's state held here is not whole at its committed tip");
+            }
+            return Ok(());
+        }
+        if !self.install_archive_bootstrap(tip, predecessor).await {
+            return Ok(());
+        }
+        info!(
+            core_id = self.core_id,
+            filter = hex::encode(&self.filter),
+            frame = number,
+            check_secs = took.as_secs(),
+            "the state here proved to be the committed tip's; this worker votes again"
+        );
+        Ok(())
+    }
+
     /// Ask the shard sync for an attempt of the owed re-anchor: at once,
     /// then every [`FENCE_REANCHOR_RETRY`]. The first shard sync to start
     /// after a request asks back which one is owed
@@ -6973,6 +7292,9 @@ impl AppConsensusEngine {
             filter = hex::encode(&self.filter),
             "shard re-anchor requested"
         );
+        if !self.data_ready.load(std::sync::atomic::Ordering::Acquire) {
+            self.tip_gate.recovery(self.last_materialized_frame, now);
+        }
         let _ = self
             .event_tx
             .send(AppEngineEvent::ShardDataBootstrapRequested {
@@ -9046,6 +9368,7 @@ impl AppConsensusEngine {
             .expect("validated above")
             .frame_number;
         let mut owed_for = None;
+        let at_tip = self.fence_reanchor.at_tip;
         if let Some(marker) = reanchor.as_ref() {
             match self.rebase_for_reanchor(marker, anchor_n, predecessor.as_ref()) {
                 Ok(owed) => owed_for = owed,
@@ -9117,6 +9440,8 @@ impl AppConsensusEngine {
                 crate::app_handoff::ReanchorCause::PastFence => "re-anchored shard at the session fence from an archive",
                 crate::app_handoff::ReanchorCause::ReplayMismatch if self.fence_reanchor.evicted =>
                     "re-anchored shard at the frame GLOBAL committed from an archive after this worker evicted its data",
+                crate::app_handoff::ReanchorCause::ReplayMismatch if at_tip =>
+                    "re-anchored shard at the frame GLOBAL committed, where this worker restarted with its gate shut",
                 crate::app_handoff::ReanchorCause::ReplayMismatch =>
                     "re-anchored shard at the frame GLOBAL committed from an archive after a persistent replay mismatch",
             };
@@ -9124,6 +9449,7 @@ impl AppConsensusEngine {
                 cause = self.reanchor_cause_label(&marker), fence = marker.fence, old_head = marker.from_cursor,
                 anchor_frame = anchor_n, elapsed_secs = elapsed.as_secs(), archive = %archive, "{line}");
             self.fence_reanchor.evicted = false;
+            self.tip_gate.forget_tries();
             self.end_unrewindable_fence("re-anchored at the fence from an archive", now);
         }
         true
@@ -9179,7 +9505,7 @@ impl AppConsensusEngine {
     /// sits gated indefinitely — every member doing the same leaves the shard
     /// with no proposer at all. `data_ready` is sticky and the worker keeps one
     /// sync in flight, so this is a no-op once the data lands.
-    fn request_data_bootstrap_if_unstaged(&self) {
+    fn request_data_bootstrap_if_unstaged(&mut self) {
         let _probe = probe::section(probe::Section::StagedDataCheck);
         // An owed re-anchor requests its own attempts.
         if self.data_ready.load(std::sync::atomic::Ordering::Relaxed)
@@ -9187,11 +9513,15 @@ impl AppConsensusEngine {
         {
             return;
         }
-        if self.covered_data_staged() {
+        // A re-anchor recorded before this start may not be read yet: one
+        // that is owed, or cannot be read, keeps the gate shut.
+        if self.covered_data_staged() && matches!(self.owed_reanchor_now(), Ok(None)) {
             self.data_ready
                 .store(true, std::sync::atomic::Ordering::Release);
             return;
         }
+        self.tip_gate
+            .recovery(self.last_materialized_frame, std::time::Instant::now());
         let _ = self
             .event_tx
             .send(AppEngineEvent::ShardDataBootstrapRequested {
@@ -9774,6 +10104,7 @@ impl AppConsensusEngine {
                     probe::step(probe::Section::EngineDeliveryTimer);
                     self.fetch_delivery_sources();
                     self.request_data_bootstrap_if_unstaged();
+                    self.watch_tip_gate(std::time::Instant::now());
                 }
 
                 _ = cw_retry_timer.tick() => {
@@ -9819,6 +10150,20 @@ impl AppConsensusEngine {
                         if let Some(dead) = self.cw_handle.take() {
                             let _ = dead.shutdown_and_join().await;
                         }
+                    }
+                    // GLOBAL's view may have reached this worker's head only
+                    // after the host started with the gate shut: the start
+                    // check reopens it, and this host casts no vote.
+                    if self.host_shut_at_tip(now) {
+                        info!(core_id = self.core_id, filter = hex::encode(&self.filter),
+                            frame = self.last_materialized_frame,
+                            "restarting the consensus host: its gate is shut at the shard's committed tip");
+                        if let Some(old) = self.cw_handle.take() {
+                            if let Err(e) = old.shutdown_and_join().await {
+                                warn!(core_id = self.core_id, error = %e, "old app consensus host stopped with an error");
+                            }
+                        }
+                        self.start_pace = StartPace::default();
                     }
                     // An expected wait's start attempts follow its pace: each
                     // repeats the start checks' store reads (`StartPace`).
@@ -10521,8 +10866,8 @@ impl AppConsensusEngine {
     /// keeps.
     fn watch_view_stall(&mut self) {
         use crate::app_stall::{
-            indices, listed_labels, no_proposal_action, scanned_views, stall_votes, Look,
-            StallCause, StallLog, ViewVotes, VoteCounts,
+            indices, listed_labels, scanned_views, stall_text, stall_votes, Look, StallCause,
+            StallLog, ViewVotes, VoteCounts,
         };
         let now = std::time::Instant::now();
         self.global_sync_installs.poll(now);
@@ -10627,32 +10972,13 @@ impl AppConsensusEngine {
                     format!("view {}: {} ({})", o.view, o.reason, o.detail)
                 })
         };
-        let (scope, action, message) = match cause {
-            StallCause::NoProposal => (
-                "network",
-                no_proposal_action(bodies_arrived),
-                "app shard consensus stalled: no proposal drew a vote in its recent views",
-            ),
-            StallCause::NotFinalizing => (
-                "network",
-                "the members' finalize votes fall short of the quorum or do not reach this node; check this node's \
-                 transport warnings; if it persists, report this line with its shard to the maintainer",
-                "app shard consensus stalled although a proposal drew a quorum of notarize votes",
-            ),
-            StallCause::ThisNode => (
-                "this node",
-                own.refusal_action(),
-                "app shard consensus stalled, and this worker refuses its proposals",
-            ),
-            StallCause::Members => (
-                "peer",
-                "nothing to fix on this node; holding_back names the members that nullified (a nullify vote carries no \
-                 reason: most often the member has not applied the parent frame yet, as while it verifies a proof, or \
-                 runs another build) and those whose votes did not reach this node; ends when enough of them vote for \
-                 a proposal (logged); if it persists, report this line with its shard to the maintainer",
-                "app shard consensus stalled: too few members notarize the proposals this worker accepted",
-            ),
-        };
+        let shut = self.gate_shut();
+        let (scope, action, message) = stall_text(
+            cause,
+            bodies_arrived,
+            &own,
+            shut.as_ref().map(|shut| shut.reason()),
+        );
         warn!(core_id = self.core_id, filter = %filter, generation, frame = head + 1, materialized, view = seen.view,
             stalled_secs = stalled.as_secs(), repeat, members, quorum,
             best_view = %votes.view.map_or_else(|| "none".to_string(), |view| view.to_string()),
@@ -10663,7 +10989,7 @@ impl AppConsensusEngine {
             views = votes.views, proposed_views = votes.proposed_views, bodies_arrived, own_accepted = own.accepted,
             own_refused = %by_reason(&own.refused), own_proposed = own.proposed,
             own_declined = %by_reason(&own.declined), last_refused = %in_stall(&decided.last_refused),
-            last_declined = %in_stall(&decided.last_declined), cause = cause.label(), scope, action,
+            last_declined = %in_stall(&decided.last_declined), cause = cause.label(), scope, action = %action,
             context = %context, "{message}");
     }
 
@@ -12035,6 +12361,7 @@ impl AppConsensusEngine {
         self.prefetch_start_records().await;
         self.discard_legacy_history_if_due().await?;
         self.drop_discarded_finalized_records()?;
+        self.reopen_at_tip(std::time::Instant::now()).await;
         self.rewind_past_fence()?;
         self.cw_host_epoch += 1;
         let host_epoch = self.cw_host_epoch;
@@ -23028,6 +23355,13 @@ const MISMATCH_REANCHOR_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 /// checkpoint warns while it waits.
 const INSTALL_REPLY_WARN: Duration = Duration::from_secs(10 * 60);
 
+/// The cause a worker's log lines name for the re-anchor it owes at the
+/// committed tip because its state there is not proven whole.
+const TIP_REANCHOR_CAUSE: &str = "state at the committed tip not proven whole";
+
+/// The warning of a failed [`AppConsensusEngine::reopen_at_tip`].
+const TIP_REOPEN_FAILED: &str = "could not check the shard's state at its committed tip";
+
 /// Why an owed re-anchor waits when no shard sync took its last request.
 const REANCHOR_UNTAKEN: &str = "no shard sync took the requested attempt";
 
@@ -23067,6 +23401,9 @@ struct FenceReanchor {
     /// The owed re-anchor is an evicted lineage's
     /// ([`AppConsensusEngine::reanchor_cause_label`]).
     evicted: bool,
+    /// The owed re-anchor is that of a worker restarted at the committed
+    /// tip with its gate shut ([`AppConsensusEngine::reopen_at_tip`]).
+    at_tip: bool,
     /// Attempts that ended without installing.
     failures: u32,
 }
