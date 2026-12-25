@@ -4598,10 +4598,7 @@ pub(crate) mod tests {
             epoch,
             vec![current_source(&crdt, &app, epoch)],
         );
-        assert!(crate::storage_jobs::wait_lane_idle(
-            &lane,
-            std::time::Duration::from_secs(30)
-        ));
+        lanes_end(&[&lane]);
         assert_eq!(target.get_partition(epoch, &app).unwrap(), None);
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     }
@@ -5408,10 +5405,7 @@ pub(crate) mod tests {
             epoch,
             vec![current_source(&crdt, &app, epoch)],
         );
-        assert!(crate::storage_jobs::wait_lane_idle(
-            &lane,
-            std::time::Duration::from_secs(30)
-        ));
+        lanes_end(&[&lane]);
         assert_eq!(replicas.get_partition(epoch, &app).unwrap(), None);
         assert!(snapshot_given_up(&member, &app, epoch));
         assert!(!snapshot_given_up(&member, &[0x84; 32], epoch));
@@ -5488,18 +5482,14 @@ pub(crate) mod tests {
         // At the grace frame none can.
         note_global_frame(grace_frame);
         ask(&late, &late_lane);
-        assert!(
-            crate::storage_jobs::wait_lane_idle(&late_lane, Duration::from_secs(30)),
-            "a seat certain to miss its grace waited for memory"
-        );
+        if let Err(state) = lanes_ended(&[&late_lane]) {
+            panic!("a seat certain to miss its grace waited for memory: {state}");
+        }
         assert!(snapshot_given_up(&late, &app, epoch));
         // The seat asked earlier is given up too, while it waits: its leaf
         // can no longer end by the grace frame either.
         drop(held);
-        assert!(crate::storage_jobs::wait_lane_idle(
-            &early_lane,
-            Duration::from_secs(60)
-        ));
+        lanes_end(&[&early_lane]);
         assert!(snapshot_given_up(&early, &app, epoch));
         assert_eq!(replicas.get_partition(epoch, &app).unwrap(), None);
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
@@ -5627,19 +5617,31 @@ pub(crate) mod tests {
         }
     }
 
-    /// Wait until no job runs or is queued in `lanes`, as long as they make
-    /// progress, and panic with what they do once they make none. Unlike
-    /// [`wait_on_lanes`], the CPU time its jobs use is progress too: a proof
-    /// or a sector's repair reports nothing while it runs. A job that
-    /// computes for ever is left to nextest's limit.
-    #[track_caller]
-    pub(crate) fn lanes_end(lanes: &[&[u8]]) {
-        let idle = || {
+    /// Wait until `done`, as long as `lanes` make progress; the error names
+    /// what they do. Unlike [`wait_on_lanes`], the CPU time their jobs use is
+    /// progress too: a proof or a sector's repair reports nothing while it
+    /// runs. A job that computes for ever is left to nextest's limit.
+    pub(crate) fn lanes_until(
+        lanes: &[&[u8]],
+        done: &dyn Fn() -> bool,
+    ) -> std::result::Result<(), String> {
+        wait_on_state(lanes, &|| working_state(lanes), LANES_STALL, done)
+    }
+
+    /// [`lanes_until`] no job runs or is queued in `lanes`.
+    fn lanes_ended(lanes: &[&[u8]]) -> std::result::Result<(), String> {
+        lanes_until(lanes, &|| {
             lanes
                 .iter()
                 .all(|lane| crate::storage_jobs::lane_state(lane).is_none())
-        };
-        if let Err(state) = wait_on_state(lanes, &|| working_state(lanes), LANES_STALL, &idle) {
+        })
+    }
+
+    /// [`lanes_ended`], with a panic that names what the jobs do once they
+    /// make no progress.
+    #[track_caller]
+    pub(crate) fn lanes_end(lanes: &[&[u8]]) {
+        if let Err(state) = lanes_ended(lanes) {
             panic!("the storage jobs did not end: {state}");
         }
     }
@@ -6011,19 +6013,17 @@ pub(crate) mod tests {
         // GLOBAL reaches the frame from which the leaf could no longer be
         // labelled by the grace frame, which has not passed.
         note_global_frame(late);
-        let ended = crate::storage_jobs::wait_lane_idle(&child, Duration::from_secs(30));
+        let ended = lanes_ended(&[&child]);
         let given_up = snapshot_given_up(&member, &child, epoch);
         drop(held);
-        assert!(crate::storage_jobs::wait_lane_idle(
-            &child,
-            Duration::from_secs(60)
-        ));
+        lanes_end(&[&child]);
         quil_types::consensus::set_frame_time_schedule(Vec::new());
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
         assert!(
-            ended && given_up,
+            ended.is_ok() && given_up,
             "a created shard's leaf refused memory went on waiting for it at GLOBAL frame {late}, \
-             {} frames before the grace frame, though its estimate no longer fit the frames left",
+             {} frames before the grace frame, though its estimate no longer fit the frames left: \
+             {ended:?}",
             grace_frame - late
         );
         assert!(!grace_passed(&member, epoch));
