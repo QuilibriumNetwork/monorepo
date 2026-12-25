@@ -380,10 +380,20 @@ pub(crate) async fn start(
         #[cfg(feature = "native-proof")]
         proof_worker.as_ref(),
     )?;
-    // Only a regular node may drop old request bodies: an archive executes
-    // GLOBAL frames and serves their history.
+    // Only a regular node drops old request bodies unasked: an archive
+    // executes GLOBAL frames and serves their history, and prunes it only
+    // where its operator set QUIL_ARCHIVE_PRUNE_FRAMES.
+    let archive_frame_prune = archive_mode
+        .then(|| crate::clock_retention::archive_frame_prune(network))
+        .flatten();
     if !archive_mode {
         crate::clock_retention::spawn_request_pruner(&storage.clock_store, "master".into());
+    } else if let Some(plan) = archive_frame_prune {
+        crate::clock_retention::spawn_archive_request_pruner(
+            &storage.clock_store,
+            plan,
+            "master".into(),
+        );
     }
     let inclusion_prover = engines.inclusion_prover.clone();
     // Rebuilds legacy app committees from authenticated GLOBAL state; built by
@@ -952,6 +962,14 @@ pub(crate) async fn start(
             crate::clock_retention::masters_store_cores(Arc::downgrade(&worker_manager)),
             Arc::downgrade(&crdt),
             network,
+            "master".into(),
+        );
+    } else if let Some(plan) = archive_frame_prune {
+        crate::clock_retention::spawn_archive_frame_pruner(
+            &storage.clock_store,
+            crate::clock_retention::committed_tips(Arc::downgrade(&crdt)),
+            network,
+            plan,
             "master".into(),
         );
     }
@@ -2249,11 +2267,12 @@ pub(crate) async fn start(
             state
         } else {
             let lifecycle = prover_lifecycle.clone();
-            let clock = clock_store.clone();
-            state
-                .with_archive_grid(Arc::new(move || lifecycle.remote_shard_metrics()))
-                .with_request_retention(Arc::new(move || clock.global_requests_retained_from()))
+            state.with_archive_grid(Arc::new(move || lifecycle.remote_shard_metrics()))
         };
+        // An archive prunes request bodies too where its operator asked.
+        let clock = clock_store.clone();
+        let state =
+            state.with_request_retention(Arc::new(move || clock.global_requests_retained_from()));
         // Final production-history rows survive a restart: it then
         // backfills only the rows after the last saved one.
         let state = state.with_history_file(config_dir.join("explorer-history.json"), network);

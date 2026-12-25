@@ -1757,6 +1757,16 @@ impl CoordinatedDb {
     pub fn flush_wal(&self, sync: bool) -> Result<(), rocksdb::Error> {
         self.0.db.flush_wal(sync)
     }
+    /// Remove the table files below the top level whose keys all lie in
+    /// `[from, to]`, both ends included, without compacting. Keys of that
+    /// range in other files stay: delete the range as well.
+    pub fn delete_file_in_range<K: AsRef<[u8]>>(
+        &self,
+        from: K,
+        to: K,
+    ) -> Result<(), rocksdb::Error> {
+        self.0.db.delete_file_in_range(from, to)
+    }
     pub fn compact_range<S: AsRef<[u8]>, E: AsRef<[u8]>>(
         &self,
         start: Option<S>,

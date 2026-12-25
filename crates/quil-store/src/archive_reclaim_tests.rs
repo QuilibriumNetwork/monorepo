@@ -1632,3 +1632,132 @@ fn full_run_stops_without_looping_when_staging_cannot_fit_and_compaction_cannot_
     ])
     .is_err());
 }
+
+/// `status` counts what retention would delete from a store nobody prunes,
+/// through a read-only handle, and reports none once it has been pruned.
+#[test]
+fn status_reports_a_backlog_before_pruning_and_none_after() {
+    use quil_hypergraph::{HypergraphCrdt, Location};
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(false);
+    opts.create_if_missing(true);
+    let db = CoordinatedDb::new(DB::open(&opts, dir.path()).unwrap());
+    let store = Arc::new(quil_store::RocksHypergraphStore::new(db.clone()));
+    let crdt = HypergraphCrdt::new(store, Arc::new(quil_tries::ShaInclusionProver));
+    crdt.set_forest(Forest::with_namespace(
+        db.clone(),
+        quil_store::FOREST_NAMESPACE,
+    ));
+    crdt.set_unified_tree(true);
+    crdt.set_app_shard_prefixes(QUIL, vec![vec![]]);
+    for frame in [1_200_000u64, 1_200_100, 1_200_200, 1_202_000] {
+        for app in [QUIL, GLOBAL] {
+            crdt.add_vertex(
+                &Location {
+                    app_address: app,
+                    data_address: [1; 32],
+                },
+                &frame.to_be_bytes(),
+            )
+            .unwrap();
+        }
+        crdt.commit(frame).unwrap();
+    }
+    db.put(CONSOLIDATED, [1]).unwrap();
+    db.put(
+        quil_store::encoding::clock_global_latest_index(),
+        1_202_000u64.to_be_bytes(),
+    )
+    .unwrap();
+    drop(crdt);
+    drop(db);
+
+    let sample = |limit| status(open(dir.path(), false, false).unwrap(), limit, true).unwrap();
+    let before = sample(1_000_000);
+    assert_eq!(before.frame, 1_202_000);
+    let adds = before
+        .trees
+        .iter()
+        .find(|t| (t.set, t.phase) == (0, 0))
+        .unwrap();
+    assert_eq!(adds.shard_id, GLOBAL);
+    assert_eq!(adds.index_entries, 4);
+    assert_eq!(adds.frames, (1_200_000, 1_202_000));
+    assert_eq!(adds.head, Some(adds.versions.1));
+    // The cull frame is 1,200,560: the root of frame 1,200,200 is the floor,
+    // and the two before it are overdue.
+    assert_eq!(adds.overdue_roots, 2);
+    assert!(adds.eligible_nodes > 0 && !adds.nodes_capped, "{adds:?}");
+    assert!(adds.oldest_stale.unwrap() <= adds.watermark.unwrap());
+    assert!(
+        before.blobs.iter().any(|b| b.eligible == 2 && !b.capped),
+        "{before:?}"
+    );
+    assert!(before.blocked_blobs.is_empty());
+    assert!(before.lag() > 0);
+    assert!(before
+        .verdicts()
+        .iter()
+        .any(|line| line.starts_with("BACKLOG")));
+    // A limit bounds the counts and says so.
+    let capped = sample(1);
+    assert!(capped
+        .trees
+        .iter()
+        .any(|t| t.nodes_capped && t.eligible_nodes == 1));
+    assert!(capped
+        .verdicts()
+        .iter()
+        .any(|line| line.contains("at least")));
+    // Only GLOBAL trees are reported.
+    assert!(before.trees.iter().all(|t| t.shard_id.starts_with(&GLOBAL)));
+
+    run(vec![
+        "prune-global".into(),
+        dir.path().as_os_str().into(),
+        "--apply".into(),
+        "--steps".into(),
+        "20".into(),
+    ])
+    .unwrap();
+    let after = sample(1_000_000);
+    assert!(
+        after
+            .trees
+            .iter()
+            .all(|t| t.overdue_roots == 0 && t.eligible_nodes == 0),
+        "{after:?}"
+    );
+    assert!(after.blobs.iter().all(|b| b.eligible == 0));
+    assert_eq!(after.lag(), 0);
+    assert_eq!(after.verdicts().len(), 1);
+    assert!(after.verdicts()[0].starts_with("CURRENT"));
+    // The command itself, with a second sample, leaves the files alone.
+    let files = |dir: &std::path::Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let listed = files(dir.path());
+    run(vec![
+        "status".into(),
+        dir.path().as_os_str().into(),
+        "--watch".into(),
+        "1".into(),
+        "--limit".into(),
+        "10".into(),
+    ])
+    .unwrap();
+    assert_eq!(files(dir.path()), listed);
+    assert!(parse(vec!["status".into(), "store".into(), "--apply".into()]).is_err());
+    assert!(parse(vec![
+        "inspect".into(),
+        "store".into(),
+        "--watch".into(),
+        "5".into()
+    ])
+    .is_err());
+}

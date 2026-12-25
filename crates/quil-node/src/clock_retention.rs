@@ -53,6 +53,17 @@
 //!   local network may set the
 //!   keep age down to a minute and the first pass with
 //!   `QUIL_PRUNE_FIRST_PASS_SECS`.
+//! - `QUIL_ARCHIVE_PRUNE_FRAMES` (default off, and off unless set): on an
+//!   archive, every `QUIL_PRUNE_INTERVAL_SECS`, delete the request bodies of
+//!   global frames and the shard frames older than
+//!   `QUIL_ARCHIVE_PRUNE_FRAMES_KEEP_EPOCHS` epochs (default 256, at least
+//!   four on mainnet). Every global frame header stays. A shard keeps the
+//!   256 frames below its latest and every frame from the one GLOBAL
+//!   committed on, however old, and a shard GLOBAL has committed no frame
+//!   of keeps all. `estimate` (or `dry`) logs what would go and deletes
+//!   nothing; `delete` (`1`, `on`, `true`) deletes; any other value is
+//!   refused with a warning and nothing is pruned. Deleted history does not
+//!   come back: an archive that must serve all of it leaves this unset.
 //! - `QUIL_SNAPSHOT_PINNED_MAX=<n>`: keep store snapshots only on the newest
 //!   `n` (default 64, at least 16; `off` also disables it) published
 //!   generations.
@@ -247,6 +258,184 @@ pub(crate) fn spawn_request_pruner(clock: &Arc<quil_store::RocksClockStore>, lab
     }
 }
 
+/// Epochs of frames an archive that prunes them keeps, unless
+/// `QUIL_ARCHIVE_PRUNE_FRAMES_KEEP_EPOCHS` says otherwise.
+const ARCHIVE_KEEP_EPOCHS: u64 = 256;
+/// The least it keeps on mainnet, whatever is configured: a regular node's
+/// two days of request bodies.
+const ARCHIVE_KEEP_MIN_EPOCHS: u64 = 4;
+/// An estimating archive pass repeats its line this often.
+const ARCHIVE_ESTIMATE_REPEAT: Duration = Duration::from_secs(3600);
+
+/// What `QUIL_ARCHIVE_PRUNE_FRAMES` asks of an archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ArchiveFramePrune {
+    /// Log what would go; delete nothing.
+    estimate: bool,
+    /// Global frames below the head whose bodies, and the shard frames of
+    /// whose time, stay.
+    keep_frames: u64,
+}
+
+/// The archive frame prune a `QUIL_ARCHIVE_PRUNE_FRAMES` setting and a
+/// configured count of epochs ask for: none unless set to `delete` (`1`,
+/// `on`, `true`) or `estimate` (`dry`); a value not listed is returned as
+/// the error.
+fn archive_frame_prune_for(
+    mode: Option<&str>,
+    epochs: Option<u64>,
+    epoch_frames: u64,
+    network: u8,
+) -> Result<Option<ArchiveFramePrune>, String> {
+    let Some(value) = mode.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let estimate = match served_mode(Some(value))? {
+        ServedMode::Off => return Ok(None),
+        ServedMode::Estimate => true,
+        ServedMode::Delete => false,
+    };
+    let floor = if network == 0 {
+        ARCHIVE_KEEP_MIN_EPOCHS
+    } else {
+        1
+    };
+    let epochs = epochs.unwrap_or(ARCHIVE_KEEP_EPOCHS).max(floor);
+    Ok(Some(ArchiveFramePrune {
+        estimate,
+        keep_frames: epochs.saturating_mul(epoch_frames.max(1)),
+    }))
+}
+
+/// `QUIL_ARCHIVE_PRUNE_FRAMES`: what this archive prunes of its frames, or
+/// `None` (unset, off or refused) to keep them all.
+pub(crate) fn archive_frame_prune(network: u8) -> Option<ArchiveFramePrune> {
+    let plan = archive_frame_prune_for(
+        std::env::var("QUIL_ARCHIVE_PRUNE_FRAMES").ok().as_deref(),
+        setting("QUIL_ARCHIVE_PRUNE_FRAMES_KEEP_EPOCHS"),
+        quil_types::consensus::epoch_length_frames(),
+        network,
+    );
+    match plan {
+        Ok(plan) => plan,
+        Err(value) => {
+            warn!(value = %value,
+                "QUIL_ARCHIVE_PRUNE_FRAMES refused: not one of delete, 1, on, true, estimate, dry, 0, off,                  false; this archive keeps every frame; set a listed value or unset it");
+            None
+        }
+    }
+}
+
+/// `QUIL_ARCHIVE_PRUNE_FRAMES` over an archive's GLOBAL request bodies:
+/// every interval, delete (or estimate) the bodies of frames more than
+/// `plan.keep_frames` below the head, keeping every header, until the store
+/// is dropped.
+pub(crate) fn spawn_archive_request_pruner(
+    clock: &Arc<quil_store::RocksClockStore>,
+    plan: ArchiveFramePrune,
+    label: String,
+) {
+    let clock: Weak<quil_store::RocksClockStore> = Arc::downgrade(clock);
+    let interval = Duration::from_secs(setting("QUIL_PRUNE_INTERVAL_SECS").unwrap_or(600).max(10));
+    let first = first_request_prune(interval, 0);
+    let spawned = std::thread::Builder::new()
+        .name(format!("archive-request-prune-{label}"))
+        .spawn(move || {
+            info!(store = %label, keep_frames = plan.keep_frames, estimate = plan.estimate,
+                first_pass_secs = first.as_secs(), scope = "local", action = "none",
+                "archive GLOBAL request body pruning enabled by QUIL_ARCHIVE_PRUNE_FRAMES: bodies of frames \
+                 below the kept ones are deleted for good, headers stay; unset it to keep them");
+            let mut wait = first;
+            let mut damage = DamageWatch::new("GLOBAL request prune");
+            let mut estimated: Option<std::time::Instant> = None;
+            loop {
+                std::thread::sleep(wait);
+                wait = interval;
+                let Some(store) = clock.upgrade() else {
+                    damage.closed(std::time::Instant::now());
+                    return;
+                };
+                let started = std::time::Instant::now();
+                if !plan.estimate {
+                    let outcome = store.prune_archived_frame_requests(plan.keep_frames);
+                    report_request_prune(&store, outcome, started, &label, &mut damage);
+                    continue;
+                }
+                if estimated.is_some_and(|at| started.duration_since(at) < ARCHIVE_ESTIMATE_REPEAT) {
+                    continue;
+                }
+                match store.estimate_archived_frame_requests(plan.keep_frames) {
+                    Ok(pass) => {
+                        estimated = Some(started);
+                        info!(store = %label, frames = pass.frames, retained_from = pass.retained_from,
+                            whole_file_mib = pass.dead_bytes >> 20,
+                            "estimate, nothing deleted: an archive request prune would delete the bodies of \
+                             `frames` global frames, those below `retained_from`; the table files holding \
+                             nothing else free `whole_file_mib` at once");
+                    }
+                    Err(error) => {
+                        warn!(store = %label, %error, "archive request prune estimate failed; retrying next pass")
+                    }
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        warn!(%error, "archive GLOBAL request pruning not started");
+    }
+}
+
+/// `QUIL_ARCHIVE_PRUNE_FRAMES` over an archive's shard frames: the passes
+/// of [`spawn_unserved_frame_pruner`] with every stored shard taken as
+/// served and its window cut at the stamp of the global frame
+/// `plan.keep_frames` below the head. A shard keeps the
+/// [`SERVED_KEEP_FRAMES`] below its latest and every frame from the one
+/// GLOBAL committed on, so an idle shard's recovery frames stay however
+/// old; one GLOBAL committed no frame of keeps all.
+pub(crate) fn spawn_archive_frame_pruner(
+    clock: &Arc<quil_store::RocksClockStore>,
+    tips: CommittedTips,
+    network: u8,
+    plan: ArchiveFramePrune,
+    label: String,
+) {
+    let stored = Arc::downgrade(clock);
+    let every_shard: ServedShards = Arc::new(move || {
+        let filters = stored.upgrade()?.indexed_shard_filters().ok()?;
+        Some(filters.into_iter().collect())
+    });
+    let (stored, keep_frames) = (Arc::downgrade(clock), plan.keep_frames);
+    let before: Cutoff = Arc::new(move || {
+        let clock = stored.upgrade()?;
+        let from = clock.get_latest_frame_number()?.checked_sub(keep_frames)?;
+        let stamp = clock.get_global_frame_header(from).ok()?.timestamp;
+        (stamp > 0).then_some(stamp)
+    });
+    spawn_frame_pruner(
+        clock,
+        every_shard,
+        tips,
+        FramePruner {
+            idle: None,
+            first: first_frame_pass(network),
+            network,
+            copy: "the archive's shard frames (QUIL_ARCHIVE_PRUNE_FRAMES)",
+            hold: engine_hold(),
+            unlisted_line: false,
+            served: Some(ServedPlan {
+                mode: if plan.estimate {
+                    ServedMode::Estimate
+                } else {
+                    ServedMode::Delete
+                },
+                // Ten seconds a frame, as the logs' nominal age.
+                keep: Duration::from_secs(plan.keep_frames.saturating_mul(10)),
+                before,
+            }),
+        },
+        label,
+    );
+}
+
 /// Log, once per pass, that `pass` deleted records whose `bytes` on disk it
 /// would compact away but for the damage or failure it or another cleanup
 /// met ([`quil_forest::CoordinatedDb::damage_known`]).
@@ -295,6 +484,7 @@ fn report_request_prune(
         // `deferred`: RocksDB's own compaction reclaims the space.
         info!(store = %label, frames = pass.frames,
             retained_from = pass.retained_from, dead_mib = pass.dead_bytes >> 20,
+            dropped_mib = pass.dropped_bytes >> 20,
             reclaim = if pass.compacted { "compacted" } else if pass.withheld { "withheld" }
                 else if pass.compaction_failed.is_some() { "failed" } else { "deferred" },
             compaction_failed = pass.compaction_failed.as_deref(),
@@ -445,6 +635,7 @@ fn master_plan(
             ..engine_hold()
         },
         unlisted_line: true,
+        served: None,
     }
 }
 
@@ -522,6 +713,7 @@ fn worker_plan(
             ..engine_hold()
         },
         unlisted_line: false,
+        served: None,
     }
 }
 
@@ -741,6 +933,21 @@ struct FramePruner {
     hold: LocalHold,
     /// [`UnservedPass::unlisted_line`].
     unlisted_line: bool,
+    /// The served shards' mode and window, instead of
+    /// `QUIL_PRUNE_SERVED_SHARD_FRAMES` and its keep age.
+    served: Option<ServedPlan>,
+}
+
+/// The stamp (milliseconds) below which a served shard's frames may go, read
+/// anew each pass; `None` keeps them all that pass.
+type Cutoff = Arc<dyn Fn() -> Option<i64> + Send + Sync>;
+
+/// A frame pruner's own treatment of served shards.
+struct ServedPlan {
+    mode: ServedMode,
+    /// The window's nominal age, for the logs.
+    keep: Duration,
+    before: Cutoff,
 }
 
 /// The wait before a store's first frame pass: an hour; on a local network
@@ -756,13 +963,19 @@ fn spawn_frame_pruner(
     clock: &Arc<quil_store::RocksClockStore>,
     served: ServedShards,
     tips: CommittedTips,
-    plan: FramePruner,
+    mut plan: FramePruner,
     label: String,
 ) {
-    let mode = match served_mode(
-        std::env::var("QUIL_PRUNE_SERVED_SHARD_FRAMES")
-            .ok()
-            .as_deref(),
+    let own = plan.served.take();
+    let mode = match own.as_ref().map_or_else(
+        || {
+            served_mode(
+                std::env::var("QUIL_PRUNE_SERVED_SHARD_FRAMES")
+                    .ok()
+                    .as_deref(),
+            )
+        },
+        |own| Ok(own.mode),
     ) {
         Ok(mode) => mode,
         Err(value) => {
@@ -777,10 +990,16 @@ fn spawn_frame_pruner(
         return;
     }
     let clock: Weak<quil_store::RocksClockStore> = Arc::downgrade(clock);
-    let keep = Duration::from_secs(served_keep_secs(
-        setting("QUIL_PRUNE_SERVED_SHARD_FRAMES_KEEP_SECS"),
-        plan.network,
-    ));
+    let keep = own.as_ref().map_or_else(
+        || {
+            Duration::from_secs(served_keep_secs(
+                setting("QUIL_PRUNE_SERVED_SHARD_FRAMES_KEEP_SECS"),
+                plan.network,
+            ))
+        },
+        |own| own.keep,
+    );
+    let before = own.map(|own| own.before);
     let interval = Duration::from_secs(setting("QUIL_PRUNE_INTERVAL_SECS").unwrap_or(600).max(10));
     let spawned = std::thread::Builder::new()
         .name(format!("unserved-prune-{label}"))
@@ -806,6 +1025,7 @@ fn spawn_frame_pruner(
                     served: (mode != ServedMode::Off).then(|| ServedPass {
                         estimate: mode == ServedMode::Estimate,
                         keep,
+                        before,
                     }),
                     step: UNSERVED_STEP,
                     max: UNSERVED_PASS_MAX,
@@ -919,7 +1139,7 @@ pub(crate) type CommittedTips = Arc<TipReader<'static>>;
 
 /// [`CommittedTips`] read from the node's GLOBAL state; none once it has
 /// gone or when it cannot be read.
-fn committed_tips(global: Weak<quil_hypergraph::HypergraphCrdt>) -> CommittedTips {
+pub(crate) fn committed_tips(global: Weak<quil_hypergraph::HypergraphCrdt>) -> CommittedTips {
     let reads = tip_reads();
     Arc::new(move |filters| {
         let tips = reads.read(&global.upgrade()?, filters)?;
@@ -1098,6 +1318,9 @@ fn report_held_all(
 struct ServedPass {
     estimate: bool,
     keep: Duration,
+    /// Frames stamped before this may go, instead of those older than
+    /// `keep`.
+    before: Option<Cutoff>,
 }
 
 /// Bounds of one [`prune_unserved`] pass.
@@ -1323,6 +1546,14 @@ fn prune_unserved(
     let idle_before_ms = pass
         .idle
         .map_or(i64::MIN, |idle| now.saturating_sub(idle.as_millis() as i64));
+    // A cutoff that cannot be read keeps every served shard's frames.
+    let stamped_before_ms = pass
+        .served
+        .as_ref()
+        .and_then(|served| match &served.before {
+            Some(before) => before(),
+            None => Some(now.saturating_sub(served.keep.as_millis() as i64)),
+        });
     let mut totals = UnservedTotals::default();
     let mut shards: HashMap<Vec<u8>, PassShard> = HashMap::new();
     let mut kept: HashMap<Vec<u8>, quil_store::KeptShard> = HashMap::new();
@@ -1374,11 +1605,15 @@ fn prune_unserved(
             at_deletion: &at_deletion,
             barrier: pass.hold.barrier,
         };
-        let window = pass.served.as_ref().map(|served| quil_store::ServedWindow {
-            keep_frames: SERVED_KEEP_FRAMES,
-            stamped_before_ms: now.saturating_sub(served.keep.as_millis() as i64),
-            estimate: served.estimate,
-        });
+        let window =
+            pass.served
+                .as_ref()
+                .zip(stamped_before_ms)
+                .map(|(served, stamped_before_ms)| quil_store::ServedWindow {
+                    keep_frames: SERVED_KEEP_FRAMES,
+                    stamped_before_ms,
+                    estimate: served.estimate,
+                });
         let step = pass
             .step
             .min(pass.max.saturating_sub(examined) as usize)
@@ -2366,6 +2601,7 @@ mod unserved_tests {
             served: Some(ServedPass {
                 estimate,
                 keep: Duration::from_secs(SERVED_KEEP_MIN_SECS),
+                before: None,
             }),
             ..pass(1_000_000)
         }
@@ -2413,6 +2649,123 @@ mod unserved_tests {
         assert_eq!(deleted.served_frames, 400 - SERVED_KEEP_FRAMES - 1);
         assert_eq!(frames(&s, &served, 400), SERVED_KEEP_FRAMES + 1);
         assert_eq!(resume, None);
+    }
+
+    /// An archive prunes frames only where `QUIL_ARCHIVE_PRUNE_FRAMES` is set
+    /// to a listed mode, keeping 256 epochs unless told otherwise and never
+    /// fewer than four on mainnet.
+    #[test]
+    fn an_archive_prunes_frames_only_where_its_operator_set_the_mode() {
+        for unset in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("0"),
+            Some("off"),
+            Some("false"),
+        ] {
+            assert_eq!(
+                archive_frame_prune_for(unset, Some(8), 720, 0),
+                Ok(None),
+                "{unset:?}"
+            );
+        }
+        for (value, estimate) in [
+            ("delete", false),
+            ("1", false),
+            (" on ", false),
+            ("estimate", true),
+            ("dry", true),
+        ] {
+            assert_eq!(
+                archive_frame_prune_for(Some(value), None, 720, 0),
+                Ok(Some(ArchiveFramePrune {
+                    estimate,
+                    keep_frames: 256 * 720
+                })),
+                "{value:?}"
+            );
+        }
+        let keep = |epochs, network| {
+            archive_frame_prune_for(Some("delete"), Some(epochs), 720, network)
+                .unwrap()
+                .unwrap()
+                .keep_frames
+        };
+        assert_eq!(keep(100, 0), 100 * 720);
+        assert_eq!(keep(1, 0), 4 * 720, "mainnet keeps at least four epochs");
+        assert_eq!(keep(0, 1), 720, "a local network at least one");
+        assert_eq!(
+            archive_frame_prune_for(Some("yes"), None, 720, 0),
+            Err("yes".to_string()),
+            "an unlisted value is refused"
+        );
+    }
+
+    /// An archive's pass takes every stored shard as served and cuts each at
+    /// the cutoff stamp: frames stamped before it go, but not the window
+    /// below a shard's latest nor any frame from the one GLOBAL committed
+    /// on; a cutoff that cannot be read keeps every frame.
+    #[test]
+    fn an_archive_pass_cuts_each_shard_at_the_cutoff_stamp_and_keeps_all_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        let (old, lagging, recent) = (vec![2u8; 35], vec![3u8; 35], vec![4u8; 35]);
+        serve(&s, &old, 400, 30 * DAY);
+        serve(&s, &lagging, 400, 30 * DAY);
+        serve(&s, &recent, 400, DAY);
+        let every_shard = || {
+            s.indexed_shard_filters()
+                .ok()
+                .map(|filters| filters.into_iter().collect::<HashSet<_>>())
+        };
+        let tips = |filters: &[Vec<u8>]| {
+            Some(
+                filters
+                    .iter()
+                    .map(|f| (f.clone(), if *f == lagging { 50 } else { u64::MAX }))
+                    .collect(),
+            )
+        };
+        let archive = |before: Option<i64>| UnservedPass {
+            idle: None,
+            served: Some(ServedPass {
+                estimate: false,
+                keep: 10 * DAY,
+                before: Some(Arc::new(move || before)),
+            }),
+            ..pass(1_000_000)
+        };
+        let stored = |s: &quil_store::RocksClockStore| {
+            [&old, &lagging, &recent].map(|filter| frames(s, filter, 400))
+        };
+        let mut resume = None;
+
+        let unreadable =
+            prune_unserved(&s, &every_shard, &tips, &archive(None), &mut resume, "test");
+        assert_eq!(
+            (unreadable.frames, unreadable.served_frames),
+            (0, 0),
+            "{unreadable:?}"
+        );
+        assert_eq!(stored(&s), [400, 400, 400]);
+
+        let cutoff = now_ms() - (10 * DAY).as_millis() as i64;
+        let pruned = prune_unserved(
+            &s,
+            &every_shard,
+            &tips,
+            &archive(Some(cutoff)),
+            &mut resume,
+            "test",
+        );
+        assert_eq!(resume, None);
+        assert_eq!(pruned.served_pruned, 2, "{pruned:?}");
+        // Frames 1..=143 of the old shard; 1..=49 of the one GLOBAL committed to 50.
+        assert_eq!(pruned.served_frames, (400 - SERVED_KEEP_FRAMES - 1) + 49);
+        assert_eq!(stored(&s), [SERVED_KEEP_FRAMES + 1, 351, 400]);
+        assert!(s.get_shard_clock_frame(&lagging, 50, false).is_ok());
+        assert!(s.get_shard_clock_frame(&lagging, 49, false).is_err());
     }
 
     /// A node stopped while a pass is part way through a served shard's

@@ -80,6 +80,9 @@ pub struct RequestPrune {
     /// still holds after the pass, counted as `dead_bytes`; `None` in any
     /// other.
     pub backlog_left: Option<u64>,
+    /// Bytes of table files removed whole, holding only bodies below the
+    /// boundary ([`RocksClockStore::prune_archived_frame_requests`]).
+    pub dropped_bytes: u64,
 }
 
 /// A rewrite of the store ([`RocksClockStore::rewrite_store`]) still running
@@ -400,13 +403,51 @@ impl RocksClockStore {
     /// before: all below the boundary go, at once and compacted, and with
     /// none left a pass writes nothing.
     pub fn prune_global_frame_requests(&self, keep: u64) -> Result<RequestPrune> {
-        self.prune_global_frame_requests_reclaiming_at(keep, Self::REQUEST_RECLAIM_BYTES)
+        self.prune_global_frame_requests_reclaiming_at(keep, Self::REQUEST_RECLAIM_BYTES, false)
+    }
+
+    /// [`Self::prune_global_frame_requests`] for an archive whose operator
+    /// chose to keep only the last `keep` frames' bodies: the table files
+    /// holding nothing but bodies below the boundary are removed whole, so a
+    /// store holding years of them frees their space without rewriting
+    /// them, and needs no room to. Another archive must keep the history.
+    pub fn prune_archived_frame_requests(&self, keep: u64) -> Result<RequestPrune> {
+        self.prune_global_frame_requests_reclaiming_at(keep, Self::REQUEST_RECLAIM_BYTES, true)
+    }
+
+    /// What [`Self::prune_archived_frame_requests`] would do now, writing
+    /// nothing: the boundary it would set, the frames below it that still
+    /// keep their bodies, and the bytes of the table files it would remove.
+    pub fn estimate_archived_frame_requests(&self, keep: u64) -> Result<RequestPrune> {
+        let Some(limit) = self
+            .get_latest_frame_number()
+            .and_then(|head| head.checked_sub(keep))
+        else {
+            return Ok(RequestPrune::default());
+        };
+        let recorded = self.global_requests_retained_from();
+        let previous = recorded.unwrap_or(0);
+        if limit <= previous {
+            return Ok(RequestPrune {
+                retained_from: recorded,
+                ..RequestPrune::default()
+            });
+        }
+        let start = encoding::clock_global_frame_request_key(0, 0);
+        let end = encoding::clock_global_frame_request_key(limit, 0);
+        Ok(RequestPrune {
+            retained_from: Some(limit),
+            frames: limit - previous,
+            dead_bytes: self.dead_request_bytes(&start, &end)?,
+            ..RequestPrune::default()
+        })
     }
 
     fn prune_global_frame_requests_reclaiming_at(
         &self,
         keep: u64,
         reclaim_at: u64,
+        drop_files: bool,
     ) -> Result<RequestPrune> {
         if self.strips_global_requests() {
             return self.clear_stripped_requests(keep, reclaim_at);
@@ -457,6 +498,28 @@ impl RocksClockStore {
         // Writers may go on while the range compacts: no key at or above
         // `limit` is in it, and a body written back below it goes next pass.
         drop(writes);
+        let mut dropped = 0u64;
+        if drop_files && !self.db.damage_known() {
+            dropped = self.dead_request_bytes(&start, &end)?;
+            // RocksDB's range includes its end: stop at the last key below
+            // the boundary's first, so a file reaching a kept body stays.
+            let mut last = end.clone();
+            for byte in last.iter_mut().rev() {
+                let (lower, borrow) = byte.overflowing_sub(1);
+                *byte = lower;
+                if !borrow {
+                    break;
+                }
+            }
+            self.db.delete_file_in_range(&start, &last).map_err(store)?;
+            // A removed file may have held the range deletion that hid older
+            // bodies in a file reaching past the boundary: delete it again.
+            let mut again = quil_forest::DisjointBatch::new(encoding::GLOBAL_REQUEST_PREFIXES);
+            again.delete_range(&start, &end).map_err(store)?;
+            self.db
+                .write_disjoint(again, &rocksdb::WriteOptions::default())
+                .map_err(store)?;
+        }
         let dead_bytes = self.dead_request_bytes(&start, &end)?;
         let due = dead_bytes >= reclaim_at;
         let withheld = due && self.db.damage_known();
@@ -474,6 +537,7 @@ impl RocksClockStore {
             withheld,
             compaction_failed,
             backlog_left: None,
+            dropped_bytes: dropped.saturating_sub(dead_bytes),
         })
     }
 
@@ -1448,7 +1512,9 @@ mod tests {
         let mut watch = DamageWatch::new("test prune");
         assert!(watch.failed(Some(&s.db), &error, std::time::Instant::now()));
 
-        let pass = s.prune_global_frame_requests_reclaiming_at(5, 0).unwrap();
+        let pass = s
+            .prune_global_frame_requests_reclaiming_at(5, 0, false)
+            .unwrap();
 
         s.db.put(b"probe", b"1")
             .expect("the pass leaves the damaged store writing");
@@ -1458,7 +1524,9 @@ mod tests {
         watch.succeeded(std::time::Instant::now());
         s.put_global_frame(&frame_with_bodies(21, 1, 64), None)
             .unwrap();
-        let pass = s.prune_global_frame_requests_reclaiming_at(5, 0).unwrap();
+        let pass = s
+            .prune_global_frame_requests_reclaiming_at(5, 0, false)
+            .unwrap();
         assert!(pass.compacted && !pass.withheld, "{pass:?}");
         s.db.put(b"probe", b"2").unwrap();
     }
@@ -1481,7 +1549,7 @@ mod tests {
         flip_in_table(dir.path(), &noise(501, 8_192));
 
         let pass = s
-            .prune_global_frame_requests_reclaiming_at(5, 0)
+            .prune_global_frame_requests_reclaiming_at(5, 0, false)
             .expect("a pass whose deletion committed reports it");
 
         s.db.put(b"probe", b"1").expect("the store still writes");
@@ -1584,6 +1652,44 @@ mod tests {
         );
     }
 
+    /// An archive's opted-in prune removes the table files holding only
+    /// bodies below the boundary without rewriting them, and its estimate
+    /// tells as much beforehand and writes nothing.
+    #[test]
+    fn an_archives_request_prune_removes_whole_table_files_and_its_estimate_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = settled_store(dir.path(), 64);
+        let before = sst_bytes(&s);
+        let estimate = s.estimate_archived_frame_requests(8).unwrap();
+        assert_eq!((estimate.retained_from, estimate.frames), (Some(56), 56));
+        assert!(estimate.dead_bytes > before / 2, "{estimate:?} of {before}");
+        assert_eq!(s.global_requests_retained_from(), None);
+        assert_eq!(sst_bytes(&s), before);
+        assert_bodies(&s, 1, 64, 64);
+
+        // A threshold no pass reaches: the space goes without a compaction.
+        let pass = s
+            .prune_global_frame_requests_reclaiming_at(8, u64::MAX, true)
+            .unwrap();
+        assert_eq!((pass.retained_from, pass.frames), (Some(56), 56));
+        assert!(!pass.compacted && pass.dead_bytes == 0, "{pass:?}");
+        assert!(
+            pass.dropped_bytes >= estimate.dead_bytes,
+            "{pass:?} {estimate:?}"
+        );
+        assert!(sst_bytes(&s) <= before - pass.dropped_bytes, "{pass:?}");
+        assert_bodies(&s, 56, 64, 64);
+        // Nothing more to do, and nothing to estimate.
+        assert_eq!(s.prune_archived_frame_requests(8).unwrap().frames, 0);
+        assert_eq!(s.estimate_archived_frame_requests(8).unwrap().frames, 0);
+        // A subsequent pass advances the boundary by one frame.
+        s.put_global_frame(&frame_with_bodies(65, 2, BODY), None)
+            .unwrap();
+        let pass = s.prune_archived_frame_requests(8).unwrap();
+        assert_eq!((pass.retained_from, pass.frames), (Some(57), 1));
+        assert_bodies(&s, 57, 65, 65);
+    }
+
     /// A pass below the reclaim threshold writes the range deletion and
     /// leaves the space to RocksDB: the table files holding only pruned
     /// bodies are all still there, and the retained bodies read back whole.
@@ -1624,7 +1730,7 @@ mod tests {
         while head + step - keep <= stored {
             let before = sst_bytes(&s);
             let pass = s
-                .prune_global_frame_requests_reclaiming_at(keep, threshold)
+                .prune_global_frame_requests_reclaiming_at(keep, threshold, false)
                 .unwrap();
             let limit = head - keep;
             assert_eq!(pass.retained_from, Some(limit));
@@ -1711,7 +1817,7 @@ mod tests {
         // Frames 1..=32 go: eight blob files of the ten.
         let dead = 32 * 2 * BODY as u64;
         let pass = s
-            .prune_global_frame_requests_reclaiming_at(7, dead / 2)
+            .prune_global_frame_requests_reclaiming_at(7, dead / 2, false)
             .unwrap();
         assert_eq!(pass.retained_from, Some(33));
         assert!(
@@ -1759,7 +1865,9 @@ mod tests {
             }
         }
         let before = blob_bytes_on_disk(dir.path());
-        let pass = s.prune_global_frame_requests_reclaiming_at(7, 1).unwrap();
+        let pass = s
+            .prune_global_frame_requests_reclaiming_at(7, 1, false)
+            .unwrap();
         assert!(pass.compacted, "{pass:?}");
         let after = blob_bytes_falling_to(dir.path(), before / 2);
         assert!(
@@ -1832,7 +1940,7 @@ mod tests {
         for _ in 0..PASSES {
             head = write_four(s, head);
             let pass = s
-                .prune_global_frame_requests_reclaiming_at(STEADY_KEEP, 1)
+                .prune_global_frame_requests_reclaiming_at(STEADY_KEEP, 1, false)
                 .unwrap();
             assert!(pass.compacted && pass.frames == 4, "{pass:?}");
             settle(s);
@@ -1871,7 +1979,7 @@ mod tests {
         while head < STEADY_KEEP + 7 {
             head = write_four(&s, head);
         }
-        s.prune_global_frame_requests_reclaiming_at(STEADY_KEEP, 1)
+        s.prune_global_frame_requests_reclaiming_at(STEADY_KEEP, 1, false)
             .unwrap();
         // The kept bodies, and the dead ones of the file at the boundary.
         let most = ((STEADY_KEEP + 1).div_ceil(4) + 1) * 4 * 2 * REAL_BODY as u64;
@@ -1901,7 +2009,9 @@ mod tests {
             head = write_four(&s, head);
         }
         let before = moved_blob_bytes();
-        let pass = s.prune_global_frame_requests_reclaiming_at(7, 1).unwrap();
+        let pass = s
+            .prune_global_frame_requests_reclaiming_at(7, 1, false)
+            .unwrap();
         assert!(pass.compacted, "{pass:?}");
         settle(&s);
         assert!(
@@ -1911,14 +2021,16 @@ mod tests {
         table_bytes("67108864");
         // The next pass finds them gone; the store then grows without one.
         head = write_four(&s, head);
-        let pass = s.prune_global_frame_requests_reclaiming_at(10, 1).unwrap();
+        let pass = s
+            .prune_global_frame_requests_reclaiming_at(10, 1, false)
+            .unwrap();
         assert!(pass.compacted && pass.frames == 1, "{pass:?}");
         while head < pass.retained_from.unwrap() + STEADY_KEEP {
             head = write_four(&s, head);
         }
         for _ in 0..4 {
             head = write_four(&s, head);
-            s.prune_global_frame_requests_reclaiming_at(STEADY_KEEP, 1)
+            s.prune_global_frame_requests_reclaiming_at(STEADY_KEEP, 1, false)
                 .unwrap();
             settle(&s);
         }
@@ -1984,7 +2096,8 @@ mod tests {
         };
         let mut shares = Vec::new();
         for _ in 0..3 {
-            s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+            s.prune_global_frame_requests_reclaiming_at(3, 1, false)
+                .unwrap();
             settle(&s);
             shares.push(dead_share(&s));
             head = write_four(&s, head);
@@ -2020,12 +2133,16 @@ mod tests {
         let cutoff = || blob_age_cutoff(dir.path(), rocksdb::DEFAULT_COLUMN_FAMILY_NAME);
         assert_eq!(cutoff(), 0.0, "a master's store opens at 0");
         flip_in_blob_file(dir.path(), &noise(3, REAL_BODY));
-        let pass = s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        let pass = s
+            .prune_global_frame_requests_reclaiming_at(3, 1, false)
+            .unwrap();
         assert!(pass.compacted, "the damaged value is not moved: {pass:?}");
         assert!(cutoff() > 0.0, "the control: the pass collects");
         settle(&s);
         write_four(&s, 40);
-        let pass = s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        let pass = s
+            .prune_global_frame_requests_reclaiming_at(3, 1, false)
+            .unwrap();
         assert!(!pass.compacted && pass.frames == 4, "{pass:?}");
         let cause = pass.compaction_failed.unwrap_or_default();
         assert!(cause.contains("Corruption"), "the rewrite met it: {cause}");
@@ -2043,10 +2160,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = store_mixed_behind_a_live_file(dir.path());
         flip_in_blob_file(dir.path(), &noise(3, REAL_BODY));
-        s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        s.prune_global_frame_requests_reclaiming_at(3, 1, false)
+            .unwrap();
         settle(&s);
         write_four(&s, 40);
-        let pass = s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        let pass = s
+            .prune_global_frame_requests_reclaiming_at(3, 1, false)
+            .unwrap();
         assert!(
             pass.compaction_failed.is_some(),
             "the control: the read stops the rewrite: {pass:?}"
@@ -2104,7 +2224,9 @@ mod tests {
     /// still take a quarter of the blob bytes after it.
     fn next_pass(s: &RocksClockStore, head: u64) -> (u64, RequestPrune, bool) {
         let head = write_four(s, head);
-        let pass = s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        let pass = s
+            .prune_global_frame_requests_reclaiming_at(3, 1, false)
+            .unwrap();
         settle(s);
         let garbage = int(s, "rocksdb.live-blob-file-garbage-size");
         let kept = garbage * 4 >= int(s, "rocksdb.live-blob-file-size");
@@ -2123,7 +2245,8 @@ mod tests {
             let free = storage_health::FLOOR_FREE_BYTES + bytes;
             s.global_memory.rewrite_test.lock().unwrap().free_bytes = Some(free);
         };
-        s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        s.prune_global_frame_requests_reclaiming_at(3, 1, false)
+            .unwrap();
         settle(&s);
         let files = s.db.file_bytes().unwrap();
         let mut head = 40;
@@ -2170,7 +2293,8 @@ mod tests {
     fn a_failed_rewrite_waits_before_the_next() {
         let dir = tempfile::tempdir().unwrap();
         let s = store_mixed_behind_a_live_file(dir.path());
-        s.prune_global_frame_requests_reclaiming_at(3, 1).unwrap();
+        s.prune_global_frame_requests_reclaiming_at(3, 1, false)
+            .unwrap();
         settle(&s);
         // The oldest blob file, of live values alone, out of the read's
         // reach.
@@ -2230,7 +2354,9 @@ mod tests {
         let view = crate::RocksDb::open_for_read_only_live(dir.path()).unwrap();
         let before = blob_bytes_on_disk(dir.path());
         let dead = 32 * 2 * BODY as u64;
-        let pass = s.prune_global_frame_requests_reclaiming_at(7, 1).unwrap();
+        let pass = s
+            .prune_global_frame_requests_reclaiming_at(7, 1, false)
+            .unwrap();
         assert!(pass.compacted, "{pass:?}");
         let after = blob_bytes_falling_to(dir.path(), before - dead);
         assert!(after <= before - dead, "the control: {after} of {before}");
@@ -2441,7 +2567,7 @@ mod tests {
                 let previous = s.global_requests_retained_from().unwrap_or(0);
                 let timer = Instant::now();
                 let pass = s
-                    .prune_global_frame_requests_reclaiming_at(keep, reclaim_at)
+                    .prune_global_frame_requests_reclaiming_at(keep, reclaim_at, false)
                     .unwrap();
                 let limit = pass.retained_from.unwrap();
                 if arm == "base" && pass.frames > 0 {

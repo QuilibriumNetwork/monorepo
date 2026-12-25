@@ -1080,10 +1080,312 @@ fn prune(db: DB, path: &Path, args: &Args) -> Result<PruneSummary> {
     Ok(summary)
 }
 
+/// A running pruner deletes a tree's root-index entries below its watermark
+/// on every pass (ten minutes apart at most, one entry per frame at most).
+/// More than this many left means no pass has reached the tree for hours.
+const OVERDUE_ROOTS: u64 = 720;
+
+/// One GLOBAL tree as its root index and stale-node index show it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TreeStatus {
+    set: u8,
+    phase: u8,
+    shard_id: Vec<u8>,
+    index_entries: u64,
+    /// Oldest and newest indexed frame, then version.
+    frames: (u64, u64),
+    versions: (u64, u64),
+    head: Option<u64>,
+    /// The version retention prunes to, or `None` when it leaves the tree
+    /// alone (history within the window, or versions that restart).
+    watermark: Option<u64>,
+    /// Root-index entries below the watermark.
+    overdue_roots: u64,
+    /// Stale-node records at or below the watermark, up to the limit.
+    eligible_nodes: u64,
+    nodes_capped: bool,
+    oldest_stale: Option<u64>,
+}
+
+/// One GLOBAL blob keyspace: superseded versions below its watermark.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BlobStatus {
+    set: u8,
+    phase: u8,
+    watermark: u64,
+    eligible: u64,
+    capped: bool,
+    vertices: usize,
+    read: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StoreStatus {
+    frame: u64,
+    trees: Vec<TreeStatus>,
+    blobs: Vec<BlobStatus>,
+    /// `(set, phase)` with indexed GLOBAL trees but no blob watermark.
+    blocked_blobs: Vec<(u8, u8)>,
+}
+
+/// What the retention pruner would find in `db` now. Reads only; `db` may be
+/// a read-only handle on a store its node is writing.
+fn status(db: DB, limit: usize, blobs: bool) -> Result<StoreStatus> {
+    use quil_types::store::HypergraphStore;
+    let retain = quil_hypergraph::RetentionPolicy::ARCHIVE_RETAIN_FRAMES;
+    let number = |bytes: Option<Vec<u8>>| {
+        bytes
+            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+            .map(u64::from_be_bytes)
+    };
+    let frame = number(db.get(quil_store::encoding::clock_global_latest_index())?)
+        .context("GLOBAL height missing")?;
+    let db = quil_forest::CoordinatedDb::new(db);
+    let store = quil_store::RocksHypergraphStore::new(db.clone());
+    let head = |shard_id: &[u8], phase_idx: usize| {
+        number(db.get(head_key(shard_id, phase_idx as u8)).ok().flatten())
+    };
+    let plan = store.retention_plan(retain, &head)?;
+    let watermark = |set: u8, phase: u8, shard_id: &[u8]| {
+        plan.trees
+            .iter()
+            .find(|(id, idx, _)| {
+                id == shard_id && *idx == usize::from(set) * 2 + usize::from(phase)
+            })
+            .map(|(_, _, watermark)| *watermark)
+    };
+    let bounded = |upper: Vec<u8>| {
+        let mut opts = rocksdb::ReadOptions::default();
+        opts.fill_cache(false);
+        opts.set_iterate_upper_bound(upper);
+        opts
+    };
+    let mut trees: std::collections::BTreeMap<(u8, u8, Vec<u8>), TreeStatus> = Default::default();
+    for set in 0..2u8 {
+        for phase in 0..2u8 {
+            let mut prefix = vec![quil_store::encoding::HG_ROOT_VERSION, set, phase];
+            prefix.extend_from_slice(&GLOBAL);
+            let mut iter = db.raw_iterator_opt(bounded(prefix_end(&prefix)));
+            iter.seek(&prefix);
+            while let (Some(key), Some(value)) = (iter.key(), iter.value()) {
+                // key = [0x35][set][phase][shard id][root(32)]; value = version ‖ frame
+                if key.len() >= 3 + 32 + 32 && value.len() == 16 {
+                    let shard_id = &key[3..key.len() - 32];
+                    let version = u64::from_be_bytes(value[..8].try_into().unwrap());
+                    let at = u64::from_be_bytes(value[8..].try_into().unwrap());
+                    let tree = trees
+                        .entry((set, phase, shard_id.to_vec()))
+                        .or_insert_with(|| TreeStatus {
+                            set,
+                            phase,
+                            shard_id: shard_id.to_vec(),
+                            frames: (u64::MAX, 0),
+                            versions: (u64::MAX, 0),
+                            head: head(shard_id, usize::from(set) * 2 + usize::from(phase)),
+                            watermark: watermark(set, phase, shard_id),
+                            ..Default::default()
+                        });
+                    tree.index_entries += 1;
+                    tree.frames = (tree.frames.0.min(at), tree.frames.1.max(at));
+                    tree.versions = (tree.versions.0.min(version), tree.versions.1.max(version));
+                    if tree.watermark.is_some_and(|watermark| version < watermark) {
+                        tree.overdue_roots += 1;
+                    }
+                }
+                iter.next();
+            }
+            iter.status()?;
+        }
+    }
+    let mut trees: Vec<TreeStatus> = trees.into_values().collect();
+    for tree in &mut trees {
+        // prefix ‖ 's' ‖ stale_since_version_be(8) ‖ node key
+        let mut stale = tree_prefix(&tree.shard_id, tree.set * 2 + tree.phase);
+        stale.push(b's');
+        let mut iter = db.raw_iterator_opt(bounded(prefix_end(&stale)));
+        iter.seek(&stale);
+        tree.oldest_stale = iter
+            .key()
+            .and_then(|key| key.get(stale.len()..stale.len() + 8))
+            .map(|version| u64::from_be_bytes(version.try_into().unwrap()));
+        iter.status()?;
+        let Some(watermark) = tree.watermark else {
+            continue;
+        };
+        let upper = watermark.checked_add(1).map_or_else(
+            || prefix_end(&stale),
+            |next| [stale.as_slice(), &next.to_be_bytes()].concat(),
+        );
+        let mut iter = db.raw_iterator_opt(bounded(upper));
+        iter.seek(&stale);
+        while iter.valid() {
+            if tree.eligible_nodes as usize >= limit {
+                tree.nodes_capped = true;
+                break;
+            }
+            tree.eligible_nodes += 1;
+            iter.next();
+        }
+        iter.status()?;
+    }
+    let mut found = Vec::new();
+    let mut blocked_blobs = Vec::new();
+    for (set, phase) in [(0u8, 0u8), (0, 1), (1, 0), (1, 1)] {
+        if !trees.iter().any(|t| (t.set, t.phase) == (set, phase)) {
+            continue;
+        }
+        let Some(keyspace) = plan
+            .keyspaces
+            .iter()
+            .find(|k| (k.set, k.phase, k.application) == (set, phase, GLOBAL))
+        else {
+            blocked_blobs.push((set, phase));
+            continue;
+        };
+        if !blobs {
+            continue;
+        }
+        let mut budget = limit;
+        let (vertices, read) = store.retention_blob_candidates(keyspace, &mut budget)?;
+        found.push(BlobStatus {
+            set,
+            phase,
+            watermark: keyspace.watermark,
+            eligible: (limit - budget) as u64,
+            capped: budget == 0,
+            vertices: vertices.len(),
+            read,
+        });
+    }
+    Ok(StoreStatus {
+        frame,
+        trees,
+        blobs: found,
+        blocked_blobs,
+    })
+}
+
+impl StoreStatus {
+    /// What the counts say of the node's pruner, worst first.
+    fn verdicts(&self) -> Vec<String> {
+        let retain = quil_hypergraph::RetentionPolicy::ARCHIVE_RETAIN_FRAMES;
+        let mut lines = Vec::new();
+        if self.trees.is_empty() {
+            return vec![
+                "NO INDEX: no GLOBAL root-index entries; retention has nothing to plan from".into(),
+            ];
+        }
+        let name = |t: &TreeStatus| {
+            format!(
+                "set={} phase={} id={}",
+                t.set,
+                t.phase,
+                hex::encode(&t.shard_id)
+            )
+        };
+        for tree in &self.trees {
+            if tree.watermark.is_none() && tree.frames.1.saturating_sub(tree.frames.0) > retain {
+                lines.push(format!(
+                    "BLOCKED: tree {} spans {} frames but has no watermark: its versions do not form one history \
+                     (or exceed its head), so retention never prunes it or its blob keyspace",
+                    name(tree), tree.frames.1 - tree.frames.0));
+            }
+        }
+        for (set, phase) in &self.blocked_blobs {
+            lines.push(format!("BLOCKED: GLOBAL blobs set={set} phase={phase} have no watermark; none of their versions are pruned"));
+        }
+        let overdue: Vec<_> = self
+            .trees
+            .iter()
+            .filter(|t| t.overdue_roots > OVERDUE_ROOTS)
+            .collect();
+        for tree in &overdue {
+            lines.push(format!(
+                "NOT PRUNING: tree {} holds {} root-index entries below its watermark; a pass deletes them all, so \
+                 none has reached it for about {} frames. Check the node's log for \"retained-version pruning enabled\" \
+                 and \"retained-version pruning summary\"",
+                name(tree), tree.overdue_roots, tree.overdue_roots));
+        }
+        let nodes: u64 = self.trees.iter().map(|t| t.eligible_nodes).sum();
+        let blobs: u64 = self.blobs.iter().map(|b| b.eligible).sum();
+        let capped =
+            self.trees.iter().any(|t| t.nodes_capped) || self.blobs.iter().any(|b| b.capped);
+        if nodes + blobs > 0 {
+            lines.push(format!(
+                "BACKLOG: {}{nodes} superseded nodes and {}{blobs} blob versions are eligible now{}; rerun with \
+                 --watch to see whether the pruner outpaces new history",
+                if self.trees.iter().any(|t| t.nodes_capped) { "at least " } else { "" },
+                if self.blobs.iter().any(|b| b.capped) { "at least " } else { "" },
+                if capped { " (counts stopped at --limit)" } else { "" }));
+        } else if lines.is_empty() {
+            lines.push("CURRENT: nothing eligible is left in the scanned families; remaining GLOBAL bytes are \
+                        retained history or deleted records awaiting compaction (see compact-pruned)".into());
+        }
+        lines
+    }
+
+    fn print(&self, limit: usize) {
+        println!("pruning status at GLOBAL frame {}; {} frames retained; counts stop at {limit}; leaf values are not counted",
+            self.frame, quil_hypergraph::RetentionPolicy::ARCHIVE_RETAIN_FRAMES);
+        let show = |v: Option<u64>| v.map_or("none".into(), |v| v.to_string());
+        for t in &self.trees {
+            println!("tree set={} phase={} id={}: index_entries={} frames={}..{} versions={}..{} head={} watermark={} \
+                      roots_below_watermark={} eligible_nodes={}{} oldest_stale_version={}",
+                t.set, t.phase, hex::encode(&t.shard_id), t.index_entries, t.frames.0, t.frames.1, t.versions.0,
+                t.versions.1, show(t.head), show(t.watermark), t.overdue_roots, t.eligible_nodes,
+                if t.nodes_capped { "+" } else { "" }, show(t.oldest_stale));
+        }
+        for b in &self.blobs {
+            println!("blobs set={} phase={}: watermark={} eligible_versions={}{} vertices={} keys_read={}",
+                b.set, b.phase, b.watermark, b.eligible, if b.capped { "+" } else { "" }, b.vertices, b.read);
+        }
+        for line in self.verdicts() {
+            println!("{line}");
+        }
+    }
+
+    /// How far each tree's oldest stale record trails its watermark, in
+    /// versions, summed. Falls as the pruner outpaces new history.
+    fn lag(&self) -> u64 {
+        self.trees
+            .iter()
+            .filter_map(|t| {
+                Some(
+                    t.watermark?
+                        .saturating_add(1)
+                        .saturating_sub(t.oldest_stale?),
+                )
+            })
+            .sum()
+    }
+}
+
+/// Compare two samples `seconds` apart.
+fn print_progress(before: &StoreStatus, after: &StoreStatus, seconds: u64) {
+    let roots = |s: &StoreStatus| s.trees.iter().map(|t| t.overdue_roots).sum::<u64>();
+    let entries = |s: &StoreStatus| s.trees.iter().map(|t| t.index_entries).sum::<u64>();
+    let (lag_before, lag_after) = (before.lag(), after.lag());
+    println!("over {seconds} s: frames +{}; root-index entries {} -> {}; below watermark {} -> {}; node lag (watermark - oldest stale version, summed) {lag_before} -> {lag_after}",
+        after.frame.saturating_sub(before.frame), entries(before), entries(after), roots(before), roots(after));
+    if lag_after == 0 {
+        println!("PROGRESS: no stale node trails a watermark");
+    } else if lag_after < lag_before {
+        let rate = (lag_before - lag_after) as f64 / seconds.max(1) as f64;
+        println!("PROGRESS: draining {rate:.2} versions/s net of new history; about {:.1} hours of logical pruning left at this rate",
+            lag_after as f64 / rate / 3600.0);
+    } else {
+        println!("NO PROGRESS: the oldest superseded nodes did not move closer to their watermarks; the pruner is \
+                  stopped, failing, or slower than new history");
+    }
+}
+
 #[derive(Clone)]
 struct Args {
     command: String,
     path: PathBuf,
+    limit: usize,
+    watch: Option<u64>,
+    no_blobs: bool,
     apply: bool,
     steps: usize,
     deletes: usize,
@@ -1096,11 +1398,14 @@ struct Args {
 }
 
 fn parse(args: Vec<OsString>) -> Result<Args> {
-    ensure!(args.len() >= 2, "usage: quil-archive-reclaim <inspect|legacy|prune-global|drain-l0|compact-pruned|full> STORE [--apply] [--steps N] [--max-deletes N] [--max-input-mib N] [--source-sst NAME.sst] [--blobs-only] [--stage-input-mib N] [--max-cycles N]");
+    ensure!(args.len() >= 2, "usage: quil-archive-reclaim <inspect|status|legacy|prune-global|drain-l0|compact-pruned|full> STORE [--limit N] [--watch SECONDS] [--no-blobs] [--apply] [--steps N] [--max-deletes N] [--max-input-mib N] [--source-sst NAME.sst] [--blobs-only] [--stage-input-mib N] [--max-cycles N]");
     let full = args[0] == "full";
     let mut parsed = Args {
         command: args[0].to_str().context("invalid command")?.into(),
         path: args[1].clone().into(),
+        limit: 1_000_000,
+        watch: None,
+        no_blobs: false,
         apply: false,
         steps: if full { 500 } else { 1 },
         deletes: if full { 100_000 } else { 10_000 },
@@ -1119,7 +1424,8 @@ fn parse(args: Vec<OsString>) -> Result<Args> {
             "drain-l0",
             "compact-global",
             "compact-pruned",
-            "full"
+            "full",
+            "status"
         ]
         .contains(&parsed.command.as_str()),
         "unknown command"
@@ -1134,10 +1440,16 @@ fn parse(args: Vec<OsString>) -> Result<Args> {
             parsed.blobs_only = true;
             continue;
         }
+        if flag == "--no-blobs" {
+            parsed.no_blobs = true;
+            continue;
+        }
         let value = args.next().context("option needs a value")?;
         let value = value.to_str().context("invalid option value")?;
         match flag.to_str() {
             Some("--steps") => parsed.steps = value.parse()?,
+            Some("--limit") => parsed.limit = value.parse()?,
+            Some("--watch") => parsed.watch = Some(value.parse()?),
             Some("--max-deletes") => parsed.deletes = value.parse()?,
             Some("--stage-input-mib") => {
                 ensure!(full, "--stage-input-mib is only valid for full");
@@ -1169,8 +1481,17 @@ fn parse(args: Vec<OsString>) -> Result<Args> {
         "steps/input must be positive and max-deletes must be 1..100000"
     );
     ensure!(
-        parsed.command != "inspect" || !parsed.apply,
-        "inspect never accepts --apply"
+        !matches!(parsed.command.as_str(), "inspect" | "status") || !parsed.apply,
+        "inspect and status never accept --apply"
+    );
+    ensure!(
+        parsed.command == "status"
+            || (parsed.watch.is_none() && !parsed.no_blobs && parsed.limit == 1_000_000),
+        "--limit, --watch and --no-blobs are only valid for status"
+    );
+    ensure!(
+        parsed.limit > 0 && parsed.watch != Some(0),
+        "limit and watch must be positive"
     );
     ensure!(
         parsed.source_sst.is_none()
@@ -1309,13 +1630,28 @@ fn full_run(args: &Args, saved: &Guard) -> Result<FullSummary> {
 pub fn run(args: Vec<OsString>) -> Result<()> {
     if args.as_slice() == [OsString::from("--version")] {
         println!(
-            "quil-archive-reclaim v9 ({}/{})",
+            "quil-archive-reclaim v10 ({}/{})",
             std::env::consts::OS,
             std::env::consts::ARCH
         );
         return Ok(());
     }
     let args = parse(args)?;
+    if args.command == "status" {
+        // Read-only and without the cutover guard: this must also describe a
+        // store the node is writing, or one whose pruning never started.
+        let sample = || status(open(&args.path, false, false)?, args.limit, !args.no_blobs);
+        let first = sample()?;
+        first.print(args.limit);
+        if let Some(seconds) = args.watch {
+            println!("sampling again in {seconds} s");
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            let second = sample()?;
+            second.print(args.limit);
+            print_progress(&first, &second, seconds);
+        }
+        return Ok(());
+    }
     let preview = open(&args.path, false, false)?;
     let saved = guard(|k| Ok(preview.get(k)?))?;
     let files = preview.live_files()?;
