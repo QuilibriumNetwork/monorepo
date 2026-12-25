@@ -178,6 +178,95 @@ async fn a_seat_prewarm_ends_when_the_session_starts_or_the_seat_goes() {
     );
 }
 
+/// The numbers of the frames asked of [`archive`]'s source, in order.
+fn asked(rig: &mut Rig) -> Arc<std::sync::Mutex<Vec<u64>>> {
+    let inner = rig.engine.delivery_frame_source.clone().unwrap();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let numbers = asked.clone();
+    let source: DeliveryFrameSource = Arc::new(move |filter: Vec<u8>, number: u64| {
+        numbers.lock().unwrap().push(number);
+        inner(filter, number)
+    });
+    rig.engine.delivery_frame_source = Some(source);
+    asked
+}
+
+/// Store the shard's genesis frame, as a worker that saw the shard begin.
+fn hold_genesis(rig: &Rig) {
+    let genesis = AppShardFrame {
+        header: Some(FrameHeader {
+            address: rig.engine.filter.clone(),
+            output: vec![0x10; 32],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    rig.engine.commit_shard_clock_head(&genesis, 0).unwrap();
+}
+
+/// A joiner that holds nothing of the shard, or only a split child's genesis
+/// without its state, installs a checkpoint and replays from there. Its
+/// prewarm fetched from frame 1 meanwhile, spending its bound on frames never
+/// replayed. It fetches nothing before the install, then starts right past
+/// the checkpoint, at once.
+#[tokio::test]
+async fn a_seat_prewarm_before_a_checkpoint_install_starts_past_the_checkpoint() {
+    for genesis in [false, true] {
+        let mut rig = rig(half(false), Proofs::Refuting);
+        archive(&mut rig, Vec::new());
+        let asked = asked(&mut rig);
+        rig.engine.last_materialized_frame = 0;
+        if genesis {
+            hold_genesis(&rig);
+        }
+        let queue = AdmissionQueue::new(256, 64 << 20, false);
+        let now = std::time::Instant::now();
+        seat(&mut rig, 2, sealed(true));
+        rig.engine.step_seat_prewarm(false, &queue, now);
+        assert!(rig.engine.seat_prewarm.running());
+        rig.engine.seat_prewarm.settle().await;
+        assert_eq!(
+            asked.lock().unwrap().first(),
+            None,
+            "TAG-BEFORE-CHECKPOINT: a worker awaiting its checkpoint (holds a genesis: {genesis}) \
+             fetched frames its replay never reaches"
+        );
+        // The recovery installed the checkpoint.
+        rig.engine.last_materialized_frame = CURSOR;
+        rig.engine.step_seat_prewarm(false, &queue, now);
+        rig.engine.seat_prewarm.settle().await;
+        assert_eq!(
+            asked.lock().unwrap().first(),
+            Some(&(CURSOR + 1)),
+            "TAG-PAST-CHECKPOINT: the first fetch does not start past the installed checkpoint"
+        );
+    }
+}
+
+/// A worker at cursor 0 that holds the shard's genesis and its state replays
+/// from frame 1: its prewarm starts there and waits for no install.
+#[tokio::test]
+async fn a_seat_prewarm_of_a_worker_replaying_from_genesis_starts_at_frame_one() {
+    let mut rig = rig(half(false), Proofs::Refuting);
+    archive(&mut rig, Vec::new());
+    let asked = asked(&mut rig);
+    rig.engine.last_materialized_frame = 0;
+    hold_genesis(&rig);
+    rig.engine
+        .data_ready
+        .store(true, std::sync::atomic::Ordering::Release);
+    let queue = AdmissionQueue::new(256, 64 << 20, false);
+    seat(&mut rig, 2, sealed(true));
+    rig.engine
+        .step_seat_prewarm(false, &queue, std::time::Instant::now());
+    rig.engine.seat_prewarm.settle().await;
+    assert_eq!(
+        asked.lock().unwrap().first(),
+        Some(&1),
+        "TAG-GENESIS-HELD: a worker that replays from genesis waits for a checkpoint it never installs"
+    );
+}
+
 /// This worker's archive recovery waits for the proofs of the frame after
 /// the cursor, as `replay_archive_frame_with` logs it (`logged`), or a wait
 /// on a frame consensus just finalized (not logged).

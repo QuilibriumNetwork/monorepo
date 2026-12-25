@@ -13,7 +13,10 @@
 //! this worker fetches the predecessor's frames past its cursor from an
 //! archive and queues their confidential submissions on the admission queue's
 //! seat lane, verified as the replay executes them (at each frame's GLOBAL
-//! anchor), so the replay finds their verdicts cached.
+//! anchor), so the replay finds their verdicts cached. A joiner whose recovery
+//! first installs a checkpoint fetches nothing until then: the frames before it
+//! are never replayed, and would spend the prewarm's bound
+//! (`awaits_checkpoint`).
 //!
 //! A seated member catching up mid-session waits the same way: its archive
 //! recovery replays one frame at a time, each queueing only its own proofs
@@ -404,7 +407,24 @@ impl AppConsensusEngine {
                  seat showed"
             );
         }
+        if self.awaits_checkpoint() {
+            return;
+        }
         self.ask_seat_frames(now);
+    }
+
+    /// Whether this worker's archive recovery installs a checkpoint before it
+    /// replays anything (`recover_shard_from_latest`): it has materialized no
+    /// frame, and its store holds none of the shard's or only a genesis whose
+    /// state it lacks ([`Self::holds_no_shard_state`]). The frames up to that
+    /// checkpoint are never replayed; the install moves the cursor to it.
+    fn awaits_checkpoint(&self) -> bool {
+        self.last_materialized_frame == 0
+            && (matches!(
+                self.clock_store
+                    .get_latest_shard_clock_frame_number(&self.filter),
+                Ok(None)
+            ) || self.holds_no_shard_state())
     }
 
     /// After the follower materializer ran: begin a catch-up prewarm of the
@@ -489,10 +509,12 @@ impl AppConsensusEngine {
                 filter = %hex::encode(&self.filter),
                 generation = ?generation,
                 cursor,
+                awaits_checkpoint = self.awaits_checkpoint(),
                 scope = "this worker",
                 "seat prewarm started: the closing session's successor counts this worker; it verifies the \
                  confidential proofs of the predecessor's frames past its cursor before its replay of them \
-                 asks, behind this node's own frames and warm-ups"
+                 asks, behind this node's own frames and warm-ups; awaits_checkpoint: it fetches nothing \
+                 until its archive recovery installs the shard's checkpoint"
             ),
             Cause::CatchUp => info!(
                 core_id = self.core_id,
