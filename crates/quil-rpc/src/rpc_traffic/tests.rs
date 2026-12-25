@@ -147,3 +147,25 @@ async fn a_submission_counts_the_bytes_this_node_sends() {
     // Each message carries a 5-byte prefix; the answer is an empty one.
     assert_eq!(sent, Some((1, message + 5, 5)), "the submission's bytes");
 }
+
+/// The table a burst of callers grew is given back at the next read.
+#[test]
+fn a_burst_of_callers_leaves_no_table_behind() {
+    let traffic = Traffic::new();
+    let running = traffic.begin(FRAME, caller(0));
+    for by in 1..MAX_CALLERS {
+        call(&traffic, FRAME, by, 1);
+    }
+    let capacity = |traffic: &Traffic| {
+        let methods = traffic.methods.iter();
+        methods
+            .map(|callers| callers.lock().each.capacity())
+            .sum::<usize>()
+    };
+    assert!(capacity(&traffic) >= MAX_CALLERS);
+    traffic.take();
+    let kept = capacity(&traffic);
+    assert!(kept < 16, "room for {kept} callers kept for one");
+    running.response_bytes.fetch_add(5, Ordering::Relaxed);
+    assert_eq!(traffic.take()[0].response_bytes, 5, "the running call");
+}
