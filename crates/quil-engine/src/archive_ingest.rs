@@ -35,7 +35,7 @@ use quil_types::crypto::{BlsConstructor, FrameProver, InclusionProver};
 use quil_types::proto::global::AppShardFrame;
 
 use crate::app_engine::{compute_requests_root, materialize_app_shard_requests};
-use crate::frame_validator::BlsAppFrameValidator;
+use crate::frame_validator::{has_certificate, BlsAppFrameValidator};
 use crate::leader_provider::ShardBodyNeed;
 use crate::missing_frames::{self, Outcome};
 
@@ -6321,14 +6321,6 @@ pub fn requests_root_is_empty(root: &[u8]) -> bool {
 /// the ingest holds without one.
 const MAX_LINKED_RUN: usize = MAX_HELD_FRAMES_PER_SHARD;
 
-fn has_certificate(frame: &AppShardFrame) -> bool {
-    frame
-        .header
-        .as_ref()
-        .and_then(|header| header.public_key_signature_bls48581.as_ref())
-        .is_some_and(|signature| !signature.signature.is_empty())
-}
-
 /// Check the header of a frame without a certificate whose body a gap fetch
 /// drops. A missing anchor is this node's lack, not the endpoint's
 /// ([`gap_fetch_asks_next_source`]).
@@ -6456,10 +6448,7 @@ where
             dropped = None;
             continue;
         }
-        let child = AppShardFrame {
-            header: child.header,
-            ..Default::default()
-        };
+        let child = crate::frame_validator::without_body(child);
         // Its output binds its parent, so it is checked before the rest of its
         // header goes too.
         dropped = if has_certificate(&child) {

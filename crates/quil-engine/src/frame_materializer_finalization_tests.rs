@@ -963,6 +963,20 @@ fn a_finalized_frame_is_not_refused_for_what_it_reads() {
     assert_eq!(read_cursor(fixture.store.as_ref()).unwrap(), 1);
 }
 
+/// A final frame publishes under the write caps members executed it under
+/// as a parent, whatever one frame's budget is.
+#[test]
+fn a_finalized_frame_publishes_under_its_voters_write_caps() {
+    let limits = crate::frame_materializer::GlobalParentLimits::default();
+    let voted = limits.ancestry_branch().execution.state.overlay;
+    let published = limits.finalized_branch().execution.state.overlay;
+    assert_eq!(published.max_delta_bytes, voted.max_delta_bytes);
+    assert_eq!(published.max_delta_entries, voted.max_delta_entries);
+    assert_eq!(published.max_record_bytes, voted.max_record_bytes);
+    assert_eq!(published.max_read_bytes, u64::MAX);
+    assert_eq!(published.max_read_operations, u64::MAX);
+}
+
 // Publication locks are held briefly by readers and writers on a busy
 // archive. Giving up on the first conflict threw away the executed frame
 // three times per frame on one archive, then ran it in place.

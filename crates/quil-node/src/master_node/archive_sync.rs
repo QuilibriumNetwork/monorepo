@@ -9579,9 +9579,7 @@ fn canonical_atomic_attempts(
     frame: &quil_types::proto::global::GlobalFrame,
     attempts: u32,
 ) -> Option<quil_engine::frame_materializer::CanonicalAttempt> {
-    let limits = quil_engine::frame_materializer::GlobalParentLimits::default()
-        .branch
-        .for_finalized_frame();
+    let limits = quil_engine::frame_materializer::GlobalParentLimits::default().finalized_branch();
     let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
     let attempts = if m.attempts_atomically_first(number) {
         attempts.max(quil_engine::global_catch_up::AT_HEAD_ATOMIC_ATTEMPTS)

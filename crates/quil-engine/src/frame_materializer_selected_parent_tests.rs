@@ -17,6 +17,8 @@ mod finalization_tests;
 mod lease_verify_tests;
 #[path = "frame_materializer_pipeline_tests.rs"]
 mod pipeline_tests;
+#[path = "frame_materializer_size_tests.rs"]
+mod size_tests;
 #[path = "frame_materializer_trial_stop_tests.rs"]
 mod trial_stop_tests;
 
@@ -2245,14 +2247,13 @@ fn selected_parent_bounds_ancestry_and_releases_admission_on_unwind() {
         .executor
         .prepare(rig.context(&second), 2, &rig.blocks, &rig.verifier, false)
         .is_ok());
-    for policy in 0..3 {
+    for policy in 0..2 {
         let mut bounded = GlobalParentLimits {
             branch: limits(),
             ..GlobalParentLimits::default()
         };
         match policy {
             0 => bounded.max_ancestors = 1,
-            1 => bounded.max_ancestry_bytes = 1,
             _ => bounded.branch.max_frame_bytes = 1,
         }
         let executor = GlobalParentExecutor::new(

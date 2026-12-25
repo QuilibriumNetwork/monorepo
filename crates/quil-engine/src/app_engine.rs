@@ -7529,9 +7529,11 @@ impl AppConsensusEngine {
         if descendants.is_empty() {
             return self.replay_committed_frame(frame).await;
         }
-        // Authenticate the terminal certificate and every intermediate body
-        // and selector before replaying anything. Simplex finalizes ancestors,
-        // which may span several headers without certificates of their own.
+        // Authenticate the terminal certificate, every selector down from it
+        // and this frame's body before replaying anything. Simplex finalizes
+        // ancestors, which may span several headers without certificates of
+        // their own. The frames between come without their bodies, which this
+        // replay does not apply: each is checked when it is replayed itself.
         let terminal = descendants.last().ok_or_else(|| {
             QuilError::InvalidSignature("archive replay frame has no certified descendant".into())
         })?;
@@ -7571,7 +7573,7 @@ impl AppConsensusEngine {
             |_| Ok(terminal_valid),
             |linked| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 Ok(validator.validate_linked_without_storage(linked)?
-                    && self.body_matches_requests_root(linked))
+                    && (!std::ptr::eq(linked, &frame) || self.body_matches_requests_root(linked)))
             })) {
                 Ok(result) => result,
                 Err(_) => Err(QuilError::Internal(
@@ -33295,6 +33297,163 @@ mod tests {
         assert_eq!(materialized.skipped, 0);
     }
 
+    /// An engine of `filter` with one member, which reads GLOBAL frames from
+    /// `anchors`.
+    fn engine_with_anchors(
+        filter: Vec<u8>,
+        member: Vec<u8>,
+        anchors: Arc<quil_store::testing::InMemoryClockStore>,
+        execution: Option<Arc<quil_execution::ExecutionEngineManager>>,
+    ) -> AppConsensusEngine {
+        use quil_types::consensus::{ProverInfo, ProverStatus};
+        let (events, _) = mpsc::unbounded_channel();
+        let private = [7; 57];
+        let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+        let deps = AppEngineDeps {
+            delivery_frame_source: None,
+            clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+            global_anchor_store: Some(anchors),
+            global_hypergraph: None,
+            prover_registry: Arc::new(crate::test_support::TestProverRegistry::with_prover(
+                ProverInfo {
+                    public_key: member,
+                    address: vec![7; 32],
+                    status: ProverStatus::Active,
+                    kick_frame_number: 0,
+                    allocations: vec![],
+                    available_storage: 0,
+                    seniority: 0,
+                    delegate_address: vec![],
+                },
+            )),
+            frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+            message_collector: Arc::new(MessageCollector::new()),
+            fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
+            local_prover_address: vec![1; 32],
+            local_bls_pubkey: vec![],
+            bls_signer: Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap()),
+            reward_greedy: false,
+            min_active_provers_for_propose: 1,
+            coverage_publish: None,
+            hypergraph: None,
+            storage_source_hypergraph: None,
+            topology: None,
+            execution_engine: execution,
+            inclusion_prover: None,
+            kv_db: None,
+            db_config: Default::default(),
+            unified_cutover_hook: None,
+        };
+        AppConsensusEngine::new(1, filter, deps, events).0
+    }
+
+    /// A replayed frame's descendants below the certified one come without
+    /// their bodies, which it does not apply; its own body must be the one its
+    /// header commits to, and so must the certified frame's.
+    #[tokio::test]
+    async fn a_replay_checks_its_own_body_and_takes_descendants_without_theirs() {
+        use quil_types::crypto::Signer as _;
+        use quil_types::proto::global::{
+            AppShardFrame, FrameHeader, GlobalFrame, GlobalFrameHeader,
+        };
+        quil_crypto::init();
+        let first = quil_types::consensus::epoch_length_frames() * 11 + 3;
+        let anchors = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        for at in 0..3 {
+            anchors.seed_frame(GlobalFrame {
+                header: Some(GlobalFrameHeader {
+                    frame_number: first + at,
+                    output: vec![9 + at as u8; 516],
+                    ..Default::default()
+                }),
+                requests: vec![],
+            });
+        }
+        let rocks = quil_store::RocksDb::open_in_memory().unwrap();
+        let prover = Arc::new(quil_types::crypto::NoopInclusionProver);
+        let crypto = quil_execution::testing::NoopExecutionCrypto::new();
+        let manager = Arc::new(quil_execution::ExecutionEngineManager::new(
+            prover.clone(),
+            crypto.key_manager,
+            Arc::new(quil_hypergraph::HypergraphCrdt::new(
+                Arc::new(quil_store::RocksHypergraphStore::new(rocks.inner())),
+                prover,
+            )),
+            crypto.circuit_compiler,
+            Arc::new(quil_store::RocksClockStore::new(rocks.inner())),
+            Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
+            false,
+        ));
+        let signer = quil_crypto::FalconSigner::generate();
+        let filter = vec![8; 32];
+        let mut engine = engine_with_anchors(
+            filter.clone(),
+            signer.public_key().to_vec(),
+            anchors,
+            Some(manager),
+        );
+        // The frame of 95, 96 and the certified 97 that commits to another
+        // body than the empty one it is handed over with, if any.
+        for (other, refused) in [
+            (None, false),
+            (Some(96), false),
+            (Some(95), true),
+            (Some(97), true),
+        ] {
+            let mut frames: Vec<AppShardFrame> = Vec::new();
+            for number in 95..98u64 {
+                let parent = frames.last().map_or(vec![], |parent| {
+                    let output = &parent.header.as_ref().unwrap().output;
+                    quil_crypto::poseidon::hash_bytes_to_32(output)
+                        .unwrap()
+                        .to_vec()
+                });
+                let mut frame = AppShardFrame {
+                    header: Some(FrameHeader {
+                        address: filter.clone(),
+                        frame_number: number,
+                        rank: number,
+                        global_frame_number: first + number - 95,
+                        timestamp: number as i64,
+                        state_roots: vec![vec![0; 32]; 4],
+                        requests_root: match other == Some(number) {
+                            true => vec![9; 32],
+                            false => engine
+                                .recompute_requests_root_offloaded(vec![], number)
+                                .await
+                                .unwrap(),
+                        },
+                        prover: vec![7; 32],
+                        parent_selector: parent,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                crate::frame_validator::history_tests::certify(
+                    &mut frame,
+                    &signer,
+                    &[(number - 95 + 9) as u8; 516],
+                );
+                if number < 97 {
+                    frame.header.as_mut().unwrap().public_key_signature_bls48581 = None;
+                }
+                frames.push(frame);
+            }
+            let frame = frames.remove(0);
+            let error = engine
+                .replay_archive_frame(frame, frames)
+                .await
+                .unwrap_err()
+                .to_string();
+            // Past the checks this engine lacks frames 1-94.
+            assert_eq!(
+                !error.contains("would skip a materialization gap"),
+                refused,
+                "REPLAY-BODY: frame {other:?} commits to another body: {error}"
+            );
+        }
+    }
+
     /// A frame final only through its certified child is checked against its
     /// own GLOBAL anchor, which may lie in a hole of this node's GLOBAL
     /// chain. The replay fetches it from the node's own master before
@@ -33303,7 +33462,6 @@ mod tests {
     /// the anchor and the master's reason.
     #[tokio::test]
     async fn an_uncertified_replay_fetches_its_missing_global_anchor_before_validating() {
-        use quil_types::consensus::{ProverInfo, ProverStatus};
         use quil_types::crypto::Signer as _;
         use quil_types::proto::global::{
             AppShardFrame, FrameHeader, GlobalFrame, GlobalFrameHeader,
@@ -33342,45 +33500,12 @@ mod tests {
         };
         let signer = quil_crypto::FalconSigner::generate();
         let filter = vec![8; 32];
-        let (events, _received) = mpsc::unbounded_channel();
-        let private = [7; 57];
-        let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
-        let deps = AppEngineDeps {
-            delivery_frame_source: None,
-            clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
-            global_anchor_store: Some(anchors.clone()),
-            global_hypergraph: None,
-            prover_registry: Arc::new(crate::test_support::TestProverRegistry::with_prover(
-                ProverInfo {
-                    public_key: signer.public_key().to_vec(),
-                    address: vec![7; 32],
-                    status: ProverStatus::Active,
-                    kick_frame_number: 0,
-                    allocations: vec![],
-                    available_storage: 0,
-                    seniority: 0,
-                    delegate_address: vec![],
-                },
-            )),
-            frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
-            message_collector: Arc::new(MessageCollector::new()),
-            fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
-            local_prover_address: vec![1; 32],
-            local_bls_pubkey: vec![],
-            bls_signer: Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap()),
-            reward_greedy: false,
-            min_active_provers_for_propose: 1,
-            coverage_publish: None,
-            hypergraph: None,
-            storage_source_hypergraph: None,
-            topology: None,
-            execution_engine: None,
-            inclusion_prover: None,
-            kv_db: None,
-            db_config: Default::default(),
-            unified_cutover_hook: None,
-        };
-        let (engine, _handle) = AppConsensusEngine::new(1, filter.clone(), deps, events);
+        let engine = engine_with_anchors(
+            filter.clone(),
+            signer.public_key().to_vec(),
+            anchors.clone(),
+            None,
+        );
         let mut engine = engine.with_global_anchor_source(Some(source));
         let shard_frame = |number: u64, global_frame_number, parent_selector| AppShardFrame {
             header: Some(FrameHeader {

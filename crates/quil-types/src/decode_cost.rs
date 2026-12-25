@@ -77,8 +77,10 @@ enum Value {
     Varint(u64),
     Fixed32,
     Fixed64,
-    /// `bytes` or `string`: its contents on the heap.
+    /// `bytes`: its contents on the heap.
     Bytes,
+    /// `string`: as `bytes`.
+    Text,
     /// A message, boxed by the decoder when it can contain its parent.
     Message {
         plan: usize,
@@ -167,6 +169,75 @@ impl DecodeCost {
         Ok(tally.peak())
     }
 
+    /// The least bytes a plain binary form of the encoded message takes that
+    /// writes every `bytes` field as it is, text in the bytes it was read
+    /// from, each element of a repeated field with a length or a tag, and
+    /// that has no length for what occurs once. Counted without allocating or
+    /// decoding.
+    ///
+    /// A `string` read from bytes that are not UTF-8 holds the three-byte
+    /// replacement character for as little as one of them, and is counted so.
+    /// An unknown field, which no such form writes, counts in full.
+    pub fn content_bytes(&self, data: &[u8]) -> Result<u64, CostRefusal> {
+        self.content(0, data, 0).map_err(Walk::refusal)
+    }
+
+    fn content(&self, at: usize, data: &[u8], depth: u32) -> Result<u64, Walk> {
+        if depth > MAX_DEPTH {
+            return Err(Walk::Malformed);
+        }
+        let plan = &self.messages[at];
+        let mut total = 0u64;
+        let mut reader = Reader(data);
+        while !reader.is_empty() {
+            let before = reader.0.len();
+            let key = u32::try_from(reader.varint()?).map_err(|_| Walk::Malformed)?;
+            let (number, wire) = (key >> 3, u64::from(key & 7));
+            if number == 0 {
+                return Err(Walk::Malformed);
+            }
+            let Ok(i) = plan.fields.binary_search_by_key(&number, |f| f.number) else {
+                reader.skip(wire)?;
+                total = total.saturating_add((before - reader.0.len()) as u64);
+                continue;
+            };
+            let field = plan.fields[i];
+            let repeated = matches!(field.count, Count::Repeated(_));
+            let scalar = u64::from(repeated);
+            let element = 2 * scalar;
+            let counted = match (field.value, wire) {
+                (Value::Varint(_), 0) => {
+                    reader.varint()?;
+                    scalar
+                }
+                (Value::Fixed64, 1) => {
+                    reader.take(8)?;
+                    scalar
+                }
+                (Value::Fixed32, 5) => {
+                    reader.take(4)?;
+                    scalar
+                }
+                // Packed: each varint ends in its one byte below 0x80.
+                (Value::Varint(_), 2) if repeated => {
+                    let packed = reader.len_delimited()?;
+                    packed.iter().filter(|byte| **byte < 0x80).count() as u64
+                }
+                (Value::Fixed32, 2) if repeated => reader.len_delimited()?.len() as u64 / 4,
+                (Value::Fixed64, 2) if repeated => reader.len_delimited()?.len() as u64 / 8,
+                (Value::Bytes, 2) => element + reader.len_delimited()?.len() as u64,
+                (Value::Text, 2) => element + text_source_bytes(reader.len_delimited()?),
+                (Value::Message { plan: nested, .. } | Value::Entry { plan: nested }, 2) => {
+                    let body = reader.len_delimited()?;
+                    element.saturating_add(self.content(nested, body, depth + 1)?)
+                }
+                _ => return Err(Walk::Malformed),
+            };
+            total = total.saturating_add(counted);
+        }
+        Ok(total)
+    }
+
     fn walk(&self, at: usize, data: &[u8], depth: u32, tally: &mut Tally) -> Result<(), Walk> {
         if depth > MAX_DEPTH {
             return Err(Walk::Malformed);
@@ -223,7 +294,7 @@ impl DecodeCost {
                     }
                     (packed.len() / width) as u64
                 }
-                (Value::Bytes, 2) => {
+                (Value::Bytes | Value::Text, 2) => {
                     let len = reader.len_delimited()?.len() as u64;
                     if len > 0 {
                         // A `Vec<u8>` holds at least eight bytes; the
@@ -265,7 +336,7 @@ impl DecodeCost {
                     Value::Varint(size) => size,
                     Value::Fixed32 => 4,
                     Value::Fixed64 => 8,
-                    Value::Bytes => 24,
+                    Value::Bytes | Value::Text => 24,
                     Value::Message { plan: nested, .. } => self.messages[nested].size,
                     // A hash map's bucket, a control byte, and as many
                     // buckets again for its spare capacity.
@@ -283,6 +354,16 @@ impl DecodeCost {
         }
         Ok(())
     }
+}
+
+/// The least bytes `text` was read from, where each replacement character
+/// may stand for a single one.
+fn text_source_bytes(text: &[u8]) -> u64 {
+    let replaced = text
+        .windows(3)
+        .filter(|window| *window == "\u{fffd}".as_bytes())
+        .count();
+    (text.len() - 2 * replaced) as u64
 }
 
 /// How the walk ended short of a total.
@@ -384,7 +465,8 @@ fn plan(message: &MessageDescriptor, index: &HashMap<String, usize>) -> Plan {
             Kind::Int64 | Kind::Uint64 | Kind::Sint64 => Value::Varint(8),
             Kind::Fixed32 | Kind::Sfixed32 | Kind::Float => Value::Fixed32,
             Kind::Fixed64 | Kind::Sfixed64 | Kind::Double => Value::Fixed64,
-            Kind::String | Kind::Bytes => Value::Bytes,
+            Kind::Bytes => Value::Bytes,
+            Kind::String => Value::Text,
             Kind::Message(nested) => {
                 let plan = index[nested.full_name()];
                 if field.is_map() {
@@ -757,5 +839,59 @@ mod tests {
         let counted = cost.bytes(&twice, u64::MAX).unwrap();
         assert!(counted >= (128 + 64) * 24, "MERGED: counted {counted}");
         assert_eq!(counted, 3 * (64 + 4) * 24);
+    }
+
+    /// Each form of a field counts what the plain form writes of it at least.
+    #[test]
+    fn content_leaves_out_framing_and_what_text_gained() {
+        let cost = DecodeCost::of("quilibrium.node.global.pb.GlobalFrame").unwrap();
+        let of = |request| {
+            let frame = global::GlobalFrame {
+                requests: vec![global::MessageBundle {
+                    requests: vec![global::MessageRequest {
+                        request: Some(request),
+                        timestamp: 9,
+                    }],
+                    timestamp: 9,
+                }],
+                ..Default::default()
+            };
+            cost.content_bytes(&frame.encode_to_vec()).unwrap()
+        };
+        use global::message_request::Request;
+        // A bundle and a request, two bytes each.
+        assert_eq!(
+            of(Request::CommitteeHandoff(vec![1; 300])),
+            4 + 300,
+            "CONTENT-BUNDLE"
+        );
+        let leave = |filters| {
+            of(Request::Leave(global::ProverLeave {
+                filters,
+                ..Default::default()
+            }))
+        };
+        assert_eq!(leave(vec![Vec::new(); 1000]), 4 + 2000, "CONTENT-ELEMENT");
+        assert_eq!(leave(vec![vec![1; 7]; 10]), 4 + 90);
+        let named = |name: String| {
+            of(Request::TokenDeploy(token::TokenDeploy {
+                config: Some(token::TokenConfiguration {
+                    name,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        };
+        let invalid = String::from_utf8_lossy(&[0xff; 100]).into_owned();
+        assert_eq!(invalid.len(), 300);
+        assert_eq!(named(invalid), 4 + 100, "CONTENT-TEXT");
+        assert_eq!(named("plain".into()), 4 + 5);
+        // Field 100, unknown: its two-byte key, its length and its bytes.
+        let unknown = [0xa2, 0x06, 3, 1, 2, 3];
+        assert_eq!(cost.content_bytes(&unknown), Ok(6), "CONTENT-UNKNOWN");
+        assert_eq!(
+            cost.content_bytes(&unknown[..5]),
+            Err(CostRefusal::Malformed)
+        );
     }
 }

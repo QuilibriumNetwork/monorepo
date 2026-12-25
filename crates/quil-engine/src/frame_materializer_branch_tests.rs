@@ -1215,7 +1215,7 @@ fn frame_input_limits_reject_before_execution_and_accept_the_exact_boundary() {
         .current_forest_phase_root(&[0xff; 32], 0)
         .unwrap();
     let input = frame(1, root);
-    let bytes = prost::Message::encoded_len(&input);
+    let bytes = crate::global_frame_size::GlobalFrameForm::Decoded(&input).bytes();
     let sequence = fixture.db.inner().latest_sequence_number();
     for budget in [
         MaterializerBranchLimits {

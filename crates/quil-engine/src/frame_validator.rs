@@ -104,13 +104,99 @@ pub fn app_frame_links_to_child(
             .is_ok_and(|identity| child.parent_selector == identity.as_slice())
 }
 
-/// Limits apply to the entire authentication chain, before any replay writes.
+/// Whether `frame` carries a certificate, checked or not.
+pub(crate) fn has_certificate(frame: &AppShardFrame) -> bool {
+    frame
+        .header
+        .as_ref()
+        .and_then(|header| header.public_key_signature_bls48581.as_ref())
+        .is_some_and(|signature| !signature.signature.is_empty())
+}
+
+/// `frame` without its body: what links the frame below it to the one above.
+/// Without a certificate its header's copy of the storage attestation goes
+/// too, which its output does not bind and no check of a linked frame reads.
+pub(crate) fn without_body(frame: AppShardFrame) -> AppShardFrame {
+    let certified = has_certificate(&frame);
+    let mut header = frame.header;
+    if let Some(header) = header.as_mut().filter(|_| !certified) {
+        header.storage_attestation = Vec::new();
+    }
+    AppShardFrame {
+        header,
+        ..Default::default()
+    }
+}
+
+/// What a run of linked frames keeps of `child`, one of them without a
+/// certificate: [`without_body`], its encoded bytes added to `held`. None
+/// past [`MAX_LINKED_HEADER_BYTES`], or without the four state roots a frame
+/// has, so that memory follows the encoded bytes: an empty root takes twelve
+/// times its encoding.
+pub(crate) fn hold_linked(child: AppShardFrame, held: &mut usize) -> Option<AppShardFrame> {
+    use prost::Message as _;
+    let child = without_body(child);
+    *held += child.encoded_len();
+    let roots = child.header.as_ref().map_or(0, |h| h.state_roots.len());
+    (roots == 4 && *held <= MAX_LINKED_HEADER_BYTES).then_some(child)
+}
+
+/// Certified descendants a replayed frame is authenticated through at most.
+/// Of those below the certified one a replay holds the headers only
+/// ([`without_body`]), at most [`MAX_LINKED_HEADER_BYTES`] of them.
 pub(crate) const MAX_REPLAY_DESCENDANTS: usize = 32;
+/// The largest header without a certificate that members vote on, encoded:
+/// each checks the two relays and the accumulator report against its own,
+/// which their encoders bound. The rest are hashes, roots and numbers.
+const MAX_VOTED_HEADER_BYTES: usize = {
+    use quil_execution::token_intrinsic::{settlement_record, shard_accumulator, spend_relay};
+    let spends = spend_relay::RELAY_WINDOW_FRAMES as usize
+        * (8 + 2 + spend_relay::MAX_ENTRIES_PER_FRAME * (2 + spend_relay::MAX_ENTRY_BYTES));
+    let settlements = settlement_record::MAX_RELAY_ENTRIES * settlement_record::RELAY_ENTRY_BYTES;
+    settlements + spends + shard_accumulator::MAX_REPORT_BYTES + 4096
+};
+/// Encoded bytes of headers without a certificate held above one frame at
+/// most: a full run of the largest that members vote on. A lower total would
+/// refuse a chain that nothing can replace, and the shard's replay would stop
+/// there.
+pub(crate) const MAX_LINKED_HEADER_BYTES: usize = MAX_REPLAY_DESCENDANTS * MAX_VOTED_HEADER_BYTES;
+/// The largest application frame members can vote on: its leader sends it by
+/// gossip, which carries no more.
+pub(crate) const MAX_REPLAY_FRAME_BYTES: usize = quil_p2p::protocol::MAX_MESSAGE_SIZE;
+/// Bytes an archive's ingest reads ahead of a shard's frames at once
+/// (`archive_ingest`).
 pub(crate) const MAX_REPLAY_CHAIN_BYTES: usize = 16 * 1024 * 1024;
+
+/// Whether `frame` is one members can have voted on, by its size: at most
+/// [`MAX_REPLAY_FRAME_BYTES`] without the certificate it gained since, which
+/// takes no more than its decoder reads.
+pub(crate) fn fits_replay(frame: &AppShardFrame) -> bool {
+    use prost::encoding::encoded_len_varint;
+    /// A field of `len` bytes whose key takes one byte.
+    fn field(len: usize) -> usize {
+        1 + encoded_len_varint(len as u64) + len
+    }
+    let encoded = frame.encoded_len();
+    let certificate = frame.header.as_ref().and_then(|header| {
+        let signature = header.public_key_signature_bls48581.as_ref()?;
+        quil_cw_consensus::app_cert::unwrap_cert_from_header(&signature.signature)?;
+        Some((header.encoded_len(), field(signature.encoded_len())))
+    });
+    let voted = match certificate {
+        Some((_, bytes)) if bytes > field(quil_cw_consensus::handoff::MAX_RECORD_BYTES) => {
+            return false
+        }
+        Some((header, bytes)) => encoded - field(header) + field(header - bytes),
+        None => encoded,
+    };
+    voted <= MAX_REPLAY_FRAME_BYTES
+}
 
 /// Authenticate a missing frame through a bounded certified descendant chain.
 /// The terminal callback must verify its historical committee certificate;
-/// linked validation must bind every intermediate body and deterministic output.
+/// linked validation must bind the deterministic output of every frame below
+/// it, and the body of `frame`. Those between may come without theirs
+/// ([`without_body`]): each is checked when it is replayed itself.
 pub(crate) fn validate_archive_replay_chain(
     frame: &AppShardFrame,
     descendants: &[AppShardFrame],
@@ -119,12 +205,7 @@ pub(crate) fn validate_archive_replay_chain(
 ) -> Result<()> {
     if descendants.is_empty()
         || descendants.len() > MAX_REPLAY_DESCENDANTS
-        || descendants
-            .iter()
-            .fold(frame.encoded_len(), |bytes, child| {
-                bytes.saturating_add(child.encoded_len())
-            })
-            > MAX_REPLAY_CHAIN_BYTES
+        || !std::iter::once(frame).chain(descendants).all(fits_replay)
     {
         return Err(QuilError::InvalidArgument(
             "invalid archive replay chain bounds".into(),
@@ -2342,7 +2423,7 @@ mod tests {
             .is_err());
         }
         let mut oversized = frames[0].clone();
-        oversized.header.as_mut().unwrap().output = vec![0; MAX_REPLAY_CHAIN_BYTES];
+        oversized.header.as_mut().unwrap().output = vec![0; MAX_REPLAY_FRAME_BYTES];
         assert!(validate_archive_replay_chain(
             &oversized,
             &frames[1..],
@@ -2350,6 +2431,64 @@ mod tests {
             |_| panic!("byte limit checked first")
         )
         .is_err());
+    }
+
+    /// `frame` with a body of `bytes`, and a certificate of `certificate`
+    /// bytes if any.
+    fn weighing(mut frame: AppShardFrame, bytes: usize, certificate: usize) -> AppShardFrame {
+        let header = frame.header.as_mut().unwrap();
+        header.settlements = vec![1; bytes];
+        header.public_key_signature_bls48581 =
+            (certificate > 0).then(|| quil_types::proto::keys::Bls48581AggregateSignature {
+                signature: quil_cw_consensus::app_cert::wrap_cert_for_header(&vec![2; certificate]),
+                ..Default::default()
+            });
+        frame
+    }
+
+    fn replays(frames: &[AppShardFrame]) -> bool {
+        validate_archive_replay_chain(&frames[0], &frames[1..], |_| Ok(true), |_| Ok(true)).is_ok()
+    }
+
+    /// The frames of a chain are bounded one by one: together they may weigh
+    /// more than any of them may.
+    #[test]
+    fn a_replay_chain_of_large_uncertified_frames_is_taken() {
+        let frames = replay_chain();
+        let chain = [
+            weighing(frames[0].clone(), 9 << 20, 0),
+            weighing(frames[1].clone(), 9 << 20, 0),
+            weighing(frames[2].clone(), 9 << 20, 1 << 20),
+        ];
+        assert!(replays(&chain), "REPLAY-CHAIN-TOTAL");
+    }
+
+    /// A frame at the size members can vote on replays with the certificate
+    /// it gained; one byte more of the frame, or a certificate its decoder
+    /// refuses, does not.
+    #[test]
+    fn a_replayed_frame_is_measured_as_it_was_voted_on() {
+        let frames = replay_chain();
+        let empty = weighing(frames[1].clone(), 9 << 20, 0).encoded_len() - (9 << 20);
+        let most = MAX_REPLAY_FRAME_BYTES - empty;
+        let at_most = weighing(frames[1].clone(), most, 0);
+        assert_eq!(at_most.encoded_len(), MAX_REPLAY_FRAME_BYTES);
+        for certificate in [0, 1, 700, 1_800_000] {
+            for (body, fits) in [(most, true), (most + 1, false)] {
+                let terminal = weighing(frames[1].clone(), body, certificate);
+                assert_eq!(
+                    replays(&[frames[0].clone(), terminal]),
+                    fits,
+                    "REPLAY-AS-VOTED: a body of {body} with a certificate of {certificate}"
+                );
+            }
+        }
+        let padded = quil_cw_consensus::handoff::MAX_RECORD_BYTES + 1;
+        let terminal = weighing(frames[1].clone(), 9, padded);
+        assert!(
+            !replays(&[frames[0].clone(), terminal]),
+            "REPLAY-CERTIFICATE: a certificate no decoder reads was held"
+        );
     }
 
     #[test]

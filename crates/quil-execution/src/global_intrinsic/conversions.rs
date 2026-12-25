@@ -512,43 +512,96 @@ pub fn prover_update_to_proto(u: &ProverUpdate) -> pb::ProverUpdate {
 // FrameHeader ↔ proto FrameHeader (Shard variant of MessageRequest)
 // =====================================================================
 
+/// What the canonical bytes of a shard frame header hold of its certificate.
+/// Fields of the proto certificate that are in no form are not written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardCertificateForm<'a> {
+    /// Nothing: no certificate, or an aggregate whose key cannot be written.
+    Empty,
+    /// A finalization certificate, verbatim. A simplex-finalized shard frame
+    /// carries it, behind its magic, in the proto `signature` field: it is
+    /// not a BLS aggregate and must not be wrapped as one.
+    Finalization(&'a [u8]),
+    /// An aggregate signature envelope.
+    Aggregate {
+        signature: &'a [u8],
+        public_key: Option<&'a [u8]>,
+        bitmask: &'a [u8],
+    },
+}
+
+impl<'a> ShardCertificateForm<'a> {
+    /// The form [`frame_header_from_proto`] writes.
+    pub fn of(certificate: Option<&'a keys_pb::Bls48581AggregateSignature>) -> Self {
+        let Some(certificate) = certificate else {
+            return Self::Empty;
+        };
+        if certificate.public_key.is_none()
+            && certificate
+                .signature
+                .starts_with(quil_cw_consensus::app_cert::CW_CERT_MAGIC)
+        {
+            return Self::Finalization(&certificate.signature);
+        }
+        let public_key = certificate
+            .public_key
+            .as_ref()
+            .map(|key| key.key_value.as_slice())
+            .filter(|key| !key.is_empty());
+        if public_key.is_some_and(|key| !Bls48581G2PublicKey::valid_len(key.len())) {
+            return Self::Empty;
+        }
+        Self::Aggregate {
+            signature: &certificate.signature,
+            public_key,
+            bitmask: &certificate.bitmask,
+        }
+    }
+
+    /// The length of [`Self::to_canonical_bytes`], without writing them.
+    pub fn canonical_len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Finalization(certificate) => certificate.len(),
+            // The type and three length-prefixed fields; a key is written
+            // behind its own type.
+            Self::Aggregate {
+                signature,
+                public_key,
+                bitmask,
+            } => {
+                4 * 4 + signature.len() + public_key.map_or(0, |key| 4 + key.len()) + bitmask.len()
+            }
+        }
+    }
+
+    fn to_canonical_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Finalization(certificate) => certificate.to_vec(),
+            Self::Aggregate {
+                signature,
+                public_key,
+                bitmask,
+            } => CanonicalAggregateSignature {
+                signature: signature.to_vec(),
+                public_key: public_key.map(|key| Bls48581G2PublicKey {
+                    key_value: key.to_vec(),
+                }),
+                bitmask: bitmask.to_vec(),
+            }
+            .to_canonical_bytes()
+            .unwrap_or_default(),
+        }
+    }
+}
+
 /// Convert a proto FrameHeader (`Request::Shard` variant) to its
 /// canonical-bytes counterpart. Used by the materializer when
 /// re-serializing a bundle that contains shard-coverage proofs.
 pub fn frame_header_from_proto(pb: &pb::FrameHeader) -> FrameHeader {
-    let agg_bytes: Vec<u8> = pb
-        .public_key_signature_bls48581
-        .as_ref()
-        .and_then(|sig_pb| {
-            // CW finalization cert: a simplex-finalized shard frame
-            // carries its magic-prefixed cert opaquely in the proto `signature`
-            // field (pk/bitmask empty). Pass it through verbatim — it is not a
-            // BLS aggregate and must NOT be re-wrapped as one.
-            if sig_pb.public_key.is_none()
-                && sig_pb
-                    .signature
-                    .starts_with(quil_cw_consensus::app_cert::CW_CERT_MAGIC)
-            {
-                return Some(sig_pb.signature.clone());
-            }
-            // Convert proto aggregate sig → canonical aggregate sig → bytes.
-            let pk = sig_pb.public_key.as_ref().and_then(|p| {
-                if p.key_value.is_empty() {
-                    None
-                } else {
-                    Some(Bls48581G2PublicKey {
-                        key_value: p.key_value.clone(),
-                    })
-                }
-            });
-            let canon = CanonicalAggregateSignature {
-                signature: sig_pb.signature.clone(),
-                public_key: pk,
-                bitmask: sig_pb.bitmask.clone(),
-            };
-            canon.to_canonical_bytes().ok()
-        })
-        .unwrap_or_default();
+    let agg_bytes =
+        ShardCertificateForm::of(pb.public_key_signature_bls48581.as_ref()).to_canonical_bytes();
 
     FrameHeader {
         address: pb.address.clone(),
@@ -635,6 +688,35 @@ pub fn frame_header_to_proto(h: &FrameHeader) -> pb::FrameHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shard_certificates_form_has_the_length_it_is_written_in() {
+        let magic = quil_cw_consensus::app_cert::CW_CERT_MAGIC;
+        let mut written = std::collections::BTreeSet::new();
+        for signature in [vec![], vec![1; 666], [magic, &[2; 90]].concat()] {
+            for key in [None, Some(0), Some(5), Some(897), Some(898), Some(1794)] {
+                for bitmask in [0, 32, 5_000] {
+                    let certificate = keys_pb::Bls48581AggregateSignature {
+                        signature: signature.clone(),
+                        public_key: key.map(|len| keys_pb::Bls48581g2PublicKey {
+                            key_value: vec![3; len],
+                        }),
+                        bitmask: vec![4; bitmask],
+                    };
+                    let form = ShardCertificateForm::of(Some(&certificate));
+                    let bytes = form.to_canonical_bytes();
+                    assert_eq!(bytes.len(), form.canonical_len(), "{key:?} {bitmask}");
+                    written.insert(match form {
+                        ShardCertificateForm::Empty => "empty",
+                        ShardCertificateForm::Finalization(_) => "finalization",
+                        ShardCertificateForm::Aggregate { .. } => "aggregate",
+                    });
+                }
+            }
+        }
+        assert_eq!(written.len(), 3);
+        assert_eq!(ShardCertificateForm::of(None), ShardCertificateForm::Empty);
+    }
 
     fn sample_pb_addr_sig() -> keys_pb::Bls48581AddressedSignature {
         keys_pb::Bls48581AddressedSignature {
