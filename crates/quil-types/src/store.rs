@@ -189,6 +189,13 @@ pub trait KvDb: Send + Sync {
         let _ = (start, end, min_file_bytes);
         Ok(true)
     }
+    /// Whether `key` may be stored, told without reading any of the store's
+    /// files, for a value too large to read by surprise: `false` only where
+    /// it is not. `true` where the store cannot tell.
+    fn may_hold_key(&self, key: &[u8]) -> Result<bool> {
+        let _ = key;
+        Ok(true)
+    }
     /// [`Self::compact_reclaiming`] of `[start, end)` that also moves the
     /// live values its keys read out of every blob file, not only the
     /// oldest: a blob file only those keys read then holds nothing live
