@@ -375,35 +375,43 @@ pub(crate) fn split_coverage_filter(filter: &[u8]) -> (&[u8], Vec<u32>) {
     (app, prefix)
 }
 
-/// Whether committed data is present in this worker's covered subtree. This
+/// Whether committed data is present in this worker's covered subtree, `None`
+/// while the store cannot tell: a read of it failed, or it lost a part. This
 /// is a presence check, not proof that the state matches a certified frame;
 /// the proposal/verifier pre-state checks enforce that separately. A subtree
 /// an interrupted download left partly installed holds leaves but not its
 /// state, and does not count until a download of it completes.
-pub(crate) fn has_committed_shard_data(crdt: &HypergraphCrdt, filter: &[u8]) -> bool {
+pub(crate) fn has_committed_shard_data(crdt: &HypergraphCrdt, filter: &[u8]) -> Option<bool> {
     if crdt.unified_tree() {
         let Some(bits) = crdt.canonical_bits_for_filter(filter) else {
-            return false;
+            return Some(false);
         };
-        if crdt.sync_incomplete(&filter[..32], &bits).unwrap_or(true) {
-            return false;
+        if crdt.sync_incomplete(&filter[..32], &bits).ok()? {
+            return Some(false);
         }
         // A sync can install a complete subtree without populating write-time
         // size buckets. Decode the wire bit length and packed path before
         // reading the committed forest.
-        return [
+        let mut known = true;
+        for (set, phase) in [
             ("vertex", "adds"),
             ("vertex", "removes"),
             ("hyperedge", "adds"),
             ("hyperedge", "removes"),
-        ]
-        .iter()
-        .any(|(set, phase)| crdt.unified_subtree_leaf_count(set, phase, &filter[..32], &bits) > 0);
+        ] {
+            match crdt.unified_subtree_leaf_count_checked(set, phase, &filter[..32], &bits) {
+                Some(0) => {}
+                Some(_) => return Some(true),
+                None => known = false,
+            }
+        }
+        return known.then_some(false);
     }
     let (app, sub_prefix) = split_coverage_filter(filter);
     let mut shard_key = quil_hypergraph::addressing::get_bloom_filter_indices(app, 256, 3).to_vec();
     shard_key.extend_from_slice(app);
-    !partition_shard_leaves(crdt, &shard_key, &sub_prefix).is_empty()
+    let leaves = partition_shard_leaves(crdt, &shard_key, &sub_prefix).ok()?;
+    Some(!leaves.is_empty())
 }
 
 /// The oldest storage epoch whose replicas a frame in `current_epoch` can
@@ -465,6 +473,10 @@ pub fn retire_unchallengeable_replicas(
     }
 }
 
+/// The duty [`crate::bounded_warn`] follows while a shard's data cannot be sized.
+const LEAF_PARTITION: &str =
+    "storage leaves of a shard (it registers none and earns no storage reward this epoch)";
+
 /// Worker confirm / epoch-boundary hook (PoRep wiring E). For each shard
 /// `filter` the prover is confirming, partition its committed subtree into
 /// storage leaves, SDR-encode each into the member's UNIQUE replica, register
@@ -519,7 +531,16 @@ pub fn compute_storage_confirm(
             continue;
         };
 
-        let prefixes = partition_shard_leaves(crdt, &shard_key_bytes, &sub_prefix);
+        // One shard this store cannot size must not cost the others their
+        // confirm: it registers no leaf, like an empty one, and is reported.
+        let partition = partition_shard_leaves(crdt, &shard_key_bytes, &sub_prefix);
+        crate::bounded_warn::note_shard_retry(
+            LEAF_PARTITION,
+            filter,
+            frame_number,
+            partition.as_ref().err(),
+        );
+        let prefixes = partition.unwrap_or_default();
         if prefixes.is_empty() {
             // Empty shard: nothing to attest, register an empty set so the
             // confirm still records (epoch, filter) coverage.
@@ -868,7 +889,7 @@ pub fn build_vote_openings(
         let mut shard_key = Vec::with_capacity(3 + app.len());
         shard_key.extend_from_slice(&l1);
         shard_key.extend_from_slice(app);
-        partition_shard_leaves(crdt, &shard_key, &sub_prefix)
+        partition_shard_leaves(crdt, &shard_key, &sub_prefix)?
     };
     if prefixes.is_empty() {
         return Ok(Vec::new());
@@ -914,13 +935,16 @@ pub fn decode_vote_openings(blob: &[u8]) -> Vec<quil_crypto::porep::StorageOpeni
 /// Partition a shard's subtree into storage-leaf prefixes using the live CRDT's
 /// committed size metadata as the oracle. `shard_key` is the 35-byte
 /// `L1 ++ L2`. The returned prefixes are the leaves the member must encode +
-/// register this epoch (`leaf_id = leaf_id_bytes(filter, prefix)`).
+/// register this epoch (`leaf_id = leaf_id_bytes(filter, prefix)`). An error
+/// when the store cannot size the subtree: a part it lost would otherwise
+/// leave leaves out, or read as a shard without data.
 pub fn partition_shard_leaves(
     crdt: &HypergraphCrdt,
     shard_key: &[u8],
     base_prefix: &[u32],
-) -> Vec<Vec<u32>> {
+) -> quil_types::error::Result<Vec<Vec<u32>>> {
     use num_traits::ToPrimitive;
+    let failed = std::cell::RefCell::new(None);
     let size_of = |prefix: &[u32]| -> u64 {
         let shard = ShardInfo {
             shard_key: shard_key.to_vec(),
@@ -945,10 +969,21 @@ pub fn partition_shard_leaves(
         let Some(bits) = quil_forest::shard_bit_path_from_prefix(prefix) else {
             return 0;
         };
-        app.and_then(|app| crdt.unified_live_size_at_bits(&app, &bits))
-            .unwrap_or(0)
+        let Some(app) = app else {
+            return 0;
+        };
+        match crdt.unified_live_size_checked(&app, &bits) {
+            Ok(size) => size.unwrap_or(0),
+            Err(error) => {
+                failed.borrow_mut().get_or_insert(error);
+                0
+            }
+        }
     };
     let leaves = partition_leaves(base_prefix, LEAF_MAX_BYTES, SHARD_TREE_BRANCH, 32, &size_of);
+    if let Some(error) = failed.take() {
+        return Err(error);
+    }
     // DIAGNOSTIC: the committed size THIS crdt reports for the shard subtree.
     // `root_size == 0` ⇒ this crdt holds NO data for the shard, so there are no
     // leaves to seal/attest — distinct from "replicas not sealed yet". A
@@ -962,7 +997,7 @@ pub fn partition_shard_leaves(
         leaves = leaves.len(),
         "partition_shard_leaves: shard size seen by this crdt (0 => no data to attest)"
     );
-    leaves
+    Ok(leaves)
 }
 
 #[cfg(test)]
@@ -1379,12 +1414,15 @@ mod tests {
         crdt.add_vertex(&location, b"committed covered data")
             .unwrap();
         assert!(
-            !has_committed_shard_data(&crdt, &filter),
+            has_committed_shard_data(&crdt, &filter) == Some(false),
             "staged writes are not possession"
         );
         crdt.commit(1).unwrap();
-        assert!(has_committed_shard_data(&crdt, &filter));
-        assert!(!has_committed_shard_data(&crdt, &sibling_filter));
+        assert_eq!(has_committed_shard_data(&crdt, &filter), Some(true));
+        assert_eq!(
+            has_committed_shard_data(&crdt, &sibling_filter),
+            Some(false)
+        );
         drop(crdt);
 
         let reopened = HypergraphCrdt::new(store, Arc::new(StubProver));
@@ -1397,11 +1435,15 @@ mod tests {
             reopened.total_size().is_zero(),
             "fixture has not warmed write-time metadata"
         );
-        assert!(has_committed_shard_data(&reopened, &filter));
-        assert!(has_committed_shard_data(&reopened, &app));
-        assert!(!has_committed_shard_data(&reopened, &sibling_filter));
-        assert!(
-            !has_committed_shard_data(&reopened, &filter[..34]),
+        assert_eq!(has_committed_shard_data(&reopened, &filter), Some(true));
+        assert_eq!(has_committed_shard_data(&reopened, &app), Some(true));
+        assert_eq!(
+            has_committed_shard_data(&reopened, &sibling_filter),
+            Some(false)
+        );
+        assert_eq!(
+            has_committed_shard_data(&reopened, &filter[..34]),
+            Some(false),
             "malformed filter stays gated"
         );
     }
@@ -1468,18 +1510,23 @@ mod tests {
 
         let (_db, merged) = open();
         download(&merged, &child, 1);
-        assert!(!has_committed_shard_data(&merged, &filter(&parent)));
-        download(&merged, &parent, 4);
-        assert!(
+        assert_eq!(
             has_committed_shard_data(&merged, &filter(&parent)),
+            Some(false)
+        );
+        download(&merged, &parent, 4);
+        assert_eq!(
+            has_committed_shard_data(&merged, &filter(&parent)),
+            Some(true),
             "the parent's download covers the child's"
         );
 
         let (_db, split) = open();
         download(&split, &parent, 1);
         download(&split, &child, 4);
-        assert!(
+        assert_eq!(
             has_committed_shard_data(&split, &filter(&child)),
+            Some(true),
             "the child is whole"
         );
         assert!(
@@ -1487,7 +1534,10 @@ mod tests {
             "its sibling is not"
         );
         download(&split, &sibling, 4);
-        assert!(has_committed_shard_data(&split, &filter(&parent)));
+        assert_eq!(
+            has_committed_shard_data(&split, &filter(&parent)),
+            Some(true)
+        );
     }
 
     #[test]
@@ -1546,17 +1596,20 @@ mod tests {
         let first = blob(&plan, 1);
         target.apply_sync_chunk(&mut plan, &first).unwrap();
         assert!(
-            target.unified_subtree_leaf_count("vertex", "adds", &app, &bits) > 0,
+            target
+                .unified_subtree_leaf_count_checked("vertex", "adds", &app, &bits)
+                .is_some_and(|leaves| leaves > 0),
             "leaves are installed"
         );
-        assert!(
-            !has_committed_shard_data(&target, &filter),
+        assert_eq!(
+            has_committed_shard_data(&target, &filter),
+            Some(false),
             "but the subtree is not staged"
         );
         let rest = blob(&plan, 2);
         target.apply_sync_chunk(&mut plan, &rest).unwrap();
         target.finish_phase_sync(&plan).unwrap();
-        assert!(has_committed_shard_data(&target, &filter));
+        assert_eq!(has_committed_shard_data(&target, &filter), Some(true));
     }
 
     #[test]

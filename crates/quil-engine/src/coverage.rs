@@ -426,8 +426,8 @@ pub struct CoverageMonitor {
     /// those children are DATA-BEARING — otherwise the split would create an
     /// empty child (meaningless; on the legacy separate-tree model it also
     /// orphaned data). Wired by the node to
-    /// `HypergraphCrdt::unified_subtree_leaf_count` (unified only); unset ⇒ no
-    /// guard (legacy behavior). Interior-mutable because the monitor is
+    /// `HypergraphCrdt::unified_subtree_leaf_count_checked` (unified only);
+    /// unset ⇒ no guard (legacy behavior). Interior-mutable because the monitor is
     /// `Arc`-wrapped before the CRDT exists.
     split_feasibility: std::sync::RwLock<Option<SplitFeasibilityProvider>>,
     /// Deep-bifurcation split PROPOSER. Given a shard
@@ -467,8 +467,8 @@ pub struct CoverageMonitor {
 }
 
 /// See [`CoverageMonitor::split_feasibility`]: `(filter, factor) →` per-child
-/// leaf counts (length `factor`).
-pub type SplitFeasibilityProvider = Arc<dyn Fn(&[u8], u8) -> Vec<u64> + Send + Sync>;
+/// leaf counts (length `factor`), or `None` when the store cannot read one.
+pub type SplitFeasibilityProvider = Arc<dyn Fn(&[u8], u8) -> Option<Vec<u64>> + Send + Sync>;
 
 /// See [`CoverageMonitor::split_proposer`]: `filter →` the deep-bifurcation
 /// child bit-path FILTERS (length 2), or `None` when the shard can't be split
@@ -1155,7 +1155,17 @@ impl CoverageMonitor {
                 // Skips the meaningless "one child gets everything, the sibling is
                 // empty" split (which on the legacy tree also orphaned data). Only
                 // active when the provider is wired; absent ⇒ propose unconditionally.
-                if let Some(c) = counts.as_ref() {
+                // An unreadable count is no ground to split on: the shard is
+                // looked at again next frame.
+                if let Some(counts) = counts.as_ref() {
+                    let Some(c) = counts else {
+                        tracing::debug!(
+                            filter = hex::encode(filter),
+                            factor,
+                            "skipping split — a child's leaf count cannot be read",
+                        );
+                        continue;
+                    };
                     if c.iter().filter(|&&x| x > 0).count() < 2 {
                         tracing::debug!(
                             filter = hex::encode(filter),
@@ -2329,7 +2339,7 @@ pub(crate) mod tests {
         monitor.set_split_feasibility_provider(Arc::new(|_f: &[u8], factor: u8| {
             let mut v = vec![0u64; factor as usize];
             v[0] = 100;
-            v
+            Some(v)
         }));
         monitor.propose_split_rebalance(1000);
         assert_eq!(
@@ -2338,10 +2348,19 @@ pub(crate) mod tests {
             "empty-split guard must suppress a one-sided split"
         );
 
+        // A count the store cannot read is no ground to split on.
+        monitor.set_split_feasibility_provider(Arc::new(|_f: &[u8], _factor: u8| None));
+        monitor.propose_split_rebalance(1500);
+        assert_eq!(
+            dist.0.lock().unwrap().len(),
+            0,
+            "SPLIT-UNKNOWN: a split was proposed on unread leaf counts"
+        );
+
         // Data divides across children → the split is proposed (no cooldown was
         // recorded, since the guard `continue`d before the cooldown insert).
         monitor.set_split_feasibility_provider(Arc::new(|_f: &[u8], factor: u8| {
-            vec![50u64; factor as usize]
+            Some(vec![50u64; factor as usize])
         }));
         monitor.propose_split_rebalance(2000);
         assert_eq!(
@@ -2380,7 +2399,7 @@ pub(crate) mod tests {
             monitor.set_split_feasibility_provider(Arc::new(move |_f: &[u8], factor: u8| {
                 let mut v = counts.clone();
                 v.resize(factor as usize, 0); // pad/truncate to the split factor
-                v
+                Some(v)
             }));
             monitor.propose_split_rebalance(1000);
             let n = dist.0.lock().unwrap().len();

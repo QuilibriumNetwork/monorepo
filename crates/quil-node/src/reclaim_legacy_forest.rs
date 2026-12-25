@@ -70,7 +70,7 @@ pub fn run_reclaim_legacy_forest(
     ));
     quil_forest_migrate::install_forest_boot(crdt.as_ref(), hg_store.as_ref(), false, network == 0);
 
-    let before = crdt.dump_app_forest_stats(&quil);
+    let before = crdt.dump_app_forest_stats(&quil)?;
     let unified_root_before = before.unified[0].1;
     println!(
         "\nBEFORE: unified VertexAdds leaves={} root={}",
@@ -130,7 +130,7 @@ pub fn run_reclaim_legacy_forest(
     // Safety proof: the unified app-phase root — the consensus-visible commitment —
     // must be byte-identical after the wipe. The legacy trees are a separate
     // keyspace, so this holds; assert it so a mistake can never ship silently.
-    let after = crdt.dump_app_forest_stats(&quil);
+    let after = crdt.dump_app_forest_stats(&quil)?;
     let unified_root_after = after.unified[0].1;
     println!(
         "\nAFTER:  unified VertexAdds leaves={} root={}",

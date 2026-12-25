@@ -415,39 +415,75 @@ pub fn node_size_sum<S: TreeReader + SizeIndex>(store: &S, node_key: &NodeKey) -
     Ok(node_size_sum_held(store, node_key)?.0)
 }
 
-/// [`node_size_sum`], and whether the store held every node and value under
-/// `node_key`. A sum memoized earlier is trusted; only a complete one is
+/// What a tree names and the store does not hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingPart {
+    /// The root of the version read.
+    Root,
+    /// A node its parent names.
+    Node,
+    /// The value of a leaf the tree holds.
+    Value,
+}
+
+/// The first part a size read missed: the read counted it as nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeGap {
+    pub missing: MissingPart,
+    /// The version its node key names.
+    pub version: u64,
+    /// The way to it from the root, one hex digit a nibble.
+    pub path: String,
+}
+
+impl TreeGap {
+    fn at(missing: MissingPart, key: &NodeKey) -> Self {
+        Self {
+            missing,
+            version: key.version(),
+            path: key
+                .nibble_path()
+                .nibbles()
+                .map(|nibble| format!("{nibble:x}"))
+                .collect(),
+        }
+    }
+}
+
+/// [`node_size_sum`], and the first node or value under `node_key` the store
+/// does not hold. A sum memoized earlier is trusted; only a complete one is
 /// memoized.
 pub(crate) fn node_size_sum_held<S: TreeReader + SizeIndex>(
     store: &S,
     node_key: &NodeKey,
-) -> Result<(u128, bool)> {
+) -> Result<(u128, Option<TreeGap>)> {
     if let Some(s) = store.get_size_sum(node_key)? {
-        return Ok((s, true));
+        return Ok((s, None));
     }
     let Some(node) = store.get_node_option(node_key)? else {
-        return Ok((0, false));
+        return Ok((0, Some(TreeGap::at(MissingPart::Node, node_key))));
     };
-    let (s, complete) = match node {
-        Node::Null => (0, true),
-        Node::Leaf(leaf) => store
-            .get_value_option(node_key.version(), leaf.key_hash())?
-            .map_or((0, false), |v| (crate::vertex_leaf_size(&v), true)),
+    let (s, gap) = match node {
+        Node::Null => (0, None),
+        Node::Leaf(leaf) => match store.get_value_option(node_key.version(), leaf.key_hash())? {
+            Some(value) => (crate::vertex_leaf_size(&value), None),
+            None => (0, Some(TreeGap::at(MissingPart::Value, node_key))),
+        },
         Node::Internal(int) => {
-            let (mut acc, mut complete) = (0u128, true);
+            let (mut acc, mut first) = (0u128, None);
             for (nibble, child) in int.children_sorted() {
                 let ck = node_key.gen_child_node_key(child.version, nibble);
-                let (s, held) = node_size_sum_held(store, &ck)?;
+                let (s, gap) = node_size_sum_held(store, &ck)?;
                 acc = acc.saturating_add(s);
-                complete &= held;
+                first = first.or(gap);
             }
-            (acc, complete)
+            (acc, first)
         }
     };
-    if complete {
+    if gap.is_none() {
         store.put_size_sum(node_key, s)?;
     }
-    Ok((s, complete))
+    Ok((s, gap))
 }
 
 /// Summed leaf `size` under the subtree at `bit_path` in `version` — the
@@ -461,13 +497,23 @@ pub fn subtree_size<S: TreeReader + SizeIndex>(
     version: u64,
     bit_path: &[bool],
 ) -> Result<u128> {
+    Ok(subtree_size_with_gap(store, version, bit_path)?.0)
+}
+
+/// [`subtree_size`], and the first part of the subtree the store does not
+/// hold, which that size counts as nothing.
+fn subtree_size_with_gap<S: TreeReader + SizeIndex>(
+    store: &S,
+    version: u64,
+    bit_path: &[bool],
+) -> Result<(u128, Option<TreeGap>)> {
     let mut cur_key = NodeKey::new(version, NibblePath::new(vec![]));
     let mut cur_node = match store.get_node_option(&cur_key)? {
         Some(n) => n,
-        None => return Ok(0),
+        None => return Ok((0, Some(TreeGap::at(MissingPart::Root, &cur_key)))),
     };
     if bit_path.is_empty() {
-        return node_size_sum(store, &cur_key);
+        return node_size_sum_held(store, &cur_key);
     }
     let full = bit_path.len() / 4;
     let rem = bit_path.len() % 4;
@@ -475,13 +521,13 @@ pub fn subtree_size<S: TreeReader + SizeIndex>(
         let nib_val = bits_to_nibble(&bit_path[i * 4..i * 4 + 4]);
         let int = match cur_node {
             Node::Leaf(leaf) => {
-                return Ok(if leaf_count_if_under(&leaf, bit_path) == 1 {
-                    node_size_sum(store, &cur_key)?
+                return if leaf_count_if_under(&leaf, bit_path) == 1 {
+                    node_size_sum_held(store, &cur_key)
                 } else {
-                    0
-                });
+                    Ok((0, None))
+                };
             }
-            Node::Null => return Ok(0),
+            Node::Null => return Ok((0, None)),
             Node::Internal(int) => int,
         };
         let child = int
@@ -490,39 +536,41 @@ pub fn subtree_size<S: TreeReader + SizeIndex>(
             .map(|(nibble, c)| (nibble, c.version));
         let (nibble, cver) = match child {
             Some(x) => x,
-            None => return Ok(0),
+            None => return Ok((0, None)),
         };
         cur_key = cur_key.gen_child_node_key(cver, nibble);
         cur_node = match store.get_node_option(&cur_key)? {
             Some(n) => n,
-            None => return Ok(0),
+            None => return Ok((0, Some(TreeGap::at(MissingPart::Node, &cur_key)))),
         };
     }
     Ok(match cur_node {
-        Node::Null => 0,
+        Node::Null => (0, None),
         Node::Leaf(leaf) => {
             if leaf_count_if_under(&leaf, bit_path) == 1 {
-                node_size_sum(store, &cur_key)?
+                node_size_sum_held(store, &cur_key)?
             } else {
-                0
+                (0, None)
             }
         }
         Node::Internal(int) => {
             if rem == 0 {
-                node_size_sum(store, &cur_key)?
+                node_size_sum_held(store, &cur_key)?
             } else {
                 let top = bits_to_nibble(&bit_path[full * 4..]);
                 let width = 16u8 >> rem;
                 let start = top << (4 - rem);
-                let mut acc = 0u128;
+                let (mut acc, mut first) = (0u128, None);
                 for (nibble, child) in int.children_sorted() {
                     let n = nibble.as_usize() as u8;
                     if n >= start && n < start + width {
                         let ck = cur_key.gen_child_node_key(child.version, nibble);
-                        acc = acc.saturating_add(node_size_sum(store, &ck)?);
+                        let (size, gap) = node_size_sum_held(store, &ck)?;
+                        acc = acc.saturating_add(size);
+                        first = first.or(gap);
                     }
                 }
-                acc
+                (acc, first)
             }
         }
     })
@@ -1302,6 +1350,50 @@ impl Forest {
         store.get_value_option(version, KeyHash(key_hash))
     }
 
+    /// The part of a shard/phase tree at `version` whose loss hides the value
+    /// of `key_hash`: the root, a node named on the way to it, or the leaf's
+    /// own value. `None` when the tree holds the value or no such leaf.
+    pub fn leaf_value_gap(
+        &self,
+        shard_id: &[u8],
+        phase: Phase,
+        version: u64,
+        key_hash: [u8; 32],
+    ) -> Result<Option<TreeGap>> {
+        let store = self.store(&TreeId::shard_phase(shard_id, phase));
+        let mut key = NodeKey::new(version, NibblePath::new(vec![]));
+        let Some(mut node) = store.get_node_option(&key)? else {
+            return Ok(Some(TreeGap::at(MissingPart::Root, &key)));
+        };
+        for nibble in key_hash.iter().flat_map(|byte| [byte >> 4, byte & 0xf]) {
+            let Node::Internal(int) = &node else {
+                break;
+            };
+            let Some((nibble, child)) = int
+                .children_sorted()
+                .find(|(at, _)| at.as_usize() as u8 == nibble)
+            else {
+                return Ok(None);
+            };
+            key = key.gen_child_node_key(child.version, nibble);
+            node = match store.get_node_option(&key)? {
+                Some(node) => node,
+                None => return Ok(Some(TreeGap::at(MissingPart::Node, &key))),
+            };
+        }
+        let Node::Leaf(leaf) = node else {
+            return Ok(None);
+        };
+        if leaf.key_hash().0 != key_hash
+            || store
+                .get_value_option(key.version(), leaf.key_hash())?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(TreeGap::at(MissingPart::Value, &key)))
+    }
+
     /// Staged form of [`commit_app_shards`]: returns the [`AppCommit`] plus all
     /// the raw `(key, value)` puts across the app's shard trees, for the caller to
     /// stage into its own atomic transaction. Aggregation is identical.
@@ -1625,6 +1717,20 @@ impl Forest {
     ) -> Result<u128> {
         let store = self.store(&TreeId::shard_phase(app_address, phase));
         subtree_size(&store, version, bit_path)
+    }
+
+    /// [`Self::app_subtree_size`], and the first node or value under
+    /// `bit_path` the store does not hold, which that size counts as nothing.
+    /// Costs what the size alone does.
+    pub fn app_subtree_size_with_gap(
+        &self,
+        app_address: &[u8],
+        phase: Phase,
+        version: u64,
+        bit_path: &[bool],
+    ) -> Result<(u128, Option<TreeGap>)> {
+        let store = self.store(&TreeId::shard_phase(app_address, phase));
+        subtree_size_with_gap(&store, version, bit_path)
     }
 
     /// [`Self::app_subtree_leaf_count`] and [`Self::app_subtree_size`] in one

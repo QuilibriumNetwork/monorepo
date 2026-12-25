@@ -703,9 +703,9 @@ pub(crate) async fn start(
     {
         let crdt_fb = crdt.clone();
         coverage_monitor.set_split_feasibility_provider(std::sync::Arc::new(
-            move |filter: &[u8], factor: u8| -> Vec<u64> {
+            move |filter: &[u8], factor: u8| -> Option<Vec<u64>> {
                 if !crdt_fb.unified_tree() || filter.len() < 32 || factor == 0 {
-                    return vec![1u64; factor.max(1) as usize];
+                    return Some(vec![1u64; factor.max(1) as usize]);
                 }
                 let mut app = [0u8; 32];
                 app.copy_from_slice(&filter[..32]);
@@ -718,7 +718,12 @@ pub(crate) async fn start(
                         for b in (0..bits_per).rev() {
                             child_bits.push((i >> b) & 1 == 1);
                         }
-                        crdt_fb.unified_subtree_leaf_count("vertex", "adds", &app, &child_bits)
+                        crdt_fb.unified_subtree_leaf_count_checked(
+                            "vertex",
+                            "adds",
+                            &app,
+                            &child_bits,
+                        )
                     })
                     .collect()
             },

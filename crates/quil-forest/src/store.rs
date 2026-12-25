@@ -333,7 +333,8 @@ pub(crate) fn batch_size_sums<S: TreeReader + SizeIndex>(
                                 Some(v) => (v, true),
                                 None => {
                                     timing.size_sum_fallbacks += 1;
-                                    crate::forest::node_size_sum_held(store, &ck)?
+                                    let (sum, gap) = crate::forest::node_size_sum_held(store, &ck)?;
+                                    (sum, gap.is_none())
                                 }
                             }
                         }

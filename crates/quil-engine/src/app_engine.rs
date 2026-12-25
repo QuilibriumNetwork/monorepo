@@ -68,6 +68,8 @@ const CONSENSUS_START: &str = "shard consensus start";
 const LEGACY_HISTORY: &str = "discard of the legacy app history";
 const EXECUTION_HEADER: &str = "read of the finalized header a received frame executes under";
 const REQUESTS_ROOT: &str = "requests root of a received frame";
+const STAGED_DATA: &str =
+    "check that the shard's data is present (the shard stays not ready and asks for a copy)";
 const SYNC_CHECKPOINT: &str = "shard sync checkpoint (the shard stays not ready)";
 /// Longest one materialization waits for the GLOBAL frames its reward
 /// citations name ([`AppConsensusEngine::fetch_cited_global_frames`]); one
@@ -12256,7 +12258,8 @@ impl AppConsensusEngine {
     /// Whether this member's own CRDT holds committed data in the covered
     /// subtree. Unified trees are read directly from the persisted forest;
     /// metadata buckets may be absent after sync. Empty subtrees require the
-    /// authenticated bootstrap/replay path before readiness becomes sticky.
+    /// authenticated bootstrap/replay path before readiness becomes sticky, and
+    /// so does a subtree this store cannot read whole.
     fn covered_data_staged(&self) -> bool {
         if self
             .inherit_pending
@@ -12267,7 +12270,16 @@ impl AppConsensusEngine {
         let Some(hg) = self.hypergraph.as_ref() else {
             return true;
         };
-        crate::app_shard_metadata::has_committed_shard_data(hg, &self.filter)
+        let staged = crate::app_shard_metadata::has_committed_shard_data(hg, &self.filter);
+        bounded_warn::note_shard_retry(
+            STAGED_DATA,
+            &self.filter,
+            self.last_materialized_frame,
+            staged
+                .is_none()
+                .then_some("this store cannot read the shard's subtree; check its disk"),
+        );
+        staged.unwrap_or(false)
     }
 
     /// Refresh only from authenticated lifecycle state and local staging.

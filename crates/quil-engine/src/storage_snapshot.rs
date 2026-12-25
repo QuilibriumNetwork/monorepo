@@ -233,12 +233,13 @@ impl Captured {
         for (source, scope) in self.scoped(bits) {
             for phase in binding::BOUND_PHASES {
                 if let Some(version) = source.versions[phase as usize] {
-                    total = total.saturating_add(source.crdt.unified_phase_size_at(
+                    let (_, bytes) = source.crdt.unified_phase_layout_checked(
                         &self.app,
                         phase as usize,
                         version,
                         scope,
-                    )?);
+                    )?;
+                    total = total.saturating_add(bytes);
                 }
             }
         }
@@ -335,7 +336,7 @@ impl Captured {
         for phase in binding::BOUND_PHASES {
             for (source, scope) in self.scoped(&bits) {
                 if let Some(version) = source.versions[phase as usize] {
-                    let (entries, values) = source.crdt.unified_phase_layout_at(
+                    let (entries, values) = source.crdt.unified_phase_layout_checked(
                         &self.app,
                         phase as usize,
                         version,

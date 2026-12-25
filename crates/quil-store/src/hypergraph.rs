@@ -2099,6 +2099,10 @@ mod retention_record_tests;
 mod orphaned_head_tests;
 
 #[cfg(test)]
+#[path = "hypergraph_size_gap_tests.rs"]
+mod size_gap_tests;
+
+#[cfg(test)]
 #[path = "hypergraph_selective_tests.rs"]
 mod selective_tests;
 

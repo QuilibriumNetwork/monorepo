@@ -68,7 +68,8 @@ fn propose_split_children_descends_to_the_real_branch() {
         assert_eq!(dec_app, app.to_vec());
         assert!(bit_path_starts_with(&bits, &[]), "extends the root");
         assert!(
-            c.unified_subtree_leaf_count("vertex", "adds", &app, &bits) >= 1,
+            c.unified_subtree_leaf_count_checked("vertex", "adds", &app, &bits)
+                .is_some_and(|leaves| leaves >= 1),
             "child is data-bearing: {bits:?}"
         );
     }
