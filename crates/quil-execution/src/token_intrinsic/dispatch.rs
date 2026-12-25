@@ -8,7 +8,7 @@ use crate::{domains, hypergraph_state::HypergraphState, token_engine::*};
 use quil_forest::{execution_clock, HoldDenied};
 use quil_lattice_ct::confidential::relation::backend::{
     worker_client::{ClientError, WorkerVerifier},
-    worker_process::WorkerError,
+    worker_process::{WorkerClock, WorkerError},
     worker_request::WorkerRequest,
 };
 #[cfg(test)]
@@ -147,7 +147,7 @@ mod tests {
                 .count()
         };
         let lines = logged(|| {
-            let result = watched_verification_every(long, long * 2, &application, 2048, || {
+            let result = watched_verification_every(long, long * 2, &application, 2048, |_| {
                 std::thread::sleep(long * 4);
                 7u32
             });
@@ -172,7 +172,7 @@ mod tests {
         );
         // Long but within its estimate: no warning.
         let within = logged(|| {
-            watched_verification_every(long, long * 10, &application, 2048, || {
+            watched_verification_every(long, long * 10, &application, 2048, |_| {
                 std::thread::sleep(long * 2)
             });
         });
@@ -188,10 +188,64 @@ mod tests {
                 long * 2,
                 &application,
                 2048,
-                || true
+                |_| true
             ));
         });
         assert!(quick.is_empty(), "{quick:?}");
+    }
+
+    /// The finish line of a long verification carries how long its worker ran
+    /// and the CPU time it used, which leaves out the wait before it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_long_verifications_end_carries_its_workers_cpu_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("computing.sh");
+        // Computes for a while, then waits.
+        let body =
+            "cat > /dev/null\ni=0\nwhile [ $i -lt 200000 ]; do i=$((i+1)); done\nsleep 1\nexit 80";
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let limit = std::time::Duration::from_secs(60);
+        let worker = WorkerVerifier::new(script, 30, limit).unwrap();
+        let policy = TokenPolicy::for_network(1);
+        let request = WorkerRequest {
+            network: policy.network,
+            application: domains::QUIL_TOKEN,
+            limits: policy.limits,
+            submission_bytes: policy.native_budget.max_native_bytes,
+            transaction: &[1; 2048],
+        };
+        let long = std::time::Duration::from_millis(100);
+        let began = std::time::Instant::now();
+        let lines = logged(|| {
+            let verdict = watched_verification_every(long, limit, &[5; 32], 2048, |clock| {
+                std::thread::sleep(long * 5);
+                worker.verify_clocked(&request, limit, clock)
+            });
+            assert!(verdict.unwrap());
+        });
+        let took = began.elapsed().as_millis() as u64;
+        let end = lines
+            .iter()
+            .find(|line| line.contains("confidential proof verification finished"))
+            .expect("a finish line");
+        let field = |name: &str| {
+            end.split(' ').find_map(|word| {
+                let value = word.strip_prefix(name)?.strip_prefix('=')?;
+                value.parse::<u64>().ok()
+            })
+        };
+        let (ran, cpu) = (field("worker_ms"), field("cpu_ms"));
+        assert!(
+            ran.is_some_and(|ran| ran >= 1_000 && ran + 500 <= took),
+            "TAG-RAN-UNLOGGED: a worker started 500 ms into {took} ms: {end}"
+        );
+        assert!(
+            cpu.is_some_and(|cpu| cpu > 0 && ran.is_some_and(|ran| cpu + 500 <= ran)),
+            "TAG-CPU-UNLOGGED: a worker that computed, then slept 1 s: {end}"
+        );
     }
 
     /// The overrun warning comes at twice the estimate, never before the
@@ -1410,11 +1464,15 @@ fn overrun_after(estimate_secs: f64) -> std::time::Duration {
 
 /// Watch one verification while `verify` runs it: an info line once it has
 /// run [`LONG_VERIFY`], one warning if it overruns ([`overrun_after`]), and
-/// an info line with its duration when a long one ends.
+/// an info line with its duration when a long one ends. `verify` records its
+/// worker process in the clock it is given: beside `secs`, the lines carry how
+/// long that process ran (`worker_ms`; the rest of `secs` waited for memory
+/// and a slot) and the CPU time it used (`cpu_ms`; far below `worker_ms`, the
+/// worker was starved of CPU).
 fn watched_verification<T: Send>(
     application: &[u8; 32],
     operation_bytes: usize,
-    verify: impl FnOnce() -> T + Send,
+    verify: impl FnOnce(&WorkerClock) -> T + Send,
 ) -> T {
     let estimate = estimated_verify_secs(operation_bytes);
     watched_verification_every(
@@ -1435,16 +1493,19 @@ fn watched_verification_every<T: Send>(
     overrun: std::time::Duration,
     application: &[u8; 32],
     operation_bytes: usize,
-    verify: impl FnOnce() -> T + Send,
+    verify: impl FnOnce(&WorkerClock) -> T + Send,
 ) -> T {
     let start = std::time::Instant::now();
     let estimate = estimated_verify_secs(operation_bytes);
+    let clock = &WorkerClock::default();
+    let worker_ms = || clock.times().map(|times| times.ran.as_millis() as u64);
+    let cpu_ms = || Some(clock.times()?.cpu?.as_millis() as u64);
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     let result = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("proof-verify".into())
             .spawn_scoped(scope, move || {
-                let _ = sender.send(verify());
+                let _ = sender.send(verify(clock));
             })
             .expect("spawn a proof verification thread");
         let (mut reported_long, mut warned) = (false, false);
@@ -1471,6 +1532,8 @@ fn watched_verification_every<T: Send>(
                             application = %hex::encode(&application[..8]),
                             operation_bytes,
                             secs = elapsed.as_secs(),
+                            worker_ms = worker_ms(),
+                            cpu_ms = cpu_ms(),
                             estimate_secs = estimate.round() as u64,
                             overrun_warn_secs = overrun.as_secs(),
                             "confidential proof verification running long; it logs its end"
@@ -1482,10 +1545,14 @@ fn watched_verification_every<T: Send>(
                             application = %hex::encode(&application[..8]),
                             operation_bytes,
                             secs = elapsed.as_secs(),
+                            worker_ms = worker_ms(),
+                            cpu_ms = cpu_ms(),
                             estimate_secs = estimate.round() as u64,
                             action = "a proposal leaves the operation out until it verifies, and a frame \
                                       carrying it waits for it; if this repeats for every operation, check \
-                                      this node's CPU and proofWorker settings",
+                                      this node's CPU (cpu_ms far below worker_ms: the worker gets too \
+                                      little) and proofWorker settings (worker_ms far below secs, or absent: \
+                                      it waited for memory or a slot)",
                             "confidential proof verification overran twice its estimate"
                         );
                     }
@@ -1504,6 +1571,8 @@ fn watched_verification_every<T: Send>(
             application = %hex::encode(&application[..8]),
             operation_bytes,
             secs = elapsed.as_secs(),
+            worker_ms = worker_ms(),
+            cpu_ms = cpu_ms(),
             estimate_secs = estimate.round() as u64,
             "confidential proof verification finished"
         );
@@ -1691,8 +1760,8 @@ fn worker_verdict(
     } = *request;
     let key = request.key();
     let start = std::time::Instant::now();
-    let outcome = watched_verification(application, bytes.len(), || {
-        worker.verify_within(
+    let outcome = watched_verification(application, bytes.len(), |clock| {
+        worker.verify_clocked(
             &WorkerRequest {
                 network: *network,
                 application: *application,
@@ -1701,6 +1770,7 @@ fn worker_verdict(
                 transaction: bytes,
             },
             timeout,
+            clock,
         )
     });
     if matches!(outcome, Err(ClientError::Process(WorkerError::Timeout))) {

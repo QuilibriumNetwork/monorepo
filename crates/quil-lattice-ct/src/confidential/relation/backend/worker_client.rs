@@ -1,7 +1,7 @@
 //! Caller-owned configuration for an isolated amount-proof verifier.
 //! Clones share a single worker slot; busy/error outcomes are local unavailability.
 use super::{
-    worker_process::{run_worker, run_worker_capped, WorkerError, READINESS_REQUEST},
+    worker_process::{run_worker, run_worker_clocked, WorkerClock, WorkerError, READINESS_REQUEST},
     worker_request::{RequestError, WorkerRequest},
 };
 use std::{
@@ -579,6 +579,17 @@ impl WorkerVerifier {
         request: &WorkerRequest<'_>,
         timeout: Duration,
     ) -> Result<bool, ClientError> {
+        self.verify_clocked(request, timeout, &WorkerClock::default())
+    }
+
+    /// [`Self::verify_within`] recording the worker's times in `clock`, which
+    /// stays empty while this waits for memory and a slot.
+    pub fn verify_clocked(
+        &self,
+        request: &WorkerRequest<'_>,
+        timeout: Duration,
+        clock: &WorkerClock,
+    ) -> Result<bool, ClientError> {
         // A queued frame's verification may wait long for memory: it waits
         // holding no slot, local or node-wide, then takes them within a
         // fresh admission wait, so inline verifications meanwhile reach their
@@ -610,11 +621,12 @@ impl WorkerVerifier {
         let _memory = memory;
         let _held = SlotHeld(Instant::now());
         let bytes = request.encode().map_err(ClientError::Request)?;
-        run_worker_capped(
+        run_worker_clocked(
             self.command(),
             &bytes,
             timeout.min(self.wall_timeout),
             self.max_resident_bytes,
+            clock,
         )
         .map_err(ClientError::Process)
     }

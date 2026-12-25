@@ -4,7 +4,7 @@
 use std::{
     io::Write,
     process::{Child, Command, Stdio},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -80,6 +80,55 @@ pub fn resident_bytes(pid: u32) -> Option<u64> {
             &mut info as *mut _ as *mut libc::rusage_info_t,
         );
         (status == 0).then_some(info.ri_phys_footprint)
+    }
+}
+
+/// CPU time all threads of process `pid` used so far. `None` once it is reaped,
+/// or where this build cannot read another process's CPU time.
+fn process_cpu_time(pid: u32) -> Option<Duration> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut clock: libc::clockid_t = 0;
+        let mut used: libc::timespec = std::mem::zeroed();
+        (libc::clock_getcpuclockid(pid as libc::pid_t, &mut clock) == 0
+            && libc::clock_gettime(clock, &mut used) == 0)
+            .then(|| Duration::new(used.tv_sec as u64, used.tv_nsec as u32))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// How long a worker process ran and the CPU time it used meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerTimes {
+    pub ran: Duration,
+    /// Of all its threads; `None` where this build cannot measure it.
+    pub cpu: Option<Duration>,
+}
+
+/// The [`WorkerTimes`] of one worker process, read while it runs and after:
+/// at its end they trail it by at most one poll of its exit (10 ms on an idle
+/// host). A caller that waits for a slot first learns from them how much of
+/// its own wall time the worker ran.
+#[derive(Debug, Default)]
+pub struct WorkerClock(Mutex<Option<WorkerTimes>>);
+
+impl WorkerClock {
+    /// `None` until the worker process started.
+    pub fn times(&self) -> Option<WorkerTimes> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sample(&self, pid: u32, started: Instant) {
+        let cpu = process_cpu_time(pid);
+        let mut times = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *times = Some(WorkerTimes {
+            ran: started.elapsed(),
+            cpu: cpu.or(times.and_then(|times| times.cpu)),
+        });
     }
 }
 
@@ -212,10 +261,22 @@ fn spawn_with_process_cpus(command: &mut Command) -> std::io::Result<Child> {
 /// it is sampled: a worker can overshoot by what it allocates in one interval.
 /// The address-space limit stays the hard bound where Linux offers it.
 pub fn run_worker_capped(
+    command: Command,
+    request: &[u8],
+    timeout: Duration,
+    max_resident_bytes: Option<u64>,
+) -> Result<bool, WorkerError> {
+    let clock = WorkerClock::default();
+    run_worker_clocked(command, request, timeout, max_resident_bytes, &clock)
+}
+
+/// [`run_worker_capped`] recording the worker's times in `clock`.
+pub fn run_worker_clocked(
     mut command: Command,
     request: &[u8],
     timeout: Duration,
     max_resident_bytes: Option<u64>,
+    clock: &WorkerClock,
 ) -> Result<bool, WorkerError> {
     if max_resident_bytes == Some(0) {
         return Err(WorkerError::InvalidLimits);
@@ -242,6 +303,7 @@ pub fn run_worker_capped(
             .stderr(Stdio::null()),
     )
     .map_err(WorkerError::Io)?;
+    let started = Instant::now();
     let mut child = ChildGuard(child);
     let mut stdin = child.0.stdin.take().expect("piped worker stdin");
     // A non-reading worker must not block the deadline monitor on pipe writes.
@@ -262,6 +324,8 @@ pub fn run_worker_capped(
                 }
             }
         }
+        // Before `try_wait`, which reaps an exited child and its CPU clock.
+        clock.sample(child.0.id(), started);
         match child.0.try_wait() {
             Ok(Some(status)) => {
                 break match status.code() {
@@ -411,6 +475,15 @@ mod tests {
             std::hint::black_box(&block);
             std::thread::sleep(Duration::from_secs(30));
         }
+        #[cfg(target_os = "linux")]
+        if mode == "busy" {
+            while process_cpu_time(std::process::id()).unwrap() < Duration::from_secs(1) {
+                std::hint::black_box(17u64.wrapping_mul(31));
+            }
+        }
+        if mode == "idle" {
+            std::thread::sleep(Duration::from_secs(1));
+        }
         if mode == "stall" {
             std::thread::sleep(Duration::from_secs(30));
         }
@@ -418,7 +491,7 @@ mod tests {
         std::io::stdin().read_to_end(&mut request).unwrap();
         assert_eq!(request, b"public test request");
         std::process::exit(match mode.as_str() {
-            "valid" | "limits" | "address_limit" | "named_parent" => VALID_EXIT,
+            "valid" | "limits" | "address_limit" | "named_parent" | "busy" | "idle" => VALID_EXIT,
             "invalid" => INVALID_EXIT,
             "allocation_exit" => 1,
             "ordinary_exit" => 0,
@@ -454,6 +527,33 @@ mod tests {
             run_worker(worker("valid"), request, Duration::ZERO),
             Err(WorkerError::InvalidLimits)
         ));
+    }
+
+    /// A worker's CPU time beside the time it ran tells one that computes
+    /// from one that waits for a CPU, and is the worker's own, not the
+    /// calling process's.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_workers_clock_tells_a_computing_worker_from_a_waiting_one() {
+        let times = |mode| {
+            let clock = WorkerClock::default();
+            assert_eq!(clock.times(), None, "no worker started");
+            let limit = Duration::from_secs(60);
+            let verdict =
+                run_worker_clocked(worker(mode), b"public test request", limit, None, &clock);
+            assert!(verdict.unwrap());
+            clock.times().expect("the worker's times")
+        };
+        let (busy, idle) = (times("busy"), times("idle"));
+        let half = Duration::from_millis(500);
+        assert!(
+            busy.cpu.is_some_and(|cpu| cpu >= half),
+            "TAG-CPU-UNREAD: a worker that used 1 s of CPU reads {busy:?}"
+        );
+        assert!(
+            idle.ran >= half && idle.cpu.is_some_and(|cpu| cpu < half),
+            "TAG-CPU-NOT-OWN: a worker that slept 1 s reads {idle:?}"
+        );
     }
 
     #[test]
