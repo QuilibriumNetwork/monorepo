@@ -1183,6 +1183,16 @@ async fn state_jump(
     cancel: tokio_util::sync::CancellationToken,
 ) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
     let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+    state_jump_on(db, pool, retry, cancel).await
+}
+
+/// The same on the store `db`.
+async fn state_jump_on(
+    db: Arc<quil_store::RocksDb>,
+    pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    retry: bool,
+    cancel: tokio_util::sync::CancellationToken,
+) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
     let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
     let jumped = run_state_jump(
         pool,
@@ -1214,6 +1224,28 @@ async fn a_state_jump_takes_a_whole_head_from_another_peer() {
         clock.get_global_frame(SHAPED_HEAD).ok(),
         Some(committed(SHAPED_HEAD)),
         "jumped_to_a_head_without_its_requests"
+    );
+}
+
+// An execution the process before left unfinished is of the state the jump
+// replaces. Its marker, left standing, would name a frame the jumped cursor no
+// longer matches, and refuse every GLOBAL execution after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_jump_clears_the_marker_of_an_unfinished_execution() {
+    let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+    let pending = quil_store::encoding::global_execution_pending_key();
+    db.inner().put(&pending, b"execution of frame 1").unwrap();
+    let (pool, _) = shaped_pool(&[committed]).await;
+    let (clock, jumped) = state_jump_on(db.clone(), pool, false, Default::default()).await;
+    assert_eq!(jumped, Some(SHAPED_HEAD), "SETUP: jumped");
+    assert!(
+        clock.get_global_materialized_cursor().is_some(),
+        "SETUP: the jump recorded its cursor"
+    );
+    assert_eq!(
+        db.inner().get(&pending).unwrap(),
+        None,
+        "STALE_MARKER: the jump replaced the state of an unfinished execution and left its marker"
     );
 }
 

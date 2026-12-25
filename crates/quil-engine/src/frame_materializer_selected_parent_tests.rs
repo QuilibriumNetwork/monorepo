@@ -3571,14 +3571,18 @@ fn only_an_unreceipted_voter_reconciles_toward_the_proposers_parent_root() {
     let context = rig.context(&parent);
     let mut child = state_frame(&rig.source, 2, context.view, context.parent);
     child.header.as_mut().unwrap().prover_tree_commitment[0] ^= 1;
-    let declared = child
-        .header
-        .as_ref()
-        .unwrap()
-        .prover_tree_commitment
-        .clone();
+    // Frame 2 declares the state after frame 1.
+    let declared = ForkTarget {
+        root: child
+            .header
+            .as_ref()
+            .unwrap()
+            .prover_tree_commitment
+            .clone(),
+        frame: 1,
+    };
     let encoded = crate::consensus_wire::encode_global_frame(&child).unwrap();
-    let flagged = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let flagged = Arc::new(std::sync::Mutex::new(Vec::<ForkTarget>::new()));
     let seam = GlobalSeamProposer::new(
         rig.leader.clone(),
         rig.verifier.clone(),
@@ -3586,7 +3590,7 @@ fn only_an_unreceipted_voter_reconciles_toward_the_proposers_parent_root() {
         rig.clock.clone(),
         Some({
             let flagged = flagged.clone();
-            Arc::new(move |root: Vec<u8>| flagged.lock().unwrap().push(root))
+            Arc::new(move |target: ForkTarget| flagged.lock().unwrap().push(target))
         }),
     )
     .with_block_store(rig.blocks.clone())
@@ -3602,7 +3606,11 @@ fn only_an_unreceipted_voter_reconciles_toward_the_proposers_parent_root() {
         .delete(quil_store::encoding::global_execution_checkpoint_key())
         .unwrap();
     assert!(!seam.verify_with_context(context, id(&child), Some(encoded)));
-    assert_eq!(*flagged.lock().unwrap(), vec![declared]);
+    assert_eq!(
+        *flagged.lock().unwrap(),
+        vec![declared],
+        "WRONG_TARGET: the flagged state is not the one the proposal declares"
+    );
 }
 
 /// A voter that executed the parent itself keeps its state, so it refuses

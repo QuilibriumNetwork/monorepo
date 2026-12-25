@@ -224,7 +224,8 @@ pub struct CwGlobalDeps {
     /// seam invokes it on a prover-tree FORK so the archive prover-tree reconcile
     /// fires during the resulting halt (nothing materializes then to set the flag
     /// the normal way). `None` on non-archive nodes.
-    pub on_prover_fork: Option<Arc<dyn Fn(Vec<u8>) + Send + Sync>>,
+    pub on_prover_fork:
+        Option<Arc<dyn Fn(quil_engine::frame_materializer::ForkTarget) + Send + Sync>>,
 }
 
 /// Build the committee, start the simplex engine, and return the inbound router.

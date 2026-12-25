@@ -1108,6 +1108,62 @@ fn a_reconcile_marks_the_boundary_pass_of_its_synced_epoch_done() {
     assert_eq!(durable_cursor(&node), Some(head));
 }
 
+/// A reconcile records the synced root at the cursor it leaves, where the
+/// vote gate and the next frame's check read it: at the head it moved an
+/// archive behind up to, and at a head the cursor had already reached, over
+/// the root this node diverged to there.
+#[test]
+fn a_reconcile_records_the_synced_root_at_its_cursor() {
+    let boundary = quil_types::consensus::epoch_start_frame(DEPARTURE_EPOCH);
+    let node = MaterializeHarness::new(false, Arc::new(NoopInclusionProver));
+    materialize_synced(&node.materializer, &frame_at(boundary)).expect("executed");
+    let own = node.crdt.prover_root_at(boundary);
+    let sync = |address: u8| {
+        let state = quil_execution::hypergraph_state::HypergraphState::new(node.crdt.clone());
+        let va = quil_execution::hypergraph_state::vertex_adds_discriminator().unwrap();
+        let blob = vertex_tree_to_blob(&create_prover_vertex_tree(&[address; 57], 0).unwrap());
+        state
+            .set(
+                &quil_execution::domains::GLOBAL,
+                &[address; 32],
+                &va,
+                boundary,
+                blob,
+            )
+            .unwrap();
+        state.commit().unwrap();
+        node.crdt.commit(boundary).unwrap();
+        prover_root(&node)
+    };
+
+    let head = boundary + 5;
+    let synced = sync(0x71);
+    node.materializer.adopt_reconciled_head(head).unwrap();
+    assert_eq!(
+        (
+            node.crdt.prover_root_at(boundary),
+            node.crdt.prover_root_at(head)
+        ),
+        (own, Some(synced.clone())),
+        "ROOT_NOT_AT_CURSOR: the synced root was not recorded at the head the reconcile adopted"
+    );
+
+    let again = sync(0x72);
+    assert_ne!(again, synced, "SETUP: another state");
+    assert_eq!(
+        node.materializer.adopt_reconciled_head(head).unwrap(),
+        ReconciledHead::Adopted {
+            from: head,
+            to: head
+        }
+    );
+    assert_eq!(
+        node.crdt.prover_root_at(head),
+        Some(again),
+        "STALE_ROOT: a reconcile at a head already reached left the root of before it"
+    );
+}
+
 /// An archive's boundary pass has two stages, penalties then evictions, each
 /// recorded when it lands. A process that stopped after the penalty stage
 /// landed (a regular node runs only that stage) runs the eviction stage at

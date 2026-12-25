@@ -366,7 +366,11 @@ fn captured_materializer_matches_durable_execution_without_publication() {
     let key = quil_crypto::FalconSigner::generate().public_key().to_vec();
     let mut primary = Fixture::new(Some(&key));
     let expected = Fixture::new(Some(&key));
-    primary.source.flag_prover_root_mismatch(vec![77; 32]);
+    let target = ForkTarget {
+        root: vec![77; 32],
+        frame: 0,
+    };
+    primary.source.flag_prover_root_mismatch(target.clone());
     primary
         .source
         .set_coverage_halt_durations(std::collections::HashMap::from([(vec![6; 32], 41)]));
@@ -419,7 +423,7 @@ fn captured_materializer_matches_durable_execution_without_publication() {
     assert_eq!(primary.notifications.load(Ordering::SeqCst), notifications);
     assert!(primary.catchup.try_recv().is_err());
     assert!(primary.source.prover_root_mismatch_detected());
-    assert_eq!(primary.source.fork_target_root(), Some(vec![77; 32]));
+    assert_eq!(primary.source.fork_target(), Some(target));
     assert!(primary
         .source
         .execution_manager
@@ -1923,6 +1927,27 @@ fn startup_recovers_an_unfinished_execution_by_its_cursor() {
     assert!(matches!(fixture.source.recover_unfinished_execution(),
         Err(QuilError::ExecutionUnavailable(message)) if message.contains("restart to recover")));
     assert!(pending(&fixture).is_some());
+}
+
+/// Every execution in place writes its marker while it runs, under the frame
+/// lock: only one that stands with nothing running is a held frame.
+#[test]
+fn a_running_execution_is_not_reported_as_a_held_frame() {
+    let fixture = Fixture::new(None);
+    let source = &fixture.source;
+    let root = source
+        .hypergraph
+        .current_forest_phase_root(&[0xff; 32], 0)
+        .unwrap();
+    source.begin_execution_checkpoint(&frame(1, root)).unwrap();
+    let running = source.frame_execution.lock().unwrap();
+    assert_eq!(
+        source.execution_held_frame(),
+        None,
+        "RUNNING_AS_HELD: the marker of a running execution was reported as a hold"
+    );
+    drop(running);
+    assert_eq!(source.execution_held_frame(), Some(1));
 }
 
 /// In-place execution reads the prover rows written since the canonical
