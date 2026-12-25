@@ -9,7 +9,7 @@
 //! The lengths are those of the gRPC messages, their 5-byte prefixes
 //! included: before TLS and without HTTP/2's own frames and headers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -33,6 +33,10 @@ pub const MAX_CALLERS: usize = 2048;
 
 /// The name of every path no service defines.
 pub const OTHER: &str = "other";
+
+/// The wallet listings peers ask for.
+const LIST_COINS: &str = "/quilibrium.node.global.pb.AppShardService/ListShardCoins";
+const LIST_LEGACY_COINS: &str = "/quilibrium.node.global.pb.AppShardService/ListShardLegacyCoins";
 
 /// The methods this workspace's services define, a set no caller extends.
 struct Methods {
@@ -74,7 +78,7 @@ fn short_name(path: &'static str) -> &'static str {
 
 /// Who makes a call: the peer its connection proved, else its address.
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum Caller {
+pub(crate) enum Caller {
     Peer(PeerId),
     Address(IpAddr),
     /// A call of this node's own, or a connection that names no address.
@@ -82,7 +86,7 @@ enum Caller {
 }
 
 impl Caller {
-    fn of(extensions: &http::Extensions) -> Self {
+    pub(crate) fn of(extensions: &http::Extensions) -> Self {
         if let Some(connection) = extensions.get::<PqConnectInfo>() {
             return Self::Peer(connection.peer_id);
         }
@@ -177,6 +181,27 @@ impl Traffic {
         };
         tally.calls.fetch_add(1, Ordering::Relaxed);
         tally
+    }
+
+    /// Of `callers`, how many called ListShardLegacyCoins since the last
+    /// read, and how many a method other than it and ListShardCoins.
+    pub(crate) fn also_calling(&self, callers: &HashSet<Caller>) -> (usize, usize) {
+        let known = methods();
+        let (mut legacy, mut others) = (HashSet::new(), HashSet::new());
+        for (index, tallies) in self.methods.iter().enumerate() {
+            let found = match known.paths.get(index).copied() {
+                Some(LIST_COINS) => continue,
+                Some(LIST_LEGACY_COINS) => &mut legacy,
+                _ => &mut others,
+            };
+            let tallies = tallies.lock();
+            let called = tallies
+                .each
+                .iter()
+                .filter(|(_, tally)| tally.calls.load(Ordering::Relaxed) > 0);
+            found.extend(called.filter_map(|(caller, _)| callers.get(caller)));
+        }
+        (legacy.len(), others.len())
     }
 
     /// What each used method moved since the last read, which starts every

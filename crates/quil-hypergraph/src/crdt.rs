@@ -8737,6 +8737,11 @@ impl HypergraphCrdt {
         Ok(snapshot)
     }
 
+    /// See [`SnapshotManager::scan_remaining`].
+    pub fn scan_snapshot_remaining(&self, id: &[u8; 32]) -> Option<std::time::Duration> {
+        self.snapshot_mgr.scan_remaining(id)
+    }
+
     pub fn known_snapshot_roots(&self) -> Vec<Vec<u8>> {
         self.snapshot_mgr.known_roots()
     }

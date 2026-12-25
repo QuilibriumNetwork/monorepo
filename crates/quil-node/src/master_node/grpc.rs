@@ -470,6 +470,19 @@ fn expire_composite_scans(scans: &mut std::collections::HashMap<[u8; 32], Compos
     }
 }
 
+/// How long every store of `scan` keeps its snapshot, and the scan itself.
+#[cfg(any(test, feature = "confidential-tokens"))]
+fn composite_scan_remaining(
+    scan: &CompositeScan,
+    sources: &[(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)],
+) -> Option<std::time::Duration> {
+    let own = SCAN_MAX_AGE.saturating_sub(scan.created.elapsed());
+    scan.stores.iter().try_fold(own, |least, (filter, id)| {
+        let (_, crdt) = sources.iter().find(|(held, _)| held == filter)?;
+        Some(least.min(crdt.scan_snapshot_remaining(id)?))
+    })
+}
+
 /// The peer listener's deadline for a PQNoise handshake.
 const PQ_HANDSHAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -1701,6 +1714,21 @@ impl quil_types::store::CoinWitnessProvider for CrdtCoinWitness {
             cursor: result.cursor,
             has_more: result.has_more,
         }))
+    }
+
+    #[cfg(feature = "confidential-tokens")]
+    fn coin_scan_remaining(
+        &self,
+        domain: &[u8; 32],
+        snapshot_id: &[u8; 32],
+    ) -> Option<std::time::Duration> {
+        let sources = self.coin_sources(domain);
+        if let [(_, crdt)] = sources.as_slice() {
+            return crdt.scan_snapshot_remaining(snapshot_id);
+        }
+        // Held while a page of another scan is read.
+        let scans = self.composite_scans.try_lock()?;
+        composite_scan_remaining(scans.get(snapshot_id)?, &sources)
     }
 
     #[cfg(feature = "confidential-tokens")]
@@ -4366,7 +4394,15 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     }
     let node_rpc = node_rpc_builder;
 
-    sup.run_until_cancelled("rpc-traffic-log", |_token| crate::rpc_traffic_log::run());
+    let scan_pacer = quil_rpc::scan_pacer::ScanPacer::new(
+        config.p2p.stream_scan_pacing,
+        config.p2p.stream_scan_burst_bytes,
+        config.p2p.stream_scan_bytes_per_hour,
+    );
+    sup.run_until_cancelled("rpc-traffic-log", {
+        let scans = scan_pacer.clone();
+        |_token| crate::rpc_traffic_log::run(scans)
+    });
 
     let stream_addr = match crate::util::multiaddr::stream_listen_host_port(
         &config.p2p.stream_listen_multiaddr,
@@ -4459,6 +4495,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                                 as Arc<dyn quil_types::store::CoinWitnessProvider>,
                             application_coverage.clone(),
                         )
+                        .with_scan_pacer(scan_pacer)
                         .with_vertex_stores(
                             hg_store.clone() as Arc<dyn quil_types::store::HypergraphStore>,
                             app_hypergraph_stores.clone(),
@@ -6838,6 +6875,40 @@ mod coverage_tests {
 #[cfg(test)]
 mod composite_scan_tests {
     use super::*;
+
+    /// A scan over several stores lives as long as the first snapshot
+    /// released, and not at all once a store dropped its own.
+    #[test]
+    fn a_composite_scan_remains_as_long_as_its_shortest_store() {
+        let minutes = |minutes: u64| std::time::Duration::from_secs(minutes * 60);
+        let sources: Vec<_> = (0..2).map(|n| (vec![n], store())).collect();
+        let mut stores: Vec<_> = sources
+            .iter()
+            .map(|(filter, crdt)| {
+                let view = crdt.acquire_or_capture_scan_snapshot(None).unwrap();
+                (filter.clone(), view.unwrap().scan_id.unwrap())
+            })
+            .collect();
+        let now = std::time::Instant::now();
+        let scan = |stores, created| CompositeScan {
+            stores,
+            root_record: None,
+            change_sources: None,
+            created,
+            used: now,
+            pages: 0,
+        };
+        let left = composite_scan_remaining(&scan(stores.clone(), now), &sources).unwrap();
+        assert!(left > SCAN_MAX_AGE - minutes(1) && left < SCAN_MAX_AGE);
+        let older = scan(stores.clone(), now - minutes(20));
+        let left = composite_scan_remaining(&older, &sources).unwrap();
+        assert!(
+            left > SCAN_MAX_AGE - minutes(21) && left <= SCAN_MAX_AGE - minutes(20),
+            "an old scan has {left:?} left"
+        );
+        stores[1].1 = [9; 32];
+        assert_eq!(composite_scan_remaining(&scan(stores, now), &sources), None);
+    }
 
     #[test]
     fn a_full_composite_scan_table_rejects_before_worker_capture() {

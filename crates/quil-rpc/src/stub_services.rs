@@ -25,6 +25,8 @@ use quil_types::proto::node::node_service_server::NodeService as _;
 use quil_types::proto::node::{self, connectivity_service_server::ConnectivityService};
 use quil_types::store::ClockStore;
 
+use crate::scan_pacer::{ScanPacer, Visitor};
+
 // =====================================================================
 // AppShardService — shard frame/proposal reads
 // =====================================================================
@@ -224,6 +226,8 @@ pub struct AppShardRpcServer {
     /// handlers are installed here: a peer with incomplete coverage refuses
     /// instead of recursively forwarding the request.
     reads: crate::node_service::NodeRpcServer,
+    /// Counts and paces peers' coin scans; `None` when switched off.
+    pacer: Option<Arc<ScanPacer>>,
 }
 
 impl AppShardRpcServer {
@@ -260,7 +264,14 @@ impl AppShardRpcServer {
         Self {
             provider,
             reads: crate::node_service::NodeRpcServer::new(),
+            pacer: None,
         }
+    }
+
+    /// Count peers' coin scans, and pace them as `pacer` is set to.
+    pub fn with_scan_pacer(mut self, pacer: Option<Arc<ScanPacer>>) -> Self {
+        self.pacer = pacer;
+        self
     }
 
     /// Serve peer coin scans from `coins`, for applications `coverage` admits.
@@ -332,8 +343,15 @@ impl AppShardService for AppShardRpcServer {
         &self,
         request: Request<global::ListShardCoinsRequest>,
     ) -> Result<Response<global::ListShardCoinsResponse>, Status> {
+        let visitor = Visitor::of(request.extensions());
         let req = request.into_inner();
-        let page = self
+        // The wait comes before the scan slot `list_coins` takes.
+        let turn = match (&self.pacer, visitor) {
+            (Some(pacer), Some(visitor)) => Some(pacer.turn(visitor, &req).await),
+            _ => None,
+        };
+        let domain = req.domain.clone();
+        let answer = self
             .reads
             .list_coins(Request::new(node::ListCoinsRequest {
                 domain: req.domain,
@@ -341,8 +359,15 @@ impl AppShardService for AppShardRpcServer {
                 after: req.after,
                 max_coins: req.max_coins,
             }))
-            .await?
-            .into_inner();
+            .await;
+        if let Some(turn) = turn {
+            turn.answered(&answer, |id| {
+                let domain = domain.as_slice().try_into().ok()?;
+                let coins = self.reads.coin_witness_provider.as_ref()?;
+                coins.coin_scan_remaining(&domain, id)
+            });
+        }
+        let page = answer?.into_inner();
         Ok(Response::new(global::ListShardCoinsResponse {
             change_cursor: page.change_cursor,
             network: page.network,
@@ -403,6 +428,7 @@ impl AppShardService for AppShardRpcServer {
         &self,
         request: Request<global::ListLegacyCoinsRequest>,
     ) -> Result<Response<global::ListLegacyCoinsResponse>, Status> {
+        let visitor = Visitor::of(request.extensions());
         let (domain, owner, after) =
             crate::node_service::legacy_coins_request(request.into_inner())?;
         let page = self
@@ -410,9 +436,11 @@ impl AppShardService for AppShardRpcServer {
             .legacy_coins_local(domain, owner, after)
             .await?
             .ok_or_else(|| Status::unavailable("this node keeps no complete legacy coin index"))?;
-        Ok(Response::new(crate::node_service::legacy_coins_response(
-            page, after,
-        )?))
+        let page = crate::node_service::legacy_coins_response(page, after)?;
+        if let (Some(pacer), Some(visitor)) = (&self.pacer, visitor) {
+            pacer.listed_legacy(&visitor, &page);
+        }
+        Ok(Response::new(page))
     }
 
     async fn list_shard_escrows(

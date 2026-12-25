@@ -111,7 +111,39 @@ pub struct P2PConfig {
     /// the listener counts and logs what it would refuse.
     #[serde(default = "default_true")]
     pub stream_enforce_answer_budget: bool,
+    /// What the peer gRPC listener does with the coin scans of a peer past
+    /// its budget: `count` (the default) answers at once and logs what `on`
+    /// would delay, `on` spreads the pages out within the time their
+    /// snapshot lives, `off` does neither. No page is refused, and this
+    /// node's own wallet is never delayed.
+    #[serde(default)]
+    pub stream_scan_pacing: ScanPacing,
+    /// Bytes of coin scans a peer can take at once before its pages are
+    /// spread out; 0 (the default) is [`DEFAULT_SCAN_BURST_BYTES`].
+    #[serde(default)]
+    pub stream_scan_burst_bytes: u64,
+    /// Bytes of coin scans an hour gives back to a peer's budget; 0 (the
+    /// default) is [`DEFAULT_SCAN_BYTES_PER_HOUR`].
+    #[serde(default)]
+    pub stream_scan_bytes_per_hour: u64,
 }
+
+/// See [`P2PConfig::stream_scan_pacing`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanPacing {
+    Off,
+    #[default]
+    Count,
+    On,
+}
+
+/// Six full scans of the QUIL shard's 36,669 coins, about 15,190 bytes each.
+/// Provisional, until the counts of `streamScanPacing: count` are in.
+pub const DEFAULT_SCAN_BURST_BYTES: u64 = 3_342_000_000;
+
+/// One such scan an hour. Provisional as well.
+pub const DEFAULT_SCAN_BYTES_PER_HOUR: u64 = 557_000_000;
 
 fn default_true() -> bool {
     true
@@ -162,6 +194,9 @@ impl std::fmt::Debug for P2PConfig {
             stream_enforce_committee_budget,
             stream_enforce_prover_budget,
             stream_enforce_answer_budget,
+            stream_scan_pacing,
+            stream_scan_burst_bytes,
+            stream_scan_bytes_per_hour,
         } = self;
         let peer_priv_key = if peer_priv_key.is_empty() {
             "unset"
@@ -205,6 +240,9 @@ impl std::fmt::Debug for P2PConfig {
             )
             .field("stream_enforce_prover_budget", stream_enforce_prover_budget)
             .field("stream_enforce_answer_budget", stream_enforce_answer_budget)
+            .field("stream_scan_pacing", stream_scan_pacing)
+            .field("stream_scan_burst_bytes", stream_scan_burst_bytes)
+            .field("stream_scan_bytes_per_hour", stream_scan_bytes_per_hour)
             .finish()
     }
 }

@@ -443,6 +443,31 @@ rewardStrategy: "custom-strategy"
     }
 
     #[test]
+    fn scan_pacing_counts_by_default_and_reads_its_bare_words() {
+        let p: P2PConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(p.stream_scan_pacing, ScanPacing::Count);
+        assert_eq!(p.stream_scan_burst_bytes, 0);
+        for (word, mode) in [
+            ("off", ScanPacing::Off),
+            ("count", ScanPacing::Count),
+            ("on", ScanPacing::On),
+        ] {
+            let p: P2PConfig = serde_yaml::from_str(&format!(
+                "streamScanPacing: {word}\nstreamScanBurstBytes: 5\nstreamScanBytesPerHour: 7\n"
+            ))
+            .unwrap();
+            let saved = serde_yaml::to_string(&p).unwrap();
+            for p in [p, serde_yaml::from_str(&saved).unwrap()] {
+                assert_eq!(p.stream_scan_pacing, mode, "{word}");
+                assert_eq!(
+                    (p.stream_scan_burst_bytes, p.stream_scan_bytes_per_hour),
+                    (5, 7)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn apply_defaults_populates_p2p_stream_addr_when_empty() {
         let mut p = P2PConfig::default();
         p.stream_listen_multiaddr = String::new();

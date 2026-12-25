@@ -2596,7 +2596,7 @@ mod tests {
         assert_eq!(last.cursor, Some([1; 32]));
     }
 
-    async fn serve(peer: Peer) -> (String, Arc<AtomicU64>) {
+    async fn serve(peer: impl AppShardService) -> (String, Arc<AtomicU64>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
         let accepted = Arc::new(AtomicU64::new(0));
@@ -3743,6 +3743,96 @@ mod tests {
             }
             snapshot = Some(page.snapshot_id);
             after = page.cursor;
+        }
+    }
+
+    struct NoFrames;
+
+    #[tonic::async_trait]
+    impl quil_rpc::stub_services::AppShardFrameProvider for NoFrames {
+        async fn get_app_shard_frame(
+            &self,
+            _: Vec<u8>,
+            _: u64,
+        ) -> Result<Option<quil_types::proto::global::AppShardFrame>, Status> {
+            Err(Status::unimplemented("not served"))
+        }
+    }
+
+    /// An archive's store of 200 coins in one snapshot.
+    struct Coins;
+
+    impl quil_types::store::CoinWitnessProvider for Coins {
+        fn coin_page(
+            &self,
+            _: &[u8; 32],
+            _: Option<&[u8; 32]>,
+            after: Option<&[u8; 32]>,
+        ) -> quil_types::error::Result<Option<CoinPageData>> {
+            let first = after.map_or(1, |after| after[0] + 1);
+            let listed: Vec<u8> = (first..=200).take(8).collect();
+            let mut root_record = vec![0; 8 + 32 + 1 + 8 + 4 * 1216];
+            root_record[..8].copy_from_slice(b"QCT3RT\0\x02");
+            root_record[40] = 1;
+            root_record[41] = 200;
+            let last = listed.last().copied().unwrap_or(200);
+            Ok(Some(CoinPageData {
+                change_cursor: Vec::new(),
+                network: [0; 32],
+                snapshot_id: [7; 32],
+                root_record,
+                coins: listed
+                    .iter()
+                    .map(|coin| CoinData {
+                        address: [*coin; 32],
+                        frame_number: 1,
+                        position: u64::from(*coin),
+                        owner: vec![0; 3648],
+                        commitment: vec![0; 10368],
+                        memo: vec![0; 1115],
+                    })
+                    .collect(),
+                cursor: Some([last; 32]),
+                has_more: last < 200,
+            }))
+        }
+
+        fn coin_scan_remaining(&self, _: &[u8; 32], _: &[u8; 32]) -> Option<Duration> {
+            Some(Duration::from_secs(3600))
+        }
+    }
+
+    /// A node forwarding its wallet's scan gets the same coins from an
+    /// archive that paces it, counts it or does neither.
+    #[tokio::test]
+    async fn a_forwarded_scan_reads_the_same_coins_paced_and_unpaced() {
+        use quil_config::ScanPacing;
+        for mode in [ScanPacing::Off, ScanPacing::Count, ScanPacing::On] {
+            // No burst, and a refill of a 64-coin page in about 2 s.
+            let pacer = quil_rpc::scan_pacer::ScanPacer::new(mode, 1, 1_750_000_000);
+            let archive =
+                quil_rpc::stub_services::AppShardRpcServer::with_provider(Arc::new(NoFrames))
+                    .with_coin_scan(Arc::new(Coins), Arc::new(|_| true))
+                    .with_scan_pacer(pacer.clone());
+            let (endpoint, _) = serve(archive).await;
+            let reader = plaintext_reader(&endpoint, Duration::from_secs(20)).await;
+            let coins = read_scan(&reader, None, None).await.expect("the scan ends");
+            assert_eq!(
+                coins,
+                (1..=200).collect::<Vec<u8>>(),
+                "other coins with pacing {mode:?}"
+            );
+            let traffic = quil_rpc::rpc_traffic::Traffic::new();
+            let report = pacer.and_then(|pacer| pacer.take(&traffic));
+            assert_eq!(
+                report.map(|report| (report.pages_wait, report.delayed_pages)),
+                match mode {
+                    ScanPacing::Off => None,
+                    ScanPacing::Count => Some((false, 3)),
+                    ScanPacing::On => Some((true, 3)),
+                },
+                "{mode:?}"
+            );
         }
     }
 

@@ -1,12 +1,15 @@
 //! Every ten minutes, the bytes this node's gRPC listeners served and its
-//! own calls moved, by method, beside what its network interface carried.
+//! own calls moved, by method, beside what its network interface carried,
+//! and the wallet coin scans peers paged here.
 //!
 //! A line names methods the services define, and counts callers: it never
 //! names a peer, an address, a shard or a path a caller sent.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use quil_rpc::rpc_traffic::{self, MethodTraffic};
+use quil_rpc::scan_pacer::{ScanPacer, ScanReport};
 use tracing::{info, warn};
 
 const EVERY: Duration = Duration::from_secs(600);
@@ -255,12 +258,47 @@ fn interface_bytes(dev: &str, name: &str) -> Option<Moved> {
     })
 }
 
-/// Logs each interval's traffic until dropped.
-pub async fn run() -> anyhow::Result<()> {
+/// The line of the wallet coin scans peers paged here in one interval.
+fn log_scans(scans: &ScanReport, snapshots_evicted: u64, interval: Duration) {
+    info!(
+        interval_s = interval.as_secs(),
+        pages_wait = scans.pages_wait,
+        callers = scans.callers,
+        scans_started = scans.scans_started,
+        scans_finished = scans.scans_finished,
+        scans_expired = scans.scans_expired,
+        scans_per_caller_p50 = scans.scans_per_caller_p50,
+        scans_per_caller_max = scans.scans_per_caller_max,
+        scans_at_once_max = scans.scans_at_once_max,
+        scan_p50_s = scans.scan_p50.as_secs_f32(),
+        scan_p95_s = scans.scan_p95.as_secs_f32(),
+        scan_max_s = scans.scan_max.as_secs_f32(),
+        page_entries_max = scans.page_entries_max,
+        callers_listing_legacy_coins = scans.callers_listing_legacy_coins,
+        callers_of_other_methods = scans.callers_of_other_methods,
+        callers_sharing_an_address = scans.callers_sharing_an_address,
+        snapshots_evicted,
+        delayed_pages = scans.delayed_pages,
+        delayed_bytes = scans.delayed_bytes,
+        delay_s = scans.delay.as_secs(),
+        unpaced_pages = scans.unpaced_pages,
+        "wallet coin scans peers paged here; with pages_wait false (p2p.streamScanPacing: \
+         count) the delays are what pages past a peer's budget would have waited, at most, and \
+         nothing waited; scans_expired outlived their snapshot and must restart, as must those \
+         of snapshots_evicted, released for newer scans; unpaced_pages never wait, for want of \
+         room or of a scan's size or age"
+    );
+}
+
+/// Logs each interval's traffic, and what `scans` counted, until dropped.
+pub async fn run(scans: Option<Arc<ScanPacer>>) -> anyhow::Result<()> {
     let mut before = read_interface().await;
     let mut since = Instant::now();
     loop {
         tokio::time::sleep(EVERY).await;
+        // Before the traffic, whose read starts the callers' counts anew.
+        let paged = (scans.as_ref()).and_then(|scans| scans.take(rpc_traffic::peer_listener()));
+        let evicted = quil_hypergraph::snapshot::take_scan_evictions();
         let report = Report::new(
             &rpc_traffic::peer_listener().take(),
             &rpc_traffic::node_service().take(),
@@ -272,6 +310,15 @@ pub async fn run() -> anyhow::Result<()> {
             .zip(before.as_ref())
             .and_then(|(now, before)| now.since(before));
         report.log(since.elapsed(), carried);
+        if let Some(paged) = paged {
+            log_scans(&paged, evicted, since.elapsed());
+        } else if evicted > 0 {
+            info!(
+                snapshots_evicted = evicted,
+                "wallet coin scan snapshots released for newer scans; a wallet still paging one \
+                 must restart its scan"
+            );
+        }
         since = Instant::now();
         before = now;
     }

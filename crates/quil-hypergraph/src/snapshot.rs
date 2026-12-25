@@ -28,6 +28,7 @@
 //! - Closed managers reject all subsequent operations.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -237,6 +238,15 @@ pub const SCAN_IDLE: Duration = Duration::from_secs(300);
 /// minutes, so an hour covers it with ~1.6x margin (~320,000 coins), while
 /// bounding the data a scan can hold back to one hour of churn.
 pub const SCAN_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// Scan snapshots this process released for [`MAX_SCAN_GENERATIONS`].
+static SCAN_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Scan snapshots released since the last call to make room for newer ones,
+/// in every store of this process. A client still paging one must restart.
+pub fn take_scan_evictions() -> u64 {
+    SCAN_EVICTIONS.swap(0, Ordering::Relaxed)
+}
 
 /// A scan-only generation and its use.
 struct ScanGeneration {
@@ -501,6 +511,16 @@ impl SnapshotManager {
         Some(g.touch_scan(index))
     }
 
+    /// How long the scan-only generation `id` can still be paged; `None` when
+    /// it is not retained or the manager is busy. Not a use of the scan.
+    pub fn scan_remaining(&self, id: &[u8; 32]) -> Option<Duration> {
+        let g = self.inner.try_read().ok()?;
+        g.scans
+            .iter()
+            .find(|s| s.handle.scan_id.as_ref() == Some(id))
+            .map(|s| SCAN_MAX_AGE.saturating_sub(s.created.elapsed()))
+    }
+
     /// The newest scan-only generation, when it was captured at the owner's
     /// commit count `commits` (nothing committed since), for a new scan to
     /// share: wallets starting between two commits page one snapshot, and
@@ -573,6 +593,7 @@ impl SnapshotManager {
                 break;
             };
             g.scans.remove(oldest);
+            SCAN_EVICTIONS.fetch_add(1, Ordering::Relaxed);
         }
         g.scan_ticks += 1;
         let (now, tick) = (Instant::now(), g.scan_ticks);
@@ -949,6 +970,33 @@ mod tests {
             );
         }
         assert_eq!(m.inner.read().unwrap().scans.len(), MAX_SCAN_GENERATIONS);
+    }
+
+    /// A client still paging an evicted scan must restart it, so evictions
+    /// are counted; a snapshot's remaining life runs from its capture and
+    /// asking for it does not keep it.
+    #[test]
+    fn evictions_are_counted_and_a_scan_knows_its_remaining_life() {
+        let m = SnapshotManager::new();
+        let publish = |frame| {
+            m.publish_scan_only(frame, snap_with("vertex", "adds", shard(1), vec![1]))
+                .unwrap()
+                .scan_id
+                .unwrap()
+        };
+        let id = publish(0);
+        take_scan_evictions();
+        elapse_scans(&m, Duration::from_secs(100));
+        let left = m.scan_remaining(&id).unwrap();
+        let expected = SCAN_MAX_AGE - Duration::from_secs(100);
+        assert!(left <= expected && left > expected - Duration::from_secs(60));
+        for frame in 1..=MAX_SCAN_GENERATIONS as u64 + 2 {
+            m.scan_remaining(&id);
+            publish(frame);
+        }
+        assert_eq!(m.scan_remaining(&id), None, "asking kept the scan");
+        // Other tests of this process may evict too.
+        assert!(take_scan_evictions() >= 3, "evictions not counted");
     }
 
     /// Advance every retained scan's clock by `by`, as if `by` had passed.
