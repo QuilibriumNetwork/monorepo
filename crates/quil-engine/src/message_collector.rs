@@ -5,7 +5,7 @@
 //! drains the buffer for the current rank when producing a frame.
 //! Messages older than the retention window are automatically pruned.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,8 @@ mod held_seal_tests;
 mod precommit_copy;
 #[cfg(test)]
 mod precommit_copy_tests;
+#[cfg(test)]
+mod proposal_share_tests;
 #[cfg(test)]
 mod seal_claim_tests;
 #[cfg(test)]
@@ -126,9 +128,10 @@ struct CollectedMessage {
     class: Class,
     /// What it carries, for its rank's fill by kind.
     kind: Kind,
-    /// A committee handoff held in its rank's reserve
-    /// ([`HANDOFF_BYTES_PER_RANK`]), not the room outside it: set as its
-    /// rank buffer takes it ([`RankBuffer::add`]).
+    /// A committee handoff or prover lifecycle operation held in its rank's
+    /// reserve ([`HANDOFF_BYTES_PER_RANK`], [`LIFECYCLE_BYTES_PER_RANK`]),
+    /// not the room outside it: set as its rank buffer takes it
+    /// ([`RankBuffer::add`]).
     reserve: bool,
     /// For a persistent-sector capacity message: its member, and which
     /// precommit it is.
@@ -189,6 +192,12 @@ struct CollectedMessage {
     /// peer that relayed it ([`sender_share`]). `None` for this node's own
     /// messages and in a collector keeping class shares.
     rank_sender: Option<[u8; 32]>,
+    /// For a prover lifecycle operation in a collector keeping class shares:
+    /// the peer that delivered it ([`sender_share`]). The sender holding the
+    /// least of the room kept for such operations goes first in it
+    /// ([`take_lifecycle`], [`RankBuffer::displaced_by`]). `None` for this
+    /// node's own, one sender like any other.
+    lifecycle_sender: Option<[u8; 32]>,
     /// It was carried to a later rank ([`MessageCollector::carry_forward`]):
     /// it counts toward its relay's carried share
     /// ([`CARRIED_MESSAGES_PER_RELAY`]), not the share that relay's
@@ -298,6 +307,7 @@ impl CollectedMessage {
             deferred: false,
             refused: false,
             rank_sender: None,
+            lifecycle_sender: None,
             carried: false,
             admitted: 0,
             proofs: Vec::new(),
@@ -312,6 +322,7 @@ impl CollectedMessage {
         }
         // The same message from the same sender: its record carries over.
         copy.rank_sender = self.rank_sender;
+        copy.lifecycle_sender = self.lifecycle_sender;
         copy.sender = self.sender;
         copy.prover = self.prover;
         copy.vouched = self.vouched;
@@ -331,6 +342,13 @@ impl CollectedMessage {
     /// [`OTHER_SEAL_BYTES_HELD`].
     fn held_seal(&self) -> bool {
         self.seal && !self.proof && self.capacity.is_none()
+    }
+
+    /// A prover lifecycle operation ([`Kind::lifecycle`]) that may take the
+    /// room kept for them, in a proposal and in a rank: one over
+    /// [`LIFECYCLE_BYTES_PER_OPERATION`] waits with every other message.
+    fn lifecycle(&self) -> bool {
+        self.kind.lifecycle() && self.data.len() <= LIFECYCLE_BYTES_PER_OPERATION
     }
 
     /// A held storage epoch proof whose window ended by `frame`, the next
@@ -475,6 +493,28 @@ impl Kind {
         kind
     }
 
+    /// An operation of a prover's lifecycle: it joins, confirms or rejects a
+    /// seat, pauses, resumes, leaves, is kicked, or changes its own record.
+    /// A bundle of several kinds is none; no sender in this tree makes one of
+    /// two lifecycle operations.
+    fn lifecycle(self) -> bool {
+        use quil_execution::global_engine::MessageKindGlobal as Of;
+        matches!(
+            self,
+            Self::Global(
+                Of::ProverJoin
+                    | Of::ProverConfirm
+                    | Of::ProverReject
+                    | Of::ProverPause
+                    | Of::ProverResume
+                    | Of::ProverLeave
+                    | Of::ProverKick
+                    | Of::ProverUpdate
+                    | Of::SeniorityMerge
+            )
+        )
+    }
+
     /// Its place in a rank's fill ([`Fill`]).
     fn index(self) -> usize {
         use quil_execution::global_engine::MessageKindGlobal;
@@ -518,6 +558,15 @@ impl Default for Fill {
     }
 }
 
+impl std::ops::AddAssign for Fill {
+    fn add_assign(&mut self, other: Self) {
+        for (sum, (count, bytes)) in self.0.iter_mut().zip(other.0) {
+            sum.0 += count;
+            sum.1 += bytes;
+        }
+    }
+}
+
 impl std::fmt::Display for Fill {
     /// `kind=messages/bytes` for each kind held, most bytes first, or `none`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -536,6 +585,36 @@ impl std::fmt::Display for Fill {
             .iter()
             .map(|(index, (count, bytes))| format!("{}={count}/{bytes}", Kind::label(*index)))
             .collect();
+        f.write_str(&parts.join(","))
+    }
+}
+
+/// What a GLOBAL proposal left for a later frame of each kind ([`Kind`]), as
+/// (messages, bytes, the oldest's age in ranks).
+struct Left([(usize, usize, u64); KINDS]);
+
+impl Left {
+    /// Count `candidate`, left by a proposal of `rank`.
+    fn note(&mut self, rank: u64, candidate: &Candidate) {
+        let left = &mut self.0[candidate.2.kind.index()];
+        left.0 += 1;
+        left.1 += candidate.2.data.len();
+        left.2 = left.2.max(rank.saturating_sub(candidate.0));
+    }
+}
+
+impl std::fmt::Display for Left {
+    /// `kind=messages/bytes/ranks` for each kind left, or `none`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let left = self.0.iter().enumerate().filter(|(_, left)| left.0 > 0);
+        let parts: Vec<String> = left
+            .map(|(index, (count, bytes, age))| {
+                format!("{}={count}/{bytes}/{age}", Kind::label(index))
+            })
+            .collect();
+        if parts.is_empty() {
+            return f.write_str("none");
+        }
         f.write_str(&parts.join(","))
     }
 }
@@ -1449,10 +1528,13 @@ pub fn allowance_takes(
 /// of the rank (16 MiB) no longer did once the shares grew to 22 MiB
 /// (2026-11-15): with both full beside a flood, every header was refused.
 /// It also holds the committee handoffs' part ([`HANDOFF_BYTES_PER_RANK`])
-/// beside them. The other classes keep 34 MiB, nearly three proposals'
+/// and the prover lifecycle operations' ([`LIFECYCLE_BYTES_PER_RANK`])
+/// beside them. The other classes keep 33 MiB, nearly three proposals'
 /// worth.
-const RESERVED_MESSAGES_PER_RANK: usize = MAX_MESSAGES_PER_RANK / 4 + HANDOFF_MESSAGES_PER_RANK;
-const RESERVED_BYTES_PER_RANK: usize = (28 << 20) + HANDOFF_BYTES_PER_RANK;
+const RESERVED_MESSAGES_PER_RANK: usize =
+    MAX_MESSAGES_PER_RANK / 4 + HANDOFF_MESSAGES_PER_RANK + LIFECYCLE_MESSAGES_PER_RANK;
+const RESERVED_BYTES_PER_RANK: usize =
+    (28 << 20) + HANDOFF_BYTES_PER_RANK + LIFECYCLE_BYTES_PER_RANK;
 
 /// The part of a rank's reserved room committee handoffs ([`Class::Handoff`])
 /// may hold once the room outside the reserve is full. Successor committees
@@ -1461,17 +1543,34 @@ const RESERVED_BYTES_PER_RANK: usize = (28 << 20) + HANDOFF_BYTES_PER_RANK;
 /// archive's boundary burst were the room outside the reserve full while
 /// the reserve had room, and each refused handoff waited about 30 s for a
 /// resend. The reserve grows by this part, so the room shard frame headers
-/// and storage epoch proofs keep is unchanged.
+/// and storage epoch proofs keep is unchanged. While prover lifecycle
+/// operations leave theirs idle ([`LIFECYCLE_BYTES_PER_RANK`]), handoffs may
+/// hold it too, until one arrives that needs it
+/// ([`RankBuffer::displaced_by`]): with both and the room outside the
+/// reserve, a rank holds the largest burst measured, 646 handoffs of 37.7 MB
+/// together.
 const HANDOFF_MESSAGES_PER_RANK: usize = 1024;
 const HANDOFF_BYTES_PER_RANK: usize = 2 << 20;
 
+/// The part of a rank's reserved room prover lifecycle operations
+/// ([`CollectedMessage::lifecycle`]) may hold once the room outside the
+/// reserve is full: what a proposal keeps for them
+/// ([`LIFECYCLE_BYTES_PER_PROPOSAL`]), so other messages filling a rank
+/// refuse none a proposal has room for. The reserve grows by it, as by the
+/// handoffs' part. Once it is full, an operation takes the place of the
+/// newest of the sender holding the most of what ran out, messages or bytes,
+/// if its own sender then holds less of that ([`RankBuffer::displaced_by`]).
+const LIFECYCLE_MESSAGES_PER_RANK: usize = 1024;
+const LIFECYCLE_BYTES_PER_RANK: usize = LIFECYCLE_BYTES_PER_PROPOSAL;
+
 /// What of a rank's reserved room only verified shard frame headers may
 /// use, with both shares of held storage epoch proofs, the share of
-/// unverified carriers and the committee handoffs' part full. Headers keep 6 MiB beside the proofs, what they
+/// unverified carriers, the committee handoffs' part and the prover
+/// lifecycle operations' full. Headers keep 6 MiB beside the proofs, what they
 /// kept before the shares grew (16 MiB less 6 and 4 MiB), the unverified
 /// share ([`UNVERIFIED_BYTES_PER_RANK`]) and this floor; their count, the
 /// reserved count less the held proofs' places, the unverified share and
-/// the handoffs' part.
+/// those two parts.
 /// The floor's bytes hold about 99 headers of median size; its count, 48
 /// a shard at the most shards seen producing at once (164).
 const VERIFIED_HEADERS_PER_RANK: usize = 8000;
@@ -1482,6 +1581,7 @@ const _: () = assert!(
         + UNVERIFIED_BYTES_PER_RANK
         + VERIFIED_HEADER_BYTES_PER_RANK
         + HANDOFF_BYTES_PER_RANK
+        + LIFECYCLE_BYTES_PER_RANK
         <= RESERVED_BYTES_PER_RANK
 );
 const _: () = assert!(
@@ -1490,6 +1590,7 @@ const _: () = assert!(
         + UNVERIFIED_PER_RANK
         + VERIFIED_HEADERS_PER_RANK
         + HANDOFF_MESSAGES_PER_RANK
+        + LIFECYCLE_MESSAGES_PER_RANK
         <= RESERVED_MESSAGES_PER_RANK
 );
 
@@ -1575,6 +1676,33 @@ const OTHER_CAPACITY_EVERY: u64 = 4;
 /// (`MAX_GLOBAL_FRAME_BYTES`), so this is leader policy: a leader of an
 /// older build carries 4 MiB, and frames of either build pass every vote.
 pub(crate) const SEAL_BYTES_PER_PROPOSAL: usize = 8 << 20;
+
+/// What a GLOBAL proposal keeps of its bytes for active provers' held
+/// storage epoch proofs, as far as they need it, whatever other messages
+/// wait: the largest proof a member sends (`STORAGE_SEAL_BYTES_PER_FRAME`),
+/// so the one due soonest always fits. At most a third of the proposal's.
+const SEAL_FLOOR_PER_PROPOSAL: usize = quil_types::consensus::STORAGE_SEAL_BYTES_PER_FRAME;
+
+/// That floor while active provers' committee handoffs wait for the same
+/// proposal: four proofs of about 0.65 MB, or the one due soonest if it is
+/// larger. Beside it and the shard proofs' floor, an epoch boundary's 646
+/// handoffs (37.7 MB) ride in seven frames, three before the first of them
+/// ages out; beside 4 MiB they took ten.
+const SEAL_FLOOR_BESIDE_HANDOFFS: usize = 11 << 18;
+
+/// What a GLOBAL proposal keeps of its bytes for prover lifecycle operations
+/// ([`CollectedMessage::lifecycle`]), as far as they need it, whatever other
+/// messages wait: thousands of them, as each weighs a few hundred bytes. At
+/// most a twelfth of the proposal's.
+const LIFECYCLE_BYTES_PER_PROPOSAL: usize = 1 << 20;
+
+/// The largest prover lifecycle operation that may take that room, or a
+/// rank's ([`LIFECYCLE_BYTES_PER_RANK`]).
+const LIFECYCLE_BYTES_PER_OPERATION: usize = LIFECYCLE_BYTES_PER_PROPOSAL / 4;
+
+/// A message over this many bytes, a proof aside, goes behind every smaller
+/// one in a GLOBAL proposal: ahead of them, one took the room of all.
+const LARGE_MESSAGE_BYTES: usize = 1 << 20;
 
 /// Bytes of storage epoch proofs ([`CollectedMessage::held_seal`]) from this
 /// node and active provers the GLOBAL collector holds across all its ranks:
@@ -1976,6 +2104,7 @@ fn held_refused(buffers: &HashMap<u64, RankBuffer>, key: &[u8; 32]) -> bool {
 /// rank and arrival order, to the lowest of those ranks holding one, up to
 /// a rank's caps ([`MessageCollector::prune_after_finalization`]). Counts
 /// the held proofs dropped in `drops`, and adds their seats to `dropped`.
+/// Returns the other messages dropped, by kind.
 #[cfg(test)]
 fn age_ranks(
     buffers: &mut HashMap<u64, RankBuffer>,
@@ -1983,8 +2112,8 @@ fn age_ranks(
     frame: u64,
     drops: &mut SealDrops,
     dropped: &mut Vec<window_seats::Dropped>,
-) {
-    age_ranks_retaining(buffers, cutoff, frame, drops, dropped, &|_| false);
+) -> Fill {
+    age_ranks_retaining(buffers, cutoff, frame, drops, dropped, &|_| false)
 }
 
 /// [`age_ranks`], keeping every message `retains` names too (the GLOBAL
@@ -1996,7 +2125,7 @@ fn age_ranks_retaining(
     drops: &mut SealDrops,
     dropped: &mut Vec<window_seats::Dropped>,
     retains: &dyn Fn(&[u8]) -> bool,
-) {
+) -> Fill {
     fn drop_aged(
         drops: &mut SealDrops,
         dropped: &mut Vec<window_seats::Dropped>,
@@ -2013,6 +2142,7 @@ fn age_ranks_retaining(
     let mut aged: Vec<u64> = buffers.keys().copied().filter(|r| *r < cutoff).collect();
     aged.sort_unstable();
     let mut carried: Option<(u64, RankBuffer)> = None;
+    let mut others = Fill::default();
     for rank in aged {
         let Some(buffer) = buffers.remove(&rank) else {
             continue;
@@ -2024,6 +2154,9 @@ fn age_ranks_retaining(
                 continue;
             }
             if !message.held_seal() {
+                let aged = &mut others.0[message.kind.index()];
+                aged.0 += 1;
+                aged.1 += message.data.len();
                 continue;
             }
             let within_lead = message
@@ -2047,6 +2180,7 @@ fn age_ranks_retaining(
     if let Some((rank, kept)) = carried {
         buffers.insert(rank, kept);
     }
+    others
 }
 
 /// How much more densely `a` carries seats than `b`: the seals and
@@ -2100,7 +2234,8 @@ pub enum Share {
     /// ([`SEAL_BYTES_PER_SENDER`]), or its copy of a seat it holds a proof of.
     Sender,
     /// The committee handoffs' part of the reserve
-    /// ([`HANDOFF_BYTES_PER_RANK`]), with the room outside it full.
+    /// ([`HANDOFF_BYTES_PER_RANK`]) and what prover lifecycle operations
+    /// leave of theirs, with the room outside it full.
     Handoff,
     /// The rank's shard frame carriers held unverified
     /// ([`UNVERIFIED_PER_RANK`]).
@@ -2175,11 +2310,15 @@ type SealSeat = ([u8; 32], [u8; 32]);
 /// What a rank buffer holds of each class with a share, as (messages, bytes).
 #[derive(Default)]
 struct Shares {
-    /// Outside [`Class::Reserved`], but for committee handoffs held in the
-    /// reserve.
+    /// Outside [`Class::Reserved`], but for committee handoffs and prover
+    /// lifecycle operations held in the reserve.
     unreserved: (usize, usize),
     /// Committee handoffs held in the reserve ([`CollectedMessage::reserve`]).
     handoff: (usize, usize),
+    /// Prover lifecycle operations held in the reserve.
+    lifecycle: (usize, usize),
+    /// Both, by arrival.
+    reserve: ReserveHeld,
     /// Every held message, by kind.
     kinds: Fill,
     /// Capacity messages, in all, from senders that are no known active
@@ -2209,6 +2348,97 @@ struct Shares {
     carried: HashMap<[u8; 32], (usize, usize)>,
     /// All carried records ([`CARRIED_MESSAGES_PER_RANK`]).
     carried_total: (usize, usize),
+}
+
+/// The sender a prover lifecycle operation is charged to
+/// ([`CollectedMessage::lifecycle_sender`]).
+type LifecycleSender = Option<[u8; 32]>;
+
+/// Senders of prover lifecycle operations by what they hold, as (messages,
+/// bytes).
+#[derive(Default)]
+struct Holders {
+    by_count: BTreeSet<(usize, usize, LifecycleSender)>,
+    by_bytes: BTreeSet<(usize, usize, LifecycleSender)>,
+}
+
+impl Holders {
+    fn add(&mut self, sender: LifecycleSender, (count, bytes): (usize, usize)) {
+        self.by_count.insert((count, bytes, sender));
+        self.by_bytes.insert((bytes, count, sender));
+    }
+
+    fn remove(&mut self, sender: LifecycleSender, (count, bytes): (usize, usize)) {
+        self.by_count.remove(&(count, bytes, sender));
+        self.by_bytes.remove(&(bytes, count, sender));
+    }
+
+    /// By messages, or by bytes.
+    fn by(&self, count: bool) -> &BTreeSet<(usize, usize, LifecycleSender)> {
+        if count {
+            &self.by_count
+        } else {
+            &self.by_bytes
+        }
+    }
+}
+
+/// The committee handoffs and prover lifecycle operations a rank holds in its
+/// reserve ([`CollectedMessage::reserve`]), so that what leaves for an
+/// arriving operation is found without reading every held message
+/// ([`RankBuffer::displaced_by`]).
+#[derive(Default)]
+struct ReserveHeld {
+    /// Each sender's operations, as arrival and bytes, and their total.
+    senders: HashMap<LifecycleSender, (usize, BTreeMap<u64, usize>)>,
+    /// Those senders by what they hold.
+    holders: Holders,
+    /// The handoffs, as arrival and bytes.
+    handoffs: BTreeMap<u64, usize>,
+}
+
+impl ReserveHeld {
+    /// Index `message`, held at `arrival`, if it is held in the reserve.
+    fn add(&mut self, arrival: u64, message: &CollectedMessage) {
+        let len = message.data.len();
+        if !message.reserve {
+            return;
+        }
+        if message.class == Class::Handoff {
+            self.handoffs.insert(arrival, len);
+            return;
+        }
+        let sender = message.lifecycle_sender;
+        let (bytes, held) = self.senders.entry(sender).or_default();
+        self.holders.remove(sender, (held.len(), *bytes));
+        *bytes += len;
+        held.insert(arrival, len);
+        self.holders.add(sender, (held.len(), *bytes));
+    }
+
+    /// Unindex `message`, held at `arrival`, as [`Self::add`] indexed it.
+    fn remove(&mut self, arrival: u64, message: &CollectedMessage) {
+        if !message.reserve {
+            return;
+        }
+        if message.class == Class::Handoff {
+            self.handoffs.remove(&arrival);
+            return;
+        }
+        let sender = message.lifecycle_sender;
+        let Some((bytes, held)) = self.senders.get_mut(&sender) else {
+            return;
+        };
+        self.holders.remove(sender, (held.len(), *bytes));
+        if let Some(len) = held.remove(&arrival) {
+            *bytes -= len;
+        }
+        if held.is_empty() {
+            self.senders.remove(&sender);
+        } else {
+            self.holders.add(sender, (held.len(), *bytes));
+        }
+    }
 }
 
 /// A rank's held storage epoch proofs ([`CollectedMessage::held_seal`]), for
@@ -2658,9 +2888,12 @@ impl Shares {
         let held = &mut self.kinds.0[message.kind.index()];
         held.0 += 1;
         held.1 += len;
-        if message.reserve {
+        if message.reserve && message.class == Class::Handoff {
             self.handoff.0 += 1;
             self.handoff.1 += len;
+        } else if message.reserve {
+            self.lifecycle.0 += 1;
+            self.lifecycle.1 += len;
         } else if message.class != Class::Reserved {
             self.unreserved.0 += 1;
             self.unreserved.1 += len;
@@ -2711,9 +2944,12 @@ impl Shares {
         let held = &mut self.kinds.0[message.kind.index()];
         held.0 -= 1;
         held.1 -= len;
-        if message.reserve {
+        if message.reserve && message.class == Class::Handoff {
             self.handoff.0 -= 1;
             self.handoff.1 -= len;
+        } else if message.reserve {
+            self.lifecycle.0 -= 1;
+            self.lifecycle.1 -= len;
         } else if message.class != Class::Reserved {
             self.unreserved.0 -= 1;
             self.unreserved.1 -= len;
@@ -2774,6 +3010,96 @@ impl Shares {
     }
 }
 
+/// What a rank would hold as messages leave it for an arriving prover
+/// lifecycle operation ([`RankBuffer::displaced_by`]), as (messages, bytes).
+struct Displacing<'a> {
+    len: usize,
+    /// What the operation's sender would hold of the operations' part.
+    would_hold: (usize, usize),
+    lifecycle: (usize, usize),
+    handoff: (usize, usize),
+    rank: (usize, usize),
+    /// The arrivals of those that leave.
+    leaving: Vec<u64>,
+    held: &'a ReserveHeld,
+    /// Each sender one of whose operations leaves, with those it keeps, the
+    /// newest first, and what they hold.
+    newest:
+        HashMap<LifecycleSender, std::iter::Rev<std::collections::btree_map::Iter<'a, u64, usize>>>,
+    reduced: Holders,
+}
+
+impl<'a> Displacing<'a> {
+    fn new(buffer: &'a RankBuffer, message: &CollectedMessage) -> Self {
+        let held = &buffer.shares.reserve;
+        let len = message.data.len();
+        let own = held.senders.get(&message.lifecycle_sender);
+        let (count, bytes) = own.map_or((0, 0), |(bytes, held)| (held.len(), *bytes));
+        Self {
+            len,
+            would_hold: (count + 1, bytes + len),
+            lifecycle: buffer.shares.lifecycle,
+            handoff: buffer.shares.handoff,
+            rank: (buffer.messages.len(), buffer.bytes),
+            leaving: Vec::new(),
+            held,
+            newest: HashMap::new(),
+            reduced: Holders::default(),
+        }
+    }
+
+    /// The operations' part has no room for the operation.
+    fn lifecycle_full(&self) -> bool {
+        self.lifecycle.0 >= LIFECYCLE_MESSAGES_PER_RANK
+            || self.lifecycle.1 + self.len > LIFECYCLE_BYTES_PER_RANK
+    }
+
+    fn rank_full(&self) -> bool {
+        self.rank.0 >= MAX_MESSAGES_PER_RANK || self.rank.1 + self.len > MAX_BYTES_PER_RANK
+    }
+
+    /// The handoffs' and the operations' parts together have none.
+    fn reserve_full(&self) -> bool {
+        self.handoff.0 + self.lifecycle.0 >= HANDOFF_MESSAGES_PER_RANK + LIFECYCLE_MESSAGES_PER_RANK
+            || self.handoff.1 + self.lifecycle.1 + self.len
+                > HANDOFF_BYTES_PER_RANK + LIFECYCLE_BYTES_PER_RANK
+    }
+
+    /// The handoffs hold more than their own part.
+    fn lent(&self) -> bool {
+        self.handoff.0 > HANDOFF_MESSAGES_PER_RANK || self.handoff.1 > HANDOFF_BYTES_PER_RANK
+    }
+
+    /// The newest operation of the sender holding the most, by messages
+    /// (`count`) or by bytes, leaves; `None` if the arriving one's sender
+    /// would not then hold less.
+    fn displace(&mut self, count: bool) -> Option<()> {
+        let whole = self.held.holders.by(count).iter().rev();
+        let whole = whole
+            .copied()
+            .find(|(_, _, s)| !self.newest.contains_key(s));
+        let (most, other, sender) = whole.max(self.reduced.by(count).last().copied())?;
+        let would_hold = if count {
+            self.would_hold.0
+        } else {
+            self.would_hold.1
+        };
+        if most <= would_hold {
+            return None;
+        }
+        let holds = if count { (most, other) } else { (other, most) };
+        let (_, operations) = self.held.senders.get(&sender)?;
+        let newest = self.newest.entry(sender);
+        let (arrival, freed) = newest.or_insert_with(|| operations.iter().rev()).next()?;
+        self.leaving.push(*arrival);
+        self.lifecycle = (self.lifecycle.0 - 1, self.lifecycle.1 - freed);
+        self.rank = (self.rank.0 - 1, self.rank.1 - freed);
+        self.reduced.remove(sender, holds);
+        self.reduced.add(sender, (holds.0 - 1, holds.1 - freed));
+        Some(())
+    }
+}
+
 /// Per-rank message buffer.
 struct RankBuffer {
     /// Held messages by arrival number, so in arrival order.
@@ -2803,6 +3129,7 @@ fn unindex(
     shares.remove(message);
     if let Some(arrival) = seen.remove(&message.hash) {
         shares.seal_ends.remove(arrival, message);
+        shares.reserve.remove(arrival, message);
     }
     verified.remove(&message.hash);
     if let Some(shard) = &message.shard {
@@ -2831,7 +3158,9 @@ impl RankBuffer {
 
     /// The share of this rank `message` would go over, if any: messages
     /// outside [`Class::Reserved`] stay out of the reserved room but for
-    /// committee handoffs within their part of it, shard frame carriers
+    /// committee handoffs within their part of it and what prover lifecycle
+    /// operations leave of theirs, those operations within theirs, after what
+    /// leaves it for them ([`Self::displaced_by`]), shard frame carriers
     /// held unverified within their share and their sender's, and capacity
     /// messages within their share, its part for senders that are no known
     /// active prover, and their sender's share.
@@ -2863,13 +3192,18 @@ impl RankBuffer {
                 .map(|_| Share::UnverifiedSender);
         }
         if self.unreserved_full(len) {
+            if message.lifecycle() {
+                let none = self.displaced_by(message).is_none();
+                return none.then_some(Share::Unreserved);
+            }
             if message.class != Class::Handoff {
                 return Some(Share::Unreserved);
             }
+            let (handoff, lifecycle) = (self.shares.handoff, self.shares.lifecycle);
             return over(
-                self.shares.handoff,
-                HANDOFF_MESSAGES_PER_RANK,
-                HANDOFF_BYTES_PER_RANK,
+                (handoff.0 + lifecycle.0, handoff.1 + lifecycle.1),
+                HANDOFF_MESSAGES_PER_RANK + LIFECYCLE_MESSAGES_PER_RANK,
+                HANDOFF_BYTES_PER_RANK + LIFECYCLE_BYTES_PER_RANK,
             )
             .then_some(Share::Handoff);
         }
@@ -2891,6 +3225,65 @@ impl RankBuffer {
                 OTHER_CAPACITY_BYTES_PER_RANK,
             ))
         .then_some(Share::OtherCapacity)
+    }
+
+    /// The arrivals of the messages that leave the reserve for `message`, a
+    /// prover lifecycle operation the room outside it has none for; `None`
+    /// if it is refused instead.
+    ///
+    /// Handoffs over their own part of the reserve hold room lent to them:
+    /// the newest leave first, as far as the rank, or the operations' part
+    /// ([`LIFECYCLE_BYTES_PER_RANK`]), needs what they hold of it. An
+    /// operation leaves only for what that part or the rank then still lacks:
+    /// each time the newest of the sender holding the most of what ran out,
+    /// messages or bytes (messages if both did), as long as that is more than
+    /// `message`'s sender would then hold. So a sender's room is not kept by
+    /// who came first, and two senders never take turns displacing each
+    /// other.
+    ///
+    /// Reads only the senders and messages that leave, and a few more:
+    /// ordinarily one, and never more than the reserve's count.
+    fn displaced_by(&self, message: &CollectedMessage) -> Option<Vec<u64>> {
+        let len = message.data.len();
+        let mut room = Displacing::new(self, message);
+        // First what no handoff can give: the operations' own part.
+        while room.lifecycle_full() {
+            room.displace(room.lifecycle.0 >= LIFECYCLE_MESSAGES_PER_RANK)?;
+        }
+        let mut handoffs = self.shares.reserve.handoffs.iter().rev();
+        while room.lent() && (room.rank_full() || room.reserve_full()) {
+            let (arrival, freed) = handoffs.next()?;
+            room.leaving.push(*arrival);
+            room.handoff = (room.handoff.0 - 1, room.handoff.1 - freed);
+            room.rank = (room.rank.0 - 1, room.rank.1 - freed);
+        }
+        while room.rank_full() {
+            room.displace(room.rank.0 >= MAX_MESSAGES_PER_RANK)?;
+        }
+        debug_assert!(room.lifecycle.1 + len <= LIFECYCLE_BYTES_PER_RANK && !room.reserve_full());
+        Some(room.leaving)
+    }
+
+    /// [`Self::add`] in a collector keeping class shares: what leaves the
+    /// reserve for `message` leaves as it is held, or not at all. Returns
+    /// what left too, for [`MessageCollector::note_displaced`].
+    fn add_displacing(&mut self, message: CollectedMessage) -> (AddOutcome, Fill) {
+        let mut displaced = Fill::default();
+        let takes_reserve = message.lifecycle() && self.unreserved_full(message.data.len());
+        if takes_reserve && !self.contains(&message.hash) {
+            let Some(leaving) = self.displaced_by(&message) else {
+                return (AddOutcome::Full, displaced);
+            };
+            for arrival in leaving {
+                let key = self.messages.get(&arrival).map(|m| m.hash);
+                if let Some(left) = key.and_then(|key| self.take(&key)) {
+                    let displaced = &mut displaced.0[left.kind.index()];
+                    displaced.0 += 1;
+                    displaced.1 += left.data.len();
+                }
+            }
+        }
+        (self.add(message), displaced)
     }
 
     /// What the capacity messages charged to `share` hold
@@ -3094,8 +3487,9 @@ impl RankBuffer {
     }
 
     /// Add a message if not already seen and the rank isn't over its cap. A
-    /// committee handoff the room outside the reserve has none for is held
-    /// in the reserve ([`CollectedMessage::reserve`]).
+    /// committee handoff or prover lifecycle operation the room outside the
+    /// reserve has none for is held in the reserve
+    /// ([`CollectedMessage::reserve`]).
     fn add(&mut self, mut message: CollectedMessage) -> AddOutcome {
         if self.seen.contains_key(&message.hash) {
             return AddOutcome::Duplicate;
@@ -3103,8 +3497,8 @@ impl RankBuffer {
         if !self.has_room(message.data.len()) {
             return AddOutcome::Full;
         }
-        message.reserve =
-            message.class == Class::Handoff && self.unreserved_full(message.data.len());
+        message.reserve = (message.class == Class::Handoff || message.lifecycle())
+            && self.unreserved_full(message.data.len());
         if message.admitted == 0 {
             message.admitted = ADMISSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -3189,6 +3583,7 @@ impl RankBuffer {
         self.bytes += message.data.len();
         self.shares.add(&message);
         self.shares.seal_ends.add(arrival, &message);
+        self.shares.reserve.add(arrival, &message);
         self.messages.insert(arrival, message);
     }
 
@@ -3794,6 +4189,64 @@ impl<'a> Copied<'a> {
     }
 }
 
+/// Take the prover lifecycle operations ([`CollectedMessage::lifecycle`]) of
+/// `others` into `copied`, up to `room` bytes, within `cap` and leaving
+/// `reserve` as [`Copied::take_leaving`] does: each time the one whose sender
+/// would then have the fewest bytes among them, the first in their order of
+/// those equal. So a sender's large operations, or many small ones, wait
+/// behind what every sender with less has waiting, and one alone may take all
+/// of it. By what they are, not by who relayed them: a member still joining
+/// is no active prover yet, and nothing tells its relay's operations from
+/// other bundles it relays. Returns what was not taken, in its order.
+fn take_lifecycle<'a>(
+    copied: &mut Copied<'a>,
+    others: Vec<Candidate<'a>>,
+    room: usize,
+    cap: usize,
+    reserve: crate::frame_bound::FrameItems,
+) -> Vec<Candidate<'a>> {
+    let mut taken = vec![false; others.len()];
+    // Each sender's, as (bytes, place in the order), to be taken from the
+    // end: its smallest is always the one that leaves it with the least.
+    let mut senders: HashMap<LifecycleSender, Vec<(usize, usize)>> = HashMap::new();
+    for (place, candidate) in others.iter().enumerate() {
+        if candidate.2.lifecycle() {
+            let waiting = senders.entry(candidate.2.lifecycle_sender).or_default();
+            waiting.push((candidate.2.data.len(), place));
+        }
+    }
+    for waiting in senders.values_mut() {
+        waiting.sort_unstable_by(|a, b| b.cmp(a));
+    }
+    // Each sender's next, as (what it would then have, place, sender).
+    let mut next: BinaryHeap<_> = senders
+        .iter()
+        .filter_map(|(sender, waiting)| waiting.last().map(|(len, place)| (*len, *place, *sender)))
+        .map(std::cmp::Reverse)
+        .collect();
+    let mut bytes = 0usize;
+    while let Some(std::cmp::Reverse((would_have, place, sender))) = next.pop() {
+        let len = others[place].2.data.len();
+        // The rest of this sender's are no smaller.
+        if bytes + len > room {
+            continue;
+        }
+        let mut has = would_have - len;
+        if copied.take_leaving(vec![others[place]], cap, reserve) {
+            taken[place] = true;
+            bytes += len;
+            has = would_have;
+        }
+        let waiting = senders.entry(sender).or_default();
+        waiting.pop();
+        if let Some((len, place)) = waiting.last() {
+            next.push(std::cmp::Reverse((has + len, *place, sender)));
+        }
+    }
+    let rest = others.into_iter().zip(taken).filter(|(_, taken)| !taken);
+    rest.map(|(candidate, _)| candidate).collect()
+}
+
 /// How long a shield's claims stay held once a finalized frame carried it:
 /// past the window in which GLOBAL commits its relay (a header rides GLOBAL
 /// at most 12 GLOBAL frames after its anchor). By then a committed shield's
@@ -4222,6 +4675,7 @@ pub struct MessageCollector {
     rank_full: std::sync::Mutex<RankFullLog>,
     /// Carried records evicted past their relay's carried share.
     carried_evicted: std::sync::Mutex<CarriedEvictLog>,
+    displaced: std::sync::Mutex<DisplacedLog>,
     /// Ranks keep class shares ([`Self::set_class_shares`]).
     class_shares: std::sync::atomic::AtomicBool,
     /// Set while submits are refused over a class share of a rank.
@@ -4640,6 +5094,40 @@ impl CarriedEvictLog {
         *self = CarriedEvictLog {
             logged: Some(now),
             ..CarriedEvictLog::default()
+        };
+    }
+}
+
+/// Messages that left a rank for prover lifecycle operations
+/// ([`RankBuffer::displaced_by`]) since the last line
+/// ([`MessageCollector::note_displaced`]).
+#[derive(Default)]
+struct DisplacedLog {
+    displaced: Fill,
+    /// The rank the last of them left.
+    rank: u64,
+    logged: Option<Instant>,
+}
+
+impl DisplacedLog {
+    /// The line for the messages displaced since the last one, if one is
+    /// due: the first at once, then at most one per [`RANK_FULL_LOG_EVERY`].
+    fn report(&mut self, now: Instant) {
+        if self.displaced == Fill::default()
+            || self
+                .logged
+                .is_some_and(|at| now.duration_since(at) < RANK_FULL_LOG_EVERY)
+        {
+            return;
+        }
+        tracing::info!(
+            rank = self.rank,
+            displaced = %self.displaced,
+            "held messages gave their place to prover operations of senders holding less, their rank full, since the last such line (kind=messages/bytes): their senders may send them again. Nothing to do; if it repeats for many minutes, check which peers send most of the prover operations",
+        );
+        *self = DisplacedLog {
+            logged: Some(now),
+            ..DisplacedLog::default()
         };
     }
 }
@@ -5139,6 +5627,19 @@ struct RankFullState {
 }
 
 impl MessageCollector {
+    /// Count messages that left `rank` for prover lifecycle operations
+    /// ([`RankBuffer::add_displacing`]); one line per
+    /// [`RANK_FULL_LOG_EVERY`] with the counts since the last.
+    fn note_displaced(&self, now: Instant, rank: u64, displaced: Fill) {
+        if displaced == Fill::default() {
+            return;
+        }
+        let mut log = self.displaced.lock().unwrap();
+        log.displaced += displaced;
+        log.rank = rank;
+        log.report(now);
+    }
+
     /// Count carried records evicted past their relays' carried shares or
     /// their rank's carried total ([`CARRIED_MESSAGES_PER_RELAY`],
     /// [`CARRIED_MESSAGES_PER_RANK`]); one line per [`RANK_FULL_LOG_EVERY`]
@@ -5408,13 +5909,13 @@ impl MessageCollector {
                     handoff_refused = handoff,
                     handoff_pending = state.handoff.0,
                     handoff_bytes = state.handoff.1,
-                    handoff_max_bytes = HANDOFF_BYTES_PER_RANK,
+                    handoff_max_bytes = HANDOFF_BYTES_PER_RANK + LIFECYCLE_BYTES_PER_RANK,
                     rank_fill = %state.fill,
                     first_rank,
                     first_share = share_label(first_share),
                     first_rank_fill = %first_fill,
                     latest_member = %state.member.map(hex::encode).unwrap_or_default(),
-                    "message collector: refusing submits over their class share of the rank, so shard frame headers and storage epoch proofs keep their reserved room; counts are since the previous line: capacity_refused, other_capacity_refused and member_refused are persistent-sector capacity messages over the rank's share, over its half for senders that are no known active prover (other_capacity_bytes, at most other_capacity_max_bytes) or over one sender's share (latest_capacity_sender names the last refused, holding member_pending of member_bytes, at most member_max_bytes; latest_member is the member its message names, which nothing verified), unreserved_refused any other message over the room outside the reserve, handoff_refused committee handoffs over that room and their part of the reserve (handoff_pending of handoff_bytes held there, at most handoff_max_bytes), seal_refused storage epoch proofs from active provers over what this archive holds for its frames (seal_bytes held across all ranks, at most seal_max_bytes), seal_kept_refused those that would fit but the room is kept for a refused proof due no later, other_seal_refused those from other senders over their own share (other_seal_bytes, at most other_seal_max_bytes), sender_seal_refused those over one sender's share across both (latest_sender names the last, holding sender_seal_pending proofs of sender_seal_bytes, at most sender_seal_max_bytes, or one proof up to a frame's seal budget, and one per seat; one proof over a frame's seal budget is held at a time from active provers and one from others), unverified_refused shard frame headers over the rank's share of those held unverified (unverified_pending of unverified_bytes, at most unverified_max or unverified_max_bytes: held while the verifier is busy, cannot judge them yet or is not installed), unverified_sender_refused those over one sender's share of it (latest_unverified_sender names the last, holding unverified_sender_pending of unverified_sender_bytes, at most unverified_sender_max or unverified_sender_max_bytes; check that sender if one name repeats, and this node's verifier if unverified_pending stays near its bound); latest_share names the share the last refusal was over and latest_seat its proof's first seat (member/shard/epoch/part; empty on a line the node's timer logs after the last refusal); rank_fill is what that refusal's rank holds by kind (kind=messages/bytes, most bytes first), and first_rank, first_share and first_rank_fill the same for the first refusal since the previous line; refused_held_pending proofs of refused_held_bytes are held storage epoch proofs a GLOBAL proposal refused for good, sent again since: they give way to any other; reopened counts the times the shares accepted again in between, as each frame frees room the next submits fill, and refused_total the refusals since for_secs ago. seal_refused during an epoch's proof wave is expected and senders resend: an interval refusing only storage epoch proofs logs at info. Senders retry until their window ends. A long stretch of capacity refusals means members send capacity messages faster than GLOBAL carries them: check latest_capacity_sender's release; many senders in turn under other_capacity_refused are identities that are no prover, and provers keep the other half. Ends once a whole interval passes without a refusal"
+                    "message collector: refusing submits over their class share of the rank, so shard frame headers and storage epoch proofs keep their reserved room; counts are since the previous line: capacity_refused, other_capacity_refused and member_refused are persistent-sector capacity messages over the rank's share, over its half for senders that are no known active prover (other_capacity_bytes, at most other_capacity_max_bytes) or over one sender's share (latest_capacity_sender names the last refused, holding member_pending of member_bytes, at most member_max_bytes; latest_member is the member its message names, which nothing verified), unreserved_refused any other message over the room outside the reserve, handoff_refused committee handoffs over that room and their part of the reserve (handoff_pending of handoff_bytes held there, at most handoff_max_bytes less what prover operations hold there), seal_refused storage epoch proofs from active provers over what this archive holds for its frames (seal_bytes held across all ranks, at most seal_max_bytes), seal_kept_refused those that would fit but the room is kept for a refused proof due no later, other_seal_refused those from other senders over their own share (other_seal_bytes, at most other_seal_max_bytes), sender_seal_refused those over one sender's share across both (latest_sender names the last, holding sender_seal_pending proofs of sender_seal_bytes, at most sender_seal_max_bytes, or one proof up to a frame's seal budget, and one per seat; one proof over a frame's seal budget is held at a time from active provers and one from others), unverified_refused shard frame headers over the rank's share of those held unverified (unverified_pending of unverified_bytes, at most unverified_max or unverified_max_bytes: held while the verifier is busy, cannot judge them yet or is not installed), unverified_sender_refused those over one sender's share of it (latest_unverified_sender names the last, holding unverified_sender_pending of unverified_sender_bytes, at most unverified_sender_max or unverified_sender_max_bytes; check that sender if one name repeats, and this node's verifier if unverified_pending stays near its bound); latest_share names the share the last refusal was over and latest_seat its proof's first seat (member/shard/epoch/part; empty on a line the node's timer logs after the last refusal); rank_fill is what that refusal's rank holds by kind (kind=messages/bytes, most bytes first), and first_rank, first_share and first_rank_fill the same for the first refusal since the previous line; refused_held_pending proofs of refused_held_bytes are held storage epoch proofs a GLOBAL proposal refused for good, sent again since: they give way to any other; reopened counts the times the shares accepted again in between, as each frame frees room the next submits fill, and refused_total the refusals since for_secs ago. seal_refused during an epoch's proof wave is expected and senders resend: an interval refusing only storage epoch proofs logs at info. Senders retry until their window ends. A long stretch of capacity refusals means members send capacity messages faster than GLOBAL carries them: check latest_capacity_sender's release; many senders in turn under other_capacity_refused are identities that are no prover, and provers keep the other half. Ends once a whole interval passes without a refusal"
                 )
             };
         }
@@ -5594,6 +6095,7 @@ impl MessageCollector {
             rank_full_active: std::sync::atomic::AtomicBool::new(false),
             rank_full: std::sync::Mutex::new(RankFullLog::new()),
             carried_evicted: std::sync::Mutex::new(CarriedEvictLog::default()),
+            displaced: std::sync::Mutex::new(DisplacedLog::default()),
             class_shares: std::sync::atomic::AtomicBool::new(false),
             share_full_active: std::sync::atomic::AtomicBool::new(false),
             share_full: Default::default(),
@@ -5907,16 +6409,24 @@ impl MessageCollector {
     /// consensus instance numbers its views from the start again, and a
     /// collection only takes ranks at or below its own, so messages held at
     /// the previous instance's ranks would stay out of reach. Carried records
-    /// past their shares there leave, in the same order as on a carry.
+    /// past their shares there leave, in the same order as on a carry, and
+    /// prover lifecycle operations past theirs in the order an arriving one
+    /// takes another's place ([`RankBuffer::displaced_by`]).
     pub fn rebase_ranks(&self) {
+        let shared = self.class_shares();
         let mut buffers = self.buffers.write().unwrap();
         let mut merged = RankBuffer::new();
+        let mut displaced = Fill::default();
         let mut ranks: Vec<u64> = buffers.keys().copied().collect();
         ranks.sort_unstable();
         for rank in ranks {
             if let Some(buffer) = buffers.remove(&rank) {
                 for message in buffer.into_messages() {
-                    merged.add(message);
+                    if shared {
+                        displaced += merged.add_displacing(message).1;
+                    } else {
+                        merged.add(message);
+                    }
                 }
             }
         }
@@ -5928,7 +6438,9 @@ impl MessageCollector {
         self.newest_rank
             .store(0, std::sync::atomic::Ordering::Release);
         drop(buffers);
-        self.note_carried_evicted(Instant::now(), 0, evicted);
+        let now = Instant::now();
+        self.note_carried_evicted(now, 0, evicted);
+        self.note_displaced(now, 0, displaced);
     }
 
     /// Add an arriving message at the newest rank the collector has seen, so
@@ -6188,6 +6700,8 @@ impl MessageCollector {
         }
         if !self.class_shares() {
             message.rank_sender = sender_share(sender);
+        } else if message.lifecycle() {
+            message.lifecycle_sender = sender_share(sender);
         }
         message.prover = provenance == Provenance::Prover;
         if message.held_seal() {
@@ -6732,7 +7246,14 @@ impl MessageCollector {
             yield_refused(&mut buffers, &message, Some(rank), false);
             buffer = buffers.entry(rank).or_insert_with(RankBuffer::new);
         }
-        match buffer.add(message) {
+        let added = if shared {
+            let (added, left) = buffer.add_displacing(message);
+            self.note_displaced(Instant::now(), rank, left);
+            added
+        } else {
+            buffer.add(message)
+        };
+        match added {
             AddOutcome::Added => {
                 if shared && held_seal {
                     self.settle_seal_waits(&buffers, seal_frame);
@@ -7110,7 +7631,14 @@ impl MessageCollector {
     /// The budget is shared, not first come first served. Shard proofs are
     /// guaranteed half of it (a third of a GLOBAL proposal's) and other
     /// messages (joins, leaves, kicks, settlements) the rest; either takes
-    /// what the other leaves. Other messages go newest rank first, storage
+    /// what the other leaves. A GLOBAL proposal also keeps, of the others'
+    /// room, what active provers' storage epoch proofs need up to
+    /// [`SEAL_FLOOR_PER_PROPOSAL`] and prover lifecycle operations up to
+    /// [`LIFECYCLE_BYTES_PER_PROPOSAL`], the sender with the least of them
+    /// first ([`take_lifecycle`]), and takes a message over
+    /// [`LARGE_MESSAGE_BYTES`] behind the smaller ones. These are leader
+    /// policy: they choose what rides, and no voter checks them. Other
+    /// messages go newest rank first, storage
     /// epoch proofs after them by the end of their window, soonest first,
     /// and none past its window ([`SEAL_BYTES_HELD`]), up to their share
     /// ([`SEAL_BYTES_PER_PROPOSAL`]) and then in the room every other
@@ -7265,8 +7793,12 @@ impl MessageCollector {
             }
         }
         // Messages a frame refused only for now ([`Self::mark_deferred`])
-        // wait behind the other messages for the budget.
-        others.sort_by_key(|c| c.2.deferred);
+        // wait behind the other messages for the budget, and a GLOBAL
+        // proposal's over [`LARGE_MESSAGE_BYTES`] behind both.
+        others.sort_by_key(|c| {
+            let large = frame.is_some() && c.2.data.len() > LARGE_MESSAGE_BYTES;
+            (large, c.2.deferred)
+        });
         // Storage epoch proofs go after the other messages, active provers'
         // first, each by its window's end, soonest first: a proof due sooner
         // rides ahead of those with frames to spare, and the collector holds
@@ -7415,6 +7947,31 @@ impl MessageCollector {
             max_items,
             block: frame.map(|_| crate::frame_bound::GlobalBlockBudget::default()),
         };
+        // Of the others' room, a GLOBAL proposal keeps what active provers'
+        // storage epoch proofs need up to their floor, and takes prover
+        // lifecycle operations first, up to theirs. What the proofs leave of
+        // their floor goes to the messages waiting below. The proofs are in
+        // the order they ride, so the first is the one due soonest.
+        let mut seal_floor = 0usize;
+        if frame.is_some() {
+            let due = |c: &&Candidate| c.2.held_seal() && c.2.prover && !c.2.refused;
+            let mut due = others.iter().filter(due).map(|c| c.2.data.len());
+            let soonest = due.next().unwrap_or(0);
+            let due = soonest + due.sum::<usize>();
+            let handoffs = others
+                .iter()
+                .any(|c| c.2.class == Class::Handoff && c.2.prover);
+            let floor = if handoffs {
+                SEAL_FLOOR_BESIDE_HANDOFFS.max(soonest)
+            } else {
+                SEAL_FLOOR_PER_PROPOSAL
+            };
+            seal_floor = due.min(floor).min(max_bytes / 3);
+            let room = LIFECYCLE_BYTES_PER_PROPOSAL.min(max_bytes / 12);
+            let kept = proof_items.plus(seal_items);
+            others = take_lifecycle(&mut copied, others, room, others_cap, kept);
+        }
+        let mut left = Left([(0, 0, 0); KINDS]);
         let mut waiting = Vec::new();
         // Storage epoch proofs are large (about 0.5–0.75 MB each) and cluster
         // after each epoch's snapshot. Past their share they wait for the
@@ -7441,14 +7998,17 @@ impl MessageCollector {
         };
         for (order, candidate) in others.into_iter().enumerate() {
             let len = seal_len(&candidate);
-            let kept = if candidate.2.held_seal() {
-                proof_items
+            let (kept, cap) = if candidate.2.held_seal() {
+                (proof_items, others_cap)
             } else {
-                proof_items.plus(seal_items)
+                (
+                    proof_items.plus(seal_items),
+                    others_cap.saturating_sub(seal_floor),
+                )
             };
             if seal_bytes + len > seal_budget {
                 beyond.push((order, candidate));
-            } else if copied.take_leaving(vec![candidate], others_cap, kept) {
+            } else if copied.take_leaving(vec![candidate], cap, kept) {
                 seal_bytes += len;
             } else {
                 waiting.push((order, candidate));
@@ -7461,8 +8021,12 @@ impl MessageCollector {
             .map(|c| vec![c])
             .chain(groups.into_iter().map(|(_, picks)| picks))
         {
+            let best = picks.first().copied();
             if !copied.take(picks, max_bytes) {
                 proofs_left += 1;
+                if let Some(best) = best {
+                    left.note(rank, &best);
+                }
             }
         }
         let mut others_left = 0usize;
@@ -7474,6 +8038,7 @@ impl MessageCollector {
                 seal_bytes += len;
             } else {
                 others_left += 1;
+                left.note(rank, &candidate);
                 pass(&candidate, Skip::ProposalFull);
             }
         }
@@ -7499,6 +8064,7 @@ impl MessageCollector {
                 || !copied.take(vec![candidate], max_bytes)
             {
                 capacity_left += 1;
+                left.note(rank, &candidate);
             } else {
                 capacity_taken += 1;
                 capacity_bytes += len;
@@ -7514,6 +8080,7 @@ impl MessageCollector {
                 seals_beyond += 1;
             } else {
                 others_left += 1;
+                left.note(rank, &candidate);
                 pass(&candidate, Skip::SealBudget);
             }
         }
@@ -7535,8 +8102,10 @@ impl MessageCollector {
                 }
             } else if in_capacity {
                 capacity_left += 1;
+                left.note(rank, &candidate);
             } else {
                 others_left += 1;
+                left.note(rank, &candidate);
                 pass(&candidate, Skip::ProposalFull);
             }
         }
@@ -7550,6 +8119,8 @@ impl MessageCollector {
                     others_left,
                     capacity_taken,
                     capacity_left,
+                    // By kind: messages, bytes and the oldest's age in ranks.
+                    left = %left,
                     seal_bytes,
                     seal_share = seal_budget,
                     seals_beyond,
@@ -7798,10 +8369,10 @@ impl MessageCollector {
         // window line.
         let shared = self.class_shares();
         let mut dropped = Vec::new();
-        {
+        let others = {
             let mut buffers = self.buffers.write().unwrap();
             let retains = |raw: &[u8]| self.lane_retains(raw);
-            age_ranks_retaining(
+            let others = age_ranks_retaining(
                 &mut buffers,
                 cutoff,
                 frame,
@@ -7814,6 +8385,15 @@ impl MessageCollector {
                     buffer.take_closed_seals(frame, rank, &mut drops, &mut dropped);
                 }
             }
+            others
+        };
+        if others != Fill::default() {
+            tracing::info!(
+                rank,
+                cutoff,
+                aged = %others,
+                "messages no frame carried aged out: their senders may send them again",
+            );
         }
         self.note_seal_drops(Instant::now(), drops);
         if shared {
@@ -8243,8 +8823,9 @@ impl MessageCollector {
     /// ([`OversizeSealLog`]), submits refused for a full rank
     /// ([`RankFullLog`]), a class share ([`ShareFullLog`]) or a sender's
     /// share ([`SenderFullLog`]), carried records evicted
-    /// ([`CarriedEvictLog`]), shard frames rejected ([`RejectLog`]) and the
-    /// unions' counts ([`cert_union`]). Nothing else would once refusals
+    /// ([`CarriedEvictLog`]), messages displaced ([`DisplacedLog`]), shard
+    /// frames rejected ([`RejectLog`]) and the unions' counts
+    /// ([`cert_union`]). Nothing else would once refusals
     /// stop: a shard engine's cleanup timer calls this for its collector,
     /// and the master's counts-left timer, at its own clock
     /// ([`Self::report_counts_left_at`]), for the GLOBAL one, so a GLOBAL
@@ -8262,6 +8843,7 @@ impl MessageCollector {
         self.note_seal_drops(now, SealDrops::default());
         self.oversize_seals.lock().unwrap().report(now);
         self.carried_evicted.lock().unwrap().report(now);
+        self.displaced.lock().unwrap().report(now);
         self.report_rank_full_left(now);
         self.report_sender_full_left(now);
         self.report_share_full_left(now);
@@ -10114,18 +10696,21 @@ mod tests {
         );
     }
 
-    /// Committee handoffs hold at most their part of the reserve, by bytes
-    /// and by count, and the reserve grows by it: with it full, shard
+    /// Committee handoffs hold at most their part of the reserve and the
+    /// prover operations' idle one, by bytes and by count, and the reserve
+    /// grows by both: with them full, shard
     /// frame headers and both shares of held storage epoch proofs keep
     /// all the room they had.
     #[test]
     fn committee_handoffs_hold_at_most_their_part_of_the_reserve() {
+        const MAX_BYTES: usize = HANDOFF_BYTES_PER_RANK + LIFECYCLE_BYTES_PER_RANK;
+        const MAX_MESSAGES: usize = HANDOFF_MESSAGES_PER_RANK + LIFECYCLE_MESSAGES_PER_RANK;
         let mc = global_collector();
         fill_unreserved(&mc, 1, 0);
         let len = handoff_bundle(0, 64 << 10).len();
         let mut held = 0usize;
         let mut refused = None;
-        for id in 0..2 * (HANDOFF_BYTES_PER_RANK / len) as u32 + 2 {
+        for id in 0..2 * (MAX_BYTES / len) as u32 + 2 {
             match mc.add_message_outcome(1, handoff_bundle(id, 64 << 10)) {
                 SubmitOutcome::Accepted => held += len,
                 outcome => {
@@ -10141,8 +10726,8 @@ mod tests {
         eprintln!("REACH handoff-bound held={held} refused={refused:?} free={free}");
         assert!(
             refused == Some(SubmitOutcome::Filtered(Refusal::ShareFull(Share::Handoff)))
-                && held <= HANDOFF_BYTES_PER_RANK
-                && held + len > HANDOFF_BYTES_PER_RANK,
+                && held <= MAX_BYTES
+                && held + len > MAX_BYTES,
             "HANDOFF-BOUND: handoffs held {held} bytes of the reserve, refused {refused:?}"
         );
         assert!(
@@ -10159,13 +10744,13 @@ mod tests {
         );
         // By count: small handoffs stop at their part's count.
         fill_unreserved(&mc, 2, 1 << 20);
-        let taken = (0..HANDOFF_MESSAGES_PER_RANK as u32 + 8)
+        let taken = (0..MAX_MESSAGES as u32 + 8)
             .take_while(|id| {
                 mc.add_message_outcome(2, handoff_bundle(*id, 64)) == SubmitOutcome::Accepted
             })
             .count();
         assert_eq!(
-            taken, HANDOFF_MESSAGES_PER_RANK,
+            taken, MAX_MESSAGES,
             "HANDOFF-BOUND: {taken} small handoffs held in the reserve"
         );
     }
