@@ -322,3 +322,53 @@ fn empty_roots_settle_no_subtree_the_store_cannot_read() {
         "SETTLED-LOST: an unread head settled as empty: {settled:?}"
     );
 }
+
+/// A node read that fails, where a lost one reads as absent, reaches each
+/// checked reader's caller, and the sizes are right once it succeeds.
+#[test]
+fn a_failed_node_read_is_unknown_until_it_succeeds() {
+    let tree = Sized::new();
+    let phase = Phase::VertexAdds;
+    let head = tree.forest().read_head_version(&APP, phase).unwrap();
+    let head = head.expect("a committed tree");
+    let upper = [true, false, false, false];
+    let roots = tree.open().capture_committed_shard(&APP).unwrap().roots;
+    tree.forest().clear_size_index(&APP, phase).unwrap();
+    let row = tree.newest_node(phase, 1);
+    let held = tree.db.get(&row).unwrap().unwrap();
+    tree.db.put(&row, b"bad").unwrap();
+
+    let node = tree.open();
+    for _ in 0..2 {
+        for bits in [&[][..], &upper] {
+            assert!(node.unified_live_size_checked(&APP, bits).is_err());
+            assert!(node
+                .unified_phase_layout_checked(&APP, 0, head, bits)
+                .is_err());
+        }
+        assert_eq!(
+            node.unified_subtree_leaf_count_checked("vertex", "adds", &APP, &upper),
+            None
+        );
+        assert!(node.settle_synced_subtree(&APP, &upper, &roots).is_err());
+    }
+
+    tree.db.put(&row, held).unwrap();
+    for (bits, leaves) in [(&[][..], 4), (&upper, 2)] {
+        let size = leaves * 48;
+        assert_eq!(
+            node.unified_live_size_checked(&APP, bits).unwrap(),
+            Some(size)
+        );
+        assert_eq!(
+            node.unified_phase_layout_checked(&APP, 0, head, bits)
+                .unwrap(),
+            (leaves, size.into())
+        );
+        assert_eq!(
+            node.unified_subtree_leaf_count_checked("vertex", "adds", &APP, bits),
+            Some(leaves)
+        );
+    }
+    assert!(node.settle_synced_subtree(&APP, &[], &roots).unwrap());
+}

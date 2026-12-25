@@ -2704,6 +2704,219 @@ mod tests {
         }
     }
 
+    /// What of the first leaf cannot be read.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum FailedRead {
+        Memo,
+        Node,
+        Value,
+    }
+
+    /// The store of a [`SizedTree`], with a read of its first leaf that fails
+    /// while `failed` names it.
+    struct FailingReads {
+        store: TreeStore,
+        leaf: NodeKey,
+        failed: std::cell::Cell<Option<FailedRead>>,
+    }
+
+    impl FailingReads {
+        fn read(&self, part: FailedRead, first_leaf: bool) -> Result<()> {
+            anyhow::ensure!(
+                !first_leaf || self.failed.get() != Some(part),
+                "the disk failed"
+            );
+            Ok(())
+        }
+    }
+
+    impl TreeReader for FailingReads {
+        fn get_node_option(&self, node_key: &NodeKey) -> Result<Option<Node>> {
+            self.read(FailedRead::Node, *node_key == self.leaf)?;
+            self.store.get_node_option(node_key)
+        }
+
+        fn get_value_option(
+            &self,
+            max_version: Version,
+            key_hash: KeyHash,
+        ) -> Result<Option<OwnedValue>> {
+            let first = crate::shard_path_key_hash(&SizedTree::key(0));
+            self.read(FailedRead::Value, key_hash == first)?;
+            self.store.get_value_option(max_version, key_hash)
+        }
+
+        fn get_rightmost_leaf(&self) -> Result<Option<(NodeKey, LeafNode)>> {
+            self.store.get_rightmost_leaf()
+        }
+    }
+
+    impl SizeIndex for FailingReads {
+        fn get_size_sum(&self, node_key: &NodeKey) -> Result<Option<u128>> {
+            self.read(FailedRead::Memo, *node_key == self.leaf)?;
+            self.store.get_size_sum(node_key)
+        }
+
+        fn put_size_sum(&self, node_key: &NodeKey, size: u128) -> Result<()> {
+            self.store.put_size_sum(node_key, size)
+        }
+    }
+
+    /// The size a commit at version 1 memoizes for the root, where the first
+    /// leaf's sibling gets `size` or is removed.
+    fn committed_size(reads: &FailingReads, size: Option<u64>) -> Result<u128> {
+        let sibling = crate::shard_path_key_hash(&SizedTree::key(1));
+        let (_, update) =
+            Sha256Jmt::new(&reads.store).put_value_set([(sibling, size.map(sized_value))], 1)?;
+        let timing = &mut TreeCommitTiming::default();
+        let sums = crate::store::batch_size_sums(reads, &update.node_batch, timing)?;
+        let root = NodeKey::new(1, NibblePath::new(vec![]));
+        let root = sums.into_iter().find(|(node, _)| *node == root);
+        Ok(root.expect("a complete sum").1)
+    }
+
+    /// A store read that fails is not a part the store lost: each size reader
+    /// gives the error to its caller and memoizes no sum over the part, and
+    /// gives the right size once the read succeeds.
+    #[test]
+    fn a_failed_read_is_an_error_and_memoizes_nothing() {
+        use FailedRead::{Memo, Node as NodeRow, Value};
+        type Reader = fn(&FailingReads) -> Result<u128>;
+        const HALF: [bool; 3] = [false; 3];
+        const FIRST: [bool; 8] = [false; 8];
+        let readers: [(&str, Reader, &[FailedRead], u128); 8] = [
+            (
+                "size",
+                |reads| subtree_size(reads, 0, &[]),
+                &[Memo, NodeRow, Value],
+                4321,
+            ),
+            (
+                "size of a part",
+                |reads| subtree_size(reads, 0, &HALF),
+                &[Memo, NodeRow, Value],
+                4321,
+            ),
+            (
+                "size and gap",
+                |reads| Ok(subtree_size_with_gap(reads, 0, &FIRST)?.0),
+                &[Memo, NodeRow, Value],
+                1,
+            ),
+            (
+                "layout",
+                |reads| Ok(subtree_layout_checked(reads, 0, &[])?.expect("a root").1),
+                &[Memo, NodeRow, Value],
+                4321,
+            ),
+            (
+                "layout of a part",
+                |reads| Ok(subtree_layout_checked(reads, 0, &HALF)?.expect("a root").1),
+                &[Memo, NodeRow, Value],
+                4321,
+            ),
+            (
+                "leaf count",
+                |reads| {
+                    Ok(subtree_leaf_count_checked(reads, 0, &FIRST)?
+                        .expect("a root")
+                        .into())
+                },
+                &[NodeRow],
+                1,
+            ),
+            (
+                "commit beside it",
+                |reads| committed_size(reads, Some(50)),
+                &[Memo, NodeRow, Value],
+                4351,
+            ),
+            (
+                "commit that moves it",
+                |reads| committed_size(reads, None),
+                &[Value],
+                4301,
+            ),
+        ];
+        for (name, read, parts, size) in readers {
+            for part in parts {
+                let tree = SizedTree::new();
+                let nodes = [&[][..], &[0], &[0, 0]].map(|path| tree.node(0, path));
+                for node in &nodes {
+                    tree.forget(node);
+                }
+                let reads = FailingReads {
+                    store: tree.store(),
+                    leaf: nodes[2].clone(),
+                    failed: std::cell::Cell::new(Some(*part)),
+                };
+                for _ in 0..2 {
+                    let failed = read(&reads);
+                    assert!(
+                        failed.is_err(),
+                        "READ-ERROR: {name}, {part:?}: a failed read gave {failed:?}"
+                    );
+                    for node in &nodes {
+                        assert_eq!(
+                            tree.memo(node),
+                            None,
+                            "READ-ERROR: {name}, {part:?}: {node:?}"
+                        );
+                    }
+                }
+                reads.failed.set(None);
+                assert_eq!(read(&reads).unwrap(), size, "{name}, {part:?}");
+                assert_eq!(tree.size(0), 4321, "{name}, {part:?}");
+                assert_eq!(tree.checked(0).unwrap(), Some((4, 4321)));
+            }
+        }
+    }
+
+    /// The same through the forest's own store: a node row that cannot be
+    /// decoded fails the reads, the bulk seed and a commit beside it, and
+    /// none leaves a memo or a part of the commit.
+    #[test]
+    fn an_unreadable_node_row_fails_reads_seed_and_commit() {
+        let tree = SizedTree::new();
+        let nodes = [&[][..], &[0], &[0, 0]].map(|path| tree.node(0, path));
+        for node in &nodes {
+            tree.forget(node);
+        }
+        let row = tree.lose_leaf(0, false);
+        tree.db.put(&row.0, b"bad").unwrap();
+        let (app, phase) = (&SizedTree::APP, SizedTree::PHASE);
+        let seed = || tree.forest.seed_size_index(app, phase, 0, &|_| {});
+        let commit = || {
+            let store = tree.store();
+            let sibling = crate::shard_path_key_hash(&SizedTree::key(1));
+            let (_, update) =
+                Sha256Jmt::new(&store).put_value_set([(sibling, Some(sized_value(50)))], 1)?;
+            store.apply_update(&update)
+        };
+        assert!(tree.forest.app_subtree_size(app, phase, 0, &[]).is_err());
+        assert!(tree
+            .forest
+            .app_subtree_size_with_gap(app, phase, 0, &[])
+            .is_err());
+        assert!(tree
+            .forest
+            .app_subtree_leaf_count_checked(app, phase, 0, &[false; 8])
+            .is_err());
+        assert!(tree.checked(0).is_err());
+        assert!(seed().is_err());
+        assert!(commit().is_err());
+        for node in &nodes {
+            assert_eq!(tree.memo(node), None, "{node:?}");
+        }
+        assert_eq!(tree.checked(1).unwrap(), None, "no part of the commit");
+
+        tree.db.put(&row.0, &row.1).unwrap();
+        assert_eq!(seed().unwrap(), 4321);
+        assert_eq!(tree.memo(&nodes[0]), Some(4321));
+        commit().unwrap();
+        assert_eq!(tree.checked(1).unwrap(), Some((4, 4351)));
+    }
+
     /// Where nothing is lost, commits and the bulk seed memoize every node a
     /// readable version holds, at the sum of the leaves under it, through
     /// added, resized and removed leaves and a prune. The seed knows only the
