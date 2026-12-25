@@ -54,6 +54,7 @@ RUN ln -s "node-${NODE_VERSION}-linux-amd64" /usr/local/bin/node && \
     ln -s "qclient-${NODE_VERSION}-linux-amd64" /usr/local/bin/qclient
 
 COPY --from=build /go/bin/grpcurl /usr/local/bin
+COPY THIRD-PARTY-NOTICES /usr/share/doc/quilibrium/
 
 WORKDIR /root
 
