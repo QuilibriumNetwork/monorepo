@@ -4,6 +4,7 @@
 !Cargo.lock
 !rust-toolchain.toml
 !subpatch
+!THIRD-PARTY-NOTICES
 !.nextest.toml
 !.cargo/
 !.cargo/**

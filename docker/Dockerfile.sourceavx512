@@ -266,6 +266,7 @@ LABEL org.opencontainers.image.revision=$GIT_COMMIT
 
 COPY --from=build-node-avx512 /usr/bin/node /usr/local/bin
 COPY --from=build-qclient-avx512 /usr/bin/qclient /usr/local/bin
+COPY THIRD-PARTY-NOTICES /usr/share/doc/quilibrium/
 
 WORKDIR /root
 
