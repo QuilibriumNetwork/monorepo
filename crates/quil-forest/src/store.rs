@@ -11,7 +11,7 @@
 //! record itself). Discarding that index would let the store grow but never
 //! shrink, so this module persists it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::RwLock;
 use std::time::Instant;
 
@@ -267,7 +267,7 @@ pub trait SizeIndex {
     fn put_size_sum(&self, node_key: &NodeKey, size: u128) -> Result<()>;
 }
 
-/// Compute the `size_sum` for **every** node in a commit's [`NodeBatch`],
+/// Compute the `size_sum` for every node in a commit's [`NodeBatch`],
 /// bottom-up, so the [`TAG_SIZE`] side index can be persisted in the SAME
 /// atomic write as the nodes it summarizes. This is what keeps the Merkle-sum
 /// size index permanently warm at head: each freshly-written node gets its sum
@@ -278,6 +278,8 @@ pub trait SizeIndex {
 /// only lazily on read; after an epoch of churn essentially every node at head
 /// was a fresh (unmemoized) `NodeKey`, so the next `rebucket_app` degenerated
 /// into a cold O(all-leaves) re-walk with random I/O — the epoch-boundary halt.
+///
+/// A node whose sum met a node or value the store does not hold gets no row.
 ///
 /// The `node_size_sum` fallback (a cold child not yet in the index) only fires
 /// before the one-time [`crate::Forest::seed_size_index`] backfill has run over
@@ -298,11 +300,12 @@ pub(crate) fn batch_size_sums<S: TreeReader + SizeIndex>(
             .num_nibbles()
             .cmp(&a.0.nibble_path().num_nibbles())
     });
-    let mut computed: HashMap<NodeKey, u128> = HashMap::with_capacity(ordered.len());
+    // Each node's sum, and whether it is complete.
+    let mut computed: HashMap<NodeKey, (u128, bool)> = HashMap::with_capacity(ordered.len());
     let mut out: Vec<(NodeKey, u128)> = Vec::with_capacity(ordered.len());
     for (nk, node) in ordered {
-        let s: u128 = match node {
-            Node::Null => 0,
+        let (s, complete) = match node {
+            Node::Null => (0, true),
             Node::Leaf(leaf) => {
                 let kh = leaf.key_hash();
                 // The leaf's value is normally written in THIS commit; if the
@@ -316,32 +319,35 @@ pub(crate) fn batch_size_sums<S: TreeReader + SizeIndex>(
                         store.get_value_option(nk.version(), kh)?
                     }
                 };
-                val.map(|b| crate::vertex_leaf_size(&b)).unwrap_or(0)
+                val.map_or((0, false), |b| (crate::vertex_leaf_size(&b), true))
             }
             Node::Internal(int) => {
-                let mut acc = 0u128;
+                let (mut acc, mut complete) = (0u128, true);
                 for (nibble, child) in int.children_sorted() {
                     let ck = nk.gen_child_node_key(child.version, nibble);
-                    let cs = match computed.get(&ck) {
+                    let (cs, held) = match computed.get(&ck) {
                         Some(v) => *v,
                         None => {
                             timing.size_sum_reads += 1;
                             match store.get_size_sum(&ck)? {
-                                Some(v) => v,
+                                Some(v) => (v, true),
                                 None => {
                                     timing.size_sum_fallbacks += 1;
-                                    crate::node_size_sum(store, &ck)?
+                                    crate::forest::node_size_sum_held(store, &ck)?
                                 }
                             }
                         }
                     };
                     acc = acc.saturating_add(cs);
+                    complete &= held;
                 }
-                acc
+                (acc, complete)
             }
         };
-        computed.insert(nk.clone(), s);
-        out.push((nk.clone(), s));
+        computed.insert(nk.clone(), (s, complete));
+        if complete {
+            out.push((nk.clone(), s));
+        }
     }
     Ok(out)
 }
@@ -527,7 +533,8 @@ impl RocksTreeStore {
     ///      the trade that turns days of random I/O into minutes of sequential streaming.
     ///
     /// Resumable at the whole-tree granularity via the root memo (mid-seed crashes
-    /// re-run from scratch, but the run is now minutes). Returns the tree's total
+    /// re-run from scratch, but the run is now minutes). A sum that met a node or
+    /// value the store does not hold is not memoized. Returns the tree's total
     /// size; caller flushes + sets its `seeded` marker AFTER this returns.
     /// `on_flush(cumulative_nodes_written)` fires per batch flush for a live heartbeat.
     pub fn seed_size_index_batched(
@@ -554,6 +561,8 @@ impl RocksTreeStore {
         // by version within a key_hash, so the last entry `<= version` wins.
         let khs = self.prefix.len() + 1;
         let mut leaf_size: HashMap<[u8; 32], u128> = HashMap::new();
+        // Keys whose latest write is a tombstone, and its version.
+        let mut removed: HashMap<[u8; 32], u64> = HashMap::new();
         {
             let (mut it, hi) = self.seq_iter(TAG_VALUE)?;
             while it.valid() {
@@ -564,15 +573,21 @@ impl RocksTreeStore {
                 if k.len() >= khs + 40 {
                     let mut vb = [0u8; 8];
                     vb.copy_from_slice(&k[khs + 32..khs + 40]);
-                    if u64::from_be_bytes(vb) <= version {
+                    let written_at = u64::from_be_bytes(vb);
+                    if written_at <= version {
                         let mut kh = [0u8; 32];
                         kh.copy_from_slice(&k[khs..khs + 32]);
                         // Payload: 0x01 ++ value, or 0x00/empty tombstone.
-                        let sz = match it.value() {
-                            Some(v) if v.first() == Some(&0x01) => crate::vertex_leaf_size(&v[1..]),
-                            _ => 0,
-                        };
-                        leaf_size.insert(kh, sz);
+                        match it.value() {
+                            Some(v) if v.first() == Some(&0x01) => {
+                                leaf_size.insert(kh, crate::vertex_leaf_size(&v[1..]));
+                                removed.remove(&kh);
+                            }
+                            _ => {
+                                leaf_size.remove(&kh);
+                                removed.insert(kh, written_at);
+                            }
+                        }
                     }
                 }
                 it.next()?;
@@ -581,6 +596,8 @@ impl RocksTreeStore {
 
         // ---- Pass 2: node column → write leaf sizes, stash internals. -------
         let mut node_size: HashMap<NodeKey, u128> = HashMap::new();
+        // Nodes whose sum met a node or value the store does not hold.
+        let mut partial: HashSet<NodeKey> = HashSet::new();
         let mut internals: Vec<(NodeKey, Vec<NodeKey>)> = Vec::new();
         let mut wb = self.db.batch();
         let mut pending = 0u64;
@@ -596,10 +613,20 @@ impl RocksTreeStore {
                 match borsh::from_slice::<Node>(v)? {
                     Node::Null => {}
                     Node::Leaf(leaf) => {
-                        let s = leaf_size.get(&leaf.key_hash().0).copied().unwrap_or(0);
-                        node_size.insert(nk.clone(), s);
-                        wb.put(self.size_key_bytes(&nk), s.to_be_bytes());
-                        pending += 1;
+                        let kh = leaf.key_hash().0;
+                        // A leaf its key's removal made stale counts as 0; a
+                        // later leaf's value is lost.
+                        let s = leaf_size.get(&kh).copied().or_else(|| {
+                            let at = removed.get(&kh)?;
+                            (*at > nk.version()).then_some(0)
+                        });
+                        node_size.insert(nk.clone(), s.unwrap_or(0));
+                        if let Some(s) = s {
+                            wb.put(self.size_key_bytes(&nk), s.to_be_bytes());
+                            pending += 1;
+                        } else {
+                            partial.insert(nk);
+                        }
                     }
                     Node::Internal(int) => {
                         let kids = int
@@ -628,13 +655,19 @@ impl RocksTreeStore {
         });
         let mut root_size = 0u128;
         for (nk, kids) in &internals {
-            let mut acc = 0u128;
+            let (mut acc, mut complete) = (0u128, true);
             for ck in kids {
-                acc = acc.saturating_add(node_size.get(ck).copied().unwrap_or(0));
+                let size = node_size.get(ck);
+                acc = acc.saturating_add(size.copied().unwrap_or(0));
+                complete &= size.is_some() && !partial.contains(ck);
             }
             node_size.insert(nk.clone(), acc);
-            wb.put(self.size_key_bytes(nk), acc.to_be_bytes());
-            pending += 1;
+            if complete {
+                wb.put(self.size_key_bytes(nk), acc.to_be_bytes());
+                pending += 1;
+            } else {
+                partial.insert(nk.clone());
+            }
             if nk.nibble_path().num_nibbles() == 0 {
                 root_size = acc; // the root (empty path) — its sum is the tree total
             }
