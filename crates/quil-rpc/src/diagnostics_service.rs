@@ -2420,6 +2420,7 @@ mod tests {
             ConditionKind::RewardDrop,
             ConditionKind::PeersCannotDial,
             ConditionKind::Ipv6NotPublished,
+            ConditionKind::HostMemoryLow,
         ] {
             assert!(!peer.contains(&(kind as i32)), "{kind:?} reached a peer");
         }

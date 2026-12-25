@@ -953,6 +953,9 @@ fn health_lines(health: Option<&HealthConditions>, withheld: bool) -> String {
             hc::scope_label(c.scope),
             hc::action_text(c.action)
         );
+        if let Some(memory) = &c.host_memory {
+            let _ = writeln!(out, "  Memory: {}.", hc::host_memory_figures(memory));
+        }
     }
     let unobserved: Vec<&str> = health
         .sources
@@ -1523,6 +1526,56 @@ CORE  ALLOC  PHASE    REASON             LOCAL  COMMITTEE  GEN  ADVANCE  SEAL   
         assert_eq!(
             render_report("this node", &with).lines().nth(1),
             Some("Health conditions: not reported by this node version.")
+        );
+    }
+
+    /// Low host memory prints its notice, whose memory it is, and the
+    /// figures it was judged on.
+    #[test]
+    fn low_host_memory_prints_its_figures() {
+        use quil_types::proto::diagnostics::{
+            ConditionAction, ConditionKind, ConditionScope, HealthCondition, HostMemoryHealth,
+        };
+        let mut with = report(Vec::new(), 0);
+        with.health = Some(HealthConditions {
+            conditions: vec![HealthCondition {
+                kind: ConditionKind::HostMemoryLow as i32,
+                severity: ConditionSeverity::Warning as i32,
+                scope: ConditionScope::ThisNode as i32,
+                action: ConditionAction::FreeOtherMemory as i32,
+                since_unix_ms: 3_723_000,
+                affected: 1,
+                tracked: 1,
+                threshold: 60,
+                host_memory: Some(HostMemoryHealth {
+                    available_bytes: 1 << 30,
+                    total_bytes: 16 << 30,
+                    low_secs: 90,
+                    node_bytes: Some(2 << 30),
+                    workers: 4,
+                    workers_computed: Some(6),
+                }),
+                ..Default::default()
+            }],
+            sources: Vec::new(),
+        });
+        let text = render_report("this node", &with);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[1],
+            "[01:02:03 UTC] WARN Host memory low >60s, used mostly by other programs: free \
+             theirs or add memory.",
+            "{text}"
+        );
+        assert!(
+            lines[2].starts_with("  Scope: this node; next: find the other programs"),
+            "{text}"
+        );
+        assert_eq!(
+            lines[3],
+            "  Memory: 1024 of 16384 MB available, low for 90s, this node uses 2048 MB, 4 \
+             workers (6 computed at start).",
+            "HOST-MEM report_figures_missing: {text}"
         );
     }
 

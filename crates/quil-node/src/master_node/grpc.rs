@@ -4104,6 +4104,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         // its committed GLOBAL state.
         let global = (last_global_head_frame.clone(), crdt.clone());
         let lifecycle = prover_pipeline.lifecycle.clone();
+        let host_workers = HostWorkers::of(&config, archive_mode);
         sup.spawn("health-conditions", move |token| async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4132,6 +4133,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                         .collect();
                     let store_io = quil_forest::store_io::latest().map(|report| report.to_proto());
                     let fsync = super::store_latency::latest_fsync();
+                    let host_memory = crate::mem_stats::latest_host_memory();
                     let write_failed =
                         quil_forest::storage_health::store_latched(quil_forest::StoreRole::Master);
                     let damaged =
@@ -4153,6 +4155,10 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                             health.observe_store_fsync(f.fsync_ms, f.bound_ms, f.unix_ms);
                         }
                         health.observe_master_store(write_failed, damaged, now);
+                        if let Some(m) = host_memory {
+                            let memory = host_memory_health(&m, host_workers);
+                            health.observe_host_memory(memory, m.low_ms, m.unix_ms);
+                        }
                         health.observe_reachability(&reachability, now);
                         health.evaluate(now, &|filter: &[u8]| cadence.snapshot(filter, now / 1000))
                     };
@@ -5410,6 +5416,52 @@ fn health_inputs(
     }
 }
 
+/// The workers a low-memory condition judges this node's memory by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostWorkers {
+    /// Run in this process: how many, and the count it computed at start.
+    /// An archive runs none and computes none.
+    Here { count: u32, computed: Option<u32> },
+    /// A cluster master's, in processes of their own: some may run on this
+    /// host, and this process's memory leaves them out.
+    Elsewhere,
+}
+
+impl HostWorkers {
+    fn of(config: &quil_config::Config, archive: bool) -> Self {
+        if !config.engine.data_worker_stream_multiaddrs.is_empty() {
+            return Self::Elsewhere;
+        }
+        let derived = super::worker_manager::derived_worker_count(config, 0, archive, false);
+        Self::Here {
+            count: derived.map_or(0, |derived| derived.count),
+            computed: derived.map(|derived| derived.auto),
+        }
+    }
+}
+
+/// The host's memory as the health conditions judge it. A cluster master's
+/// own memory counts only when it is most of what is used by itself:
+/// otherwise the rest may be its workers', not other programs'.
+fn host_memory_health(
+    m: &crate::mem_stats::HostMemoryReading,
+    workers: HostWorkers,
+) -> quil_types::proto::diagnostics::HostMemoryHealth {
+    let used = m.host.total_bytes.saturating_sub(m.host.available_bytes);
+    let (node_bytes, workers, workers_computed) = match workers {
+        HostWorkers::Here { count, computed } => (m.node_bytes, count, computed),
+        HostWorkers::Elsewhere => (m.node_bytes.filter(|&node| node > used / 2), 0, None),
+    };
+    quil_types::proto::diagnostics::HostMemoryHealth {
+        available_bytes: m.host.available_bytes,
+        total_bytes: m.host.total_bytes,
+        low_secs: m.low_ms.unwrap_or(0) / 1000,
+        node_bytes,
+        workers,
+        workers_computed,
+    }
+}
+
 /// This node's GLOBAL position and settings as the health conditions'
 /// expected waits judge them: the head it serves, the epoch length, the
 /// frames admission takes legacy coin shields from, and whether a GLOBAL
@@ -5984,6 +6036,79 @@ mod onion_exit_tests {
         let plaintext = &source[at("NodeServiceServer::new")..];
         let plaintext = &plaintext[..plaintext.find(".serve_with_shutdown(addr").unwrap()];
         assert!(!plaintext.contains("diagnostics"), "{plaintext}");
+    }
+}
+
+#[cfg(test)]
+mod host_memory_health_tests {
+    use super::*;
+    use crate::mem_stats::{HostMemory, HostMemoryReading};
+
+    fn reading(node_bytes: u64) -> HostMemoryReading {
+        HostMemoryReading {
+            host: HostMemory {
+                total_bytes: 1_000,
+                available_bytes: 50,
+                swap_total_bytes: 0,
+                swap_used_bytes: 0,
+            },
+            low_ms: Some(61_500),
+            node_bytes: Some(node_bytes),
+            unix_ms: 7,
+        }
+    }
+
+    /// Workers in this process are in its memory, so its share stands as
+    /// sampled; a cluster master's leaves its workers out, so a small share
+    /// says nothing about whose the rest is.
+    #[test]
+    fn a_cluster_masters_small_share_names_no_holder() {
+        let here = HostWorkers::Here {
+            count: 9,
+            computed: Some(6),
+        };
+        let m = host_memory_health(&reading(100), here);
+        assert_eq!((m.available_bytes, m.total_bytes), (50, 1_000));
+        assert_eq!((m.low_secs, m.node_bytes), (61, Some(100)));
+        assert_eq!((m.workers, m.workers_computed), (9, Some(6)));
+        let small = host_memory_health(&reading(475), HostWorkers::Elsewhere);
+        assert_eq!(
+            (small.node_bytes, small.workers, small.workers_computed),
+            (None, 0, None),
+            "HOST-MEM cluster_share_claimed"
+        );
+        let most = host_memory_health(&reading(476), HostWorkers::Elsewhere);
+        assert_eq!(most.node_bytes, Some(476));
+    }
+
+    /// A master with its workers in its process gives the count it runs
+    /// beside the one it computed; an archive runs none, and a cluster
+    /// master's run elsewhere.
+    #[test]
+    fn the_worker_counts_follow_the_nodes_mode() {
+        let config = |text: &str| -> quil_config::Config {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(directory.path().join("config.yml"), text).unwrap();
+            quil_config::load_config(directory.path()).expect("test config")
+        };
+        let set = config("engine:\n  dataWorkerCount: 3\n");
+        let derived = super::super::worker_manager::init_worker_count(&set);
+        assert_eq!(
+            HostWorkers::of(&set, false),
+            HostWorkers::Here {
+                count: derived.count,
+                computed: Some(derived.auto),
+            }
+        );
+        assert_eq!(
+            HostWorkers::of(&set, true),
+            HostWorkers::Here {
+                count: 0,
+                computed: None,
+            }
+        );
+        let cluster = config("engine:\n  dataWorkerStreamMultiaddrs: [\"/ip4/127.0.0.1/tcp/1\"]\n");
+        assert_eq!(HostWorkers::of(&cluster, false), HostWorkers::Elsewhere);
     }
 }
 

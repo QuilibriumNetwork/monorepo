@@ -433,6 +433,9 @@ enum ConditionKind {
   // damaged block of its files and has not finished without one since. One
   // met by a cleanup that runs once per start lasts until a restart.
   CONDITION_KIND_MASTER_STORE_BLOCK_DAMAGED = 28;
+  // The host's available memory has been below 10% of its total for over
+  // `threshold` seconds: `HealthCondition.host_memory`.
+  CONDITION_KIND_HOST_MEMORY_LOW = 29;
 }
 
 enum ConditionSeverity {
@@ -516,6 +519,15 @@ enum ConditionAction {
   CONDITION_ACTION_CHECK_STORE_FSYNC = 24;
   // The RAM and the disk; then the master store, which no restart repairs.
   CONDITION_ACTION_REPAIR_MASTER_STORE = 25;
+  // This node uses most of the used memory and runs more workers than it
+  // computed at start: lower dataWorkerCount to that count.
+  CONDITION_ACTION_LOWER_WORKER_COUNT = 26;
+  // This node uses most of it otherwise: add memory, or fewer workers.
+  CONDITION_ACTION_ADD_HOST_MEMORY = 27;
+  // Other programs use most of it: free theirs, or add memory.
+  CONDITION_ACTION_FREE_OTHER_MEMORY = 28;
+  // Whose memory it is was not read: find what uses it.
+  CONDITION_ACTION_CHECK_HOST_MEMORY = 29;
 }
 
 // One shard or allocation a condition affects.
@@ -571,6 +583,26 @@ message HealthCondition {
   // ms, when at or past its bound; unset otherwise. `threshold` holds the
   // bound, in ms, once the probe has run.
   optional uint64 store_fsync_ms = 16;
+  // For `..._HOST_MEMORY_LOW`: the memory that was judged.
+  HostMemoryHealth host_memory = 17;
+}
+
+// The host's memory as this node sampled it (`HealthCondition.host_memory`).
+message HostMemoryHealth {
+  uint64 available_bytes = 1;
+  uint64 total_bytes = 2;
+  // How long it had been low at the sample.
+  uint64 low_secs = 3;
+  // This node's resident memory; unset when unread, and when workers run
+  // in processes of their own that it leaves out and it is not most of the
+  // used memory by itself.
+  optional uint64 node_bytes = 4;
+  // The workers this process runs; 0 on an archive, which runs none, and
+  // when they run in processes of their own.
+  uint32 workers = 5;
+  // The count the node computed at start from its CPUs, memory and disk;
+  // unset when `workers` is 0.
+  optional uint32 workers_computed = 6;
 }
 
 // An expected wait as this node judged it (`HealthCondition.wait`).
