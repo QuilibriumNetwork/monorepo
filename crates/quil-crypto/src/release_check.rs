@@ -26,13 +26,13 @@
 //! A binary the signatories do not verify passes when it is installed as
 //! a release, `<root>/bin/<type>/<version>/<file>`, and verifies under the
 //! release source qclient stored in that install root
-//! (`<root>/release-source.yaml`, under the trust rules of
-//! [`quil_config::release_source`]): the keys listed there sign
-//! `.dgst.sig.1..N` in their order, and its quorum of them must verify.
+//! (`<root>/release-source.yaml`, root's file or one of the account that
+//! owns the binary, [`load_release_source_to_start`]): the keys listed there
+//! sign `.dgst.sig.1..N` in their order, and its quorum of them must verify.
 
 use ed448_rust::PublicKey;
 use quil_config::release_source::{
-    load_release_source_at, owner_and_mode, Stat, RELEASE_SOURCE_FILE,
+    load_release_source_to_start, owner_and_mode, StartCheck, Stat, RELEASE_SOURCE_FILE,
 };
 use quil_config::{SIGNATORIES, VERSION_STRING};
 use sha3::{Digest, Sha3_256};
@@ -84,7 +84,8 @@ fn self_check_named(enabled: bool, release: Option<&str>) -> Result<SelfCheck, R
         return Ok(SelfCheck::Unavailable);
     }
     let exe = std::env::current_exe().map_err(|source| ReleaseCheckError::ExePath { source })?;
-    verify_release_named(&exe, &SIGNATORIES, &owner_and_mode, release)
+    let check = StartCheck::host(&owner_and_mode);
+    verify_release_named(&exe, &SIGNATORIES, check, release)
 }
 
 /// Verify the release at `exe_path` under the `official` signatories, else,
@@ -97,7 +98,17 @@ pub fn verify_release(
     official: &[&str],
     stat: Stat,
 ) -> Result<SelfCheck, ReleaseCheckError> {
-    verify_release_named(exe_path, official, stat, None)
+    verify_release_to_start(exe_path, official, StartCheck::host(stat))
+}
+
+/// [`verify_release`] for the start that `check` describes, of this process
+/// or of another.
+pub fn verify_release_to_start(
+    exe_path: &Path,
+    official: &[&str],
+    check: StartCheck,
+) -> Result<SelfCheck, ReleaseCheckError> {
+    verify_release_named(exe_path, official, check, None)
 }
 
 /// [`verify_release`] for a binary built as `release`, the published file
@@ -109,13 +120,13 @@ pub fn verify_release_as(
     stat: Stat,
     release: &str,
 ) -> Result<SelfCheck, ReleaseCheckError> {
-    verify_release_named(exe_path, official, stat, Some(release))
+    verify_release_named(exe_path, official, StartCheck::host(stat), Some(release))
 }
 
 fn verify_release_named(
     exe_path: &Path,
     official: &[&str],
-    stat: Stat,
+    check: StartCheck,
     release: Option<&str>,
 ) -> Result<SelfCheck, ReleaseCheckError> {
     let official_err =
@@ -123,13 +134,13 @@ fn verify_release_named(
             Ok(valid) => return Ok(SelfCheck::Verified(valid)),
             Err(e) => e,
         };
-    let Some(file) = std::fs::canonicalize(exe_path)
+    let installed = std::fs::canonicalize(exe_path)
         .ok()
-        .and_then(|exe| install_source_file(&exe))
-    else {
+        .and_then(|exe| install_source_file(&exe).map(|file| (exe, file)));
+    let Some((exe, file)) = installed else {
         return Err(official_err);
     };
-    let source = match load_release_source_at(&file, stat) {
+    let source = match load_release_source_to_start(&file, &exe, check) {
         Ok(Some(source)) => source,
         Ok(None) => return Err(official_err),
         Err(detail) => {
@@ -1288,6 +1299,359 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// The account whose install tree a test starts from.
+    const X: u32 = 1000;
+    /// Any other account.
+    const Z: u32 = 2000;
+    /// The uid the test host shows for an owner it cannot name.
+    const UNMAPPED: u32 = 65534;
+
+    /// `owner`'s install tree under root's directories: a release signed by
+    /// a custom key and the source trusting it, their owners and modes as a
+    /// host would show them.
+    struct Tree {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        exe: PathBuf,
+        source: PathBuf,
+        owner: u32,
+        /// `(path, owner uid, mode)` of the paths that differ.
+        other: Vec<(PathBuf, u32, u32)>,
+        /// Whether root starts the release.
+        is_root: bool,
+        /// Whether the host's unmapped uid can be read.
+        unmapped_known: bool,
+    }
+
+    impl Tree {
+        fn new(owner: u32) -> Self {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let root = std::fs::canonicalize(tmp.path()).unwrap().join("q");
+            let (sk, pk) = test_signer(0xC1);
+            let exe = installed_release(&root, &[&sk]);
+            store_source(&root, &pk);
+            Self {
+                _tmp: tmp,
+                source: root.join(RELEASE_SOURCE_FILE),
+                root,
+                exe,
+                owner,
+                other: Vec::new(),
+                is_root: false,
+                unmapped_known: true,
+            }
+        }
+
+        /// The tree with `path` owned by `uid` with `mode`.
+        fn with(mut self, path: &Path, uid: u32, mode: u32) -> Self {
+            self.other.push((path.to_path_buf(), uid, mode));
+            self
+        }
+
+        fn stat(&self, path: &Path) -> std::io::Result<(u32, u32)> {
+            if let Some((_, uid, mode)) = self.other.iter().find(|(p, ..)| p == path) {
+                return Ok((*uid, *mode));
+            }
+            let uid = if path.starts_with(&self.root) {
+                self.owner
+            } else {
+                0
+            };
+            Ok((uid, 0o755))
+        }
+
+        /// Start the release, `during` running as the check reads the open
+        /// source file.
+        fn start_while(&self, during: &dyn Fn()) -> Result<SelfCheck, ReleaseCheckError> {
+            self.start_with(StartCheck {
+                stat: &|path| self.stat(path),
+                open_stat: &|path, _| {
+                    during();
+                    self.stat(path)
+                },
+                is_root: self.is_root,
+                unmapped_uids: &|| {
+                    if self.unmapped_known {
+                        Ok(vec![UNMAPPED])
+                    } else {
+                        Err("read overflowuid: denied".into())
+                    }
+                },
+            })
+        }
+
+        fn start_with(&self, check: StartCheck) -> Result<SelfCheck, ReleaseCheckError> {
+            let (_, official) = official_signers();
+            let official: Vec<&str> = official.iter().map(String::as_str).collect();
+            verify_release_to_start(&self.exe, &official, check)
+        }
+
+        fn start(&self) -> Result<SelfCheck, ReleaseCheckError> {
+            self.start_while(&|| {})
+        }
+
+        /// Fail with `tag` unless the start is refused, saying each of
+        /// `says`.
+        #[track_caller]
+        fn refused(&self, tag: &str, says: &[&str]) {
+            match self.start() {
+                Ok(checked) => panic!("{tag}: {checked:?}"),
+                Err(e) => {
+                    let e = e.to_string();
+                    for part in says {
+                        assert!(e.contains(part), "{tag}_unnamed: {part:?} not in {e}");
+                    }
+                }
+            }
+        }
+
+        #[track_caller]
+        fn starts(&self, tag: &str) {
+            let checked = self.start();
+            assert!(
+                matches!(checked, Ok(SelfCheck::VerifiedBySource { valid: 1, .. })),
+                "{tag}: {checked:?}"
+            );
+        }
+    }
+
+    /// Whoever runs it, a release starts under the source of the account
+    /// that owns the whole tree: run by another account, copied by one
+    /// (the copy is its own) or copied by root with the owners kept.
+    #[test]
+    fn a_release_starts_under_its_owners_source() {
+        for (what, owner) in [
+            ("another account runs it", X),
+            ("another account's copy", Z),
+            ("root's copy, owners kept", X),
+        ] {
+            println!("{what}");
+            Tree::new(owner).starts("owners_source_refused");
+        }
+    }
+
+    /// Root's source starts a release of any owner, as before: for root, and
+    /// where the unmapped uid cannot be read.
+    #[test]
+    fn a_users_release_starts_under_roots_source() {
+        let mut tree = Tree::new(0);
+        let exe = tree.exe.clone();
+        tree = tree.with(&exe, X, 0o775);
+        tree.unmapped_known = false;
+        for is_root in [false, true] {
+            tree.is_root = is_root;
+            tree.starts("roots_source_refused");
+        }
+    }
+
+    /// A source another account planted is refused.
+    #[test]
+    fn a_source_of_a_third_account_is_refused() {
+        let tree = Tree::new(X);
+        let source = tree.source.clone();
+        let path = source.display().to_string();
+        tree.with(&source, Z, 0o644).refused(
+            "third_accounts_source_started",
+            &[&path, "owner uid 2000", "sudo chown 1000"],
+        );
+    }
+
+    /// A user's source does not decide whether root's binary starts.
+    #[test]
+    fn a_users_source_beside_roots_binary_is_refused() {
+        let tree = Tree::new(X);
+        let exe = tree.exe.clone();
+        tree.with(&exe, 0, 0o755).refused(
+            "users_source_started_roots_binary",
+            &["must be owned by root", "owner uid 1000"],
+        );
+    }
+
+    /// One directory of another account, above the source or above the
+    /// binary alone, is enough to replace what is in it.
+    #[test]
+    fn a_parent_of_a_third_account_is_refused() {
+        for above_binary_only in [false, true] {
+            let tree = Tree::new(X);
+            let parent = if above_binary_only {
+                tree.exe.parent().unwrap().to_path_buf()
+            } else {
+                tree.root.clone()
+            };
+            let path = parent.display().to_string();
+            let tag = if above_binary_only {
+                "third_accounts_binary_dir_started"
+            } else {
+                "third_accounts_source_dir_started"
+            };
+            tree.with(&parent, Z, 0o755)
+                .refused(tag, &[&path, "owner uid 2000"]);
+        }
+    }
+
+    /// A directory made under umask 002 is refused with the command that
+    /// closes it.
+    #[test]
+    fn a_parent_others_can_write_is_refused_with_its_fix() {
+        for (mode, who) in [(0o775, "g"), (0o777, "go"), (0o757, "o")] {
+            let tree = Tree::new(X);
+            let root = tree.root.clone();
+            let fix = format!("run 'chmod {who}-w {}'", root.display());
+            tree.with(&root, X, mode)
+                .refused("writable_parent_started", &[&fix, "owner uid 1000"]);
+        }
+    }
+
+    /// In a sticky directory such as /tmp anyone may create the next name;
+    /// it is not one to change the mode of.
+    #[test]
+    fn a_sticky_parent_is_refused() {
+        let tree = Tree::new(X);
+        let tmp = tree.root.parent().unwrap().to_path_buf();
+        tree.with(&tmp, 0, 0o1777).refused(
+            "sticky_parent_started",
+            &["mode 1777", "install in another directory"],
+        );
+    }
+
+    /// The write access a POSIX access list gives shows in the group bits.
+    #[test]
+    fn a_source_an_access_list_opens_is_refused() {
+        let tree = Tree::new(X);
+        let source = tree.source.clone();
+        let fix = format!("run 'chmod g-w {}'", source.display());
+        tree.with(&source, X, 0o664)
+            .refused("access_list_started", &[&fix]);
+    }
+
+    /// Neither a source that is a link nor one in a directory that is a
+    /// link into another account's is taken.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_source_is_refused() {
+        use quil_config::release_source::load_release_source_to_start;
+        let tree = Tree::new(X);
+        let kept = tree.root.join("kept.yaml");
+        std::fs::rename(&tree.source, &kept).unwrap();
+        std::os::unix::fs::symlink(&kept, &tree.source).unwrap();
+        tree.refused("linked_source_started", &["is not a regular file"]);
+
+        let theirs = tree.root.parent().unwrap().join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::rename(&kept, theirs.join(RELEASE_SOURCE_FILE)).unwrap();
+        let link = tree.root.join("link");
+        std::os::unix::fs::symlink(&theirs, &link).unwrap();
+        let (path, exe) = (link.join(RELEASE_SOURCE_FILE), tree.exe.clone());
+        let tree = tree.with(&theirs, Z, 0o755);
+        let check = StartCheck {
+            stat: &|path| tree.stat(path),
+            open_stat: &|_, _| Ok((X, 0o644)),
+            is_root: false,
+            unmapped_uids: &|| Ok(vec![UNMAPPED]),
+        };
+        match load_release_source_to_start(&path, &exe, check) {
+            Ok(source) => panic!("linked_parent_started: {source:?}"),
+            Err(e) => assert!(e.contains("owner uid 2000"), "{e}"),
+        }
+    }
+
+    /// A source swapped for a link after its path was checked is not
+    /// followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_swapped_for_a_link_is_not_followed() {
+        let tree = Tree::new(X);
+        let kept = tree.root.join("kept.yaml");
+        std::fs::copy(&tree.source, &kept).unwrap();
+        let check = StartCheck {
+            stat: &|path| {
+                if path == tree.exe && !tree.source.is_symlink() {
+                    std::fs::remove_file(&tree.source)?;
+                    std::os::unix::fs::symlink(&kept, &tree.source)?;
+                }
+                tree.stat(path)
+            },
+            open_stat: &|path, _| tree.stat(path),
+            is_root: false,
+            unmapped_uids: &|| Ok(vec![UNMAPPED]),
+        };
+        let checked = tree.start_with(check);
+        assert!(tree.source.is_symlink(), "premise: the source was swapped");
+        match checked {
+            Ok(checked) => panic!("swapped_link_followed: {checked:?}"),
+            Err(e) => assert!(e.to_string().contains("open "), "{e}"),
+        }
+    }
+
+    /// The text comes from the file whose owner was checked, not from the
+    /// one that took its name since.
+    #[test]
+    fn a_source_swapped_after_its_check_is_not_read() {
+        let tree = Tree::new(X);
+        let (_, other) = test_signer(0xC2);
+        let checked = tree.start_while(&|| {
+            std::fs::remove_file(&tree.source).unwrap();
+            store_source(&tree.root, &other);
+        });
+        let now = std::fs::read_to_string(&tree.source).unwrap();
+        assert!(now.contains(&other), "premise: the source was swapped");
+        assert!(
+            matches!(checked, Ok(SelfCheck::VerifiedBySource { valid: 1, .. })),
+            "swapped_source_read: {checked:?}"
+        );
+    }
+
+    /// The owner checked is the open file's, whatever its path shows.
+    #[test]
+    fn the_open_source_files_owner_counts() {
+        let tree = Tree::new(X);
+        let check = StartCheck {
+            stat: &|path| tree.stat(path),
+            open_stat: &|_, _| Ok((Z, 0o644)),
+            is_root: false,
+            unmapped_uids: &|| Ok(vec![UNMAPPED]),
+        };
+        match tree.start_with(check) {
+            Ok(checked) => panic!("open_owner_ignored: {checked:?}"),
+            Err(e) => assert!(e.to_string().contains("owner uid 2000"), "{e}"),
+        }
+    }
+
+    /// A hard link to another account's binary, put beside the linker's own
+    /// source, does not start under that source.
+    #[test]
+    fn a_binary_linked_into_another_accounts_tree_is_refused() {
+        let tree = Tree::new(Z);
+        let exe = tree.exe.clone();
+        tree.with(&exe, X, 0o755)
+            .refused("hard_linked_binary_started", &["owner uid 2000"]);
+    }
+
+    /// Root takes no user's source, though that user owns the binary too.
+    #[test]
+    fn root_does_not_start_under_a_users_source() {
+        let mut tree = Tree::new(X);
+        tree.is_root = true;
+        tree.refused(
+            "root_started_users_source",
+            &["must be owned by root", "run without sudo"],
+        );
+    }
+
+    /// Two files whose owners the system cannot name may be two accounts'.
+    #[test]
+    fn unmapped_owners_are_refused() {
+        Tree::new(UNMAPPED).refused("unmapped_owner_started", &["shows as uid 65534"]);
+    }
+
+    /// Not knowing which uid stands for unmapped owners refuses the source.
+    #[test]
+    fn an_unreadable_unmapped_uid_is_refused() {
+        let mut tree = Tree::new(X);
+        tree.unmapped_known = false;
+        tree.refused("unknown_unmapped_uid_started", &["read overflowuid"]);
     }
 
     /// With no release source stored, a release the signatories do not
