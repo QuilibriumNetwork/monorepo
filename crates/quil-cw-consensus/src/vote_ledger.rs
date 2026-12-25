@@ -10,10 +10,10 @@
 //! included: [`BootTime`]); a running seat syncs it when it opens a
 //! generation and at least every half window.
 //!
-//! A start is Fresh only if the identity holds, the generation carries no
-//! cold mark, a lower generation was opened, none at or above the one
-//! starting, the highest generation opened here never started Cold here, and
-//! it synced within the window before now, in this boot. Another
+//! A start is Fresh only if it restarts the generation its journal holds:
+//! the identity holds, that generation is the highest opened here and
+//! carries no cold mark, its journal holds records, and it synced within the
+//! window before now, in this boot. A new generation is Cold. Another
 //! generation's syncs count for nothing: the host of a lower one still
 //! running here says nothing of when the highest one stopped. The wall clock
 //! is read nowhere: setting it forward or back changes no decision. A ledger
@@ -30,23 +30,21 @@
 //! with the container), and a process whose time namespace offsets it has
 //! none. So a start that reads the ledger as synced within the window, in
 //! this boot, began before any such host signed. The age bound turns a
-//! restored snapshot Cold unless
-//! it was taken within the window before the stop; such a snapshot can miss
-//! at most the generation that opened after it, signed in for less than the
-//! window, and reads Fresh: closing that needs the certificate signer-set
-//! check.
+//! restored snapshot Cold unless it synced within the window before the
+//! start; a restart from such a snapshot reads Fresh and can miss the votes
+//! signed after it, for less than the window: closing that needs the
+//! certificate signer-set check.
 //!
-//! Why a Cold start below keeps a new generation Cold: the seat may have
-//! signed on another store in that generation and in later ones before it
-//! moved here. This node opens the session its own committed GLOBAL view
-//! shows, so while that view trails it opens a superseded generation first,
-//! then the next: new to this ledger, not to the seat. That the superseded
+//! Why a new generation is always Cold: the seat may have signed in it on
+//! another store before it moved here. This node opens the session its own
+//! committed GLOBAL view shows, so while that view trails it opens a
+//! superseded generation first, then the next: new to this ledger, not to
+//! the seat. That the superseded
 //! one settled here changes nothing: a certificate carries its own proof, so
 //! a member still running that session, or one that held certificates back,
 //! can complete the settling one after the next generation began elsewhere.
 //! The ledger cannot tell how far the view trailed, so the rule holds for
-//! every generation above, and as the first start on a store is always Cold,
-//! each new generation there costs the seat one window. That wait is
+//! every generation: each new one costs the seat one window. That wait is
 //! bounded: the window counts from the host's own start, whatever the ledger
 //! holds, and GLOBAL opens a successor only once the session's own quorum
 //! sealed it (so its gates had released) or a fence ended it.
@@ -260,39 +258,15 @@ impl Ledger {
         }
     }
 
-    /// Whether this seat may sign at once in `generation`, starting at
-    /// `now` on a host whose ledger file is `identity` (see the module docs).
-    pub fn start(
-        &self,
-        identity: Identity,
-        generation: u64,
-        now: Option<BootTime>,
-        window: Duration,
-    ) -> Start {
-        let recent = self.age(now).is_some_and(|age| age <= window);
-        let fresh = recent
-            && self.identity == identity
-            && !self.cold.contains(&generation)
-            && self.opened.range(generation..).next().is_none()
-            && self.opened.last().is_some_and(|highest| {
-                // Neither unsettled nor settled since: it never started Cold.
-                !self.cold.contains(highest) && !self.kept.contains_key(highest)
-            });
-        if fresh {
-            Start::Fresh
-        } else {
-            Start::Cold
-        }
-    }
-
     /// Reads the ledger file at `path` without changing it: `None` if it is
     /// absent or cannot be parsed (a start reads either Cold).
     pub fn read(path: &Path) -> Option<Self> {
         Self::parse(&std::fs::read_to_string(path).ok()?)
     }
 
-    /// [`Self::start`], or Warm (read as Fresh) for a restart into the
-    /// generation its journal holds (see [`LedgerFile`]), with the reason.
+    /// Whether this seat may sign at once in `generation`, starting at
+    /// `now` on a host whose ledger file is `identity` with its journal in
+    /// `journal`, and why (see the module docs).
     fn decide(
         &self,
         identity: Identity,
@@ -301,9 +275,6 @@ impl Ledger {
         now: Option<BootTime>,
         window: Duration,
     ) -> (Start, Reason) {
-        if self.start(identity, generation, now, window) == Start::Fresh {
-            return (Start::Fresh, Reason::NewGeneration);
-        }
         let same_boot = matches!((self.last_sync(), now),
             (Some(synced), Some(now)) if synced.boot == now.boot);
         let reason = if self.identity != identity {
@@ -322,8 +293,7 @@ impl Ledger {
         } else if self.cold.contains(&generation) {
             Reason::Unsettled
         } else if !self.opened.contains(&generation) {
-            // Above every one opened here, yet start() read it Cold.
-            Reason::AfterCold
+            Reason::NewGeneration
         } else if !holds_records(journal) {
             Reason::NoJournal
         } else {
@@ -452,14 +422,13 @@ impl Ledger {
 /// or machine finds none there and starts Cold.
 ///
 /// A plain restart opens the generation its journal already holds: it votes
-/// at once (Warm, read as Fresh) when the journal directory holds records and
-/// the ledger otherwise reads as for Fresh (same identity, no cold mark,
-/// this generation synced within the window in this boot, no higher
-/// generation). Another host of the seat started after this one stopped
-/// began Cold, so it signs
-/// nothing before this one's last sync plus the window (see the module
-/// docs): a restart within that window cannot conflict with it (both
-/// running at once stays a residual, as for Fresh).
+/// at once (Fresh) when the journal directory holds records and the ledger
+/// has the same identity, no cold mark, this generation synced within the
+/// window in this boot, and no higher generation. Another host of the seat
+/// started after this one stopped began Cold, so it signs nothing before
+/// this one's last sync plus the window (see the module docs): a restart
+/// within that window cannot conflict with it (both running at once stays a
+/// residual).
 pub struct LedgerFile {
     path: PathBuf,
     file: File,
@@ -472,7 +441,8 @@ pub struct LedgerFile {
 /// How [`LedgerFile::open`] decided, for the operator log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    /// A generation above every one opened here.
+    /// A generation above every one opened here: the seat may have run it
+    /// on another store.
     NewGeneration,
     /// The generation its journal holds, restarted on the same store.
     Restart,
@@ -484,9 +454,6 @@ pub enum Reason {
     Copied,
     /// This generation started Cold here and its gate has not settled.
     Unsettled,
-    /// A new generation, but the one below it started Cold here: the seat
-    /// may have run both on another store.
-    AfterCold,
     /// Last synced in this boot, but longer than the window ago: a long
     /// stop or a restored copy.
     Aged,
@@ -503,7 +470,10 @@ impl Reason {
     /// What the operator log says about it.
     pub fn text(self) -> &'static str {
         match self {
-            Self::NewGeneration => "a new generation",
+            Self::NewGeneration => {
+                "a new generation, which the seat may have run on another store; expect votes \
+                 after one cold window"
+            }
             Self::Restart => "a restart with its journal",
             Self::NoLedger => "no vote ledger here: a first start on this store, or a moved seat",
             Self::Unreadable => "the vote ledger cannot be read or written",
@@ -511,10 +481,6 @@ impl Reason {
             Self::Unsettled => {
                 "this generation started cold here and its gate has not settled (no durable \
                  certificate above its release bound yet)"
-            }
-            Self::AfterCold => {
-                "a new generation, but the one before it started cold here, so another store may \
-                 hold votes of both; expect votes after one cold window"
             }
             Self::Aged => {
                 "the vote ledger was last synced longer than the window ago (a long stop or a \
@@ -531,8 +497,7 @@ impl Reason {
     }
 }
 
-/// The most generations a ledger keeps: [`Ledger::start`] reads only the
-/// highest ones.
+/// The most generations a ledger keeps: a start reads only the highest ones.
 const OPENED_KEPT: usize = 8;
 
 impl LedgerFile {

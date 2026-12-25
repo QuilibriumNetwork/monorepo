@@ -13085,7 +13085,8 @@ impl AppConsensusEngine {
         // One vote ledger per filter beside its journals, across sessions: a
         // seat moved to another core's or worker's store finds none there.
         // Named here: the host's default sits beside one session's journal,
-        // which would start each new session cold.
+        // where a restart into an older session would not see that a newer
+        // one opened, and would vote at once.
         let vote_ledger = cw_app_storage_dir
             .as_ref()
             .map(|dir| dir.with_extension("vote-ledger"));
