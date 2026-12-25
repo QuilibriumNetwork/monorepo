@@ -30549,6 +30549,63 @@ mod tests {
         assert!(!holds.held.contains_key(&(shard.to_vec(), [1; 32])));
     }
 
+    /// Long bundles that left the pool uncarried here, each verified and
+    /// waiting its turn, delay none that comes after them.
+    #[test]
+    fn a_long_bundle_is_not_spaced_from_those_that_left_the_pool() {
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + std::time::Duration::from_secs(secs);
+        let shard = [1u8; 4];
+        let base = committee_hold(19);
+        let bundle = |n: u8, arrived| LongBundle {
+            digest: [n; 32],
+            arrived: Some(arrived),
+            turn: std::time::Duration::ZERO,
+            standing: LongStanding::Cached,
+            took: None,
+        };
+        let mut holds = LongHolds::default();
+        let left: Vec<LongBundle> = (1..=10).map(|n| bundle(n, start)).collect();
+        let (choices, _) = holds.turn(&shard, &left, base, at(100));
+        assert!(choices.iter().all(|choice| !choice.carry));
+        let newcomer = [bundle(11, at(100))];
+        assert!(!holds.turn(&shard, &newcomer, base, at(249)).0[0].carry);
+        assert!(
+            holds.turn(&shard, &newcomer, base, at(250)).0[0].carry,
+            "HELD BEHIND THE DEPARTED: a verified long bundle is not carried at its own time"
+        );
+    }
+
+    /// A long bundle carried here still spaces the next one when its frame
+    /// did not finalize and this turn did not collect it.
+    #[test]
+    fn a_long_bundle_carried_here_spaces_the_next_when_its_frame_is_lost() {
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + std::time::Duration::from_secs(secs);
+        let shard = [1u8; 4];
+        let base = committee_hold(19);
+        let bundle = |n: u8| LongBundle {
+            digest: [n; 32],
+            arrived: Some(start),
+            turn: std::time::Duration::ZERO,
+            standing: LongStanding::Cached,
+            took: None,
+        };
+        let mut holds = LongHolds::default();
+        let both = [bundle(1), bundle(2)];
+        let (choices, _) = holds.turn(&shard, &both, base, at(150));
+        assert!(choices[0].carry && !choices[1].carry);
+        for age in [151, 209] {
+            assert!(
+                !holds.turn(&shard, &both[1..], base, at(age)).0[0].carry,
+                "NOT SPACED: carried at {age} s, the one before it at 150 s"
+            );
+        }
+        assert!(holds.turn(&shard, &both[1..], base, at(210)).0[0].carry);
+        // Collected again, the first stays carried.
+        assert!(holds.turn(&shard, &both, base, at(211)).0[0].carry);
+    }
+
     /// The collector holds a submission in the encoding a finalized frame's
     /// bundle re-encodes to, so materializing that frame consumes it, even
     /// when the bytes received re-encode differently; bytes that are no

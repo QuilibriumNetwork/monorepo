@@ -220,6 +220,10 @@ mod tests {
             !operation_known_to_fit(2048, 13.0, 12.0),
             "a floor above the budget never fits"
         );
+        assert!(
+            !operation_known_to_fit(2048, 13.0, 120.0),
+            "a floor above one slot's budget fits that of many"
+        );
         assert_eq!(estimated_operation_secs(2048, 30.0), 30.0);
         assert_eq!(
             estimated_operation_secs(2048, 0.0),

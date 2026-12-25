@@ -185,6 +185,65 @@ async fn a_long_bundle_the_queue_refuses_is_held_and_asked_for_first() {
     set_batch_shield_frame_for_thread(None);
 }
 
+/// On a node of ten worker slots a proposal's budget covers a small batch
+/// shield's least verification time, which one slot's budget does not: the
+/// leader holds it for its committee, so it also offers it to the queue, and
+/// carries it once it verified.
+#[tokio::test]
+async fn a_long_bundle_is_offered_whatever_the_worker_slots() {
+    set_batch_shield_frame_for_thread(Some(0));
+    let rig = rig(half(false), Proofs::AcceptingTen);
+    committee(&rig, 19);
+    let shield = |tail: &[u8]| {
+        bundle(vec![formed_batch_shield_with(
+            &rig,
+            [5; IDENTITY_BYTES],
+            tail,
+        )])
+    };
+    // One of its size verified here, and quickly.
+    verify(&rig, &shield(b"MEASURED"));
+    let data = shield(b"COLLECTED");
+    let manager = rig.engine.execution_engine.as_ref().unwrap();
+    let application = quil_execution::domains::QUIL_TOKEN.to_vec();
+    let pair = [(application, data.clone())];
+    let floor = manager.unverified_confidential_operations(&pair)[0].floor_secs;
+    let slot = quil_execution::ExecutionEngineManager::frame_verification_budget_secs();
+    let budget = manager.token_verification_budget().unwrap();
+    assert!(
+        slot < floor && floor <= budget,
+        "setup: {floor} s lies between one slot's {slot} s and the proposal's {budget} s"
+    );
+    // Every thread of the queue is taken, so what it is offered stays there.
+    let queue = crate::admission_verify::global();
+    let taken: AdmissionJob = Arc::new(|| -> PreverifyCounts {
+        loop {
+            std::thread::park();
+        }
+    });
+    for n in 0..64u8 {
+        assert!(queue.offer([n; 32], 1, 1, taken.clone(), true));
+    }
+    // Collected without its arrival being offered, as before a restart.
+    stamp_arrival(&rig.leader.routing_seen, &data, Instant::now(), &|_| false);
+    assert!(rig.collector.add_message(0, data.clone()));
+    assert!(!queue.pending(&key(&data)), "setup: not offered yet");
+    aged(&rig, &data, 12);
+    assert!(carried_at(&rig, 1).is_empty(), "EARLY CARRY");
+    assert!(
+        queue.pending(&key(&data)),
+        "NEVER OFFERED: a long bundle is held, and nothing verifies it"
+    );
+    verify(&rig, &data);
+    aged(&rig, &data, HOLD + 1);
+    assert_eq!(
+        carried_at(&rig, 2),
+        vec![key(&data)],
+        "verified, never carried"
+    );
+    set_batch_shield_frame_for_thread(None);
+}
+
 /// A transfer of `n` too large to verify quickly.
 fn long_transfer(n: u64) -> Vec<u8> {
     let tp = quil_execution::token_engine::TYPE_LATTICE_TRANSACTION;

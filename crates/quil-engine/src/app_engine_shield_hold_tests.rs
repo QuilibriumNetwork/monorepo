@@ -31,6 +31,8 @@ pub(super) enum Proofs {
     /// A policy over a worker that accepts any proof after 0.3 s, one at a
     /// time.
     Accepting,
+    /// [`Proofs::Accepting`], ten at a time.
+    AcceptingTen,
 }
 
 /// What a proof holds for the [`Proofs::Refuting`] worker to reject it.
@@ -95,12 +97,20 @@ pub(super) fn rig(filter: Vec<u8>, proofs: Proofs) -> Rig {
                 .unwrap()
                 .with_concurrency(8)
                 .unwrap()
-        } else if proofs == Proofs::Accepting {
+        } else if matches!(proofs, Proofs::Accepting | Proofs::AcceptingTen) {
             use std::os::unix::fs::PermissionsExt;
             let script = dir.join("accepting-worker");
             std::fs::write(&script, "#!/bin/sh\ncat > /dev/null\nsleep 0.3\nexit 80\n").unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-            WorkerVerifier::new(script, 1, std::time::Duration::from_secs(30)).unwrap()
+            let slots = if proofs == Proofs::AcceptingTen {
+                10
+            } else {
+                1
+            };
+            WorkerVerifier::new(script, 1, std::time::Duration::from_secs(30))
+                .unwrap()
+                .with_concurrency(slots)
+                .unwrap()
         } else if proofs == Proofs::Busy {
             let path = dir.join("slots");
             let worker = worker
