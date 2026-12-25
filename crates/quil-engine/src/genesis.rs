@@ -534,16 +534,14 @@ fn establish_mainnet_genesis_provers(
 /// [`MAINNET_BEACON_SENIORITY`]. On the re-bootstrapped mainnet, a
 /// post-migration event (the pre-fix eviction bug that kicked global
 /// provers — eviction zeroes Seniority) left every global prover with
-/// `Seniority = 0` in the committed prover tree. Because the global
-/// consensus quorum threshold is `(Σ seniority · 2) / 3` (see
-/// `quil_engine::committee`), zero total weight collapses the threshold to
-/// **0** — a single zero-weight vote then satisfies any QC/TC, so the
-/// committee forks into per-archive solo chains and global consensus can
-/// never finalize across archives (the observed "one producer, everyone
-/// else times out" halt).
+/// `Seniority = 0` in the committed prover tree. GLOBAL votes were weighted
+/// by seniority then, so the quorum fell to zero and the archives forked.
+/// They are equal now (`quil_cw_consensus`): seniority no longer moves the
+/// quorum, but it is still committed state, under the prover root.
 ///
-/// This restores each global prover's Seniority to `MAINNET_BEACON_SENIORITY`
-/// (the genesis value — all archives share the beacon's seniority),
+/// This restores a global prover's lost Seniority (zero, on a vertex that
+/// records nothing a GLOBAL frame did to it, see `frames_set_seniority`) to
+/// `MAINNET_BEACON_SENIORITY` (all archives share the beacon's seniority),
 /// **preserving every other field** on the vertex (Status, PublicKey,
 /// AvailableStorage) by loading the existing vertex and rewriting only the
 /// one field. It is:
@@ -551,15 +549,17 @@ fn establish_mainnet_genesis_provers(
 /// and the value are fixed constants and the vertex data is independent
 /// of the frame number, so every archive converges on the byte-identical
 /// corrected prover-tree root;
-/// * **idempotent** — a prover already at the correct seniority is skipped,
-/// and nothing is committed if all are already correct, so it is safe to
-/// run on every startup.
+/// * **idempotent** — a prover with any seniority is skipped, and nothing is
+///   committed if none lost its own, so it is safe to run on every startup;
+/// * **no undo** — what GLOBAL frames did since the last prover tree reset
+///   stands, a balance charged, moved or kicked to zero included. An archive
+///   that rewrote it at a restart would leave the prover root the others
+///   committed.
 ///
-/// The eviction path that caused the loss is now gated off global provers
-/// (empty `ConfirmationFilter`), so the value will not be re-zeroed. Run on
-/// archives at startup, before consensus; non-archives converge via
-/// hypersync of the corrected tree. Returns the number of provers corrected or
-/// seeded. Idempotent: a re-run finds the seeded provers and skips them.
+/// Inactivity eviction, which caused the loss, now kicks allocations only and
+/// leaves a prover's seniority alone. Run on archives at startup, before
+/// consensus; non-archives converge via hypersync of the corrected tree.
+/// Returns the number of provers corrected or seeded. Idempotent: a re-run finds the seeded provers and skips them.
 pub fn restore_global_prover_seniority(
     hypergraph: &Arc<HypergraphCrdt>,
     frame_number: u64,
@@ -614,12 +614,7 @@ pub fn restore_global_prover_seniority(
             continue;
         };
         let mut tree = prover_registry::rebuild_vertex_tree_from_blob(&blob);
-        let current =
-            quil_execution::global_schema::read_field(&tree, "prover:Prover", "Seniority")
-                .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
-                .map(u64::from_be_bytes)
-                .unwrap_or(0);
-        if current == want {
+        if frames_set_seniority(&tree) {
             continue;
         }
         write_field(&mut tree, "prover:Prover", "Seniority", &want.to_be_bytes())?;
@@ -633,9 +628,8 @@ pub fn restore_global_prover_seniority(
         )?;
         info!(
             address = %hex::encode(prover_address),
-            was = current,
             now = want,
-            "restore_global_prover_seniority: corrected global prover seniority"
+            "restore_global_prover_seniority: restored a global prover's lost seniority"
         );
         fixed += 1;
     }
@@ -649,10 +643,29 @@ pub fn restore_global_prover_seniority(
             "restore_global_prover_seniority: committed seniority corrections"
         );
     } else {
-        info!("restore_global_prover_seniority: all global provers already at correct seniority (no-op)");
+        info!("restore_global_prover_seniority: all global provers hold their seniority (no-op)");
     }
 
     Ok(fixed)
+}
+
+/// Whether the seniority on the prover vertex `tree` is what GLOBAL frames
+/// left there, zero included, rather than a lost genesis value: it is
+/// nonzero, or the vertex records an accrual, a penalty, a kick, or the
+/// retro ledger a succession, or a rejoin after a forgiven kick, writes.
+///
+/// A kick from before the last prover tree reset does not count: the old
+/// inactivity eviction stamped one with the zero this repairs, and the reset
+/// wiped every vertex holding one.
+fn frames_set_seniority(tree: &quil_tries::VectorCommitmentTree) -> bool {
+    use quil_execution::global_intrinsic::seniority_succession::{prover_u64, ProverRetro};
+    let ledger = ProverRetro::of(tree);
+    ledger.seniority != 0
+        || ledger.penalty != 0
+        || ledger.moved.is_some()
+        || ledger.held.is_some()
+        || prover_u64(tree, "LastSeniorityFrameNumber") != 0
+        || prover_u64(tree, "KickFrameNumber") >= materialize::quil_prover_reset_v5_frame()
 }
 
 /// Flag-day RESET of the global prover tree, riding the unified-tree cutover.
@@ -2697,6 +2710,81 @@ mod tests {
         // Idempotent: a second run corrects nothing.
         let fixed2 = restore_global_prover_seniority(&crdt, 3).unwrap();
         assert_eq!(fixed2, 0, "restore must be a no-op once all are correct");
+    }
+
+    /// A restart undoes nothing GLOBAL frames did to a genesis prover, zero
+    /// seniority included, and leaves the prover tree's root alone. Only the
+    /// zero the old eviction left, before the last prover tree reset, is
+    /// repaired. Every row is run, and each that fails is named.
+    #[test]
+    fn a_restart_keeps_what_frames_did_to_a_genesis_provers_seniority() {
+        let genesis_data = get_mainnet_genesis_data().unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let beacon = b64.decode(&genesis_data.beacon_bls48581_key).unwrap();
+        let address = materialize::prover_address_from_pubkey(&beacon).unwrap();
+        let adds = hypergraph_state::vertex_adds_discriminator().unwrap();
+        let domain = &GLOBAL_INTRINSIC_ADDRESS[..];
+        let genesis = MAINNET_BEACON_SENIORITY;
+        let reset = materialize::quil_prover_reset_v5_frame();
+        let be = |value: u64| value.to_be_bytes().to_vec();
+        let accrued = ("LastSeniorityFrameNumber", be(1));
+        let charged = |amount| ("SeniorityPenalty", be(amount));
+        let moved = ("RetroMoved", vec![1u8; 40]);
+        let credited_none = ("RetroCredited", vec![0u8; 40]);
+        let mut failed = Vec::new();
+        for (case, seniority, marks, kick, kept) in [
+            ("raised by a merge", genesis + 10, vec![], None, true),
+            ("credited", genesis + 10, vec![accrued.clone()], None, true),
+            (
+                "charged",
+                genesis - 14_400,
+                vec![charged(14_400)],
+                None,
+                true,
+            ),
+            ("accrued, now at zero", 0, vec![accrued], None, true),
+            ("charged to zero", 0, vec![charged(genesis)], None, true),
+            ("moved by a succession", 0, vec![moved], None, true),
+            ("rejoined after a kick", 0, vec![credited_none], None, true),
+            ("kicked", genesis, vec![], Some(reset), true),
+            (
+                "evicted before the reset",
+                genesis,
+                vec![],
+                Some(reset - 1),
+                false,
+            ),
+        ] {
+            let crdt = test_crdt();
+            let state = HypergraphState::new(crdt.clone());
+            establish_mainnet_genesis_provers(&state, &genesis_data).unwrap();
+            state.commit().unwrap();
+            crdt.commit(0).unwrap();
+            let state = HypergraphState::new(crdt.clone());
+            let blob = state.get(domain, &address, &adds).unwrap().unwrap();
+            let mut tree = prover_registry::rebuild_vertex_tree_from_blob(&blob);
+            for (field, value) in [("Seniority", be(seniority))].into_iter().chain(marks) {
+                write_field(&mut tree, "prover:Prover", field, &value).unwrap();
+            }
+            if let Some(frame) = kick {
+                materialize::materialize_prover_kick(&mut tree, frame).unwrap();
+            }
+            let blob = prover_registry::vertex_tree_to_blob(&tree);
+            state.set(domain, &address, &adds, 1, blob).unwrap();
+            state.commit().unwrap();
+            crdt.commit(1).unwrap();
+            let root = || crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
+            let before = root();
+            let fixed = restore_global_prover_seniority(&crdt, 2).unwrap();
+            if (fixed, root() == before) != (usize::from(!kept), kept) {
+                failed.push(case);
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "a restart got these provers' seniority wrong: [{}]",
+            failed.join("] [")
+        );
     }
 
     /// On a re-bootstrapped / freshly-migrated DB whose global prover tree is

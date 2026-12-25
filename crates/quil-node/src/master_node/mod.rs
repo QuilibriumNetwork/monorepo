@@ -437,18 +437,16 @@ pub(crate) async fn start(
     // One-time corrective restore of the global-committee provers' Seniority.
     // The re-bootstrapped mainnet left the genesis archive provers at
     // Seniority=0 (a pre-fix eviction that kicked global provers zeroes
-    // Seniority). Since the global consensus quorum threshold is
-    // `(Σ seniority · 2) / 3`, zero total weight makes the threshold 0 — a
-    // single vote forms a QC/TC, the committee forks into per-archive solo
-    // chains, and global consensus can't finalize. This deterministically
-    // restores the genesis seniority (idempotent no-op once correct), so all
-    // archives converge on the same corrected prover-tree root and a real
-    // quorum is required again. It ALSO SEEDS the global committee when the
-    // prover tree is empty — the case on a freshly-migrated DB (the KZG→JMT
-    // migration only carries shards that hold state, so an emptied global prover
-    // shard is dropped), which is the only post-genesis path that installs the
-    // Falcon global provers. Archive-only: non-archives converge via hypersync
-    // of the corrected/seeded tree. See
+    // Seniority). GLOBAL votes are equal, so that no longer moves the quorum,
+    // but the value is under the prover root every archive must share. This
+    // deterministically restores a lost genesis seniority and undoes nothing
+    // GLOBAL frames did (a credit, penalty, succession or kick), so all
+    // archives converge on the same prover-tree root. It ALSO SEEDS the
+    // global committee when the prover tree is empty — the case on a
+    // freshly-migrated DB (the KZG→JMT migration only carries shards that hold
+    // state, so an emptied global prover shard is dropped), which is the only
+    // post-genesis path that installs the Falcon global provers. Archive-only:
+    // non-archives converge via hypersync of the corrected/seeded tree. See
     // `quil_engine::genesis::restore_global_prover_seniority`.
     if network == 0 && archive_mode {
         let head = storage.clock_store.get_latest_frame_number().unwrap_or(0);
