@@ -14672,6 +14672,14 @@ impl AppConsensusEngine {
     /// relayed (empty: this node's own), collected within that peer's share
     /// of the rank ([`MessageCollector::add_message_newest_by`]).
     fn add_app_message_by(&mut self, data: &[u8], via: &[u8]) {
+        // A bundle no leader proposes is dropped undecoded (logged there).
+        // Kept as received, each check below and in the collector decoded
+        // it, a request slot for as little as four of its bytes.
+        if data.starts_with(&quil_execution::message_envelope::TYPE_MESSAGE_BUNDLE.to_be_bytes())
+            && crate::frame_bound::admit_bundle(data).is_err()
+        {
+            return;
+        }
         let data = canonical_app_message(data);
         // The leader builds the deliveries of its own proposal
         // (`ExecutionEngineManager::coin_deliveries`) and nothing sends one,
@@ -29209,6 +29217,47 @@ mod tests {
         assert_eq!(
             left, 0,
             "the cleanup timer left {left} expired routing stamps"
+        );
+    }
+
+    /// A bundle no leader proposes is dropped on arrival, undecoded: decoded,
+    /// each empty request, four bytes of the message, takes a whole request
+    /// slot. One a leader can propose is collected.
+    #[tokio::test]
+    async fn an_app_bundle_no_leader_proposes_is_dropped_undecoded() {
+        use quil_execution::message_envelope::CanonicalMessageBundle;
+        let bundle = |requests: usize| {
+            CanonicalMessageBundle {
+                requests: vec![None; requests],
+                timestamp: 1,
+            }
+            .to_canonical_bytes()
+            .unwrap()
+        };
+        let (mut engine, _handle, _events) =
+            test_engine(Arc::new(crate::test_support::TestProverRegistry::new()));
+        // One-time state is set up before the measurement.
+        engine.add_app_message(b"application message");
+        let pending = engine.message_collector.total_pending();
+        let data = bundle(1 << 20);
+        let ((), held) = crate::test_alloc::peak_by(|| engine.add_app_message(&data));
+        assert!(
+            held < isize::try_from(data.len()).unwrap(),
+            "BUNDLE-DECODED: a bundle of {} bytes held {held} bytes on arrival",
+            data.len()
+        );
+        let most = crate::frame_bound::MAX_COLLECTED_ITEMS - 1;
+        engine.add_app_message(&bundle(most + 1));
+        assert_eq!(
+            engine.message_collector.total_pending(),
+            pending,
+            "BUNDLE-HELD: the collector holds a bundle no leader proposes"
+        );
+        engine.add_app_message(&bundle(most));
+        assert_eq!(
+            engine.message_collector.total_pending(),
+            pending + 1,
+            "BUNDLE-LOST: a bundle a leader can propose was not collected"
         );
     }
 

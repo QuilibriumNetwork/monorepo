@@ -361,7 +361,10 @@ pub fn validator_global_peer_info() -> TopicValidator {
 /// Validator for `GLOBAL_PROVER_BITMASK`. Accepts only canonical-bytes
 /// messages whose 4-byte type prefix is one of the known prover op
 /// kinds (join / leave / pause / resume / confirm / reject / kick /
-/// update / seniority-merge) or a message bundle.
+/// update / seniority-merge), a message request or a message bundle. A
+/// bundle the GLOBAL collector refuses for good, read in place
+/// ([`crate::frame_bound::unproposable_global_message`]), is refused here,
+/// so the mesh does not forward it either.
 pub fn validator_global_prover() -> TopicValidator {
     use ValidationOutcome::{Accept, Reject};
     Arc::new(|data: &[u8]| -> ValidationOutcome {
@@ -369,6 +372,9 @@ pub fn validator_global_prover() -> TopicValidator {
             return Reject("prover_short");
         }
         let tp = u32::from_be_bytes(data[..4].try_into().unwrap());
+        if crate::frame_bound::unproposable_global_message(data) {
+            return Reject("prover_unproposable");
+        }
         if tp == TYPE_MESSAGE_BUNDLE || tp == TYPE_MESSAGE_REQUEST {
             return Accept;
         }
@@ -709,6 +715,48 @@ mod tests {
         // Short data also rejected.
         let outcome = r.route(bitmasks::GLOBAL_PROVER, &[0x00, 0x00]);
         assert!(matches!(outcome, RouteOutcome::Rejected(_)));
+    }
+
+    /// The prover topic does not take, or forward, a bundle the GLOBAL
+    /// collector refuses for good: one with an empty request, or with more
+    /// requests than a block carries. One a block carries is taken.
+    #[test]
+    fn router_global_prover_validator_refuses_bundles_no_block_carries() {
+        let r = MessageRouter::new();
+        r.register_validator(bitmasks::GLOBAL_PROVER.to_vec(), validator_global_prover());
+        let bundle = |requests: Vec<Option<CanonicalMessageRequest>>| {
+            quil_execution::message_envelope::CanonicalMessageBundle {
+                requests,
+                timestamp: 1,
+            }
+            .to_canonical_bytes()
+            .unwrap()
+        };
+        let leave = || {
+            Some(CanonicalMessageRequest {
+                inner_type_prefix: TYPE_PROVER_LEAVE,
+                inner_bytes: TYPE_PROVER_LEAVE.to_be_bytes().to_vec(),
+            })
+        };
+        let most = crate::frame_bound::MAX_GOSSIP_GLOBAL_REQUESTS;
+        for (what, requests) in [
+            ("an empty request", vec![leave(), None]),
+            ("too many requests", vec![leave(); most + 1]),
+        ] {
+            assert_eq!(
+                r.route(bitmasks::GLOBAL_PROVER, &bundle(requests)),
+                RouteOutcome::Rejected("prover_unproposable"),
+                "BUNDLE-RELAYED: a bundle with {what}"
+            );
+        }
+        for requests in [vec![leave()], vec![leave(); most]] {
+            let count = requests.len();
+            assert_eq!(
+                r.route(bitmasks::GLOBAL_PROVER, &bundle(requests)),
+                RouteOutcome::Accepted,
+                "BUNDLE-CUT: a bundle of {count} requests a block carries"
+            );
+        }
     }
 
     #[test]
