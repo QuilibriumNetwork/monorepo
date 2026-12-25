@@ -1536,3 +1536,6 @@ fn a_finalized_frame_past_the_delivery_cap_executes_whole() {
         .count();
     assert_eq!(placed, 65, "EXEC-CAP: deliveries of a finalized frame");
 }
+
+#[path = "app_parent_progress_tests.rs"]
+mod progress;
