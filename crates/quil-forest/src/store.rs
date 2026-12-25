@@ -20,7 +20,7 @@ use jmt::storage::{
     LeafNode, NibblePath, Node, NodeBatch, NodeKey, StaleNodeIndex, TreeReader, TreeUpdateBatch,
     TreeWriter,
 };
-use jmt::{KeyHash, OwnedValue, Version};
+use jmt::{KeyHash, OwnedValue, ValueHash, Version};
 
 use crate::commit_timing::TreeCommitTiming;
 use crate::overlay::{KvIterator, KvStore};
@@ -267,6 +267,39 @@ pub trait SizeIndex {
     fn put_size_sum(&self, node_key: &NodeKey, size: u128) -> Result<()>;
 }
 
+/// The size in a value read back from the store, and the value's hash.
+struct StoredSize {
+    size: u128,
+    hash: ValueHash,
+}
+
+impl StoredSize {
+    fn of(value: &[u8]) -> Self {
+        Self {
+            size: crate::vertex_leaf_size(value),
+            hash: ValueHash::with::<sha2::Sha256>(value),
+        }
+    }
+
+    /// The size to count for `leaf`, and whether it is the leaf's own. The
+    /// newest value of a key is an older leaf's once the store lost the one
+    /// this leaf was written with, so only the hash the leaf holds tells.
+    fn for_leaf(stored: Option<&Self>, leaf: &LeafNode) -> (u128, bool) {
+        stored.map_or((0, false), |s| (s.size, s.hash == leaf.value_hash()))
+    }
+}
+
+/// [`StoredSize::for_leaf`] of the newest value up to `version`.
+pub(crate) fn stored_leaf_size<S: TreeReader>(
+    store: &S,
+    version: Version,
+    leaf: &LeafNode,
+) -> Result<(u128, bool)> {
+    let value = store.get_value_option(version, leaf.key_hash())?;
+    let stored = value.as_deref().map(StoredSize::of);
+    Ok(StoredSize::for_leaf(stored.as_ref(), leaf))
+}
+
 /// Compute the `size_sum` for every node in a commit's [`NodeBatch`],
 /// bottom-up, so the [`TAG_SIZE`] side index can be persisted in the SAME
 /// atomic write as the nodes it summarizes. This is what keeps the Merkle-sum
@@ -306,21 +339,17 @@ pub(crate) fn batch_size_sums<S: TreeReader + SizeIndex>(
     for (nk, node) in ordered {
         let (s, complete) = match node {
             Node::Null => (0, true),
-            Node::Leaf(leaf) => {
-                let kh = leaf.key_hash();
-                // The leaf's value is normally written in THIS commit; if the
-                // node moved version without its value changing (a sibling
-                // insert re-keys the leaf), read the still-current value.
-                let val = match batch.values().get(&(nk.version(), kh)) {
-                    Some(Some(v)) => Some(v.clone()),
-                    Some(None) => None, // tombstone written this commit
-                    None => {
-                        timing.value_seeks += 1;
-                        store.get_value_option(nk.version(), kh)?
-                    }
-                };
-                val.map_or((0, false), |b| (crate::vertex_leaf_size(&b), true))
-            }
+            // The leaf's value is normally written in THIS commit; if the
+            // node moved version without its value changing (a sibling
+            // insert re-keys the leaf), read the still-current value.
+            Node::Leaf(leaf) => match batch.values().get(&(nk.version(), leaf.key_hash())) {
+                Some(Some(v)) => (crate::vertex_leaf_size(v), true),
+                Some(None) => (0, false), // tombstone written this commit
+                None => {
+                    timing.value_seeks += 1;
+                    stored_leaf_size(store, nk.version(), leaf)?
+                }
+            },
             Node::Internal(int) => {
                 let (mut acc, mut complete) = (0u128, true);
                 for (nibble, child) in int.children_sorted() {
@@ -520,8 +549,8 @@ impl RocksTreeStore {
     ///
     /// Instead: two SEQUENTIAL scans (each block decompressed exactly once), then a
     /// bottom-up compute entirely in memory —
-    ///   1. sweep the value column → `key_hash → live leaf size` (latest write
-    ///      `<= version`; tombstone ⇒ 0);
+    ///   1. sweep the value column → `key_hash → live leaf size and value hash`
+    ///      (latest write `<= version`; tombstone ⇒ none);
     ///   2. sweep the node column: LEAF sizes resolve immediately from (1) and are
     ///      written inline; INTERNAL nodes are stashed with their child keys;
     ///   3. sort the stashed internals by `num_nibbles` DESCENDING — a child always
@@ -529,13 +558,15 @@ impl RocksTreeStore {
     ///      child's size is known before its parent (the same topological order
     ///      [`batch_size_sums`] uses) — and sum each from its children.
     ///      All writes go through `WriteBatch`es flushed every [`SEED_BATCH`] nodes. Peak
-    ///      memory is one `u128`/leaf plus the internal adjacency (internals are ~1/15th
-    ///      of nodes), i.e. a few GB for a ~100M-node tree — fine for an archive host, and
-    ///      the trade that turns days of random I/O into minutes of sequential streaming.
+    ///      memory is a size and a hash per leaf plus the internal adjacency (internals
+    ///      are ~1/15th of nodes), i.e. several GB for a ~100M-node tree — fine for an
+    ///      archive host, and the trade that turns days of random I/O into minutes of
+    ///      sequential streaming.
     ///
     /// Resumable at the whole-tree granularity via the root memo (mid-seed crashes
     /// re-run from scratch, but the run is now minutes). A sum that met a node or
-    /// value the store does not hold is not memoized. Returns the tree's total
+    /// value the store does not hold is not memoized, nor one over an older
+    /// version's leaf whose key has a newer value. Returns the tree's total
     /// size; caller flushes + sets its `seeded` marker AFTER this returns.
     /// `on_flush(cumulative_nodes_written)` fires per batch flush for a live heartbeat.
     pub fn seed_size_index_batched(
@@ -561,9 +592,7 @@ impl RocksTreeStore {
         // Keys: prefix ++ 'v' ++ key_hash(32) ++ version_be(8); values sort ascending
         // by version within a key_hash, so the last entry `<= version` wins.
         let khs = self.prefix.len() + 1;
-        let mut leaf_size: HashMap<[u8; 32], u128> = HashMap::new();
-        // Keys whose latest write is a tombstone, and its version.
-        let mut removed: HashMap<[u8; 32], u64> = HashMap::new();
+        let mut leaf_size: HashMap<[u8; 32], StoredSize> = HashMap::new();
         {
             let (mut it, hi) = self.seq_iter(TAG_VALUE)?;
             while it.valid() {
@@ -574,19 +603,16 @@ impl RocksTreeStore {
                 if k.len() >= khs + 40 {
                     let mut vb = [0u8; 8];
                     vb.copy_from_slice(&k[khs + 32..khs + 40]);
-                    let written_at = u64::from_be_bytes(vb);
-                    if written_at <= version {
+                    if u64::from_be_bytes(vb) <= version {
                         let mut kh = [0u8; 32];
                         kh.copy_from_slice(&k[khs..khs + 32]);
                         // Payload: 0x01 ++ value, or 0x00/empty tombstone.
                         match it.value() {
                             Some(v) if v.first() == Some(&0x01) => {
-                                leaf_size.insert(kh, crate::vertex_leaf_size(&v[1..]));
-                                removed.remove(&kh);
+                                leaf_size.insert(kh, StoredSize::of(&v[1..]));
                             }
                             _ => {
                                 leaf_size.remove(&kh);
-                                removed.insert(kh, written_at);
                             }
                         }
                     }
@@ -614,15 +640,10 @@ impl RocksTreeStore {
                 match borsh::from_slice::<Node>(v)? {
                     Node::Null => {}
                     Node::Leaf(leaf) => {
-                        let kh = leaf.key_hash().0;
-                        // A leaf its key's removal made stale counts as 0; a
-                        // later leaf's value is lost.
-                        let s = leaf_size.get(&kh).copied().or_else(|| {
-                            let at = removed.get(&kh)?;
-                            (*at > nk.version()).then_some(0)
-                        });
-                        node_size.insert(nk.clone(), s.unwrap_or(0));
-                        if let Some(s) = s {
+                        let stored = leaf_size.get(&leaf.key_hash().0);
+                        let (s, own) = StoredSize::for_leaf(stored, &leaf);
+                        node_size.insert(nk.clone(), s);
+                        if own {
                             wb.put(self.size_key_bytes(&nk), s.to_be_bytes());
                             pending += 1;
                         } else {

@@ -1,6 +1,6 @@
 //! What the size reads of committed trees found missing: a part the store
-//! lost counts as nothing, and only this log tells such a size from a whole
-//! store's.
+//! lost counts as nothing or at an older size, and only this log tells such a
+//! size from a whole store's.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -11,7 +11,7 @@ use quil_forest::{MissingPart, TreeGap};
 /// however much of a store is lost.
 const MAX_PLACES: usize = 256;
 
-/// Why a size read counted a part as nothing.
+/// Why a size read could not count a part.
 pub(super) enum Reason<'a> {
     Absent(&'a TreeGap),
     Unreadable(&'a dyn std::fmt::Display),
@@ -37,7 +37,7 @@ impl TreeGapLog {
                 match gap.missing {
                     MissingPart::Root => "root absent".to_string(),
                     MissingPart::Node => "node absent".to_string(),
-                    MissingPart::Value => "value absent".to_string(),
+                    MissingPart::Value => "value absent or older".to_string(),
                 },
             ),
             Reason::Unreadable(error) => ("", None, format!("unreadable: {error}")),
@@ -56,7 +56,7 @@ impl TreeGapLog {
             repeats,
             shared,
             "a committed size read met a part of the tree this store lost and counted it as \
-             nothing, so the size may differ from other nodes'; check the disk, then sync the \
+             nothing or at an older size, so the size may differ from other nodes'; check the disk, then sync the \
              shard again (repeats count this place, or with shared every place past the first \
              ones)"
         );
