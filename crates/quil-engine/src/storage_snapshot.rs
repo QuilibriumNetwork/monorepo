@@ -2602,8 +2602,9 @@ fn leaf_node_counts(
 }
 
 /// Convert the leaves of `epoch` a settlement opens that an earlier build
-/// stored whole (`ReplicaStore::stored_whole`) to the chunked layout, holding
-/// the memory of the largest: converting one reads it whole, one at a time,
+/// stored whole to the chunked layout, holding the memory of the largest
+/// that may be (`ReplicaStore::may_be_stored_whole`) from before any is
+/// looked up: looking one up or converting it reads it whole, one at a time,
 /// which opening the leaves never does ([`settled_leaf_bytes`]). A settlement
 /// can be the first to read them: after an upgrade from such a build once
 /// the frames challenging `epoch` are over, no frame converted them.
@@ -2619,7 +2620,7 @@ fn convert_settled_whole(
         .zip(leaf_node_counts(replicas, filter, epoch, leaves)?)
     {
         let leaf_id = quil_execution::global_intrinsic::leaf_id_bytes(filter, prefix);
-        if replicas.stored_whole(epoch, &leaf_id)? {
+        if replicas.may_be_stored_whole(epoch, &leaf_id)? {
             whole.push((leaf_id, n));
         }
     }

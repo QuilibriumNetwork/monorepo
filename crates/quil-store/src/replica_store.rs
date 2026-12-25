@@ -1913,18 +1913,20 @@ impl ReplicaStore {
         self.hash_leaf(epoch, leaf_id, true)
     }
 
-    /// Whether `leaf_id` at `epoch` is stored only as an earlier build
-    /// stored it, whole: [`Self::get_hash_leaf`] then reads that replica
-    /// whole to convert it. Read by key alone where the leaf has no chunked
-    /// record.
-    pub fn stored_whole(&self, epoch: u64, leaf_id: &[u8]) -> Result<bool> {
-        let legacy = replica_key(epoch, leaf_id);
-        let mut end = legacy.clone();
-        end.push(0);
-        if self.db.first_key_in(&legacy, &end)?.is_none() {
+    /// Whether [`Self::get_hash_leaf`] may read a whole replica to look
+    /// `leaf_id` up at `epoch`: the leaf has no chunked record, and the key
+    /// an earlier build stored it whole under may be held
+    /// ([`KvDb::may_hold_key`]). That key is not looked up: on disk such a
+    /// replica is a single block, which a lookup of its key, or of one
+    /// beside it, reads whole. Looking for the chunked record can still read
+    /// one: where the leaf has none and no key separates the record's from a
+    /// whole replica in a file spanning it. A leaf not stored at all may
+    /// count.
+    pub fn may_be_stored_whole(&self, epoch: u64, leaf_id: &[u8]) -> Result<bool> {
+        if self.leaf_value(epoch, leaf_id)?.is_some() {
             return Ok(false);
         }
-        Ok(self.leaf_value(epoch, leaf_id)?.is_none())
+        self.db.may_hold_key(&replica_key(epoch, leaf_id))
     }
 
     /// [`Self::get_hash_leaf`] for the proposal path, which never reads a
@@ -3215,6 +3217,83 @@ mod tests {
         );
         assert!(peak >= value.len() as u64, "and the whole value converted");
         drop(stored);
+    }
+
+    /// A leaf may be stored whole while it has no chunked record and the
+    /// memtable holds its whole key or a table file spans it; a leaf stored
+    /// nowhere does not count in a store without table files, so nothing is
+    /// reserved to convert it.
+    #[test]
+    fn a_leaf_may_be_stored_whole_until_it_is_chunked() {
+        let db = Arc::new(crate::RocksDb::open_in_memory().unwrap());
+        let s = ReplicaStore::new(db.clone());
+        let (replica, cap) = hash_leaf(9, 3);
+        let whole = |leaf_id: &[u8]| s.may_be_stored_whole(4, leaf_id).unwrap();
+        assert!(!whole(b"old"), "WHOLE-ABSENT: a leaf stored nowhere counts");
+        let value = legacy_value(&replica, &cap, &[9u8; 96]);
+        s.db.set(&replica_key(4, b"old"), &value).unwrap();
+        assert!(whole(b"old"), "in the memtable");
+        assert!(!whole(b"never"), "a leaf stored nowhere, beside it");
+        db.inner().flush().unwrap();
+        assert!(whole(b"old"), "in a table file");
+        s.put_hash(4, b"new", &replica, &cap, &[9u8; 96]).unwrap();
+        assert!(!whole(b"new"), "stored chunked");
+        assert!(s.get_hash_leaf(4, b"old").unwrap().is_some());
+        assert!(!whole(b"old"), "converted");
+    }
+
+    /// Checking a leaf stored nowhere does not read the whole replica that
+    /// the next table file starts with: a seek of the leaf's key opens that
+    /// file, though it does not span the key.
+    #[test]
+    fn checking_an_absent_leaf_reads_no_whole_replica_after_it() {
+        use rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::RocksDb::open(dir.path()).unwrap());
+        // What opening wrote, in a file of its own.
+        db.inner().flush().unwrap();
+        let s = ReplicaStore::new(db.clone());
+        // Random, as a replica is: a table file holds it uncompressed.
+        let mut x = 0x2545_F491u32;
+        let replica: Vec<u8> = (0..2 << 20)
+            .flat_map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x.to_le_bytes()
+            })
+            .collect();
+        s.db.set(&replica_key(4, b"old"), &replica).unwrap();
+        db.inner().flush().unwrap();
+        let absent = replica_key(4, b"absent");
+        let end = [&absent[..], &[0]].concat();
+        assert!(
+            !s.db.holds_file_of(&absent, &end, 0).unwrap(),
+            "the control: a table file spans the leaf's key"
+        );
+        // Bytes of the blocks this thread reads from table files.
+        let block_bytes = |read: &dyn Fn()| {
+            quil_forest::store_io::with_perf_level(PerfStatsLevel::EnableCount, || {
+                let mut context = PerfContext::default();
+                context.reset();
+                read();
+                context.metric(PerfMetric::BlockReadByte)
+            })
+        };
+        let read = block_bytes(&|| {
+            s.may_be_stored_whole(4, b"absent").unwrap();
+        });
+        assert!(
+            read < replica.len() as u64 / 2,
+            "WHOLE-NEXT: checking a leaf stored nowhere read {read} bytes of blocks"
+        );
+        let sought = block_bytes(&|| {
+            assert_eq!(s.db.first_key_in(&absent, &end).unwrap(), None);
+        });
+        assert!(
+            sought >= replica.len() as u64,
+            "the control: a seek of the leaf's key read {sought} bytes of blocks"
+        );
     }
 
     /// Bytes this process has read from files so far (`rchar`: page-cache hits

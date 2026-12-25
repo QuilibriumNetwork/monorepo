@@ -1132,6 +1132,23 @@ impl RocksDb {
         Ok(())
     }
 
+    /// Whether `key` is in the memtable, or may be in a table file: a seek
+    /// that reads the memtable and the block cache, never a file. A seek
+    /// opens the file after `key` too, so a key stored nowhere counts where
+    /// the block it needs of that file is not cached.
+    fn may_find_in_memory(&self, key: &[u8]) -> Result<bool> {
+        let mut options = rocksdb::ReadOptions::default();
+        options.set_iterate_upper_bound([key, &[0]].concat());
+        options.set_read_tier(rocksdb::ReadTier::BlockCache);
+        let mut iter = raw_iterator(&self.db, family_of(&self.db, key), options);
+        iter.seek(key);
+        match iter.status() {
+            Ok(()) => Ok(iter.valid()),
+            Err(e) if e.kind() == rocksdb::ErrorKind::Incomplete => Ok(true),
+            Err(e) => Err(QuilError::Store(e.to_string())),
+        }
+    }
+
     /// Create an owned iterator over a key range.
     fn make_iter(&self, lower: &[u8], upper: &[u8]) -> Result<Box<dyn store::Iterator>> {
         Ok(Box::new(RocksIterator::new(self.db.clone(), lower, upper)))
@@ -1669,6 +1686,12 @@ impl store::KvDb for RocksDb {
         Ok(files.iter().any(|file| {
             file.size as u64 >= min_file_bytes && file_within(&self.db, file, start, end)
         }))
+    }
+
+    /// The files' key ranges first, then the memtable: a key flushed in
+    /// between is in a file the seek meets, and counts.
+    fn may_hold_key(&self, key: &[u8]) -> Result<bool> {
+        Ok(self.holds_file_of(key, &[key, &[0]].concat(), 0)? || self.may_find_in_memory(key)?)
     }
 
     fn live_file_bytes(&self, range: Option<(&[u8], &[u8])>) -> Result<u64> {
@@ -2484,6 +2507,32 @@ mod first_key_tests {
         );
         assert_eq!(first(b"a", b"z"), Some(b"a1".to_vec()));
         assert_eq!(first(b"c", b"b"), None, "an empty range holds no key");
+    }
+
+    /// A key counts as held in the memtable and in a table file, also to the
+    /// memtable's check alone, as when a flush falls between the two checks;
+    /// one that neither a file spans nor the memtable holds does not.
+    #[test]
+    fn a_key_flushed_between_the_checks_still_counts_as_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let rocks = RocksDb::open(dir.path()).unwrap();
+        // What opening wrote, in a file of its own.
+        rocks.inner().flush().unwrap();
+        let db: &dyn KvDb = &rocks;
+        db.set(b"b", &[7; 64]).unwrap();
+        assert!(db.may_hold_key(b"b").unwrap(), "in the memtable");
+        assert!(!db.may_hold_key(b"b\0").unwrap(), "just past it");
+        rocks.inner().flush().unwrap();
+        assert!(
+            rocks.may_find_in_memory(b"b").unwrap(),
+            "HELD-FLUSHED: a key flushed after the files were checked is missed"
+        );
+        assert!(db.may_hold_key(b"b").unwrap(), "in a table file");
+        db.set(b"a", b"small").unwrap();
+        assert!(
+            db.may_hold_key(b"a").unwrap(),
+            "in the memtable, before a file whose blocks are not cached"
+        );
     }
 }
 

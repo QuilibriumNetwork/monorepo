@@ -397,18 +397,20 @@ fn conversion_probe(bytes: u64) {
 /// Leaves an earlier build stored whole that no frame of this build opened
 /// (it started once their epoch's frames were over): the settlement converts
 /// them, reading each whole, one at a time and within memory it reserved,
-/// then opens them as their frames committed.
+/// then opens them as their frames committed. Their store is on disk and
+/// flushed, as after an upgrade.
 #[test]
 fn a_settlement_reserves_converting_leaves_stored_whole() {
     quil_store::replica_store::on_whole_conversion(conversion_probe);
     let epoch = 1400;
     let n = 1usize << 18;
-    let db: Arc<dyn quil_types::store::KvDb> =
-        Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(quil_store::RocksDb::open(dir.path()).unwrap());
     let replicas = ReplicaStore::new(db.clone());
     let (leaves, mut slot) = seat(&[n, n], epoch, &|leaf, cap, root| {
-        put_whole(db.as_ref(), epoch, leaf, cap, root)
+        put_whole(&*db, epoch, leaf, cap, root)
     });
+    db.inner().flush().unwrap();
     replicas
         .put_partition(epoch, &FILTER, &slot.leaves)
         .unwrap();
@@ -416,7 +418,7 @@ fn a_settlement_reserves_converting_leaves_stored_whole() {
         .put_leaf_nodes(epoch, &FILTER, &[n as u64; 2])
         .unwrap();
     for leaf in &leaves {
-        assert!(replicas.stored_whole(epoch, &leaf.leaf_id).unwrap());
+        assert!(replicas.get(epoch, &leaf.leaf_id).unwrap().is_some());
     }
     let (beacons, roots) = chain_frames(&leaves, &mut slot);
     let replica_bytes = (n * NODE_BYTES) as u64;
@@ -444,7 +446,7 @@ fn a_settlement_reserves_converting_leaves_stored_whole() {
     );
     assert_eq!(CONVERSIONS.load(Ordering::Relaxed), leaves.len());
     for leaf in &leaves {
-        assert!(!replicas.stored_whole(epoch, &leaf.leaf_id).unwrap());
+        assert!(replicas.get(epoch, &leaf.leaf_id).unwrap().is_none());
     }
     assert!(
         loaded < 2 * replica_bytes,
@@ -455,6 +457,142 @@ fn a_settlement_reserves_converting_leaves_stored_whole() {
         unreserved, 0,
         "CONVERT-RESERVED: converting a leaf stored whole held {unreserved} bytes beyond the \
          storage jobs' reservations"
+    );
+}
+
+/// Bytes this process has read from files so far (`rchar`, page-cache hits
+/// included): RocksDB's buffers are not the counted allocator's.
+#[cfg(target_os = "linux")]
+fn bytes_read() -> u64 {
+    std::fs::read_to_string("/proc/self/io")
+        .ok()
+        .and_then(|io| {
+            io.lines()
+                .find_map(|line| line.strip_prefix("rchar: ")?.trim().parse().ok())
+        })
+        .expect("/proc/self/io")
+}
+
+/// File bytes a lookup of the key an earlier build stored `leaf_id` whole
+/// under reads.
+#[cfg(target_os = "linux")]
+fn read_by_whole_key(db: &dyn quil_types::store::KvDb, epoch: u64, leaf_id: &[u8]) -> u64 {
+    let mut key = vec![quil_store::encoding::STORAGE_REPLICA];
+    key.extend_from_slice(&epoch.to_be_bytes());
+    key.extend_from_slice(leaf_id);
+    let mut end = key.clone();
+    end.push(0);
+    let before = bytes_read();
+    db.first_key_in(&key, &end).unwrap();
+    bytes_read() - before
+}
+
+/// File bytes a settlement of `slot` reads that gets none of the memory it
+/// asks for: its leaves are recorded larger than any host's memory, beside a
+/// job holding some, until its window closes.
+#[cfg(target_os = "linux")]
+fn read_without_memory(replicas: &ReplicaStore, slot: &StorageSeatSlot) -> u64 {
+    replicas
+        .put_partition(slot.epoch, &FILTER, &slot.leaves)
+        .unwrap();
+    replicas
+        .put_leaf_nodes(slot.epoch, &FILTER, &vec![1u64 << 45; slot.leaves.len()])
+        .unwrap();
+    let _job = quil_engine::storage_jobs::reserve(1);
+    let (_, closed) = quil_execution::global_intrinsic::storage_seat::settlement_window(slot.epoch);
+    quil_engine::storage_snapshot::note_global_frame(closed);
+    let before = bytes_read();
+    let settled = quil_engine::storage_snapshot::prepare_member_seat(
+        replicas,
+        &MEMBER,
+        &FILTER,
+        slot.epoch,
+        None,
+        Some((slot, &[])),
+    );
+    let read = bytes_read() - before;
+    let Err(error) = settled else {
+        panic!("a settlement given no memory was prepared");
+    };
+    let error = error.to_string();
+    assert!(error.contains("gave up waiting for memory"), "{error}");
+    read
+}
+
+/// Finding the leaves an earlier build stored whole reads none of them: on
+/// disk each is one block, read whole by any lookup of its key, so a
+/// settlement looks them up only within the memory it reserved.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_settlement_waiting_for_memory_reads_no_leaf_stored_whole() {
+    let epoch = 1400;
+    let n = 1usize << 18; // 8 MiB replicas
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(quil_store::RocksDb::open(dir.path()).unwrap());
+    let replicas = ReplicaStore::new(db.clone());
+    let (leaves, slot) = seat(&[n, n], epoch, &|leaf, cap, root| {
+        put_whole(&*db, epoch, leaf, cap, root)
+    });
+    // Stored beside the leaves by those builds too. Its key sorts between
+    // theirs and the store's `MIGRATION` key: without one there, a lookup of
+    // any replica record that is not stored reads the last whole replica.
+    replicas
+        .put_partition(epoch, &FILTER, &slot.leaves)
+        .unwrap();
+    db.inner().flush().unwrap();
+    let replica_bytes = (n * NODE_BYTES) as u64;
+    let whole = read_by_whole_key(&*db, epoch, &leaves[0].leaf_id);
+    assert!(
+        whole >= replica_bytes,
+        "the control: a lookup of a replica stored whole read {whole} bytes"
+    );
+    let read = read_without_memory(&replicas, &slot);
+    println!("settlement waiting replica_bytes={replica_bytes} whole={whole} read={read}");
+    assert!(
+        read < replica_bytes / 2,
+        "WHOLE-UNRESERVED: a settlement given no memory read {read} bytes of replicas of \
+         {replica_bytes} bytes stored whole"
+    );
+}
+
+/// A leaf stored chunked is not looked up as an earlier build stored it:
+/// that lookup reads the replica stored whole that sorts beside its key.
+#[cfg(target_os = "linux")]
+#[test]
+fn settling_a_chunked_leaf_reads_no_replica_stored_whole_beside_it() {
+    let epoch = 1400;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(quil_store::RocksDb::open(dir.path()).unwrap());
+    let replicas = ReplicaStore::new(db.clone());
+    let (leaves, slot) = seat(&[1 << CAP_HEIGHT], epoch, &|leaf, cap, root| {
+        replicas
+            .put_hash(epoch, &leaf.leaf_id, &leaf.nodes, cap, root)
+            .unwrap()
+    });
+    let nodes = replica(1 << 18, 5); // 8 MiB
+    let replica_bytes = nodes.len() as u64;
+    let tree = MerkleTree::from_nodes(&nodes).unwrap();
+    let (cap, root) = (tree.cap(CAP_HEIGHT).to_bytes(), registration_root(&tree));
+    let mut leaf_id = leaves[0].leaf_id.clone();
+    leaf_id.push(1);
+    let beside = Leaf {
+        leaf_id,
+        nodes,
+        tree,
+    };
+    put_whole(&*db, epoch, &beside, &cap, &root);
+    db.inner().flush().unwrap();
+    let whole = read_by_whole_key(&*db, epoch, &leaves[0].leaf_id);
+    assert!(
+        whole >= replica_bytes,
+        "the control: a lookup beside a replica stored whole read {whole} bytes"
+    );
+    let read = read_without_memory(&replicas, &slot);
+    println!("settlement beside replica_bytes={replica_bytes} whole={whole} read={read}");
+    assert!(
+        read < replica_bytes / 2,
+        "WHOLE-BESIDE: settling a chunked leaf read {read} bytes beside a replica of \
+         {replica_bytes} bytes stored whole"
     );
 }
 
