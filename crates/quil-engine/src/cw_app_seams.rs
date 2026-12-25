@@ -28,7 +28,9 @@ use quil_cw_consensus::adapters::{
     GlobalProposer, Liveness, ProposalContext, Recipients, Step,
 };
 use quil_cw_consensus::falcon_base::FalconPublicKey;
-use quil_cw_consensus::handoff::automaton::{execution_wait, HandoffProposer, ParentReader};
+use quil_cw_consensus::handoff::automaton::{
+    execution_wait, HandoffProposer, ParentReader, PARENT_NOT_HELD, PARENT_NOT_USABLE,
+};
 use quil_cw_consensus::handoff::{Seal, Session};
 
 use quil_consensus::leader_provider::LeaderProvider;
@@ -792,12 +794,16 @@ pub struct AppSeamProposer {
     /// itself: the cadence gate at the next global frame, an allocation on its
     /// way to Active at the next lifecycle step.
     paced: std::sync::atomic::AtomicBool,
+    /// The last declined turn did not know its parent's height
+    /// ([`GlobalProposer::lacks_parent`]).
+    height_unknown: std::sync::atomic::AtomicBool,
     /// Executes a selected parent that is notarized but not yet materialized.
     private_parents: Option<Arc<crate::app_engine::AppParentExecutor>>,
     /// Wait for the parent to materialize before building on a private copy.
     /// A committee session's handoff proposer already waited.
     gate_private_proposals: bool,
-    /// `(view, retries)` spent waiting for the selected parent to materialize.
+    /// `(view, retries)` spent waiting for the selected parent to materialize
+    /// or for its height to be readable.
     private_waits: Mutex<(u64, u32)>,
     /// Where a session notes why this member declines a turn or refuses a vote.
     liveness: Option<Arc<Liveness>>,
@@ -839,6 +845,7 @@ impl AppSeamProposer {
             data_ready,
             sealed_bodies: None,
             paced: std::sync::atomic::AtomicBool::new(false),
+            height_unknown: std::sync::atomic::AtomicBool::new(false),
             private_parents: None,
             gate_private_proposals: true,
             private_waits: Mutex::new((0, 0)),
@@ -980,8 +987,18 @@ impl GlobalProposer for AppSeamProposer {
             .then_some(std::time::Duration::from_millis(250))
     }
 
+    fn lacks_parent(&self) -> bool {
+        self.height_unknown
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn propose(&self, view: u64, parent_digest: Digest) -> Option<(Digest, Vec<u8>)> {
-        self.propose_with(self.leader_provider.as_ref(), view, parent_digest)
+        self.propose_with(
+            self.leader_provider.as_ref(),
+            view,
+            parent_digest,
+            Err("not validated by this member".into()),
+        )
     }
 
     fn propose_with_context(&self, context: ProposalContext) -> Option<(Digest, Vec<u8>)> {
@@ -994,39 +1011,40 @@ impl GlobalProposer for AppSeamProposer {
         &self,
         context: ProposalContext,
     ) -> std::result::Result<Option<(Digest, Vec<u8>)>, Deferral> {
+        self.height_unknown
+            .store(false, std::sync::atomic::Ordering::Release);
         let Some(parents) = self.private_parents.as_ref() else {
             return Ok(self.propose(context.view, context.parent));
         };
-        match parents.is_canonical_parent(context.parent) {
-            Ok(false) => {}
-            // The tip, or a state this executor cannot read: the canonical path
-            // decides exactly as it did before private parents existed.
-            Ok(true) => {
-                let proposal = self.propose(context.view, context.parent);
-                if proposal.is_some() {
-                    self.settle_resends();
-                }
-                return Ok(proposal);
+        let canonical = match parents.materialized_height(context.parent) {
+            Ok(None) => None,
+            Ok(Some(height)) => Some(Ok(height)),
+            // A state this executor cannot read now: only a height this
+            // member validated serves.
+            Err(error) => Some(Err(error.to_string())),
+        };
+        if let Some(height) = canonical {
+            let materialized = height.is_ok();
+            let proposal = self.propose_with(
+                self.leader_provider.as_ref(),
+                context.view,
+                context.parent,
+                height,
+            );
+            if materialized && proposal.is_some() {
+                self.settle_resends();
             }
-            Err(_) => return Ok(self.propose(context.view, context.parent)),
+            return Ok(proposal);
         }
-        if self.gate_private_proposals {
-            let mut waits = self.private_waits.lock().unwrap_or_else(|e| e.into_inner());
-            *waits = if waits.0 == context.view {
-                (context.view, waits.1 + 1)
-            } else {
-                (context.view, 1)
-            };
-            if waits.1 <= PRIVATE_PARENT_WAITS {
-                self.note(
-                    Step::Propose,
-                    context.view,
-                    "waiting for the selected parent to materialize",
-                    format!("parent view {}", context.parent_view),
-                );
-                self.paced.store(true, std::sync::atomic::Ordering::Release);
-                return Ok(None);
-            }
+        if self.gate_private_proposals && self.count_parent_wait(context.view) {
+            self.note(
+                Step::Propose,
+                context.view,
+                "waiting for the selected parent to materialize",
+                format!("parent view {}", context.parent_view),
+            );
+            self.paced.store(true, std::sync::atomic::Ordering::Release);
+            return Ok(None);
         }
         let (parent, leader) = match parents
             .prepare(context.parent, context.parent_view)
@@ -1044,14 +1062,16 @@ impl GlobalProposer for AppSeamProposer {
                 self.note(
                     Step::Propose,
                     context.view,
-                    "selected parent not executable privately",
+                    self.unusable_parent(context.parent),
                     error.to_string(),
                 );
                 self.paced.store(true, std::sync::atomic::Ordering::Release);
                 return Ok(None);
             }
         };
-        let proposal = self.propose_with(leader.as_ref(), context.view, context.parent);
+        // Linked number by number from the materialized tip, not claimed.
+        let height = Ok(parent.frame_number);
+        let proposal = self.propose_with(leader.as_ref(), context.view, context.parent, height);
         // Only with a proposal that goes out: a declined turn is asked again
         // every 250 ms and would send the chain each time.
         if proposal.is_some() {
@@ -1132,6 +1152,31 @@ impl GlobalProposer for AppSeamProposer {
 }
 
 impl AppSeamProposer {
+    /// Count one more retry spent on `view`'s parent; false once
+    /// [`PRIVATE_PARENT_WAITS`] are spent.
+    fn count_parent_wait(&self, view: u64) -> bool {
+        let mut waits = self.private_waits.lock().unwrap_or_else(|e| e.into_inner());
+        *waits = if waits.0 == view {
+            (view, waits.1.saturating_add(1))
+        } else {
+            (view, 1)
+        };
+        waits.1 <= PRIVATE_PARENT_WAITS
+    }
+
+    /// Why a turn cannot build on `parent`, by whether a body of it is here.
+    fn unusable_parent(&self, parent: Digest) -> &'static str {
+        let held = self
+            .private_parents
+            .as_ref()
+            .is_some_and(|parents| parents.holds_body(parent));
+        if held {
+            PARENT_NOT_USABLE
+        } else {
+            PARENT_NOT_HELD
+        }
+    }
+
     /// Note that `step` waits for a private execution, and why, and wait.
     fn wait_busy(
         &self,
@@ -1215,11 +1260,16 @@ impl AppSeamProposer {
         })
     }
 
+    /// Build on `parent_digest` at `height`: the materialized tip's or the
+    /// private execution's, or why neither gives one, when only a height this
+    /// member validated or recovered (`block_meta`) serves. A body merely
+    /// received never does: its digest does not cover the number it claims.
     fn propose_with(
         &self,
         leader_provider: &dyn LeaderProvider<AppShardState>,
         view: u64,
         parent_digest: Digest,
+        height: std::result::Result<u64, String>,
     ) -> Option<(Digest, Vec<u8>)> {
         self.paced
             .store(false, std::sync::atomic::Ordering::Release);
@@ -1241,20 +1291,33 @@ impl AppSeamProposer {
         }
         tracing::debug!(view, "cw app propose: building proposal");
         let prior_state_id: Vec<u8> = digest_to_identity(&parent_digest).to_vec();
-        let Some(prior_frame_number) = self.block_meta.lock().unwrap().get(&parent_digest).copied()
-        else {
-            // Counted by reason in the worker's refusal summary.
-            tracing::debug!(
-                view,
-                "cw app propose: parent block metadata unknown — skipping turn"
-            );
-            self.note(
-                Step::Propose,
-                view,
-                "parent block unknown",
-                hex::encode(&prior_state_id[..4]),
-            );
-            return None;
+        let height = height.or_else(|why| {
+            let known = self.block_meta.lock().unwrap().get(&parent_digest).copied();
+            known.ok_or(why)
+        });
+        let prior_frame_number = match height {
+            Ok(number) => number,
+            Err(why) => {
+                // The parent may finalize here, or the state become readable,
+                // moments from now: ask again, for seconds and not the whole
+                // leader timeout. Counted by reason in the refusal summary.
+                let again = self.count_parent_wait(view);
+                self.height_unknown
+                    .store(true, std::sync::atomic::Ordering::Release);
+                self.paced
+                    .store(again, std::sync::atomic::Ordering::Release);
+                tracing::debug!(view, %why, "cw app propose: parent height unknown");
+                self.note(
+                    Step::Propose,
+                    view,
+                    self.unusable_parent(parent_digest),
+                    format!(
+                        "{}: height unknown: {why}",
+                        hex::encode(&prior_state_id[..4])
+                    ),
+                );
+                return None;
+            }
         };
 
         // The leader checks that its local shard head matches this exact

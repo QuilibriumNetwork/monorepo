@@ -127,7 +127,9 @@ fn short(digest: &[u8; 32]) -> String {
 /// A new view opens when its parent is notarized; the leader materializes that
 /// parent only once it is finalized, moments later. It asks again this many
 /// times (250 ms apart) before giving the view up, so a member that is really
-/// behind costs the committee seconds, not its whole leader timeout.
+/// behind costs the committee seconds, not its whole leader timeout. The
+/// data proposer's own waits for the parent count here too
+/// ([`GlobalProposer::lacks_parent`]).
 const PARENT_WAITS: u32 = 12;
 
 /// The refusal of a proposal whose body has not reached this member.
@@ -135,6 +137,13 @@ pub const BLOCK_NOT_DELIVERED: &str = "block not delivered";
 
 /// The refusal of a proposal whose selected parent this member cannot read.
 pub const PARENT_UNAVAILABLE: &str = "parent unavailable";
+
+/// Why a turn is declined when no body of its selected parent is here.
+pub const PARENT_NOT_HELD: &str = "parent body not held";
+
+/// Why a turn is declined when a body is held under the selected parent's
+/// digest and cannot be built on; the detail says why.
+pub const PARENT_NOT_USABLE: &str = "parent body held but not usable";
 
 /// Why a turn or vote waits while this member executes another parent
 /// privately. The wait lasts as long as the view and refuses nothing.
@@ -645,6 +654,23 @@ impl HandoffProposer {
         })
     }
 
+    /// `reason` for a declined turn: an unreadable parent told apart by
+    /// whether its body is here. A session's genesis has no body.
+    fn turn_reason(&self, context: ProposalContext, reason: &'static str) -> &'static str {
+        let Some((blocks, _)) = self
+            .seal_parents
+            .as_ref()
+            .filter(|_| reason == PARENT_UNAVAILABLE && context.parent.0 != self.session.genesis)
+        else {
+            return reason;
+        };
+        if blocks.get(&context.parent).is_some() {
+            PARENT_NOT_USABLE
+        } else {
+            PARENT_NOT_HELD
+        }
+    }
+
     /// Note why a turn was declined, and count the wait for its parent.
     fn decline(&self, context: ProposalContext, reason: &'static str, detail: String) {
         self.note(Step::Propose, context, reason, detail);
@@ -796,6 +822,7 @@ impl GlobalProposer for HandoffProposer {
                 if matches!(reason, PARENT_BUSY | EXECUTION_STOPPED) {
                     return Err(self.wait_busy(Step::Propose, context, reason, detail));
                 }
+                let reason = self.turn_reason(context, reason);
                 if let Some(behind) = self.behind.as_ref().and_then(|probe| probe()) {
                     if let Some(liveness) = self.liveness.as_ref() {
                         liveness.note_behind(
@@ -811,7 +838,8 @@ impl GlobalProposer for HandoffProposer {
                 return Ok(None);
             }
         };
-        *self.parent_waits.lock().unwrap() = (context.view, 0);
+        // From here a retry is the data proposer's to ask for.
+        let spent = std::mem::replace(&mut *self.parent_waits.lock().unwrap(), (context.view, 0));
         if let Some(request) = parent.closing_request {
             // Seal only a checkpoint that finalized on its own (a committed
             // parent: one a finalized descendant made final is never the one
@@ -838,6 +866,12 @@ impl GlobalProposer for HandoffProposer {
             );
         }
         let Some((digest, bytes)) = self.inner.propose_or_defer(context)? else {
+            // The parent was read here and not there: one bound for both, or
+            // each such answer would start this proposer's waits over.
+            if self.inner.propose_retry().is_some() && self.inner.lacks_parent() {
+                let spent = if spent.0 == context.view { spent.1 } else { 0 };
+                *self.parent_waits.lock().unwrap() = (context.view, spent + 1);
+            }
             return Ok(None);
         };
         // The data proposer cannot originate a seal outside the authorized path.

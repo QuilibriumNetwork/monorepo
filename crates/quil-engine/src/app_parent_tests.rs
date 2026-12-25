@@ -1934,6 +1934,12 @@ fn linked_frames(rig: &Rig, count: u64) -> Vec<Digest> {
 
 /// Commit `frame` as the materialized tip at its height.
 fn materialize(rig: &Rig, frame: &AppShardFrame) {
+    store_canonical(rig, frame);
+    commit_cursor(rig, frame);
+}
+
+/// Store `frame` as this shard's canonical frame at its height.
+fn store_canonical(rig: &Rig, frame: &AppShardFrame) {
     let header = frame.header.as_ref().unwrap();
     let selector = quil_crypto::poseidon::hash_bytes_to_32(&header.output)
         .unwrap()
@@ -1954,11 +1960,393 @@ fn materialize(rig: &Rig, frame: &AppShardFrame) {
         )
         .unwrap();
     txn.commit().unwrap();
+}
+
+/// Name `frame`'s height as the materialized tip. The tip cannot be read
+/// until [`store_canonical`] stored the frame there.
+fn commit_cursor(rig: &Rig, frame: &AppShardFrame) {
+    let number = frame.header.as_ref().unwrap().frame_number;
     rig.manager
-        .commit_frame_with_app_cursor(header.frame_number, &rig.filter)
+        .commit_frame_with_app_cursor(number, &rig.filter)
         .unwrap();
-    rig.materialized
-        .store(header.frame_number, Ordering::SeqCst);
+    rig.materialized.store(number, Ordering::SeqCst);
+}
+
+/// The turn at `view` over `parent`, certified at `parent_view`.
+fn turn(
+    parent: Digest,
+    parent_view: u64,
+    view: u64,
+) -> quil_cw_consensus::adapters::ProposalContext {
+    quil_cw_consensus::adapters::ProposalContext {
+        epoch: 0,
+        view,
+        parent_view,
+        parent,
+        leader: None,
+    }
+}
+
+/// `proposal`'s height and parent selector.
+fn built(proposal: Option<(Digest, Vec<u8>)>) -> Option<(u64, Vec<u8>)> {
+    let (_, bytes) = proposal?;
+    let frame: AppShardFrame = prost::Message::decode(bytes.as_slice()).unwrap();
+    let header = frame.header.unwrap();
+    Some((header.frame_number, header.parent_selector))
+}
+
+/// A proposing leader over `rig`, and its executor.
+fn proposing(rig: &Rig) -> (crate::cw_app_seams::AppSeamProposer, Arc<AppParentExecutor>) {
+    let led = leader_with(rig, rig.clock.clone(), active_registry());
+    let parents = Arc::new(executor_led(
+        rig,
+        rig.clock.clone(),
+        true,
+        Arc::new(|_: &AppShardFrame| Ok(())),
+        led.clone(),
+    ));
+    let proposer = seam(rig, led, parents.clone(), Arc::new(Sent::default()));
+    (proposer, parents)
+}
+
+/// A member materializes a finalized frame it never verified as a proposal:
+/// it was behind, or the vote was not asked of it. Its next leader turn
+/// builds on that frame.
+#[test]
+fn a_leader_builds_on_a_materialized_parent_it_never_verified() {
+    use quil_cw_consensus::adapters::GlobalProposer as _;
+    let rig = rig();
+    let (proposer, parents) = proposing(&rig);
+    let (frame, digest) = parent(&rig, 0);
+    materialize(&rig, &frame);
+    assert!(
+        parents.is_canonical_parent(digest).unwrap(),
+        "harness: the parent must be the materialized tip"
+    );
+    let proposal = proposer.propose_with_context(turn(digest, RANK, RANK + 1));
+    assert_eq!(
+        built(proposal),
+        Some((2, digest.as_ref().to_vec())),
+        "TURN LOST: the leader holds and materialized the parent"
+    );
+}
+
+/// The same over a parent not finalized yet, whose body the leader holds and
+/// executed privately without ever voting on it.
+#[test]
+fn a_leader_builds_on_a_privately_executed_parent_it_never_verified() {
+    use quil_cw_consensus::adapters::GlobalProposer as _;
+    let rig = rig();
+    let (proposer, parents) = proposing(&rig);
+    let (frame, digest) = parent(&rig, 0);
+    offer(&rig, &frame);
+    let proposal = proposer.propose_with_context(turn(digest, RANK, RANK + 1));
+    assert!(
+        parents.prepared.lock().unwrap().is_some(),
+        "harness: the parent must execute privately"
+    );
+    assert_eq!(
+        built(proposal),
+        Some((2, digest.as_ref().to_vec())),
+        "TURN LOST: the leader executed the parent privately"
+    );
+}
+
+/// A canonical leader that builds nothing and records the parent height it
+/// was asked to build on.
+#[derive(Default)]
+struct Asked(std::sync::Mutex<Vec<u64>>);
+
+impl quil_consensus::leader_provider::LeaderProvider<crate::app_types::AppShardState> for Asked {
+    fn get_next_leaders(
+        &self,
+        _: Option<&quil_consensus::models::State<crate::app_types::AppShardState>>,
+    ) -> Result<Vec<quil_consensus::models::Identity>> {
+        Ok(Vec::new())
+    }
+
+    fn prove_next_state(
+        &self,
+        _: u64,
+        _: &[u8],
+        prior_frame_number: u64,
+        _: &quil_consensus::models::Identity,
+    ) -> Result<quil_consensus::models::State<crate::app_types::AppShardState>> {
+        self.0.lock().unwrap().push(prior_frame_number);
+        Err(QuilError::NoVote("recorded".into()))
+    }
+}
+
+/// One leader turn over `digest` at `RANK`: the heights it was asked to build
+/// on, and the turn's declined reason and detail.
+fn heights_asked(rig: &Rig, digest: Digest) -> (Vec<u64>, &'static str, String) {
+    use quil_cw_consensus::adapters::{GlobalProposer as _, Liveness, Step};
+    let parents = Arc::new(executor(
+        rig,
+        rig.clock.clone(),
+        true,
+        Arc::new(|_: &AppShardFrame| Ok(())),
+    ));
+    let asked = Arc::new(Asked::default());
+    let liveness = Arc::new(Liveness::default());
+    let proposer = crate::cw_app_seams::AppSeamProposer::new(
+        asked.clone(),
+        validator(),
+        Arc::new(|_| None),
+        rig.filter.clone(),
+        Some(canonical_check(rig)),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .with_liveness(Some(liveness.clone()))
+    .with_private_parents(parents, false);
+    let view = RANK + 1;
+    assert!(proposer
+        .propose_with_context(turn(digest, RANK, view))
+        .is_none());
+    liveness.settle(Step::Propose, view, false);
+    let last = liveness.decisions().last_declined.unwrap();
+    let heights = asked.0.lock().unwrap().clone();
+    (heights, last.reason, last.detail)
+}
+
+const UNCHECKED: &str = "UNVERIFIED HEIGHT: a leader built on the number a received body claims";
+
+/// A received body is no source of the parent's height unless this shard's
+/// chain links it to the materialized tip: one of another shard is refused.
+#[test]
+fn a_leader_builds_on_no_held_body_of_another_shard() {
+    let rig = rig();
+    let (mut frame, _) = parent(&rig, 0);
+    frame.header.as_mut().unwrap().address = vec![0x33; 32];
+    let digest = offer(&rig, &frame);
+    let (heights, reason, _) = heights_asked(&rig, digest);
+    assert!(heights.is_empty(), "{UNCHECKED}: {heights:?}");
+    assert_eq!(reason, "parent body held but not usable");
+}
+
+/// ... and one held under a digest that is not its own.
+#[test]
+fn a_leader_builds_on_no_held_body_of_another_digest() {
+    let rig = rig();
+    let (frame, _) = parent(&rig, 0);
+    let digest = digest_from_identity([0x44; 32]);
+    rig.blocks
+        .put(digest, prost::Message::encode_to_vec(&frame));
+    let (heights, reason, _) = heights_asked(&rig, digest);
+    assert!(heights.is_empty(), "{UNCHECKED}: {heights:?}");
+    assert_eq!(reason, "parent body held but not usable");
+}
+
+/// ... and one claiming another height, which its digest does not cover. Once
+/// the parent is materialized, the leader builds on the height it was
+/// materialized at, whatever the received body claims.
+#[test]
+fn a_leader_takes_no_height_a_received_body_claims() {
+    let rig = rig();
+    let (frame, digest) = parent(&rig, 0);
+    let mut claimed = frame.clone();
+    claimed.header.as_mut().unwrap().frame_number = 7;
+    assert_eq!(
+        offer(&rig, &claimed),
+        digest,
+        "harness: the digest must not cover the height"
+    );
+    let (heights, reason, _) = heights_asked(&rig, digest);
+    assert!(heights.is_empty(), "{UNCHECKED}: {heights:?}");
+    assert_eq!(reason, "parent body held but not usable");
+    materialize(&rig, &frame);
+    let (heights, _, _) = heights_asked(&rig, digest);
+    assert_eq!(heights, [1], "{UNCHECKED}");
+}
+
+/// A declined turn says whether the parent's body is here: a missing one asks
+/// for delivery, one held but not usable says what stops it.
+#[test]
+fn a_declined_turn_tells_an_unheld_parent_from_an_unusable_one() {
+    let rig = rig();
+    let (first, first_digest) = parent(&rig, 0);
+    let mut second = first.clone();
+    let header = second.header.as_mut().unwrap();
+    header.frame_number = 2;
+    header.rank = RANK;
+    header.output = vec![8; 32];
+    header.parent_selector = first_digest.as_ref().to_vec();
+    let digest = app_frame_digest(&second).unwrap();
+    let (_, reason, detail) = heights_asked(&rig, digest);
+    assert_eq!(reason, "parent body not held", "{detail}");
+    offer(&rig, &second);
+    let (_, reason, detail) = heights_asked(&rig, digest);
+    assert_eq!(reason, "parent body held but not usable", "{detail}");
+    assert!(detail.contains("body is not available"), "{detail}");
+}
+
+/// A turn whose parent height is not known here is asked again for a bounded
+/// number of retries, 250 ms apart, then given up: the parent may become
+/// readable meanwhile, and the committee does not wait the whole leader
+/// timeout for it. Each view has its own count.
+#[test]
+fn a_turn_over_an_unknown_parent_is_held_for_seconds_then_given_up() {
+    use quil_cw_consensus::adapters::GlobalProposer as _;
+    let rig = rig();
+    let proposer = crate::cw_app_seams::AppSeamProposer::new(
+        leader_with(&rig, rig.clock.clone(), active_registry()),
+        validator(),
+        Arc::new(|_| None),
+        rig.filter.clone(),
+        Some(canonical_check(&rig)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let (_, digest) = parent(&rig, 0);
+    for view in [RANK + 1, RANK + 2] {
+        let mut held = std::time::Duration::ZERO;
+        loop {
+            assert!(proposer
+                .propose_with_context(turn(digest, RANK, view))
+                .is_none());
+            let Some(wait) = proposer.propose_retry() else {
+                break;
+            };
+            held += wait;
+            assert!(
+                held <= std::time::Duration::from_secs(3),
+                "HELD TOO LONG: view {view}"
+            );
+        }
+        assert_eq!(
+            held,
+            std::time::Duration::from_secs(3),
+            "TURN LOST: view {view} was not held for its parent"
+        );
+    }
+}
+
+/// The bound of a turn whose parent cannot be read.
+const PARENT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long `proposer`'s turn is held before it is given up, asked as the
+/// consensus adapter asks: again after each delay, for 20 s at most.
+fn held_for(
+    proposer: &dyn quil_cw_consensus::adapters::GlobalProposer,
+    context: quil_cw_consensus::adapters::ProposalContext,
+) -> std::time::Duration {
+    let mut held = std::time::Duration::ZERO;
+    while held < std::time::Duration::from_secs(20) {
+        match proposer.propose_or_defer(context) {
+            Ok(built) => assert!(built.is_none(), "harness: the tip must not be readable"),
+            Err(deferral) => panic!("harness: nothing executes: {:?}", deferral.why),
+        }
+        let Some(wait) = proposer.propose_retry() else {
+            break;
+        };
+        held += wait;
+    }
+    held
+}
+
+/// A failing read of the materialized tip, on a host without a committee
+/// session: the turn is held for the parent's bound, then given up, and one
+/// asked again once the tip is readable builds on it.
+#[test]
+fn a_plain_turn_over_an_unreadable_tip_is_held_for_seconds_then_given_up() {
+    use quil_cw_consensus::adapters::GlobalProposer as _;
+    let rig = rig();
+    let (proposer, parents) = proposing(&rig);
+    let proposer = proposer.with_private_parents(parents.clone(), true);
+    let (frame, digest) = parent(&rig, 0);
+    offer(&rig, &frame);
+    commit_cursor(&rig, &frame);
+    assert!(
+        parents.is_canonical_parent(digest).is_err(),
+        "harness: the tip must not be readable"
+    );
+    let held = held_for(&proposer, turn(digest, RANK, RANK + 1));
+    assert!(held >= PARENT_WAIT, "TURN LOST: held {held:?}");
+    assert!(held <= PARENT_WAIT, "HELD TOO LONG: {held:?}");
+
+    let next = turn(digest, RANK, RANK + 2);
+    assert!(proposer.propose_with_context(next).is_none());
+    assert!(proposer.propose_retry().is_some());
+    store_canonical(&rig, &frame);
+    assert_eq!(
+        built(proposer.propose_with_context(next)),
+        Some((2, digest.as_ref().to_vec())),
+        "TURN LOST: the tip became readable while the turn was held"
+    );
+}
+
+/// The same in a committee session, whose handoff proposer waits for the
+/// parent first: both waits share the one bound, whether the session read
+/// the parent at once or only its private execution, after its own waits.
+#[test]
+fn a_session_turn_over_an_unreadable_tip_is_held_for_seconds_then_given_up() {
+    use quil_cw_consensus::adapters::{GlobalProposer as _, ProposalContext};
+    use quil_cw_consensus::handoff::automaton::{AuthorizedParent, HandoffProposer, ParentReader};
+    use quil_cw_consensus::handoff::{Checkpoint, Session};
+    use quil_types::crypto::Signer as _;
+    let mut members: Vec<Vec<u8>> = (0..3)
+        .map(|_| quil_crypto::FalconSigner::generate().public_key().to_vec())
+        .collect();
+    members.sort();
+    for committed in [true, false] {
+        let rig = rig();
+        let (inner, _) = proposing(&rig);
+        let (frame, digest) = parent(&rig, 0);
+        offer(&rig, &frame);
+        commit_cursor(&rig, &frame);
+        let session = Session {
+            chain_id: [7; 32],
+            filter: rig.filter.clone(),
+            generation: 1,
+            genesis: genesis(),
+            base_frame: 0,
+            authorization: [0; 32],
+            members: members.clone(),
+        };
+        let reads: ParentReader = Arc::new(move |_| {
+            Ok(AuthorizedParent {
+                checkpoint: Checkpoint {
+                    frame: 1,
+                    view: RANK,
+                    digest: digest.0,
+                    state_roots: [[5; 32]; 4],
+                    history_root: [6; 32],
+                },
+                closing_request: None,
+            })
+        });
+        let fails: ParentReader = Arc::new(|_| Err(QuilError::NotFound("parent".into())));
+        let proposer = HandoffProposer::new(
+            Arc::new(inner),
+            session,
+            if committed { reads.clone() } else { fails },
+        )
+        .unwrap()
+        .with_private_reader(Some(reads));
+        let at = |view: u64| ProposalContext {
+            epoch: 1,
+            ..turn(digest, RANK, view)
+        };
+        let held = held_for(&proposer, at(RANK + 1));
+        assert!(
+            held >= PARENT_WAIT,
+            "TURN LOST: held {held:?}, committed parent read: {committed}"
+        );
+        assert!(
+            held <= PARENT_WAIT,
+            "HELD TOO LONG: {held:?}, committed parent read: {committed}"
+        );
+        store_canonical(&rig, &frame);
+        let next = at(RANK + 2);
+        let mut proposal = proposer.propose_with_context(next);
+        while proposal.is_none() && proposer.propose_retry().is_some() {
+            proposal = proposer.propose_with_context(next);
+        }
+        assert_eq!(
+            built(proposal),
+            Some((2, digest.as_ref().to_vec())),
+            "TURN LOST: the tip is readable, committed parent read: {committed}"
+        );
+    }
 }
 
 #[test]

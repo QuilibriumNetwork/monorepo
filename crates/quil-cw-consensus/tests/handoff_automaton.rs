@@ -994,6 +994,45 @@ fn leader_waits_briefly_for_a_parent_it_has_not_materialized() {
     assert!(proposer.propose_retry().is_some());
 }
 
+/// A data proposer that declines every turn and asks to be asked again.
+struct PacedProposer;
+impl GlobalProposer for PacedProposer {
+    fn propose(&self, _: u64, _: Digest) -> Option<(Digest, Vec<u8>)> {
+        None
+    }
+    fn verify(&self, _: u64, _: Digest, _: Digest, _: Option<Vec<u8>>) -> bool {
+        false
+    }
+    fn propose_retry(&self) -> Option<Duration> {
+        Some(Duration::from_millis(250))
+    }
+}
+
+/// A turn whose data proposer waits for something other than the parent (the
+/// next GLOBAL frame) keeps that wait, however long the session waited for
+/// the parent before: the parent's bound ends only a wait for the parent.
+#[test]
+fn a_paced_data_turn_is_not_ended_by_the_parent_waits() {
+    let (session, _) = session();
+    let parent = genesis(&session);
+    let ctx = context(&session, &parent, 1);
+    let state = Arc::new(Mutex::new(None));
+    let proposer =
+        HandoffProposer::new(Arc::new(PacedProposer), session, reader(state.clone())).unwrap();
+    for _ in 0..12 {
+        assert!(proposer.propose_with_context(ctx).is_none());
+        assert!(proposer.propose_retry().is_some());
+    }
+    *state.lock().unwrap() = Some(parent);
+    for asked in 0..40 {
+        assert!(proposer.propose_with_context(ctx).is_none());
+        assert!(
+            proposer.propose_retry().is_some(),
+            "PACED TURN LOST after {asked} asks"
+        );
+    }
+}
+
 /// A leader behind for longer than its parent waits (its committed GLOBAL
 /// view withheld while a state sync installs) gives its turn up at the
 /// first ask; one that is not behind waits for its parent as before, and
@@ -1940,4 +1979,49 @@ fn a_seal_of_private_data_can_be_resealed_without_materializing_its_checkpoint()
     assert!(proposer.propose_with_context(again).is_none());
     assert!(!proposer.verify_with_context(again, digest, Some(bytes)));
     assert_eq!(reads.load(Ordering::SeqCst), count);
+}
+
+/// A declined turn says whether the parent's body is here; the session's
+/// genesis has none. A refused vote keeps its reason, which the stall and
+/// body-delivery reports read.
+#[test]
+fn a_declined_session_turn_tells_an_unheld_parent_from_an_unusable_one() {
+    let (session, _) = session();
+    let mut parent = genesis(&session);
+    let unread = Arc::new(Mutex::new(None));
+    let blocks = BlockStore::new();
+    let liveness = Arc::new(Liveness::default());
+    let proposer = HandoffProposer::new(
+        Arc::new(DataProposer),
+        session.clone(),
+        reader(unread.clone()),
+    )
+    .unwrap()
+    .with_seal_parents(blocks.clone(), reader(unread))
+    .with_liveness(Some(liveness.clone()));
+    let declined = |context: ProposalContext| {
+        assert!(proposer.propose_with_context(context).is_none());
+        liveness.settle(Step::Propose, context.view, false);
+        liveness.decisions().last_declined.unwrap().reason
+    };
+    assert_eq!(
+        declined(context(&session, &parent, 1)),
+        "parent unavailable"
+    );
+    parent.checkpoint.frame += 1;
+    parent.checkpoint.view = 1;
+    parent.checkpoint.digest = [9; 32];
+    assert_eq!(
+        declined(context(&session, &parent, 2)),
+        "parent body not held"
+    );
+    blocks.put(Digest([9; 32]), b"DATA".to_vec());
+    let last = context(&session, &parent, 3);
+    assert_eq!(declined(last), "parent body held but not usable");
+    assert!(!proposer.verify_with_context(last, Digest([10; 32]), Some(b"DATA".to_vec())));
+    liveness.settle(Step::Verify, last.view, false);
+    assert_eq!(
+        liveness.decisions().refused.get("parent unavailable"),
+        Some(&1)
+    );
 }
