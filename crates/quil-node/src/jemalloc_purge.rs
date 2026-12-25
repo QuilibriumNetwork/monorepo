@@ -24,21 +24,20 @@ pub const MIN_PURGEABLE: u64 = 64 << 20;
 /// A purge up to this long is never slow.
 pub const SLOW_PURGE: Duration = Duration::from_secs(1);
 
-/// Past [`SLOW_PURGE`], a purge returning fewer bytes a second than this
-/// is slow for its size. From 185 purges of over 1 s on one archive:
-/// the median returned 2.6 GiB/s (4 GiB in 1.3 s), 179 returned
-/// 768 MiB/s or more and the other 6 at most 425 MiB/s. The bound lies
-/// in that gap.
+/// Past [`SLOW_PURGE`], a purge of fewer bytes a second than this is slow
+/// for its size. From 185 purges of over 1 s on one archive, by the net
+/// fall in resident bytes: the median rate was 2.7 GiB/s (the median
+/// fall 4.0 GiB, the median time 1.3 s), 179 made 768 MiB/s or more and
+/// the other 6 at most 425 MiB/s. The bound lies in that gap.
 pub const SLOW_RATE: u64 = 512 << 20;
 
-/// Whether a purge was slow for the bytes it returned: longer than
-/// [`SLOW_PURGE`] and under [`SLOW_RATE`]. `returned` is the fall in
-/// resident bytes, net of what other threads touched meanwhile; `None`
-/// (unread) counts as nothing returned.
-pub fn slow_for_size(elapsed: Duration, returned: Option<u64>) -> bool {
+/// Whether a purge was slow for the bytes it purged: longer than
+/// [`SLOW_PURGE`] and under [`SLOW_RATE`]. `None` (unread) counts as
+/// nothing purged.
+pub fn slow_for_size(elapsed: Duration, purged: Option<u64>) -> bool {
     const NANOS_PER_SEC: u128 = 1_000_000_000;
     elapsed > SLOW_PURGE
-        && u128::from(returned.unwrap_or(0)) * NANOS_PER_SEC
+        && u128::from(purged.unwrap_or(0)) * NANOS_PER_SEC
             < u128::from(SLOW_RATE) * elapsed.as_nanos()
 }
 
@@ -63,6 +62,27 @@ pub struct Purge {
     pub elapsed: Duration,
     /// Whether jemalloc accepted the purge.
     pub ok: bool,
+}
+
+impl Purge {
+    /// The fall in resident bytes, net of what other threads allocated
+    /// meanwhile: a busy node can take back all a purge returned.
+    fn returned(&self) -> Option<u64> {
+        let after = self.after.as_ref()?;
+        Some(self.before.resident.saturating_sub(after.resident))
+    }
+
+    /// The bytes jemalloc purged meanwhile, by its own count.
+    fn purged(&self) -> Option<u64> {
+        let after = self.after.as_ref()?;
+        Some(after.purged?.saturating_sub(self.before.purged?))
+    }
+
+    /// [`slow_for_size`] by the bytes purged, or by the bytes returned
+    /// where jemalloc's count could not be read.
+    fn is_slow(&self) -> bool {
+        slow_for_size(self.elapsed, self.purged().or(self.returned()))
+    }
 }
 
 /// Purges every arena and samples the stats after it. Blocks the
@@ -106,16 +126,17 @@ fn mb_or_unknown(bytes: Option<u64>) -> String {
 }
 
 /// Logs one line for a purge: `info!`, or `warn!` when it failed or was
-/// [`slow_for_size`]. `host` is the host's memory as the tick that
-/// started the purge read it; its figures are omitted when unread.
+/// slow for its size ([`slow_for_size`]). `host` is the host's memory as
+/// the tick that started the purge read it; its figures are omitted when
+/// unread.
 pub fn log(p: &Purge, host: Option<HostMemory>) {
     let b = &p.before;
     let a = p.after.as_ref();
     let resident_after_mb = mb_or_unknown(a.map(|a| a.resident));
     let allocated_after_mb = mb_or_unknown(a.map(|a| a.allocated));
     let dirty_after_mb = mb_or_unknown(a.map(|a| a.dirty));
-    let returned = a.map(|a| b.resident.saturating_sub(a.resident));
-    let returned_mb = mb_or_unknown(returned);
+    let returned_mb = mb_or_unknown(p.returned());
+    let purged_mb = mb_or_unknown(p.purged());
     let duration_ms = p.elapsed.as_millis() as u64;
     if !p.ok {
         warn!(
@@ -127,7 +148,7 @@ pub fn log(p: &Purge, host: Option<HostMemory>) {
              so freed pages stay resident until each arena's own decay. \
              Report it with this node's OS and build"
         );
-    } else if slow_for_size(p.elapsed, returned) {
+    } else if p.is_slow() {
         warn!(
             resident_before_mb = %fmt_mb(b.resident),
             resident_after_mb = %resident_after_mb,
@@ -135,6 +156,7 @@ pub fn log(p: &Purge, host: Option<HostMemory>) {
             allocated_after_mb = %allocated_after_mb,
             dirty_before_mb = %fmt_mb(b.dirty),
             dirty_after_mb = %dirty_after_mb,
+            purged_mb = %purged_mb,
             returned_mb = %returned_mb,
             bound_mb = %fmt_mb(gap_bound(b.allocated)),
             duration_ms,
@@ -142,9 +164,9 @@ pub fn log(p: &Purge, host: Option<HostMemory>) {
             host_swap_used_mb = mb_field(host.map(|h| h.swap_used_bytes)),
             host_swap_total_mb = mb_field(host.map(|h| h.swap_total_bytes)),
             "jemalloc purge slow for its size: it took over 1 s and returned \
-             freed pages to the OS at under 512 MiB/s, so the kernel is short \
-             of memory or busy. Check the host's memory (the host_ figures, \
-             read just before the purge), then its CPU load"
+             freed pages to the OS at under 512 MiB/s, so the kernel is likely \
+             short of memory or busy. Check the host's memory (the host_ \
+             figures, read just before the purge), then its CPU load"
         );
     } else {
         info!(
@@ -154,6 +176,7 @@ pub fn log(p: &Purge, host: Option<HostMemory>) {
             allocated_after_mb = %allocated_after_mb,
             dirty_before_mb = %fmt_mb(b.dirty),
             dirty_after_mb = %dirty_after_mb,
+            purged_mb = %purged_mb,
             returned_mb = %returned_mb,
             bound_mb = %fmt_mb(gap_bound(b.allocated)),
             duration_ms,
@@ -263,6 +286,11 @@ mod tests {
         );
         let p = purge(freed);
         assert!(p.ok, "purge_refused");
+        assert!(
+            p.purged().is_some_and(|bytes| bytes >= freed_bytes / 2),
+            "purge_not_counted: {:?} of {freed_bytes} freed",
+            p.purged()
+        );
         let after = p.after.expect("jemalloc stats after the purge");
         assert!(
             after.dirty <= freed.dirty / 8,
@@ -287,6 +315,16 @@ mod tests {
             elapsed,
             ok: true,
         }
+    }
+
+    /// `p` with jemalloc's own count of the bytes it purged.
+    fn counted(mut p: Purge, purged: u64) -> Purge {
+        const EARLIER: u64 = 700 * GIB;
+        p.before.purged = Some(EARLIER);
+        if let Some(after) = p.after.as_mut() {
+            after.purged = Some(EARLIER + purged);
+        }
+        p
     }
 
     const HOST: HostMemory = HostMemory {
@@ -334,6 +372,22 @@ mod tests {
         assert!(!slow_for_size(ms(1315), Some(4059 * MIB)), "median_slow");
         assert!(!slow_for_size(ms(3318), Some(5540 * MIB)), "longest_slow");
         assert!(slow_for_size(ms(1196), Some(508 * MIB)), "small_not_slow");
+    }
+
+    /// Resident bytes that other threads took back during the purge do
+    /// not make it slow; few bytes purged do, however far resident fell.
+    #[test]
+    fn a_purge_is_judged_by_the_bytes_it_purged() {
+        let long = Duration::from_millis(1212);
+        // Resident did not fall: as much was allocated meanwhile.
+        let line = purge_line(&counted(outcome(long, 0), 2076 * MIB), Some(HOST));
+        assert!(line.contains(" INFO "), "concurrent_growth_warned: {line}");
+        assert!(line.contains("purged_mb=2076.0"), "purged_missing: {line}");
+        assert!(line.contains("returned_mb=0.0"), "net_missing: {line}");
+
+        let line = purge_line(&counted(outcome(long, 2 * GIB), 100 * MIB), Some(HOST));
+        assert!(line.contains(" WARN "), "little_purged_not_warned: {line}");
+        assert!(line.contains("purged_mb=100.0"), "purged_missing: {line}");
     }
 
     /// A long purge whose result could not be read counts as slow.
