@@ -60,6 +60,31 @@ fn callers_past_the_bound_share_one_entry() {
     assert_eq!(taken[0].response_bytes, bound + 50, "no byte is lost");
 }
 
+/// Of the callers asked about, those that also list legacy coins and those
+/// that call anything but the two listings, each once.
+#[test]
+fn callers_are_counted_by_what_else_they_call() {
+    assert!(methods().index.contains_key(LIST_COINS));
+    assert!(methods().index.contains_key(LIST_LEGACY_COINS));
+    let traffic = Traffic::new();
+    for by in 1..=4 {
+        call(&traffic, LIST_COINS, by, 1);
+    }
+    call(&traffic, LIST_LEGACY_COINS, 1, 1);
+    call(&traffic, FRAME, 1, 1);
+    call(&traffic, FRAME, 2, 1);
+    call(&traffic, SUBMIT, 2, 1);
+    call(&traffic, SUBMIT, 9, 1);
+    let scanning: HashSet<Caller> = (1..=4).map(caller).collect();
+    assert_eq!(
+        traffic.also_calling(&scanning),
+        (1, 2),
+        "callers listing legacy coins, and of other methods"
+    );
+    traffic.take();
+    assert_eq!(traffic.also_calling(&scanning), (0, 0), "a new interval");
+}
+
 /// A read starts every count anew; a call still running goes on counting for
 /// its caller.
 #[test]

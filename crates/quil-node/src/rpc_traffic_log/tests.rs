@@ -149,3 +149,105 @@ fn malformed_tables_give_no_interface_bytes() {
     }
     assert_eq!(interface_bytes(DEV, "uplink9"), None);
 }
+
+#[derive(Clone, Default)]
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
+struct NoFrames;
+
+#[tonic::async_trait]
+impl quil_rpc::stub_services::AppShardFrameProvider for NoFrames {
+    async fn get_app_shard_frame(
+        &self,
+        _: Vec<u8>,
+        _: u64,
+    ) -> Result<Option<quil_types::proto::global::AppShardFrame>, tonic::Status> {
+        Err(tonic::Status::unimplemented("no frames"))
+    }
+}
+
+/// A snapshot without coins.
+struct NoCoins;
+
+impl quil_types::store::CoinWitnessProvider for NoCoins {
+    fn coin_page(
+        &self,
+        _: &[u8; 32],
+        _: Option<&[u8; 32]>,
+        _: Option<&[u8; 32]>,
+    ) -> quil_types::error::Result<Option<quil_types::store::CoinPageData>> {
+        Ok(Some(quil_types::store::CoinPageData {
+            network: [0; 32],
+            snapshot_id: [8; 32],
+            root_record: Vec::new(),
+            coins: Vec::new(),
+            cursor: None,
+            has_more: false,
+            change_cursor: Vec::new(),
+        }))
+    }
+}
+
+/// The scan line counts the callers and the evictions and names no caller:
+/// neither its peer ID nor its address.
+#[tokio::test]
+async fn the_scan_line_counts_callers_and_names_none() {
+    use quil_types::proto::global::app_shard_service_server::AppShardService as _;
+
+    let pacer = ScanPacer::new(quil_config::ScanPacing::Count, 0, 0).unwrap();
+    let archive = quil_rpc::stub_services::AppShardRpcServer::with_provider(Arc::new(NoFrames))
+        .with_coin_scan(Arc::new(NoCoins), Arc::new(|_| true))
+        .with_scan_pacer(Some(pacer.clone()));
+    let peer_id = quil_p2p::PeerId::random();
+    let mut request = tonic::Request::new(quil_types::proto::global::ListShardCoinsRequest {
+        domain: vec![7; 32],
+        ..Default::default()
+    });
+    request
+        .extensions_mut()
+        .insert(quil_rpc::pqnoise_channel::PqConnectInfo {
+            peer_id,
+            source: Some([203, 0, 113, 7].into()),
+            budget: None,
+            standing: Arc::default(),
+            own: false,
+            closer: Arc::default(),
+        });
+    archive.list_shard_coins(request).await.unwrap();
+
+    let report = pacer.take(&rpc_traffic::Traffic::new()).unwrap();
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || log_scans(&report, 3, EVERY));
+    let line = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    for counted in [" callers=1 ", " scans_finished=1 ", " snapshots_evicted=3 "] {
+        assert!(line.contains(counted), "no{counted}in {line}");
+    }
+    for name in [
+        peer_id.to_string(),
+        hex::encode(peer_id.to_bytes()),
+        "203.0.113.7".into(),
+    ] {
+        assert!(!line.contains(&name), "a caller is named in {line}");
+    }
+}

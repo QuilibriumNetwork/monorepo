@@ -1242,6 +1242,16 @@ pub trait CoinWitnessProvider: Send + Sync {
         Ok(None)
     }
 
+    /// How long the snapshot `coin_page` named `snapshot_id` can still be
+    /// paged, however often it is; `None` when unknown or busy. Never waits.
+    fn coin_scan_remaining(
+        &self,
+        _domain: &[u8; 32],
+        _snapshot_id: &[u8; 32],
+    ) -> Option<std::time::Duration> {
+        None
+    }
+
     /// None means the provider has not enabled the token suite.
     fn coin_witnesses(
         &self,
