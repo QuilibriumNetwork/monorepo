@@ -6,8 +6,8 @@ use quil_engine::frame_materializer::{ForkTarget, FrameMaterializer, HeldBoundar
 use quil_types::store::HypergraphStore as _;
 
 use super::{
-    adopt_synced_head, adopt_synced_state, fh_r1_tests::Rig, prover_tree_pull, ProverTreePull,
-    RegistrySyncAnchor,
+    adopt_synced_head, adopt_synced_state, checked_pull_anchor, fh_r1_tests::Rig, prover_tree_pull,
+    ProverTreePull, ReconcileRefusal, RegistrySyncAnchor,
 };
 
 /// An archive's materializer over an in-memory store, whose epoch boundary
@@ -358,4 +358,159 @@ fn a_reconcile_whose_state_names_no_frame_adopts_nothing() {
         "ADOPTS_UNNAMED: a reconcile adopted a frame nothing says it synced"
     );
     assert!(rig.source.prover_root_mismatch_detected());
+}
+
+/// This archive's shard records, running `during` when the grid check reads
+/// the pending changes.
+struct ReadDuringCheck(Box<dyn Fn() + Send + Sync>);
+
+impl quil_types::store::ShardsStore for ReadDuringCheck {
+    fn all_pending_shard_changes(
+        &self,
+    ) -> quil_types::error::Result<Vec<quil_types::store::PendingShardChange>> {
+        (self.0)();
+        Ok(Vec::new())
+    }
+
+    fn range_app_shards(&self) -> quil_types::error::Result<Vec<quil_types::store::ShardInfo>> {
+        Ok(Vec::new())
+    }
+
+    fn get_app_shards(
+        &self,
+        _shard_key: &[u8],
+        _prefix: &[u32],
+    ) -> quil_types::error::Result<Vec<quil_types::store::ShardInfo>> {
+        Ok(Vec::new())
+    }
+
+    fn put_app_shard(
+        &self,
+        _txn: &dyn quil_types::store::Transaction,
+        _shard: &quil_types::store::ShardInfo,
+    ) -> quil_types::error::Result<()> {
+        Ok(())
+    }
+
+    fn delete_app_shard(
+        &self,
+        _txn: &dyn quil_types::store::Transaction,
+        _shard_key: &[u8],
+        _prefix: &[u32],
+    ) -> quil_types::error::Result<()> {
+        Ok(())
+    }
+}
+
+/// The fork target moves while the frames up to the first one are checked, to
+/// a frame that stages a split: this cycle pulls and adopts the state it
+/// checked, and the next one checks the new target, and refuses it.
+#[tokio::test]
+async fn a_target_flagged_during_the_grid_check_waits_for_its_own_check() {
+    use quil_types::proto::global::{
+        message_request::Request, MessageBundle, MessageRequest, ShardSplit,
+    };
+    let rig = Rig::new();
+    latest_frame(&rig, 1, vec![5; 32]);
+    rig.source.flag_prover_root_mismatch(ForkTarget {
+        root: vec![7; 32],
+        frame: 1,
+    });
+    let mut splits = rig.genesis.clone();
+    let header = splits.header.as_mut().unwrap();
+    header.frame_number = 2;
+    header.prover_tree_commitment = vec![6; 32];
+    splits.requests = vec![MessageBundle {
+        requests: vec![MessageRequest {
+            request: Some(Request::ShardSplit(ShardSplit::default())),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    let (clock, source) = (rig.clock.clone(), rig.source.clone());
+    let moves = Arc::new(ReadDuringCheck(Box::new(move || {
+        clock.put_global_frame(&splits, None).unwrap();
+        source.flag_prover_root_mismatch(ForkTarget {
+            root: vec![9; 32],
+            frame: 2,
+        });
+    })));
+
+    let anchor = checked_pull_anchor(
+        &rig.clock,
+        moves,
+        rig.source.fork_target(),
+        Some(&rig.source),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rig.source.fork_target().map(|target| target.frame),
+        Some(2),
+        "SETUP: the target moved during the check"
+    );
+    assert_eq!(
+        (hex::encode(&anchor.root), anchor.synced),
+        (hex::encode([7; 32]), Some(1)),
+        "PULLS_UNCHECKED: the pull is pinned to a target the grid check did not cover"
+    );
+    adopt_synced_state(&rig.source, &anchor);
+    assert_eq!(rig.source.last_materialized_frame(), 1);
+
+    let shards = Arc::new(quil_store::RocksShardsStore::new(rig.db.inner()));
+    let next = checked_pull_anchor(
+        &rig.clock,
+        shards,
+        rig.source.fork_target(),
+        Some(&rig.source),
+    )
+    .await;
+    assert!(
+        matches!(
+            next.err(),
+            Some(ReconcileRefusal::GridChange { cursor: 1, to: 2, change })
+                if change.contains("frame 2 stages")
+        ),
+        "the new target is checked in its turn"
+    );
+}
+
+/// A target whose frame is not stored yet is waited for, not taken for a store
+/// to restore: once the frame is stored, the pull proceeds.
+#[tokio::test]
+async fn a_reconcile_waits_for_a_target_frame_not_stored_yet() {
+    let rig = Rig::new();
+    latest_frame(&rig, 1, vec![5; 32]);
+    rig.source.flag_prover_root_mismatch(ForkTarget {
+        root: vec![7; 32],
+        frame: 2,
+    });
+    let shards = Arc::new(quil_store::RocksShardsStore::new(rig.db.inner()));
+    let check = || {
+        checked_pull_anchor(
+            &rig.clock,
+            shards.clone(),
+            rig.source.fork_target(),
+            Some(&rig.source),
+        )
+    };
+    assert_eq!(
+        check().await.err(),
+        Some(ReconcileRefusal::Awaits {
+            cursor: 0,
+            from: 2,
+            to: 2,
+        }),
+        "NOT_AWAITED: a target frame still to arrive is not reported as awaited"
+    );
+
+    latest_frame(&rig, 2, vec![6; 32]);
+    let anchor = check().await.unwrap();
+    assert_eq!(
+        (hex::encode(&anchor.root), anchor.synced),
+        (hex::encode([7; 32]), Some(2)),
+        "NO_RESUME: the pull did not proceed once the awaited frame was stored"
+    );
+    adopt_synced_state(&rig.source, &anchor);
+    assert_eq!(rig.source.last_materialized_frame(), 2);
 }

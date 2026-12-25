@@ -1045,6 +1045,100 @@ fn grid_change_between(
     None
 }
 
+/// Why a diverged archive's reconcile does not run this cycle.
+#[derive(Debug, PartialEq, Eq)]
+enum ReconcileRefusal {
+    /// The state to adopt is of a frame above the stored head: `from..=to`
+    /// are still to arrive, and the grid check needs them.
+    Awaits { cursor: u64, from: u64, to: u64 },
+    /// Adopting `to` would skip a shard-grid change, or a frame that cannot
+    /// be checked for one.
+    GridChange {
+        cursor: u64,
+        to: u64,
+        change: String,
+    },
+}
+
+impl ReconcileRefusal {
+    fn log(&self) {
+        match self {
+            Self::Awaits { cursor, from, to } => {
+                if let Some(attempts) = quil_engine::bounded_warn::due(
+                    "reconcile: waits for frames not stored yet",
+                    &[],
+                    &[],
+                ) {
+                    warn!(
+                        attempts,
+                        cursor,
+                        awaited_from = from,
+                        awaited_to = to,
+                        scope = "this node",
+                        action = "none once these GLOBAL frames arrive; if this repeats, \
+                                  check that this archive receives GLOBAL frames",
+                        "reconcile: the state to adopt is of a GLOBAL frame not stored \
+                         yet; the prover tree is not pulled until the awaited frames are \
+                         stored and checked for shard-grid changes",
+                    );
+                }
+            }
+            Self::GridChange { cursor, to, change } => tracing::error!(
+                cursor,
+                head = to,
+                %change,
+                "archive prover root diverged, but reconciling would move execution past \
+                 a shard-grid change it never executed; not reconciling — restore this \
+                 archive's store from a healthy archive"
+            ),
+        }
+    }
+}
+
+/// The state this cycle's pull is pinned to, captured once. With `reconciling`,
+/// the materializer of a diverged archive, the frames its adoption would skip
+/// are checked first ([`grid_change_between`]), through the frame that same
+/// anchor adopts: the target and the stored head can both move during the
+/// check, and what they move to is for the next cycle to check.
+async fn checked_pull_anchor(
+    clock: &Arc<quil_store::RocksClockStore>,
+    shards: Arc<dyn quil_types::store::ShardsStore>,
+    fork_target: Option<ForkTarget>,
+    reconciling: Option<&quil_engine::frame_materializer::FrameMaterializer>,
+) -> Result<RegistrySyncAnchor, ReconcileRefusal> {
+    let anchor = RegistrySyncAnchor::capture(clock.as_ref(), fork_target);
+    // With no frame to adopt, the cursor does not move and nothing is skipped.
+    let (Some(m), Some(to)) = (reconciling, anchor.synced) else {
+        return Ok(anchor);
+    };
+    let cursor = m.last_materialized_frame();
+    let clock = clock.clone();
+    tokio::task::spawn_blocking(move || {
+        let stored = clock.get_latest_frame_number().unwrap_or(0);
+        if let Some(change) = grid_change_between(&clock, shards.as_ref(), cursor, to.min(stored)) {
+            return Err(ReconcileRefusal::GridChange { cursor, to, change });
+        }
+        let reached = stored.max(cursor);
+        if to > reached {
+            return Err(ReconcileRefusal::Awaits {
+                cursor,
+                from: reached + 1,
+                to,
+            });
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|error| {
+        Err(ReconcileRefusal::GridChange {
+            cursor,
+            to,
+            change: format!("grid check failed: {error}"),
+        })
+    })?;
+    Ok(anchor)
+}
+
 /// What a cycle of the prover-tree pull does, before any grid check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProverTreePull {
@@ -6971,30 +7065,6 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                          reconciling via peer prover-tree sync"
                                     );
                                 }
-                                // A converged reconcile moves the cursor to the head
-                                // without executing the frames between (below), so the
-                                // shard grid stays where it was. Refuse when those
-                                // frames change the grid: the archive keeps its
-                                // mismatch, and its store must be restored instead.
-                                if let Some(m) = sync_mat.as_ref() {
-                                    let cursor = m.last_materialized_frame();
-                                    // The reconcile may adopt a fork target's frame.
-                                    let target = m.fork_target().map_or(0, |target| target.frame);
-                                    let head = sync_cs.get_latest_frame_number().unwrap_or(0).max(target);
-                                    let (clock, shards) = (sync_cs.clone(), sync_shards_store.clone());
-                                    let change = tokio::task::spawn_blocking(move || {
-                                        grid_change_between(&clock, shards.as_ref(), cursor, head)
-                                    })
-                                    .await
-                                    .unwrap_or_else(|error| Some(format!("grid check failed: {error}")));
-                                    if let Some(change) = change {
-                                        tracing::error!(cursor, head, %change,
-                                            "archive prover root diverged, but reconciling would move execution past \
-                                             a shard-grid change it never executed; not reconciling — restore this \
-                                             archive's store from a healthy archive");
-                                        continue;
-                                    }
-                                }
                             }
                             // DETERMINISTIC CONVERGENCE TARGET + TRY EVERY PEER.
                             // Pin to the latest FINALIZED frame's
@@ -7023,10 +7093,26 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             // Numbered before the target is read: a sync counts
                             // for what the lifecycle saw before it began.
                             let registry_sync = sync_pl.begin_registry_sync();
-                            let anchor = RegistrySyncAnchor::capture(
-                                sync_cs.as_ref(),
+                            // A converged reconcile moves the cursor to the
+                            // anchor's frame without executing the frames
+                            // between (below), so the shard grid stays where it
+                            // was. Refused when those frames change the grid: the
+                            // archive keeps its mismatch, and its store must be
+                            // restored instead.
+                            let anchor = match checked_pull_anchor(
+                                &sync_cs,
+                                sync_shards_store.clone(),
                                 sync_mat.as_ref().and_then(|m| m.fork_target()),
-                            );
+                                sync_mat.as_deref().filter(|_| sync_archive_mode && mismatch_recovery),
+                            )
+                            .await
+                            {
+                                Ok(anchor) => anchor,
+                                Err(refusal) => {
+                                    refusal.log();
+                                    continue;
+                                }
+                            };
                             // Running until this pass ends: sessions asking for a
                             // later frame are told the next pull starts after it.
                             let _pull = early_refresh.pull(anchor.cursor.unwrap_or(0));
