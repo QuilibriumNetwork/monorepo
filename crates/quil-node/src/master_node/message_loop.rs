@@ -2939,7 +2939,16 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                     );
                     // None on macOS: its figures are logged above, never acted on.
                     if let Some(h) = host_sample.for_decisions() {
-                        match host_memory_watch.observe(&h, std::time::Instant::now()) {
+                        let now = std::time::Instant::now();
+                        let action = host_memory_watch.observe(&h, now);
+                        // For the node's health conditions, and so its TUI.
+                        crate::mem_stats::publish_host_memory(host_memory_watch.reading(
+                            h,
+                            proc_mem.map(|m| m.rss_bytes),
+                            now,
+                            quil_engine::worker_execution::now_ms(),
+                        ));
+                        match action {
                             crate::mem_stats::HostMemoryAction::Warn { low_secs } => warn!(
                                 scope = "this host",
                                 low_secs,
@@ -2949,9 +2958,9 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                 host_swap_total_mb = %crate::mem_stats::fmt_mb(h.swap_total_bytes),
                                 "host memory low: available memory is below 10% of total \
                                  (all processes on this host, not only this node); the \
-                                 host may swap or kill processes. Reduce dataWorkerCount \
-                                 or check other processes on the host. Repeats every 10 \
-                                 minutes while it holds"
+                                 host may swap or kill processes. Past 60 s the health \
+                                 condition host_memory_low names whose memory it is and \
+                                 what to do. Repeats every 10 minutes while it holds"
                             ),
                             crate::mem_stats::HostMemoryAction::Cleared { low_secs } => info!(
                                 scope = "this host",

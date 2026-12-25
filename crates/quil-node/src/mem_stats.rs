@@ -599,6 +599,54 @@ impl HostMemoryWatch {
             HostMemoryAction::None
         }
     }
+
+    /// The host's memory as last observed at `now`, with how long it had
+    /// been low and this process's resident memory from the same sample.
+    pub fn reading(
+        &self,
+        host: HostMemory,
+        node_bytes: Option<u64>,
+        now: std::time::Instant,
+        unix_ms: u64,
+    ) -> HostMemoryReading {
+        HostMemoryReading {
+            host,
+            low_ms: self
+                .low_since
+                .map(|since| now.duration_since(since).as_millis() as u64),
+            node_bytes,
+            unix_ms,
+        }
+    }
+}
+
+/// The host's memory at one sample, for the node's health conditions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMemoryReading {
+    pub host: HostMemory,
+    /// How long it had been low ([`host_memory_is_low`]); `None` while it
+    /// is not.
+    pub low_ms: Option<u64>,
+    /// This process's resident memory; `None` when it could not be read.
+    pub node_bytes: Option<u64>,
+    pub unix_ms: u64,
+}
+
+/// The latest sample the low-memory watch observed; none on a host whose
+/// figures are only logged ([`HostMemorySample::for_decisions`]).
+static HOST_MEMORY_READING: std::sync::Mutex<Option<HostMemoryReading>> =
+    std::sync::Mutex::new(None);
+
+pub fn publish_host_memory(reading: HostMemoryReading) {
+    *HOST_MEMORY_READING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reading);
+}
+
+pub fn latest_host_memory() -> Option<HostMemoryReading> {
+    *HOST_MEMORY_READING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Pretty-print bytes as MB (rounded to 0.1).
@@ -1263,6 +1311,29 @@ mod host_memory_tests {
             w.observe(&mem(100, 3), t4),
             HostMemoryAction::Warn { low_secs: 0 }
         );
+    }
+
+    /// A reading says how long the watch has seen memory low, and nothing
+    /// once it recovered; the latest one is what the health task reads.
+    #[test]
+    fn a_reading_carries_how_long_memory_has_been_low() {
+        let t0 = Instant::now();
+        let mut w = HostMemoryWatch::default();
+        let mut read = |available, secs| {
+            let now = t0 + Duration::from_secs(secs);
+            let host = mem(100, available);
+            w.observe(&host, now);
+            w.reading(host, Some(40), now, secs)
+        };
+        assert_eq!(read(50, 0).low_ms, None);
+        assert_eq!(read(5, 30).low_ms, Some(0));
+        let low = read(5, 91);
+        assert_eq!(low.low_ms, Some(61_000), "HOST-MEM low_time_lost");
+        assert_eq!((low.node_bytes, low.unix_ms), (Some(40), 91));
+        publish_host_memory(low);
+        assert_eq!(latest_host_memory(), Some(low));
+        assert_eq!(read(50, 120).low_ms, None);
+        assert_eq!(read(5, 150).low_ms, Some(0), "a new episode starts anew");
     }
 }
 

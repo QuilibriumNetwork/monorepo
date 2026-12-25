@@ -661,6 +661,19 @@ mod tests {
                 "global",
                 "wait",
                 "store_fsync_ms",
+                // Of a kind served to the node itself only, never a peer.
+                "host_memory",
+            ],
+        ),
+        (
+            "HostMemoryHealth",
+            &[
+                "available_bytes",
+                "total_bytes",
+                "low_secs",
+                "node_bytes",
+                "workers",
+                "workers_computed",
             ],
         ),
         (

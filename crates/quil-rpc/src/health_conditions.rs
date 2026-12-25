@@ -21,8 +21,8 @@
 //! Evidence is safe to serve to an allowlisted peer: public shard filters,
 //! worker core numbers, frames, counts, times and store read and fsync times,
 //! never addresses, keys, paths or peer IDs. A kind whose evidence reveals more
-//! than that (amounts, this node's addresses) is [`local_only`]: the report
-//! drops it for peers.
+//! than that (amounts, this node's addresses, its host's memory) is
+//! [`local_only`]: the report drops it for peers.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -33,7 +33,7 @@ use quil_types::consensus::{EffectiveStatus, SILENT_RENEWAL_BLOCKER};
 use quil_types::proto::diagnostics::{
     AffectedShard, ConditionAction, ConditionKind, ConditionScope, ConditionSeverity,
     ConditionSource, ExpectedWait, GlobalProgress, HealthCondition, HealthConditions,
-    StoreIoHealth, StoreIoVerdict,
+    HostMemoryHealth, StoreIoHealth, StoreIoVerdict,
 };
 use quil_types::proto::node::{
     CertificateShare, FrameCadence, FrameWindow, GlobalAppFrameHead, NodeReachability,
@@ -97,7 +97,7 @@ const REWARD_HOUR_COVERAGE_SECS: u64 = 1800;
 const REWARD_DAY_COVERAGE_SECS: u64 = 7200;
 
 /// Every kind this build judges.
-pub const KINDS: [ConditionKind; 28] = [
+pub const KINDS: [ConditionKind; 29] = [
     ConditionKind::LocalAppFramesUnchanged,
     ConditionKind::PeerAppFramesUnchanged,
     ConditionKind::GlobalAppFramesUnchanged,
@@ -121,6 +121,7 @@ pub const KINDS: [ConditionKind; 28] = [
     ConditionKind::StoreIoSlow,
     ConditionKind::MasterStoreWriteFailed,
     ConditionKind::MasterStoreBlockDamaged,
+    ConditionKind::HostMemoryLow,
     ConditionKind::PeersCannotDial,
     ConditionKind::Ipv6NotPublished,
     ConditionKind::GlobalStateSyncInstalling,
@@ -309,6 +310,62 @@ pub fn store_io_recovering(io: &StoreIoHealth) -> Option<String> {
             io.recovering_intervals
         )
     })
+}
+
+/// What to do about the host's low memory, by whose memory it is: this
+/// node's when it uses more than half of the used memory at the sample. Only
+/// then is the worker count at issue.
+fn host_memory_action(m: &HostMemoryHealth) -> ConditionAction {
+    let used = m.total_bytes.saturating_sub(m.available_bytes);
+    match m.node_bytes {
+        None => ConditionAction::CheckHostMemory,
+        Some(node) if node <= used / 2 => ConditionAction::FreeOtherMemory,
+        Some(_) if m.workers_computed.is_some_and(|n| m.workers > n) => {
+            ConditionAction::LowerWorkerCount
+        }
+        Some(_) => ConditionAction::AddHostMemory,
+    }
+}
+
+/// The low-memory notice's end: whose memory it is and what to do.
+fn host_memory_advice(m: &HostMemoryHealth) -> String {
+    match host_memory_action(m) {
+        ConditionAction::LowerWorkerCount => format!(
+            ", used mostly by this node: set dataWorkerCount to at most {} (now {})",
+            m.workers_computed.unwrap_or_default(),
+            m.workers
+        ),
+        ConditionAction::AddHostMemory if m.workers > 1 => {
+            ", used mostly by this node: add memory or set fewer workers".into()
+        }
+        ConditionAction::AddHostMemory => ", used mostly by this node: add memory".into(),
+        ConditionAction::FreeOtherMemory => {
+            ", used mostly by other programs: free theirs or add memory".into()
+        }
+        _ => ": check which programs use it".into(),
+    }
+}
+
+/// The figures the low memory was judged on, for the health report and the
+/// node's log.
+pub fn host_memory_figures(m: &HostMemoryHealth) -> String {
+    let mb = |bytes: u64| bytes >> 20;
+    let mut text = format!(
+        "{} of {} MB available, low for {}s",
+        mb(m.available_bytes),
+        mb(m.total_bytes),
+        m.low_secs
+    );
+    if let Some(node) = m.node_bytes {
+        text += &format!(", this node uses {} MB", mb(node));
+    }
+    if m.workers > 0 {
+        text += &format!(", {} workers", m.workers);
+    }
+    if let Some(computed) = m.workers_computed {
+        text += &format!(" ({computed} computed at start)");
+    }
+    text
 }
 
 /// The store's 4 KiB write and fsync against its bound, both in ms.
@@ -655,6 +712,10 @@ pub struct HealthRegistry {
     master_store_write_failed: bool,
     master_store_block_damaged: bool,
     master_store_seen_ms: u64,
+    /// The host's memory at its latest sample, and how long it had been
+    /// low, in ms; `None` while it is not.
+    host_memory: Option<(HostMemoryHealth, Option<u64>)>,
+    host_memory_seen_ms: u64,
     reachability: ReachabilityVerdict,
     reachability_seen_ms: u64,
     /// When each judged worker without an advance was first judged.
@@ -723,6 +784,8 @@ fn action_of(kind: ConditionKind) -> ConditionAction {
         ConditionKind::StoreIoSlow => ConditionAction::CheckDiskAndLoad,
         ConditionKind::MasterStoreWriteFailed => ConditionAction::ReopenMasterStore,
         ConditionKind::MasterStoreBlockDamaged => ConditionAction::RepairMasterStore,
+        // Refined by whose memory it is ([`host_memory_action`]).
+        ConditionKind::HostMemoryLow => ConditionAction::CheckHostMemory,
         ConditionKind::PeersCannotDial | ConditionKind::Ipv6NotPublished => {
             ConditionAction::RunNodeDoctor
         }
@@ -768,15 +831,16 @@ fn fresh_at(seen: u64, now_ms: u64) -> u64 {
     }
 }
 
-/// Whether a kind's evidence reveals more than a peer may get: amounts, or
-/// what this node binds and whether peers can dial it. Served to this node
-/// only.
+/// Whether a kind's evidence reveals more than a peer may get: amounts,
+/// what this node binds and whether peers can dial it, or its host's memory,
+/// which no grant lists. Served to this node only.
 pub fn local_only(kind: i32) -> bool {
     matches!(
         ConditionKind::try_from(kind),
         Ok(ConditionKind::RewardDrop
             | ConditionKind::PeersCannotDial
-            | ConditionKind::Ipv6NotPublished)
+            | ConditionKind::Ipv6NotPublished
+            | ConditionKind::HostMemoryLow)
     )
 }
 
@@ -807,6 +871,7 @@ struct Judged {
     log_evidence: Option<String>,
     store_io: Option<StoreIoHealth>,
     store_fsync_ms: Option<u64>,
+    host_memory: Option<HostMemoryHealth>,
     reward_hour_units: u64,
     reward_day_units: u64,
 }
@@ -1402,6 +1467,19 @@ impl HealthRegistry {
         self.master_store_seen_ms = now_ms;
     }
 
+    /// Record the host's memory as sampled at `sampled_ms`, and how long it
+    /// had been low by then, in ms; `None` while it is not. A host whose
+    /// memory is not sampled records nothing, which establishes nothing.
+    pub fn observe_host_memory(
+        &mut self,
+        memory: HostMemoryHealth,
+        low_ms: Option<u64>,
+        sampled_ms: u64,
+    ) {
+        self.host_memory = Some((memory, low_ms));
+        self.host_memory_seen_ms = sampled_ms;
+    }
+
     /// Record this node's view of its reachability.
     pub fn observe_reachability(&mut self, report: &NodeReachability, now_ms: u64) {
         let assessment = reachability::assess(report);
@@ -1728,6 +1806,13 @@ impl HealthRegistry {
             .store_fsync
             .filter(|&(ms, bound)| fsync_seen != 0 && ms >= bound)
             .map(|(ms, _)| ms);
+        let host_memory = self.host_memory.and_then(|(memory, low_ms)| {
+            let low_ms = low_ms.filter(|&ms| ms > BASE_WINDOW_MS)?;
+            Some(HostMemoryHealth {
+                low_secs: low_ms / 1000,
+                ..memory
+            })
+        });
         let judged = [
             Judged {
                 kind: ConditionKind::LocalAppFramesUnchanged,
@@ -1836,6 +1921,16 @@ impl HealthRegistry {
                 self.master_store_seen_ms,
                 self.master_store_block_damaged,
             ),
+            Judged {
+                host_memory,
+                threshold: base_secs,
+                log_evidence: host_memory.as_ref().map(host_memory_figures),
+                ..verdict(
+                    ConditionKind::HostMemoryLow,
+                    self.host_memory_seen_ms,
+                    host_memory.is_some(),
+                )
+            },
             verdict(
                 ConditionKind::PeersCannotDial,
                 self.reachability_seen_ms,
@@ -1879,6 +1974,7 @@ impl HealthRegistry {
             log_evidence,
             store_io,
             store_fsync_ms,
+            host_memory,
             reward_hour_units,
             reward_day_units,
             ..
@@ -1921,10 +2017,10 @@ impl HealthRegistry {
             severity: severity_of(kind, overran) as i32,
             scope: scope_of(kind) as i32,
             // A drive slow to sync is checked as such, whatever its reads.
-            action: if store_fsync_ms.is_some() {
-                ConditionAction::CheckStoreFsync
-            } else {
-                action_of(kind)
+            action: match &host_memory {
+                Some(memory) => host_memory_action(memory),
+                None if store_fsync_ms.is_some() => ConditionAction::CheckStoreFsync,
+                None => action_of(kind),
             } as i32,
             since_unix_ms,
             affected,
@@ -1938,6 +2034,7 @@ impl HealthRegistry {
             store_fsync_ms,
             reward_hour_units,
             reward_day_units,
+            host_memory,
         };
         if let Some(current) = self.current.get_mut(&key) {
             // It recurred within its clear hold: count the spell.
@@ -2200,6 +2297,13 @@ pub fn notice_text(c: &HealthCondition) -> String {
         },
         ConditionKind::MasterStoreWriteFailed => MASTER_STORE_WRITE_FAILED.to_string(),
         ConditionKind::MasterStoreBlockDamaged => MASTER_STORE_BLOCK_DAMAGED.to_string(),
+        ConditionKind::HostMemoryLow => {
+            let memory = c.host_memory.unwrap_or_default();
+            format!(
+                "Host memory low >{threshold}s{}.",
+                host_memory_advice(&memory)
+            )
+        }
         ConditionKind::PeersCannotDial => {
             "Reachability: peers cannot dial this node; run qclient node doctor.".to_string()
         }
@@ -2332,6 +2436,21 @@ pub fn action_text(action: i32) -> &'static str {
             "check the RAM and the disk, then follow the node's \"store block damaged\" log line: a \
              restart does not repair the store"
         }
+        ConditionAction::LowerWorkerCount => {
+            "lower dataWorkerCount to at most the count the node computed at start, then \
+             restart the node"
+        }
+        ConditionAction::AddHostMemory => {
+            "add memory, or set a lower dataWorkerCount and restart the node: each worker's \
+             seat holds memory"
+        }
+        ConditionAction::FreeOtherMemory => {
+            "find the other programs that use the host's memory and stop or limit them, or add \
+             memory: this node uses the smaller part"
+        }
+        ConditionAction::CheckHostMemory => {
+            "find which programs use the host's memory, this node's worker processes included"
+        }
         ConditionAction::RunNodeDoctor => {
             "run qclient node doctor: it gives the verdict per address family and what to change"
         }
@@ -2388,6 +2507,7 @@ pub fn kind_label(kind: i32) -> &'static str {
         ConditionKind::StoreIoSlow => "store_io_slow",
         ConditionKind::MasterStoreWriteFailed => "master_store_write_failed",
         ConditionKind::MasterStoreBlockDamaged => "master_store_block_damaged",
+        ConditionKind::HostMemoryLow => "host_memory_low",
         ConditionKind::PeersCannotDial => "peers_cannot_dial",
         ConditionKind::Ipv6NotPublished => "ipv6_not_published",
         ConditionKind::Unspecified => "unknown",
@@ -5149,6 +5269,172 @@ pub(crate) mod tests {
         assert!(current(&reg, ConditionKind::MasterStoreBlockDamaged).is_none());
     }
 
+    const GIB: u64 = 1 << 30;
+
+    /// A 16 GiB host with 1 GiB available, `node` GiB of the used 15 this
+    /// node's, running 9 workers.
+    fn host_memory(node: Option<u64>, computed: Option<u32>) -> HostMemoryHealth {
+        HostMemoryHealth {
+            available_bytes: GIB,
+            total_bytes: 16 * GIB,
+            node_bytes: node.map(|gib| gib * GIB),
+            workers: 9,
+            workers_computed: computed,
+            ..Default::default()
+        }
+    }
+
+    /// The condition of a host whose memory has been low for `low_ms`.
+    fn low_memory(memory: HostMemoryHealth, low_ms: Option<u64>) -> Option<HealthCondition> {
+        let mut reg = HealthRegistry::default();
+        reg.observe_host_memory(memory, low_ms, T0);
+        reg.evaluate(T0, &no_cadence);
+        current(&reg, ConditionKind::HostMemoryLow)
+    }
+
+    /// Memory low for 59 s, or 60, is no condition yet; at 61 s it is one,
+    /// a warning of this node carrying what it was judged on.
+    #[test]
+    fn host_memory_is_a_condition_once_low_for_over_a_minute() {
+        let memory = host_memory(Some(9), Some(6));
+        for low_ms in [None, Some(0), Some(59_000), Some(60_000)] {
+            assert!(
+                low_memory(memory, low_ms).is_none(),
+                "HOST-MEM raised_within_a_minute: {low_ms:?}"
+            );
+        }
+        let c = low_memory(memory, Some(61_000)).expect("HOST-MEM not_raised_at_61s");
+        assert_eq!(c.severity, ConditionSeverity::Warning as i32);
+        assert_eq!(c.scope, ConditionScope::ThisNode as i32);
+        assert_eq!((c.affected, c.tracked, c.threshold), (1, 1, 60));
+        let served = c.host_memory.expect("its figures");
+        assert_eq!(
+            served,
+            HostMemoryHealth {
+                low_secs: 61,
+                ..memory
+            }
+        );
+        assert_eq!(
+            host_memory_figures(&served),
+            "1024 of 16384 MB available, low for 61s, this node uses 9216 MB, 9 workers (6 \
+             computed at start)"
+        );
+    }
+
+    /// The notice names whose memory it is by the sample: workers are at
+    /// issue only when this node uses most of what is used.
+    #[test]
+    fn a_low_memory_notice_names_whose_memory_it_is() {
+        let judged = |memory| {
+            let c = low_memory(memory, Some(90_000)).expect("low");
+            (notice_text(&c), c.action)
+        };
+        let add = (
+            "Host memory low >60s, used mostly by this node: add memory or set fewer workers."
+                .to_string(),
+            ConditionAction::AddHostMemory as i32,
+        );
+        let other = (
+            "Host memory low >60s, used mostly by other programs: free theirs or add memory."
+                .to_string(),
+            ConditionAction::FreeOtherMemory as i32,
+        );
+        assert_eq!(
+            judged(host_memory(Some(9), Some(6))),
+            (
+                "Host memory low >60s, used mostly by this node: set dataWorkerCount to at most \
+                 6 (now 9)."
+                    .to_string(),
+                ConditionAction::LowerWorkerCount as i32
+            ),
+            "HOST-MEM lower_count_text"
+        );
+        for computed in [Some(9), Some(12), None] {
+            assert_eq!(
+                judged(host_memory(Some(9), computed)),
+                add,
+                "HOST-MEM add_memory_text: {computed:?}"
+            );
+        }
+        // One worker is the fewest: only memory helps.
+        let one = HostMemoryHealth {
+            workers: 1,
+            ..host_memory(Some(9), Some(1))
+        };
+        assert_eq!(
+            judged(one).0,
+            "Host memory low >60s, used mostly by this node: add memory."
+        );
+        // Most is over half of the used 15 GiB, not of the total 16.
+        for (node, computed) in [(7, Some(6)), (1, Some(6)), (1, None)] {
+            assert_eq!(
+                judged(host_memory(Some(node), computed)),
+                other,
+                "HOST-MEM other_programs_text: {node} GiB"
+            );
+        }
+        let mut most = host_memory(Some(0), None);
+        most.node_bytes = Some(15 * GIB / 2 + 1);
+        assert_eq!(judged(most), add, "HOST-MEM most_of_the_used_memory");
+        assert_eq!(
+            judged(host_memory(None, Some(6))),
+            (
+                "Host memory low >60s: check which programs use it.".to_string(),
+                ConditionAction::CheckHostMemory as i32
+            ),
+            "HOST-MEM unread_holder_claimed"
+        );
+    }
+
+    /// The condition goes with the first sample that is not low, and its end
+    /// is logged after the clear hold.
+    #[test]
+    fn a_low_memory_condition_clears_on_recovery() {
+        let mut reg = HealthRegistry::default();
+        let step = |reg: &mut HealthRegistry, secs: u64, low_ms: Option<u64>| {
+            let now = T0 + secs * 1000;
+            reg.observe_host_memory(host_memory(Some(9), Some(6)), low_ms, now);
+            reg.evaluate(now, &no_cadence)
+        };
+        assert!(matches!(
+            step(&mut reg, 0, Some(90_000)).as_slice(),
+            [Transition::Started { .. }]
+        ));
+        assert!(step(&mut reg, 30, None).is_empty());
+        assert!(
+            current(&reg, ConditionKind::HostMemoryLow).is_none(),
+            "HOST-MEM kept_after_recovery"
+        );
+        assert!(matches!(
+            step(&mut reg, 90, None).as_slice(),
+            [Transition::Ended {
+                unobserved: false,
+                ..
+            }]
+        ));
+    }
+
+    /// A host whose memory is not sampled has no condition and reads as not
+    /// judged; one whose samples stop loses the condition it had.
+    #[test]
+    fn unsampled_host_memory_establishes_nothing() {
+        let mut reg = HealthRegistry::default();
+        reg.evaluate(T0, &no_cadence);
+        assert!(current(&reg, ConditionKind::HostMemoryLow).is_none());
+        assert_eq!(source_of(&reg, ConditionKind::HostMemoryLow), (0, 0));
+        reg.observe_host_memory(host_memory(Some(9), Some(6)), Some(90_000), T0);
+        reg.evaluate(T0, &no_cadence);
+        assert!(current(&reg, ConditionKind::HostMemoryLow).is_some());
+        assert_eq!(source_of(&reg, ConditionKind::HostMemoryLow), (T0, 1));
+        reg.evaluate(T0 + OBSERVATION_GAP_MS + 1, &no_cadence);
+        assert!(
+            current(&reg, ConditionKind::HostMemoryLow).is_none(),
+            "HOST-MEM stale_sample_kept"
+        );
+        assert_eq!(source_of(&reg, ConditionKind::HostMemoryLow), (0, 0));
+    }
+
     fn reachability_report(
         listen: &[&str],
         announced: &[&str],
@@ -5276,10 +5562,10 @@ pub(crate) mod tests {
     }
 
     /// Every kind has its own text, label, action and scope, and an unknown
-    /// value still reads as something to look up; only reward and
-    /// reachability evidence stays on this node.
+    /// value still reads as something to look up; only reward,
+    /// reachability and host memory evidence stays on this node.
     #[test]
-    fn every_kind_has_text_and_only_reward_and_reachability_stay_local() {
+    fn every_kind_has_text_and_only_reward_reachability_and_memory_stay_local() {
         let mut labels = std::collections::HashSet::new();
         for kind in KINDS {
             let c = HealthCondition {
@@ -5298,6 +5584,7 @@ pub(crate) mod tests {
                     ConditionKind::RewardDrop
                         | ConditionKind::PeersCannotDial
                         | ConditionKind::Ipv6NotPublished
+                        | ConditionKind::HostMemoryLow
                 ),
                 "{kind:?}"
             );
@@ -5319,8 +5606,8 @@ pub(crate) mod tests {
                 .collect(),
         };
         let peer = for_peer(health);
-        assert_eq!(peer.conditions.len(), KINDS.len() - 3);
-        assert_eq!(peer.sources.len(), KINDS.len() - 3);
+        assert_eq!(peer.conditions.len(), KINDS.len() - 4);
+        assert_eq!(peer.sources.len(), KINDS.len() - 4);
         assert!(peer.conditions.iter().all(|c| !local_only(c.kind)));
         assert!(peer.sources.iter().all(|s| !local_only(s.kind)));
     }

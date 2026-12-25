@@ -4569,6 +4569,7 @@ fn help_items() -> Vec<HelpItem> {
         kv("IPv6 notice", "`IPv6: this node binds an address but publishes none`: peers do not learn the address, so IPv6 carries no dials to this node. Served to this node only, at the info level; `qclient node doctor` names the address"),
         kv("Master store notice", "`Master store stopped writing`: a failed write, or free space below the floor. This node cannot follow GLOBAL until the store is reopened: free disk space or fix the failed write, then restart the node"),
         kv("Damaged store notice", "`Master store: background cleanup met a damaged block`: a block of the master store's files no longer matches its checksum, often from faulty RAM or disk. The store still writes, and the cleanup goes on with what it can read, but no retry or restart repairs the block. Check the RAM and the disk, then follow the node's `store block damaged` log line. Until the notice ends the cleanups do not compact, so the space of what they delete stays taken. Cleanups that run again log the line hourly and end the notice once a full pass meets no damaged block; the staged frame cleanup runs once per start, so it logs the line once and its notice lasts until a restart. A worker's own store reports this in that worker's log only"),
+        kv("Host memory notice", "`Host memory low >60s`: under 10% of the host's memory has been available for over a minute, so the host may swap or kill processes; it clears once 10% is. The notice says who uses more than half of the used memory. `this node`: lower dataWorkerCount to at most the count it names, which the node computed at start from its CPUs, memory and disk, and restart the node; without a count, add memory or set fewer workers. `other programs`: fewer workers would not help; stop or limit those programs, or add memory. `check which programs use it`: the node could not tell, as when its workers run in processes of their own. Served to this node only; `qclient node diagnostics health --self` gives the figures. A node on macOS does not judge this"),
         kv("Store notice", "`Store reads slow (<cause>)`: the node reads one entry of its master store a second (the canary) and, on Linux, times its disk's reads and writes. Shown once a minute has 2 canary reads of 50ms or more (or one of 1s), a read stays unfinished 1s, or the disk takes 20ms a read or 100ms a write (of 20+), two minutes in a row; it clears after three minutes under all of them, and meanwhile reads `recovering: N of 3 clear minutes`, its label from the last slow minute. Work that reads the store falls behind and allocations may lapse. The label names the cause the figures support. `this node's disk`: a disk await is over its threshold; check that TRIM runs (fstrim.timer or the discard mount option), the disk's health (SMART) and other I/O load on it. `disk normal, this node's load`: the disk's awaits (of 20+ reads) are under them; check CPU, memory pressure, store compaction and other work on this node. `disk not ruled out`: no disk figures or under 20 reads; check both. `qclient node diagnostics health --self` and the node's `store i/o` log lines give the figures. `Store fsync slow (this node's disk)`: once a minute the node writes 4 KiB beside its master store and syncs it to the disk; shown while the latest took its bound or longer (the notice gives both), gone once one is under it. This node's votes wait on such syncs, so a disk this slow signs fewer certificates and earns less. `Store reads and fsync slow`: the reads are slow too. Check the drive with `iostat -x` and what else writes to it, storage label writes included; a DRAM-less drive under load is a common cause: move the store to a drive with a DRAM cache, or run fewer seats. The node's `store latency` log lines give each sync's time"),
         kv("Command legends", "Compact mode shows applicable UI/worker commands only; expanded mode also shows disabled commands. Usable commands share one highlight; labels show colors on/off and relative/absolute thresholds. `filter*` means a column filter is active"),
         kv("Scroll hints", "Bottom border counts hidden rows `↑`/`↓` and columns `←`/`→`"),
@@ -5276,6 +5277,91 @@ mod tests {
             help_text().contains("Store fsync slow (this node's disk)"),
             "FSYNC-HEALTH fsync_help_missing"
         );
+    }
+
+    /// Low host memory shows as one notice naming whose memory it is: one
+    /// row at 120 columns, whole over two at 80; the help explains it.
+    #[test]
+    fn low_host_memory_shows_as_one_notice_at_80_and_120_columns() {
+        use quil_types::proto::diagnostics::{HealthCondition, HealthConditions, HostMemoryHealth};
+        use std::time::{Instant, SystemTime, UNIX_EPOCH};
+        const GIB: u64 = 1 << 30;
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let mut m = Model::new();
+        m.compact_actions = false;
+        m.data_loaded = true;
+        m.allocations = joining_table();
+        m.last_fetch_success = Some(Instant::now());
+        m.notice_minimum = NoticeSeverity::Warning;
+        for (node, computed, advice) in [
+            (
+                9,
+                Some(6),
+                "used mostly by this node: set dataWorkerCount to at most 6 (now 9).",
+            ),
+            (
+                9,
+                Some(9),
+                "used mostly by this node: add memory or set fewer workers.",
+            ),
+            (
+                2,
+                Some(6),
+                "used mostly by other programs: free theirs or add memory.",
+            ),
+        ] {
+            m.health = HealthAnswer::Reported(HealthConditions {
+                conditions: vec![HealthCondition {
+                    kind: ConditionKind::HostMemoryLow as i32,
+                    severity: ConditionSeverity::Warning as i32,
+                    since_unix_ms: since,
+                    affected: 1,
+                    tracked: 1,
+                    threshold: 60,
+                    host_memory: Some(HostMemoryHealth {
+                        available_bytes: GIB,
+                        total_bytes: 16 * GIB,
+                        low_secs: 90,
+                        node_bytes: Some(node * GIB),
+                        workers: 9,
+                        workers_computed: computed,
+                    }),
+                    ..Default::default()
+                }],
+                sources: Vec::new(),
+            });
+            m.health_received = Some(Instant::now());
+            update_message_lifetime(&mut m);
+            let notice = format!("Host memory low >60s, {advice}");
+            for (width, rows) in [(80, 2), (120, 1)] {
+                let text = render_text(&mut m, width, 40);
+                println!("{text}");
+                assert_eq!(
+                    text.matches("Host memory low").count(),
+                    1,
+                    "HOST-MEM notice_not_shown_once: {text}"
+                );
+                let from = text
+                    .lines()
+                    .position(|l| l.contains("Host memory low"))
+                    .unwrap();
+                let shown: Vec<&str> = text
+                    .lines()
+                    .skip(from)
+                    .take(rows)
+                    .flat_map(|l| l.split(['│', ' ']))
+                    .filter(|word| !word.is_empty())
+                    .collect();
+                assert!(
+                    shown.join(" ").contains(&notice),
+                    "HOST-MEM notice_cut at {width}: {text}"
+                );
+            }
+        }
+        assert!(help_text().contains("Host memory low >60s"));
     }
 
     /// A slow store whose latest minutes are clear shows one notice row
@@ -8625,6 +8711,7 @@ mod tests {
             "IPv6 notice",
             "Master store notice",
             "Damaged store notice",
+            "Host memory notice",
             "Store notice",
             "Command legends",
             "Scroll hints",
