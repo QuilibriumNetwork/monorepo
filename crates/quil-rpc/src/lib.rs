@@ -6,6 +6,7 @@ pub mod diagnostics_logs;
 pub mod diagnostics_service;
 pub mod dispatch_service;
 pub mod forest_read_cache;
+pub mod forest_readers;
 pub mod forest_sync_reader;
 pub mod frame_sync;
 pub mod global_service;

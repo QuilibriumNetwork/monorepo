@@ -1,6 +1,7 @@
 //! Every ten minutes, the bytes this node's gRPC listeners served and its
 //! own calls moved, by method, beside what its network interface carried,
-//! and the wallet coin scans peers paged here.
+//! the wallet coin scans peers paged here, and what the busiest reader of its
+//! forest asked for.
 //!
 //! A line names methods the services define, and counts callers: it never
 //! names a peer, an address, a shard or a path a caller sent.
@@ -8,6 +9,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use quil_rpc::forest_readers::{BusiestReader, ForestReaders};
 use quil_rpc::rpc_traffic::{self, MethodTraffic};
 use quil_rpc::scan_pacer::{ScanPacer, ScanReport};
 use tracing::{info, warn};
@@ -181,6 +183,29 @@ impl Report {
     }
 }
 
+fn log_forest_reader(interval: Duration, busiest: &BusiestReader) {
+    info!(
+        interval_s = interval.as_secs(),
+        callers = busiest.readers,
+        more_callers = busiest.more_readers.then_some(true),
+        percent_of_bytes = busiest.percent_of_bytes,
+        same_as_last_interval = busiest.same_as_before,
+        blob_keys = busiest.blob_keys,
+        blob_bytes = busiest.blob_bytes,
+        blob_keys_asked_again = busiest.repeated_blob_keys,
+        node_keys = busiest.node_keys,
+        leaves_listed = busiest.leaves,
+        listings_from_start = busiest.listings_from_start,
+        shards = busiest.shards,
+        global_percent = busiest.global_percent,
+        tree_versions = busiest.versions,
+        "busiest reader of this node's shard trees, of the callers of GetForestLeaves, \
+         GetForestNodes and GetVertexBlobs; blob_keys_asked_again estimates the keys it had \
+         asked for in this interval or the last, at the same version, and is absent when \
+         they were not followed; shards and tree_versions are counted up to about 256"
+    );
+}
+
 /// The default-route interface's byte counters since it came up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Interface {
@@ -318,6 +343,9 @@ pub async fn run(scans: Option<Arc<ScanPacer>>) -> anyhow::Result<()> {
                 "wallet coin scan snapshots released for newer scans; a wallet still paging one \
                  must restart its scan"
             );
+        }
+        if let Some(busiest) = ForestReaders::process().take() {
+            log_forest_reader(since.elapsed(), &busiest);
         }
         since = Instant::now();
         before = now;

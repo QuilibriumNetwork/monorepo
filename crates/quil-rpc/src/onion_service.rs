@@ -33,6 +33,7 @@ use quil_types::proto::global::{
 
 use crate::archive_client::QuilPqNoiseConnector;
 use crate::request_budget;
+use crate::rpc_traffic::Counted;
 
 /// Capability id a peer must advertise in its `PeerInfo.capabilities` to accept
 /// onion routing. Mirrors Go `onion.ProtocolRouting` (`constants.go`).
@@ -291,7 +292,7 @@ impl Transport for OnionTransport {
             .connect_with_connector(QuilPqNoiseConnector::new(seed).with_expected_peer(expected))
             .await
         {
-            Ok(ch) => ch,
+            Ok(ch) => Counted::new(ch, crate::rpc_traffic::own_calls().clone()),
             Err(e) => {
                 tracing::debug!(error = %e, "onion dial failed");
                 return false;
@@ -613,6 +614,36 @@ mod tests {
                 panic!("the routing peer was refused at its own address");
             }
         }
+    }
+
+    /// What an onion link carries counts among this node's own calls.
+    #[tokio::test]
+    async fn an_onion_link_counts_as_an_own_call() {
+        let hop_key = quil_p2p::generate_falcon_signing_key();
+        let hop = peer_of(&hop_key).to_bytes();
+        let addr = onion_server_as(hop_key).await;
+        let dialer_key = quil_p2p::generate_falcon_signing_key();
+        let dialer = OnionTransport::new_with_dialer(
+            peer_of(&dialer_key).to_bytes(),
+            routing_lookup_allowing(vec![addr]),
+            dialer_key,
+        )
+        .with_private_addresses(true);
+        assert!(dialer.ensure_connected(&hop).await, "the link opens");
+        dialer.send(&hop, 7, vec![5; 3000]).unwrap();
+        let (mut calls, mut sent) = (0, 0);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while sent < 3000 && tokio::time::Instant::now() < deadline {
+            for method in crate::rpc_traffic::own_calls().take() {
+                if method.method == "OnionService/Connect" {
+                    calls += method.calls;
+                    sent += method.request_bytes;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(calls, 1, "the onion link counts as one own call");
+        assert!(sent >= 3000, "its cell counts as sent, got {sent} bytes");
     }
 
     /// An onion link is opened only to a public address: a routing peer

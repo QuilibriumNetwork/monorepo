@@ -9542,3 +9542,101 @@ fn keeps_deferred_ids_again_after_the_heartbeat() {
         "after the heartbeat two more are kept, not dropped"
     );
 }
+
+/// QUILIBRIUM: a followed message's copies are reported by how they were queued and by the
+/// timeout that dropped them; those of a message not followed are not.
+#[tokio::test]
+async fn copies_of_a_followed_message_are_reported() {
+    #[derive(Default)]
+    struct Seen {
+        copies: std::sync::Mutex<Vec<(Option<u64>, CopyEvent)>>,
+    }
+    impl TrafficObserver for Seen {
+        fn observe(&self, _: TrafficKind, _: &TopicHash, _: &[u8], _: usize) {}
+        fn follows(&self, message: &RawMessage) -> bool {
+            message.data.len() > 100
+        }
+        fn copy(&self, message: MessageOrigin, event: CopyEvent) {
+            self.copies
+                .lock()
+                .unwrap()
+                .push((message.sequence_number, event));
+        }
+    }
+
+    let seen = Arc::new(Seen::default());
+    let mut gs: Behaviour = Behaviour::new(
+        MessageAuthenticity::Signed(Keypair::generate_ed25519()),
+        Config::default(),
+    )
+    .unwrap()
+    .with_traffic_observer(seen.clone());
+    let topic = Topic::new("followed").hash();
+    let mut peers = Vec::new();
+    let mut queues = Vec::new();
+    for _ in 0..2 {
+        let peer = PeerId::random();
+        let sender = Sender::new(gs.config.connection_handler_queue_len());
+        queues.push(sender.new_receiver());
+        gs.connected_peers.insert(
+            peer,
+            PeerDetails {
+                kind: PeerKind::Gossipsubv1_1,
+                connections: vec![ConnectionId::new_unchecked(0)],
+                outbound: false,
+                topics: std::iter::once(topic.clone()).collect(),
+                sender,
+                dont_send: LinkedHashMap::new(),
+            },
+        );
+        peers.push(peer);
+    }
+
+    let take = || std::mem::take(&mut *seen.copies.lock().unwrap());
+    let small = gs.publish(topic.clone(), vec![1; 10]).unwrap();
+    gs.handle_iwant(&peers[0], vec![small]);
+    assert_eq!(take(), [], "a message not followed");
+
+    let large = gs.publish(topic.clone(), vec![2; 1000]).unwrap();
+    gs.handle_iwant(&peers[0], vec![large.clone()]);
+    let number = gs.mcache.get(&large).unwrap().sequence_number;
+    assert!(number.is_some());
+    assert_eq!(
+        take(),
+        [
+            (number, CopyEvent::Published),
+            (number, CopyEvent::Published),
+            (number, CopyEvent::Answered),
+        ]
+    );
+
+    let message = gs.mcache.get(&large).unwrap().clone();
+    let timeout = || Delay::new(Duration::ZERO);
+    for (rpc, event) in [
+        (
+            RpcOut::Publish {
+                message: message.clone(),
+                timeout: timeout(),
+            },
+            CopyEvent::PublishTimedOut,
+        ),
+        (
+            RpcOut::Forward {
+                message,
+                timeout: timeout(),
+            },
+            CopyEvent::ForwardTimedOut,
+        ),
+    ] {
+        gs.on_connection_handler_event(
+            peers[1],
+            ConnectionId::new_unchecked(0),
+            HandlerEvent::MessageDropped(rpc),
+        );
+        assert_eq!(
+            take(),
+            [(number, event)],
+            "a dropped copy counts under its own timeout"
+        );
+    }
+}

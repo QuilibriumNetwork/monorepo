@@ -20,6 +20,7 @@
 
 use std::{
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -40,6 +41,7 @@ use crate::{
     rpc::Receiver,
     rpc_proto::proto,
     stream_buffers::QUIET,
+    traffic::{CopyEvent, MessageOrigin, TrafficObserver},
     types::{PeerKind, RawMessage, Rpc, RpcOut},
     ValidationError,
 };
@@ -136,6 +138,12 @@ pub struct EnabledHandler<S = Stream> {
     /// Keeps track of whether this connection is for a peer in the mesh. This is used to make
     /// decisions about the keep alive state for this connection.
     in_mesh: bool,
+
+    /// QUILIBRIUM: told when a published copy it follows has been written.
+    traffic: Option<Arc<dyn TrafficObserver>>,
+
+    /// The followed copy the outbound substream is sending.
+    writing: Option<MessageOrigin>,
 }
 
 pub enum DisabledHandler {
@@ -175,7 +183,11 @@ enum OutboundSubstreamState<S> {
 
 impl Handler {
     /// Builds a new [`Handler`].
-    pub fn new(protocol_config: ProtocolConfig, message_queue: Receiver) -> Self {
+    pub fn new(
+        protocol_config: ProtocolConfig,
+        message_queue: Receiver,
+        traffic: Option<Arc<dyn TrafficObserver>>,
+    ) -> Self {
         Handler::Enabled(EnabledHandler {
             listen_protocol: protocol_config,
             inbound_substream: None,
@@ -188,6 +200,8 @@ impl Handler {
             peer_kind_sent: false,
             last_io_activity: Instant::now(),
             in_mesh: false,
+            traffic,
+            writing: None,
         })
     }
 }
@@ -291,6 +305,14 @@ where
                             }
                             _ => {} // All other messages are not time-bound.
                         }
+                        self.writing = match (&message, &self.traffic) {
+                            (RpcOut::Publish { message, .. }, Some(traffic))
+                                if traffic.follows(message) =>
+                            {
+                                Some(message.into())
+                            }
+                            _ => None,
+                        };
                         self.outbound_substream = Some(OutboundSubstreamState::PendingSend(
                             substream,
                             message.into_protobuf(),
@@ -339,6 +361,11 @@ where
                     match flushed {
                         Poll::Ready(Ok(())) => {
                             self.last_io_activity = Instant::now();
+                            if let (Some(message), Some(traffic)) =
+                                (self.writing.take(), &self.traffic)
+                            {
+                                traffic.copy(message, CopyEvent::Written);
+                            }
                             self.outbound_substream =
                                 Some(OutboundSubstreamState::WaitingOutput(substream))
                         }
@@ -623,6 +650,8 @@ mod tests {
             peer_kind_sent: false,
             last_io_activity: Instant::now(),
             in_mesh: false,
+            traffic: None,
+            writing: None,
         };
         (handler, sender)
     }

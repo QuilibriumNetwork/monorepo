@@ -229,6 +229,9 @@ impl Traffic {
                     total.add(moved);
                     running
                 });
+                // A burst of callers leaves no table of its size behind.
+                let kept = callers.each.len();
+                callers.each.shrink_to(2 * kept);
                 let rest = callers.rest.take();
                 total.more_callers = rest != [0; 3];
                 total.add(rest);
@@ -250,7 +253,8 @@ pub fn node_service() -> &'static Arc<Traffic> {
     TRAFFIC.get_or_init(Arc::default)
 }
 
-/// The calls this process makes through [`ArchiveClient`](crate::ArchiveClient).
+/// The calls this process makes through [`ArchiveClient`](crate::ArchiveClient)
+/// and over its onion links.
 pub fn own_calls() -> &'static Arc<Traffic> {
     static TRAFFIC: OnceLock<Arc<Traffic>> = OnceLock::new();
     TRAFFIC.get_or_init(Arc::default)
