@@ -1,6 +1,6 @@
 //! A leader's trial of its proposal stops a message that costs too much.
 use super::*;
-use crate::frame_materializer::selected_parent::{TRIAL_MESSAGE_SHARE, TRIAL_SHARE};
+use crate::frame_materializer::selected_parent::{trial_fault, TRIAL_MESSAGE_SHARE, TRIAL_SHARE};
 use std::sync::atomic::AtomicU64;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -129,6 +129,48 @@ fn a_message_past_the_leaders_time_is_stopped_and_set_aside() {
         rig.collector.collect_for_rank(1),
         raw,
         "it stays pending here and for other leaders"
+    );
+}
+
+/// A trial that fails for something this node lacks, not a cap, measures
+/// nothing: the proposal goes out as collected, and one warning says so
+/// however many proposals follow.
+#[test]
+fn a_trial_that_fails_for_no_cap_is_warned_of_once_and_proposed_as_proved() {
+    let (rig, raw) = rig_with_paid_bundles(&[&[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    trial_fault::set(Some("planted trial fault"));
+    let mut proposals = Vec::new();
+    let lines = logged(|| {
+        for _ in 0..2 {
+            proposals.push(proposed_frame(&rig, &rig.executor, &parent));
+        }
+    });
+    trial_fault::set(None);
+    for proposal in &proposals {
+        assert_eq!(
+            carried(&proposal.requests),
+            raw,
+            "TRIAL-FAULT: a fault of this node kept messages out of its proposal"
+        );
+    }
+    let warned: Vec<_> = lines
+        .lines()
+        .filter(|line| line.contains("GLOBAL proposal write trial failed"))
+        .collect();
+    assert_eq!(
+        warned.len(),
+        1,
+        "TRIAL-FAULT-LINE: not one warning for two failed trials: {lines}"
+    );
+    assert!(
+        warned[0].contains("WARN") && warned[0].contains("error=planted trial fault"),
+        "TRIAL-FAULT-LINE: {}",
+        warned[0]
     );
 }
 
