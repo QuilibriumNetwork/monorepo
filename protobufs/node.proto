@@ -984,6 +984,9 @@ message DeliverShardConsensusRequest {
   uint64 channel = 2;
   bytes data = 3;
   bytes from = 4;
+  // How long the master had held the message when it sent this request, since
+  // it read it off its connection; absent when the master does not know.
+  optional uint64 waited_ms = 5;
 }
 
 message DeliverShardConsensusResponse {

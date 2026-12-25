@@ -80,6 +80,7 @@ pub enum ReadFailure {
     /// The node released the scan's snapshot `minutes` after the scan
     /// started, before it read every record: a read again stops the same
     /// way.
+    #[cfg(feature = "confidential-tokens")]
     Outlived { minutes: u64 },
     /// Any other failure, in its own words: a read again may pass.
     Failed(String),
@@ -90,6 +91,7 @@ impl ReadFailure {
     /// read failed so; it offers ‹E› only where a read again may pass.
     fn notice(&self, what: &str) -> String {
         match self {
+            #[cfg(feature = "confidential-tokens")]
             Self::Outlived { minutes } => format!(
                 "{what}: the network is too large for this node to scan within its \
                  {minutes}-min snapshot."
@@ -319,6 +321,13 @@ pub enum Dialog {
 }
 
 /// What a running action reports.
+#[cfg_attr(
+    not(feature = "native-proof"),
+    allow(
+        dead_code,
+        reason = "only native-proof runs report these; the panel handles them in every build"
+    )
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
     /// A line the CLI would print.
@@ -1190,6 +1199,7 @@ mod transfer_tests {
     /// A read the node's snapshot hour stopped stops the same way when read
     /// again: its notice names that in one row and offers no ‹E›, for the
     /// coins and for the pending transfers.
+    #[cfg(feature = "confidential-tokens")]
     #[test]
     fn a_read_its_snapshot_hour_stopped_offers_no_read_again() {
         let mut m = Model::new();

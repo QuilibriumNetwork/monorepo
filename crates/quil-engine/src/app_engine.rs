@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use quil_consensus::models::{Identity, State, Unique};
+use quil_execution::global_intrinsic::storage_seat;
 
 use quil_types::consensus::{AppFrameValidator, ProverRegistry};
 use quil_types::crypto::FrameProver;
@@ -257,10 +258,12 @@ pub enum AppEngineMessage {
     /// sender's committee Falcon public-key bytes (resolved by the master from
     /// the gossip sender); `data` = the CW message. Fed into the simplex engine
     /// via the `AppConsensusCwHandle` (channels 0/1/2 → `inbound[ch]`, 3 → block).
+    /// `received` = when this node read it off its connection, if known.
     CwIn {
         channel: u64,
         from: Vec<u8>,
         data: Vec<u8>,
+        received: Option<std::time::Instant>,
     },
     /// The master installed the CW subscription and observed a connected peer.
     /// Do not start simplex before this barrier: earlier messages failed with
@@ -1321,6 +1324,60 @@ fn cw_session_parent(
         })?;
     let output = header.output.clone();
     Ok((Some(header), output))
+}
+
+/// The GLOBAL frame, with its output, whose beacon chooses the openings of a
+/// proposal anchored at `anchor_gfn` (output `anchor_output`), from the
+/// proposer's GLOBAL `store`. From the named storage beacon epoch it is the
+/// one the parent, anchored at `parent_anchor`, fixes
+/// (`storage_seat::named_beacon`): voters refuse a frame whose root names
+/// another. `None` when it is before the anchor or this node lacks it: the
+/// frame then commits no root, which its voters accept and which costs its
+/// proposer that root alone.
+///
+/// Before the epoch, and after a parent without an anchor (0), it is this
+/// node's freshest GLOBAL frame, not the anchor: the root counts only if
+/// GLOBAL executes it within the response window of that frame
+/// (`storage_seat::RESPONSE_WINDOW_MS`). From the epoch on it is no later
+/// than GLOBAL chains without a record of the parent
+/// (`storage_seat::unrecorded_parent_beacons`); a head that moved on since
+/// the anchor was read would be.
+pub fn storage_beacon_frame(
+    store: &dyn ClockStore,
+    anchor_gfn: u64,
+    anchor_output: &[u8],
+    parent_anchor: u64,
+) -> Option<(u64, Vec<u8>)> {
+    let held = |number: u64| store.get_global_clock_frame_header(number).ok();
+    let freshest = || {
+        store
+            .get_latest_global_clock_frame()
+            .ok()
+            .and_then(|frame| frame.header)
+            .filter(|header| header.frame_number >= anchor_gfn)
+    };
+    let header = if !quil_types::consensus::named_storage_beacon_active(anchor_gfn) {
+        freshest()
+    } else if parent_anchor > 0 {
+        let named = storage_seat::named_beacon(parent_anchor);
+        return (named >= anchor_gfn)
+            .then(|| held(named))
+            .flatten()
+            .map(|header| (named, header.output));
+    } else {
+        let latest = *storage_seat::unrecorded_parent_beacons(anchor_gfn, 0).end();
+        freshest().and_then(|header| {
+            if header.frame_number > latest {
+                held(latest)
+            } else {
+                Some(header)
+            }
+        })
+    };
+    Some(header.map_or_else(
+        || (anchor_gfn, anchor_output.to_vec()),
+        |header| (header.frame_number, header.output),
+    ))
 }
 
 /// How a proposer attests its storage on an app frame anchored at GLOBAL
@@ -2993,25 +3050,33 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         if attestation == ProposerStorageAttestation::Hash {
             // Hash storage proofs (decided 2026-10-21): the frame commits one
             // root over the replica nodes a beacon chose, which this member's
-            // epoch proof proves later; no openings ride the frame. The beacon
-            // is this node's freshest GLOBAL frame's, not the anchor's: the
-            // root counts only if GLOBAL executes it within the response
-            // window of that frame (`storage_seat::RESPONSE_WINDOW_MS`).
-            let (beacon_frame, beacon_output) = self
-                .global_anchor_store
-                .get_latest_global_clock_frame()
-                .ok()
-                .and_then(|frame| frame.header)
-                .map(|header| (header.frame_number, header.output))
-                .filter(|(number, _)| *number >= anchor_gfn)
-                .unwrap_or((anchor_gfn, anchor_output.clone()));
-            let beacon = quil_crypto::porep::derive_storage_beacon(beacon_frame, &beacon_output);
-            if let Some(root) = self.storage_commitment(storage_epoch, frame_number, &beacon) {
-                header.storage_attestation_root =
-                    quil_execution::global_intrinsic::storage_seat::encode_commitment(
-                        &root,
-                        beacon_frame,
-                    );
+            // epoch proof proves later; no openings ride the frame. The parent
+            // of a session's first frame is the previous session's last one,
+            // which its voters hold too.
+            if let Some((beacon_frame, beacon_output)) = storage_beacon_frame(
+                self.global_anchor_store.as_ref(),
+                anchor_gfn,
+                &anchor_output,
+                parent_anchor_gfn,
+            ) {
+                let beacon =
+                    quil_crypto::porep::derive_storage_beacon(beacon_frame, &beacon_output);
+                if let Some(root) = self.storage_commitment(storage_epoch, frame_number, &beacon) {
+                    header.storage_attestation_root =
+                        storage_seat::encode_commitment(&root, beacon_frame);
+                }
+            } else {
+                info!(
+                    frame = frame_number,
+                    filter = %hex::encode(&self.filter),
+                    anchor = anchor_gfn,
+                    parent_anchor = parent_anchor_gfn,
+                    named_beacon = storage_seat::named_beacon(parent_anchor_gfn),
+                    "app-shard proof: the beacon the parent frame fixes is before this frame's \
+                     anchor (a pause between frames) or not held here — frame commits no \
+                     openings root and counts as one missed proposal; repeated without a pause, \
+                     check this node's GLOBAL sync"
+                );
             }
         } else if attestation == ProposerStorageAttestation::Paused {
             // Paused KZG epochs (`MAINNET_STORAGE_ATTESTATION_PAUSE`): build
@@ -9596,8 +9661,9 @@ impl AppConsensusEngine {
                                 self.handle_cw_sealed(&seal, cert, implied).await;
                             }
                         }
-                        Some(AppEngineMessage::CwIn { channel, from, data }) => {
-                            self.count_cw_inbound(channel, data.len());
+                        Some(AppEngineMessage::CwIn { channel, from, data, received }) => {
+                            let waited = received.map(|at| at.elapsed());
+                            self.count_cw_inbound(channel, data.len(), waited);
                             if quil_cw_consensus::falcon_base::FalconPublicKey::from_bytes(&from).is_none() {
                                 self.cw_unresolved += 1;
                             } else {
@@ -9638,7 +9704,7 @@ impl AppConsensusEngine {
                                                 AncestorSync::Hold { .. } => {}
                                             }
                                         }
-                                        (h.ingest_block)(data, &from);
+                                        (h.ingest_block)(data, &from, waited);
                                     } else {
                                         tracing::debug!(
                                             core_id = self.core_id,
@@ -10274,13 +10340,19 @@ impl AppConsensusEngine {
             "consensus messages for this worker were dropped: its engine's queue was full");
     }
 
-    /// Count one inbound consensus message of `bytes` on `channel`.
-    fn count_cw_inbound(&mut self, channel: u64, bytes: usize) {
+    /// Count one inbound consensus message of `bytes` on `channel`, which
+    /// waited inside this node for `waited`, if known.
+    fn count_cw_inbound(
+        &mut self,
+        channel: u64,
+        bytes: usize,
+        waited: Option<std::time::Duration>,
+    ) {
         if let Some(count) = self.cw_inbound.get_mut(channel as usize) {
             *count += 1;
         }
         if channel == crate::cw_app_seams::CW_APP_BLOCK_CHANNEL {
-            self.body_delivery.block_in(bytes);
+            self.body_delivery.block_in(bytes, waited);
         }
     }
 
@@ -10317,7 +10389,8 @@ impl AppConsensusEngine {
         }
         if let Some(signal) = signal {
             let window = self.body_delivery.refused_within(now);
-            crate::app_body_delivery::log_share(&self.filter, &signal, &window);
+            let late = self.body_delivery.late_within(now);
+            crate::app_body_delivery::log_share(&self.filter, &signal, &window, &late);
         }
     }
 
@@ -10450,7 +10523,8 @@ impl AppConsensusEngine {
     /// keeps.
     fn watch_view_stall(&mut self) {
         use crate::app_stall::{
-            indices, listed_labels, stall_votes, Look, StallCause, StallLog, ViewVotes, VoteCounts,
+            indices, listed_labels, no_proposal_action, scanned_views, stall_votes, Look,
+            StallCause, StallLog, ViewVotes, VoteCounts,
         };
         let now = std::time::Instant::now();
         self.global_sync_installs.poll(now);
@@ -10505,6 +10579,9 @@ impl AppConsensusEngine {
         let votes = stall_votes(members, since_view, seen.view, |view| {
             liveness.view_signers(view)
         });
+        let bodies_arrived = self
+            .body_delivery
+            .bodies_in(scanned_views(since_view, seen.view));
         let me = self.session_silent.me;
         let cause = StallCause::of(
             &votes,
@@ -10555,10 +10632,7 @@ impl AppConsensusEngine {
         let (scope, action, message) = match cause {
             StallCause::NoProposal => (
                 "network",
-                "its leaders did not propose, or their proposals did not reach this node; own_declined and \
-                 last_declined say why this node skipped its own turns ('leader not ready to build on the parent' \
-                 waits for the parent frame or for the GLOBAL head to advance); check that GLOBAL advances; ends when \
-                 a view finalizes (logged)",
+                no_proposal_action(bodies_arrived),
                 "app shard consensus stalled: no proposal drew a vote in its recent views",
             ),
             StallCause::NotFinalizing => (
@@ -10588,7 +10662,7 @@ impl AppConsensusEngine {
             notarized_members = %indices(&votes.notarized), nullified_members = %indices(&votes.nullified),
             silent_members = %indices(&votes.silent),
             member = %me.map_or_else(|| "none".to_string(), |me| me.to_string()), holding_back = %holding_back,
-            views = votes.views, proposed_views = votes.proposed_views, own_accepted = own.accepted,
+            views = votes.views, proposed_views = votes.proposed_views, bodies_arrived, own_accepted = own.accepted,
             own_refused = %by_reason(&own.refused), own_proposed = own.proposed,
             own_declined = %by_reason(&own.declined), last_refused = %in_stall(&decided.last_refused),
             last_declined = %in_stall(&decided.last_declined), cause = cause.label(), scope, action,
@@ -16139,7 +16213,8 @@ pub(crate) fn build_requests_root_check(
                 // under rules the chain already left (an update or deploy
                 // replayed from before the config replay frame, say). A
                 // parent this member does not hold is no floor; nor is
-                // one its store fails to read, which warns.
+                // one its store fails to read, which warns. The storage
+                // root's beacon is checked against the same parent.
                 let floor_key = ("anchor-floor-parent", filter_for_fees.clone(), 0, 0);
                 match clock_for_verify.get_shard_clock_frame_header(&filter_for_fees, n - 1) {
                     Ok(parent) => {
@@ -16147,12 +16222,29 @@ pub(crate) fn build_requests_root_check(
                             info!(
                                 frame = n, filter = %hex::encode(&filter_for_fees), attempts,
                                 duration_secs = duration.as_secs(),
-                                "cw app verify: parent frame header readable again; anchor floor checked",
+                                "cw app verify: parent frame header readable again; anchor floor and storage beacon checked",
                             );
                         }
                         if under_anchor_floor(header.global_frame_number, n - 1, parent.global_frame_number) {
                             return Err(("not anchored above the parent frame's anchor", format!(
                                 "frame {n}, anchor {}, parent anchor {}",
+                                header.global_frame_number, parent.global_frame_number,
+                            )));
+                        }
+                        // The storage root answers for the beacon the parent
+                        // fixes, whichever its leader picks. GLOBAL checks it
+                        // too, but where it skipped the parent only these
+                        // voters know its anchor.
+                        if storage_seat::names_other_beacon(
+                            &header.storage_attestation_root,
+                            header.global_frame_number,
+                            parent.global_frame_number,
+                        ) {
+                            return Err(("storage root names another beacon than the parent fixes", format!(
+                                "frame {n}, beacon {:?}, named {}, anchor {}, parent anchor {}",
+                                storage_seat::decode_commitment(&header.storage_attestation_root)
+                                    .map(|(_, beacon)| beacon),
+                                storage_seat::named_beacon(parent.global_frame_number),
                                 header.global_frame_number, parent.global_frame_number,
                             )));
                         }
@@ -16164,7 +16256,7 @@ pub(crate) fn build_requests_root_check(
                                 frame = n, filter = %hex::encode(&filter_for_fees), attempts,
                                 ongoing_secs = duration.as_secs(), %error,
                                 "cw app verify: parent frame header unreadable, proposal passes \
-                                 without the anchor floor; check this node's store",
+                                 without the anchor floor and storage beacon checks; check this node's store",
                             );
                         }
                     }
@@ -19573,6 +19665,7 @@ mod start_pace_tests {
             channel: 3,
             from: Vec::new(),
             data: vec![1],
+            received: None,
         };
         for _ in 0..16 {
             handle.send(cw());
@@ -30445,8 +30538,12 @@ mod tests {
         let _guard = logs.install();
         let start = std::time::Instant::now();
         engine.log_body_delivery(start);
-        engine.count_cw_inbound(crate::cw_app_seams::CW_APP_BLOCK_CHANNEL, 700);
-        engine.count_cw_inbound(0, 500);
+        engine.count_cw_inbound(
+            crate::cw_app_seams::CW_APP_BLOCK_CHANNEL,
+            700,
+            Some(Duration::from_millis(40)),
+        );
+        engine.count_cw_inbound(0, 500, Some(Duration::from_secs(50)));
         refuse(1, BLOCK_NOT_DELIVERED);
         refuse(2, BLOCK_NOT_DELIVERED);
         engine.log_body_delivery(start + Duration::from_secs(299));
@@ -30465,6 +30562,7 @@ mod tests {
         );
         assert!(lines[0].contains("mesh_peers=unknown"), "{}", lines[0]);
         assert!(lines[0].contains("block_bytes_in=700"), "{}", lines[0]);
+        assert!(lines[0].contains("body_wait_max_ms=40"), "{}", lines[0]);
         assert!(
             lines[1].contains("refused_block_not_delivered=1"),
             "{}",
@@ -36992,6 +37090,7 @@ mod gossip_frame_tests {
             channel: 0,
             from: vec![5; 897],
             data: b"vote".to_vec(),
+            received: None,
         });
         let frames = engine.frame_rx.as_mut().unwrap();
         let mut queued = 0;

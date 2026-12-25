@@ -463,25 +463,36 @@ fn executor(rig: &Rig) -> GlobalParentExecutor {
     )
 }
 
-/// A proposal over the unfinalized `ancestor`, as far as its execution. A
-/// queued proof reads the source's engines for a moment: a proposal that
-/// finds them taken is asked again, as consensus asks it.
+/// A proposal over the unfinalized `ancestor`, as far as its execution, and
+/// the ancestors it took from an earlier one.
 fn attempt(
     rig: &Rig,
     executor: &GlobalParentExecutor,
     ancestor: &GlobalFrame,
-) -> quil_types::error::Result<()> {
+) -> quil_types::error::Result<usize> {
+    prepared(rig, executor, ancestor, true)
+}
+
+/// An [`attempt`] at a proposal or a vote. A queued proof reads the source's
+/// engines for a moment: one that finds them taken is asked again, as
+/// consensus asks it.
+fn prepared(
+    rig: &Rig,
+    executor: &GlobalParentExecutor,
+    ancestor: &GlobalFrame,
+    for_proposal: bool,
+) -> quil_types::error::Result<usize> {
     let number = ancestor.header.as_ref().unwrap().frame_number;
     let context = rig.context(ancestor);
     let begun = Instant::now();
     loop {
-        match executor.prepare(context, number, &rig.blocks, &rig.verifier, true) {
+        match executor.prepare(context, number, &rig.blocks, &rig.verifier, for_proposal) {
             Err(error)
                 if quil_execution::source_busy(&error) && begun.elapsed() < PROGRESS_LIMIT =>
             {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            ended => break ended.map(|_| ()),
+            ended => break ended.map(|lease| lease.kept_ancestors()),
         }
     }
 }
@@ -521,6 +532,72 @@ fn an_ancestor_mint_on_a_token_it_deploys_is_verified_by_the_queue() {
     let messages = pair.bundles(&rig).map(|bundle| canonical(&bundle));
     proposes_once_the_queue_ran(&rig, &messages);
     assert!(dir.path().join("started").exists(), "the worker judged it");
+}
+
+/// Two unfinalized ancestors, the second one carrying a proof the worker in
+/// `dir` verifies.
+fn proof_in_the_second_ancestor(dir: &Path) -> (Rig, GlobalFrame) {
+    std::fs::write(dir.join("release"), b"").unwrap();
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let rig = Rig::over(
+        signer.clone(),
+        token_fixture(signer.public_key(), held_worker(dir)),
+    );
+    let first = rig.deploy();
+    let expected = token_fixture_with(signer.public_key(), None);
+    expected.source.materialize(&first).unwrap();
+    let mut second = state_frame(&expected.source, 2, 42, id(&first));
+    second
+        .requests
+        .push(crate::consensus_wire::decode_message_bundle_at(&raw(shield()), Some(2)).unwrap());
+    body_root(&mut second);
+    rig.put(&first);
+    rig.put(&second);
+    (rig, second)
+}
+
+/// A proposal that stops at an ancestor whose proof is not verified here yet
+/// leaves the ancestors below it executed. Nothing of the ancestor it stopped
+/// in is left: the next attempt executes that one, over the state it names.
+#[test]
+fn a_proposal_past_a_missed_proof_starts_from_the_ancestors_below_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rig, second) = proof_in_the_second_ancestor(dir.path());
+    let executor = executor(&rig);
+    misses(&rig, &executor, &second);
+    queue_ran();
+    let next = attempt(&rig, &executor, &second);
+    assert!(
+        matches!(next, Ok(1)),
+        "PREFIX-MISSED: the next proposal ended as {next:?}, 1 ancestor executed before"
+    );
+    let after = attempt(&rig, &executor, &second);
+    assert!(matches!(after, Ok(2)), "{after:?}");
+}
+
+/// A vote that stops at an ancestor because its proof worker failed, which
+/// says nothing about the ancestor, leaves the ones below it executed too.
+#[test]
+fn a_vote_past_a_failed_worker_starts_from_the_ancestors_below_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rig, second) = proof_in_the_second_ancestor(dir.path());
+    let executor = executor(&rig);
+    let script = dir.path().join("held.sh");
+    let works = std::fs::read(&script).unwrap();
+    std::fs::write(&script, b"#!/bin/sh\ncat > /dev/null\nexit 1\n").unwrap();
+    let failed = prepared(&rig, &executor, &second, false);
+    assert!(
+        failed
+            .as_ref()
+            .is_err_and(|error| error.is_execution_unavailable()),
+        "PREFIX-SETUP: {failed:?}"
+    );
+    std::fs::write(&script, works).unwrap();
+    let next = prepared(&rig, &executor, &second, false);
+    assert!(
+        matches!(next, Ok(1)),
+        "PREFIX-WORKER: the next vote ended as {next:?}, 1 ancestor executed before"
+    );
 }
 
 /// A transfer on the root QUIL has once `shield` executed in frame 1, read

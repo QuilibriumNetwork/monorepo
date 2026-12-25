@@ -60,6 +60,9 @@ pub(super) const TRIAL_SHARE: f64 = 0.7;
 /// discarded: the view's 30 s cannot hold a longer wait and a second proof.
 const INGEST_SETTLE: Duration = Duration::from_secs(2);
 
+/// Unpublished ancestors a selected parent executes with, at most.
+const MAX_ANCESTORS: usize = 32;
+
 #[derive(Clone, Copy, Debug)]
 pub struct GlobalParentLimits {
     /// One frame's execution budget. A leader proves only a frame whose
@@ -81,21 +84,35 @@ pub struct GlobalParentLimits {
     /// trial of its proposal may take derives from it
     /// ([`Self::trial_budget`]). No member's execution reads it.
     pub leader_timeout: Duration,
-    /// How long an executed unfinalized ancestry is reused before it is
-    /// executed again from a fresh capture; at most five minutes.
+    /// How long an executed unfinalized ancestry is reused after a frame was
+    /// last added to it, before it is executed again from a fresh capture; at
+    /// most five minutes.
     pub max_kept_age: Duration,
 }
 
-/// Every child of a kept execution reads through the database view it was
-/// captured on, which the process admission releases at
-/// `quil_forest::DEFAULT_EXECUTION_VIEW_MAX_AGE`. At half of that, a
-/// preparation that starts just inside it still finishes (`max_elapsed`)
-/// long before the view goes. It also bounds how long the view keeps old
-/// database versions from compaction.
+/// Every child of a kept execution reads through the database view its first
+/// frame was captured on, which the process admission releases
+/// `quil_forest::DEFAULT_EXECUTION_VIEW_MAX_AGE` after its last renewal.
+/// Reading does not renew it here; an attempt that added a frame renews the
+/// view and this age together ([`GlobalParentExecutor::keep_executed`]). At
+/// half of the view's age, a preparation that starts just inside this one
+/// still finishes (`max_elapsed`) long before the view goes.
+///
+/// The view keeps old database versions from compaction. Each renewal adds a
+/// frame, so there are at most [`MAX_ANCESTORS`], each within this age and one
+/// attempt of the last: a view lives 3.4 hours at most, against ten minutes
+/// for one never renewed. A new published base ends it sooner.
 const MAX_KEPT_EXECUTION_AGE: Duration = Duration::from_secs(300);
 const _: () = assert!(
     MAX_KEPT_EXECUTION_AGE.as_secs() * 2 <= quil_forest::DEFAULT_EXECUTION_VIEW_MAX_AGE.as_secs()
 );
+
+/// The part of an attempt's time ([`GlobalParentLimits::max_elapsed`]) after
+/// which it stops capturing its state between two ancestors: 2 s of 60 s. A
+/// capture copies the prover registry once a frame wrote to it: with the
+/// copy it replaces freed, 0.28 s at 600,000 rows, so 32 of them would take
+/// half an attempt at two million.
+const CAPTURE_SHARE: u32 = 30;
 
 impl Default for GlobalParentLimits {
     fn default() -> Self {
@@ -137,7 +154,7 @@ impl Default for GlobalParentLimits {
                 max_frame_bytes: MAX_GLOBAL_FRAME_BYTES,
                 max_frame_items: crate::frame_bound::MAX_GLOBAL_FRAME_ITEMS,
             },
-            max_ancestors: 32,
+            max_ancestors: MAX_ANCESTORS,
             // The seal share (8 MiB, `SEAL_BYTES_PER_PROPOSAL`) beside a
             // third for shard proofs; under the 15 MiB finalized-frame gossip
             // ceiling and `MAX_GLOBAL_FRAME_BYTES` with room for the rest.
@@ -155,9 +172,10 @@ impl GlobalParentLimits {
     /// overlay executes every ancestor above the published cursor, and the
     /// children of a kept execution inherit its delta, so the per-frame
     /// caps of `branch` scale by `max_ancestors`: at the defaults 2 GiB and
-    /// 16M delta entries. No ancestor is held to one frame's budget: a
-    /// certified frame this refuses halts GLOBAL, since nobody can vote on
-    /// a child of it and it finalizes only through one.
+    /// 16M delta entries, 2 GiB and 3.2M metadata entries. No ancestor is
+    /// held to one frame's budget: a certified frame this refuses halts
+    /// GLOBAL, since nobody can vote on a child of it and it finalizes only
+    /// through one.
     pub fn ancestry_branch(&self) -> MaterializerBranchLimits {
         self.branch.for_frames(self.max_ancestors)
     }
@@ -170,8 +188,8 @@ impl GlobalParentLimits {
     ///
     /// At the defaults 33 frames of 16 MiB, 528 MiB; decoded, the text in a
     /// frame may take three times its share of that. Each preparation holds
-    /// these bodies until its proposal or vote is done, and the kept
-    /// execution holds a second copy ([`ExecutedAncestry`]). They are linked
+    /// these bodies until its proposal or vote is done, and each of the two
+    /// kept executions holds a copy ([`KeptAncestries`]). They are linked
     /// from the newest down and executed from the oldest up, so only their
     /// identities are needed together: a body could be read again when its
     /// turn comes, at the cost of a second read and check of each.
@@ -181,11 +199,11 @@ impl GlobalParentLimits {
             .saturating_mul(self.branch.max_frame_bytes)
     }
 
-    /// What publishing a final frame executes under: the write caps its
+    /// What publishing a final frame executes under: the delta caps its
     /// voters executed it as a parent under ([`Self::ancestry_branch`]), and
-    /// no read caps. Its record and its state writes share one total, and
-    /// only its leader held that to one frame's budget, so a lower cap here
-    /// could refuse a frame that is final.
+    /// no caps on reads, one record or metadata. Its record and its state
+    /// writes share one total, and only its leader held that to one frame's
+    /// budget, so a lower cap here could refuse a frame that is final.
     pub fn finalized_branch(&self) -> MaterializerBranchLimits {
         self.ancestry_branch().for_finalized_frame()
     }
@@ -222,10 +240,26 @@ impl GlobalParentLimits {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether a trial on this thread fails to read the metadata it added.
+    pub(super) static UNREAD_TRIAL_METADATA: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// What each ancestor executed on this thread takes, beside the time it
+    /// does take.
+    pub(super) static ANCESTOR_TIME: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
+    /// What each capture between two ancestors takes, likewise.
+    pub(super) static CAPTURE_TIME: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
+    /// The captures made to keep executed ancestors on this thread.
+    pub(super) static CAPTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What a leader's trial of its own proved frame found.
 #[derive(Clone, Debug)]
 enum WriteTrial {
-    /// Within one frame's budget, or the trial could not tell.
+    /// Within one frame's budget, or its execution failed for another reason.
     Fits,
     Excess(WriteExcess),
     /// The message at `at` carries a confidential proof with no verdict
@@ -241,9 +275,10 @@ enum WriteTrial {
 struct WriteExcess {
     delta_bytes: usize,
     delta_entries: usize,
-    /// The share of its writes that fit; `None` when a cap refused the trial.
+    /// The share of its writes that fit; `None` when a cap refused the trial
+    /// or its metadata was not read.
     fits: Option<f64>,
-    /// The refusing cap's error.
+    /// The refusing cap's error, or why the added metadata was not read.
     refused_by: String,
     /// Each message's part of the writes the passed budget counts, in the
     /// frame's order; `None` for one the trial refused. What that one writes
@@ -524,7 +559,7 @@ pub struct GlobalParentExecutor {
     active: Arc<AtomicBool>,
     authenticated: std::sync::Mutex<AuthenticatedAncestors>,
     /// Used and replaced only under the execution lease.
-    executed: std::sync::Mutex<Option<ExecutedAncestry>>,
+    executed: std::sync::Mutex<KeptAncestries>,
     /// How often the aim of a trimmed proposal, and what a trial's messages
     /// may write together, is halved: once more after each proposal that did
     /// not fit when trimmed; none once a proposal fits as collected, but for
@@ -552,7 +587,9 @@ pub struct GlobalParentExecutor {
 /// proposed in time; with another member far behind, no view reached 4 of 5
 /// and GLOBAL halted at 874,880 (2026-10-11). A preparation over the same
 /// base whose ancestry starts with exactly these frames works in a child of
-/// this branch and executes only the frames above them.
+/// this branch and executes only the frames above them. A preparation that
+/// ran out of time, or stopped at a frame this node cannot execute yet,
+/// leaves the frames below it here, so the next one goes on from them.
 struct ExecutedAncestry {
     /// Executed through the highest of `frames`; never proved or voted in.
     branch: MaterializerBranch,
@@ -564,8 +601,63 @@ struct ExecutedAncestry {
     consumed: Vec<Vec<u8>>,
     /// The storage seat parts those frames applied.
     seat_parts: Vec<quil_types::execution::SeatPartChange>,
-    /// When its database view was captured; every child reads through it.
-    captured: Instant,
+    /// When the last of `frames` was added, on the clock its database view ages
+    /// by.
+    extended: Instant,
+}
+
+impl ExecutedAncestry {
+    /// Whether it executed exactly the lowest frames of `ancestry` (highest
+    /// first).
+    fn starts(&self, ancestry: &[GlobalFrame]) -> bool {
+        self.frames.len() <= ancestry.len()
+            && self
+                .frames
+                .iter()
+                .zip(ancestry.iter().rev())
+                .all(|(a, b)| a == b)
+    }
+}
+
+/// The executions kept between preparations. One that stopped never takes
+/// the place of one that finished: it may be over fewer ancestors, or over
+/// another chain. Each may hold the delta of a whole ancestry
+/// ([`GlobalParentLimits::ancestry_branch`]), a copy of the prover registry
+/// once its frames wrote to it, and a database view. With the running
+/// preparation's own that is three views, of the 64 or more the process
+/// admits.
+#[derive(Default)]
+struct KeptAncestries {
+    /// The last one that executed every ancestor of its parent.
+    finished: Option<ExecutedAncestry>,
+    /// The last one that stopped before that.
+    stopped: Option<ExecutedAncestry>,
+}
+
+impl KeptAncestries {
+    fn keep(&mut self, executed: ExecutedAncestry, finished: bool) {
+        if finished {
+            self.stopped
+                .take_if(|stopped| executed.frames.starts_with(&stopped.frames));
+            self.finished = Some(executed);
+        } else {
+            self.stopped = Some(executed);
+        }
+    }
+
+    fn release(&mut self, spent: impl Fn(&ExecutedAncestry) -> bool) {
+        for slot in [&mut self.finished, &mut self.stopped] {
+            slot.take_if(|executed| spent(executed));
+        }
+    }
+
+    /// The one that executed the most of `ancestry`, if either did.
+    fn longest(&mut self, ancestry: &[GlobalFrame]) -> Option<&mut Option<ExecutedAncestry>> {
+        [&mut self.finished, &mut self.stopped]
+            .into_iter()
+            .filter(|slot| slot.as_ref().is_some_and(|kept| kept.starts(ancestry)))
+            .max_by_key(|slot| slot.as_ref().map_or(0, |kept| kept.frames.len()))
+    }
 }
 
 /// The published base an execution was captured over.
@@ -584,7 +676,6 @@ struct KeptExecution {
     executed: usize,
     consumed: Vec<Vec<u8>>,
     seat_parts: Vec<quil_types::execution::SeatPartChange>,
-    captured: Instant,
 }
 
 /// Ancestors of an earlier preparation, by identity: each linked by parent
@@ -989,8 +1080,9 @@ impl PreparedGlobalParent {
 
     /// How far `frame`, proved on this parent, exceeds one frame's write
     /// budget, executed in a child of this branch with cached verdicts only:
-    /// this runs under the lease. It counts as fitting when the trial could
-    /// not tell (the frame is then proposed as proved).
+    /// this runs under the lease. It counts as fitting when the execution
+    /// failed for another reason (the frame is then proposed as proved), but
+    /// not when the metadata it added could not be read.
     /// Measured above the executed ancestry, the delta leaves out rewrites
     /// of keys it holds, which [`TRIM_MARGIN`] covers. Any cap that refuses
     /// the trial refuses the frame to members executing it as a parent.
@@ -1052,13 +1144,32 @@ impl PreparedGlobalParent {
         let after = trial.as_ref().map_or(before, |trial| trial.storage_usage());
         let delta_bytes = after.delta_bytes.saturating_sub(before.delta_bytes);
         let delta_entries = after.delta_entries.saturating_sub(before.delta_entries);
+        // One frame's metadata cap holds only here: members execute an
+        // ancestor under `max_ancestors` times that, which this keeps enough.
+        let state = self.limits.branch.execution.state;
+        let metadata = trial.as_ref().map_or(Ok(Default::default()), |trial| {
+            #[cfg(test)]
+            if UNREAD_TRIAL_METADATA.get() {
+                return Err(unavailable("planted unread metadata"));
+            }
+            trial
+                .execution()
+                .manager()
+                .crdt()
+                .execution_metadata_usage()
+        });
+        let unread = metadata.as_ref().err().map(ToString::to_string);
+        let metadata = metadata.unwrap_or_default();
+        let metadata_fit = (state.max_metadata_entries as f64 / metadata.entries.max(1) as f64)
+            .min(state.max_metadata_bytes as f64 / metadata.bytes.max(1) as f64);
         let (bytes_fit, entries_fit) = (
             budget.max_delta_bytes as f64 / delta_bytes.max(1) as f64,
-            budget.max_delta_entries as f64 / delta_entries.max(1) as f64,
+            (budget.max_delta_entries as f64 / delta_entries.max(1) as f64).min(metadata_fit),
         );
         let costs = limit.messages();
         let stopped_any = costs.iter().any(|cost| cost.stop.is_some());
         let (fits, refused_by, by_entries) = match outcome {
+            Ok(_) if unread.is_some() => (None, unread.unwrap_or_default(), false),
             Ok(_) if bytes_fit >= 1.0 && entries_fit >= 1.0 && !stopped_any => {
                 return WriteTrial::Fits
             }
@@ -1773,20 +1884,19 @@ impl GlobalParentExecutor {
             number,
             crate::stage_clock::SLOW_EXECUTION,
         );
-        let started = Instant::now();
+        let started = std::cell::Cell::new(Instant::now());
         let turn = if for_proposal {
             (self.trial_clock)()
         } else {
             Duration::ZERO
         };
         let deadline = || {
-            if started.elapsed() > self.limits.max_elapsed {
+            if started.get().elapsed() > self.limits.max_elapsed {
                 Err(unavailable("selected GLOBAL execution deadline exceeded"))
             } else {
                 Ok(())
             }
         };
-        let mut captured = Instant::now();
         let mut branch = self.source.capture_execution_branch_as(
             self.limits.ancestry_branch(),
             crate::execution_summary::ExecutionRole::Proposal,
@@ -1896,13 +2006,22 @@ impl GlobalParentExecutor {
                 kept = child.executed;
                 consumed = child.consumed;
                 seat_parts = child.seat_parts;
-                captured = child.captured;
                 timing.mark("kept ancestors");
             }
             keep = Some(key);
         }
+        // The execution to keep: through the first `done` frames, and how many
+        // of `consumed` and `seat_parts` are theirs.
+        let mut unchanged = None;
+        let mut done = kept;
+        let mut captured = kept;
+        let mut capturing = Duration::ZERO;
+        let mut stopped = None;
         for frame in ancestry.iter().rev().skip(kept) {
-            deadline()?;
+            if let Err(error) = deadline() {
+                stopped = Some(error);
+                break;
+            }
             let header = frame.header.as_ref().unwrap();
             if !ParentState::read(&branch)?.matches(header) {
                 return Err(unavailable(
@@ -1941,46 +2060,69 @@ impl GlobalParentExecutor {
                         check = "no action while offered is above 0: the queue verifies the proof this attempt stopped at first, and a later attempt gets past it, the lease free meanwhile; at 0 this node has no proof worker or its verification keeps failing",
                         "GLOBAL proposal ancestor carries a confidential proof not verified here yet; lease released, proofs queued",
                     );
-                    return Err(error);
+                    stopped = Some(error);
+                    break;
+                }
+                Err(error) if error.is_execution_unavailable() => {
+                    stopped = Some(error);
+                    break;
                 }
                 result => result?,
             };
             #[cfg(test)]
             let result = self.with_planted(result, header.frame_number);
+            #[cfg(test)]
+            started.set(started.get() - ANCESTOR_TIME.get());
             consumed.extend(result.consumed_bundles);
             seat_parts.extend(result.seat_parts);
+            done += 1;
+            branch.log_reads("selected GLOBAL parent execution", header.frame_number);
+            // Keep this execution unchanged; what follows works in a child of
+            // it. A frame that fails has written its branch and closed it, and
+            // a child is charged for its own changes only, so each frame gets
+            // one while the captures are quick.
+            if capturing < self.limits.max_elapsed / CAPTURE_SHARE {
+                let clock = Instant::now();
+                if let Some(executed) = self.split_executed(&mut branch) {
+                    unchanged = Some((executed, done, consumed.len(), seat_parts.len()));
+                }
+                captured = done;
+                capturing += clock.elapsed();
+                #[cfg(test)]
+                {
+                    capturing += CAPTURE_TIME.get();
+                }
+            }
+        }
+        // The frames since the last capture, unless one that failed closed
+        // their branch: the last kept execution stays then.
+        if captured < done {
+            if let Some(executed) = self.split_executed(&mut branch) {
+                unchanged = Some((executed, done, consumed.len(), seat_parts.len()));
+            }
         }
         timing.mark("execute ancestors");
         if let Ok(mut authenticated) = self.authenticated.lock() {
-            for frame in &ancestry {
+            for frame in ancestry.iter().skip(ancestry.len() - done) {
                 if let Some(digest) = frame.header.as_ref().and_then(|h| identity(h).ok()) {
                     authenticated.remember(digest, frame);
                 }
             }
         }
-        branch.log_reads("selected GLOBAL parent execution", number);
-        if let Some(base) = keep.filter(|_| kept < ancestry.len()) {
-            // Keep this execution unchanged; the proposal or vote works in a
-            // child of it. Without a child it proceeds here, keeping nothing.
-            match branch.capture_child(self.limits.ancestry_branch()) {
-                Ok(working) => {
-                    let executed = std::mem::replace(&mut branch, working);
-                    if let Ok(mut slot) = self.executed.lock() {
-                        *slot = Some(ExecutedAncestry {
-                            branch: executed,
-                            base,
-                            frames: ancestry.iter().rev().cloned().collect(),
-                            consumed: consumed.clone(),
-                            seat_parts: seat_parts.clone(),
-                            captured,
-                        });
-                    }
-                    timing.mark("keep execution");
-                }
-                Err(error) => {
-                    tracing::debug!(frame = number, %error, "selected GLOBAL execution not kept")
-                }
-            }
+        if let (Some(base), Some((branch, frames, bundles, parts))) = (keep, unchanged) {
+            let executed = ExecutedAncestry {
+                branch,
+                base,
+                frames: ancestry.iter().rev().take(frames).cloned().collect(),
+                consumed: consumed[..bundles].to_vec(),
+                seat_parts: seat_parts[..parts].to_vec(),
+                extended: quil_forest::execution_clock(),
+            };
+            self.keep_executed(executed, frames == ancestry.len());
+            timing.mark("keep execution");
+        }
+        if let Some(error) = stopped {
+            return Err(error);
         }
         deadline()?;
         let state = ParentState::read(&branch)?;
@@ -2012,7 +2154,7 @@ impl GlobalParentExecutor {
             ancestry_bytes: bytes - base_bytes,
             state,
             context,
-            started,
+            started: started.get(),
             turn,
             max_elapsed: self.limits.max_elapsed,
             limits: self.limits,
@@ -2028,55 +2170,69 @@ impl GlobalParentExecutor {
         Ok(prepared)
     }
 
-    /// A child of the kept execution, when that was captured over `base`
-    /// within the reuse age and executed exactly the lowest frames of
-    /// `ancestry` (highest first). One over another base, too old, or whose
-    /// view is gone is released; one for another chain over this base stays.
-    fn kept_execution(
-        &self,
-        base: &ExecutedBaseKey,
-        ancestry: &[GlobalFrame],
-    ) -> Option<KeptExecution> {
-        let mut slot = self.executed.lock().ok()?;
-        let max_age = self.limits.max_kept_age.min(MAX_KEPT_EXECUTION_AGE);
-        let current = slot
-            .as_ref()
-            .is_some_and(|kept| kept.base == *base && kept.captured.elapsed() < max_age);
-        if !current {
-            *slot = None;
-            return None;
-        }
-        let kept = slot.as_ref()?;
-        if kept.frames.len() > ancestry.len()
-            || !kept
-                .frames
-                .iter()
-                .zip(ancestry.iter().rev())
-                .all(|(a, b)| a == b)
-        {
-            return None;
-        }
-        match kept.branch.capture_child(self.limits.ancestry_branch()) {
-            Ok(branch) => Some(KeptExecution {
-                branch,
-                executed: kept.frames.len(),
-                consumed: kept.consumed.clone(),
-                seat_parts: kept.seat_parts.clone(),
-                captured: kept.captured,
-            }),
+    /// `branch` as it is, which goes on as a child of it; `None`, and it goes
+    /// on itself, when no child can be captured.
+    fn split_executed(&self, branch: &mut MaterializerBranch) -> Option<MaterializerBranch> {
+        #[cfg(test)]
+        CAPTURES.set(CAPTURES.get() + 1);
+        match branch.capture_child(self.limits.ancestry_branch()) {
+            Ok(working) => Some(std::mem::replace(branch, working)),
             Err(error) => {
-                tracing::debug!(%error, "kept GLOBAL execution is unusable; executing again");
-                *slot = None;
+                tracing::debug!(%error, "selected GLOBAL execution not kept");
                 None
             }
         }
     }
 
-    fn release_executed(&self, spent: impl FnOnce(&ExecutedAncestry) -> bool) {
-        if let Ok(mut slot) = self.executed.lock() {
-            if slot.as_ref().is_some_and(spent) {
-                *slot = None;
+    /// Keep an execution an attempt added at least one frame to, and renew its
+    /// database view, which it goes on reading through.
+    fn keep_executed(&self, executed: ExecutedAncestry, finished: bool) {
+        if let Some(view) = executed.branch.execution().overlay().view() {
+            drop(view.progress());
+        }
+        if let Ok(mut kept) = self.executed.lock() {
+            kept.keep(executed, finished);
+        }
+    }
+
+    /// A child of the kept execution that executed the most of `ancestry`
+    /// (highest first), exactly its lowest frames, over `base` and within the
+    /// reuse age. Each one over another base, too old, or whose view is gone
+    /// is released; one for another chain over this base stays.
+    fn kept_execution(
+        &self,
+        base: &ExecutedBaseKey,
+        ancestry: &[GlobalFrame],
+    ) -> Option<KeptExecution> {
+        let mut slots = self.executed.lock().ok()?;
+        let max_age = self.limits.max_kept_age.min(MAX_KEPT_EXECUTION_AGE);
+        let now = quil_forest::execution_clock();
+        slots.release(|kept| {
+            kept.base != *base || now.saturating_duration_since(kept.extended) >= max_age
+        });
+        while let Some(slot) = slots.longest(ancestry) {
+            let kept = slot.as_ref()?;
+            match kept.branch.capture_child(self.limits.ancestry_branch()) {
+                Ok(branch) => {
+                    return Some(KeptExecution {
+                        branch,
+                        executed: kept.frames.len(),
+                        consumed: kept.consumed.clone(),
+                        seat_parts: kept.seat_parts.clone(),
+                    })
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "kept GLOBAL execution is unusable; released");
+                    *slot = None;
+                }
             }
+        }
+        None
+    }
+
+    fn release_executed(&self, spent: impl Fn(&ExecutedAncestry) -> bool) {
+        if let Ok(mut kept) = self.executed.lock() {
+            kept.release(spent);
         }
     }
 

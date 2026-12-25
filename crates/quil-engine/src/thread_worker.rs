@@ -1947,6 +1947,17 @@ mod tests {
             // for a moment; by then it carries PF_EXITING. A thread that was
             // never joined is still running without it.
             const PF_EXITING: u64 = 0x4;
+            // The first worker starts the process-wide watchdog, which lists
+            // under that worker's name until it runs and takes its own.
+            let watchdog_named = || {
+                std::fs::read_dir("/proc/self/task")
+                    .unwrap()
+                    .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+                    .any(|name| name.trim() == "worker-watchdog")
+            };
+            while !watchdog_named() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             let names: Vec<String> = std::fs::read_dir("/proc/self/task")
                 .unwrap()
                 .filter_map(|task| {

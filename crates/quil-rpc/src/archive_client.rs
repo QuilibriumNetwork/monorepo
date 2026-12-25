@@ -38,6 +38,7 @@ use quil_types::proto::global::{
 };
 
 use crate::quil_tls::{build_quil_tls_cert, QuilTlsError};
+use crate::rpc_traffic::{self, Counted};
 
 #[derive(Debug, Error)]
 pub enum ArchiveClientError {
@@ -287,14 +288,14 @@ pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 /// direct global-consensus publisher fanning to several archives).
 #[derive(Clone)]
 pub struct ArchiveClient {
-    inner: GlobalServiceClient<Channel>,
+    inner: GlobalServiceClient<Counted<Channel>>,
     // AppShardService rides the SAME :8340 channel as GlobalService (both are
     // registered on the peer server); used by the state-jump to fetch attested
     // app-shard frames for onboarding root cross-checks.
-    app_shard: AppShardServiceClient<Channel>,
+    app_shard: AppShardServiceClient<Counted<Channel>>,
     /// The same channel for `GetAppShardFrame`, whose answers are taken up
     /// to [`MAX_FETCHED_FRAME_BYTES`] and counted before they are decoded.
-    frames: tonic::client::Grpc<Channel>,
+    frames: tonic::client::Grpc<Counted<Channel>>,
     endpoint: String,
     /// The peer that answered the latest handshake ([`Self::peer`]).
     answered: AnsweredPeer,
@@ -990,7 +991,7 @@ impl ArchiveClient {
             .timeout(Duration::from_secs(30))
             .keep_alive_while_idle(true);
         debug!(%addr, "dialing archive node (plaintext)");
-        let channel = endpoint.connect().await?;
+        let channel = Counted::new(endpoint.connect().await?, rpc_traffic::own_calls().clone());
         info!(%addr, "archive client connected");
         Ok(Self {
             // 64 MiB decode/encode limit (tonic defaults to 4 MiB). Full
@@ -1244,7 +1245,7 @@ impl ArchiveClient {
             endpoint.connect_with_connector(connector).await
         };
         let channel = match dialed {
-            Ok(ch) => ch,
+            Ok(channel) => Counted::new(channel, rpc_traffic::own_calls().clone()),
             Err(e) => {
                 // Walk the std::error::Error source chain so the actual
                 // failure (rustls / DNS / TCP refused / handshake)

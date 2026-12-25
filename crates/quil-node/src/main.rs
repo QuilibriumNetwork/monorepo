@@ -72,6 +72,7 @@ mod master_node;
 mod jemalloc_purge;
 mod jemalloc_retained;
 mod mem_stats;
+mod rpc_traffic_log;
 mod storage_watch;
 
 mod metrics_tui;

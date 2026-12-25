@@ -19,6 +19,10 @@ set -euxo pipefail
 #   TARGET_TRIPLE   — override the detected Rust target triple.
 #   QUIL_PLATFORM   — override the destination sub-directory
 #                     (e.g. `amd64_avx512_linux`).
+#   QUIL_BUILD_COMMIT — the source commit the node reports.
+#   QUIL_SOURCE_GIT — read that commit from this copy of `.git` when
+#                     QUIL_BUILD_COMMIT is empty (image builds, which hold
+#                     too little of `.git` for git itself).
 
 ROOT_DIR="${ROOT_DIR:-$( cd "$(dirname "$(realpath "$( dirname "${BASH_SOURCE[0]}" )")")" >/dev/null 2>&1 && pwd )}"
 NODE_DIR="$ROOT_DIR/node"
@@ -141,6 +145,52 @@ EOF
 fi
 
 # ---------------------------------------------------------------
+# Source commit
+# ---------------------------------------------------------------
+# Sets source_commit to HEAD's commit in the `.git` copy at $1, or
+# commit_unread to why there is none. The copy holds HEAD, packed-refs and
+# refs/heads only (docker/*.dockerignore).
+source_commit=""
+commit_unread=""
+read_source_commit() {
+    local git_dir="$1" head ref id=""
+    if [[ -f "$git_dir" ]]; then
+        commit_unread="the source is a git worktree, whose HEAD is outside the build context"
+        return
+    fi
+    if [[ ! -f "$git_dir/HEAD" ]]; then
+        commit_unread="the build context has no .git/HEAD"
+        return
+    fi
+    head="$(cat "$git_dir/HEAD")"
+    if [[ "$head" == "ref: "* ]]; then
+        ref="${head#ref: }"
+        # A loose ref is newer than its packed copy.
+        if [[ -f "$git_dir/$ref" ]]; then
+            id="$(cat "$git_dir/$ref")"
+        elif [[ -f "$git_dir/packed-refs" ]]; then
+            id="$(awk -v ref="$ref" '$2 == ref { print $1; exit }' "$git_dir/packed-refs")"
+        fi
+    else
+        id="$head"
+    fi
+    if [[ "$id" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+        source_commit="$id"
+    else
+        commit_unread="HEAD's branch has no commit in the build context's .git"
+    fi
+}
+
+# Passed on as the environment variable, whose value cargo tracks: file times
+# would not tell two checkouts sharing a target cache apart.
+if [[ -z "${QUIL_BUILD_COMMIT:-}" && -n "${QUIL_SOURCE_GIT:-}" ]]; then
+    read_source_commit "$QUIL_SOURCE_GIT"
+    if [[ -n "$source_commit" ]]; then
+        export QUIL_BUILD_COMMIT="$source_commit+unchecked"
+    fi
+fi
+
+# ---------------------------------------------------------------
 # Build
 # ---------------------------------------------------------------
 pushd "$ROOT_DIR" > /dev/null
@@ -206,3 +256,13 @@ chmod +x "$OUT_DIR/$OUT_BIN_NAME"
 popd > /dev/null
 
 echo "built $OUT_DIR/$OUT_BIN_NAME ($(du -h "$OUT_DIR/$OUT_BIN_NAME" | cut -f1))"
+
+# Last, so that it ends the build's output.
+if [[ -n "$commit_unread" ]]; then
+    cat >&2 <<EOF
+
+WARNING: SOURCE COMMIT UNKNOWN: $commit_unread.
+This node will report "commit unknown". To name the commit, build again with
+  --build-arg QUIL_BUILD_COMMIT=\$(git rev-parse HEAD)
+EOF
+fi

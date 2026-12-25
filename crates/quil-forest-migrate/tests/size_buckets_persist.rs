@@ -87,6 +87,7 @@ fn size_buckets_persist_across_restart() {
     // Session 1: add coins + commit → buckets persisted in the commit txn.
     {
         let c = crdt(open_db(dir.path()), app);
+        c.warm_sizes(&[]).unwrap();
         c.add_vertex(&loc(app, 0x00, 1), b"coinAAAA").unwrap(); // 8 → shard 0
         c.add_vertex(&loc(app, 0xFF, 2), b"coinBB").unwrap(); // 6 → shard 63
         c.commit(1).unwrap();

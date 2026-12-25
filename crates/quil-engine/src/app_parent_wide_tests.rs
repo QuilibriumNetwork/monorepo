@@ -380,32 +380,27 @@ fn a_large_chain_executes_once_under_wide_limits() {
     assert_eq!(count(&steps, Step::Capture), 1);
 }
 
-/// Wide limits are for a chain's sum: a frame of it that alone exceeds one
-/// frame's limits, which canonical execution would refuse, is refused.
+/// A certified frame that alone exceeds one frame's limits executes with a
+/// host slot, within a chain and as all of it: canonical execution takes it
+/// without a limit, and a member that refuses it votes on no child of it.
 #[test]
-fn a_frame_over_its_own_limit_is_refused_under_wide_limits() {
-    let chain = delivery_chain(&[1, 6, 1, 1], FILLER);
-    let second = chain.work[1].delta_bytes - chain.work[0].delta_bytes;
-    TEST_FRAME_DELTA.store(second - 1, Ordering::SeqCst);
-    assert!(
-        4 * (second - 1) > chain.delta(),
-        "the wide sum is no reason"
-    );
-    all_wide();
-    let dir = tempfile::tempdir().unwrap();
-    let executor = plain(&chain.rig);
-    let slots = slots_in(&dir, 1);
-    give(&executor, &slots);
-    let (digest, view) = chain.selected();
-    let refused = executor.prepare(digest, view).err().expect("refused");
-    assert!(
-        refused
-            .to_string()
-            .contains("private frame over the per-frame limit"),
-        "{refused}"
-    );
-    assert!(!keeps_branch(&executor));
-    assert!(slot_free(&slots), "a refused execution kept its host slot");
+fn a_certified_frame_over_one_frames_limits_executes_under_wide_ones() {
+    for deliveries in [&[1, 6, 1, 1][..], &[6]] {
+        TEST_FRAME_DELTA.store(0, Ordering::SeqCst);
+        let chain = delivery_chain(deliveries, FILLER);
+        let at = deliveries.len().min(2) - 1;
+        let before = at.checked_sub(1).map_or(0, |at| chain.work[at].delta_bytes);
+        let alone = chain.work[at].delta_bytes - before;
+        TEST_FRAME_DELTA.store(alone / 2, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let executor = plain(&chain.rig);
+        give(&executor, &slots_in(&dir, 1));
+        let (digest, view) = chain.selected();
+        let prepared = executor
+            .prepare(digest, view)
+            .unwrap_or_else(|refused| panic!("WIDE-FRAME: {deliveries:?}: {refused}"));
+        assert!(holds_slot(&prepared), "WIDE-FRAME: {deliveries:?}");
+    }
 }
 
 #[test]

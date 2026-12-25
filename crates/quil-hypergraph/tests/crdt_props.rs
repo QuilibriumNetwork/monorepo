@@ -1100,6 +1100,7 @@ fn warm_sizes_rejects_stale_encoded_bucket_cache() {
     // BYTE-SUFFIX bucket cache (key = `app ‖ 0x00000000`, len 36).
     let c1 = HypergraphCrdt::new(store.clone(), Arc::new(StubProver));
     c1.set_shard_partition(app, 1);
+    c1.warm_sizes(&[app]).unwrap();
     let mut d = [0u8; 32];
     d[31] = 1; // top 6 bits 0 ⇒ shard 0
     c1.add_vertex(

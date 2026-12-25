@@ -3,6 +3,7 @@ use std::sync::Arc;
 use quil_types::store::{ClockStore, KvDb};
 use tracing::{debug, info, warn};
 
+#[cfg(any(test, feature = "confidential-tokens"))]
 use quil_hypergraph::snapshot::SCAN_MAX_AGE;
 use quil_lifecycle::Supervisor;
 
@@ -376,6 +377,7 @@ impl quil_rpc::global_service::ForestServer for CrdtForestServer {
 struct CrdtCoinWitness {
     crdt: Arc<quil_hypergraph::HypergraphCrdt>,
     clock: Arc<dyn quil_types::store::ClockStore>,
+    #[cfg(feature = "confidential-tokens")]
     network: u8,
     #[cfg(feature = "confidential-tokens")]
     coin_feed_issuer: [u8; 32],
@@ -393,12 +395,14 @@ struct CrdtCoinWitness {
     /// Application state held by this node's thread workers rather than the
     /// master's stores: filter → worker stores. Wallet scans and coin
     /// witnesses for such an application read the worker's CRDT and index.
+    #[cfg(feature = "confidential-tokens")]
     worker_app_states: super::worker_manager::WorkerAppStates,
     #[cfg(feature = "confidential-tokens")]
     spawner: quil_lifecycle::DetachedSpawner<anyhow::Error>,
     /// Scans in progress over an application held in SEVERAL local worker
     /// stores: the identity handed to the wallet → each store's own retained
     /// snapshot, plus the root every page of that scan advertises.
+    #[cfg(feature = "confidential-tokens")]
     composite_scans: parking_lot::Mutex<std::collections::HashMap<[u8; 32], CompositeScan>>,
 }
 
@@ -411,6 +415,7 @@ struct CrdtCoinWitness {
 /// advertise the CANONICAL application root, which is the same record in every
 /// store once delivered; the first page's copy is kept so that a store one
 /// delivery behind cannot make the scan look as if its root had moved.
+#[cfg(any(test, feature = "confidential-tokens"))]
 struct CompositeScan {
     /// `(filter, that store's scan identity)`, in address-range order.
     stores: Vec<(Vec<u8>, [u8; 32])>,
@@ -431,13 +436,16 @@ struct CompositeScan {
 /// fixed 900 s failed every wallet whose page budget (2,048 pages) took
 /// longer to page, as a scan forwarded to an archive can, while paging alone
 /// must not keep the stores' snapshots pinned.
+#[cfg(any(test, feature = "confidential-tokens"))]
 const COMPOSITE_SCAN_IDLE: std::time::Duration = quil_hypergraph::snapshot::SCAN_IDLE;
+#[cfg(any(test, feature = "confidential-tokens"))]
 const MAX_COMPOSITE_SCANS: usize = 64;
 
 /// Drop multi-store scans idle past [`COMPOSITE_SCAN_IDLE`] or started more
 /// than [`SCAN_MAX_AGE`] ago, as each store releases its scan snapshots;
 /// continuing a dropped scan reports it expired, so the client restarts it.
 /// Logs one info line per sweep that drops scans for age.
+#[cfg(any(test, feature = "confidential-tokens"))]
 fn expire_composite_scans(scans: &mut std::collections::HashMap<[u8; 32], CompositeScan>) {
     let (mut aged, mut oldest, mut pages) = (0usize, std::time::Duration::ZERO, 0u64);
     scans.retain(|_, scan| {
@@ -982,6 +990,7 @@ fn log_connection_refusals(
 }
 
 /// The shard path of a full filter, and the last address of its range.
+#[cfg(any(test, feature = "confidential-tokens"))]
 pub(super) fn shard_range(filter: &[u8]) -> Option<(quil_types::execution::ShardPath, [u8; 32])> {
     let (_, bits) = quil_forest::decode_shard_filter_or_root(filter, 32)?;
     if bits.len() > 256 {
@@ -997,6 +1006,7 @@ pub(super) fn shard_range(filter: &[u8]) -> Option<(quil_types::execution::Shard
 }
 
 /// One store's contribution to a page.
+#[cfg(any(test, feature = "confidential-tokens"))]
 struct StorePage<T> {
     entries: Vec<([u8; 32], T)>,
     cursor: Option<[u8; 32]>,
@@ -1069,6 +1079,7 @@ pub(crate) fn shard_paths_cover_application(paths: &[Vec<bool>]) -> bool {
     covers(paths, &mut Vec::new())
 }
 
+#[cfg(any(test, feature = "confidential-tokens"))]
 fn composite_page<T>(
     composite_scans: &parking_lot::Mutex<std::collections::HashMap<[u8; 32], CompositeScan>>,
     local: Vec<(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)>,
@@ -1096,6 +1107,7 @@ fn composite_page<T>(
     )
 }
 
+#[cfg(any(test, feature = "confidential-tokens"))]
 fn composite_page_with_coin_domain<T>(
     composite_scans: &parking_lot::Mutex<std::collections::HashMap<[u8; 32], CompositeScan>>,
     local: &[(Vec<u8>, Arc<quil_hypergraph::HypergraphCrdt>)],
@@ -1281,8 +1293,8 @@ fn composite_page_with_coin_domain<T>(
     }
 }
 
+#[cfg(feature = "confidential-tokens")]
 impl CrdtCoinWitness {
-    #[cfg(feature = "confidential-tokens")]
     fn coin_sources(
         &self,
         domain: &[u8; 32],
@@ -1295,7 +1307,6 @@ impl CrdtCoinWitness {
         }
     }
 
-    #[cfg(feature = "confidential-tokens")]
     fn coin_scan_sources(
         &self,
         domain: &[u8; 32],
@@ -1340,7 +1351,6 @@ impl CrdtCoinWitness {
         })
     }
 
-    #[cfg(feature = "confidential-tokens")]
     fn composite_coin_snapshot_cursor(
         &self,
         domain: &[u8; 32],
@@ -1419,7 +1429,6 @@ impl CrdtCoinWitness {
     /// application: each coin is looked up in the store whose range holds its
     /// address (that store's index is the only one that has it), and all of them
     /// are folded against the same canonical root read from GLOBAL.
-    #[cfg(feature = "confidential-tokens")]
     fn canonical_witnesses_across_stores(
         &self,
         domain: &[u8; 32],
@@ -1506,7 +1515,6 @@ impl CrdtCoinWitness {
 
     /// The coin witness index for `domain`: a worker's own index (started on
     /// first use) when a thread worker holds the application.
-    #[cfg(feature = "confidential-tokens")]
     fn witness_index_for(&self, domain: &[u8; 32]) -> Arc<crate::witness_index::NodeWitnessIndex> {
         match self.worker_state(domain) {
             None => self.witness_index.clone(),
@@ -2265,6 +2273,7 @@ async fn publish_shard_submission<H>(
         via: Vec::new(),
         direct: false,
         ack: None,
+        received: None,
     }) {
         Ok(()) if no_peer => {
             if let Some((attempts, ongoing_secs)) = submission_undelivered_report(domain) {
@@ -2946,6 +2955,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     let coin_provider: Arc<CrdtCoinWitness> = Arc::new(CrdtCoinWitness {
         crdt: crdt.clone(),
         clock: clock_store.clone() as Arc<dyn quil_types::store::ClockStore>,
+        #[cfg(feature = "confidential-tokens")]
         network,
         #[cfg(feature = "confidential-tokens")]
         coin_feed_issuer: {
@@ -3028,7 +3038,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 anchor
             }) as Arc<dyn Fn() -> Option<u64> + Send + Sync>
         },
+        #[cfg(feature = "confidential-tokens")]
         worker_app_states: worker_app_states.clone(),
+        #[cfg(feature = "confidential-tokens")]
         composite_scans: parking_lot::Mutex::new(std::collections::HashMap::new()),
         #[cfg(feature = "confidential-tokens")]
         spawner: spawner.clone(),
@@ -4354,6 +4366,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     }
     let node_rpc = node_rpc_builder;
 
+    sup.run_until_cancelled("rpc-traffic-log", |_token| crate::rpc_traffic_log::run());
+
     let stream_addr = match crate::util::multiaddr::stream_listen_host_port(
         &config.p2p.stream_listen_multiaddr,
     ) {
@@ -4394,13 +4408,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         );
         sup.spawn("node-grpc-server", move |node_grpc_token| async move {
             info!(addr = %addr, "starting NodeService gRPC (plaintext, qclient-facing)");
-            tonic::transport::Server::builder()
-                // h2 PING-based reaping of dead clients. Without it a
-                // peer that vanishes without FIN holds its fd forever
-                // and the fd count grows monotonically.
-                .http2_keepalive_interval(Some(std::time::Duration::from_secs(20)))
-                .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
-                .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
+            node_service_server()
                 .add_service(node_rpc_service)
                 .serve_with_shutdown(addr, async move {
                     node_grpc_token.cancelled().await;
@@ -5114,10 +5122,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 // Bound what one connection and one request may hold.
                 .max_concurrent_streams(PEER_MAX_STREAMS_PER_CONNECTION)
                 .timeout(PEER_REQUEST_TIMEOUT)
-                // Count every inbound RPC by method path
-                // (`rpc_requests_total{path=...}`) — cheap counter bump, no
+                // Count every inbound RPC and its bytes by method; no
                 // request buffering.
-                .layer(crate::rpc_metrics::RpcMetricsLayer)
+                .layer(crate::rpc_metrics::RpcMetricsLayer::peer_listener())
                 .add_service(global_service)
                 .add_service(app_shard_service)
                 .add_service(key_registry_service)
@@ -5154,6 +5161,20 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     }
 
     Ok(())
+}
+
+/// The NodeService listener's server, which counts the calls it serves.
+fn node_service_server() -> tonic::transport::Server<
+    tower::layer::util::Stack<crate::rpc_metrics::RpcMetricsLayer, tower::layer::util::Identity>,
+> {
+    tonic::transport::Server::builder()
+        // h2 PING-based reaping of dead clients. Without it a peer that
+        // vanishes without FIN holds its fd forever and the fd count grows
+        // monotonically.
+        .http2_keepalive_interval(Some(std::time::Duration::from_secs(20)))
+        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
+        .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
+        .layer(crate::rpc_metrics::RpcMetricsLayer::node_service())
 }
 
 /// The stream addresses of a peer onion circuits may traverse: one whose
@@ -8748,6 +8769,7 @@ mod submit_sender_tests {
             via: PeerId::random().to_bytes(),
             direct: false,
             ack: None,
+            received: None,
         }
     }
 
@@ -9890,6 +9912,7 @@ mod shard_submission_tests {
                 via: Vec::new(),
                 direct: false,
                 ack: None,
+                received: None,
             })
             .unwrap();
         let server = node_rpc(node.p2p.clone(), loopback, engines_of(&[app]));
@@ -10049,5 +10072,44 @@ mod worker_stream_limit_tests {
             sized.is_some_and(|bytes| bytes > limit as u64),
             "refused size unnamed: {sized:?} from {status}"
         );
+    }
+}
+
+#[cfg(test)]
+mod node_service_traffic_tests {
+    use quil_types::proto::node::node_service_client::NodeServiceClient;
+    use quil_types::proto::node::node_service_server::NodeServiceServer;
+    use quil_types::proto::node::GetNodeInfoRequest;
+
+    /// The NodeService listener counts the calls it serves, as its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_node_service_listener_counts_its_calls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            super::node_service_server()
+                .add_service(NodeServiceServer::new(quil_rpc::NodeRpcServer::default()))
+                .serve_with_incoming(incoming),
+        );
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = NodeServiceClient::new(channel);
+        client.get_node_info(GetNodeInfoRequest {}).await.unwrap();
+        let counted: Vec<_> = quil_rpc::rpc_traffic::node_service()
+            .take()
+            .into_iter()
+            .map(|method| (method.method, method.calls, method.callers))
+            .collect();
+        assert_eq!(
+            counted,
+            [("NodeService/GetNodeInfo", 1, 1)],
+            "the listener's calls"
+        );
+        assert_eq!(quil_rpc::rpc_traffic::peer_listener().take(), []);
     }
 }

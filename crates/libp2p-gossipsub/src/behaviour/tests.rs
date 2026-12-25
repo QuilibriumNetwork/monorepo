@@ -1258,6 +1258,7 @@ fn test_handle_iwant_msg_but_already_sent_idontwant() {
         HandlerEvent::Message {
             rpc,
             invalid_messages: vec![],
+            received: Instant::now(),
         },
     );
 
@@ -3147,6 +3148,7 @@ fn test_ignore_rpc_from_peers_below_graylist_threshold() {
                 control_msgs: vec![control_action],
             },
             invalid_messages: Vec::new(),
+            received: Instant::now(),
         },
     );
 
@@ -3173,6 +3175,7 @@ fn test_ignore_rpc_from_peers_below_graylist_threshold() {
                 control_msgs: vec![control_action],
             },
             invalid_messages: Vec::new(),
+            received: Instant::now(),
         },
     );
 
@@ -3784,6 +3787,7 @@ fn test_scoring_p4_invalid_signature() {
                 control_msgs: vec![],
             },
             invalid_messages: vec![(m, ValidationError::InvalidSignature)],
+            received: Instant::now(),
         },
     );
 
@@ -3830,6 +3834,7 @@ fn test_scoring_p7_invalid_signature_on_unscored_topic() {
                     control_msgs: vec![],
                 },
                 invalid_messages: vec![(m, error)],
+                received: Instant::now(),
             },
         );
     }
@@ -5347,6 +5352,7 @@ fn test_subscribe_and_graft_with_negative_score() {
                         HandlerEvent::Message {
                             rpc: proto_to_message(&rpc.into_protobuf()),
                             invalid_messages: vec![],
+                            received: Instant::now(),
                         },
                     );
                 }
@@ -5559,6 +5565,7 @@ fn refused_key_types_are_dropped_without_penalty() {
                     control_msgs: vec![],
                 },
                 invalid_messages: vec![(message(), error)],
+                received: Instant::now(),
             },
         );
     };
@@ -5745,6 +5752,7 @@ fn parses_idontwant() {
         HandlerEvent::Message {
             rpc,
             invalid_messages: vec![],
+            received: Instant::now(),
         },
     );
     let peer = gs.connected_peers.get_mut(&peers[1]).unwrap();
@@ -6787,6 +6795,57 @@ fn test_publish_large_message_with_specific_transmit_size_config() {
     );
 }
 
+/// The message event carries when the codec read its RPC, not when the
+/// behaviour got to it.
+#[test]
+fn a_message_event_says_when_its_rpc_was_read() {
+    let (mut gs, peers, _, topic_hashes) = inject_nodes1()
+        .peer_no(1)
+        .topics(vec![String::from("test")])
+        .to_subscribe(true)
+        .gs_config(
+            ConfigBuilder::default()
+                .validation_mode(ValidationMode::None)
+                .build()
+                .unwrap(),
+        )
+        .create_network();
+    let message = RawMessage {
+        source: Some(peers[0]),
+        data: vec![7; 16],
+        sequence_number: Some(1),
+        topic: topic_hashes[0].clone(),
+        signature: None,
+        key: None,
+        validated: false,
+    };
+    let read = Instant::now()
+        .checked_sub(Duration::from_secs(5))
+        .expect("the clock runs for over 5 s");
+    gs.on_connection_handler_event(
+        peers[0],
+        ConnectionId::new_unchecked(0),
+        HandlerEvent::Message {
+            rpc: Rpc {
+                messages: vec![message],
+                subscriptions: vec![],
+                control_msgs: vec![],
+            },
+            invalid_messages: vec![],
+            received: read,
+        },
+    );
+    let received = gs.events.iter().find_map(|event| match event {
+        ToSwarm::GenerateEvent(Event::Message { received, .. }) => Some(*received),
+        _ => None,
+    });
+    assert_eq!(
+        received,
+        Some(Some(read)),
+        "the event says when its RPC was read"
+    );
+}
+
 #[test]
 fn test_validation_error_message_size_too_large_topic_specific() {
     let topic = Topic::new("test");
@@ -6827,6 +6886,7 @@ fn test_validation_error_message_size_too_large_topic_specific() {
                 control_msgs: vec![],
             },
             invalid_messages: vec![],
+            received: Instant::now(),
         },
     );
 
@@ -6836,6 +6896,7 @@ fn test_validation_error_message_size_too_large_topic_specific() {
             propagation_source,
             message_id: _,
             message,
+            ..
         }) => {
             assert_eq!(propagation_source, peers[0]);
             assert_eq!(message.data.len(), max_size + 1);
@@ -6877,6 +6938,7 @@ fn test_validation_error_message_size_too_large_topic_specific() {
         HandlerEvent::Message {
             rpc,
             invalid_messages,
+            ..
         } => {
             assert!(
                 rpc.messages.is_empty(),
@@ -6931,6 +6993,7 @@ fn test_validation_message_size_within_topic_specific() {
                 control_msgs: vec![],
             },
             invalid_messages: vec![],
+            received: Instant::now(),
         },
     );
 
@@ -6940,6 +7003,7 @@ fn test_validation_message_size_within_topic_specific() {
             propagation_source,
             message_id: _,
             message,
+            ..
         }) => {
             assert_eq!(propagation_source, peers[0]);
             assert_eq!(message.data.len(), max_size - 100);
@@ -6981,6 +7045,7 @@ fn test_validation_message_size_within_topic_specific() {
         HandlerEvent::Message {
             rpc,
             invalid_messages,
+            ..
         } => {
             assert_eq!(rpc.messages.len(), 1, "One valid message should be present");
             assert!(invalid_messages.is_empty(), "No messages should be invalid");

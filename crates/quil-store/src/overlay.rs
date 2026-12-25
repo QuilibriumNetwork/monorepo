@@ -310,6 +310,8 @@ pub(crate) struct OverlayBatch {
     mutations: Vec<OverlayMutation>,
     bytes: usize,
     failure: Option<String>,
+    /// The failure is one of the delta totals, which larger limits lift.
+    over_total: bool,
     limits: OverlayLimits,
 }
 
@@ -330,6 +332,7 @@ impl OverlayBatch {
             None
         };
         if let Some(problem) = problem {
+            self.over_total = size.is_some_and(|size| size <= self.limits.max_record_bytes);
             self.failure = Some(problem.into());
             return false;
         }
@@ -358,11 +361,16 @@ impl OverlayBatch {
                 .push(OverlayMutation::DeleteRange(lower.to_vec(), upper.to_vec()));
         }
     }
-    fn check(&self) -> Result<()> {
-        match &self.failure {
-            Some(e) => Err(error(e)),
-            None => Ok(()),
+    /// A failed staging, recorded on the branch it was for.
+    fn check(&self, db: &OverlayDb) -> Result<()> {
+        let Some(failure) = &self.failure else {
+            return Ok(());
+        };
+        db.0.record_execution_failure();
+        if self.over_total {
+            db.0.record_over_total();
         }
+        Err(error(failure))
     }
 }
 
@@ -379,6 +387,7 @@ impl OverlayTxn {
                 mutations: Vec::new(),
                 bytes: 0,
                 failure: None,
+                over_total: false,
                 limits: db.0.limits(),
             }),
             db,
@@ -400,7 +409,7 @@ impl OverlayTxn {
 
     pub(crate) fn reset_coin_projection(&self) -> Result<()> {
         let mut batch = self.batch.lock().unwrap();
-        self.check_batch(&batch)?;
+        batch.check(&self.db)?;
         batch.projection_reset = true;
         Ok(())
     }
@@ -409,7 +418,7 @@ impl OverlayTxn {
     /// staged frame. The legacy Transaction::get contract remains unchanged.
     pub(crate) fn get_staged(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let batch = self.batch.lock().unwrap();
-        self.check_batch(&batch)?;
+        batch.check(&self.db)?;
         for mutation in batch.mutations.iter().rev() {
             match mutation {
                 OverlayMutation::Put(k, v) if k == key => return Ok(Some(v.clone())),
@@ -431,13 +440,6 @@ impl OverlayTxn {
             .failure
             .get_or_insert_with(|| cause.to_string());
     }
-
-    fn check_batch(&self, batch: &OverlayBatch) -> Result<()> {
-        batch.check().map_err(|error| {
-            self.db.0.record_execution_failure();
-            error
-        })
-    }
 }
 
 impl Transaction for OverlayTxn {
@@ -447,24 +449,21 @@ impl Transaction for OverlayTxn {
     fn set(&self, key: &[u8], value: &[u8]) -> Result<()> {
         let mut batch = self.batch.lock().unwrap();
         batch.put(key, value);
-        self.check_batch(&batch)
+        batch.check(&self.db)
     }
     fn delete(&self, key: &[u8]) -> Result<()> {
         let mut batch = self.batch.lock().unwrap();
         batch.delete(key);
-        self.check_batch(&batch)
+        batch.check(&self.db)
     }
     fn delete_range(&self, lower: &[u8], upper: &[u8]) -> Result<()> {
         let mut batch = self.batch.lock().unwrap();
         batch.delete_range(lower, upper);
-        self.check_batch(&batch)
+        batch.check(&self.db)
     }
     fn commit(self: Box<Self>) -> Result<()> {
         let batch = self.batch.into_inner().unwrap();
-        batch.check().map_err(|error| {
-            self.db.0.record_execution_failure();
-            error
-        })?;
+        batch.check(&self.db)?;
         if batch.projection_reset {
             self.db
                 .0

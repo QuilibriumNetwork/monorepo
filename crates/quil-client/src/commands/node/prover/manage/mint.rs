@@ -46,6 +46,7 @@ pub enum Status {
     /// The node did not answer, or not in time.
     NoAnswer,
     /// The file does not decode as a mint of this network.
+    #[cfg(feature = "confidential-tokens")]
     Unreadable,
 }
 
@@ -63,6 +64,7 @@ impl Status {
             Self::Reported(State::Unspecified) => "unknown",
             Self::NotReported => "not reported",
             Self::NoAnswer => "no answer",
+            #[cfg(feature = "confidential-tokens")]
             Self::Unreadable => "unreadable",
         }
     }
@@ -111,6 +113,13 @@ fn saved_notice(saved: &[Saved]) -> Option<String> {
 }
 
 /// Which stage a confirmation is for.
+#[cfg_attr(
+    not(feature = "native-proof"),
+    allow(
+        dead_code,
+        reason = "only native-proof builds prepare a confirmation; every build renders it"
+    )
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stage {
     Authorize,
@@ -143,6 +152,13 @@ impl Preview {
 }
 
 /// What a running mint or claim reports.
+#[cfg_attr(
+    not(feature = "native-proof"),
+    allow(
+        dead_code,
+        reason = "only native-proof runs report these; the panel handles them in every build"
+    )
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
     Proving,
@@ -669,7 +685,7 @@ mod mint_tests {
         );
     }
 
-    const ALL: [Status; 10] = [
+    const ALL: &[Status] = &[
         Status::Claimed,
         Status::Reported(MintAuthorizationState::Claimable),
         Status::Reported(MintAuthorizationState::AwaitingCitableRoot),
@@ -679,6 +695,7 @@ mod mint_tests {
         Status::Reported(MintAuthorizationState::Unspecified),
         Status::NotReported,
         Status::NoAnswer,
+        #[cfg(feature = "confidential-tokens")]
         Status::Unreadable,
     ];
 
@@ -700,7 +717,7 @@ mod mint_tests {
     fn c_refuses_only_a_claimed_authorization() {
         let mut m = Model::new();
         m.coins.focus = CoinsFocus::Middle;
-        for status in ALL {
+        for &status in ALL {
             m.coins.mint.dialog = None;
             m.coins.mint.saved = saved(&[status]);
             let sent = request_claim(&mut m);

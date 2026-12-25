@@ -41,6 +41,7 @@ use quil_types::store::{
 use quil_types::thread_probe::Section;
 
 use crate::addressing::{shard_key_for_location, Location};
+use crate::shared_map::SharedMap;
 
 pub use crate::snapshot::{GenerationHandle, SnapshotManager};
 
@@ -1031,7 +1032,7 @@ fn expand_uniform_prefixes(depth: u32) -> Vec<Vec<u32>> {
 
 /// Per-shard committed metadata surfaced to the consensus materializer
 /// (`ProverShardUpdate` reads `shard_count`/`state_size`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardMetadata {
     /// The four 32-byte phase roots (`state_roots`).
     pub commitment: Vec<Vec<u8>>,
@@ -1501,7 +1502,7 @@ pub struct HypergraphCrdt {
     /// the app address (`shard.l2`); for a split app (QUIL) it is the app
     /// address ‖ the sub-shard prefix, so each of the 64 sub-shard trees tracks
     /// its own version.
-    phase_versions: RwLock<HashMap<(Vec<u8>, usize), u64>>,
+    phase_versions: RwLock<SharedMap<(Vec<u8>, usize), u64>>,
     /// The exact JMT version each Level-1 global bucket tree (keyed by first
     /// address byte `0..=255`) was last committed at — the L1 analogue of
     /// [`phase_versions`](Self::phase_versions). Seeded from the persisted
@@ -1517,7 +1518,7 @@ pub struct HypergraphCrdt {
     /// this from the shards store so `commit_inner` splits + aggregates exactly
     /// the apps' real, possibly non-uniform, shard sets (matching the converter).
     #[allow(clippy::type_complexity)]
-    app_shard_prefixes: RwLock<HashMap<[u8; 32], Vec<Vec<u32>>>>,
+    app_shard_prefixes: RwLock<SharedMap<[u8; 32], Vec<Vec<u32>>>>,
     /// DEEP-BIFURCATION: each app's shard address BIT-PATHS, stored
     /// DIRECTLY (not derived from `app_shard_prefixes` via
     /// `canonical_shard_bit_paths`, which can't carry a bit-path that skips
@@ -1527,7 +1528,7 @@ pub struct HypergraphCrdt {
     /// indexes both. Empty by default (canonical source); populated at the
     /// deep-bifurcation flag day.
     #[allow(clippy::type_complexity)]
-    app_shard_bit_paths: RwLock<HashMap<[u8; 32], Vec<Vec<bool>>>>,
+    app_shard_bit_paths: RwLock<SharedMap<[u8; 32], Vec<Vec<bool>>>>,
     /// Layout changes whose size buckets have not yet been rebuilt. Capturing
     /// such an intermediate configuration for execution is forbidden.
     layout_rebuilds: RwLock<std::collections::HashSet<[u8; 32]>>,
@@ -1538,7 +1539,7 @@ pub struct HypergraphCrdt {
     /// Ancillary execution records, co-committed with forest state and cursor.
     pending_records: RwLock<BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
     /// Latest committed per-shard metadata.
-    shard_metadata: RwLock<HashMap<ShardKey, ShardMetadata>>,
+    shard_metadata: RwLock<SharedMap<ShardKey, ShardMetadata>>,
     /// Per-sub-shard live state metadata: `forest shard_id -> (raw_count, size)`.
     /// `size` is the LIVE byte size accounting for ALL four phases — Σ present
     /// vertices' blob size (adds MINUS removes) + Σ present hyperedges' blob size
@@ -1551,7 +1552,15 @@ pub struct HypergraphCrdt {
     /// ([`Self::activate_exact_sizes`]) `size` is the raw sum of committed
     /// leaf sizes, adds minus removal tombstones, which may be negative;
     /// readers count each bucket as at least zero.
-    sub_meta: RwLock<HashMap<Vec<u8>, (u64, i128)>>,
+    sub_meta: RwLock<SharedMap<Vec<u8>, (u64, i128)>>,
+    /// A captured branch's maps as its capture found them, which its own
+    /// changes are measured against. `None`: not a branch.
+    capture_base: Option<Arc<execution_capture::CapturedMaps>>,
+    /// The maps whose tree heads the last capture found right, and the point
+    /// the store then had. A branch's are its `capture_base`.
+    captured_heads: std::sync::Mutex<Option<execution_capture::CapturedHeads>>,
+    /// Which captures of this state were reported, shared with its branches.
+    capture_reports: Arc<execution_capture::CaptureReports>,
     /// Each `sub_meta` bucket staging changed since the last commit, with its
     /// value before (`None`: absent), so discarding staged mutations restores
     /// the sizes they counted ([`Self::discard_staged_mutations`]).
@@ -1649,6 +1658,7 @@ impl HypergraphCrdt {
             _ => return Vec::new(),
         };
         let mut out: Vec<(usize, u64, i128)> = deserialize_buckets(&blob)
+            .unwrap_or_default()
             .into_iter()
             .filter(|(k, _)| k.starts_with(&app[..]))
             .map(|(k, (c, s))| (k.len(), c, s))
@@ -1663,7 +1673,7 @@ impl HypergraphCrdt {
     pub fn persisted_size_bucket(&self, key: &[u8]) -> Option<(u64, i128)> {
         let read_txn = self.store.new_transaction(false).ok()?;
         let blob = read_txn.get(SIZE_BUCKETS_KEY).ok()??;
-        deserialize_buckets(&blob).get(key).copied()
+        deserialize_buckets(&blob)?.get(key).copied()
     }
 
     /// READ-ONLY diagnostic (see [`AppForestStats`]): resolve each tree's exact
@@ -1722,16 +1732,19 @@ impl HypergraphCrdt {
             forest_write_lock: std::sync::Mutex::new(()),
             prover_root_by_frame: RwLock::new(std::collections::BTreeMap::new()),
             world_size_by_frame: RwLock::new(std::collections::BTreeMap::new()),
-            phase_versions: RwLock::new(HashMap::new()),
+            phase_versions: Default::default(),
             global_versions: RwLock::new(HashMap::new()),
-            app_shard_prefixes: RwLock::new(HashMap::new()),
-            app_shard_bit_paths: RwLock::new(HashMap::new()),
+            app_shard_prefixes: Default::default(),
+            app_shard_bit_paths: Default::default(),
             layout_rebuilds: RwLock::new(std::collections::HashSet::new()),
             pending: RwLock::new(HashMap::new()),
             pending_blobs: RwLock::new(HashMap::new()),
             pending_records: RwLock::new(BTreeMap::new()),
-            shard_metadata: RwLock::new(HashMap::new()),
-            sub_meta: RwLock::new(HashMap::new()),
+            shard_metadata: Default::default(),
+            sub_meta: Default::default(),
+            capture_base: None,
+            captured_heads: Default::default(),
+            capture_reports: Default::default(),
             staged_sizes_base: RwLock::new(HashMap::new()),
             sizes_warmed: AtomicBool::new(false),
             exact_sizes: AtomicBool::new(false),
@@ -2190,7 +2203,9 @@ impl HypergraphCrdt {
             }
         };
         drop(w);
-        if changed || !self.buckets_match_current_prefixes(&[app], &self.sub_meta.read().unwrap()) {
+        if changed
+            || !self.buckets_match_current_prefixes(&[app], self.sub_meta.read().unwrap().keys())
+        {
             self.layout_rebuilds.write().unwrap().insert(app);
         }
         changed
@@ -3467,10 +3482,10 @@ impl HypergraphCrdt {
         // restart loads the small per-sub-shard baseline (O(#sub-shards)) instead
         // of re-streaming the whole state. The buckets already reflect this
         // frame's committed mutations (they are bumped at stage time).
-        txn.set(
-            SIZE_BUCKETS_KEY,
-            &serialize_buckets(&self.sub_meta.read().unwrap()),
-        )?;
+        let changes_sizes = pending
+            .iter()
+            .any(|((shard, _), leaves)| shard.l2 != [0xFFu8; 32] && !leaves.is_empty());
+        self.stage_size_record(txn.as_ref(), changes_sizes)?;
         timing.records = lap();
         // The kept prover-shard rows take this batch's own writes, as the
         // write barrier records them; an error drops them all.
@@ -3713,20 +3728,6 @@ impl HypergraphCrdt {
             .fold((0u64, 0i128), |(c, s), (pc, ps)| (c + pc, s + ps))
     }
 
-    /// Load (or, on first upgrade, compute) the per-sub-shard live-size buckets.
-    /// MUST be called ONCE at startup, BEFORE any frame is processed (mutation
-    /// counters accumulate on top). Idempotent (`sizes_warmed`).
-    ///
-    /// FAST PATH: the buckets are persisted atomically with every commit (see
-    /// `commit_inner`), keyed `SIZE_BUCKETS_KEY`, so a restart just deserializes
-    /// the SMALL per-sub-shard map — O(#sub-shards), never O(state).
-    ///
-    /// COLD PATH (no persisted baseline — a freshly upgraded / migrated store):
-    /// stream each committed app's vertex-adds (raw count for every leaf, live
-    /// size only for present not-tombstoned leaves) + present hyperedge-adds,
-    /// bucket by the forest partition, then persist. `apps` is the COMPLETE set
-    /// of committed app addresses (the node passes it from
-    /// `shards_store.range_app_shards()`). Runs at most once ever.
     /// Whether a size-bucket map is keyed consistently with each app's CURRENT
     /// `app_prefixes` — every bucket key for an app must be one of that app's
     /// current-prefix shard ids (`addr_path_shard_id(app, prefix)`). A cache
@@ -3735,27 +3736,26 @@ impl HypergraphCrdt {
     /// fails this, so [`warm_sizes`] rebuilds instead of restoring stale keys.
     /// Missing expected keys are fine (a shard with no data has no bucket); only
     /// UNEXPECTED keys (belonging to a prior encoding/partition) reject the cache.
-    fn buckets_match_current_prefixes(
+    fn buckets_match_current_prefixes<'a>(
         &self,
         apps: &[[u8; 32]],
-        m: &HashMap<Vec<u8>, (u64, i128)>,
+        mut buckets: impl Iterator<Item = &'a Vec<u8>>,
     ) -> bool {
-        for &app in apps {
-            if app == [0xFFu8; 32] {
-                continue; // prover shard excluded from world size (never bucketed)
-            }
-            let expected: std::collections::HashSet<Vec<u8>> = self
-                .app_prefixes(&app)
-                .iter()
-                .map(|p| Forest::addr_path_shard_id(&app, p))
-                .collect();
-            for k in m.keys() {
-                if k.starts_with(&app[..]) && !expected.contains(k) {
-                    return false;
-                }
-            }
-        }
-        true
+        let expected: HashMap<[u8; 32], std::collections::HashSet<Vec<u8>>> = apps
+            .iter()
+            // prover shard excluded from world size (never bucketed)
+            .filter(|app| **app != [0xFFu8; 32])
+            .map(|app| {
+                let shards = self.app_prefixes(app);
+                let shards = shards.iter().map(|p| Forest::addr_path_shard_id(app, p));
+                (*app, shards.collect())
+            })
+            .collect();
+        buckets.all(|key| {
+            key.first_chunk::<32>()
+                .and_then(|app| expected.get(app))
+                .is_none_or(|shards| shards.contains(key))
+        })
     }
 
     /// Re-key a stale-encoded bucket map to the CURRENT prefixes by canonical
@@ -3823,6 +3823,17 @@ impl HypergraphCrdt {
         Some(out)
     }
 
+    /// Load the per-sub-shard live-size buckets. MUST be called once at startup,
+    /// BEFORE any frame is processed (mutation counters accumulate on top).
+    /// Idempotent (`sizes_warmed`).
+    ///
+    /// Every commit persists the buckets of all applications as one record, so
+    /// a restart restores them in O(#sub-shards). `apps` are the applications
+    /// with shard rows: one whose stored buckets no longer match its layout is
+    /// sized again, alone ([`Self::sizes_for_current_layouts`]). Without a
+    /// record that decodes, every application of the committed tree is
+    /// ([`Self::sizes_from_committed_tree`]). An error leaves the record and
+    /// the buckets in memory as they were.
     pub fn warm_sizes(&self, apps: &[[u8; 32]]) -> Result<()> {
         let _commit_guard = self.commit_lock.lock().map_err(|_| {
             QuilError::ExecutionUnavailable("size warm commit lock poisoned".into())
@@ -3841,81 +3852,179 @@ impl HypergraphCrdt {
         if self.sizes_warmed.load(Ordering::Acquire) {
             return Ok(());
         }
-        // Fast path: restore the persisted buckets — but ONLY if their key
-        // encoding still matches the CURRENT prefixes. The cache is keyed
-        // `addr_path_shard_id(app, prefix)` for the prefixes in force when it was
-        // written; if the shard set has since been re-encoded (a byte-suffix →
-        // sentinel grid reset), a blind restore reinstates STALE keys that
-        // `sub_meta_for` — which folds by the current sentinel prefixes — can never
-        // match, zeroing GetAppShards sizes and the reward basis (post-reset
-        // "no join candidates / no rewards"). On mismatch: keep the current
-        // in-memory buckets if a `rebucket_app` this boot already re-keyed them to
-        // the current prefixes (the `refresh_crdt_shard_prefixes` path), re-persist,
-        // and skip the rescan; otherwise fall through to a fresh scan that re-keys.
-        let (blob, exact) = {
-            let read_txn = self.store.new_transaction(false)?;
-            (
-                read_txn.get(SIZE_BUCKETS_KEY)?,
-                read_txn.get(SIZE_EXACT_KEY)?.as_deref() == Some(SIZE_EXACT_VERSION),
-            )
-        };
+        let started = std::time::Instant::now();
+        let (record, exact) = self
+            .read_size_record()
+            .map_err(|e| size_error("read the stored application sizes", e))?;
         // Buckets persisted since the exact-size rebuild count exactly.
         if exact {
             self.exact_sizes.store(true, Ordering::Release);
         }
-        if let Some(blob) = blob {
-            let restored = deserialize_buckets(&blob);
-            if self.buckets_match_current_prefixes(apps, &restored) {
-                *self.sub_meta.write().unwrap() = restored;
-                self.sizes_warmed.store(true, Ordering::Release);
-                self.layout_rebuilds
-                    .write()
-                    .unwrap()
-                    .retain(|app| !apps.contains(app));
-                return Ok(());
-            }
-            // Stale encoding (a byte-suffix→sentinel grid flip since the cache was
-            // written). Prefer, in order: the already-rebuilt in-memory buckets (a
-            // `rebucket_app` this boot); a no-rescan TRANSCODE that re-keys the
-            // stale buckets to the current prefixes by canonical bit-path (a
-            // byte-suffix `[i]` bucket and the sentinel `binary(i)` bucket carry the
-            // same `(count,size)`); else fall through to a full cold scan.
-            let current = self.sub_meta.read().unwrap().clone();
-            let replacement =
-                if !current.is_empty() && self.buckets_match_current_prefixes(apps, &current) {
-                    Some(current)
-                } else {
-                    self.transcode_buckets_to_current(apps, &restored)
-                };
-            if let Some(buckets) = replacement {
-                let txn = self.store.new_transaction(false)?;
-                txn.set(SIZE_BUCKETS_KEY, &serialize_buckets(&buckets))?;
-                txn.commit()?;
-                *self.sub_meta.write().unwrap() = buckets;
-                self.sizes_warmed.store(true, Ordering::Release);
-                self.layout_rebuilds
-                    .write()
-                    .unwrap()
-                    .retain(|app| !apps.contains(app));
-                return Ok(());
-            }
+        let stored = record.as_deref().and_then(deserialize_buckets);
+        if let (Some(record), None) = (&record, &stored) {
+            tracing::warn!(
+                record_bytes = record.len(),
+                "stored application sizes do not decode; rebuilding them from the committed tree"
+            );
         }
-        let mut buckets: HashMap<Vec<u8>, (u64, i128)> = HashMap::new();
-        for &app in apps {
-            self.forest_app_buckets(&app, &mut buckets)?;
+        let restored = stored.is_some();
+        let (buckets, rebuilt) = match stored {
+            Some(stored) => self.sizes_for_current_layouts(apps, stored, exact),
+            None => self.sizes_from_committed_tree(apps, exact),
         }
-        // Persist the freshly-computed baseline so subsequent restarts take the
-        // fast path.
-        let txn = self.store.new_transaction(false)?;
-        txn.set(SIZE_BUCKETS_KEY, &serialize_buckets(&buckets))?;
-        txn.commit()?;
-        *self.sub_meta.write().unwrap() = buckets;
+        .map_err(|e| size_error("rebuild application sizes from the committed tree", e))?;
+        let serialized = serialize_buckets(&buckets);
+        if !restored || rebuilt > 0 {
+            self.write_size_record(&serialized)
+                .map_err(|e| size_error("store the rebuilt application sizes", e))?;
+        }
+        let applications: std::collections::HashSet<&[u8]> =
+            buckets.keys().filter_map(|key| key.get(..32)).collect();
+        tracing::info!(
+            applications = applications.len(),
+            buckets = buckets.len(),
+            record_bytes = serialized.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            source = if restored { "restored" } else { "rebuilt" },
+            rebuilt_applications = rebuilt,
+            "application sizes loaded"
+        );
+        *self.sub_meta.write().unwrap() = buckets.into();
         self.sizes_warmed.store(true, Ordering::Release);
         self.layout_rebuilds
             .write()
             .unwrap()
             .retain(|app| !apps.contains(app));
         Ok(())
+    }
+
+    /// The stored size record, and whether its sizes count exactly.
+    fn read_size_record(&self) -> Result<(Option<Vec<u8>>, bool)> {
+        let txn = self.store.new_transaction(false)?;
+        Ok((
+            txn.get(SIZE_BUCKETS_KEY)?,
+            txn.get(SIZE_EXACT_KEY)?.as_deref() == Some(SIZE_EXACT_VERSION),
+        ))
+    }
+
+    fn write_size_record(&self, record: &[u8]) -> Result<()> {
+        let txn = self.store.new_transaction(false)?;
+        txn.set(SIZE_BUCKETS_KEY, record)?;
+        txn.commit()
+    }
+
+    /// `stored` with the buckets of each of `apps` whose layout changed since
+    /// they were written replaced, and how many were: by the buckets this boot
+    /// already rebuilt in memory (by the legacy rule, so not under `exact`),
+    /// else by a re-keying when only the shards' encoding changed, else from
+    /// the forest. Every other application keeps its stored buckets: legacy
+    /// sizes depend on the order of past writes, which a rebuild cannot see.
+    fn sizes_for_current_layouts(
+        &self,
+        apps: &[[u8; 32]],
+        mut stored: SizeBuckets,
+        exact: bool,
+    ) -> Result<(SizeBuckets, usize)> {
+        // One pass for all of them: most starts find no layout changed.
+        if self.buckets_match_current_prefixes(apps, stored.keys()) {
+            return Ok((stored, 0));
+        }
+        fn of_app<'a>(
+            app: &[u8; 32],
+            buckets: impl Iterator<Item = (&'a Vec<u8>, &'a (u64, i128))>,
+        ) -> SizeBuckets {
+            buckets
+                .filter(|(key, _)| key.starts_with(app))
+                .map(|(key, value)| (key.clone(), *value))
+                .collect()
+        }
+        let mut rebuilt = 0;
+        for app in apps {
+            let own = of_app(app, stored.iter());
+            if self.buckets_match_current_prefixes(&[*app], own.keys()) {
+                continue;
+            }
+            let in_memory = of_app(app, self.sub_meta.read().unwrap().iter());
+            let fresh = if !exact
+                && !in_memory.is_empty()
+                && self.buckets_match_current_prefixes(&[*app], in_memory.keys())
+            {
+                in_memory
+            } else if let Some(re_keyed) = self.transcode_buckets_to_current(&[*app], &own) {
+                re_keyed
+            } else {
+                let mut fresh = HashMap::new();
+                self.forest_app_buckets_with(app, &mut fresh, exact)?;
+                fresh
+            };
+            stored.retain(|key, _| !key.starts_with(app));
+            stored.extend(fresh);
+            rebuilt += 1;
+        }
+        Ok((stored, rebuilt))
+    }
+
+    /// The buckets of every application the committed tree holds, and how many
+    /// applications that is. Per application on the unified tree O(shards ×
+    /// depth) reads of the size index, off it a scan of its leaves.
+    fn sizes_from_committed_tree(
+        &self,
+        apps: &[[u8; 32]],
+        exact: bool,
+    ) -> Result<(SizeBuckets, usize)> {
+        let all = self.committed_applications(apps)?;
+        let mut buckets = HashMap::new();
+        for app in &all {
+            self.forest_app_buckets_with(app, &mut buckets, exact)?;
+        }
+        Ok((buckets, all.len()))
+    }
+
+    /// `apps` and every application the forest has a tree for, with or without
+    /// shard rows, except the global prover tree. Costs one key read per
+    /// shard and phase tree ([`Forest::committed_shard_ids`]).
+    fn committed_applications(
+        &self,
+        apps: &[[u8; 32]],
+    ) -> Result<std::collections::BTreeSet<[u8; 32]>> {
+        let ids = self
+            .forest
+            .read()
+            .map_err(|_| {
+                QuilError::ExecutionUnavailable("size accounting forest lock poisoned".into())
+            })?
+            .committed_shard_ids()
+            .map_err(|e| {
+                QuilError::ExecutionUnavailable(format!("list committed applications: {e}"))
+            })?;
+        let mut all: std::collections::BTreeSet<[u8; 32]> = apps.iter().copied().collect();
+        all.extend(
+            ids.iter()
+                .filter_map(|id| <[u8; 32]>::try_from(id.get(..32)?).ok()),
+        );
+        all.remove(&[0xFFu8; 32]);
+        Ok(all)
+    }
+
+    /// Stage the size record of a commit. The buckets in memory are complete
+    /// only once loaded ([`Self::warm_sizes`]): until then a commit never
+    /// writes them, and one that `changes_sizes` drops the record it makes
+    /// stale, so the next start rebuilds it from the tree.
+    fn stage_size_record(
+        &self,
+        txn: &dyn quil_types::store::Transaction,
+        changes_sizes: bool,
+    ) -> Result<()> {
+        if self.sizes_warmed.load(Ordering::Acquire) {
+            txn.set(
+                SIZE_BUCKETS_KEY,
+                &serialize_buckets(self.sub_meta.read().unwrap().iter()),
+            )
+        } else if changes_sizes {
+            txn.delete(SIZE_BUCKETS_KEY)
+        } else {
+            Ok(())
+        }
     }
 
     /// One-time backfill of the forest Merkle-sum size index (the per-node
@@ -4337,7 +4446,7 @@ impl HypergraphCrdt {
         let mut m = self.sub_meta.write().unwrap();
         // Drop every bucket belonging to this app (keys are `app(32) ‖ prefix`),
         // clearing the orphaned parent/ancestor buckets, then install the fresh set.
-        m.retain(|k, _| !k.starts_with(&app[..]));
+        m.retain_keys(|k| !k.starts_with(&app[..]));
         for (k, v) in fresh {
             m.insert(k, v);
         }
@@ -4361,8 +4470,8 @@ impl HypergraphCrdt {
     /// the rule ([`Self::warm_sizes`]). From then on a mutation counts the
     /// change in its leaf's size, so the incremental buckets, a rebuild and
     /// the leaf scan agree on every node whatever its restart or sync
-    /// history. `apps` adds to the applications this CRDT knows of; the
-    /// global prover tree stays excluded. Cost per unified application:
+    /// history. `apps` adds to the applications this CRDT and its forest know
+    /// of; the global prover tree stays excluded. Cost per unified application:
     /// O(shards × depth) reads of the size index (a full leaf scan off the
     /// unified tree), plus one leaf read per staged leaf. `None` once active.
     pub fn activate_exact_sizes(&self, apps: &[[u8; 32]]) -> Result<Option<ExactSizeRebuild>> {
@@ -4373,7 +4482,7 @@ impl HypergraphCrdt {
             return Ok(None);
         }
         let started = std::time::Instant::now();
-        let mut all: std::collections::BTreeSet<[u8; 32]> = apps.iter().copied().collect();
+        let mut all = self.committed_applications(apps)?;
         all.extend(self.app_shard_prefixes.read().unwrap().keys().copied());
         all.extend(
             self.sub_meta
@@ -4422,7 +4531,7 @@ impl HypergraphCrdt {
                 entry.1 += if *phase_idx % 2 == 0 { change } else { -change };
             }
         }
-        *self.sub_meta.write().unwrap() = buckets;
+        *self.sub_meta.write().unwrap() = buckets.into();
         // The rebuilt sizes count staged leaves exactly; sizes from before
         // the rebuild must never be restored over them.
         self.staged_sizes_base.write().unwrap().clear();
@@ -4431,6 +4540,7 @@ impl HypergraphCrdt {
             .unwrap()
             .retain(|app| !all.contains(app));
         self.exact_sizes.store(true, Ordering::Release);
+        self.sizes_warmed.store(true, Ordering::Release);
         Ok(Some(ExactSizeRebuild {
             apps: all.len(),
             shards,
@@ -5293,10 +5403,13 @@ impl HypergraphCrdt {
         // their size changes here, in the same transaction as the leaves.
         let sizes = self.synced_size_changes(&forest, &app, plan.phase_idx, leaves)?;
         if !sizes.is_empty() {
-            if let Some(blob) = txn.get(SIZE_BUCKETS_KEY)? {
-                let mut persisted = deserialize_buckets(&blob);
+            // A record that does not decode stays, for the next start to
+            // rebuild.
+            let record = txn.get(SIZE_BUCKETS_KEY)?;
+            if let Some(persisted) = record.as_deref().and_then(deserialize_buckets) {
+                let mut persisted = persisted.into();
                 apply_size_changes(&mut persisted, &sizes);
-                txn.set(SIZE_BUCKETS_KEY, &serialize_buckets(&persisted))?;
+                txn.set(SIZE_BUCKETS_KEY, &serialize_buckets(persisted.iter()))?;
             }
         }
         // A scope that began empty is complete after every chunk. Repair of
@@ -8696,6 +8809,9 @@ impl HypergraphCrdt {
     }
 }
 
+/// Raw leaf count and live size per shard id.
+type SizeBuckets = HashMap<Vec<u8>, (u64, i128)>;
+
 /// Whether an id's 6-bit-nibble representation begins with `path`. The KZG
 /// vector trie branched 64-ary (6 bits per level); the PoRep path is such a
 /// nibble sequence. Bytes are big-endian bit order.
@@ -8714,53 +8830,58 @@ const SIZE_EXACT_KEY: &[u8] = b"hgsz:exact";
 const SIZE_EXACT_VERSION: &[u8] = b"2";
 
 /// Add `(bucket, count, size)` changes to a size bucket map.
-fn apply_size_changes(m: &mut HashMap<Vec<u8>, (u64, i128)>, changes: &[(Vec<u8>, i64, i128)]) {
+fn apply_size_changes(m: &mut SharedMap<Vec<u8>, (u64, i128)>, changes: &[(Vec<u8>, i64, i128)]) {
     for (key, count, size) in changes {
-        let entry = m.entry(key.clone()).or_insert((0, 0));
-        entry.0 = entry.0.saturating_add_signed(*count);
-        entry.1 = entry.1.saturating_add(*size);
+        let (counted, sized) = m.get(key).copied().unwrap_or((0, 0));
+        m.insert(
+            key.clone(),
+            (
+                counted.saturating_add_signed(*count),
+                sized.saturating_add(*size),
+            ),
+        );
     }
 }
 
 /// `[count u32][ (klen u32)(shard_id)(count u64)(size i128) ]*` — the persisted
 /// per-sub-shard `(raw_count, live_size)` map. Small (one entry per sub-shard).
-fn serialize_buckets(m: &HashMap<Vec<u8>, (u64, i128)>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + m.len() * 40);
-    out.extend_from_slice(&(m.len() as u32).to_be_bytes());
-    for (k, (c, s)) in m {
+fn serialize_buckets<'a>(
+    buckets: impl IntoIterator<Item = (&'a Vec<u8>, &'a (u64, i128))>,
+) -> Vec<u8> {
+    let mut out = vec![0; 4];
+    let mut count = 0u32;
+    for (k, (c, s)) in buckets {
+        count += 1;
         out.extend_from_slice(&(k.len() as u32).to_be_bytes());
         out.extend_from_slice(k);
         out.extend_from_slice(&c.to_be_bytes());
         out.extend_from_slice(&s.to_be_bytes());
     }
+    out[..4].copy_from_slice(&count.to_be_bytes());
     out
 }
 
-fn deserialize_buckets(b: &[u8]) -> HashMap<Vec<u8>, (u64, i128)> {
+/// The map [`serialize_buckets`] wrote, or `None` unless the record is whole.
+fn deserialize_buckets(record: &[u8]) -> Option<HashMap<Vec<u8>, (u64, i128)>> {
+    let (entries, mut rest) = record.split_first_chunk::<4>()?;
     let mut m = HashMap::new();
-    if b.len() < 4 {
-        return m;
+    for _ in 0..u32::from_be_bytes(*entries) {
+        let (key_len, tail) = rest.split_first_chunk::<4>()?;
+        let (key, tail) = tail.split_at_checked(u32::from_be_bytes(*key_len) as usize)?;
+        let (count, tail) = tail.split_first_chunk::<8>()?;
+        let (size, tail) = tail.split_first_chunk::<16>()?;
+        m.insert(
+            key.to_vec(),
+            (u64::from_be_bytes(*count), i128::from_be_bytes(*size)),
+        );
+        rest = tail;
     }
-    let n = u32::from_be_bytes(b[0..4].try_into().unwrap());
-    let mut i = 4usize;
-    for _ in 0..n {
-        if i + 4 > b.len() {
-            break;
-        }
-        let kl = u32::from_be_bytes(b[i..i + 4].try_into().unwrap()) as usize;
-        i += 4;
-        if i + kl + 8 + 16 > b.len() {
-            break;
-        }
-        let k = b[i..i + kl].to_vec();
-        i += kl;
-        let c = u64::from_be_bytes(b[i..i + 8].try_into().unwrap());
-        i += 8;
-        let s = i128::from_be_bytes(b[i..i + 16].try_into().unwrap());
-        i += 16;
-        m.insert(k, (c, s));
-    }
-    m
+    rest.is_empty().then_some(m)
+}
+
+/// `error` with the step of the size accounting that failed.
+fn size_error(step: &str, error: QuilError) -> QuilError {
+    QuilError::ExecutionUnavailable(format!("could not {step}: {error}"))
 }
 
 /// The lowest and highest data address a 64-byte id matching `path` can have:
@@ -9123,7 +9244,9 @@ mod size_index_tests {
         c.add_vertex(&at(app, 0x80, 0x02, 0x02), b"coin-b").unwrap();
         c.commit(4).unwrap();
 
-        let incremental = nonzero(&c.sub_meta.read().unwrap());
+        let kept =
+            deserialize_buckets(&serialize_buckets(c.sub_meta.read().unwrap().iter())).unwrap();
+        let incremental = nonzero(&kept);
         let mut forest = HashMap::new();
         c.forest_app_buckets(&app, &mut forest).unwrap();
         let mut scan = HashMap::new();
@@ -10603,6 +10726,29 @@ mod synced_size_tests {
         );
     }
 
+    /// A stored size record that does not decode is left for the next start to
+    /// rebuild: a sync must not write it back as the few sizes it could read.
+    #[test]
+    fn a_sync_leaves_a_record_that_does_not_decode() {
+        let app = [0x76; 32];
+        let source = node(Arc::new(MemStore::new()), app);
+        source
+            .add_vertex(&location(app, 0x10), &[0x10; 48])
+            .unwrap();
+        source.commit(1).unwrap();
+        let store = Arc::new(MemStore::new());
+        let target = node(store.clone(), app);
+        let txn = store.new_transaction(false).unwrap();
+        txn.set(SIZE_BUCKETS_KEY, b"cut").unwrap();
+        txn.commit().unwrap();
+        sync_adds(&source, &target, app);
+        let txn = store.new_transaction(false).unwrap();
+        assert_eq!(
+            txn.get(SIZE_BUCKETS_KEY).unwrap().as_deref(),
+            Some(&b"cut"[..])
+        );
+    }
+
     /// Buckets persisted under the first exact rule may lack synced state,
     /// so a store carrying them rebuilds once from the committed leaves.
     #[test]
@@ -10623,11 +10769,7 @@ mod synced_size_tests {
         // the heads a RocksDB forest persists.
         let reopened = Arc::new(HypergraphCrdt::new(store, Arc::new(StubProver)));
         reopened.set_forest(crdt.forest.read().unwrap().clone());
-        reopened
-            .phase_versions
-            .write()
-            .unwrap()
-            .extend(crdt.phase_versions.read().unwrap().clone());
+        *reopened.phase_versions.write().unwrap() = crdt.phase_versions.read().unwrap().clone();
         reopened.set_unified_tree(true);
         reopened.warm_sizes(&[app]).unwrap();
         assert!(

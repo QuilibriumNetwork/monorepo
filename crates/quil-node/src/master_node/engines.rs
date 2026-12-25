@@ -239,18 +239,7 @@ pub(crate) fn init_engines(
     // passed through `add_vertex`, so without this they'd be omitted. Steady-state
     // growth is then tracked incrementally. Runs AFTER the size-index backfill so
     // any forest recompute here reads a warm index (see the note above).
-    info!(
-        apps = committed_apps.len(),
-        "seeding per-sub-shard live-size baseline (one-time; persisted after)"
-    );
-    if let Err(e) = crdt.warm_sizes(&committed_apps) {
-        tracing::warn!(error = %e, "warm_sizes (live-size baseline) failed");
-    } else {
-        info!(
-            apps = committed_apps.len(),
-            "seeded per-sub-shard live-size baseline"
-        );
-    }
+    load_application_sizes(crdt.as_ref(), &committed_apps)?;
     // From the exact state-size epoch sizes count every committed leaf
     // exactly. `warm_sizes` keeps the rule on a store already switched; a
     // node resuming at or past the epoch without it rebuilds here, before it
@@ -495,7 +484,7 @@ pub(crate) fn refresh_crdt_shard_prefixes(
 pub(crate) fn reprime_after_genesis(
     crdt: &quil_hypergraph::HypergraphCrdt,
     shards_store: &dyn quil_types::store::ShardsStore,
-) {
+) -> anyhow::Result<()> {
     // 1. Re-feed the (now-populated) shard-prefix sets so `commit_inner`
     //    aggregates the seeded/registered sub-shards.
     let apps = refresh_crdt_shard_prefixes(crdt, shards_store);
@@ -521,9 +510,7 @@ pub(crate) fn reprime_after_genesis(
     //    (the seeded coins never passed through `add_vertex`, so the reward
     //    `state_size` denominator would omit them without this).
     if !committed_apps.is_empty() {
-        if let Err(e) = crdt.warm_sizes(&committed_apps) {
-            warn!(error = %e, "reprime_after_genesis: warm_sizes failed");
-        }
+        load_application_sizes(crdt, &committed_apps)?;
     }
     // 4. Eager commit so the seeded shard's committed phase roots are stable +
     //    non-zero BEFORE the first frame is proposed/verified.
@@ -535,4 +522,21 @@ pub(crate) fn reprime_after_genesis(
         ),
         Err(e) => warn!(error = %e, "reprime_after_genesis: eager commit failed"),
     }
+    Ok(())
+}
+
+/// Load the application sizes before any frame is processed. The GLOBAL roots
+/// carry them, so a master without them must not start: it would compute other
+/// roots than its peers. The stored sizes stay as they were.
+fn load_application_sizes(
+    crdt: &quil_hypergraph::HypergraphCrdt,
+    apps: &[[u8; 32]],
+) -> anyhow::Result<()> {
+    crdt.warm_sizes(apps).map_err(|error| {
+        tracing::error!(
+            %error,
+            "application sizes not loaded; the node stops, its stored sizes are unchanged. Check the disk, its free space and earlier store errors, then start the node again"
+        );
+        anyhow::anyhow!("load application sizes: {error}")
+    })
 }

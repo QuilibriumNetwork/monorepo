@@ -1069,6 +1069,13 @@ impl ExecutionOverlay {
         self.lock_cleanup().reads.over_total.load(Ordering::Acquire)
     }
 
+    /// Record that a write batch not applied yet passed one of the delta
+    /// totals on its own ([`Self::over_total`]).
+    pub fn record_over_total(&self) {
+        let inner = self.lock_cleanup();
+        inner.reads.over_total.store(true, Ordering::Release);
+    }
+
     /// The captured view this branch's family reads; `None` once closed.
     pub fn view(&self) -> Option<ExecutionView> {
         let inner = self.lock_cleanup();
@@ -1218,6 +1225,18 @@ impl ExecutionOverlay {
     /// deleted range reaches into one of them, whose keys cannot be listed.
     pub fn written_keys_under(&self, prefixes: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
         self.lock_cleanup().delta.written_keys_under(prefixes)
+    }
+
+    /// The tree heads this branch and its ancestors wrote in the forest in
+    /// `namespace`; `None` when a range of that forest's keys was deleted.
+    pub(crate) fn tree_heads_written(&self, namespace: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let delta = self.lock_cleanup().delta.clone();
+        let forest = [namespace.to_vec()];
+        let mut ranges = delta.ranges.iter();
+        if ranges.any(|(start, end)| crate::database::range_meets(&forest, start, end)) {
+            return None;
+        }
+        delta.written_keys_under(&[crate::database::tree_head_prefix(namespace)])
     }
 
     /// Sticky storage-failure evidence, independent of whether a caller

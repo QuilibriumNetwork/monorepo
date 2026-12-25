@@ -71,6 +71,7 @@ fn main() {
         println!("cargo:warning={warning}");
     }
     println!("cargo:rustc-env=QUIL_SOURCE_COMMIT={}", source.id);
-    let dirty = if source.dirty { "+dirty" } else { "" };
+    println!("cargo:rustc-env=QUIL_SOURCE_SUFFIX={}", source.suffix());
+    let dirty = if source.dirty { "1" } else { "" };
     println!("cargo:rustc-env=QUIL_SOURCE_DIRTY={dirty}");
 }

@@ -333,10 +333,19 @@ const MASTER_MIN_BLOB_BYTES: u64 = 8 << 10;
 /// next: a flush writes at most a memtable's.
 const BLOB_FILE_BYTES: u64 = 256 << 20;
 /// Garbage collection rewrites the live values of the oldest quarter of a
-/// store's blob files as compactions read their keys: the oldest hold the
-/// most dead chunks (evictions drop the oldest epochs'), so a byte freed
-/// costs least there.
-pub(crate) const BLOB_GC_AGE_CUTOFF: f64 = 0.25;
+/// worker store's blob files as compactions read their keys: the oldest
+/// hold the most dead chunks (evictions drop the oldest epochs'), so a byte
+/// freed costs least there.
+const BLOB_GC_AGE_CUTOFF: f64 = 0.25;
+/// No garbage collection in a master's store while it opens and runs: its
+/// request bodies die in the order they were written, so their blob files
+/// go whole, with no live value to move. A few table files hold the keys of
+/// them all, so with a cutoff each compaction of the dead ones' keys moved
+/// every live body under it: on a regular node in 2026-12, at 0.25, 3.7
+/// bytes for each byte of bodies flushed. A request prune raises the cutoff
+/// while dead values pile up in files that also hold live ones
+/// (`RocksClockStore::collect_mixed_blob_files`).
+pub(crate) const MASTER_BLOB_GC_AGE_CUTOFF: f64 = 0.0;
 /// Once a quarter of the oldest blob files' bytes is dead, RocksDB
 /// compacts the table files that keep them, rewriting their live values:
 /// dead chunks there take at most about a third of the live ones' space,
@@ -355,8 +364,9 @@ const BLOB_GC_FORCE_THRESHOLD: f64 = 0.25;
 /// its master store wrote 231 GB a day compacting, 79% of it rewrite, the
 /// request bodies 14-36% of what it took in. A dead value becomes blob
 /// garbage when a compaction drops its key; a blob file wholly garbage is
-/// deleted, and garbage collection ([`BLOB_GC_AGE_CUTOFF`],
-/// [`BLOB_GC_FORCE_THRESHOLD`]) rewrites the live values of the oldest.
+/// deleted, and garbage collection rewrites the live values of the oldest
+/// files, up to the share `gc_age_cutoff` of them ([`BLOB_GC_AGE_CUTOFF`],
+/// [`MASTER_BLOB_GC_AGE_CUTOFF`], [`BLOB_GC_FORCE_THRESHOLD`]).
 ///
 /// Blob files are written and synced by the flush or compaction whose
 /// table files reference them, before those enter the store, so a crash
@@ -371,13 +381,14 @@ fn keep_large_values_in_blob_files(
     opts: &mut rocksdb::Options,
     min_bytes: u64,
     compression: rocksdb::DBCompressionType,
+    gc_age_cutoff: f64,
 ) {
     opts.set_enable_blob_files(true);
     opts.set_min_blob_size(min_bytes);
     opts.set_blob_file_size(BLOB_FILE_BYTES);
     opts.set_blob_compression_type(compression);
     opts.set_enable_blob_gc(true);
-    opts.set_blob_gc_age_cutoff(BLOB_GC_AGE_CUTOFF);
+    opts.set_blob_gc_age_cutoff(gc_age_cutoff);
     opts.set_blob_gc_force_threshold(BLOB_GC_FORCE_THRESHOLD);
 }
 
@@ -427,6 +438,7 @@ fn open_keeping_chunks_apart(
         &mut chunks,
         MIN_BLOB_BYTES,
         rocksdb::DBCompressionType::None,
+        BLOB_GC_AGE_CUTOFF,
     );
     let mut db_opts = default.clone();
     db_opts.create_missing_column_families(true);
@@ -880,6 +892,7 @@ impl RocksDb {
                 &mut opts,
                 MASTER_MIN_BLOB_BYTES,
                 rocksdb::DBCompressionType::Lz4,
+                MASTER_BLOB_GC_AGE_CUTOFF,
             );
         }
 
@@ -1694,23 +1707,31 @@ impl store::KvDb for RocksDb {
     /// The compaction runs with the blob garbage collection age cutoff of
     /// the family holding the blob files (the chunks', where the store
     /// keeps them apart) at 1.0, every blob file then counting as old, and
-    /// then restores [`BLOB_GC_AGE_CUTOFF`]; automatic compactions
+    /// then restores that family's own: [`BLOB_GC_AGE_CUTOFF`] for the
+    /// chunks', [`MASTER_BLOB_GC_AGE_CUTOFF`] for the default one, which
+    /// only a master's store keeps blob files in. Automatic compactions
     /// meanwhile collect as it does. A failed restore is the error, naming
     /// the option: it stays at 1.0 until the store reopens, every automatic
     /// compaction collecting all the blob files it reads.
     fn compact_collecting_blobs(&self, start: &[u8], end: &[u8]) -> Result<bool> {
-        let cutoff = |cutoff: &str| {
-            let option = [("blob_garbage_collection_age_cutoff", cutoff)];
-            match chunk_family(&self.db) {
+        let family = chunk_family(&self.db);
+        let own = match family {
+            Some(_) => BLOB_GC_AGE_CUTOFF,
+            None => MASTER_BLOB_GC_AGE_CUTOFF,
+        };
+        let set_cutoff = |cutoff: f64| {
+            let cutoff = cutoff.to_string();
+            let option = [("blob_garbage_collection_age_cutoff", cutoff.as_str())];
+            match family {
                 Some(family) => self.db.set_options_cf(family, &option),
                 None => self.db.set_options(&option),
             }
         };
-        cutoff("1.0").map_err(|e| QuilError::Store(e.to_string()))?;
+        set_cutoff(1.0).map_err(|e| QuilError::Store(e.to_string()))?;
         let compacted = self.compact_reclaiming(start, end, 0);
-        cutoff(&BLOB_GC_AGE_CUTOFF.to_string()).map_err(|e| {
+        set_cutoff(own).map_err(|e| {
             QuilError::Store(format!(
-                "restoring blob_garbage_collection_age_cutoff to {BLOB_GC_AGE_CUTOFF} failed: \
+                "restoring blob_garbage_collection_age_cutoff to {own} failed: \
                  it stays 1.0 until the node restarts, so every compaction rewrites all the \
                  blob files it reads: {e}"
             ))
@@ -2258,6 +2279,78 @@ mod compaction_damage_tests {
                 .set(&chunk(0, 0), &value(0, 0))
                 .expect("the store still writes");
             assert_eq!(store.get(&chunk(1, 1)).unwrap(), Some(value(1, 1)));
+        }
+    }
+
+    /// A store of `class` at `dir` with values in blob files, the first
+    /// deleted, and one the compaction keeps damaged if `damaged`; the
+    /// result of a compaction of them all collecting every blob file.
+    fn collected(
+        dir: &Path,
+        class: crate::write_stats::StoreClass,
+        damaged: bool,
+    ) -> (RocksDb, Result<bool>) {
+        use crate::test_damage::{flip_in_blob_file, noise};
+        let (start, end) = crate::replica_store::CHUNK_KEYS;
+        let chunk = |n: u8| [start, &[n]].concat();
+        let value = |n: u8| noise(u64::from(n) + 1, MIN_BLOB_BYTES as usize);
+        let store = RocksDb::open_counted(dir, class).unwrap();
+        for n in 0..4 {
+            store.set(&chunk(n), &value(n)).unwrap();
+        }
+        store.inner().flush().unwrap();
+        store.delete(&chunk(0)).unwrap();
+        store.inner().flush().unwrap();
+        if damaged {
+            flip_in_blob_file(dir, &value(2));
+        }
+        let compacted = KvDb::compact_collecting_blobs(&store, start, end);
+        (store, compacted)
+    }
+
+    /// The stores that keep blob files, the family that does, and the age
+    /// cutoff it opens with.
+    const COLLECTED: [(crate::write_stats::StoreClass, &str, f64); 2] = [
+        (
+            crate::write_stats::StoreClass::Master,
+            rocksdb::DEFAULT_COLUMN_FAMILY_NAME,
+            0.0,
+        ),
+        (
+            crate::write_stats::StoreClass::Workers,
+            quil_forest::REPLICA_CHUNKS_FAMILY,
+            0.25,
+        ),
+    ];
+
+    /// A compaction collecting every blob file leaves the family the age
+    /// cutoff it had: a master's 0, or its later compactions move the live
+    /// request bodies, a worker's chunks theirs.
+    #[test]
+    fn a_collecting_compaction_restores_its_familys_own_cutoff() {
+        use crate::test_damage::blob_age_cutoff;
+        for (class, family, own) in COLLECTED {
+            let dir = tempfile::tempdir().unwrap();
+            drop(RocksDb::open_counted(dir.path(), class).unwrap());
+            assert_eq!(blob_age_cutoff(dir.path(), family), own, "{family} opens");
+            let (_store, compacted) = collected(dir.path(), class, false);
+            assert!(matches!(compacted, Ok(true)), "{family}: {compacted:?}");
+            let left = blob_age_cutoff(dir.path(), family);
+            assert_eq!(left, own, "CUTOFF-NOT-RESTORED in {family}");
+        }
+    }
+
+    /// So does one that meets a damaged value and fails.
+    #[test]
+    fn a_failed_collecting_compaction_restores_the_cutoff_too() {
+        use crate::test_damage::blob_age_cutoff;
+        for (class, family, own) in COLLECTED {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, compacted) = collected(dir.path(), class, true);
+            assert!(compacted.is_err(), "{family}: the damaged value is met");
+            let left = blob_age_cutoff(dir.path(), family);
+            assert_eq!(left, own, "CUTOFF-LEFT-RAISED in {family}");
+            store.set(b"probe", b"1").expect("the store still writes");
         }
     }
 

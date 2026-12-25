@@ -412,6 +412,7 @@ impl ConsensusIntake {
                 from,
                 direct: false,
                 ack: None,
+                received: None,
             },
             _admission: admission,
         };

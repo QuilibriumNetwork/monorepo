@@ -134,6 +134,8 @@ pub enum BlossomSubEvent {
         propagation_source: PeerId,
         message_id: Vec<u8>,
         message: pb::Message,
+        /// When it was read off its connection.
+        received: Option<std::time::Instant>,
     },
     /// A peer subscribed to a bitmask.
     Subscribed { peer_id: PeerId, bitmask: Vec<u8> },
@@ -1241,6 +1243,7 @@ impl NetworkBehaviour for BlossomSubBehaviour {
                         propagation_source,
                         message_id,
                         message,
+                        received,
                     } => {
                         let bitmask = bitmask_from_topic(&message.topic);
                         // `validate_messages()` is on, so we must report an
@@ -1269,6 +1272,7 @@ impl NetworkBehaviour for BlossomSubBehaviour {
                                 propagation_source,
                                 message_id: message_id.0,
                                 message: to_pb_message(message, bitmask),
+                                received,
                             }));
                         }
                         // Rejected / ignored: don't surface, keep polling.

@@ -30,6 +30,7 @@ fn read(id: &str, dirty: bool) -> Commit {
     Commit {
         id: id.into(),
         dirty,
+        unchecked: false,
         unread: None,
     }
 }
@@ -43,6 +44,13 @@ fn an_override_names_the_commit_without_git() {
     assert_eq!(
         commit::resolve(Some(&format!(" {sha256}+dirty\n")), no_git),
         Ok(read(&sha256, true))
+    );
+    // An image build that read HEAD itself: named, not claimed clean.
+    let unchecked = commit::resolve(Some(&format!("{SHA1}+unchecked")), no_git).unwrap();
+    assert_eq!(
+        (unchecked.id.as_str(), unchecked.dirty, unchecked.suffix()),
+        (SHA1, false, "+unchecked"),
+        "UNCHECKED-LABEL"
     );
     // Empty is unset: git names it.
     assert_eq!(

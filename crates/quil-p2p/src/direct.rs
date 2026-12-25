@@ -397,6 +397,8 @@ impl std::fmt::Debug for DirectAck {
 pub struct DirectRequest {
     pub bitmask: Vec<u8>,
     pub data: Vec<u8>,
+    /// When an inbound request's last byte was read. Not on the wire.
+    pub received: Option<Instant>,
 }
 
 /// What became of one direct send.
@@ -670,7 +672,11 @@ impl libp2p::request_response::Codec for DirectCodec {
     {
         let bitmask = read_prefixed(io, MAX_DIRECT_BITMASK).await?;
         let data = read_prefixed(io, MAX_DIRECT_DATA).await?;
-        Ok(DirectRequest { bitmask, data })
+        Ok(DirectRequest {
+            bitmask,
+            data,
+            received: Some(Instant::now()),
+        })
     }
 
     async fn read_response<T>(
@@ -741,6 +747,7 @@ mod tests {
             let request = DirectRequest {
                 bitmask: vec![1, 2, 3],
                 data: vec![9; 1000],
+                received: None,
             };
             let mut wire = futures::io::Cursor::new(Vec::new());
             DirectCodec
@@ -748,13 +755,16 @@ mod tests {
                 .await
                 .unwrap();
             let mut read = futures::io::Cursor::new(wire.into_inner());
-            assert_eq!(
-                DirectCodec
-                    .read_request(&protocol, &mut read)
-                    .await
-                    .unwrap(),
-                request
+            let before = Instant::now();
+            let mut arrived = DirectCodec
+                .read_request(&protocol, &mut read)
+                .await
+                .unwrap();
+            assert!(
+                arrived.received.take().is_some_and(|at| at >= before),
+                "an inbound request says when it was read"
             );
+            assert_eq!(arrived, request);
 
             // "Taken" only on the newer protocol, where "queued" has its own
             // byte; on the earlier one every acceptance reads as "queued".
@@ -795,6 +805,7 @@ mod tests {
             let oversized = DirectRequest {
                 bitmask: vec![0; MAX_DIRECT_BITMASK + 1],
                 data: Vec::new(),
+                received: None,
             };
             let mut wire = futures::io::Cursor::new(Vec::new());
             assert!(DirectCodec
@@ -944,6 +955,7 @@ mod tests {
             via: vec![3, 4],
             direct: false,
             ack: None,
+            received: None,
         };
         stats.note_gossip_receive(&tx.try_send(message(10)));
         let full = tx.try_send(message(20));

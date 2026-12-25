@@ -327,6 +327,7 @@ impl DirectGlobalConsensusPublisher {
                             via: Vec::new(),
                             direct: false,
                             ack: None,
+                            received: None,
                         })
                         .await;
                     Ok(())

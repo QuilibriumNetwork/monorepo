@@ -89,7 +89,7 @@ pub(crate) async fn start(
     ) {
         tracing::info!("Phase-3 JMT forest installed — committing state to the forest");
     }
-    crate::master_node::worker_manager::initialize_worker_size_accounting(&crdt, "worker");
+    crate::master_node::worker_manager::initialize_worker_size_accounting(&crdt, "worker")?;
     if let (true, Some(policy)) = (
         crdt.forest_is_persistent(),
         quil_hypergraph::RetentionPolicy::from_env(false),
@@ -612,9 +612,13 @@ pub(crate) async fn start(
                 match rx.recv().await {
                     // `msg.from` is the gossip sender's PeerId — needed to
                     // resolve the committee key for inbound app-shard CW.
-                    Some(msg) => {
-                        route_worker.route_message(&msg.data, &msg.bitmask, &msg.from, &msg.via)
-                    }
+                    Some(msg) => route_worker.route_message(
+                        &msg.data,
+                        &msg.bitmask,
+                        &msg.from,
+                        &msg.via,
+                        msg.received,
+                    ),
                     None => break,
                 }
             }

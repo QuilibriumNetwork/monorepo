@@ -354,6 +354,13 @@ pub enum RemoteWorkerEvent {
     MessageSubmitted { data: Vec<u8>, bitmask: Vec<u8> },
 }
 
+/// How long a message read off its connection at `received` has waited here,
+/// for the worker it goes to: elapsed time, not a clock reading, since the
+/// worker may run on another host.
+fn waited_ms(received: Option<std::time::Instant>) -> Option<u64> {
+    received.map(|at| at.elapsed().as_millis() as u64)
+}
+
 impl RemoteWorkerManager {
     /// `worker_endpoints` maps core_id → gRPC endpoint string.
     /// These come from `config.engine.data_worker_stream_multiaddrs`.
@@ -1171,13 +1178,14 @@ impl RemoteWorkerManager {
 
     /// Hand the standalone worker running `filter` a shard consensus message
     /// a committee member (`from`, its committee key) sent this node
-    /// directly.
+    /// directly, read off its connection at `received`, if known.
     pub async fn deliver_shard_consensus(
         &self,
         filter: &[u8],
         channel: u64,
         data: Vec<u8>,
         from: Vec<u8>,
+        received: Option<std::time::Instant>,
     ) -> RemoteDelivery {
         let connection = self.workers.lock().ok().and_then(|workers| {
             workers
@@ -1194,6 +1202,7 @@ impl RemoteWorkerManager {
             channel,
             data,
             from,
+            waited_ms: waited_ms(received),
         };
         match tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -2582,6 +2591,18 @@ mod fee_relay_tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), serving).await;
     }
 
+    /// A worker is told how long the master held a message, and nothing when
+    /// the master does not know.
+    #[test]
+    fn a_worker_is_told_how_long_the_master_held_a_message() {
+        let read = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(7));
+        assert!(
+            waited_ms(read).is_some_and(|ms| ms >= 7000),
+            "the worker is told the master's wait"
+        );
+        assert_eq!(waited_ms(None), None, "an unknown wait is not sent as 0");
+    }
+
     /// A shard a worker runs consensus for is served, and a direct message
     /// for it reaches that worker; a worker build without the delivery RPC is
     /// told apart, so the master stops taking direct messages for it.
@@ -2618,14 +2639,14 @@ mod fee_relay_tests {
         assert_eq!(manager.served_filters(), vec![vec![7; 32]]);
         assert_eq!(
             manager
-                .deliver_shard_consensus(&[7; 32], 2, b"x".to_vec(), vec![5; 897])
+                .deliver_shard_consensus(&[7; 32], 2, b"x".to_vec(), vec![5; 897], None)
                 .await,
             RemoteDelivery::Unsupported,
             "this test worker lacks the RPC, like an older build"
         );
         assert_eq!(
             manager
-                .deliver_shard_consensus(&[8; 32], 2, b"x".to_vec(), vec![5; 897])
+                .deliver_shard_consensus(&[8; 32], 2, b"x".to_vec(), vec![5; 897], None)
                 .await,
             RemoteDelivery::Failed,
             "no worker runs that shard"

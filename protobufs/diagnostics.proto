@@ -240,7 +240,9 @@ message HealthReport {
   // empty when the build could not read one. Absent from nodes that
   // predate it.
   optional bytes build_commit = 16;
-  // Tracked files differed from that commit when the node was built.
+  // Tracked files differed from that commit when the node was built. False
+  // too when the build could not check: an image built without
+  // QUIL_BUILD_COMMIT, whose startup line says "+unchecked".
   bool build_dirty = 17;
   // The consent level of the grant a peer was served under: a field first
   // shared at a higher level, up to consent_levels, was withheld from it.

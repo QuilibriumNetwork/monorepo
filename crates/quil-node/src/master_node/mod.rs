@@ -2,6 +2,8 @@ mod activation_wait;
 mod archive_ingest_queue;
 #[cfg(test)]
 mod archive_verify_tests;
+#[cfg(test)]
+mod engine_start_tests;
 mod frame_observations;
 pub(crate) mod gossip_frame_store;
 mod peer_info_bounds;
@@ -387,7 +389,7 @@ pub(crate) async fn start(
     // the seeded shard root materializes lazily/non-deterministically and the
     // app-shard leader proposes a stale-zero `state_roots` that verifiers reject
     // (view-churn + journal memory leak). See `reprime_after_genesis`.
-    engines::reprime_after_genesis(crdt.as_ref(), storage.shards_store.as_ref());
+    engines::reprime_after_genesis(crdt.as_ref(), storage.shards_store.as_ref())?;
 
     // Unified-tree cutover, applied ONCE ON BOOT (not frame-gated): the whole
     // flag-day sequence (consolidate + QUIL grid → genesis + prover-tree wipe/

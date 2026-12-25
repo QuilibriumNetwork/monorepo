@@ -28,6 +28,8 @@ tracing = "0.1"
 num-bigint = "0.4"
 # Seed a RocksHypergraphStore (test-utils) in tests.
 quil-store = { path = "../quil-store", features = ["test-utils"] }
+# The stub inclusion prover.
+quil-hypergraph = { path = "../quil-hypergraph", features = ["test-utils"] }
 tempfile = "3"
 # Verify forest inclusion proofs in tests (quil-forest returns jmt proof types).
 jmt = "0.11"

@@ -904,38 +904,44 @@ impl AppSeamProposer {
     /// Peer bytes are candidates until consensus verifies them; the digest does
     /// not authenticate a claimed height. Only validated or recovered frames
     /// may populate `block_meta`. A block from a named committee member is
-    /// held as that member's ([`BlockStore::put_from`]).
+    /// held as that member's ([`BlockStore::put_from`]). `arriving` hears each
+    /// decoded block's digest and view just before it is stored.
     fn peer_ingress(self: &Arc<Self>, store: BlockStore) -> AppBlockIngress {
-        Arc::new(move |bytes: Vec<u8>, sender: Option<&[u8]>| {
-            let hold = |digest: Digest, bytes: Vec<u8>| match sender {
-                Some(sender) => store.put_from(digest, bytes, sender),
-                None => store.put(digest, bytes),
-            };
-            if Seal::is_encoding(&bytes) {
-                // A peer's terminal-seal proposal: a candidate until this
-                // member's own automaton verifies it against its parent.
-                if let Ok(seal) = Seal::decode(&bytes) {
-                    hold(digest_from_identity(seal.digest()), bytes);
+        Arc::new(
+            move |bytes: Vec<u8>, sender: Option<&[u8]>, arriving: Arriving<'_>| {
+                let hold = |digest: Digest, bytes: Vec<u8>| match sender {
+                    Some(sender) => store.put_from(digest, bytes, sender),
+                    None => store.put(digest, bytes),
+                };
+                if Seal::is_encoding(&bytes) {
+                    // A peer's terminal-seal proposal: a candidate until this
+                    // member's own automaton verifies it against its parent.
+                    if let Ok(seal) = Seal::decode(&bytes) {
+                        let digest = digest_from_identity(seal.digest());
+                        arriving(digest, seal.view);
+                        hold(digest, bytes);
+                    }
+                    return;
                 }
-                return;
-            }
-            let Some(frame) = decode_app_frame(&bytes) else {
-                tracing::debug!("cw app block ingress: undecodable frame, dropping");
-                return;
-            };
-            let Some(header) = frame.header.as_ref() else {
-                return;
-            };
-            let Some(digest) = app_frame_digest(&frame) else {
-                return;
-            };
-            let frame_number = header.frame_number;
-            hold(digest, bytes);
-            tracing::debug!(
-                frame = frame_number,
-                "cw app block ingress: stored peer frame"
-            );
-        })
+                let Some(frame) = decode_app_frame(&bytes) else {
+                    tracing::debug!("cw app block ingress: undecodable frame, dropping");
+                    return;
+                };
+                let Some(header) = frame.header.as_ref() else {
+                    return;
+                };
+                let Some(digest) = app_frame_digest(&frame) else {
+                    return;
+                };
+                let frame_number = header.frame_number;
+                arriving(digest, header.rank);
+                hold(digest, bytes);
+                tracing::debug!(
+                    frame = frame_number,
+                    "cw app block ingress: stored peer frame"
+                );
+            },
+        )
     }
 
     /// Record the height of a validated or locally recovered frame.
@@ -1976,7 +1982,7 @@ impl Held {
 
     fn action(self) -> &'static str {
         match self {
-            Held::BodyMissing => "expected to clear once archive replay materializes the frame; until then this worker follows the shard by archive replay and its seat signs little; if it recurs, check this node's link ('app shard body delivery summary' lines); report this line if it persists",
+            Held::BodyMissing => "expected to clear once archive replay materializes the frame; until then this worker follows the shard by archive replay and its seat signs little; if it recurs, 'app shard body delivery summary' lines tell this node's link from its load (arrived_late_held near arrived_late: bodies waited inside this node); report this line if it persists",
             Held::BodyMismatch => "a peer served other bytes under this digest; report this line if it persists",
             Held::SealNotPersisted => "check free space and permissions of this node's store",
             Held::SinkRefused => "the engine is busy or stalled; check this worker's materialized height",
@@ -2154,6 +2160,17 @@ impl AppSeamFinalizer {
                 quil_cw_consensus::engine_host::round_robin_leader(epoch, view, members)
             });
         self.delivery.body_missing(leader);
+    }
+
+    /// Count a body `digest` of `view` about to be stored, after `waited`
+    /// inside this node, if known. A later copy counts for nothing.
+    fn note_body_arriving(&self, digest: Digest, view: u64, waited: Option<std::time::Duration>) {
+        let Some(gave_up) = self.store.first_arrival(&digest) else {
+            return;
+        };
+        let late = gave_up || self.missing_bodies.lock().unwrap().contains(&digest);
+        self.delivery
+            .body_arrived(std::time::Instant::now(), view, late, waited);
     }
 
     /// The lowest view whose finalized body this finalizer still has to
@@ -2958,18 +2975,22 @@ pub fn restart_finalization(
     Ok(Some(verified))
 }
 
+/// Hears the digest and view of a block about to be stored.
+type Arriving<'a> = &'a dyn Fn(Digest, u64);
+
 /// Stores a delivered app block's bytes, naming the committee member that sent
-/// it when known.
-type AppBlockIngress = Arc<dyn Fn(Vec<u8>, Option<&[u8]>) + Send + Sync>;
+/// it when known, and tells [`Arriving`] of it just before.
+type AppBlockIngress = Arc<dyn Fn(Vec<u8>, Option<&[u8]>, Arriving<'_>) + Send + Sync>;
 
 /// Stores a peer-delivered app block's bytes, naming the committee member
-/// that sent it.
-pub type PeerAppBlockIngress = Arc<dyn Fn(Vec<u8>, &[u8]) + Send + Sync>;
+/// that sent it and how long the block waited inside this node, if known.
+pub type PeerAppBlockIngress =
+    Arc<dyn Fn(Vec<u8>, &[u8], Option<std::time::Duration>) + Send + Sync>;
 
 /// The engine's handle to a running simplex-backed app-shard consensus. On each
 /// inbound CW‑tagged shard‑consensus message the node demuxes the channel id:
 /// - channels 0/1/2 (vote/cert/resolver) → `inbound[channel].send(...)`;
-/// - channel 3 (block) → `ingest_block(bytes, sender)` (feeds the shared
+/// - channel 3 (block) → `ingest_block(bytes, sender, waited)` (feeds the shared
 ///   `BlockStore`).
 pub struct AppConsensusCwHandle {
     /// Declared first so it drops first: the shutdown flag is set before the
@@ -3016,7 +3037,7 @@ impl AppConsensusCwHandle {
         AppConsensusCwHandle {
             _stop_on_drop: StopOnDrop(shutdown.clone()),
             inbound: std::array::from_fn(|_| tokio::sync::mpsc::unbounded_channel().0),
-            ingest_block: Arc::new(|_: Vec<u8>, _: &[u8]| {}),
+            ingest_block: Arc::new(|_: Vec<u8>, _: &[u8], _| {}),
             shutdown,
             adopted_genesis: None,
             finalized: Default::default(),
@@ -3405,10 +3426,13 @@ pub fn activate_app_consensus_cw(
 
     // Peer ingress can store candidates, but cannot change trusted heights.
     let ingress = proposer.peer_ingress(store.clone());
-    let ingest_block: PeerAppBlockIngress = Arc::new(move |bytes: Vec<u8>, sender: &[u8]| {
-        ingress(bytes, Some(sender));
-        finalizer.retry_pending();
-    });
+    let ingest_block: PeerAppBlockIngress =
+        Arc::new(move |bytes: Vec<u8>, sender: &[u8], waited| {
+            ingress(bytes, Some(sender), &|digest, view| {
+                finalizer.note_body_arriving(digest, view, waited)
+            });
+            finalizer.retry_pending();
+        });
 
     Ok(AppConsensusCwHandle {
         _stop_on_drop: StopOnDrop(shutdown.clone()),
@@ -3509,7 +3533,7 @@ mod tests {
         let handle = AppConsensusCwHandle {
             _stop_on_drop: StopOnDrop(shutdown.clone()),
             inbound: std::array::from_fn(|_| tokio::sync::mpsc::unbounded_channel().0),
-            ingest_block: Arc::new(|_: Vec<u8>, _: &[u8]| {}),
+            ingest_block: Arc::new(|_: Vec<u8>, _: &[u8], _| {}),
             shutdown,
             adopted_genesis: None,
             finalized: Default::default(),
@@ -3556,7 +3580,7 @@ mod tests {
                 tokio::sync::mpsc::unbounded_channel().0,
                 tokio::sync::mpsc::unbounded_channel().0,
             ],
-            ingest_block: Arc::new(|_: Vec<u8>, _: &[u8]| {}),
+            ingest_block: Arc::new(|_: Vec<u8>, _: &[u8], _| {}),
             shutdown: shutdown.clone(),
             adopted_genesis: None,
             finalized: Default::default(),
@@ -3699,7 +3723,7 @@ mod tests {
         let handle = AppConsensusCwHandle {
             _stop_on_drop: StopOnDrop(shutdown.clone()),
             inbound: std::array::from_fn(|_| tokio::sync::mpsc::unbounded_channel().0),
-            ingest_block: Arc::new(|_: Vec<u8>, _: &[u8]| {}),
+            ingest_block: Arc::new(|_: Vec<u8>, _: &[u8], _| {}),
             shutdown,
             adopted_genesis: None,
             finalized: Default::default(),
@@ -4928,6 +4952,38 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// A body that arrives after its finalization counts as late once, with
+    /// the time it waited inside this node; one no one waited for, and a
+    /// later copy, do not.
+    #[test]
+    fn a_body_arriving_after_its_finalization_counts_late_once() {
+        let directory = test_directory("late-arrival");
+        let frames = linked_frames(5, 9);
+        let digest = |index: usize| app_frame_digest(&frames[index]).unwrap();
+        let delivery = Arc::new(crate::app_body_delivery::BodyDelivery::default());
+        let cursor = Arc::new(std::sync::atomic::AtomicU64::new(5));
+        let (store, finalizer) = gap_host(&directory, cursor, Default::default());
+        let finalizer = Arc::new(finalizer.with_body_delivery(delivery.clone(), 2, 5));
+        let held = Some(quil_cw_consensus::adapters::BODY_WAIT);
+
+        finalizer.on_finalized(16, digest(1), None, Some(vec![6]), true);
+        finalizer.retry_pending();
+        for _ in 0..2 {
+            finalizer.note_body_arriving(digest(1), 16, held);
+            store.put(digest(1), encode_app_frame(&frames[1]));
+        }
+        finalizer.note_body_arriving(digest(2), 17, held);
+
+        let late = delivery.late_within(std::time::Instant::now());
+        assert_eq!(
+            (late.arrived, late.timed, late.held),
+            (1, 1, 1),
+            "only the body a finalization waited for is late, once"
+        );
+        assert_eq!(delivery.bodies_in(16..=17), 2);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     /// What the summary line counts here: each finalization once, a body that
     /// came late, one that never came and the leader of the missing ones.
     #[test]
@@ -5567,7 +5623,7 @@ mod tests {
         let digest = app_frame_digest(&frame).unwrap();
         let honest = encode_app_frame(&frame);
         proposer.note_frame(digest, 7);
-        ingress(honest.clone(), None);
+        ingress(honest.clone(), None, &|_, _| {});
         assert_eq!(store.get(&digest), Some(honest.clone()));
         // A frame below those already held, such as an unfinalized parent a
         // leader re-sends, is kept under its own digest, still unvalidated.
@@ -5581,7 +5637,7 @@ mod tests {
             ..Default::default()
         };
         let older_digest = app_frame_digest(&older).unwrap();
-        ingress(encode_app_frame(&older), None);
+        ingress(encode_app_frame(&older), None, &|_, _| {});
         assert_eq!(
             store.get_with_verification(&older_digest),
             Some((encode_app_frame(&older), false))
@@ -5594,7 +5650,7 @@ mod tests {
         frame.header.as_mut().unwrap().frame_number = u64::MAX / 2;
         assert_eq!(app_frame_digest(&frame), Some(digest));
         let forged = encode_app_frame(&frame);
-        ingress(forged.clone(), None);
+        ingress(forged.clone(), None, &|_, _| {});
         // The first body stays; the different later one waits beside it.
         assert_eq!(store.get(&digest), Some(honest.clone()));
         assert_eq!(
@@ -5603,12 +5659,12 @@ mod tests {
         );
         assert_eq!(proposer.block_meta.lock().unwrap().get(&digest), Some(&7));
         store.seal(digest, honest.clone());
-        ingress(forged, None);
+        ingress(forged, None, &|_, _| {});
         assert_eq!(store.candidates(&digest), vec![honest]);
-        ingress(vec![0xff], None);
+        ingress(vec![0xff], None, &|_, _| {});
         frame.header.as_mut().unwrap().output = vec![4; 32];
         let unknown = app_frame_digest(&frame).unwrap();
-        ingress(encode_app_frame(&frame), None);
+        ingress(encode_app_frame(&frame), None, &|_, _| {});
         assert!(!proposer.block_meta.lock().unwrap().contains_key(&unknown));
         let seal = Seal {
             request: [1; 32],
@@ -5623,7 +5679,7 @@ mod tests {
             },
         };
         let bytes = seal.encode();
-        ingress(bytes.clone(), None);
+        ingress(bytes.clone(), None, &|_, _| {});
         assert_eq!(store.get(&digest_from_identity(seal.digest())), Some(bytes));
         assert_eq!(proposer.block_meta.lock().unwrap().len(), 1);
         assert_eq!(proposer.block_meta.lock().unwrap().get(&digest), Some(&7));

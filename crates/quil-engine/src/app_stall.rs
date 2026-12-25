@@ -216,18 +216,39 @@ pub(crate) struct StallVotes {
     pub proposed_views: u64,
 }
 
-/// The members of `members` by their vote in the best of the views after
-/// `since_view` up to `view`, of the last [`SCAN_VIEWS`].
+/// The views after `since_view` up to `view`, of the last [`SCAN_VIEWS`].
+pub(crate) fn scanned_views(since_view: u64, view: u64) -> std::ops::RangeInclusive<u64> {
+    (since_view + 1).max(view.saturating_sub(SCAN_VIEWS - 1))..=view
+}
+
+/// What a stall whose views drew no notarize vote points at. A leader's
+/// proposal arrives as its own notarize vote, and the body it proposes apart
+/// from it: `bodies_arrived` is how many of the views a body arrived for.
+/// Without the vote this worker has nothing to refuse or decline.
+pub(crate) fn no_proposal_action(bodies_arrived: usize) -> &'static str {
+    if bodies_arrived > 0 {
+        "leaders proposed: bodies for bodies_arrived of these views reached this node, but no notarize vote did, not \
+         even the leaders' own, so this worker had nothing to vote on; check this node's transport warnings and \
+         direct delivery; ends when a view finalizes (logged)"
+    } else {
+        "its leaders did not propose, or their proposals did not reach this node (neither a leader's vote nor a body \
+         arrived in these views); own_declined and last_declined say why this node skipped its own turns ('leader not \
+         ready to build on the parent' waits for the parent frame or for the GLOBAL head to advance); check that \
+         GLOBAL advances; ends when a view finalizes (logged)"
+    }
+}
+
+/// The members of `members` by their vote in the best of the
+/// [`scanned_views`].
 pub(crate) fn stall_votes(
     members: usize,
     since_view: u64,
     view: u64,
     signers: impl Fn(u64) -> Option<ViewSigners>,
 ) -> StallVotes {
-    let first = (since_view + 1).max(view.saturating_sub(SCAN_VIEWS - 1));
     let mut result = StallVotes::default();
     let mut best: Option<((usize, usize, u64), BTreeSet<u32>, BTreeSet<u32>)> = None;
-    for scanned in first..=view {
+    for scanned in scanned_views(since_view, view) {
         let Some(signers) = signers(scanned) else {
             continue;
         };
@@ -720,6 +741,25 @@ mod tests {
             None
         });
         assert_eq!(scanned.into_inner(), (996..=1_000).collect::<Vec<_>>());
+    }
+
+    /// A stall that drew no vote says whether its views' bodies arrived: only
+    /// those of the examined views count.
+    #[test]
+    fn a_stall_without_votes_says_whether_proposal_bodies_arrived() {
+        let delivery = crate::app_body_delivery::BodyDelivery::default();
+        let now = Instant::now();
+        let action = || no_proposal_action(delivery.bodies_in(scanned_views(10, 1_000)));
+        delivery.body_arrived(now, 984, false, None);
+        assert!(
+            action().starts_with("its leaders did not propose"),
+            "a body of an earlier view says nothing of these"
+        );
+        delivery.body_arrived(now, 985, false, None);
+        assert!(
+            action().starts_with("leaders proposed"),
+            "a proposal body arrived in these views"
+        );
     }
 
     /// A stall line's context renders each cause field, `none` or

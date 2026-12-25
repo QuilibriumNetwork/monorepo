@@ -1,0 +1,151 @@
+use super::*;
+
+fn method(method: &'static str, request_bytes: u64, response_bytes: u64) -> MethodTraffic {
+    MethodTraffic {
+        method,
+        calls: 4,
+        request_bytes,
+        response_bytes,
+        callers: 2,
+        more_callers: false,
+        busiest_response_bytes: response_bytes / 4 * 3,
+    }
+}
+
+/// The method lines and the line of the rest add up to the summary, in each
+/// direction, with more methods than get a line.
+#[test]
+fn method_lines_add_up_to_the_summary() {
+    let served: Vec<_> = (1..=10)
+        .map(|n| method("Peer/Served", n * 400_000, n * 2_000_000))
+        .collect();
+    let local = [method("Node/Served", 10, 30_000_000)];
+    let own = [method("Archive/Called", 50_000_000, 900)];
+    let report = Report::new(&served, &local, &own);
+
+    let mut lines = report.left_out_bytes;
+    for line in &report.lines {
+        match line.direction {
+            "sent" => lines.sent += line.bytes,
+            _ => lines.received += line.bytes,
+        }
+    }
+    let mut summary = Moved::default();
+    for part in [report.peer_listener, report.node_service, report.own_calls] {
+        summary.add(part.received, part.sent);
+    }
+    assert_eq!(lines, summary, "the lines add up to the summary");
+    assert_eq!(
+        summary,
+        Moved {
+            received: 55 * 400_000 + 10 + 900,
+            sent: 55 * 2_000_000 + 30_000_000 + 50_000_000,
+        }
+    );
+    assert_eq!(report.lines.len(), MAX_METHOD_LINES);
+    assert!(report.lines.is_sorted_by(|a, b| a.bytes >= b.bytes));
+    assert!(report.lines.iter().all(|line| line.bytes >= OWN_LINE_BYTES));
+    // Every method moved bytes both ways: 24 in all.
+    assert_eq!(report.left_out, 24 - MAX_METHOD_LINES);
+
+    // This node's own request is what it sends, with no callers to count.
+    let largest = &report.lines[0];
+    assert_eq!(
+        (largest.method, largest.direction, largest.callers),
+        ("Archive/Called", "sent", None)
+    );
+    let second = &report.lines[1];
+    assert_eq!(
+        (second.method, second.callers, second.busiest_caller_percent),
+        ("Node/Served", Some(2), Some(75))
+    );
+}
+
+#[test]
+fn an_interval_with_little_or_no_traffic_has_a_summary_alone() {
+    let report = Report::new(&[], &[], &[]);
+    assert_eq!((report.lines.len(), report.left_out), (0, 0));
+    let report = Report::new(&[method("Peer/Served", 5, OWN_LINE_BYTES - 1)], &[], &[]);
+    assert_eq!(
+        (report.lines.len(), report.left_out),
+        (0, 2),
+        "small methods have no line"
+    );
+}
+
+const ROUTE: &str = "\
+Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+backup0\t00000000\t010200C0\t0003\t0\t0\t600\t00000000\t0\t0\t0
+uplink0\t00000000\t010200C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+bridge0\t000200C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+const ROUTE_V6: &str = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003  uplink6
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo
+";
+const DEV: &str = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:     111       1    0    0    0     0          0         0      111       1    0    0    0     0       0          0
+uplink0: 5000000    4000    0    0    0     0          0         0  9000000    7000    0    0    0     0       0          0
+bridge0:     222       2    0    0    0     0          0         0      333       3    0    0    0     0       0          0
+";
+
+#[test]
+fn the_default_route_interfaces_bytes_are_read() {
+    assert_eq!(default_route(ROUTE, "").as_deref(), Some("uplink0"));
+    assert_eq!(default_route("", ROUTE_V6).as_deref(), Some("uplink6"));
+    let counted = Moved {
+        received: 5_000_000,
+        sent: 9_000_000,
+    };
+    assert_eq!(
+        interface_bytes(DEV, "uplink0"),
+        Some(counted),
+        "the interface's bytes"
+    );
+
+    let interface = |name: &str, received, sent| Interface {
+        name: name.into(),
+        counted: Moved { received, sent },
+    };
+    let before = interface("uplink0", 100, 200);
+    let moved = Moved {
+        received: 5,
+        sent: 7,
+    };
+    assert_eq!(interface("uplink0", 105, 207).since(&before), Some(moved));
+    assert_eq!(interface("uplink0", 105, 7).since(&before), None);
+    assert_eq!(interface("uplink6", 105, 207).since(&before), None);
+}
+
+#[test]
+fn without_a_default_route_there_is_no_interface() {
+    let local: String = ROUTE
+        .lines()
+        .filter(|line| !line.contains("\t010200C0\t"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_eq!(default_route(&local, ""), None, "only a local route");
+    let unreachable = ROUTE_V6.lines().last().unwrap();
+    assert_eq!(default_route("", unreachable), None, "a reject route");
+}
+
+#[test]
+fn malformed_tables_give_no_interface_bytes() {
+    for route in ["", "\n\n", "uplink0 00000000", "\u{0}\u{1}"] {
+        assert_eq!(default_route(route, route), None, "{route:?}");
+    }
+    for dev in [
+        "",
+        "uplink0",
+        "uplink0:",
+        "uplink0: 1 2 3",
+        "uplink0: x 0 0 0 0 0 0 0 9 0 0 0 0 0 0 0",
+        "uplink0: -1 0 0 0 0 0 0 0 9 0 0 0 0 0 0 0",
+        "uplink0: 1 0 0 0 0 0 0 0 9 0 0 0 0 0 0 0 0",
+    ] {
+        assert_eq!(interface_bytes(dev, "uplink0"), None, "malformed: {dev:?}");
+    }
+    assert_eq!(interface_bytes(DEV, "uplink9"), None);
+}
