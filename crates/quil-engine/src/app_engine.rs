@@ -37499,6 +37499,10 @@ mod seat_prewarm_tests;
 mod shield_hold_tests;
 
 #[cfg(test)]
+#[path = "app_engine_long_bundle_hold_tests.rs"]
+mod long_bundle_hold_tests;
+
+#[cfg(test)]
 #[path = "app_engine_proof_units_tests.rs"]
 mod proof_units_tests;
 

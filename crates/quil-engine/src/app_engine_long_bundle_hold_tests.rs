@@ -1,0 +1,406 @@
+//! When a leader carries a long confidential bundle, one whose proof takes a
+//! node minutes to verify. A member that has not verified it materializes no
+//! frame past the one carrying it, so a bundle carried as soon as its leader
+//! verified it stops the shard until a quorum did too.
+//!
+//! The first part uses only interfaces of the release base, so it shows the
+//! early carry there.
+use super::shield_hold_tests::{bundle, formed_batch_shield_with, half, rig, turn, Proofs, Rig};
+use super::*;
+use crate::admission_verify::{AdmissionJob, AdmissionQueue};
+use quil_execution::manager::PreverifyCounts;
+use quil_execution::token_intrinsic::global_commit::set_batch_shield_frame_for_thread;
+use quil_lattice_ct::confidential::relation::membership::IDENTITY_BYTES;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a leader holds a long bundle its committee is verifying, when
+/// the committee can miss a member.
+const HOLD: u64 = 150;
+/// The same when every member's vote is needed.
+const HOLD_NO_MARGIN: u64 = 300;
+/// The age no verified long bundle is held past.
+const BOUND: u64 = 600;
+/// What separates two long bundles that arrived together.
+const SPACING: u64 = 60;
+
+/// A committee of `size` members on every shard of `rig`.
+fn committee(rig: &Rig, size: u8) {
+    let member = |n: u8| quil_types::consensus::ProverInfo {
+        public_key: vec![n; 57],
+        address: vec![n; 32],
+        status: quil_types::consensus::ProverStatus::Active,
+        kick_frame_number: 0,
+        allocations: vec![],
+        available_storage: 0,
+        seniority: 0,
+        delegate_address: vec![],
+    };
+    rig.registry.set_provers((1..=size).map(member).collect());
+}
+
+/// The key of submission `data` in the arrival clock and the queue.
+fn key(data: &[u8]) -> [u8; 32] {
+    crate::admission_verify::digest(&canonical_app_message(data))
+}
+
+/// Submit `data` to `rig`'s shard.
+fn submit(rig: &mut Rig, data: &[u8]) {
+    let before = rig.collector.total_pending();
+    rig.engine.handle_prover_message(data);
+    assert_eq!(
+        rig.collector.total_pending(),
+        before + 1,
+        "setup: the bundle is collected"
+    );
+}
+
+/// Set `data`'s arrival to `secs` seconds ago.
+fn aged(rig: &Rig, data: &[u8], secs: u64) {
+    rig.leader
+        .routing_seen
+        .lock()
+        .unwrap()
+        .get_mut(&key(data))
+        .expect("setup: the arrival is stamped")
+        .arrived = Instant::now()
+        .checked_sub(Duration::from_secs(secs))
+        .unwrap();
+}
+
+/// The submissions `rig`'s leader carries in its proposal at `rank`.
+fn carried_at(rig: &Rig, rank: u64) -> Vec<[u8; 32]> {
+    rig.leader.frame_requests.lock().unwrap().clear();
+    turn(&rig.leader, rank);
+    let proposed = rig.leader.frame_requests.lock().unwrap();
+    assert_eq!(proposed.len(), 1, "setup: the leader proposed a frame");
+    proposed
+        .values()
+        .flatten()
+        .map(|bundle| {
+            crate::admission_verify::digest(
+                &crate::consensus_wire::app_bundle_to_canonical_bytes(bundle).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// A batch shield, told apart by `tail`, submitted to `rig`.
+fn long_shield(rig: &mut Rig, tail: &[u8]) -> Vec<u8> {
+    let data = bundle(vec![formed_batch_shield_with(
+        rig,
+        [5; IDENTITY_BYTES],
+        tail,
+    )]);
+    submit(rig, &data);
+    data
+}
+
+/// Verify `data` on this node, as its admission queue would.
+fn verify(rig: &Rig, data: &[u8]) {
+    let exec = rig.engine.execution_engine.as_ref().unwrap();
+    let application = quil_execution::domains::QUIL_TOKEN.to_vec();
+    let pair = vec![(application.clone(), data.to_vec())];
+    exec.preverify_bundles(&pair);
+    assert!(
+        exec.verified_to_execute(&application, data),
+        "setup: the bundle verified here"
+    );
+}
+
+/// A leader that verified a long bundle 12 s after it arrived does not carry
+/// it: its committee is still verifying it. It carries it once the bundle is
+/// old enough for the committee to have verified it, and later when the
+/// committee needs every vote.
+#[tokio::test]
+async fn a_long_bundle_waits_for_its_committee_not_only_its_leader() {
+    set_batch_shield_frame_for_thread(Some(0));
+    for (size, hold) in [(19, HOLD), (3, HOLD_NO_MARGIN)] {
+        let mut rig = rig(half(false), Proofs::Accepting);
+        committee(&rig, size);
+        let data = long_shield(&mut rig, &[b'A', size]);
+        verify(&rig, &data);
+        aged(&rig, &data, 12);
+        assert!(
+            carried_at(&rig, 1).is_empty(),
+            "EARLY CARRY: a long bundle was carried 12 s after it arrived, as soon as its leader \
+             verified it: {size} members"
+        );
+        aged(&rig, &data, hold - 5);
+        assert!(
+            carried_at(&rig, 2).is_empty(),
+            "EARLY CARRY: carried before {hold} s of age: {size} members"
+        );
+        aged(&rig, &data, hold + 1);
+        assert_eq!(
+            carried_at(&rig, 3),
+            vec![key(&data)],
+            "a verified long bundle was not carried at {hold} s of age: {size} members"
+        );
+    }
+    set_batch_shield_frame_for_thread(None);
+}
+
+/// A long bundle the full verification queue refuses is held, never carried
+/// unverified; from the age it could be carried at, it is offered ahead of
+/// the arrivals, which a full queue still takes, and it stays collected.
+#[tokio::test]
+async fn a_long_bundle_the_queue_refuses_is_held_and_asked_for_first() {
+    set_batch_shield_frame_for_thread(Some(0));
+    let queue = crate::admission_verify::global();
+    // Frames wait on every place of the queue and more, and none ends.
+    let shut: AdmissionJob = Arc::new(|| -> PreverifyCounts {
+        loop {
+            std::thread::park();
+        }
+    });
+    for n in 0..2 * crate::admission_verify::MAX_BUNDLES as u64 {
+        let mut digest = [0xee; 32];
+        digest[..8].copy_from_slice(&n.to_be_bytes());
+        queue.offer(digest, 1, 1, shut.clone(), true);
+    }
+    let mut rig = rig(half(false), Proofs::Busy);
+    committee(&rig, 19);
+    let data = long_shield(&mut rig, b"REFUSED");
+    assert!(
+        !queue.pending(&key(&data)),
+        "setup: the queue refused the arrival"
+    );
+    let mut rank = 0;
+    for age in [12, HOLD - 5, HOLD + 1, BOUND - 5, BOUND + 1, 3 * BOUND] {
+        rank += 1;
+        aged(&rig, &data, age);
+        assert!(
+            carried_at(&rig, rank).is_empty(),
+            "UNVERIFIED CARRY: a long bundle the verification queue refused was carried \
+             unverified at {age} s of age"
+        );
+        assert_eq!(rig.collector.total_pending(), 1, "left out at {age} s");
+        assert_eq!(
+            queue.pending(&key(&data)),
+            age > HOLD,
+            "asked for ahead of the arrivals from {HOLD} s of age; now {age} s"
+        );
+    }
+    set_batch_shield_frame_for_thread(None);
+}
+
+/// A transfer of `n` too large to verify quickly.
+fn long_transfer(n: u64) -> Vec<u8> {
+    let tp = quil_execution::token_engine::TYPE_LATTICE_TRANSACTION;
+    let network = quil_execution::token_intrinsic::dispatch::TokenPolicy::for_network(0).network;
+    let mut inner = tp.to_be_bytes().to_vec();
+    inner.extend_from_slice(b"QCT3TX\0\x02");
+    inner.extend_from_slice(&network);
+    inner.extend_from_slice(&quil_execution::domains::QUIL_TOKEN);
+    inner.extend_from_slice(&n.to_be_bytes());
+    let long = quil_execution::token_intrinsic::dispatch::BACKGROUND_VERIFY_BYTES;
+    inner.resize(inner.len() + long, 0x55);
+    bundle(vec![inner])
+}
+
+/// A leader without a proof worker cannot tell whether a long bundle
+/// verifies, but its size and type show it is long: it carries it only once
+/// every member had the longest hold to verify it.
+#[tokio::test]
+async fn a_leader_without_a_worker_carries_a_long_bundle_at_the_bound() {
+    let mut rig = rig(half(false), Proofs::Unconfigured);
+    committee(&rig, 19);
+    let data = long_transfer(1);
+    submit(&mut rig, &data);
+    for (rank, age) in [(1, 12), (2, HOLD_NO_MARGIN + 1), (3, BOUND - 5)] {
+        aged(&rig, &data, age);
+        assert!(
+            carried_at(&rig, rank).is_empty(),
+            "EARLY CARRY: a leader without a proof worker carried a long bundle at {age} s of age"
+        );
+    }
+    aged(&rig, &data, BOUND + 1);
+    assert_eq!(carried_at(&rig, 4), vec![key(&data)], "never carried");
+}
+
+/// Three verified long bundles that arrived together are not carried by one
+/// frame, which would wait for all three in turn on every member: one more
+/// each minute, all of them by the bound.
+#[tokio::test]
+async fn long_bundles_that_arrive_together_are_carried_apart() {
+    set_batch_shield_frame_for_thread(Some(0));
+    let mut rig = rig(half(false), Proofs::Accepting);
+    committee(&rig, 19);
+    let all: Vec<Vec<u8>> = [&b"ONE"[..], b"TWO", b"THREE"]
+        .iter()
+        .map(|tail| long_shield(&mut rig, tail))
+        .collect();
+    for data in &all {
+        verify(&rig, data);
+    }
+    // One arrival for all three.
+    let at = |age: u64, rank: u64| {
+        let arrived = Instant::now()
+            .checked_sub(Duration::from_secs(age))
+            .unwrap();
+        let mut seen = rig.leader.routing_seen.lock().unwrap();
+        for data in &all {
+            seen.get_mut(&key(data)).unwrap().arrived = arrived;
+        }
+        drop(seen);
+        carried_at(&rig, rank).len()
+    };
+    assert_eq!(at(HOLD + 5, 1), 1, "CARRIED TOGETHER at {} s", HOLD + 5);
+    assert_eq!(at(HOLD + SPACING + 5, 2), 2, "the second, a minute later");
+    assert_eq!(at(HOLD + 2 * SPACING + 5, 3), 3, "all within the bound");
+    set_batch_shield_frame_for_thread(None);
+}
+
+/// A long bundle without a shield is designated to one shard, and another
+/// may help each `ROUTED_FALLBACK` it waits. What both do: each holds it
+/// from its own turn, so the helper still leaves the designated shard its
+/// head start instead of both carrying it, and verifying it, at one age.
+#[tokio::test]
+async fn a_held_long_bundle_keeps_its_designated_shards_head_start() {
+    let shards = [half(false), half(true)];
+    let summaries = || {
+        shards
+            .iter()
+            .map(|filter| quil_types::consensus::ProverShardSummary {
+                filter: filter.clone(),
+                status_counts: [(quil_types::consensus::ProverStatus::Active, 1)].into(),
+                total_size: 0,
+            })
+            .collect::<Vec<_>>()
+    };
+    let listed = live_app_shards(&quil_execution::domains::QUIL_TOKEN, &summaries());
+    let data = (0..64)
+        .map(long_transfer)
+        .find(|data| routing_offset(&shards[0], &listed, &key(data)) == Some(0))
+        .expect("setup: one of 64 bundles is designated to the first shard");
+    let fallback = ROUTED_FALLBACK.as_secs();
+    for (shard, turn_at) in [(&shards[0], 0), (&shards[1], fallback)] {
+        let mut rig = rig(shard.clone(), Proofs::Unconfigured);
+        committee(&rig, 19);
+        rig.registry.set_summaries(summaries());
+        submit(&mut rig, &data);
+        aged(&rig, &data, turn_at + BOUND - 5);
+        assert!(
+            carried_at(&rig, 1).is_empty(),
+            "EARLY CARRY: the shard whose turn is at {turn_at} s carried it before its hold ended"
+        );
+        aged(&rig, &data, turn_at + BOUND + 1);
+        assert_eq!(
+            carried_at(&rig, 2),
+            vec![key(&data)],
+            "the shard whose turn is at {turn_at} s never carried it"
+        );
+    }
+}
+
+/// Opened once: until then a slow member's verification does not end.
+#[derive(Default)]
+struct Gate(Mutex<bool>, Condvar);
+
+impl Gate {
+    fn open(&self) {
+        *self.0.lock().unwrap() = true;
+        self.1.notify_all();
+    }
+
+    fn wait(&self) {
+        let open = self.0.lock().unwrap();
+        drop(self.1.wait_while(open, |open| !*open).unwrap());
+    }
+}
+
+/// One member: the queue its node verifies in, on a thread of its own.
+struct Member {
+    queue: Arc<AdmissionQueue>,
+    thread: std::thread::JoinHandle<bool>,
+}
+
+/// A long bundle reaches a committee of 19 of which 3, the leader among
+/// them, have its verdict at once and 16 only later. The real leader
+/// proposes every 10 s; a frame finalizes when a quorum materialized the one
+/// before it, which a member can only once it verified all it carries. The
+/// shard keeps finalizing while the 16 verify, and then carries the bundle.
+#[tokio::test]
+async fn a_shard_keeps_finalizing_while_its_committee_verifies_a_long_bundle() {
+    const MEMBERS: usize = 19;
+    const FAST: usize = 3;
+    const QUORUM: usize = MEMBERS - (MEMBERS - 1) / 3;
+    const FRAME_SECS: u64 = 10;
+    set_batch_shield_frame_for_thread(Some(0));
+    let mut rig = rig(half(false), Proofs::Accepting);
+    committee(&rig, MEMBERS as u8);
+    let data = long_shield(&mut rig, b"COMMITTEE");
+    verify(&rig, &data);
+    let digest = key(&data);
+    let gate = Arc::new(Gate::default());
+    let members: Vec<Member> = (0..MEMBERS)
+        .map(|n| {
+            let queue = AdmissionQueue::new(8, 1 << 20, false);
+            let slow = (n >= FAST).then(|| gate.clone());
+            let job: AdmissionJob = Arc::new(move || {
+                if let Some(gate) = &slow {
+                    gate.wait();
+                }
+                PreverifyCounts {
+                    operations: 1,
+                    verified: 1,
+                    ..Default::default()
+                }
+            });
+            assert!(queue.offer(digest, data.len(), 1, job, false));
+            let verifying = queue.clone();
+            let thread = std::thread::spawn(move || verifying.run_one());
+            Member { queue, thread }
+        })
+        .collect();
+    let verified = || {
+        members
+            .iter()
+            .filter(|member| !member.queue.pending(&digest))
+            .count()
+    };
+    while verified() < FAST {
+        std::thread::yield_now();
+    }
+    // Whether the frame before the next one carries the bundle.
+    let mut carrying = false;
+    let mut finalized = 0;
+    let mut proposed = 0;
+    let mut age = FRAME_SECS;
+    while age < HOLD {
+        aged(&rig, &data, age);
+        proposed += 1;
+        // Members past the frame before this one vote on it.
+        let voters = if carrying { verified() } else { MEMBERS };
+        if voters >= QUORUM {
+            finalized += 1;
+            carrying |= carried_at(&rig, proposed).contains(&digest);
+        }
+        age += FRAME_SECS;
+    }
+    assert_eq!(verified(), FAST, "setup: the slow members still verify");
+    assert_eq!(
+        finalized,
+        proposed,
+        "SHARD STOPPED: {finalized} of {proposed} frames finalized while {} of {MEMBERS} members \
+         verified a long bundle a frame already carried",
+        MEMBERS - FAST
+    );
+    gate.open();
+    let queues: Vec<Arc<AdmissionQueue>> = members
+        .into_iter()
+        .map(|member| {
+            assert!(member.thread.join().unwrap());
+            member.queue
+        })
+        .collect();
+    assert!(queues.iter().all(|queue| !queue.pending(&digest)));
+    aged(&rig, &data, HOLD + 1);
+    assert_eq!(
+        carried_at(&rig, proposed + 1),
+        vec![digest],
+        "every member verified it, and no frame carries it"
+    );
+    set_batch_shield_frame_for_thread(None);
+}
