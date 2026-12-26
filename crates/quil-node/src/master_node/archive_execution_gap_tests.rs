@@ -13,7 +13,8 @@ use quil_types::proto::global::{
 
 use super::{
     archive_gap_window, backfill_awaited_records, backfill_execution_gaps,
-    canonical_atomic_attempts, executed_record_gaps, execution_record_gaps,
+    canonical_atomic_attempts, canonical_hole_frame, executed_record_gaps, execution_record_gaps,
+    execution_refuses,
     fh_r1_tests::{frame_carrying, open_crdt, single, Rig},
     gap_backfill_pass, records_to_fill, resume_execution, run_all_gap_backfill, run_state_jump,
     RecordWait, UnservedRecord, EXECUTION_GAP_PASS, RUNTIME_GAP_CHECK, STATE_JUMP_RETRY_BACKOFF,
@@ -83,14 +84,28 @@ impl quil_rpc::FrameLookup for WrongPeer {
 /// Frame `number` whole, its header committing to its requests.
 fn committed(number: u64) -> GlobalFrame {
     let mut frame = frame(number);
-    let header = frame.header.as_mut().unwrap();
-    header.requests_root = vec![7; 64];
-    header.prover_tree_commitment = vec![0; 32];
     frame.requests = vec![quil_types::proto::global::MessageBundle {
         timestamp: 1,
         ..Default::default()
     }];
+    let header = frame.header.as_mut().unwrap();
+    header.requests_root = requests_root(&frame.requests);
+    header.prover_tree_commitment = vec![0; 32];
     frame
+}
+
+/// What a header commits to for `requests`.
+fn requests_root(requests: &[quil_types::proto::global::MessageBundle]) -> Vec<u8> {
+    let bytes: Vec<_> = requests
+        .iter()
+        .map(|bundle| {
+            quil_engine::consensus_wire::proto_message_bundle_to_canonical_bytes(bundle).unwrap()
+        })
+        .collect();
+    quil_engine::leader_provider::compute_global_requests_root(
+        &bytes,
+        &quil_tries::ShaInclusionProver,
+    )
 }
 
 /// The same frame without the requests its header commits to.
@@ -768,6 +783,354 @@ async fn an_undecodable_next_frame_is_fetched_again() {
     assert!(stored.is_ok(), "undecodable_next_frame_not_fetched");
     rig.source.materialize(&stored.unwrap()).unwrap();
     assert_eq!(rig.source.last_materialized_frame(), 3);
+}
+
+/// Store `frame`'s header as the whole of its record, as a regular node does.
+fn hold_header_alone(clock: &quil_store::RocksClockStore, frame: &GlobalFrame) {
+    use quil_types::store::ClockStore as _;
+    let header = frame.header.as_ref().unwrap();
+    let txn = clock.new_transaction(false).unwrap();
+    txn.set(
+        &quil_store::encoding::clock_global_frame_key(header.frame_number),
+        &prost::Message::encode_to_vec(header),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+}
+
+fn holds_whole(clock: &quil_store::RocksClockStore, number: u64) -> bool {
+    clock
+        .get_global_frame(number)
+        .is_ok_and(|frame| !frame.requests.is_empty())
+}
+
+// A regular node made an archive holds the frames above its cursor by their
+// headers alone. Execution refuses such a frame, so it is fetched whole.
+#[tokio::test]
+async fn a_next_frame_held_without_its_requests_is_fetched_whole() {
+    use quil_types::store::ClockStore as _;
+    let rig = Rig::new();
+    let parent = rig.publish_through(&rig.pipeline(), 2);
+    let mut next = rig.next_frame(&parent, Vec::new());
+    next.requests = committed(3).requests;
+    next.header.as_mut().unwrap().requests_root = requests_root(&next.requests);
+    let above = rig.next_frame(&next, Vec::new());
+    let txn = rig.clock.new_transaction(false).unwrap();
+    rig.clock
+        .put_global_clock_frame_candidate(&next, txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+    hold_header_alone(&rig.clock, &next);
+    assert_eq!(wanted(&rig), [3], "BARE-NEXT-UNSEEN: at the head");
+    rig.clock.put_global_frame(&above, None).unwrap();
+    assert_eq!(wanted(&rig), [3], "BARE-NEXT-UNSEEN");
+    fill_for_execution(&rig).await;
+    assert!(holds_whole(&rig.clock, 3), "BARE-RECORD-KEPT: next frame");
+    assert!(wanted(&rig).is_empty(), "fetched for ever");
+}
+
+// Every frame such a node has yet to execute is fetched in one pass, or it
+// would fall further behind: up to the first whole one, or through the head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_held_without_requests_is_fetched_in_one_pass() {
+    for whole_above in [true, false] {
+        let archive = Archive::new(20, 1..=20);
+        for number in 21..=29 {
+            hold_header_alone(&archive.clock, &bare(number));
+        }
+        if whole_above {
+            archive
+                .clock
+                .put_global_frame(&committed(30), None)
+                .unwrap();
+        }
+        let served = Arc::new(AtomicUsize::new(0));
+        archive
+            .pool
+            .add(serve(Shaped(committed, served.clone())).await)
+            .await;
+        let mut unserved = None;
+        archive.awaited_pass(21, &mut unserved).await;
+        let kept: Vec<u64> = (21..=29)
+            .filter(|n| !holds_whole(&archive.clock, *n))
+            .collect();
+        assert!(kept.is_empty(), "BARE-RECORD-KEPT: {kept:?}");
+        assert!(unserved.is_none());
+        assert_eq!(served.load(Ordering::SeqCst), 9, "each record once");
+    }
+}
+
+/// An archive that held frames 21 to 29 by their headers as a regular node,
+/// and refuses every frame below 30.
+fn archive_kept_from_thirty() -> Archive {
+    use quil_types::store::ClockStore as _;
+    let archive = Archive::new(20, 1..=20);
+    for number in 21..=29 {
+        hold_header_alone(&archive.clock, &bare(number));
+    }
+    archive
+        .clock
+        .put_global_frame(&committed(30), None)
+        .unwrap();
+    let txn = archive.clock.new_transaction(false).unwrap();
+    txn.set(
+        &quil_store::encoding::clock_global_requests_retained_index(),
+        &30u64.to_be_bytes(),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    archive
+}
+
+/// The frames of 20 to 30 that `archive` hands to a peer.
+fn served_to_peers(archive: &Archive) -> Vec<u64> {
+    use quil_rpc::FrameLookup as _;
+    let lookup = super::super::grpc::ClockStoreFrameLookup(archive.clock.clone());
+    (20..=30)
+        .filter(|n| lookup.get_frame(*n).is_ok_and(|f| f == committed(*n)))
+        .collect()
+}
+
+// Such an archive serves the frames it fetched whole, and still refuses those
+// below them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_fetched_whole_again_are_served() {
+    let archive = archive_kept_from_thirty();
+    assert_eq!(served_to_peers(&archive), [30], "the control");
+    let peer = Shaped(committed, Arc::new(AtomicUsize::new(0)));
+    archive.pool.add(serve(peer).await).await;
+    let validate: quil_rpc::frame_sync::FrameValidator = Arc::new(|_: &GlobalFrame| true);
+    backfill_awaited_records(
+        &archive.pool,
+        &archive.clock,
+        &validate,
+        &archive.key,
+        1,
+        &tokio_util::sync::CancellationToken::new(),
+        vec![24],
+        &mut Default::default(),
+    )
+    .await;
+    let served: Vec<u64> = (24..=30).collect();
+    assert_eq!(served_to_peers(&archive), served, "REFETCHED-REFUSED");
+    assert_eq!(archive.clock.global_requests_retained_from(), Some(24));
+}
+
+// A node stopped after the fetch serves them after its restart.
+#[tokio::test]
+async fn frames_fetched_before_a_restart_are_served_after_it() {
+    let archive = archive_kept_from_thirty();
+    for number in 26..=29 {
+        archive
+            .clock
+            .put_global_frame(&committed(number), None)
+            .unwrap();
+    }
+    archive.restart_scan().await;
+    assert_eq!(
+        served_to_peers(&archive),
+        [26, 27, 28, 29, 30],
+        "REFETCHED-REFUSED: after a restart"
+    );
+}
+
+// Nothing links the head's record to the chain: the header held there names
+// the only frame that may complete it, and at every height the body has to be
+// the one that header commits to.
+#[test]
+fn only_the_frame_a_held_header_names_completes_it() {
+    let valid: quil_rpc::frame_sync::FrameValidator = Arc::new(|_: &GlobalFrame| true);
+    let invalid: quil_rpc::frame_sync::FrameValidator = Arc::new(|_: &GlobalFrame| false);
+    let archive = Archive::new(20, 1..=20);
+    let served = committed(21);
+    let judged =
+        |frame: &GlobalFrame, valid| canonical_hole_frame(&archive.clock, 21, frame, valid);
+    assert!(judged(&served, &valid).is_err(), "nothing names frame 21");
+    hold_header_alone(&archive.clock, &bare(21));
+
+    let mut other = served.clone();
+    other.header.as_mut().unwrap().output[9] ^= 1;
+    assert!(judged(&other, &valid).is_err(), "OTHER-FRAME-TAKEN");
+    let mut changed = served.clone();
+    changed.requests[0].timestamp = 2;
+    assert!(judged(&changed, &valid).is_err(), "OTHER-BODY-TAKEN");
+    assert!(judged(&served, &invalid).is_err(), "validity still decides");
+    assert_eq!(judged(&served, &valid), Ok(()));
+
+    archive
+        .clock
+        .put_global_frame(&committed(22), None)
+        .unwrap();
+    assert!(
+        judged(&changed, &valid).is_err(),
+        "OTHER-BODY-TAKEN: below a record that links it"
+    );
+    assert_eq!(judged(&served, &valid), Ok(()));
+}
+
+/// Sets the GLOBAL sync authentication frame until dropped.
+struct AuthenticatedFrom;
+
+impl AuthenticatedFrom {
+    fn set(frame: u64) -> Self {
+        quil_types::consensus::set_global_sync_authentication_frame_for_thread(Some(frame));
+        Self
+    }
+}
+
+impl Drop for AuthenticatedFrom {
+    fn drop(&mut self) {
+        quil_types::consensus::set_global_sync_authentication_frame_for_thread(None);
+    }
+}
+
+/// An archive at GLOBAL frame 2, frame 3, which moves its shard, and the state
+/// an archive that held frame 3 whole all along leaves.
+fn rig_before_a_shard_header() -> (Rig, GlobalFrame, State) {
+    let rig = Rig::new();
+    let parent = rig.publish_through(&rig.pipeline(), 2);
+    let shard_frame = rig.certified(1, 2);
+    rig.admit_body(&shard_frame);
+    let next = rig.next_frame(&parent, vec![single(shard_frame.clone())]);
+
+    let twin = rig.twin();
+    for number in 1..=2 {
+        let frame = rig.clock.get_global_frame(number).unwrap();
+        twin.clock.put_global_frame(&frame, None).unwrap();
+        twin.source.materialize(&frame).unwrap();
+    }
+    twin.admit_body(&shard_frame);
+    assert!(matches!((twin.hook)(&next), Ok(true)), "setup: ingested");
+    twin.source.materialize(&next).unwrap();
+    let state = state(&twin);
+    (rig, next, state)
+}
+
+type State = (Vec<Vec<u8>>, [[u8; 32]; 3], String);
+
+fn state(rig: &Rig) -> State {
+    (
+        rig.crdt.global_commitments_checked().unwrap(),
+        [0, 1, 3].map(|phase| {
+            rig.crdt
+                .current_forest_phase_root(&[0xff; 32], phase)
+                .unwrap()
+        }),
+        rig.crdt.total_size().to_string(),
+    )
+}
+
+/// Bring the records `rig` waits for from a peer that serves `frame` only.
+async fn fill_from_a_peer(rig: &Rig, frame: &GlobalFrame) {
+    struct Holds(GlobalFrame);
+    impl quil_rpc::FrameLookup for Holds {
+        fn get_latest_frame(&self) -> Result<GlobalFrame, String> {
+            Ok(self.0.clone())
+        }
+        fn get_frame(&self, number: u64) -> Result<GlobalFrame, String> {
+            match &self.0.header {
+                Some(header) if header.frame_number == number => Ok(self.0.clone()),
+                _ => Err("frame not held".into()),
+            }
+        }
+    }
+    let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(
+        std::time::Duration::from_secs(60),
+    ));
+    pool.add(serve(Holds(frame.clone())).await).await;
+    backfill_awaited_records(
+        &pool,
+        &rig.clock,
+        &(Arc::new(|_: &GlobalFrame| true) as quil_rpc::frame_sync::FrameValidator),
+        &quil_p2p::generate_falcon_signing_key(),
+        1,
+        &tokio_util::sync::CancellationToken::new(),
+        wanted(rig),
+        &mut Default::default(),
+    )
+    .await;
+}
+
+// A regular node restarted as an archive executed the frames it held by their
+// headers as frames without requests, wherever the body was not compared with
+// the header: below the authentication frame, and everywhere without one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_header_alone_is_never_executed_and_its_whole_frame_is() {
+    use quil_engine::frame_materializer::CanonicalAttempt;
+    // Unset, above the frame, at it.
+    for authenticated_from in [u64::MAX, 4, 3] {
+        let _authenticated = AuthenticatedFrom::set(authenticated_from);
+        let (rig, next, whole_all_along) = rig_before_a_shard_header();
+        hold_header_alone(&rig.clock, &next);
+        let held = rig.clock.get_global_frame(3).unwrap();
+        assert!(held.requests.is_empty(), "setup: held by its header");
+        let before = state(&rig);
+        assert!(execution_refuses(&held), "HEADER-ALONE-ACCEPTED");
+        assert!(
+            matches!(
+                canonical_atomic_attempts(&rig.source, &held, 1),
+                Some(CanonicalAttempt::Unavailable(_))
+            ),
+            "HEADER-ALONE-EXECUTED: atomically"
+        );
+        assert!(
+            rig.source.materialize(&held).is_err(),
+            "HEADER-ALONE-EXECUTED: in place"
+        );
+        assert_eq!(rig.source.last_materialized_frame(), 2);
+        assert_eq!(state(&rig), before, "a refusal changes nothing");
+        assert!(!rig.source.execution_unfinished(), "and stages nothing");
+
+        fill_from_a_peer(&rig, &next).await;
+        let filled = rig.clock.get_global_frame(3).unwrap();
+        assert_eq!(filled, next, "HEAD-NOT-FETCHED");
+        assert!(wanted(&rig).is_empty(), "fetched for ever");
+        assert!(!execution_refuses(&filled), "WHOLE-FRAME-REFUSED");
+        assert!(matches!((rig.hook)(&filled), Ok(true)));
+        rig.source.materialize(&filled).unwrap();
+        assert_eq!(rig.source.last_materialized_frame(), 3);
+        assert_eq!(state(&rig), whole_all_along, "another state than at once");
+    }
+}
+
+// An empty list is the whole body of a frame whose header commits to none.
+#[test]
+fn a_frame_that_commits_to_no_requests_executes() {
+    for authenticated_from in [u64::MAX, 4, 3] {
+        let _authenticated = AuthenticatedFrom::set(authenticated_from);
+        let rig = Rig::new();
+        let parent = rig.publish_through(&rig.pipeline(), 2);
+        let next = rig.next_frame(&parent, Vec::new());
+        rig.clock.put_global_frame(&next, None).unwrap();
+        assert!(!execution_refuses(&next), "EMPTY-FRAME-REFUSED");
+        assert!(wanted(&rig).is_empty(), "EMPTY-FRAME-FETCHED");
+        rig.source.materialize(&next).unwrap();
+        assert_eq!(rig.source.last_materialized_frame(), 3);
+    }
+}
+
+// Other requests than the header's are refused where the body is compared.
+#[test]
+fn a_body_the_header_does_not_commit_to_is_refused_from_the_authentication_frame() {
+    let _authenticated = AuthenticatedFrom::set(21);
+    let mut changed = committed(21);
+    changed.requests[0].timestamp = 2;
+    assert!(execution_refuses(&changed), "OTHER-BODY-EXECUTED");
+    assert!(!execution_refuses(&committed(21)));
+}
+
+// The last executed frame's requests are read again: to move shards before
+// the next frame, and to vote on it as the head's.
+#[tokio::test]
+async fn the_executed_head_held_without_its_requests_is_fetched_whole() {
+    let (rig, next, _) = rig_before_a_shard_header();
+    assert!(matches!((rig.hook)(&next), Ok(true)), "setup: ingested");
+    rig.source.materialize(&next).unwrap();
+    hold_header_alone(&rig.clock, &next);
+    assert_eq!(wanted(&rig), [3], "BARE-CURSOR-UNSEEN");
+    fill_from_a_peer(&rig, &next).await;
+    assert_eq!(rig.clock.get_global_frame(3).unwrap(), next);
+    assert!(wanted(&rig).is_empty(), "fetched for ever");
 }
 
 // A failed in-place execution leaves its mutations staged, so the node must

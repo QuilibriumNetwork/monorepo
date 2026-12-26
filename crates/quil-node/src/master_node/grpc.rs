@@ -2058,10 +2058,15 @@ impl quil_types::store::CoinWitnessProvider for CrdtCoinWitness {
 }
 
 // Bridge RocksClockStore to the FrameLookup trait
-struct ClockStoreFrameLookup(Arc<quil_store::RocksClockStore>);
+pub(super) struct ClockStoreFrameLookup(pub(super) Arc<quil_store::RocksClockStore>);
 impl quil_rpc::FrameLookup for ClockStoreFrameLookup {
     fn get_latest_frame(&self) -> Result<quil_types::proto::global::GlobalFrame, String> {
-        self.0.get_latest_global_frame().map_err(|e| e.to_string())
+        let latest = self
+            .0
+            .get_latest_global_frame()
+            .map_err(|e| e.to_string())?;
+        refuse_header_alone(&latest)?;
+        Ok(latest)
     }
     fn get_frame(&self, n: u64) -> Result<quil_types::proto::global::GlobalFrame, String> {
         refuse_pruned_requests(&self.0, n)?;
@@ -2083,7 +2088,11 @@ impl quil_rpc::FrameLookup for ClockStoreFrameLookup {
         // and the chain can only be unstuck manually. See
         // `archive_sync::load_committed_or_tip_candidate`.
         refuse_pruned_requests(&self.0, n)?;
-        super::archive_sync::reconstruct_local_proposal(self.0.as_ref(), n)
+        let proposal = super::archive_sync::reconstruct_local_proposal(self.0.as_ref(), n)?;
+        if let Some(state) = &proposal.state {
+            refuse_header_alone(state)?;
+        }
+        Ok(proposal)
     }
     /// The node's own worker needs only the header, which pruning keeps.
     fn get_anchor_frame(
@@ -2119,10 +2128,24 @@ impl quil_rpc::FrameLookup for ClockStoreFrameLookup {
 fn refuse_pruned_requests(store: &quil_store::RocksClockStore, n: u64) -> Result<(), String> {
     match store.global_requests_retained_from() {
         Some(from) if n != 0 && n < from => Err(format!(
-            "frame {n} requests are not retained (kept from {from})"
+            "frame {n} {} (kept from {from})",
+            quil_rpc::REQUESTS_NOT_RETAINED
         )),
         _ => Ok(()),
     }
+}
+// Nor a frame read as its header alone, from the store or from memory: the
+// head of a node that stores headers only, once it is no longer whole in
+// memory.
+fn refuse_header_alone(frame: &quil_types::proto::global::GlobalFrame) -> Result<(), String> {
+    if !quil_store::lacks_its_requests(frame) {
+        return Ok(());
+    }
+    Err(format!(
+        "frame {} {}",
+        frame.header.as_ref().map_or(0, |h| h.frame_number),
+        quil_rpc::REQUESTS_NOT_RETAINED
+    ))
 }
 
 /// Tries, half a second apart, to publish a submission that finds no peer on
@@ -8416,6 +8439,60 @@ mod anchor_lookup_tests {
             frame(8).header.unwrap()
         );
         assert!(lookup.get_frame_header(4).is_err());
+    }
+
+    /// A node that stores headers alone serves its head whole while it is in
+    /// memory. After a restart it refuses the frame and its proposal, over
+    /// and over, though a read put the bare head in memory, and serves the
+    /// header.
+    #[test]
+    fn a_head_stored_as_its_header_is_refused_after_a_restart() {
+        use quil_types::consensus::{
+            set_committee_handoff_policy, CommitteeHandoffPolicy, LegacyHistory,
+        };
+        set_committee_handoff_policy(Some(CommitteeHandoffPolicy {
+            activation_frame: 0,
+            chain_id: [7; 32],
+            legacy_history: LegacyHistory::Discard,
+            membership_boundary_frame: u64::MAX,
+            first_session_boundary_frame: u64::MAX,
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let db = quil_store::RocksDb::open(dir.path()).unwrap();
+            let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+            clock.strip_global_requests();
+            clock.warm_global_frame_cache().unwrap();
+            clock
+        };
+        let head = quil_types::proto::global::GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number: 3,
+                output: vec![3; 516],
+                requests_root: vec![7; 64],
+                ..Default::default()
+            }),
+            requests: vec![Default::default()],
+        };
+        let clock = open();
+        clock.put_global_frame(&head, None).unwrap();
+        let lookup = ClockStoreFrameLookup(clock.clone());
+        assert_eq!(lookup.get_latest_frame().unwrap(), head, "still in memory");
+        drop((lookup, clock));
+
+        let clock = open();
+        let bare = clock.get_latest_global_frame().unwrap();
+        assert!(bare.requests.is_empty(), "the control: the body is gone");
+        let lookup = ClockStoreFrameLookup(clock);
+        for _ in 0..2 {
+            let refused = lookup.get_latest_frame().expect_err("HEAD-BARE-SERVED");
+            assert!(refused.contains(quil_rpc::REQUESTS_NOT_RETAINED));
+            let refused = lookup.get_global_proposal(3).unwrap_err();
+            assert!(refused.contains(quil_rpc::REQUESTS_NOT_RETAINED));
+            for n in [0, 3] {
+                assert_eq!(lookup.get_frame_header(n).ok(), head.header);
+            }
+        }
     }
 }
 

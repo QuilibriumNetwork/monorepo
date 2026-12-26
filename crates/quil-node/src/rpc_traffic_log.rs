@@ -19,8 +19,20 @@ const EVERY: Duration = Duration::from_secs(600);
 /// Method lines per interval, at most.
 const MAX_METHOD_LINES: usize = 12;
 
+/// The listener other nodes call.
+const PEER_LISTENER: &str = "peer listener";
+
 /// A method that moved less in one direction gets no line of its own.
 const OWN_LINE_BYTES: u64 = 1_000_000;
+
+/// The peer listener's methods that send GLOBAL frames whole. What they sent
+/// has a line in every interval a peer called them, however little it is:
+/// a node that stores headers alone refuses most of these calls, and the
+/// count of them shows who still asks.
+const ALWAYS_OWN_LINE: [&str; 2] = [
+    "GlobalService/GetGlobalFrame",
+    "GlobalService/GetGlobalProposal",
+];
 
 /// Bytes into and out of this node.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,6 +64,16 @@ struct MethodLine {
     busiest_caller_percent: Option<u64>,
 }
 
+impl MethodLine {
+    /// Whether this line is logged however few bytes it counts.
+    fn always_kept(&self) -> bool {
+        self.calls_on == PEER_LISTENER
+            && self.direction == "sent"
+            && self.calls > 0
+            && ALWAYS_OWN_LINE.contains(&self.method)
+    }
+}
+
 /// One interval's lines.
 #[derive(Debug, Default)]
 struct Report {
@@ -75,7 +97,7 @@ impl Report {
             report
                 .peer_listener
                 .add(method.request_bytes, method.response_bytes);
-            report.serve("peer listener", method);
+            report.serve(PEER_LISTENER, method);
         }
         for method in node_service {
             report
@@ -103,7 +125,9 @@ impl Report {
                 });
             }
         }
-        report.lines.retain(|line| line.bytes > 0);
+        report
+            .lines
+            .retain(|line| line.bytes > 0 || line.always_kept());
         report
             .lines
             .sort_by_key(|line| std::cmp::Reverse(line.bytes));
@@ -114,6 +138,10 @@ impl Report {
             .take_while(|line| line.bytes >= OWN_LINE_BYTES)
             .count();
         for line in report.lines.split_off(own_lines) {
+            if line.always_kept() {
+                report.lines.push(line);
+                continue;
+            }
             report.left_out += 1;
             match line.direction {
                 "sent" => report.left_out_bytes.sent += line.bytes,

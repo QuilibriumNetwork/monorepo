@@ -2336,6 +2336,14 @@ impl NodeService for NodeRpcServer {
                     Status::not_found(format!("frame {} not found: {e}", req.frame_number))
                 })?
         };
+        // Its empty list would read as a frame without requests.
+        if quil_store::lacks_its_requests(&frame) {
+            return Err(Status::not_found(format!(
+                "frame {} {}: this node stores its header alone",
+                frame.header.as_ref().map_or(0, |h| h.frame_number),
+                crate::REQUESTS_NOT_RETAINED,
+            )));
+        }
         Ok(Response::new(global::GlobalFrameResponse {
             frame: Some(frame),
             proof: Vec::new(),
@@ -4492,5 +4500,51 @@ mod retro_seniority_tests {
         )
         .await
         .expect("the cancelled scan ends");
+    }
+}
+
+#[cfg(test)]
+mod header_alone_tests {
+    use super::*;
+    use node::node_service_server::NodeService;
+
+    /// A frame stored as its header alone is refused, not answered with an
+    /// empty list of requests; a frame without requests is answered.
+    #[tokio::test]
+    async fn a_frame_held_as_its_header_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = quil_store::RocksDb::open(dir.path()).unwrap();
+        let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+        for n in 1..=9 {
+            let committing = n > 2;
+            let frame = global::GlobalFrame {
+                header: Some(global::GlobalFrameHeader {
+                    frame_number: n,
+                    requests_root: if committing { vec![7; 64] } else { Vec::new() },
+                    ..Default::default()
+                }),
+                requests: if committing {
+                    vec![Default::default()]
+                } else {
+                    Vec::new()
+                },
+            };
+            clock.put_global_frame(&frame, None).unwrap();
+        }
+        clock.prune_global_frame_requests(3).unwrap();
+        let server = NodeRpcServer::new().with_clock_store(clock);
+        let ask = |frame_number| {
+            server.get_latest_frame(Request::new(global::GetGlobalFrameRequest {
+                frame_number,
+                ..Default::default()
+            }))
+        };
+        let refused = ask(4).await.expect_err("BARE-FRAME-SERVED");
+        assert_eq!(refused.code(), tonic::Code::NotFound);
+        assert!(refused.message().contains(crate::REQUESTS_NOT_RETAINED));
+        for n in [2, 8] {
+            let frame = ask(n).await.unwrap().into_inner().frame.unwrap();
+            assert_eq!(frame.header.unwrap().frame_number, n);
+        }
     }
 }

@@ -1715,8 +1715,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_global_frame_header_counts_by_its_real_certificate() {
+    /// The certificate of a shard frame that all four members of `FILTER`'s
+    /// session 5 signed.
+    fn certificate_of_four() -> Vec<u8> {
         use quil_types::crypto::Signer as _;
         let signers: Vec<_> = (0..4)
             .map(|_| quil_crypto::FalconSigner::generate())
@@ -1732,8 +1733,53 @@ mod tests {
             authorization: [2; 32],
             members,
         };
-        let certificate =
-            quil_engine::test_support::certify_proposal(&session, &signers, 3, 0, [9; 32]);
+        quil_engine::test_support::certify_proposal(&session, &signers, 3, 0, [9; 32])
+    }
+
+    /// A GLOBAL frame seen again without its bundles, as a store that keeps
+    /// headers alone reads it, leaves the shard headers counted.
+    #[test]
+    fn a_frame_seen_again_without_its_requests_keeps_its_seat_headers() {
+        use quil_types::proto::global::{
+            message_request::Request, FrameHeader, GlobalFrame, GlobalFrameHeader, MessageBundle,
+            MessageRequest,
+        };
+        let now = super::super::frame_observations::unix_seconds();
+        *lock() = seated(now);
+        let mut shard = FrameHeader {
+            address: FILTER.to_vec(),
+            frame_number: 1,
+            timestamp: ms(now),
+            ..Default::default()
+        };
+        shard
+            .public_key_signature_bls48581
+            .get_or_insert_with(Default::default)
+            .signature = quil_cw_consensus::app_cert::wrap_cert_for_header(&certificate_of_four());
+        let mut frame = GlobalFrame {
+            header: Some(GlobalFrameHeader {
+                frame_number: 9,
+                ..Default::default()
+            }),
+            requests: vec![MessageBundle {
+                requests: vec![MessageRequest {
+                    request: Some(Request::Shard(shard)),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        observe_frame(&frame);
+        assert_eq!(hour(&lock(), now).0, 1, "the control: the header counts");
+        frame.requests.clear();
+        observe_frame(&frame);
+        assert!(lock().snapshot(FILTER, now).is_some(), "SEAT-FORGOTTEN");
+        assert_eq!(hour(&lock(), now).0, 1);
+    }
+
+    #[test]
+    fn a_global_frame_header_counts_by_its_real_certificate() {
+        let certificate = certificate_of_four();
         let signature = quil_cw_consensus::app_cert::wrap_cert_for_header(&certificate);
         let mut t = seated(T0);
         assert!(t.observe(header(1, &signature), T0));

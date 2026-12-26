@@ -77,6 +77,14 @@ pub fn lacks_its_requests(frame: &global::GlobalFrame) -> bool {
             .is_some_and(|h| h.requests_root.iter().any(|&byte| byte != 0))
 }
 
+/// Whether a store that strips GLOBAL request bundles
+/// ([`RocksClockStore::strip_global_requests`]) leaves out those of `height`:
+/// only where committee sessions govern. Before that a node executes GLOBAL
+/// frames from its stored records.
+pub(crate) fn strips_requests_at(stripping: bool, height: u64) -> bool {
+    stripping && quil_types::consensus::committee_handoff_active(height)
+}
+
 // Run by `forget_served_shard_frame` between its check of the stored copy
 // and its delete, by a test racing a write against it.
 #[cfg(test)]
@@ -134,7 +142,31 @@ struct GlobalFrameCache {
 impl GlobalFrameCache {
     fn publish(&mut self, frame: Arc<global::GlobalFrame>) {
         self.generation = self.generation.wrapping_add(1);
+        let frame = self.with_held_requests(frame);
         self.insert(frame);
+    }
+
+    /// `frame`, with the bundles the cache holds for it where it came
+    /// without: they are those of the same `requests_root`, and a store that
+    /// keeps headers only has them nowhere else.
+    fn with_held_requests(&self, frame: Arc<global::GlobalFrame>) -> Arc<global::GlobalFrame> {
+        if !lacks_its_requests(&frame) {
+            return frame;
+        }
+        let root = |f: &global::GlobalFrame| f.header.as_ref().map(|h| h.requests_root.clone());
+        let held = frame
+            .header
+            .as_ref()
+            .and_then(|h| self.frames.get(&h.frame_number))
+            .map(|(held, _)| held)
+            .filter(|held| !held.requests.is_empty() && root(held) == root(&frame));
+        match held {
+            Some(held) => Arc::new(global::GlobalFrame {
+                header: frame.header.clone(),
+                requests: held.requests.clone(),
+            }),
+            None => frame,
+        }
     }
 
     fn invalidate(&mut self) {
@@ -254,6 +286,9 @@ struct GlobalFrameMemory {
     /// Heights whose record did not read after
     /// [`RocksClockStore::fill_global_frame`] replaced it.
     unrepaired: Mutex<std::collections::BTreeSet<u64>>,
+    /// Whether a request prune pass since this store opened has reclaimed
+    /// what a store that strips GLOBAL requests still held of them.
+    backlog_reclaimed: std::sync::atomic::AtomicBool,
     /// The dead bytes in blob files at the last request prune pass, while
     /// it has RocksDB collect them; `None` while it does not.
     blob_garbage_collecting: Mutex<Option<u64>>,
@@ -456,6 +491,46 @@ impl RocksClockStore {
         &self.db
     }
 
+    /// Store GLOBAL frames from here on as their headers alone: every frame
+    /// that arrives stays whole in the frame cache, its request bundles are
+    /// never written. For a node that neither executes GLOBAL frames nor
+    /// serves their history. Call before its first frame write.
+    ///
+    /// Each write moves the request-retention boundary
+    /// ([`Self::global_requests_retained_from`]) past its frame, so what the
+    /// store holds reads as it does after a request prune: an older build or
+    /// a later start without this keeps bodies from the boundary up again.
+    pub fn strip_global_requests(&self) {
+        self.db.strip_global_requests();
+    }
+
+    /// Whether this store strips GLOBAL request bundles.
+    pub fn strips_global_requests(&self) -> bool {
+        self.db.strips_global_requests()
+    }
+
+    fn strips_at(&self, height: u64) -> bool {
+        strips_requests_at(self.strips_global_requests(), height)
+    }
+
+    /// Whether the header is all this store holds of the frame at `height`:
+    /// it is below the request-retention boundary.
+    fn keeps_header_alone_at(&self, height: u64) -> bool {
+        self.global_requests_retained_from()
+            .is_some_and(|from| height < from)
+    }
+
+    /// Whether `stored`, read from this store, is `frame` as far as the
+    /// store keeps it.
+    fn reads_as(&self, stored: &global::GlobalFrame, frame: &global::GlobalFrame) -> bool {
+        stored == frame
+            || (stored.header == frame.header
+                && frame
+                    .header
+                    .as_ref()
+                    .is_some_and(|h| self.keeps_header_alone_at(h.frame_number)))
+    }
+
     /// Cap the frame cache at `GLOBAL_FRAME_CACHE_MAX_BYTES` on an archive,
     /// which serves frame history to every node, else at
     /// `REGULAR_GLOBAL_FRAME_CACHE_MAX_BYTES`; `QUIL_GLOBAL_FRAME_CACHE_MB`
@@ -585,7 +660,9 @@ impl RocksClockStore {
     /// an in-flight atomic GLOBAL execution, which then falls back and
     /// executes again. A record stored without checking its certificate (no
     /// committee known then, or a legacy signature) is not held, so a later
-    /// copy still replaces it. `verified` sees the stored header only.
+    /// copy still replaces it. Below the request-retention boundary the
+    /// header, which commits to the requests, is the whole record and is all
+    /// that is compared. `verified` sees the stored header only.
     pub fn holds_global_block(
         &self,
         frame: &global::GlobalFrame,
@@ -597,7 +674,7 @@ impl RocksClockStore {
         let Ok(stored) = self.get_global_frame(header.frame_number) else {
             return false;
         };
-        if stored == *frame {
+        if self.reads_as(&stored, frame) {
             return true;
         }
         let Some(stored_header) = stored.header.as_ref() else {
@@ -612,7 +689,8 @@ impl RocksClockStore {
             ..h.clone()
         };
         certified
-            && stored.requests == frame.requests
+            && (stored.requests == frame.requests
+                || self.keeps_header_alone_at(header.frame_number))
             && uncertified(stored_header) == uncertified(header)
             && verified(stored_header)
     }
@@ -726,15 +804,29 @@ impl RocksClockStore {
         // whole frame + any sibling writes (QC, certified state, etc.)
         // commit atomically as one batch.
         let apart = self.header_apart_key(frame_number)?;
+        let strip = self.strips_at(frame_number);
         if let Some(rt) = t.as_any().downcast_ref::<RocksClockTxn>() {
             let mut batch = rt.batch.lock().unwrap();
             if let Some(apart) = &apart {
                 batch.delete(apart);
             }
             batch.put(&header_key, &header_bytes);
-            for (i, request) in frame.requests.iter().enumerate() {
-                let req_key = encoding::clock_global_frame_request_key(frame_number, i as u16);
-                batch.put(&req_key, request.encode_to_vec());
+            if strip {
+                batch.delete_range(
+                    encoding::clock_global_frame_request_key(frame_number, 0),
+                    Self::request_rows_end(frame_number),
+                );
+                // The boundary joins the batch at its commit, under the
+                // writer lock: another writer may move it until then.
+                rt.requests_stripped_below.fetch_max(
+                    frame_number.saturating_add(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            } else {
+                for (i, request) in frame.requests.iter().enumerate() {
+                    let req_key = encoding::clock_global_frame_request_key(frame_number, i as u16);
+                    batch.put(&req_key, request.encode_to_vec());
+                }
             }
             if update_latest {
                 batch.put(&latest_key, frame_number.to_be_bytes());
@@ -755,9 +847,22 @@ impl RocksClockStore {
             t.delete(apart)?;
         }
         t.set(&header_key, &header_bytes)?;
-        for (i, request) in frame.requests.iter().enumerate() {
-            let req_key = encoding::clock_global_frame_request_key(frame_number, i as u16);
-            t.set(&req_key, &request.encode_to_vec())?;
+        if strip {
+            t.delete_range(
+                &encoding::clock_global_frame_request_key(frame_number, 0),
+                &Self::request_rows_end(frame_number),
+            )?;
+            let retained = encoding::clock_global_requests_retained_index();
+            if let Some(from) =
+                Self::raised_boundary(self.read_u64_index_checked(&retained)?, frame_number)
+            {
+                t.set(&retained, &from.to_be_bytes())?;
+            }
+        } else {
+            for (i, request) in frame.requests.iter().enumerate() {
+                let req_key = encoding::clock_global_frame_request_key(frame_number, i as u16);
+                t.set(&req_key, &request.encode_to_vec())?;
+            }
         }
         if update_latest {
             t.set(&latest_key, &frame_number.to_be_bytes())?;
@@ -793,7 +898,9 @@ impl RocksClockStore {
             // Request rows can outlive their header.
             Err(QuilError::NotFound(_)) => {
                 if self.put_global_frame(frame, None).is_ok()
-                    && self.read_global_frame(height).is_ok_and(|s| s == *frame)
+                    && self
+                        .read_global_frame(height)
+                        .is_ok_and(|stored| self.reads_as(&stored, frame))
                 {
                     return Ok(());
                 }
@@ -845,9 +952,20 @@ impl RocksClockStore {
             encoding::clock_global_frame_request_key(height, 0),
             Self::request_rows_end(height),
         );
-        for (i, request) in frame.requests.iter().enumerate() {
-            let key = encoding::clock_global_frame_request_key(height, i as u16);
-            batch.put(key, request.encode_to_vec());
+        if self.strips_at(height) {
+            // Read or fail: a boundary lowered here would have the records
+            // above it read as whole.
+            let retained = encoding::clock_global_requests_retained_index();
+            if let Some(from) =
+                Self::raised_boundary(self.read_u64_index_checked(&retained)?, height)
+            {
+                batch.put(retained, from.to_be_bytes());
+            }
+        } else {
+            for (i, request) in frame.requests.iter().enumerate() {
+                let key = encoding::clock_global_frame_request_key(height, i as u16);
+                batch.put(key, request.encode_to_vec());
+            }
         }
         batch.put(
             encoding::clock_global_frame_key(height),
@@ -873,6 +991,13 @@ impl RocksClockStore {
             .map_err(|e| QuilError::Store(e.to_string()))?;
         self.global_memory.write_cache().invalidate_height(height);
         Ok(())
+    }
+
+    /// The request-retention boundary to record with the header alone of the
+    /// frame at `height`, where `stored` is not past it already.
+    fn raised_boundary(stored: Option<u64>, height: u64) -> Option<u64> {
+        let from = height.saturating_add(1);
+        stored.is_none_or(|stored| stored < from).then_some(from)
     }
 
     /// `frame`'s header, if its record can be stored.
@@ -1017,8 +1142,9 @@ impl RocksClockStore {
         header: &[u8],
     ) -> Result<()> {
         let _writes = self.global_memory.lock_writes("GLOBAL frame store");
+        let requests = (!self.strips_at(height)).then_some(frame.requests.as_slice());
         let changes = |snapshot: &rocksdb::Snapshot<'_>| {
-            Self::canonical_frame_changes(snapshot, height, header, &frame.requests)
+            Self::canonical_frame_changes(snapshot, height, header, requests)
                 .map_err(|e| QuilError::Store(e.to_string()))
         };
         // Read large request bodies outside the database-wide write barrier.
@@ -1065,11 +1191,14 @@ impl RocksClockStore {
     /// Diff the indices, header (including its certificate), and supplied request
     /// rows at one sequence. Omitted rows survive an upsert. Report any such rows
     /// so a partial input cannot replace a full frame in the read cache.
+    ///
+    /// `None` stores the header alone: any request rows of the height go, and
+    /// the request-retention boundary moves past it.
     fn canonical_frame_changes(
         snapshot: &rocksdb::Snapshot<'_>,
         height: u64,
         header: &[u8],
-        requests: &[global::MessageBundle],
+        requests: Option<&[global::MessageBundle]>,
     ) -> std::result::Result<(rocksdb::WriteBatch, bool), rocksdb::Error> {
         let mut batch = rocksdb::WriteBatch::default();
         let latest = encoding::clock_global_latest_index();
@@ -1091,6 +1220,21 @@ impl RocksClockStore {
         }
         let mut rows = snapshot.raw_iterator_opt(Self::request_read_options(height));
         rows.seek_to_first();
+        let Some(requests) = requests else {
+            if rows.valid() {
+                batch.delete_range(
+                    encoding::clock_global_frame_request_key(height, 0),
+                    Self::request_rows_end(height),
+                );
+            }
+            rows.status()?;
+            let boundary = encoding::clock_global_requests_retained_index();
+            let stored = Self::decode_u64_index(snapshot.get(&boundary)?);
+            if let Some(from) = Self::raised_boundary(stored, height) {
+                batch.put(boundary, from.to_be_bytes());
+            }
+            return Ok((batch, false));
+        };
         let mut retained = false;
         let mut encoded = Vec::new();
         for (i, request) in requests.iter().enumerate() {
@@ -2884,6 +3028,9 @@ pub(crate) struct RocksClockTxn {
     db: quil_forest::CoordinatedDb,
     global_memory: Arc<GlobalFrameMemory>,
     global_frames: Mutex<Vec<(Arc<GlobalFrameMemory>, Arc<global::GlobalFrame>)>>,
+    /// The request-retention boundary the headers-only frames staged here
+    /// need: one past the highest. `0` without one.
+    requests_stripped_below: std::sync::atomic::AtomicU64,
     invalidate_global_cache: std::sync::atomic::AtomicBool,
 }
 
@@ -2911,7 +3058,18 @@ impl store::Transaction for RocksClockTxn {
     }
     fn commit(self: Box<Self>) -> Result<()> {
         let _writes = self.global_memory.lock_writes("clock transaction commit");
-        let batch = self.batch.into_inner().unwrap();
+        let mut batch = self.batch.into_inner().unwrap();
+        if let Some(highest) = self.requests_stripped_below.into_inner().checked_sub(1) {
+            let retained = encoding::clock_global_requests_retained_index();
+            let stored = self
+                .db
+                .get(&retained)
+                .map_err(|e| QuilError::Store(e.to_string()))?;
+            let stored = RocksClockStore::decode_u64_index(stored);
+            if let Some(from) = RocksClockStore::raised_boundary(stored, highest) {
+                batch.put(retained, from.to_be_bytes());
+            }
+        }
         self.db
             .write(batch)
             .map_err(|e| QuilError::Store(e.to_string()))?;
@@ -3010,6 +3168,7 @@ impl store::ClockStore for RocksClockStore {
             db: self.db.clone(),
             global_memory: self.global_memory.clone(),
             global_frames: Mutex::new(Vec::new()),
+            requests_stripped_below: std::sync::atomic::AtomicU64::new(0),
             invalidate_global_cache: std::sync::atomic::AtomicBool::new(false),
         }))
     }

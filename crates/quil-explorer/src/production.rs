@@ -271,7 +271,7 @@ pub struct Advance {
 
 /// Frames and outcomes as the index reads them.
 pub trait FrameSource {
-    /// The stored frame, `None` when it is not stored.
+    /// The stored frame, `None` when it is not stored whole.
     fn frame(&self, number: u64) -> quil_types::error::Result<Option<GlobalFrame>>;
     /// Its per-bundle outcomes, empty until it materializes.
     fn outcomes(&self, number: u64) -> Vec<RequestOutcome>;
@@ -282,7 +282,8 @@ pub struct StoreSource<'a>(pub &'a dyn ClockStore);
 impl FrameSource for StoreSource<'_> {
     fn frame(&self, number: u64) -> quil_types::error::Result<Option<GlobalFrame>> {
         match self.0.get_global_clock_frame(number) {
-            Ok(frame) => Ok(Some(frame)),
+            // By its header alone it would count as a frame without requests.
+            Ok(frame) => Ok((!quil_store::lacks_its_requests(&frame)).then_some(frame)),
             Err(QuilError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
