@@ -486,8 +486,8 @@ async fn a_start_names_applications_its_stored_sizes_leave_out() {
     );
 }
 
-/// A node whose record is whole hears nothing and keeps its sizes, record and
-/// roots.
+/// A node whose record is whole hears only how long the check took, and keeps
+/// its sizes, record and roots.
 #[tokio::test]
 async fn a_healthy_start_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -514,6 +514,13 @@ async fn a_healthy_start_changes_nothing() {
     let engines = start(&node).unwrap();
     drop(guard);
     assert_eq!(log.lines(MISSING), Vec::<String>::new());
+    let checked = log.lines("application sizes cover every application");
+    assert_eq!(
+        checked.len(),
+        1,
+        "a healthy start logs its check: {checked:?}"
+    );
+    assert!(checked[0].contains("check_ms="), "{checked:?}");
     assert_eq!(state(&engines), before, "sizes, record and roots stay");
     assert_eq!(db.get(SIZE_RECORD).unwrap().unwrap().len(), bytes);
 }

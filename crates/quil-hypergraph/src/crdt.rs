@@ -4354,7 +4354,9 @@ impl HypergraphCrdt {
     /// The applications whose committed tree holds state while the loaded
     /// sizes have no bucket for them, each with the leaf count and size its
     /// tree gives by the rule in use. Loaded sizes keep such a gap from start
-    /// to start, and the GLOBAL roots carry it. Reads only.
+    /// to start, and the GLOBAL roots carry it. Changes no size,
+    /// record or root, but stores each size sum it computes that the forest's
+    /// size index lacks.
     ///
     /// One key read per shard and phase tree ([`Forest::committed_shard_ids`])
     /// plus, for each application without a bucket, O(shards × depth) reads

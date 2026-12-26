@@ -55,6 +55,7 @@ const COMMITTED_ROWS_DEFAULT_MB: usize = 512;
 /// [`crate::bounded_warn`] reports them.
 const REQUEST_OUTCOMES: &str = "record of a GLOBAL frame's request outcomes";
 const ADMISSION_REFRESH: &str = "shard admission refresh after a GLOBAL commit";
+const LAYOUT_REFRESH: &str = "shard layout refresh after a GLOBAL commit";
 const REGISTRY_REFRESH: &str = "prover registry refresh (eviction waits for it)";
 const ALT_SHARD_UPDATES: &str = "record of alt shard updates";
 const PROVER_SNAPSHOT: &str = "prover root snapshot for sync clients";
@@ -421,6 +422,9 @@ pub struct FrameMaterializer {
     catchup_tx: std::sync::Mutex<
         Option<tokio::sync::mpsc::UnboundedSender<(quil_types::proto::global::GlobalFrame, u64)>>,
     >,
+    /// The last completed frame could not refresh the shard layouts: the next
+    /// frame or capture must first ([`Self::settle_owed_layouts`]).
+    layouts_owed: AtomicBool,
     /// Whether the local prover root matches the network.
     prover_root_synced: AtomicBool,
     /// Serialize diagnostic publishers with canonical execution adoption.
@@ -761,6 +765,7 @@ impl FrameMaterializer {
             )),
             last_materialized_frame: AtomicU64::new(0),
             catchup_tx: std::sync::Mutex::new(None),
+            layouts_owed: AtomicBool::new(false),
             prover_root_synced: AtomicBool::new(false),
             prover_status: std::sync::Mutex::new(()),
             prover_root_mismatch: AtomicBool::new(false),
@@ -1021,6 +1026,8 @@ impl FrameMaterializer {
                 "GLOBAL frame {frame_number} is held without the requests its header commits to"
             )));
         }
+
+        self.settle_owed_layouts()?;
 
         // From the exact state-size epoch every node counts sizes from its
         // committed leaves; the epoch's first frame rebuilds them before it
@@ -1924,12 +1931,14 @@ impl FrameMaterializer {
         // `sub_meta_for` — GetAppShards size + the reward basis — can't resolve the
         // new deep-split sub-shards and reports size 0 for them (the parent bucket
         // lingers on a now-merged shallow prefix), starving joins + rewards.
-        // No-op (just a grid read + compare) when nothing changed.
-        let prefix_changes = if self.tentative_execution {
-            self.execution_manager.try_refresh_shard_prefixes()?
-        } else {
-            self.execution_manager.refresh_shard_prefixes()
-        };
+        // No-op (just a grid read + compare) when nothing changed. This frame has
+        // committed, so a failure is owed before the next one executes.
+        let refreshed = self.execution_manager.try_refresh_shard_prefixes();
+        self.layouts_owed
+            .store(refreshed.is_err(), Ordering::SeqCst);
+        let prefix_changes = self
+            .settle_duty(LAYOUT_REFRESH, frame_number, refreshed)?
+            .unwrap_or(0);
         if prefix_changes > 0 {
             info!(
                 frame = frame_number,
@@ -2727,6 +2736,25 @@ impl FrameMaterializer {
             registry_changed_rows = rows,
             "archive epoch registry refresh"
         );
+        Ok(())
+    }
+
+    /// Refresh the shard layouts the last completed frame could not, before
+    /// anything executes on its state: sizes and rewards on the old layout
+    /// differ from other nodes'. An error refuses that execution with nothing
+    /// staged. The caller holds the frame lock.
+    fn settle_owed_layouts(&self) -> Result<()> {
+        if !self.layouts_owed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let refreshed = self.execution_manager.try_refresh_shard_prefixes();
+        crate::bounded_warn::note_retry(
+            LAYOUT_REFRESH,
+            self.last_materialized_frame.load(Ordering::SeqCst),
+            refreshed.as_ref().err(),
+        );
+        refreshed?;
+        self.layouts_owed.store(false, Ordering::SeqCst);
         Ok(())
     }
 

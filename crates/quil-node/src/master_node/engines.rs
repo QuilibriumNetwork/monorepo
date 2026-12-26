@@ -581,13 +581,23 @@ fn load_application_sizes(
 /// The most applications one [`warn_applications_without_sizes`] line names.
 const NAMED_APPLICATIONS: usize = 32;
 
-/// Compare the loaded sizes with the committed tree and warn, in one line, of
-/// each application the sizes leave out. Changes no size: a node correcting
-/// its own sizes would change its GLOBAL roots at a frame of its own.
+/// Compare the loaded sizes with the committed tree and log one line: a warning
+/// naming each application the sizes leave out, or that they leave out none.
+/// Changes no size: a node correcting its own sizes would change its GLOBAL
+/// roots at a frame of its own.
 fn warn_applications_without_sizes(crdt: &quil_hypergraph::HypergraphCrdt) {
     let started = std::time::Instant::now();
     let missing = match crdt.applications_missing_from_sizes() {
-        Ok(missing) if missing.is_empty() => return,
+        Ok(missing) if missing.is_empty() => {
+            // Off the unified tree nothing was compared.
+            if crdt.unified_tree() {
+                info!(
+                    check_ms = started.elapsed().as_millis() as u64,
+                    "application sizes cover every application the committed tree holds"
+                );
+            }
+            return;
+        }
         Ok(missing) => missing,
         Err(error) => {
             warn!(

@@ -229,14 +229,14 @@ fn fork_executes_deploy_rewards_and_maintenance_only_in_its_overlay() {
             .put_app_shard(txn.as_ref(), &row(vec![0]))
             .unwrap();
         txn.commit().unwrap();
-        assert_eq!(branch.refresh_shard_prefixes(), 0);
+        assert_eq!(branch.try_refresh_shard_prefixes().unwrap(), 0);
         let txn = branch_store.new_transaction(false).unwrap();
         branch_shards
             .put_app_shard(txn.as_ref(), &row(vec![1]))
             .unwrap();
         txn.commit().unwrap();
-        assert_eq!(branch.refresh_shard_prefixes(), 1);
-        assert_eq!(source.refresh_shard_prefixes(), 0);
+        assert_eq!(branch.try_refresh_shard_prefixes().unwrap(), 1);
+        assert_eq!(source.try_refresh_shard_prefixes().unwrap(), 0);
         assert!(primary_shards.range_app_shards().unwrap().is_empty());
         branch_clock
             .put_global_clock_frame_outcomes(

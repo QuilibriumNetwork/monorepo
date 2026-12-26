@@ -461,6 +461,7 @@ impl FrameMaterializer {
         }
         let halt = halt_guard.clone();
         drop(halt_guard);
+        self.settle_owed_layouts()?;
         let cursor = self.last_materialized_frame.load(Ordering::SeqCst);
         let epoch = self.last_eviction_pass_epoch.load(Ordering::SeqCst);
         let (execution, retained) = capture(registry)?;
