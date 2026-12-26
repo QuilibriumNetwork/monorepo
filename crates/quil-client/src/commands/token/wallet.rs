@@ -101,6 +101,30 @@ pub(super) struct RecipientWallet {
     input_coins: std::sync::Mutex<std::collections::HashMap<[u8; 32], [u8; 32]>>,
 }
 
+/// The proof of `what`'s private relation, not yet checked: the caller
+/// verifies the finished transaction's proof against its public relation
+/// before it returns any bytes. That check covers the prover's own, which is
+/// therefore left out ([`native::prove_unverified`]).
+///
+/// [`native::prove_unverified`]: quil_lattice_ct::confidential::relation::backend::native::prove_unverified
+#[cfg(feature = "native-proof")]
+fn prove_to_verify(
+    what: &str,
+    relation: &quil_lattice_ct::confidential::relation::CompiledAmountRelation,
+    budget: quil_lattice_ct::confidential::relation::backend::native::NativeBudget,
+) -> anyhow::Result<Vec<u8>> {
+    use quil_lattice_ct::confidential::relation::backend::native;
+    #[cfg(test)]
+    if let Some(proof) = native_tests::forged_proof() {
+        return Ok(proof);
+    }
+    let proof = native::prove_unverified(relation, budget)
+        .map_err(|e| anyhow::anyhow!("{what} proving: {e:?}"))?;
+    #[cfg(test)]
+    let proof = native_tests::corrupted(proof);
+    Ok(proof)
+}
+
 /// A wallet key that no longer receives: no address is printed for it, and
 /// the coins paid to its address open with it.
 struct OlderKey {
@@ -2220,8 +2244,7 @@ impl RecipientWallet {
                 fee,
                 max_outputs,
             )?;
-            let proof = native::prove(&relation, budget)
-                .map_err(|e| anyhow::anyhow!("claim proving: {e:?}"))?;
+            let proof = prove_to_verify("claim", &relation, budget)?;
             drop(relation);
             let claim = PendingClaim {
                 statement,
@@ -2521,8 +2544,7 @@ impl RecipientWallet {
                 max_claims,
                 max_outputs,
             )?;
-            let proof = native::prove(&relation, budget)
-                .map_err(|e| anyhow::anyhow!("mint proving: {e:?}"))?;
+            let proof = prove_to_verify("mint", &relation, budget)?;
             drop(relation);
             let mint = Mint {
                 statement,
@@ -2667,8 +2689,7 @@ impl RecipientWallet {
                 entitlement_proof,
                 max_outputs,
             )?;
-            let proof = native::prove(&relation, budget)
-                .map_err(|e| anyhow::anyhow!("custom mint proving: {e:?}"))?;
+            let proof = prove_to_verify("custom mint", &relation, budget)?;
             drop(relation);
             let mint = CustomMint {
                 statement,
@@ -2793,8 +2814,7 @@ impl RecipientWallet {
                 fee,
                 max_outputs,
             )?;
-            let proof = native::prove(&relation, budget)
-                .map_err(|e| anyhow::anyhow!("shield proving: {e:?}"))?;
+            let proof = prove_to_verify("shield", &relation, budget)?;
             drop(relation);
             let shield = Shield {
                 statement,
@@ -2913,8 +2933,7 @@ impl RecipientWallet {
             let _permit = permit;
             let (statement, signature, relation) =
                 self.prepare_batch_shield(sources, signer.as_ref(), &recipients, fee, max_outputs)?;
-            let proof = native::prove(&relation, budget)
-                .map_err(|e| anyhow::anyhow!("batch shield proving: {e:?}"))?;
+            let proof = prove_to_verify("batch shield", &relation, budget)?;
             drop(relation);
             let shield = BatchShield {
                 statement,
@@ -3004,8 +3023,7 @@ impl RecipientWallet {
             );
             #[cfg(test)]
             let phase = std::time::Instant::now();
-            let proof = native::prove(&relation, budget)
-                .map_err(|e| anyhow::anyhow!("transfer proving: {e:?}"))?;
+            let proof = prove_to_verify("transfer", &relation, budget)?;
             #[cfg(test)]
             eprintln!(
                 "wallet_transfer_phase phase=native_prove_including_submission seconds={:.6}",
@@ -3152,8 +3170,7 @@ impl RecipientWallet {
                 .collect();
             let (statement, relation) = self
                 .prepare_pending_create(&selected, &root, &paths, &escrow, &change, fee, limits)?;
-            let proof = native::prove(&relation, budget)
-                .map_err(|e| anyhow::anyhow!("pending funding proving: {e:?}"))?;
+            let proof = prove_to_verify("pending funding", &relation, budget)?;
             drop(relation);
             let tx = PendingCreate { statement, proof };
             let bytes = tx
@@ -3285,8 +3302,7 @@ impl RecipientWallet {
                 payment,
                 limits,
             )?;
-            let proof = native::prove(&relation, budget)
-                .map_err(|e| anyhow::anyhow!("settlement proving: {e:?}"))?;
+            let proof = prove_to_verify("settlement", &relation, budget)?;
             drop(relation);
             let tx = Settlement { statement, proof };
             let bytes = tx

@@ -73,11 +73,34 @@ pub struct NativeBudget {
     pub max_native_bytes: usize,
 }
 
-/// Produce bounded proof bytes. A failed submission always drops its native
-/// context; no partially built statement can escape this API.
+type ProveEntry = unsafe extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> i32;
+
+/// Produce bounded proof bytes, checked by the prover against the private
+/// statement. A failed submission always drops its native context; no
+/// partially built statement can escape this API.
 pub fn prove(
     relation: &CompiledAmountRelation,
     budget: NativeBudget,
+) -> Result<Vec<u8>, NativeError> {
+    prove_with(relation, budget, ffi::quil_fixture_prove_encoded)
+}
+
+/// [`prove`] without the prover's check of the finished proof, which costs
+/// about one verification. The prover can finish a proof the verifier
+/// refuses, so the caller must pass these bytes through [`verify_owned`] (or
+/// [`verify`]) against the public relation, and drop them if that fails,
+/// before they leave the process.
+pub fn prove_unverified(
+    relation: &CompiledAmountRelation,
+    budget: NativeBudget,
+) -> Result<Vec<u8>, NativeError> {
+    prove_with(relation, budget, ffi::quil_fixture_prove_encoded_unverified)
+}
+
+fn prove_with(
+    relation: &CompiledAmountRelation,
+    budget: NativeBudget,
+    entry: ProveEntry,
 ) -> Result<Vec<u8>, NativeError> {
     let mut context = Context::new(false, budget)?;
     relation
@@ -86,7 +109,7 @@ pub fn prove(
     let mut proof = vec![0u8; MAX_PROOF_BYTES];
     let mut written = 0;
     let status = unsafe {
-        ffi::quil_fixture_prove_encoded(
+        entry(
             context.ready()?,
             proof.as_mut_ptr(),
             proof.len(),

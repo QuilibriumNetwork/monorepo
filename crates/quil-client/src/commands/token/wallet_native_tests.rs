@@ -24,6 +24,277 @@ async fn run_parsed_token_command(tc: &TokenCtx, arguments: &[&str]) {
         .unwrap();
 }
 
+/// What replaces the proofs this process's wallets make: 0 nothing, 1 bytes
+/// that are no proof (the prover does not run), 2 the proof with one
+/// coefficient changed.
+static PROOF_FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The tests that set [`PROOF_FAULT`] take turns; it is 0 between them.
+static FAULT_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(super) fn forged_proof() -> Option<Vec<u8>> {
+    let forged = PROOF_FAULT.load(std::sync::atomic::Ordering::SeqCst) == 1;
+    forged.then(|| {
+        let mut proof = vec![0; 100_000];
+        proof[..4].copy_from_slice(b"QPF6");
+        proof
+    })
+}
+
+pub(super) fn corrupted(mut proof: Vec<u8>) -> Vec<u8> {
+    if PROOF_FAULT.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+        // The proof ends with its final witness, 512 bytes a polynomial.
+        let last = proof.len() - 512;
+        proof[last] ^= 1;
+    }
+    proof
+}
+
+/// The wallet's proving operations, as each names itself in its errors.
+const PROVING_OPERATIONS: [&str; 8] = [
+    "transfer",
+    "pending funding",
+    "claim",
+    "settlement",
+    "mint",
+    "custom mint",
+    "shield",
+    "batch shield",
+];
+
+/// A loopback node that serves the witness of the one coin of `amount` it
+/// holds, which is `wallet`'s.
+async fn node_with_a_coin(
+    wallet: &RecipientWallet,
+    amount: u128,
+) -> (
+    quil_types::proto::node::node_service_client::NodeServiceClient<tonic::transport::Channel>,
+    Vec<([u8; 32], Output)>,
+    tokio::task::JoinHandle<()>,
+) {
+    use quil_execution::token_intrinsic::{coin_blocks, state};
+    let output = create_output(&wallet.context, wallet.address(), amount)
+        .unwrap()
+        .output;
+    let identity = state::coin_identity(&wallet.context, 1, &output).unwrap().0;
+    let width = coin_blocks::INITIAL_BLOCK_BITS;
+    let block = coin_blocks::block_for_address(width, &identity).unwrap();
+    let position = coin_blocks::position(width, block, 0).unwrap();
+    let (address, _) = state::create_coin(&wallet.context, 1, &output, position).unwrap();
+    let record = CoinRecord {
+        address,
+        owner: output.owner,
+        commitment: output.commitment.clone(),
+        position,
+    };
+    let shape = quil_lattice_ct::confidential::sharded_tree::Shape {
+        shard_bits: coin_blocks::BLOCK_INDEX_BITS,
+        subtree_bits: coin_blocks::SUBTREE_BITS,
+    };
+    let snapshot = quil_lattice_ct::confidential::sharded_tree::ShardedCoinTree::build(
+        &wallet.context,
+        shape,
+        &[record],
+    )
+    .unwrap();
+    let server = quil_rpc::node_service::NodeRpcServer::new()
+        .with_hypergraph_store(Arc::new(quil_hypergraph::testing::MemStore::new()))
+        .with_coin_witness_provider(Arc::new(SnapshotWitnessProvider {
+            snapshot,
+            network: wallet.network,
+            application: wallet.application,
+            coins: vec![(address, output.clone(), position)],
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let incoming = futures::stream::unfold(listener, |listener| async {
+        Some((listener.accept().await.map(|(stream, _)| stream), listener))
+    });
+    let serving = tokio::spawn(async {
+        tonic::transport::Server::builder()
+            .add_service(
+                quil_types::proto::node::node_service_server::NodeServiceServer::new(server),
+            )
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+    let channel = tonic::transport::Endpoint::from_shared(endpoint)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let client = quil_types::proto::node::node_service_client::NodeServiceClient::new(channel);
+    (client, vec![(address, output)], serving)
+}
+
+/// Each named operation of [`PROVING_OPERATIONS`] on 100 units, its proof
+/// replaced per `fault`; the error each ends in.
+async fn faulted_operations(fault: u8, names: &[&'static str]) -> Vec<(&'static str, String)> {
+    use quil_execution::{domains::QUIL_TOKEN, token_intrinsic::escrow::StoredEscrow};
+    use quil_lattice_ct::confidential::{
+        memo::create_escrow_recovery,
+        mint::{RewardClaim, MAX_REWARD_PROOF_BYTES},
+        pending_claim::{ClaimBranch, EscrowPolicy},
+        shield::ShieldSource,
+    };
+    let _turn = FAULT_TURN.lock().await;
+    PROOF_FAULT.store(fault, std::sync::atomic::Ordering::SeqCst);
+    let budget = NativeBudget {
+        max_native_bytes: 24 << 30,
+    };
+    let limits = CompileLimits {
+        max_inputs: 2,
+        max_outputs: 2,
+        max_depth: 32,
+    };
+    let public = quil_crypto::Ed448Signer::derive_public(&[3; 57]).unwrap();
+    let owner = Arc::new(quil_crypto::Ed448Signer::from_bytes(&[3; 57], &public).unwrap());
+    let signer: Arc<dyn quil_types::crypto::Signer> =
+        Arc::new(quil_crypto::FalconSigner::generate());
+    let public_key: [u8; 897] = signer.public_key().try_into().unwrap();
+    let policy = EscrowPolicy {
+        recipient: public_key,
+        refund: public_key,
+        refund_after_global_frame: 100,
+    };
+    let mut errors = Vec::new();
+    for &name in names {
+        // QUIL issuance is the reward mint, any other token's the custom mint.
+        let application = if name == "custom mint" {
+            [2; 32]
+        } else {
+            QUIL_TOKEN
+        };
+        let wallet = wallet_of(application);
+        let (client, coins, serving) = node_with_a_coin(&wallet, 100).await;
+        let own = wallet.address().clone();
+        let to = vec![(own.clone(), 98)];
+        let made = match name {
+            "transfer" => {
+                wallet
+                    .create_transfer(&client, coins, to, 2, limits, budget)
+                    .await
+            }
+            "pending funding" => {
+                let escrow = EscrowDestination {
+                    recipient: own.clone(),
+                    refund: own.clone(),
+                    amount: 60,
+                    policy: policy.clone(),
+                };
+                let change = vec![(own, 38)];
+                wallet
+                    .create_pending(&client, coins, escrow, change, 2, limits, budget)
+                    .await
+            }
+            "claim" => {
+                let recovery = create_escrow_recovery(&wallet.context, &own, &own, 100).unwrap();
+                let escrow = StoredEscrow {
+                    frame_number: 1,
+                    output: Output {
+                        commitment: recovery.commitment,
+                        owner: recovery.recipient.owner,
+                        memo: recovery.recipient.ciphertext,
+                    },
+                    policy: policy.clone(),
+                    refund_recovery: recovery.refund,
+                };
+                let (address, _) = escrow.encode(&wallet.context).unwrap();
+                let branch = ClaimBranch::Recipient;
+                let signer = signer.clone();
+                wallet
+                    .create_pending_claim(address, escrow, branch, None, signer, to, 2, 1, budget)
+                    .await
+            }
+            "settlement" => {
+                let (destination, context) = ([0xD5; 32], [0xC7; 32]);
+                wallet
+                    .create_settlement(
+                        &client,
+                        coins,
+                        8,
+                        2,
+                        90,
+                        destination,
+                        SettlementBinding::Bundle(context),
+                        None,
+                        limits,
+                        budget,
+                    )
+                    .await
+            }
+            "mint" => {
+                let claim = RewardClaim {
+                    owner: quil_crypto::poseidon::hash_bytes_to_32(&public_key).unwrap(),
+                    public_key,
+                    value: 100,
+                    forest_proof: vec![1; MAX_REWARD_PROOF_BYTES],
+                };
+                let signers = vec![signer.clone()];
+                wallet
+                    .create_mint(7, [8; 32], vec![claim], signers, to, 2, 1, 1, budget)
+                    .await
+            }
+            "custom mint" => {
+                wallet
+                    .create_custom_mint(Some(signer.clone()), to, Vec::new(), 1, budget)
+                    .await
+            }
+            "shield" => {
+                wallet
+                    .create_shield([4; 32], 100, owner.clone(), to, 2, 1, budget)
+                    .await
+            }
+            "batch shield" => {
+                let sources = [(1, 60), (2, 40)]
+                    .map(|(address, amount)| ShieldSource {
+                        address: [address; 32],
+                        amount,
+                    })
+                    .to_vec();
+                wallet
+                    .create_batch_shield(sources, owner.clone(), to, 2, 1, budget)
+                    .await
+            }
+            other => unreachable!("{other}"),
+        };
+        serving.abort();
+        let error = match made {
+            Ok(_) => "none: the bytes left the wallet".to_owned(),
+            Err(error) => format!("{error:#}"),
+        };
+        errors.push((name, error));
+    }
+    PROOF_FAULT.store(0, std::sync::atomic::Ordering::SeqCst);
+    errors
+}
+
+fn assert_refused(errors: Vec<(&'static str, String)>) {
+    for (name, error) in errors {
+        assert_eq!(
+            error,
+            format!("generated {name} failed public verification"),
+            "{name} returned an invalid proof"
+        );
+        // As a failed prove is classed.
+        let class = crate::commands::token::action_log::error_class(&error);
+        assert_eq!(class, ("proving", "a proof failed"));
+    }
+}
+
+/// The wallet's prover leaves the finished proof unchecked: the wallet's own
+/// check has to refuse one the verifier refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wallet_returns_no_bytes_with_an_invalid_proof() {
+    assert_refused(faulted_operations(1, &PROVING_OPERATIONS).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "complete native proof, minutes in the test profile; run explicitly"]
+async fn a_wallet_returns_no_bytes_with_a_corrupted_proof() {
+    assert_refused(faulted_operations(2, &["shield"]).await);
+}
+
 struct WitnessProvider {
     tree: CoinTree,
     network: [u8; 32],
@@ -382,11 +653,15 @@ impl CoinWitnessProvider for WitnessProvider {
 }
 
 fn wallet() -> Arc<RecipientWallet> {
+    wallet_of([2; 32])
+}
+
+fn wallet_of(application: [u8; 32]) -> Arc<RecipientWallet> {
     let keys = sntrup761::Sntrup761KeyPair::generate();
     Arc::new(
         RecipientWallet::from_keys(
             &[1; 32],
-            &[2; 32],
+            &application,
             &keys.public,
             Zeroizing::new(keys.secret),
         )

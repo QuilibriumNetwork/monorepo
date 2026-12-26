@@ -401,7 +401,7 @@ pub(crate) fn error_class(error: &str) -> (&'static str, &'static str) {
             "shard_no_provers",
             "a batch's shard had no active provers; a rerun re-plans it",
         )
-    } else if has("prov") || has("budget") {
+    } else if has("prov") || has("budget") || has("failed public verification") {
         ("proving", "a proof failed")
     } else if has("transport") || has("status:") || has("connect") || has("deadline") {
         ("rpc", "a node request failed")

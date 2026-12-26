@@ -7,7 +7,7 @@
   "statement_patch_sha256": "66b68bd5352ce77fc0b3fe2f062d9c833636b436de5e575c94be3fac4bc70648",
   "sha256": {
     "LICENSE-APACHE": "d4191ec728cab3b8f5371a8e42089b5f32942e37d1581cf6131e56a7fe576891",
-    "adapter/fixture_bridge.c": "1e06e8444ff7d512fbb991a334ea28c5084d23dfcdd76b6e391f1a3809b522d7",
+    "adapter/fixture_bridge.c": "08bc62359934a89b7b4dce67c2623b040a3a544c2e395af1dcfd1bd678a5fa49",
     "adapter/fixture_proof_decode.h": "ba29799334fe1727cde5b954112b3a0ebbd1ebc43006284e987eed85db676a94",
     "adapter/fixture_proof_dump.h": "bbc02c34c56b6d15d6bdc324ad421961dc0e3506d2343fb5994ef34374c3f3e3",
     "adapter/fixture_proof_encode.h": "50db1b5f1f5b31ce6889108ab698fb8cbab42e42db99dea1be461105a7b14e28",

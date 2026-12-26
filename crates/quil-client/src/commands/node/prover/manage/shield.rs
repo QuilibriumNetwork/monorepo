@@ -1099,6 +1099,10 @@ pub(crate) mod shield_tests {
             ),
             ("proving: budget", "proving"),
             (
+                "generated batch shield failed public verification",
+                "proving",
+            ),
+            (
                 "coin 0xab has a pending spend this wallet submitted at 2026-01-01 00:00:00Z",
                 "coin_pending",
             ),

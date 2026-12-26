@@ -30,6 +30,9 @@
 /* Proof attempts before a persistent LNP input-witness failure is returned. */
 #define FIXTURE_PROVE_ATTEMPTS 8
 unsigned int quil_lnp_witness_faults;
+/* Test-only: this thread's next completed proof is corrupted before encoding.
+ * Only quil_fixture_test_corrupt_next_proof sets it. */
+static _Thread_local int fixture_corrupt_next;
 typedef struct {
   statement st;
   size_t *offsets;
@@ -173,7 +176,10 @@ int quil_fixture_check(void *opaque) {
 size_t quil_fixture_check_count(void *opaque) {
   return ((fixture_context *)opaque)->checks;
 }
-static int fixture_prove(void *opaque,const char *path,uint8_t *bytes,size_t capacity,size_t *written,unsigned int error_stage) {
+/* With self_verify 0 a completed proof is returned unchecked: later rounds do
+ * not test their norms, so the verifier may refuse it, and the caller must
+ * verify the encoded proof before it leaves the process. */
+static int fixture_prove(void *opaque,const char *path,uint8_t *bytes,size_t capacity,size_t *written,unsigned int error_stage,int self_verify) {
   fixture_context *ctx=opaque;
   if(written)*written=0;
   quil_resource_trace("assignment_check_begin");
@@ -211,11 +217,18 @@ static int fixture_prove(void *opaque,const char *path,uint8_t *bytes,size_t cap
     fixture_decoded_free(proof);py_free_params(pp);return 7;
   }
   quil_resource_trace("prove_end");
+  if(fixture_corrupt_next) {
+    fixture_corrupt_next=0;
+    proof->pi_pack->owt->s[0][0]->c[0]^=1;
+  }
   if(path && !fixture_dump_proof(path,proof,pp)) {
     fixture_decoded_free(proof);py_free_params(pp);return 5;
   }
   if(bytes && !fixture_encode_proof(bytes,capacity,written,proof,pp)) {
     fixture_decoded_free(proof);py_free_params(pp);return 6;
+  }
+  if(!self_verify) {
+    fixture_decoded_free(proof);py_free_params(pp);return 0;
   }
   quil_resource_trace("self_verify_begin");
   int valid=py_verify(ctx->st,pp,proof);
@@ -225,22 +238,31 @@ static int fixture_prove(void *opaque,const char *path,uint8_t *bytes,size_t cap
   return valid ? 0 : 3;
 }
 int quil_fixture_prove_dump(void *opaque,const char *path) {
-  return fixture_prove(opaque,path,NULL,0,NULL,0);
+  return fixture_prove(opaque,path,NULL,0,NULL,0,1);
 }
 int quil_fixture_prove_encoded(void *opaque,uint8_t *bytes,size_t capacity,size_t *written) {
   if(!bytes || !written)return 6;
-  return fixture_prove(opaque,NULL,bytes,capacity,written,0);
+  return fixture_prove(opaque,NULL,bytes,capacity,written,0,1);
+}
+int quil_fixture_prove_encoded_unverified(void *opaque,uint8_t *bytes,size_t capacity,size_t *written) {
+  if(!bytes || !written)return 6;
+  return fixture_prove(opaque,NULL,bytes,capacity,written,0,0);
+}
+/* Diagnostic entry point: one final-witness coefficient of this thread's next
+ * completed proof changes, so the proof encodes and decodes but is invalid. */
+void quil_fixture_test_corrupt_next_proof(void) {
+  fixture_corrupt_next=1;
 }
 int quil_fixture_test_sampling_error(void *opaque,unsigned int stage,uint8_t *bytes,size_t capacity,size_t *written) {
   if(stage<1 || stage>3 || !bytes || !written)return -1;
-  return fixture_prove(opaque,NULL,bytes,capacity,written,stage);
+  return fixture_prove(opaque,NULL,bytes,capacity,written,stage,1);
 }
 /* Diagnostic entry point: the next `faults` LNP input-witness checks fail as
  * a natural norm overflow would; *left returns the unconsumed count. */
 int quil_fixture_test_witness_faults(void *opaque,unsigned int faults,unsigned int *left,uint8_t *bytes,size_t capacity,size_t *written) {
   if(!left || !bytes || !written)return -1;
   quil_lnp_witness_faults=faults;
-  int status=fixture_prove(opaque,NULL,bytes,capacity,written,0);
+  int status=fixture_prove(opaque,NULL,bytes,capacity,written,0,1);
   *left=quil_lnp_witness_faults;quil_lnp_witness_faults=0;
   return status;
 }
