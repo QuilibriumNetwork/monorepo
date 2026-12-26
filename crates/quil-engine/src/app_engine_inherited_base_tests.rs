@@ -1127,3 +1127,402 @@ async fn old_state_that_held_frames_link_to_the_old_session_is_left() {
         );
     }
 }
+
+impl Recreated {
+    /// Frame `number` of the half's new session over its frame `parent`,
+    /// which its certificate names by view: a start accepts it as the head.
+    fn certified_over(&self, number: u64, parent: &[u8]) -> AppShardFrame {
+        let session = handoff::head(&self.state, &self.half).unwrap().unwrap();
+        let mut frame = self.certified(2, number, parent);
+        let certificate = crate::test_support::certify_proposal(
+            &session,
+            &self.signers,
+            number - BASE,
+            number - BASE - 1,
+            identity(&frame),
+        );
+        frame.header.as_mut().unwrap().public_key_signature_bls48581 =
+            Some(quil_types::proto::keys::Bls48581AggregateSignature {
+                signature: quil_cw_consensus::app_cert::wrap_cert_for_header(&certificate),
+                ..Default::default()
+            });
+        frame
+    }
+
+    /// GLOBAL executed the half's new session through `frame`.
+    fn executed_through(&self, frame: &AppShardFrame) {
+        let session = handoff::head(&self.state, &self.half).unwrap().unwrap();
+        let header = frame.header.as_ref().unwrap();
+        let tip = Checkpoint {
+            frame: header.frame_number,
+            view: header.rank,
+            digest: identity(frame),
+            state_roots: [[0x54; 32]; 4],
+            history_root: [0; 32],
+        };
+        handoff::record_session_tip(&self.state, 10, &session.id().unwrap(), &tip).unwrap();
+        commit(&self.global, &self.state, 10);
+    }
+
+    /// The half's first frame after its second split, over the state `stores`
+    /// hold: a worker there can apply it.
+    async fn first_frame_over(&self, stores: &Stores) -> AppShardFrame {
+        let session = handoff::head(&self.state, &self.half).unwrap().unwrap();
+        let (engine, _handle, _events) = engine(self, stores);
+        let mut frame = frame(&self.half, BASE + 1, 1, &session.genesis);
+        let header = frame.header.as_mut().unwrap();
+        header.state_roots = sub_shard_roots(stores.manager.crdt().as_ref(), &self.half);
+        header.requests_root = engine
+            .recompute_requests_root_offloaded(Vec::new(), BASE + 1)
+            .await
+            .unwrap();
+        header.output = quil_crypto::porep::deterministic_app_frame_output(
+            &header.parent_selector,
+            &header.requests_root,
+            &header.state_roots,
+            &quil_crypto::porep::derive_storage_beacon(0, &[]),
+            header.frame_number,
+            header.rank,
+            &header.prover,
+            header.difficulty,
+            header.fee_multiplier_vote,
+            header.timestamp,
+            &header.storage_attestation_root,
+            quil_execution::global_intrinsic::frame_header::fee_total_from_bytes(&header.fee_total),
+            &header.settlements,
+            &header.accumulator,
+            &header.spends,
+        )
+        .to_vec();
+        let digest = quil_crypto::poseidon::hash_bytes_to_32(&header.output).unwrap();
+        let certificate =
+            crate::test_support::certify_proposal(&session, &self.signers, 1, 0, digest);
+        header.public_key_signature_bls48581 =
+            Some(quil_types::proto::keys::Bls48581AggregateSignature {
+                signature: quil_cw_consensus::app_cert::wrap_cert_for_header(&certificate),
+                ..Default::default()
+            });
+        frame
+    }
+}
+
+impl Stores {
+    /// This worker executed the half's frames after the base through
+    /// `cursor`, none with an outgoing record: their history is audited.
+    fn execute(&self, shard: &Recreated, cursor: u64) {
+        use quil_execution::token_intrinsic::{settlement_record, spend_relay};
+        use quil_store::encoding as keys;
+        let session = handoff::head(&shard.state, &shard.half).unwrap().unwrap();
+        for number in BASE + 1..=cursor {
+            for (key, value) in [
+                (
+                    keys::clock_shard_frame_fee_total_key(&shard.half, number),
+                    vec![0; 16],
+                ),
+                (
+                    keys::clock_shard_frame_settlements_key(&shard.half, number),
+                    settlement_record::encode_entries(&[]).unwrap(),
+                ),
+                (
+                    keys::clock_shard_frame_spends_key(&shard.half, number),
+                    spend_relay::encode_frame_entries(&[]).unwrap(),
+                ),
+                (
+                    keys::clock_shard_frame_accumulator_key(&shard.half, number),
+                    Vec::new(),
+                ),
+            ] {
+                self._db.inner().put(key, value).unwrap();
+            }
+            self.apply(shard, number);
+            assert!(crate::app_history_recovery::extend_audited(
+                self.manager.as_ref(),
+                &session,
+                number
+            )
+            .unwrap());
+        }
+    }
+
+    /// Frame `number` of the half is stored, and cannot be decoded.
+    fn unreadable(&self, shard: &Recreated, number: u64) {
+        self._db
+            .inner()
+            .put(
+                quil_store::encoding::clock_shard_frame_key(&shard.half, number),
+                [0xff; 16],
+            )
+            .unwrap();
+        assert!(matches!(
+            self.clock.get_shard_clock_frame(&shard.half, number, false),
+            Err(QuilError::Serialization(_))
+        ));
+    }
+}
+
+/// Whose state a checkpoint without a certificate is stays undecided when a
+/// frame around it cannot be read. With its history audited, the start needs
+/// none of them but the head: it is not refused, and the line that says so
+/// names the frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_that_cannot_be_read_does_not_refuse_an_undecided_start() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logging = logs.install();
+    let shard = recreated();
+    let second = shard.certified_over(BASE + 2, &identity(&shard.first_frame()));
+    let checkpoint = shard.uncertified(BASE + 3, 3, &second);
+    let head = shard.certified_over(BASE + 5, &[0x44; 32]);
+    for unread in [BASE + 1, BASE + 2, BASE + 3, BASE + 4] {
+        let stores = stores();
+        install_sealed(&shard, &stores);
+        stores.hold(&shard, &[checkpoint.clone(), head.clone()]);
+        stores.execute(&shard, BASE + 3);
+        stores.unreadable(&shard, unread);
+        let refused = refusal(&shard, &stores).await;
+        assert_eq!(refused, None, "start_refused_by_a_frame_unread: {unread}");
+        let (engine, _handle, _events) = engine(&shard, &stores);
+        assert_eq!(
+            (engine.last_materialized_frame, stores.head(&shard)),
+            (BASE + 3, Some(BASE + 5)),
+            "unread_state_dropped: {unread}"
+        );
+    }
+    let said = logs.lines_with("cannot tell whether this worker's state");
+    assert!(
+        matches!(&said[..], [line] if line.contains("WARN") && line.contains("local frame 41 of shard")),
+        "unread_unsaid: {said:?}"
+    );
+}
+
+/// A base frame that is stored and cannot be read is one this member does not
+/// hold: it asks for it and starts, and one line names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_base_frame_that_cannot_be_read_is_fetched() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logging = logs.install();
+    let shard = recreated();
+    let stores = stores();
+    install_sealed(&shard, &stores);
+    let own = shard.first_frame();
+    stores.hold(&shard, &[shard.old_frame.clone(), own.clone()]);
+    stores.apply(&shard, BASE);
+    stores.unreadable(&shard, BASE);
+    let (mut engine, handle, mut events) = engine(&shard, &stores);
+    let refused = match engine.start_consensus_cw(falcon(&shard.signers[0])).await {
+        Ok(_) => panic!("started without the base frame"),
+        Err(error) => error.to_string(),
+    };
+    assert_eq!(
+        state_requests(&mut events),
+        1,
+        "unread_base_unrequested: {refused}"
+    );
+    assert!(refused.contains("frame 40: not held"), "{refused}");
+    let archives = Archives::new(&shard, &stores, &[Copy::Sealed]);
+    let outcomes = recover(&archives, &shard.signers[0], engine, &handle, 1).await;
+    assert!(waited_for_sealed(&outcomes, 0), "{outcomes:?}");
+    assert!(stores.holds(&shard, &shard.old_frame), "unread_base_kept");
+    assert!(stores.holds(&shard, &own), "own_frame_dropped");
+    assert_eq!(refusal(&shard, &stores).await, None, "unread_base_kept");
+    let said = logs.lines_with("base frame cannot be read");
+    assert!(
+        matches!(&said[..], [line] if line.contains("WARN") && line.contains(&hex::encode(&shard.half))),
+        "unread_base_unsaid: {said:?}"
+    );
+}
+
+/// GLOBAL executed the session's first frame before this member, which held
+/// old frames past the base and not the base, had its state: the recovery
+/// installs that frame from an archive. The old ones above it stayed the
+/// clock head, which the start refused until the shard passed them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_frames_above_an_installed_checkpoint_do_not_hold_the_start() {
+    let shard = recreated();
+    let stores = stores();
+    let first = shard.discarded();
+    let second = shard.certified(1, BASE + 2, &identity(&first));
+    let third = shard.certified(1, BASE + 3, &identity(&second));
+    stores.hold(&shard, &[first, second.clone(), third.clone()]);
+    install_sealed(&shard, &stores);
+    let own = shard.first_frame_over(&stores).await;
+    shard.executed_through(&own);
+    let (mut engine, _handle, _events) = engine(&shard, &stores);
+    assert!(
+        engine
+            .install_archive_bootstrap(own.clone(), Some(shard.old_frame.clone()))
+            .await
+    );
+    assert_eq!(engine.last_materialized_frame, BASE + 1);
+    let storage = tempfile::tempdir().unwrap();
+    engine.cw_storage_base = Some(storage.path().to_path_buf());
+    let directory = engine.finalized_records_directory().unwrap();
+    let records = crate::cw_app_seams::FinalizedRecords::open(directory.clone()).unwrap();
+    let files = || -> std::collections::HashSet<std::path::PathBuf> {
+        let entries = std::fs::read_dir(&directory).unwrap();
+        entries.map(|entry| entry.unwrap().path()).collect()
+    };
+    // The file a record of `frame` is kept in.
+    let record = |frame: &AppShardFrame| {
+        let number = frame.header.as_ref().unwrap().frame_number;
+        let before = files();
+        records
+            .persist_implied(number, false, &prost::Message::encode_to_vec(frame))
+            .unwrap();
+        files().difference(&before).next().unwrap().clone()
+    };
+    let own_record = record(&shard.uncertified(BASE + 2, 2, &own));
+    let old_records = [record(&second), record(&third)];
+    match engine.start_consensus_cw(falcon(&shard.signers[0])).await {
+        Ok(host) => host.shutdown_and_join().await.unwrap(),
+        Err(error) => panic!("held_by_old_frames_above: {error}"),
+    }
+    assert_eq!(stores.head(&shard), Some(BASE + 1), "old_frames_above_kept");
+    assert_eq!(engine.shard_frame_number, BASE + 1, "old_frames_above_kept");
+    assert!(stores.holds(&shard, &own), "own_frame_dropped");
+    for old in [&second, &third] {
+        assert!(!stores.holds(&shard, old), "old_frames_above_kept");
+    }
+    assert!(own_record.exists(), "own_record_dropped");
+    for old in old_records {
+        assert!(!old.exists(), "old_record_kept: {old:?}");
+    }
+}
+
+/// Above the session's own state only the old shard's frames go, from the
+/// clock head down to the first that is not shown to be one: a frame of the
+/// session, one that nothing tells, or one that cannot be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_old_frames_above_the_sessions_state_are_dropped() {
+    let shard = recreated();
+    let own = shard.first_frame();
+    let own_second = shard.certified_over(BASE + 2, &identity(&own));
+    let bare_second = shard.uncertified(BASE + 2, 2, &own);
+    let own_third = shard.certified_over(BASE + 3, &identity(&own_second));
+    let old_second = shard.certified(1, BASE + 2, &identity(&shard.discarded()));
+    let old_bare = shard.uncertified(BASE + 2, BASE + 2, &shard.discarded());
+    let old_third = shard.certified(1, BASE + 3, &identity(&old_second));
+    let old_over_bare = shard.certified(1, BASE + 3, &identity(&old_bare));
+    let old_end = shard.uncertified(BASE + 4, BASE + 4, &old_third);
+    let old_fourth = shard.certified(1, BASE + 4, &identity(&old_third));
+    for (case, above, unread, left) in [
+        ("old", vec![&old_second, &old_third], None, 1),
+        ("old_bare", vec![&old_bare, &old_over_bare], None, 1),
+        ("old_end", vec![&old_second, &old_third, &old_end], None, 1),
+        ("old_gap", vec![&old_second, &old_fourth], None, 1),
+        ("own_below", vec![&own_second, &old_third], None, 2),
+        ("bare_below", vec![&bare_second, &old_third], None, 2),
+        ("own", vec![&own_second, &own_third], None, 3),
+        ("unread", vec![&old_second, &old_fourth], Some(BASE + 2), 4),
+    ] {
+        let stores = stores();
+        install_sealed(&shard, &stores);
+        let mut frames = vec![shard.old_frame.clone(), own.clone()];
+        frames.extend(above.iter().copied().cloned());
+        stores.hold(&shard, &frames);
+        stores.execute(&shard, BASE + 1);
+        if let Some(number) = unread {
+            stores.unreadable(&shard, number);
+        }
+        let refused = refusal(&shard, &stores).await;
+        assert_eq!(
+            stores.head(&shard),
+            Some(BASE + left),
+            "frames_above_judged_wrong: {case}, {refused:?}"
+        );
+        assert!(stores.holds(&shard, &own), "own_frame_dropped: {case}");
+        let started = !matches!(case, "bare_below" | "unread");
+        assert_eq!(refused.is_none(), started, "{case}: {refused:?}");
+    }
+
+    // GLOBAL's executed tip shows whose the state is.
+    let checkpoint = shard.uncertified(BASE + 3, 3, &own_second);
+    shard.executed_through(&checkpoint);
+    let stores = stores();
+    install_sealed(&shard, &stores);
+    stores.hold(&shard, &[checkpoint.clone(), old_fourth]);
+    stores.apply(&shard, BASE + 3);
+    let refused = refusal(&shard, &stores).await;
+    assert_eq!(
+        stores.head(&shard),
+        Some(BASE + 3),
+        "frames_above_judged_wrong: executed, {refused:?}"
+    );
+    assert!(stores.holds(&shard, &checkpoint), "own_frame_dropped");
+}
+
+/// A member on its way back to the base stopped before its cursor moved, the
+/// records of the old frames already gone, or right after: the next start
+/// completes it, and the sealed state replaces the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_way_back_to_the_base_that_was_interrupted_is_completed() {
+    let shard = recreated();
+    let second = shard.certified(1, BASE + 2, &identity(&shard.discarded()));
+    for moved in [false, true] {
+        let stores = stores();
+        install_other(&shard, &stores);
+        let frames = [shard.old_frame.clone(), shard.discarded(), second.clone()];
+        stores.hold(&shard, &frames);
+        stores.apply(&shard, BASE + 2);
+        for number in [BASE + 1, BASE + 2] {
+            stores
+                .manager
+                .crdt()
+                .invalidate_domain_shard_commit(number, &APPLICATION)
+                .unwrap();
+        }
+        if moved {
+            let key = quil_store::encoding::consensus_materialized_cursor_key(&shard.half);
+            let crdt = stores.manager.crdt();
+            crdt.checkpoint_frame_cursor(BASE, &key).unwrap();
+        }
+        let (mut running, handle, mut events) = engine(&shard, &stores);
+        let started = running.start_consensus_cw(falcon(&shard.signers[0])).await;
+        assert!(started.is_err(), "old_state_started: moved {moved}");
+        assert_eq!(state_requests(&mut events), 1, "old_state_unreplaced");
+        assert_eq!(
+            (
+                running.load_materialized_cursor().unwrap(),
+                stores.head(&shard)
+            ),
+            (BASE, Some(BASE)),
+            "way_back_incomplete: moved {moved}"
+        );
+        let archives = Archives::new(&shard, &stores, &[Copy::Sealed]);
+        let outcomes = recover(&archives, &shard.signers[0], running, &handle, 1).await;
+        assert!(waited_for_sealed(&outcomes, 0), "{outcomes:?}");
+        assert_eq!(roots(&shard, &stores), sealed_roots(&shard));
+        assert_eq!(refusal(&shard, &stores).await, None, "moved {moved}");
+    }
+}
+
+/// The certificate that tells is looked for in a bounded number of frames:
+/// found in the last of them, the old state is left; one frame further, the
+/// state is undecided and stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_certificate_beyond_the_walk_leaves_the_state_undecided() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logging = logs.install();
+    let shard = recreated();
+    let walk = crate::app_handoff::MAX_OWN_CHAIN_FRAMES;
+    let mut chain = vec![shard.discarded()];
+    for number in BASE + 2..=BASE + walk + 1 {
+        let next = shard.uncertified(number, number, chain.last().unwrap());
+        chain.push(next);
+    }
+    for (applied, left) in [(walk, BASE), (walk + 1, BASE + walk + 1)] {
+        let stores = stores();
+        install_other(&shard, &stores);
+        stores.hold(&shard, std::slice::from_ref(&shard.old_frame));
+        stores.hold(&shard, &chain[..applied as usize]);
+        stores.apply(&shard, BASE + applied);
+        let refused = refusal(&shard, &stores).await;
+        let (engine, _handle, _events) = engine(&shard, &stores);
+        assert_eq!(
+            (engine.last_materialized_frame, stores.head(&shard)),
+            (left, Some(left)),
+            "walk_limit_missed: {applied}, {refused:?}"
+        );
+        let said = logs.lines_with("cannot tell whether this worker's state");
+        assert_eq!(said.len(), usize::from(applied > walk), "{said:?}");
+    }
+}

@@ -126,7 +126,7 @@ impl AppConsensusEngine {
     }
 
     /// Drop what this worker holds of the old shard past an inherited base,
-    /// and stand at the base if it applied any of it
+    /// or above its own state there, and stand at the base if it applied any
     /// ([`drop_old_lineage_past_base`]).
     fn leave_old_lineage(&mut self) -> Result<()> {
         let (Some(global), Some(manager)) = (
@@ -164,7 +164,7 @@ impl AppConsensusEngine {
                 core_id = self.core_id,
                 filter = hex::encode(&self.filter),
                 session_generation = generation,
-                base_frame = fence,
+                clock_head = fence,
                 from,
                 dropped_frames = dropped,
                 dropped_records = records,
