@@ -64,5 +64,10 @@ pub async fn run(dc: &DeployCtx, args: &[String]) -> anyhow::Result<()> {
 
     println!("Hypergraph schema deployed successfully");
     println!("Domain: {}", hex::encode(domain));
+    // The deploy is confirmed: a failed read here must not fail it.
+    let vertex = super::metadata_vertex(&mut client, &domain).await;
+    if let Some(note) = super::owner_key_note("hypergraph", &vertex.unwrap_or_default()) {
+        println!("{note}");
+    }
     Ok(())
 }

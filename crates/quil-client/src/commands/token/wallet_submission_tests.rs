@@ -4,6 +4,10 @@ use super::*;
 use quil_lattice_ct::confidential::{memo::open_output, relation::membership::IDENTITY_BYTES};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "native-proof")]
+#[path = "owner_update_payment_tests.rs"]
+mod owner_update_payments;
+
 /// A coin as any sender can build it for a published address: its memo
 /// opens for `wallet` but carries `amount + 1`, while the commitment and
 /// owner are those of `amount`. Only the recipient can open a memo, so no

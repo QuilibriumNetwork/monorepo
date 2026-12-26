@@ -3,9 +3,10 @@
 //! Port of `client/cmd/deploy/deploy.go` `DeployComputeCmd`. Two modes:
 //!
 //! - **No `--domain`**: deploy a *new* compute intrinsic. Builds a
-//!   `ComputeDeploy` from the CLI's deploy keys (+ optional RDF schema) and
-//!   sends it on the zero domain — same shape as `deploy hypergraph`/`token`
-//!   (the node materializes read/write/owner from the config; no inner sig).
+//!   `ComputeDeploy` from the CLI's deploy keys and an RDF schema, without
+//!   which the network refuses it, and sends it on the zero domain — same
+//!   shape as `deploy hypergraph`/`token` (the node materializes
+//!   read/write/owner from the config; no inner sig).
 //! - **`--domain <addr>`**: deploy QCL *code* to an existing compute domain.
 //!   The circuit is the **raw QCL file bytes** (the client does not compile QCL
 //!   — compilation happens node-side), wrapped in a `CodeDeployment`.
@@ -82,10 +83,17 @@ async fn deploy_new_compute_intrinsic(
             }
         }
     };
-    let rdf_schema = match rdf_path {
-        Some(p) => std::fs::read(&p).map_err(|e| anyhow::anyhow!("read RDF file {p:?}: {e}"))?,
-        None => Vec::new(),
-    };
+    let rdf_path = rdf_path.ok_or_else(|| {
+        anyhow::anyhow!(
+            "an RDF schema file is required: the network refuses a compute deploy without one"
+        )
+    })?;
+    let rdf_schema =
+        std::fs::read(&rdf_path).map_err(|e| anyhow::anyhow!("read RDF file {rdf_path:?}: {e}"))?;
+    // The deploy is paid before the network validates it: apply the node's
+    // schema check first.
+    quil_execution::hypergraph_intrinsic::dispatch::validate_rdf_schema_bytes(&rdf_schema)
+        .map_err(|e| anyhow::anyhow!("RDF schema {rdf_path:?} would be rejected: {e}"))?;
 
     let keys = dc.deploy_keys()?;
     let mut client = dc.connect().await?;
@@ -100,6 +108,11 @@ async fn deploy_new_compute_intrinsic(
 
     println!("Compute intrinsic deployed successfully");
     println!("Domain: {}", hex::encode(domain));
+    // The deploy is confirmed: a failed read here must not fail it.
+    let vertex = super::metadata_vertex(&mut client, &domain).await;
+    if let Some(note) = super::owner_key_note("compute", &vertex.unwrap_or_default()) {
+        println!("{note}");
+    }
     Ok(())
 }
 
@@ -161,9 +174,47 @@ async fn confirm_code(
 mod tests {
     use quil_execution::compute_intrinsic::materialize::materialize_code_deploy;
 
-    use super::super::tests::{held, network};
+    use super::super::tests::{held, network, offline_ctx};
     use super::*;
     use crate::outcome::tests::{node_holding, Vertices, BRIEF, LANDING};
+
+    /// A/B reproducer: a compute deploy without a valid RDF schema was paid
+    /// for and then refused by the network. It is refused before the command
+    /// reads its keys or connects; a valid one goes on to the keys.
+    #[tokio::test]
+    async fn a_compute_deploy_without_a_valid_rdf_schema_is_refused_before_payment() {
+        let dc = offline_ctx("compute-schema");
+        let dir = tempfile::tempdir().unwrap();
+        let qcl = dir.path().join("circuit.qcl").display().to_string();
+        let rdf = dir.path().join("circuit.rdf");
+        let deploy = async || {
+            let outcome = run(&dc, "", &qcl, None).await;
+            format!("{:#}", outcome.unwrap_err())
+        };
+        let missing = deploy().await;
+        eprintln!("REACH compute-schema missing: {missing}");
+        assert!(
+            missing.contains("an RDF schema file is required"),
+            "UNPAYABLE-SCHEMA-ACCEPTED: {missing}"
+        );
+        for invalid in ["", "not a schema"] {
+            std::fs::write(&rdf, invalid).unwrap();
+            let refusal = deploy().await;
+            assert!(
+                refusal.contains("would be rejected"),
+                "UNPAYABLE-SCHEMA-ACCEPTED: {invalid:?}: {refusal}"
+            );
+        }
+        let valid = "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+            @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+            @prefix qcl: <https://types.quilibrium.com/qcl/> .\n\
+            :Note a rdfs:Class .\n\
+            :Field a rdfs:Property ;\n  rdfs:domain qcl:Uint ;\n  qcl:size 8 ;\n  \
+            qcl:order 0 ;\n  rdfs:range :Note .\n";
+        std::fs::write(&rdf, valid).unwrap();
+        let accepted = deploy().await;
+        assert!(accepted.contains("q-onion-key"), "{accepted}");
+    }
 
     #[tokio::test]
     async fn a_code_deployment_is_confirmed_by_the_code_read_back() {
