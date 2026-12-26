@@ -13,7 +13,10 @@
 //! each worker store present and sets aside, from the room, what each may
 //! still grow to a seat's share; the rest holds further seats. Opening or
 //! filling a store so moves room into the store and leaves the count as it
-//! was, and a full disk never drops a store's seat.
+//! was, and a full disk never drops a store's seat. Labels the node
+//! releases for room count as room; its sectors' labels, which it never
+//! does, count against what the present stores may still grow, so filling
+//! sectors leaves the count as it was until they outgrow that.
 //!
 //! The inputs are read once, at start, from total memory and disk space
 //! rather than what is available now: the count must not follow load, or
@@ -155,8 +158,12 @@ pub struct Disk {
     pub total: u64,
     /// What the node may still write.
     pub free: u64,
-    /// Bytes of storage labels kept: a cache the node releases for room.
+    /// Bytes of storage labels kept, the sectors' among them. The others
+    /// are a cache the node releases for room.
     pub labels: u64,
+    /// Bytes of the sectors' labels
+    /// ([`crate::storage_labels::SECTORS_DIR`]), never released for room.
+    pub sectors: u64,
     /// Files the walk counted among the kept labels.
     pub labels_files: u64,
     /// Worker stores present: each keeps a seat.
@@ -179,10 +186,12 @@ impl Disk {
     pub fn measure(total: u64, free: u64, labels_dir: &Path, stores: &[PathBuf]) -> Self {
         let started = Instant::now();
         let (labels, labels_files) = dir_bytes(labels_dir);
+        let (sectors, _) = dir_bytes(&labels_dir.join(crate::storage_labels::SECTORS_DIR));
         let mut disk = Self {
             total,
             free,
             labels,
+            sectors,
             labels_files,
             ..Self::default()
         };
@@ -199,18 +208,26 @@ impl Disk {
         disk
     }
 
-    /// The room for further seats: free and kept labels' bytes above the
-    /// labels' floor, less what the present stores may still grow.
+    /// The room for further seats: free bytes and those of the labels the
+    /// node releases, above the labels' floor, less what the present seats
+    /// may still take ([`Self::held_growth`]).
     pub fn room(self) -> u64 {
         self.free
-            .saturating_add(self.labels)
+            .saturating_add(self.labels.saturating_sub(self.sectors))
             .saturating_sub(crate::storage_labels::disk_floor(self.total))
-            .saturating_sub(self.stores_growth)
+            .saturating_sub(self.held_growth())
+    }
+
+    /// What the present stores may still grow, less the sectors' labels: a
+    /// seat's share holds its store and its labels.
+    fn held_growth(self) -> u64 {
+        self.stores_growth.saturating_sub(self.sectors)
     }
 
     /// A seat for each store present and for each [`PER_SEAT_DISK_BYTES`]
     /// of [`Self::room`]. A store opened or filled takes its bytes from
-    /// the free room and gives them to its own, so the count stays.
+    /// the free room and gives them to its own, so the count stays; so do
+    /// sectors, up to what the present stores may still grow.
     pub fn seats(self) -> u32 {
         let more = u32::try_from(self.room() / PER_SEAT_DISK_BYTES).unwrap_or(u32::MAX);
         self.stores.saturating_add(more)
@@ -452,7 +469,8 @@ impl WorkerCount {
             Binding::Disk => format!(
                 "disk holds fewer seats than the CPUs: each further seat needs {0} free \
                  above the labels' floor and what the present stores may still grow to \
-                 {0} each; free disk space, then restart",
+                 {0} each, less the sectors' labels, which are never released for room; \
+                 free disk space, then restart",
                 size(PER_SEAT_DISK_BYTES)
             ),
             Binding::Configured if self.count > self.auto => format!(
@@ -483,8 +501,9 @@ impl WorkerCount {
         let rule = format!(
             "the least of cpu (CPUs less 1), ram ((usable memory - {} base - {} job - check) / \
              per seat; a Mac: usable less total / {} wired, check {}, seat {}; else: check 0, \
-             seat {}) and disk (worker stores present + (free + labels - floor - what the \
-             stores may still grow to {disk} each) / {disk}), at least {FLOOR}",
+             seat {}) and disk (worker stores present + (free + labels but sectors' - floor - \
+             (what the stores may still grow to {disk} each - sectors' labels, at least 0)) / \
+             {disk}), at least {FLOOR}",
             size(BASE_BYTES),
             size(DUE_JOB_BYTES),
             MAC_WIRED_DIVISOR,
@@ -515,6 +534,7 @@ impl WorkerCount {
                     disk_free = disk.map_or(0, |disk| disk.free),
                     disk_labels = disk.map_or(0, |disk| disk.labels),
                     disk_labels_files = disk.map_or(0, |disk| disk.labels_files),
+                    disk_labels_sectors = disk.map_or(0, |disk| disk.sectors),
                     disk_stores = disk.map_or(0, |disk| disk.stores),
                     disk_stores_bytes = disk.map_or(0, |disk| disk.stores_bytes),
                     disk_stores_files = disk.map_or(0, |disk| disk.stores_files),
@@ -771,6 +791,47 @@ mod tests {
         assert_eq!(after.count, before.count, "filling a store keeps the count");
     }
 
+    /// A file of `bytes` at `path`, sparse, its directory made.
+    fn sparse(path: &Path, bytes: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(path).unwrap().set_len(bytes).unwrap();
+    }
+
+    /// Four stores of 4 GiB, which may grow 14 GiB more, beside 33 GiB of
+    /// sectors' labels, which nothing releases, on a disk 2 GiB above its
+    /// floor: no further seat fits. On a full disk the four keep theirs.
+    #[test]
+    fn sector_labels_past_the_held_share_are_no_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let labels = dir.path().join("storage-labels");
+        let stores = store_paths(dir.path(), 16);
+        for store in &stores[..4] {
+            sparse(&store.join("000001.sst"), 4 * GIB);
+        }
+        sparse(&labels.join("sectors-v1/member/sector/last"), 33 * GIB);
+        let seats = |free| Disk::measure(100 * GIB, free, &labels, &stores).seats();
+        assert_eq!(seats(12 * GIB), 4, "labels never released counted as room");
+        assert_eq!(seats(0), 4, "a full disk keeps the held seats");
+    }
+
+    /// Four stores of 4 GiB and room for two more seats and a half: 10 GiB
+    /// of sectors' labels, taken from the free room and within the 14 GiB
+    /// the stores may still grow, leave the count as it was.
+    #[test]
+    fn filling_sectors_within_the_held_share_keeps_the_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let labels = dir.path().join("storage-labels");
+        let stores = store_paths(dir.path(), 16);
+        for store in &stores[..4] {
+            sparse(&store.join("000001.sst"), 4 * GIB);
+        }
+        let free = 24 * GIB + 5 * PER_SEAT_DISK_BYTES / 2;
+        let seats = |free| Disk::measure(100 * GIB, free, &labels, &stores).seats();
+        assert_eq!(seats(free), 6, "the premise: room for two more seats");
+        sparse(&labels.join("sectors-v1/member/sector/last"), 10 * GIB);
+        assert_eq!(seats(free - 10 * GIB), 6, "filling sectors keeps the count");
+    }
+
     /// The line states its constants as they are.
     #[test]
     fn the_line_states_its_constants() {
@@ -814,6 +875,7 @@ mod tests {
         for name in ["a", "b", "epoch/c"] {
             std::fs::write(labels.join(name), [0u8; 4]).unwrap();
         }
+        sparse(&labels.join("sectors-v1/member/sector/last"), 7);
         let stores = store_paths(dir.path(), 2);
         std::fs::create_dir_all(&stores[0]).unwrap();
         for name in ["CURRENT", "000001.sst"] {
@@ -821,7 +883,7 @@ mod tests {
         }
         let walked = detect_disk(dir.path(), &labels, &stores).expect("the tempdir's filesystem");
         let got = (walked.labels, walked.labels_files);
-        assert_eq!(got, (12, 3), "the walk counts the labels");
+        assert_eq!(got, (19, 4), "the walk counts the labels");
         let got = (walked.stores, walked.stores_bytes, walked.stores_files);
         assert_eq!(got, (1, 10, 2), "the walk counts the stores present");
         assert_eq!(walked.stores_growth, PER_SEAT_DISK_BYTES - 10);
@@ -856,7 +918,8 @@ mod tests {
         assert!(
             [
                 "INFO",
-                "disk_labels_files=3",
+                "disk_labels_files=4",
+                "disk_labels_sectors=7",
                 "disk_stores_files=2",
                 "disk_walk_ms=1234"
             ]
@@ -870,7 +933,7 @@ mod tests {
                 "WARN",
                 "disk_walk_ms=5001",
                 "above the 5000 ms bound",
-                "walking 5 files"
+                "walking 6 files"
             ]
             .iter()
             .all(|part| lines[1].contains(part)),

@@ -21,8 +21,9 @@
 //! leaf refused room is labelled where it is needed instead, as by a process
 //! that keeps no labels, and leaves nothing on disk.
 //!
-//! Labels kept are a cache: the node's stores and logs on the filesystem
-//! must not starve for them (2026-11-03: a regular node's labels held 175
+//! Labels kept are a cache, but for those of the sectors ([`SECTORS_DIR`]),
+//! which stay: the node's stores and logs on the filesystem must not starve
+//! for them (2026-11-03: a regular node's labels held 175
 //! of its 207 GB used and every store failed its writes once the stores'
 //! growth ate the floor). Once free space falls below the floor, labels not
 //! in use are released until it is back [`release_band`] above it, latest
@@ -366,6 +367,11 @@ fn io(what: &str, path: &Path, error: std::io::Error) -> QuilError {
 /// The directory under which the labels of every epoch from the stable
 /// replica key epoch on are kept, in place of one per epoch.
 pub const STABLE_DIR: &str = "stable";
+
+/// The directory of the member's storage sectors: each one's last label
+/// layer, which its encodes and seals read, and its certificate. No sweep
+/// or release for free space takes them.
+pub const SECTORS_DIR: &str = "sectors-v1";
 
 /// The directory `epoch`'s labels are kept under: the epoch's own before the
 /// stable replica key epoch, whose keys differ every epoch; [`STABLE_DIR`]
@@ -1801,12 +1807,14 @@ impl LabelStore {
 
     /// Release labels kept while free space on their filesystem is below
     /// the floor ([`disk_floor`]): they are a cache, and the node's stores
-    /// and logs beside them must not fail for them. Every count no
+    /// and logs beside them must not fail for them. The labels under
+    /// [`SECTORS_DIR`] are no cache and stay. Every other count no
     /// labelling or seal of this process or another holds ([`hold_layers`])
     /// may go, until free space is [`release_band`] above the floor: the
-    /// labels of seats before persistent storage first, sectors' last
-    /// ([`Candidate::sector`]); within each, those of epochs already swept
-    /// first, then the latest needed, the smallest first within an epoch.
+    /// labels of seats before persistent storage first, those of sectors
+    /// being set up last ([`Candidate::sector`]); within each, those of
+    /// epochs already swept first, then the latest needed, the smallest
+    /// first within an epoch.
     /// A seal opens its labels within the hour after
     /// its snapshot, too soon to label a large leaf again, while labels for
     /// a later epoch may be labelled ahead again before their snapshot; and
@@ -1881,7 +1889,8 @@ impl LabelStore {
                  of those leaves label them again when needed (about an hour per GiB on a core; a \
                  leaf not labelled in time leaves its seat without that epoch's registration), and \
                  labelling ahead waits until free space is back at resume_bytes; check what fills \
-                 this node's disk (worker stores, logs, other files)");
+                 this node's disk (worker stores, logs, sectors' labels, which are never \
+                 released, other files)");
         } else {
             log_still(&usage, free_after, &released, &shortage, now, floor);
         }
@@ -2712,7 +2721,7 @@ fn log_still(
         resume_bytes = floor.saturating_add(release_band(floor).saturating_mul(2)), scope = "local",
         "storage labels kept ahead still released: free disk space on this node stays below \
          resume_bytes, and labelling ahead waits; check what fills this node's disk (worker \
-         stores, logs, other files)");
+         stores, logs, sectors' labels, which are never released, other files)");
 }
 
 /// The files of count `n` in `dir`: every one named `<n>.<kind>`.

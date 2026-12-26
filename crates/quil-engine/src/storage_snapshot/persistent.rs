@@ -2,7 +2,7 @@
 //! logical shard ownership. Leases prevent two concurrent leaves selecting the
 //! same physical sector; GLOBAL independently enforces that invariant.
 use super::*;
-use crate::storage_labels::{committed_cap, LabelStore, Labelling, Refusal, Stage};
+use crate::storage_labels::{committed_cap, LabelStore, Labelling, Refusal, Stage, SECTORS_DIR};
 use quil_crypto::{
     persistent_storage as sector,
     storage_hash::{self as hash, Kernel},
@@ -78,7 +78,7 @@ fn atomic_unless_held(path: &Path, bytes: &[u8]) -> Result<()> {
 fn home(store: &LabelStore, member: &[u8]) -> PathBuf {
     store
         .directory()
-        .join("sectors-v1")
+        .join(SECTORS_DIR)
         .join(hex::encode(member))
 }
 
