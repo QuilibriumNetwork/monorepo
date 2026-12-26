@@ -76,26 +76,31 @@ fn unread_upper() -> (Sized, Vec<u8>) {
     (Sized::opened(dir, &options), value)
 }
 
+/// `tree` as a restarted node opens it, with this first wait after leaves
+/// that failed to read.
+fn waiting(tree: &Sized, unread_wait: Duration) -> HypergraphCrdt {
+    let mut node = tree.open();
+    node.set_rebuild_limits(RebuildLimits {
+        unread_wait,
+        ..RebuildLimits::default()
+    });
+    node
+}
+
+/// The size `node` has after its buckets are counted anew in `frame`.
+fn refresh(node: &HypergraphCrdt, frame: u64) -> num_bigint::BigInt {
+    node.record_prover_root(frame, Vec::new());
+    let counted = node.rebucket_app(&APP);
+    assert!(counted.is_ok(), "UNREAD-STOPS: {counted:?}");
+    node.total_size()
+}
+
 /// Buckets over a missing node whose leaves cannot be read are those of a
 /// plain read, and the leaves are not read again before the wait is over,
 /// whatever the frame. Then they are, and a node that reads is at once.
 #[test]
 fn unread_leaves_are_read_again_only_after_a_wait() {
     let phase = Phase::VertexAdds;
-    let node = |tree: &Sized, unread_wait| {
-        let mut node = tree.open();
-        node.set_rebuild_limits(RebuildLimits {
-            unread_wait,
-            ..RebuildLimits::default()
-        });
-        node
-    };
-    let refresh = |node: &HypergraphCrdt, frame| {
-        node.record_prover_root(frame, Vec::new());
-        let counted = node.rebucket_app(&APP);
-        assert!(counted.is_ok(), "UNREAD-STOPS: {counted:?}");
-        node.total_size()
-    };
     let (tree, value) = unread_upper();
     let held = {
         let whole = Sized::new();
@@ -103,7 +108,7 @@ fn unread_leaves_are_read_again_only_after_a_wait() {
         (row.clone(), whole.db.get(&row).unwrap().unwrap().to_vec())
     };
 
-    let waits = node(&tree, Duration::MAX);
+    let waits = waiting(&tree, Duration::MAX);
     let (_, lines) = warned(|| {
         for frame in 10..13 {
             assert_eq!(refresh(&waits, frame), 96.into(), "the other half");
@@ -115,19 +120,20 @@ fn unread_leaves_are_read_again_only_after_a_wait() {
                 line,
                 &[
                     "ERROR ",
-                    "this node's leaves cannot be read; this archive's sizes may differ",
+                    "this node's leaves cannot be read; this archive's sizes may differ from the \
+                     others': it reads the leaves again by itself; check the disk first, and \
+                     restore its store from a healthy archive only if they still cannot be read",
                 ]
             )),
         "UNREAD-TOLD: {lines:?}"
     );
-    assert!(waits.unified_live_size_at_bits(&APP, &[]).is_err());
     assert_eq!(
         waits.lost_node_rebuilds(),
         1,
         "UNREAD-AGAIN: the leaves were read again before the wait was over"
     );
 
-    let asks = node(&tree, Duration::ZERO);
+    let asks = waiting(&tree, Duration::ZERO);
     for sweeps in 1..4 {
         assert_eq!(refresh(&asks, 10), 96.into());
         assert_eq!(asks.lost_node_rebuilds(), sweeps, "UNREAD-HELD");
@@ -139,4 +145,26 @@ fn unread_leaves_are_read_again_only_after_a_wait() {
     tree.db.put(&held.0, &held.1).unwrap();
     assert_eq!(refresh(&waits, 13), 192.into(), "UNREAD-STICKS");
     assert_eq!(waits.lost_node_rebuilds(), 1, "nothing left to prove");
+}
+
+/// A split size whose error stops the node goes by the leaves as they read
+/// now, not by a refresh that could not read them, and what it read answers
+/// for the buckets too.
+#[test]
+fn a_split_size_does_not_wait_to_read_leaves_again() {
+    let (tree, value) = unread_upper();
+    let node = waiting(&tree, Duration::MAX);
+    let split = || node.unified_live_size_at_bits(&APP, &[]);
+    assert_eq!(refresh(&node, 10), 96.into(), "the other half");
+    assert!(split().is_err(), "a split size without its leaves");
+
+    crate::test_damage::flip_in_table(tree.dir.path(), &value);
+    let size = split();
+    assert!(
+        matches!(size, Ok(Some(192))),
+        "SPLIT-HELD: the leaves read, and the split size is {size:?}"
+    );
+    assert_eq!(node.lost_node_rebuilds(), 3, "one for each read");
+    assert_eq!(refresh(&node, 10), 192.into(), "SPLIT-FORGOTTEN");
+    assert_eq!(node.lost_node_rebuilds(), 3, "SPLIT-FORGOTTEN");
 }

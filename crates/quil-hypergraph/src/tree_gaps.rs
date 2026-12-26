@@ -118,6 +118,13 @@ impl TreeGapLog {
                         "this node's record of the committed hash cannot be read"
                     }
                 };
+                let advice = match why {
+                    Unproven::LeavesUnread(_) => {
+                        "it reads the leaves again by itself; check the disk first, and restore \
+                         its store from a healthy archive only if they still cannot be read"
+                    }
+                    _ => "restore its store from a healthy archive",
+                };
                 tracing::error!(
                     frame,
                     application,
@@ -131,8 +138,8 @@ impl TreeGapLog {
                     repeats,
                     shared,
                     "{lost} and {unproven}; this archive's sizes may differ from the others': \
-                     restore its store from a healthy archive (repeats count this node, or with \
-                     shared every one past the first ones)"
+                     {advice} (repeats count this node, or with shared every one past the first \
+                     ones)"
                 );
             }
         }

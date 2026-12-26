@@ -20,7 +20,7 @@ use crate::sync::{key_range_under, listed_subtree_root, PLACEHOLDER};
 
 /// The most one rebuild reads: past any of these its leaves count as not
 /// verified, and the reason names the limit. And how soon it is made again
-/// after a leaf failed to read.
+/// for a stored size after a leaf failed to read.
 #[derive(Clone, Copy, Debug)]
 pub struct RebuildLimits {
     /// Stored value rows, every retained version of a key counted. A row
@@ -88,7 +88,9 @@ pub struct LostParts<'a> {
     /// node they must be those of a plain read ([`crate::Forest::app_subtree_size`]):
     /// the size of a subtree whose own node is missing is nothing, also when a
     /// sum of it is memoized, and leaves that cannot be read leave the node
-    /// out. Otherwise such a sum counts, and such leaves are an error.
+    /// out, unread for a while. Otherwise such a sum counts, and such leaves
+    /// are an error, which can stop the node: it is never a remembered one,
+    /// the leaves are read again each time.
     pub stored: bool,
 }
 
@@ -169,13 +171,16 @@ struct Remembered {
     found: Result<Proven, Unproven>,
     sums: Sums,
     /// When the leaves of an [`Unproven::LeavesUnread`] failed to read, and
-    /// how long they are not read again.
+    /// how long they are not read again for a stored size.
     unread: Option<(Instant, Duration)>,
 }
 
 impl Remembered {
-    fn holds(&self) -> bool {
-        self.unread.is_none_or(|(read, wait)| read.elapsed() < wait)
+    /// Whether it answers a read of sizes that are `stored` or not
+    /// ([`LostParts::stored`]).
+    fn holds(&self, stored: bool) -> bool {
+        self.unread
+            .is_none_or(|(read, wait)| stored && read.elapsed() < wait)
     }
 }
 
@@ -335,9 +340,9 @@ impl Entries {
 
 /// The lost nodes met so far and what their leaves proved, in memory only. A
 /// proof reads every value under the node, so each is made once; a failed one
-/// is kept too, until the node itself reads again, or for a while when a leaf
-/// failed to read. A state and its execution branches share one: what one
-/// frame paid for answers the next.
+/// is kept too, until the node itself reads again, or, when a leaf failed to
+/// read, for a while and for stored sizes only. A state and its execution
+/// branches share one: what one frame paid for answers the next.
 pub struct LostNodes {
     entries: Mutex<Entries>,
     rebuilds: AtomicU64,
@@ -714,7 +719,7 @@ impl<'a> Recovery<'a> {
                 let Some(entry) = entries.by_key.get(&key(start)).cloned() else {
                     continue;
                 };
-                if !entry.holds() {
+                if !entry.holds(self.parts.stored) {
                     last_wait = entry.unread.map(|(_, wait)| wait);
                     break;
                 }
