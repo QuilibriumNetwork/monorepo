@@ -997,7 +997,12 @@ fn shields(count: u8, exits: &[u8]) -> Shields {
 /// after the proofs were verified, they stand for coins an earlier frame of
 /// the chain creates: only the captured view knows them.
 fn write_coins(rig: &Rig, coins: &[LegacyCoin]) {
-    let state = quil_execution::hypergraph_state::HypergraphState::new(rig.manager.crdt());
+    write_coins_to(&rig.manager.crdt(), coins);
+}
+
+/// [`write_coins`] into the state `crdt`.
+fn write_coins_to(crdt: &Arc<quil_hypergraph::HypergraphCrdt>, coins: &[LegacyCoin]) {
+    let state = quil_execution::hypergraph_state::HypergraphState::new(crdt.clone());
     for coin in coins {
         state
             .set(
@@ -1011,7 +1016,7 @@ fn write_coins(rig: &Rig, coins: &[LegacyCoin]) {
     }
     state.commit().unwrap();
     state.abort();
-    rig.manager.crdt().commit(0).unwrap();
+    crdt.commit(0).unwrap();
 }
 
 fn runs(dir: &std::path::Path) -> usize {
@@ -1539,3 +1544,5 @@ fn a_finalized_frame_past_the_delivery_cap_executes_whole() {
 
 #[path = "app_parent_progress_tests.rs"]
 mod progress;
+#[path = "app_parent_readiness_tests.rs"]
+mod readiness;

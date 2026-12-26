@@ -154,8 +154,9 @@ thread_local! {
     static FOR_FRAME: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether the admission job running on this thread verifies a submission a
-/// finalized frame waits on. Jobs pass it to the proof worker: the others
+/// Whether the admission job running on this thread verifies a submission as
+/// a finalized frame does: one waits on it, or it is a submission's last
+/// verification ([`MAX_FAILURES`]). Jobs pass it to the proof worker: the others
 /// are background verifications, which leave the first node-wide worker slot
 /// to frames and inline verifications in every node process.
 pub fn verifying_for_frame() -> bool {
@@ -171,10 +172,30 @@ struct Warm {
     /// The seat prewarm run that queued it ([`AdmissionQueue::begin_seat_prewarm`]);
     /// `None` for a warm-up.
     run: Option<u64>,
+    /// When the submission first arrived, for a warm-up of one this node
+    /// holds itself: once the proposal's time passed it waits among the
+    /// arrivals again, in that order, instead of being dropped.
+    held: Option<Instant>,
+}
+
+/// The proposal a warm-up verifies a submission for.
+#[derive(Clone, Copy, Debug)]
+pub struct WarmFor<'a> {
+    pub shard: &'a [u8],
+    pub frame: u64,
+    /// The GLOBAL frame it is anchored at, if any.
+    pub anchor: Option<u64>,
+    /// This node holds the submission in its own pool.
+    pub held: bool,
 }
 
 struct Item {
     digest: [u8; 32],
+    /// When it was queued here, or first arrived ([`Warm::held`]).
+    arrived: Instant,
+    /// Its worker verifications failed [`MAX_FAILURES`] times: verified once
+    /// more as a finalized frame verifies it, then left for good.
+    last: bool,
     bytes: usize,
     attempts: u8,
     operations: usize,
@@ -409,6 +430,56 @@ impl State {
         }
     }
 
+    /// Move the queued warm-up at `index`, of a submission this node holds,
+    /// among the designated arrivals: behind those that arrived before it.
+    fn back_to_arrivals(&mut self, index: usize) {
+        let Some(mut item) = self.queue.remove(index) else {
+            return;
+        };
+        item.warm = None;
+        item.undesignated = false;
+        let first = self.wanted_queued()
+            + self.ancestors_queued()
+            + self.warm_queued()
+            + self.seat_queued();
+        let earlier = self
+            .queue
+            .iter()
+            .skip(first)
+            .take(self.arrivals_queued())
+            .take_while(|other| other.arrived <= item.arrived)
+            .count();
+        self.queue.insert(first + earlier, item);
+    }
+
+    /// The oldest queued warm-up of a submission this node does not hold.
+    fn oldest_foreign_warmup(&self) -> Option<usize> {
+        let first = self.wanted_queued() + self.ancestors_queued();
+        (first..first + self.warm_queued()).find(|index| {
+            self.queue[*index]
+                .warm
+                .as_ref()
+                .is_some_and(|warm| warm.held.is_none())
+        })
+    }
+
+    /// Make room for one more warm-up: the oldest of a submission this node
+    /// does not hold leaves, then, for one it holds (`held`), the oldest,
+    /// which waits among the arrivals again. False when the new one is
+    /// refused.
+    fn evict_warmup(&mut self, held: bool) -> bool {
+        if let Some(index) = self.oldest_foreign_warmup() {
+            self.drop_at(index);
+            return true;
+        }
+        if held {
+            self.back_to_arrivals(self.wanted_queued() + self.ancestors_queued());
+        } else {
+            self.window.dropped += 1;
+        }
+        held
+    }
+
     /// Follow undesignated arrival `digest`, queued at `now` and estimated
     /// at `cost_secs`, until a frame of this node carries it or
     /// [`UNNEEDED_AFTER`] passed.
@@ -482,6 +553,11 @@ impl State {
     ) {
         let item = Item {
             digest,
+            arrived: warm
+                .as_ref()
+                .and_then(|warm| warm.held)
+                .unwrap_or_else(Instant::now),
+            last: self.failed(&digest) >= MAX_FAILURES,
             bytes,
             attempts: 0,
             operations,
@@ -544,7 +620,8 @@ impl State {
         }
     }
 
-    /// Drop the queued warm-ups and seat prewarms no longer worth verifying.
+    /// Drop the queued warm-ups and seat prewarms no longer worth verifying;
+    /// a warm-up of a submission this node holds goes back to the arrivals.
     fn prune_warm(&mut self, now: Instant) {
         let start = self.wanted_queued() + self.ancestors_queued();
         let mut index = start;
@@ -553,8 +630,11 @@ impl State {
                 .warm
                 .as_ref()
                 .is_some_and(|warm| self.warm_live(warm, now));
+            let held = |item: &Item| item.warm.as_ref().is_some_and(|warm| warm.held.is_some());
             if live {
                 index += 1;
+            } else if held(&self.queue[index]) {
+                self.back_to_arrivals(index);
             } else {
                 self.drop_at(index);
             }
@@ -731,8 +811,10 @@ impl AdmissionQueue {
     }
 
     /// Whether `digest`'s verification failed in the worker
-    /// [`MAX_FAILURES`] times: it is not queued again, and proposals leave
-    /// it out.
+    /// [`MAX_FAILURES`] times: proposals leave it out. It is verified once
+    /// more, as a finalized frame verifies it, and this lasts unless that
+    /// gives a verdict: a vote must not wait for one this node never sought
+    /// the way execution does.
     pub fn released(&self, digest: &[u8; 32]) -> bool {
         self.state
             .lock()
@@ -816,11 +898,28 @@ impl AdmissionQueue {
         shard: &[u8],
         frame: u64,
     ) -> bool {
+        self.offer_warmup_held(digest, bytes, operations, job, (shard, frame), None)
+    }
+
+    /// [`Self::offer_warmup`] for `proposal` (its shard and frame) of a
+    /// submission this node holds since `held`: where a warm-up is dropped,
+    /// it waits among the arrivals again, and at the bound the submissions
+    /// this node does not hold leave first.
+    pub fn offer_warmup_held(
+        self: &Arc<Self>,
+        digest: [u8; 32],
+        bytes: usize,
+        operations: usize,
+        job: AdmissionJob,
+        (shard, frame): (&[u8], u64),
+        held: Option<Instant>,
+    ) -> bool {
         let warm = Warm {
             shard: shard.to_vec(),
             frame,
             expires: Instant::now() + self.warmup_ttl,
             run: None,
+            held,
         };
         self.offer_in(digest, bytes, operations, job, Lane::Warm, Some(warm))
     }
@@ -850,6 +949,7 @@ impl AdmissionQueue {
             frame,
             expires: Instant::now() + SEAT_PREWARM_TTL,
             run: Some(run.id),
+            held: None,
         };
         {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -971,13 +1071,22 @@ impl AdmissionQueue {
         bytes: usize,
         operations: usize,
         job: AdmissionJob,
-        lane: Lane,
-        warm: Option<Warm>,
+        mut lane: Lane,
+        mut warm: Option<Warm>,
     ) -> bool {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.failed(&digest) >= MAX_FAILURES {
+        let failed = state.failed(&digest);
+        if failed > MAX_FAILURES {
             return false;
+        }
+        if failed == MAX_FAILURES && !state.pending.contains(&digest) {
+            // Its last verification was dropped before it ran: it waits for
+            // it among the arrivals. A finalized frame verifies it itself.
+            if lane == Lane::Frame {
+                return false;
+            }
+            (lane, warm) = (Lane::Arrival, None);
         }
         if bytes > self.max_bytes {
             state.window.dropped += 1;
@@ -995,8 +1104,10 @@ impl AdmissionQueue {
             return false;
         }
         if lane == Lane::Warm && state.warm_queued() >= self.max_warmups {
-            let oldest = state.wanted_queued() + state.ancestors_queued();
-            state.drop_at(oldest);
+            let held = warm.as_ref().is_some_and(|warm| warm.held.is_some());
+            if !state.evict_warmup(held) {
+                return false;
+            }
         }
         if lane == Lane::Seat && state.seat_queued() >= MAX_SEAT_PREWARMS {
             // The replay needs the earliest first: refused, offered again.
@@ -1096,8 +1207,9 @@ impl AdmissionQueue {
                 // Then the newest seat prewarm.
                 state.drop_at(ahead + warming + seating - 1);
             } else if before_warmups && warming > 0 {
-                // Then the oldest warm-up.
-                state.drop_at(ahead);
+                // Then the oldest warm-up, first of what it does not hold.
+                let oldest = state.oldest_foreign_warmup().unwrap_or(ahead);
+                state.drop_at(oldest);
             } else if lane == Lane::Frame {
                 // Only submissions finalized frames wait on, bounded by the
                 // finalized frames this node holds, and the bounded proofs
@@ -1166,6 +1278,14 @@ impl AdmissionQueue {
             return;
         }
         let index = state.queue.iter().position(|item| item.digest == digest);
+        // Once held it stays so, whoever offers it again.
+        let warm = warm.map(|warm| Warm {
+            held: warm.held.or_else(|| {
+                let queued = state.queue[index?].warm.as_ref()?;
+                queued.held
+            }),
+            ..warm
+        });
         match lane {
             Lane::Frame => {
                 state.wanted.insert(digest);
@@ -1268,12 +1388,12 @@ impl AdmissionQueue {
 
     /// [`Self::run_one`], with what the verification found.
     fn run_next(&self) -> Option<PreverifyCounts> {
-        let (item, for_frame) = {
+        let (mut item, for_frame) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.prune_warm(Instant::now());
             let item = state.queue.pop_front()?;
             state.bytes -= item.bytes;
-            let for_frame = state.wanted.contains(&item.digest);
+            let for_frame = item.last || state.wanted.contains(&item.digest);
             (item, for_frame)
         };
         // A panicking verification counts as one failed in the worker, so
@@ -1309,7 +1429,7 @@ impl AdmissionQueue {
         // A warm-up or seat prewarm no frame waits on goes back only while
         // worth verifying, and within its lane's bound; an ancestor's proof
         // only while the newest attempt lacks it.
-        let goes_back = match item.warm.as_ref() {
+        let mut goes_back = match item.warm.as_ref() {
             _ if item.ancestor => {
                 state.ancestry.contains(&item.digest)
                     && state.ancestors_queued() < MAX_ANCESTOR_PROOFS
@@ -1324,6 +1444,11 @@ impl AdmissionQueue {
             }
             _ => true,
         };
+        if !goes_back && item.warm.as_ref().is_some_and(|warm| warm.held.is_some()) {
+            // This node holds it: it waits among the arrivals instead.
+            item.warm = None;
+            goes_back = true;
+        }
         let failures = if counts.unavailable > 0 {
             state.note_failure(item.digest, self.failure_entries)
         } else {
@@ -1332,8 +1457,23 @@ impl AdmissionQueue {
             }
             0
         };
-        if failures >= MAX_FAILURES {
+        if failures > MAX_FAILURES {
             state.finish(&item.digest);
+            warn!(
+                scope = "this process's proof worker",
+                submission = %hex::encode(&item.digest[..8]),
+                operations = item.operations,
+                failures,
+                action = "this node declines the proposals carrying it, and materializes no frame that carries it, \
+                          until its verdict is known here; check this process's proof worker (proofWorker \
+                          settings, memory, CPU) and restart the node",
+                "confidential proofs of a submission failed to verify here once more, the way a finalized frame \
+                 verifies them"
+            );
+        } else if failures == MAX_FAILURES {
+            if item.ancestor {
+                state.finish(&item.digest);
+            }
             state.window.released += 1;
             warn!(
                 scope = "this process's proof worker",
@@ -1344,12 +1484,27 @@ impl AdmissionQueue {
                     "this node proposes over the unfinalized frame carrying it only once that frame finalizes; \
                      check this process's proof worker (proofWorker settings, memory, CPU)"
                 } else {
-                    "this node's proposals leave the submission out; it ages out of this node's pool unless \
-                     another member's proposal carries it, and a frame carrying it verifies it inline; \
-                     check this process's proof worker (proofWorker settings, memory, CPU)"
+                    "this node's proposals leave the submission out; it is verified once more here, the way a \
+                     finalized frame verifies it; if that fails too, check this process's \
+                     proof worker (proofWorker settings, memory, CPU)"
                 },
                 "confidential proofs of a submission failed to verify in this process's proof worker"
             );
+            if !item.ancestor {
+                state.bytes += item.bytes;
+                let item = Item {
+                    last: true,
+                    warm: None,
+                    seat: false,
+                    undesignated: false,
+                    ..item
+                };
+                if wanted {
+                    state.queue_wanted(item);
+                } else {
+                    state.queue_arrival(item);
+                }
+            }
         } else if (failures > 0 || counts.busy > 0) && !goes_back {
             // A warm-up whose proposal's time passed: left to the frame that
             // needs it, if one does. An ancestor's: to a later attempt.
@@ -1388,12 +1543,12 @@ impl AdmissionQueue {
                 ancestor: false,
                 ..item
             });
-        } else if counts.busy > 0 && item.attempts + 1 < MAX_ATTEMPTS {
+        } else if counts.busy > 0 && (item.last || item.attempts + 1 < MAX_ATTEMPTS) {
             // Found no worker slot: try again after the rest of its lane.
             state.window.requeued += 1;
             state.bytes += item.bytes;
             let item = Item {
-                attempts: item.attempts + 1,
+                attempts: item.attempts.saturating_add(1),
                 ..item
             };
             if item.ancestor {
@@ -2052,25 +2207,26 @@ pub fn offer_arrival(
     ArrivalVerdict::NotQueued
 }
 
-/// [`offer_submission`] as a vote-time warm-up of a proposal for `frame` of
-/// `shard` anchored at GLOBAL frame `anchor`
-/// ([`AdmissionQueue::offer_warmup`]), verified as that proposal executes
-/// it once finalized.
+/// [`offer_submission`] as a vote-time warm-up of `proposal`
+/// ([`AdmissionQueue::offer_warmup_held`]), verified as that proposal
+/// executes it once finalized.
 pub fn offer_warmup_submission(
     queue: &Arc<AdmissionQueue>,
     exec: &Arc<quil_execution::ExecutionEngineManager>,
     application: &[u8],
     canonical: &[u8],
-    shard: &[u8],
-    frame: u64,
-    anchor: Option<u64>,
+    proposal: WarmFor<'_>,
 ) -> bool {
-    let executing = quil_execution::manager::ExecutingFrame::App(anchor);
+    let executing = quil_execution::manager::ExecutingFrame::App(proposal.anchor);
     let Some((operations, digest, job)) = submission_job(exec, application, canonical, executing)
     else {
         return false;
     };
-    queue.offer_warmup(digest, canonical.len(), operations, job, shard, frame)
+    let held = proposal
+        .held
+        .then(|| arrival(&digest).map_or_else(Instant::now, |(at, _)| at));
+    let of = (proposal.shard, proposal.frame);
+    queue.offer_warmup_held(digest, canonical.len(), operations, job, of, held)
         || queue.pending(&digest)
 }
 
@@ -2213,7 +2369,8 @@ mod tests {
         assert!(queue.offer([2; 32], 10, 1, job(&runs, verified()), false));
         while queue.run_one() {}
         assert!(queue.released(&[1; 32]) && !queue.pending(&[1; 32]));
-        assert_eq!(queue.stats().counts.unavailable, MAX_FAILURES as usize);
+        // With the last one, the way a frame verifies it.
+        assert_eq!(queue.stats().counts.unavailable, MAX_FAILURES as usize + 1);
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         let queue = AdmissionQueue::new(8, 1 << 20, true);
         assert!(queue.offer([3; 32], 10, 1, panicking, false));
@@ -2299,7 +2456,8 @@ mod tests {
         assert!(queue.run_one());
         assert!(queue.pending(&[8; 32]) && !queue.released(&[8; 32]));
         while queue.run_one() {}
-        assert_eq!(runs.load(Ordering::SeqCst), MAX_FAILURES as usize + 1);
+        // With the last one, and the other submission's.
+        assert_eq!(runs.load(Ordering::SeqCst), MAX_FAILURES as usize + 2);
         assert!(queue.released(&[8; 32]));
         assert!(!queue.pending(&[8; 32]));
         assert_eq!(queue.stats().released, 1);
@@ -2511,6 +2669,14 @@ mod tests {
         PreverifyCounts {
             operations: 1,
             busy: 1,
+            ..Default::default()
+        }
+    }
+
+    fn failed() -> PreverifyCounts {
+        PreverifyCounts {
+            operations: 1,
+            unavailable: 1,
             ..Default::default()
         }
     }
@@ -2747,6 +2913,104 @@ mod tests {
         assert_eq!(order(&queue), vec![[2; 32], [3; 32], [4; 32]]);
         while queue.run_one() {}
         assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    /// Offer `digest`, held here since `held`, as a warm-up of `frame`.
+    fn offer_held(
+        queue: &Arc<AdmissionQueue>,
+        runs: &Arc<AtomicUsize>,
+        (digest, frame): ([u8; 32], u64),
+        held: Instant,
+    ) -> bool {
+        let job = job(runs, verified());
+        queue.offer_warmup_held(digest, 10, 1, job, (b"a", frame), Some(held))
+    }
+
+    /// A warm-up of a submission this node holds outlasts the frame it was
+    /// for: it waits among the arrivals again, ahead of those that came after
+    /// it, and is verified. One this node does not hold is dropped.
+    #[test]
+    fn a_held_warm_up_goes_back_to_its_place_among_the_arrivals() {
+        let queue = warm_queue(16, 1 << 20, 8);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let first = Instant::now();
+        for n in [0xa1, 0xa2] {
+            assert!(queue.offer([n; 32], 10, 1, job(&runs, verified()), false));
+        }
+        assert!(offer_held(&queue, &runs, ([1; 32], 5), first));
+        assert!(queue.offer_warmup([2; 32], 10, 1, job(&runs, verified()), b"a", 5));
+        // Offered again by one that does not say it is held, it stays held.
+        assert!(!queue.offer_warmup([1; 32], 10, 1, job(&runs, verified()), b"a", 5));
+        assert!(offer_held(&queue, &runs, ([3; 32], 5), Instant::now()));
+        assert_eq!(order(&queue)[..3], [[1; 32], [2; 32], [3; 32]]);
+        queue.end_warmups(b"a", 5);
+        assert_eq!(
+            order(&queue),
+            vec![[1; 32], [0xa1; 32], [0xa2; 32], [3; 32]],
+            "HELD WARM-UP LOST: another frame at its number ended it"
+        );
+        assert_eq!(queue.stats().warmups_dropped, 1);
+        while queue.run_one() {}
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
+    }
+
+    /// The warm-ups of a proposal carrying submissions this node does not
+    /// hold never cost one it holds its place; of its own, the oldest waits
+    /// among the arrivals.
+    #[test]
+    fn foreign_warm_ups_do_not_displace_a_held_one() {
+        let queue = warm_queue(64, 1 << 20, MAX_WARMUPS);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let at = Instant::now();
+        assert!(offer_held(&queue, &runs, ([0xaa; 32], 5), at));
+        for n in 0..MAX_WARMUPS as u8 {
+            assert!(queue.offer_warmup([n; 32], 10, 1, job(&runs, verified()), b"a", 5));
+        }
+        assert_eq!(
+            order(&queue)[0],
+            [0xaa; 32],
+            "HELD WARM-UP DISPLACED: by those of submissions this node does not hold"
+        );
+        assert_eq!(order(&queue).len(), MAX_WARMUPS);
+        assert!(!queue.pending(&[0; 32]), "the oldest of the others left");
+        for n in 0..MAX_WARMUPS as u8 {
+            assert!(offer_held(&queue, &runs, ([0x40 + n; 32], 5), at));
+        }
+        assert_eq!(order(&queue).len(), MAX_WARMUPS + 1);
+        assert_eq!(order(&queue).last(), Some(&[0xaa; 32]));
+        assert!(!queue.offer_warmup([0x77; 32], 10, 1, job(&runs, verified()), b"a", 5));
+        assert!(queue.pending(&[0xaa; 32]) && !queue.pending(&[0x77; 32]));
+    }
+
+    /// Past its last failed attempt a submission is verified once more, as a
+    /// finalized frame verifies it, however busy the worker is: what it finds
+    /// decides it.
+    #[test]
+    fn a_failed_submission_is_verified_once_more_as_a_frame_verifies_it() {
+        for ends in [verified(), failed()] {
+            let queue = AdmissionQueue::new(8, 1 << 20, false);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = seen.clone();
+            let verdict = ends.unavailable == 0;
+            let job: AdmissionJob = Arc::new(move || {
+                let mut seen = log.lock().unwrap();
+                seen.push(verifying_for_frame());
+                match seen.len() {
+                    1..=3 => failed(),
+                    4..=8 => busy(),
+                    _ => ends,
+                }
+            });
+            assert!(queue.offer([7; 32], 10, 1, job.clone(), false));
+            while queue.run_one() {}
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [vec![false; 3], vec![true; 6]].concat(),
+                "NO LAST VERIFICATION: how each attempt was verified"
+            );
+            assert_eq!(queue.released(&[7; 32]), !verdict);
+            assert_eq!(queue.offer([7; 32], 10, 1, job, false), verdict);
+        }
     }
 
     /// A joiner's seat prewarm queues behind the submissions frames wait on

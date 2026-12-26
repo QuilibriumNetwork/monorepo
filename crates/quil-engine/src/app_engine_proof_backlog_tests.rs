@@ -600,9 +600,12 @@ fn a_finalized_frames_verification_takes_the_slot_background_work_leaves_free() 
         &voter.manager,
         &voter.filter,
         &warm,
-        &voter.filter,
-        1,
-        None
+        admission_verify::WarmFor {
+            shard: &voter.filter,
+            frame: 1,
+            anchor: None,
+            held: false,
+        },
     ));
     assert!(admission_verify::offer_submission(
         &queue,
@@ -624,7 +627,8 @@ fn a_finalized_frames_verification_takes_the_slot_background_work_leaves_free() 
     while queue.run_one() {}
     let counts = queue.stats().counts;
     assert!(
-        counts.busy > 0 && counts.unavailable == usize::from(MAX_FAILURES),
+        // The frame's, with its last verification.
+        counts.busy > 0 && counts.unavailable == usize::from(MAX_FAILURES) + 1,
         "background work took the node-wide slot left for frames: {counts:?}"
     );
 }
@@ -831,4 +835,74 @@ fn the_queue_tells_the_memory_admission_which_check_a_frame_waits_on() {
         arrivals.iter().all(|&frame| frame == FrameCheck::No),
         "arrival_told_a_frame_waits: an arrival's check was told {arrivals:?}"
     );
+}
+
+/// What a submission's failed verifications mean for a frame that carries it:
+/// a worker that keeps failing on it gives no verdict to the last
+/// verification either, and the frame does not execute here; one that
+/// recovers gives it there, and the frame executes without the worker.
+#[test]
+fn a_frame_executes_only_once_a_submission_the_worker_failed_on_has_a_verdict() {
+    for (exits, verdict) in [("1", false), ("1 1 1 81", true)] {
+        let voter = voter_with(|dir| {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("failing-worker");
+            let text = format!(
+                "#!/bin/sh\ncat > /dev/null\necho run >> \"$0.runs\"\nn=$(wc -l < \"$0.runs\")\n\
+                 set -- {exits}\nwhile [ $n -gt 1 ] && [ $# -gt 1 ]; do shift; n=$((n-1)); done\n\
+                 exit $1\n"
+            );
+            std::fs::write(&script, text).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let worker = WorkerVerifier::new(script, 1, Duration::from_secs(10)).unwrap();
+            (worker, Vec::new())
+        });
+        let runs = || {
+            std::fs::read_to_string(voter.dir.join("failing-worker.runs"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        // Above its dynamic cost, so the frame does not skip it before its
+        // proof.
+        let bundle = shield_bundle_with_fee(&voter, 1, 1 << 24);
+        let queue = AdmissionQueue::new(8, 1 << 20, false);
+        let offer = || {
+            crate::admission_verify::offer_submission(
+                &queue,
+                &voter.manager,
+                &voter.filter,
+                &canonical(&bundle),
+                false,
+            )
+        };
+        assert!(offer());
+        while queue.run_one() {}
+        let queued = runs();
+        let started = std::time::Instant::now();
+        let executed = materialize_app_shard_requests(
+            &voter.manager,
+            std::slice::from_ref(&bundle),
+            1,
+            50_000,
+            0,
+            1,
+            &voter.filter,
+            0,
+        );
+        let refusal = executed.as_ref().err().map(ToString::to_string);
+        println!(
+            "measured: worker exits {exits}: {queued} queued runs, then the frame: {refusal:?} \
+             after {:?} and {} more runs",
+            started.elapsed(),
+            runs() - queued
+        );
+        assert_eq!(queued, 4, "NO LAST VERIFICATION: worker exits {exits}");
+        assert_eq!(refusal.is_none(), verdict, "worker exits {exits}");
+        assert_eq!(
+            queue.released(&crate::admission_verify::digest(&canonical(&bundle))),
+            !verdict,
+            "worker exits {exits}: released unless it has a verdict"
+        );
+    }
 }

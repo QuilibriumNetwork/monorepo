@@ -378,10 +378,29 @@ pub enum LongStanding {
     None,
     /// This node has no proof worker: it gets no verdict on them.
     NoWorker,
-    /// Each has its verdict here.
+    /// Each has its verdict here, all accepted.
     Cached,
+    /// One was refused here: no frame executes it on any node of this
+    /// policy, so its committee needs no time to verify it.
+    Rejected,
     /// One still needs its proof verified here.
     Unverified,
+}
+
+/// What a member's vote on an app-shard frame waits for in one of its
+/// bundles ([`ExecutionEngineManager::vote_standing`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VoteStanding {
+    /// The confidential operations a member may have to verify for the
+    /// frame, with a verdict here or not: those refused for good, or by a
+    /// verdict, are not among them.
+    pub operations: Vec<OperationEstimate>,
+    /// Those of them executing the frame would verify here.
+    pub unverified: Vec<OperationEstimate>,
+    /// Why the state held here refuses one without a verdict for now: it
+    /// names a source or a policy this state does not hold, and another
+    /// member's may.
+    pub pending: Option<&'static str>,
 }
 
 /// One confidential operation as its verification estimate sees it: its
@@ -1002,6 +1021,12 @@ impl ExecutionEngineManager {
             let Some((policy, _)) = self.bundle_operations(application, bundle_bytes) else {
                 return LongStanding::NoWorker;
             };
+            if long
+                .iter()
+                .any(|(address, bytes, tp)| policy.verdict_rejected(address, bytes, *tp))
+            {
+                return LongStanding::Rejected;
+            }
             let unverified = self.unverified_confidential_operations(&pair);
             if unverified
                 .iter()
@@ -1021,6 +1046,65 @@ impl ExecutionEngineManager {
         {
             let _ = (address, bundle_bytes);
             LongStanding::None
+        }
+    }
+
+    /// What a vote on the frame `frame`, carrying a canonical bundle for the
+    /// token application at `address`, waits for on this node, judged
+    /// operation by operation against this manager's state. `None` when it
+    /// waits for nothing whatever happens: no confidential operation, or no
+    /// proof worker, which never gives this node a verdict.
+    pub fn vote_standing(
+        &self,
+        frame: ExecutingFrame,
+        address: &[u8],
+        bundle_bytes: &[u8],
+    ) -> Option<VoteStanding> {
+        #[cfg(feature = "native-proof")]
+        {
+            use crate::token_intrinsic::{dispatch, global_commit::Standing};
+            let (policy, operations) = self.bundle_operations(address, bundle_bytes)?;
+            let store = crate::hypergraph_state::HypergraphState::new(self.crdt());
+            let anchor = frame.anchor_floor_now();
+            let mut standing = VoteStanding::default();
+            for (address, bytes, tp) in &operations {
+                let estimate = OperationEstimate {
+                    bytes: bytes.len(),
+                    floor_secs: dispatch::verify_floor_secs(bytes, *tp),
+                };
+                if policy.verdict_cached(address, bytes, *tp) {
+                    if !policy.verdict_rejected(address, bytes, *tp) {
+                        standing.operations.push(estimate);
+                    }
+                    continue;
+                }
+                let refused =
+                    <[u8; 32]>::try_from(address.as_slice())
+                        .ok()
+                        .and_then(|application| {
+                            Self::execution_standing(
+                                &store,
+                                &policy.network,
+                                &application,
+                                *tp,
+                                bytes,
+                                anchor,
+                            )
+                        });
+                if let Some(Standing::Pending(reason)) = refused {
+                    standing.pending.get_or_insert(reason);
+                    standing.operations.push(estimate);
+                } else if !self.proof_refused(&policy.network, address, bytes, *tp, frame) {
+                    standing.operations.push(estimate);
+                    standing.unverified.push(estimate);
+                }
+            }
+            Some(standing)
+        }
+        #[cfg(not(feature = "native-proof"))]
+        {
+            let _ = (frame, address, bundle_bytes);
+            None
         }
     }
 

@@ -303,11 +303,18 @@ async fn long_bundles_that_arrive_together_are_carried_apart() {
             seen.get_mut(&key(data)).unwrap().arrived = arrived;
         }
         drop(seen);
-        carried_at(&rig, rank).len()
+        carried_at(&rig, rank)
     };
-    assert_eq!(at(HOLD + 5, 1), 1, "CARRIED TOGETHER at {} s", HOLD + 5);
-    assert_eq!(at(HOLD + SPACING + 5, 2), 2, "the second, a minute later");
-    assert_eq!(at(HOLD + 2 * SPACING + 5, 3), 3, "all within the bound");
+    let first = at(HOLD + 5, 1);
+    assert_eq!(first.len(), 1, "CARRIED TOGETHER at {} s", HOLD + 5);
+    // One carried before pauses, so each frame carries the next alone.
+    let second = at(HOLD + SPACING + 5, 2);
+    assert_eq!(second.len(), 1, "the second, a minute later");
+    let third = at(HOLD + 2 * SPACING + 5, 3);
+    assert_eq!(third.len(), 1, "all within the bound");
+    let carried: std::collections::HashSet<[u8; 32]> =
+        first.into_iter().chain(second).chain(third).collect();
+    assert_eq!(carried, all.iter().map(|data| key(data)).collect());
     set_batch_shield_frame_for_thread(None);
 }
 
@@ -659,5 +666,190 @@ async fn a_waiting_frame_is_reported_with_its_prover_and_the_age_it_carried_at()
     );
     let age = |secs: u64| of.contains(&format!("prover_age_secs={secs} "));
     assert!((69..90).any(age), "NO PROVER AGE: {of}");
+    set_batch_shield_frame_for_thread(None);
+}
+
+/// A bundle some members may still verify is proposed again a minute after it
+/// was first, then after twice as long each time, at most the longest hold.
+/// Seen again in a proposal meanwhile, by whoever, it waits no longer. A shard
+/// remembers a bounded number of them, the oldest leaving first.
+#[test]
+fn a_proposed_long_bundle_pauses_longer_each_time() {
+    let start = Instant::now();
+    let at = |secs: u64| start + Duration::from_secs(secs);
+    let shard = [1u8; 4];
+    let mut holds = LongHolds::default();
+    let mut from = 0;
+    for length in [60, 120, 240, 480, 600, 600] {
+        assert!(!holds.paused(&shard, &[1; 32], at(from)));
+        holds.pause(&shard, [1; 32], at(from));
+        // Carried again by others while it pauses.
+        for seen in (from + 1..from + length).step_by(7) {
+            holds.pause(&shard, [1; 32], at(seen));
+        }
+        assert!(
+            holds.paused(&shard, &[1; 32], at(from + length - 1)),
+            "NO PAUSE: proposed at {from} s, free before {length} s passed"
+        );
+        assert!(
+            !holds.paused(&shard, &[1; 32], at(from + length)),
+            "PAUSE EXTENDED: proposed at {from} s, held past {length} s"
+        );
+        from += length + 5;
+    }
+    assert!(
+        !holds.paused(&[2; 4], &[1; 32], at(1)),
+        "another shard's proposals are its own"
+    );
+    let mut holds = LongHolds::default();
+    holds.pause(&[2; 4], [0; 32], at(0));
+    for n in 0..=PAUSES_PER_SHARD as u64 {
+        let mut digest = [0; 32];
+        digest[..8].copy_from_slice(&n.to_be_bytes());
+        holds.pause(&shard, digest, at(n / 8));
+    }
+    let of_shard = |shard: &[u8]| holds.paused.keys().filter(|(of, _)| of == shard).count();
+    assert_eq!(of_shard(&shard), PAUSES_PER_SHARD, "PAUSES UNBOUNDED");
+    assert_eq!(of_shard(&[2; 4]), 1);
+    assert!(
+        !holds.paused(&shard, &[0; 32], at(9)),
+        "the oldest leaves first"
+    );
+}
+
+/// A long bundle the worker rejected waits for nothing and no other waits for
+/// it: the valid one beside it is carried at its own time.
+#[test]
+fn a_rejected_long_bundle_neither_waits_nor_delays_a_valid_one() {
+    let start = Instant::now();
+    let at = |secs: u64| start + Duration::from_secs(secs);
+    let bundle = |n: u8, arrived: u64, standing| LongBundle {
+        digest: [n; 32],
+        arrived: Some(at(arrived)),
+        turn: Duration::ZERO,
+        standing,
+        took: None,
+    };
+    let mut holds = LongHolds::default();
+    let both = [
+        bundle(1, 0, LongStanding::Rejected),
+        bundle(2, 10, LongStanding::Cached),
+    ];
+    let base = Duration::from_secs(HOLD);
+    let mut turn = |age: u64| {
+        let (choices, _) = holds.turn(&[1; 4], &both, base, at(age));
+        (choices[0].carry, choices[1].carry)
+    };
+    assert_eq!(turn(12), (true, false), "REJECTED HELD at 12 s");
+    assert_eq!(turn(HOLD + 9), (true, false));
+    assert_eq!(
+        turn(HOLD + 10),
+        (true, true),
+        "BEHIND THE REJECTED: a valid long bundle is not carried at its own time"
+    );
+}
+
+/// The same from the worker's verdict to the proposal.
+#[tokio::test]
+async fn a_leader_does_not_hold_a_long_bundle_its_worker_rejected() {
+    set_batch_shield_frame_for_thread(Some(0));
+    let mut rig = rig(half(false), Proofs::Refuting);
+    committee(&rig, 19);
+    let data = long_shield(&mut rig, super::shield_hold_tests::REFUTED_PROOF);
+    let exec = rig.engine.execution_engine.clone().unwrap();
+    let application = quil_execution::domains::QUIL_TOKEN.to_vec();
+    exec.preverify_bundles(&[(application.clone(), data.clone())]);
+    assert_eq!(
+        exec.long_standing(&application, &canonical_app_message(&data)),
+        LongStanding::Rejected,
+        "REJECTED COUNTS AS VERIFIED"
+    );
+    set_batch_shield_frame_for_thread(None);
+}
+
+/// A shard frame of `rig` carrying `bundles`.
+fn frame_of(rig: &Rig, bundles: &[Vec<u8>]) -> quil_types::proto::global::AppShardFrame {
+    quil_types::proto::global::AppShardFrame {
+        header: Some(quil_types::proto::global::FrameHeader {
+            address: rig.leader.filter.clone(),
+            frame_number: 1,
+            global_frame_number: 1,
+            ..Default::default()
+        }),
+        requests: bundles
+            .iter()
+            .map(|data| crate::consensus_wire::decode_app_message_bundle(data).unwrap())
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Another leader's proposal pauses here the long bundle this node holds
+/// too, and only that: however many others it carries, none takes the place of
+/// one this node paused, and none is remembered.
+#[tokio::test]
+async fn a_proposal_pauses_only_the_long_bundles_this_node_holds() {
+    set_batch_shield_frame_for_thread(Some(0));
+    let mut rig = rig(half(false), Proofs::Busy);
+    committee(&rig, 19);
+    let held = long_shield(&mut rig, b"HELD");
+    let ready = build_readiness_check(
+        rig.engine.execution_engine.clone().unwrap(),
+        rig.leader.app_address.clone(),
+        rig.leader.filter.clone(),
+        Some(rig.collector.clone()),
+    );
+    assert!(
+        ready(&frame_of(&rig, std::slice::from_ref(&held))).is_err(),
+        "setup: it has no verdict"
+    );
+    let paused = |data: &[u8]| {
+        let holds = LONG_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        holds.paused(&rig.leader.filter, &key(data), Instant::now())
+    };
+    assert!(paused(&held), "NOT PAUSED: carried by another leader");
+    let others: Vec<Vec<u8>> = (0..=PAUSES_PER_SHARD as u32)
+        .map(|n| {
+            bundle(vec![formed_batch_shield_with(
+                &rig,
+                [5; IDENTITY_BYTES],
+                &n.to_be_bytes(),
+            )])
+        })
+        .collect();
+    assert!(ready(&frame_of(&rig, &others)).is_err());
+    assert!(paused(&held), "PAUSE DISPLACED: by bundles not held here");
+    assert!(
+        !others.iter().any(|data| paused(data)),
+        "PAUSE DISPLACED: a proposal made this node remember a bundle it does not hold"
+    );
+    set_batch_shield_frame_for_thread(None);
+}
+
+/// This node's leader does not propose a long bundle again while it pauses,
+/// and does once the pause ended.
+#[tokio::test]
+async fn a_leader_leaves_a_paused_long_bundle_out_until_its_pause_ends() {
+    set_batch_shield_frame_for_thread(Some(0));
+    let mut rig = rig(half(false), Proofs::Accepting);
+    committee(&rig, 19);
+    let data = long_shield(&mut rig, b"PAUSED");
+    verify(&rig, &data);
+    aged(&rig, &data, HOLD + 1);
+    assert_eq!(carried_at(&rig, 1), vec![key(&data)], "setup: carried");
+    assert!(
+        carried_at(&rig, 2).is_empty(),
+        "NO PAUSE: a long bundle was proposed again at once"
+    );
+    assert_eq!(rig.collector.total_pending(), 1, "it stays collected");
+    {
+        let mut holds = LONG_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        let pause = holds
+            .paused
+            .get_mut(&(rig.leader.filter.clone(), key(&data)))
+            .unwrap();
+        pause.from = Instant::now().checked_sub(pause.length).unwrap();
+    }
+    assert_eq!(carried_at(&rig, 3), vec![key(&data)], "never again");
     set_batch_shield_frame_for_thread(None);
 }

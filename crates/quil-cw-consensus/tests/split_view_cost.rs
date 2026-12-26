@@ -17,7 +17,7 @@ use commonware_math::algebra::Random;
 use commonware_p2p::simulated::{Config as NetConfig, Link, Network};
 use commonware_parallel::Sequential;
 use commonware_runtime::buffer::paged::CacheRef;
-use commonware_runtime::{deterministic, Clock as _, Quota, Runner, Supervisor as _};
+use commonware_runtime::{deterministic, Clock as _, Quota, Runner, Spawner as _, Supervisor as _};
 use commonware_utils::channel::oneshot;
 use commonware_utils::{ordered::Set, NZUsize, NZU16};
 use quil_cw_consensus::engine_host::GlobalEngineParams;
@@ -36,10 +36,13 @@ const LOOK: Duration = Duration::from_millis(50);
 type App = mocks::application::Mailbox<Digest, FalconPublicKey>;
 
 /// A member's application. The `refusing` members after the leader of
-/// [`REFUSED`] refuse its proposal; everyone accepts every other one.
+/// [`REFUSED`] refuse its proposal, `after` they were asked; everyone accepts
+/// every other one.
 #[derive(Clone)]
 struct Member {
     app: App,
+    clock: Arc<deterministic::Context>,
+    after: Duration,
     index: usize,
     committee: Arc<Vec<FalconPublicKey>>,
     refusing: usize,
@@ -65,7 +68,11 @@ impl Automaton for Member {
     async fn verify(&mut self, context: Self::Context, payload: Digest) -> oneshot::Receiver<bool> {
         if self.refuses(&context) {
             let (vote, answer) = oneshot::channel();
-            let _ = vote.send(false);
+            let after = self.after;
+            self.clock.child("refusal").spawn(move |clock| async move {
+                clock.sleep(after).await;
+                let _ = vote.send(false);
+            });
             return answer;
         }
         self.app.verify(context, payload).await
@@ -95,9 +102,10 @@ enum End {
     Nullified,
 }
 
-/// How [`REFUSED`] ended when `refusing` members refused its proposal, and
-/// how long after the view before it finalized. The next view finalized too.
-fn refused_view(refusing: usize) -> (End, Duration) {
+/// How [`REFUSED`] ended when `refusing` members refused its proposal `after`
+/// they were asked, and how long after the view before it finalized. The next
+/// view finalized too.
+fn refused_view(refusing: usize, after: Duration) -> (End, Duration) {
     let keys: Vec<FalconPrivateKey> = (0..MEMBERS)
         .map(|_| FalconPrivateKey::random(commonware_utils::test_rng()))
         .collect();
@@ -180,6 +188,8 @@ fn refused_view(refusing: usize) -> (End, Duration) {
             actor.start();
             let application = Member {
                 app,
+                clock: Arc::new(vctx.child("clock")),
+                after,
                 index,
                 committee: committee.clone(),
                 refusing,
@@ -254,7 +264,7 @@ fn a_view_without_a_quorum_either_way_lasts_the_certification_timeout() {
     let at_once = Duration::from_secs(2);
     let mut figures = Vec::new();
     for refusing in [0, 6, 7, 8, 9, 10, 11, 12, 13, 18] {
-        let (end, cost) = refused_view(refusing);
+        let (end, cost) = refused_view(refusing, Duration::ZERO);
         println!("measured: {refusing} of {MEMBERS} refuse: {end:?} after {cost:?}");
         figures.push((refusing, end, cost));
     }
@@ -279,5 +289,40 @@ fn a_view_without_a_quorum_either_way_lasts_the_certification_timeout() {
                  certification timeout {timeout:?}"
             );
         }
+    }
+}
+
+/// The same view when the refusals come only once the voters' patience ran
+/// out: a quorum of them ends it then, and a split one still lasts no longer
+/// than the certification timeout, which runs from its start.
+#[test]
+fn a_view_whose_refusals_wait_lasts_no_longer_than_the_certification_timeout() {
+    let patience = quil_cw_consensus::adapters::VERIFY_PATIENCE;
+    let (at_once, timeout) = (Duration::from_secs(2), Duration::from_secs(35));
+    let mut figures = Vec::new();
+    for refusing in [0, 1, 6, 7, 9, 12, 13, 18] {
+        let (end, cost) = refused_view(refusing, patience);
+        println!(
+            "measured: {refusing} of {MEMBERS} refuse {patience:?} late: {end:?} after {cost:?}"
+        );
+        figures.push((refusing, end, cost));
+    }
+    for (refusing, end, cost) in figures {
+        let (expected, from) = if MEMBERS - refusing >= QUORUM {
+            (End::Finalized, Duration::ZERO)
+        } else if refusing >= QUORUM {
+            (End::Nullified, patience)
+        } else {
+            (End::Nullified, timeout - at_once)
+        };
+        assert_eq!(end, expected, "{refusing} refuse late");
+        let to = match expected {
+            End::Nullified if refusing < QUORUM => timeout + at_once,
+            _ => from + at_once,
+        };
+        assert!(
+            cost >= from && cost < to,
+            "SPLIT VIEW: {refusing} refuse late: {end:?} after {cost:?}, not within {from:?} to {to:?}"
+        );
     }
 }

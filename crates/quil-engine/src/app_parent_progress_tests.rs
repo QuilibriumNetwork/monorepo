@@ -33,17 +33,22 @@ fn gated_worker(marks: &std::path::Path, name: &str) -> std::path::PathBuf {
 }
 
 /// One member's node.
-struct Node {
-    rig: Rig,
-    parents: Arc<AppParentExecutor>,
-    seam: AppSeamProposer,
+pub(super) struct Node {
+    pub(super) rig: Rig,
+    pub(super) parents: Arc<AppParentExecutor>,
+    pub(super) seam: AppSeamProposer,
     steps: Arc<Mutex<Vec<Step>>>,
 }
 
 impl Node {
-    fn new(marks: &std::path::Path, name: &str, coins: &[LegacyCoin]) -> Arc<Self> {
+    pub(super) fn new(marks: &std::path::Path, name: &str, coins: &[LegacyCoin]) -> Arc<Self> {
         // The worker's own limit never ends a check here.
         let rig = token_rig(None, gated_worker(marks, name), secs(3_600));
+        Self::over(rig, coins)
+    }
+
+    /// The node over `rig`, whose store holds `coins`.
+    pub(super) fn over(rig: Rig, coins: &[LegacyCoin]) -> Arc<Self> {
         write_coins(&rig, coins);
         let parents = plain(&rig);
         let steps = at_steps(&parents, |_| ());
