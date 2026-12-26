@@ -57,13 +57,14 @@ fn falcon(signer: &quil_crypto::FalconSigner) -> Box<quil_crypto::FalconSigner> 
     ))
 }
 
-/// Frame [`BASE`] of `filter`, its output the one its header produces.
-fn last_frame(filter: &[u8]) -> AppShardFrame {
+/// Frame `number` of `filter` at view `rank` over `parent`, its output the
+/// one its header produces.
+fn frame(filter: &[u8], number: u64, rank: u64, parent: &[u8]) -> AppShardFrame {
     let mut header = quil_types::proto::global::FrameHeader {
         address: filter.to_vec(),
-        frame_number: BASE,
-        rank: BASE,
-        parent_selector: vec![0x39; 32],
+        frame_number: number,
+        rank,
+        parent_selector: parent.to_vec(),
         state_roots: vec![vec![1; 32]; 4],
         ..Default::default()
     };
@@ -119,7 +120,7 @@ fn recreated_with(members: usize, certified: bool) -> Recreated {
         .capture_committed_shard(&whole)
         .unwrap()
         .roots;
-    let old_frame = last_frame(&halves[0]);
+    let old_frame = frame(&halves[0], BASE, BASE, &[0x39; 32]);
     let old_output = &old_frame.header.as_ref().unwrap().output;
     let old_digest = quil_crypto::poseidon::hash_bytes_to_32(old_output).unwrap();
 
@@ -189,7 +190,52 @@ fn recreated_with(members: usize, certified: bool) -> Recreated {
     }
 }
 
+/// The parent selector a child of `frame` carries.
+fn identity(frame: &AppShardFrame) -> [u8; 32] {
+    quil_crypto::poseidon::hash_bytes_to_32(&frame.header.as_ref().unwrap().output).unwrap()
+}
+
 impl Recreated {
+    /// Frame `number` over `parent`, certified by the half's session of
+    /// `generation`.
+    fn certified(&self, generation: u64, number: u64, parent: &[u8]) -> AppShardFrame {
+        let session = Session {
+            generation,
+            ..handoff::head(&self.state, &self.half).unwrap().unwrap()
+        };
+        let view = if generation == 2 {
+            number - BASE
+        } else {
+            number
+        };
+        let mut frame = frame(&self.half, number, view, parent);
+        let certificate = crate::test_support::certify_proposal(
+            &session,
+            &self.signers,
+            view,
+            0,
+            identity(&frame),
+        );
+        frame.header.as_mut().unwrap().public_key_signature_bls48581 =
+            Some(quil_types::proto::keys::Bls48581AggregateSignature {
+                signature: quil_cw_consensus::app_cert::wrap_cert_for_header(&certificate),
+                ..Default::default()
+            });
+        frame
+    }
+
+    /// The frame the half's first session finalized past [`BASE`], which
+    /// GLOBAL discarded.
+    fn discarded(&self) -> AppShardFrame {
+        self.certified(1, BASE + 1, &identity(&self.old_frame))
+    }
+
+    /// The half's first frame after its second split.
+    fn first_frame(&self) -> AppShardFrame {
+        let session = handoff::head(&self.state, &self.half).unwrap().unwrap();
+        self.certified(2, BASE + 1, &session.genesis)
+    }
+
     /// GLOBAL executed the half's first frame after its second split.
     fn execute_first_frame(&self) {
         let session = handoff::head(&self.state, &self.half).unwrap().unwrap();
@@ -212,9 +258,11 @@ pub(super) struct Stores {
     manager: Arc<quil_execution::ExecutionEngineManager>,
 }
 
-/// The stores of a worker that holds nothing of the half.
+/// The stores of a worker that holds nothing of the half. Its flag-day
+/// discard ran: a start without that record deletes every shard frame first.
 pub(super) fn stores() -> Stores {
     let (db, clock, manager) = shared_db_manager();
+    clock.discard_app_frame_history(0).unwrap();
     let global_frame = quil_types::proto::global::GlobalFrame {
         header: Some(quil_types::proto::global::GlobalFrameHeader {
             frame_number: 9,
@@ -232,6 +280,50 @@ pub(super) fn stores() -> Stores {
         _db: db,
         clock,
         manager,
+    }
+}
+
+impl Stores {
+    /// This worker finalized `frames`, the last its clock head.
+    fn hold(&self, shard: &Recreated, frames: &[AppShardFrame]) {
+        for frame in frames {
+            let number = frame.header.as_ref().unwrap().frame_number;
+            crate::app_handoff::commit_clock_head(self.clock.as_ref(), &shard.half, frame, number)
+                .unwrap();
+        }
+    }
+
+    /// This worker applied the half's frames through `cursor`.
+    fn apply(&self, shard: &Recreated, cursor: u64) {
+        self.manager
+            .checkpoint_app_materialized_cursor(cursor, &shard.half)
+            .unwrap();
+    }
+
+    fn head(&self, shard: &Recreated) -> Option<u64> {
+        self.clock
+            .get_latest_shard_clock_frame_number(&shard.half)
+            .unwrap()
+    }
+
+    fn holds(&self, shard: &Recreated, frame: &AppShardFrame) -> bool {
+        let number = frame.header.as_ref().unwrap().frame_number;
+        self.clock
+            .get_shard_clock_frame(&shard.half, number, false)
+            .is_ok_and(|held| held.header == frame.header)
+    }
+}
+
+/// Start the half's first member from what `stores` hold: its refusal, if
+/// any.
+async fn refusal(shard: &Recreated, stores: &Stores) -> Option<String> {
+    let (mut engine, _handle, _events) = engine(shard, stores);
+    match engine.start_consensus_cw(falcon(&shard.signers[0])).await {
+        Ok(host) => {
+            host.shutdown_and_join().await.unwrap();
+            None
+        }
+        Err(error) => Some(error.to_string()),
     }
 }
 
@@ -801,4 +893,147 @@ async fn a_base_without_certified_roots_starts_from_an_archives_copy() {
         "uncertified_heal_unserved: {outcomes:?}"
     );
     assert_eq!(archives.asked(), [(Copy::Sealed, false)]);
+}
+
+/// The first session finalized a frame past the last one GLOBAL sealed, and
+/// this member never applied it. It stayed the clock head, so each start of
+/// the new session waited for a base frame this member held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_the_old_session_left_past_the_base_does_not_hold_the_start() {
+    let shard = recreated();
+    let stores = stores();
+    install_sealed(&shard, &stores);
+    let left = shard.discarded();
+    stores.hold(&shard, &[shard.old_frame.clone(), left.clone()]);
+    stores.apply(&shard, BASE - 1);
+    let (mut engine, _handle, _events) = engine(&shard, &stores);
+    let storage = tempfile::tempdir().unwrap();
+    engine.cw_storage_base = Some(storage.path().to_path_buf());
+    let directory = engine.finalized_records_directory().unwrap();
+    crate::cw_app_seams::FinalizedRecords::open(directory.clone())
+        .unwrap()
+        .persist_implied(BASE + 1, false, &prost::Message::encode_to_vec(&left))
+        .unwrap();
+    let record = directory.join(format!("{:020}.implied", BASE + 1));
+    assert!(record.exists());
+    match engine.start_consensus_cw(falcon(&shard.signers[0])).await {
+        Ok(host) => host.shutdown_and_join().await.unwrap(),
+        Err(error) => panic!("held_by_an_old_frame: {error}"),
+    }
+    assert_eq!(stores.head(&shard), Some(BASE), "old_frame_kept");
+    assert!(!stores.holds(&shard, &left), "old_frame_kept");
+    assert!(!record.exists(), "old_record_kept");
+    assert_eq!(engine.shard_frame_number, BASE, "old_frame_kept");
+}
+
+/// The same frame above a base frame that the member fetches with the
+/// shard's state: once staged, nothing holds the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetched_base_frame_becomes_the_head_below_an_old_one() {
+    let shard = recreated();
+    let stores = stores();
+    let left = shard.discarded();
+    stores.hold(&shard, std::slice::from_ref(&left));
+    let archives = Archives::new(&shard, &stores, &[Copy::Sealed]);
+    let (engine, handle, _events) = engine(&shard, &stores);
+    let outcomes = recover(&archives, &shard.signers[0], engine, &handle, 1).await;
+    assert!(waited_for_sealed(&outcomes, 0), "{outcomes:?}");
+    assert_eq!(
+        stores.head(&shard),
+        Some(BASE),
+        "fetched_base_below_old_head"
+    );
+    assert!(!stores.holds(&shard, &left), "fetched_base_below_old_head");
+    let refused = refusal(&shard, &stores).await;
+    assert_eq!(refused, None, "fetched_base_below_old_head");
+}
+
+/// A member restarted after the new session's first frame was finalized and
+/// before it applied it: that frame is the session's own, kept, and holds
+/// nothing back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sessions_own_frame_past_the_base_is_kept_and_starts() {
+    let shard = recreated();
+    let stores = stores();
+    install_sealed(&shard, &stores);
+    let own = shard.first_frame();
+    stores.hold(&shard, &[shard.old_frame.clone(), own.clone()]);
+    stores.apply(&shard, BASE);
+    let refused = refusal(&shard, &stores).await;
+    assert_eq!(refused, None, "held_by_its_own_frame");
+    assert_eq!(stores.head(&shard), Some(BASE + 1), "own_frame_dropped");
+    assert!(stores.holds(&shard, &own), "own_frame_dropped");
+}
+
+/// A member that applied the old frame past the base holds other state than
+/// the session starts from. It goes back to the base without the records of
+/// that frame, asks for the sealed state, and starts from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_past_the_base_on_the_old_session_starts_from_the_sealed_state() {
+    let shard = recreated();
+    let stores = stores();
+    install_other(&shard, &stores);
+    stores.hold(&shard, &[shard.old_frame.clone(), shard.discarded()]);
+    let clock = stores.clock.as_ref();
+    record_fee_total(&Default::default(), clock, &shard.half, BASE + 1, 77);
+    stores.apply(&shard, BASE + 1);
+    let (mut running, handle, mut events) = engine(&shard, &stores);
+    assert_eq!(running.last_materialized_frame, BASE + 1);
+    let refused = match running.start_consensus_cw(falcon(&shard.signers[0])).await {
+        Ok(_) => panic!("old_state_started"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        refused.contains("starts at frame 40"),
+        "old_state_started: {refused}"
+    );
+    assert_eq!(state_requests(&mut events), 1, "old_state_unreplaced");
+    assert_eq!(
+        (
+            running.last_materialized_frame,
+            running.load_materialized_cursor().unwrap(),
+            stores.head(&shard)
+        ),
+        (BASE, BASE, Some(BASE)),
+        "old_cursor_kept"
+    );
+    assert_eq!(
+        clock
+            .get_shard_frame_fee_total(&shard.half, BASE + 1)
+            .unwrap(),
+        None,
+        "old_relay_record_past_base_kept"
+    );
+    let archives = Archives::new(&shard, &stores, &[Copy::Sealed]);
+    let outcomes = recover(&archives, &shard.signers[0], running, &handle, 1).await;
+    assert!(waited_for_sealed(&outcomes, 0), "{outcomes:?}");
+    assert_eq!(roots(&shard, &stores), sealed_roots(&shard));
+    let refused = refusal(&shard, &stores).await;
+    assert_eq!(refused, None, "old_state_unreplaced");
+}
+
+/// A member on the new session's chain is not taken back to the base: one
+/// that applied its frames, nor one that installed an archive's checkpoint
+/// on it over an old frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_past_the_base_on_its_own_session_stays() {
+    let shard = recreated();
+    let own = shard.first_frame();
+    let second = shard.certified(2, BASE + 2, &identity(&own));
+    for frames in [
+        [shard.old_frame.clone(), own, second.clone()],
+        [shard.old_frame.clone(), shard.discarded(), second],
+    ] {
+        let stores = stores();
+        install_sealed(&shard, &stores);
+        stores.hold(&shard, &frames);
+        stores.apply(&shard, BASE + 2);
+        let refused = refusal(&shard, &stores).await;
+        let (engine, _handle, _events) = engine(&shard, &stores);
+        assert_eq!(
+            (engine.last_materialized_frame, stores.head(&shard)),
+            (BASE + 2, Some(BASE + 2)),
+            "own_state_dropped: {refused:?}"
+        );
+    }
 }

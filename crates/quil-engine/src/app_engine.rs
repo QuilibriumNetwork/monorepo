@@ -6538,21 +6538,11 @@ impl AppConsensusEngine {
                 generation,
                 dropped,
             } => {
-                let records = self.finalized_records_directory().map_or(0, |directory| {
-                    crate::cw_app_seams::FinalizedRecords::open(directory).map_or(0, |records| {
-                        records.discard_unapplied_above(fence, &fenced, generation)
-                    })
-                });
+                let records = self.forget_unapplied(fence, &fenced, generation, dropped);
                 if dropped > 0 || records > 0 {
                     info!(core_id = self.core_id, filter = hex::encode(&self.filter), generation,
                         fence, dropped_frames = dropped, dropped_records = records,
                         "dropped the fenced session's frames past the fence, which this worker never applied");
-                    // The clock head went back to the fence with them; the
-                    // head read at startup named the highest dropped frame.
-                    if dropped > 0 {
-                        self.shard_frame_number = fence;
-                    }
-                    self.drop_held_chain_state();
                 } else {
                     // Every start attempt below the fence passes here, so
                     // the frames buffered for catch-up stay; frames held
@@ -6593,6 +6583,33 @@ impl AppConsensusEngine {
             }
         }
         Ok(true)
+    }
+
+    /// Bring the engine's view back to `fence` once the `dropped` frames past
+    /// it were deleted, which this worker never applied
+    /// ([`crate::app_handoff::FenceRewind::Unapplied`]). How many of their
+    /// finalized records went with them.
+    fn forget_unapplied(
+        &mut self,
+        fence: u64,
+        fenced: &[u8; 32],
+        generation: u64,
+        dropped: u64,
+    ) -> usize {
+        let records = self.finalized_records_directory().map_or(0, |directory| {
+            crate::cw_app_seams::FinalizedRecords::open(directory).map_or(0, |records| {
+                records.discard_unapplied_above(fence, fenced, generation)
+            })
+        });
+        // The clock head went back to the fence with them; the head read at
+        // startup named the highest dropped frame.
+        if dropped > 0 {
+            self.shard_frame_number = fence;
+        }
+        if dropped > 0 || records > 0 {
+            self.drop_held_chain_state();
+        }
+        records
     }
 
     /// Where this shard's finalized records are kept, if anywhere
@@ -6713,18 +6730,16 @@ impl AppConsensusEngine {
             |(generation, origins)| (generation.to_string(), origins.to_string()),
         );
         // A session whose origins are other shards' installs their state over
-        // a lineage at or below its base ([`Self::admit_inherited_base`]).
-        // Not handled yet: a lineage past that base. The ordinary sync
-        // replays it, which cannot chain onto that session; the line says so,
-        // for a report.
+        // a lineage at or below its base; the start first brings one past it
+        // back there ([`Self::admit_inherited_base`]).
         let lineage = self
             .clock_store
             .get_latest_shard_clock_frame(&self.filter)
             .is_ok();
         let action = if lineage {
-            "this worker holds a local lineage, so the ordinary shard sync replays it; if the replay cannot chain \
-                onto the current session (the archive recovery lines name it) the shard does not start, a defect to \
-                report with this line and those"
+            "this worker holds a local lineage: the start keeps what is the current session's and replaces the rest \
+                with the state that session starts from; report this line with the start refusals if the shard does \
+                not start"
         } else {
             "the ordinary shard sync installs the current session's state pinned to its origins' roots; report it \
                 with this line if the shard does not start"
@@ -12636,6 +12651,15 @@ impl AppConsensusEngine {
         }
     }
 
+    /// The shard's clock head, if this worker holds a frame of it.
+    fn stored_head(&self) -> Result<Option<quil_types::proto::global::AppShardFrame>> {
+        match self.clock_store.get_latest_shard_clock_frame(&self.filter) {
+            Ok(frame) => Ok(Some(frame)),
+            Err(QuilError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn start_consensus_cw_observed(
         &mut self,
         bls_signer: Box<dyn quil_types::crypto::Signer>,
@@ -12655,11 +12679,7 @@ impl AppConsensusEngine {
         // Candidate anchor for a NEW local session. An existing journal reuses
         // its persisted genesis below. Different members' heads may disagree;
         // common committee-transition checkpoints remain a separate requirement.
-        let recovered_head = match self.clock_store.get_latest_shard_clock_frame(&filter) {
-            Ok(frame) => Some(frame),
-            Err(QuilError::NotFound(_)) => None,
-            Err(error) => return Err(error),
-        };
+        let mut recovered_head = self.stored_head()?;
         if let Some(frame) = recovered_head.as_ref() {
             // Warms the registrations the head's attestation names; the head
             // was validated when it was stored, so a history no archive
@@ -12916,6 +12936,8 @@ impl AppConsensusEngine {
                 }
             } else {
                 self.admit_inherited_base().await?;
+                // Without the old shard's frames past the base.
+                recovered_head = self.stored_head()?;
                 let _probe = probe::section(probe::Section::SessionGenesis);
                 let view =
                     quil_execution::global_intrinsic::handoff::CommittedView::capture(global)?;

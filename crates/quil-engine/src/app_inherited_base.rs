@@ -7,7 +7,7 @@
 //! none, some or all of them hold the old shard's records.
 
 use super::*;
-use crate::app_handoff::{inherited_base, InheritedBase};
+use crate::app_handoff::{drop_old_lineage_past_base, inherited_base, FenceRewind, InheritedBase};
 
 /// How often a worker asks again for the state its session starts from. The
 /// start retries every 10 s, and each request takes a recovery turn.
@@ -91,6 +91,7 @@ impl AppConsensusEngine {
     /// Admit the start of a session with an inherited base: stage what this
     /// worker holds, else ask for the rest and refuse, naming it.
     pub(super) async fn admit_inherited_base(&mut self) -> Result<()> {
+        self.leave_old_lineage()?;
         let Some(base) = self.inherited_base()? else {
             return Ok(());
         };
@@ -122,6 +123,55 @@ impl AppConsensusEngine {
                 crate::worker_execution::now_ms()
             ),
         )))
+    }
+
+    /// Drop what this worker holds of the old shard past an inherited base,
+    /// and stand at the base if it applied any of it
+    /// ([`drop_old_lineage_past_base`]).
+    fn leave_old_lineage(&mut self) -> Result<()> {
+        let (Some(global), Some(manager)) = (
+            self.global_hypergraph.as_ref(),
+            self.execution_engine.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        if quil_types::consensus::committee_handoff_policy().is_none() {
+            return Ok(());
+        }
+        let Some(FenceRewind::Unapplied {
+            fence,
+            fenced,
+            generation,
+            dropped,
+        }) = drop_old_lineage_past_base(
+            global,
+            &manager.crdt(),
+            self.clock_store.as_ref(),
+            &self.filter,
+        )?
+        else {
+            return Ok(());
+        };
+        let from = self.last_materialized_frame;
+        if from > fence {
+            self.set_materialized_frame(fence);
+            self.drop_held_chain_state();
+            let _ = self.fee_manager.rewind_to_frame(&self.filter, fence);
+        }
+        let records = self.forget_unapplied(fence, &fenced, generation, dropped);
+        if from > fence || dropped > 0 || records > 0 {
+            info!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                session_generation = generation,
+                base_frame = fence,
+                from,
+                dropped_frames = dropped,
+                dropped_records = records,
+                "dropped the frames past this session's base that are of the shard before it was re-created"
+            );
+        }
+        Ok(())
     }
 
     /// Whether this worker stands at an inherited base with other state than
@@ -225,6 +275,8 @@ impl AppConsensusEngine {
                 )));
             }
             self.commit_shard_clock_head(&frame, base.frame)?;
+            // Frames above it hold the clock head there.
+            self.leave_old_lineage()?;
         }
         self.inherited_base.synced = Some(session);
         self.stage_at_inherited_base(&base).await

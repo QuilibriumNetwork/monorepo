@@ -2367,7 +2367,8 @@ pub struct InheritedBase {
     pub anchors: Vec<(Vec<u8>, [[u8; 32]; 4])>,
     /// This member's committed state is the origins' sealed state.
     pub state_held: bool,
-    /// The filter's frame at the base is this member's clock head.
+    /// This member holds the filter's frame at the base, its clock head there
+    /// or on the session's own frames past it.
     pub frame_held: bool,
     /// GLOBAL executed a frame of the session: archives serve its state.
     pub executed: bool,
@@ -2400,18 +2401,10 @@ pub fn inherited_base(
     let Some(session) = handoff::head(&view, filter)? else {
         return Ok(None);
     };
-    if session.generation == 0 || session.base_frame == 0 || cursor > session.base_frame {
+    if cursor > session.base_frame {
         return Ok(None);
     }
-    let origins = match effective_origins(&view, &session) {
-        Ok(effective) => effective.origins,
-        Err(QuilError::ExecutionUnavailable(_)) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if origins.is_empty() || origins.iter().any(|(source, _)| source.filter == filter) {
-        return Ok(None);
-    }
-    let Some(digest) = sealed_frame_digest_in(&view, filter, session.base_frame)? else {
+    let Some(digest) = inherited_base_digest(&view, &session)? else {
         return Ok(None);
     };
     let anchors = origin_anchors(global, filter)?;
@@ -2419,8 +2412,13 @@ pub fn inherited_base(
     for (source, roots) in &anchors {
         state_held = state_held && shard.capture_committed_shard(source)?.roots == *roots;
     }
-    let frame_held = match clock.get_latest_shard_clock_frame(filter) {
-        Ok(head) => is_frame(&head, filter, session.base_frame, &digest)?,
+    let frame_held = match clock.get_shard_clock_frame(filter, session.base_frame, false) {
+        Ok(frame) => {
+            is_frame(&frame, filter, session.base_frame, &digest)?
+                && clock
+                    .get_latest_shard_clock_frame_number(filter)?
+                    .is_some_and(|head| head >= session.base_frame)
+        }
         Err(QuilError::NotFound(_)) => false,
         Err(error) => return Err(error),
     };
@@ -2435,6 +2433,92 @@ pub fn inherited_base(
         frame_held,
         executed: handoff::session_tip(&view, &id)?.is_some(),
     }))
+}
+
+/// The identity GLOBAL sealed for the frame at `session`'s base, when the
+/// session has an [`InheritedBase`].
+fn inherited_base_digest(view: &CommittedView, session: &Session) -> Result<Option<[u8; 32]>> {
+    if session.generation == 0 || session.base_frame == 0 {
+        return Ok(None);
+    }
+    let origins = match effective_origins(view, session) {
+        Ok(effective) => effective.origins,
+        Err(QuilError::ExecutionUnavailable(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if origins.is_empty()
+        || origins
+            .iter()
+            .any(|(source, _)| source.filter == session.filter)
+    {
+        return Ok(None);
+    }
+    sealed_frame_digest_in(view, &session.filter, session.base_frame)
+}
+
+/// Drop what a member holds of the old shard past the [`InheritedBase`] of
+/// `filter`'s current session: frames an old session finalized above the last
+/// one GLOBAL sealed. They are none of the session's, whose first frame names
+/// its genesis, and a start reads them as its head and refuses it. A member
+/// that applied some goes back to the base first, without the records it made
+/// of them; the state there is its origins', which a sync installs. `None`
+/// when the session has no such base, or this member is on its own chain.
+pub fn drop_old_lineage_past_base(
+    global: &Arc<HypergraphCrdt>,
+    shard: &Arc<HypergraphCrdt>,
+    clock: &dyn ClockStore,
+    filter: &[u8],
+) -> Result<Option<FenceRewind>> {
+    let view = CommittedView::capture(global)?;
+    let Some(session) = handoff::head(&view, filter)? else {
+        return Ok(None);
+    };
+    let Some(digest) = inherited_base_digest(&view, &session)? else {
+        return Ok(None);
+    };
+    let base = Checkpoint {
+        frame: session.base_frame,
+        view: 0,
+        digest,
+        state_roots: [[0; 32]; 4],
+        history_root: [0; 32],
+    };
+    let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(filter);
+    let cursor = shard.read_frame_cursor(&cursor_key)?;
+    if cursor > base.frame {
+        let vouched = handoff::session_tip(&view, &session.id()?)?
+            .is_some_and(|tip| holds_executed_tip(clock, &session, &base, &tip, cursor));
+        if vouched || !applied_old_lineage(clock, &session, &base, cursor)? {
+            return Ok(None);
+        }
+        // The cursor moves last: interrupted before it, this repeats.
+        delete_frame_records(shard, clock, filter, base.frame + 1, cursor)?;
+        shard.checkpoint_frame_cursor(base.frame, &cursor_key)?;
+    }
+    drop_unapplied_past_fence(clock, &session, &base).map(Some)
+}
+
+/// Whether the state of a member at `cursor`, past `base`, is the old
+/// shard's. The frame after the base says so by another parent than
+/// `session`'s genesis, unless a certificate of the session's lies between
+/// it and the cursor: an archive checkpoint installed on the session's chain
+/// keeps the frames below it. Without that frame, [`earlier_sessions_head`].
+fn applied_old_lineage(
+    clock: &dyn ClockStore,
+    session: &Session,
+    base: &Checkpoint,
+    cursor: u64,
+) -> Result<bool> {
+    let unread = match held_header(clock, &session.filter, base.frame + 1) {
+        Ok(Some(first)) if first.parent_selector == session.genesis => return Ok(false),
+        Ok(Some(_)) => {
+            return Ok(applied_generation(clock, session, base, cursor)?
+                .is_none_or(|generation| generation < session.generation))
+        }
+        Ok(None) => None,
+        Err(error) => Some(error),
+    };
+    earlier_sessions_head(clock, session, base, cursor, unread)
 }
 
 /// Whether `frame` is `filter`'s frame `number` of identity `digest`.
@@ -2625,6 +2709,25 @@ fn held_header(
     }
 }
 
+/// The generation of the highest certified frame above `checkpoint`, at or
+/// below `cursor`, among the first [`MAX_OWN_CHAIN_FRAMES`] from the cursor
+/// down.
+fn applied_generation(
+    clock: &dyn ClockStore,
+    session: &Session,
+    checkpoint: &Checkpoint,
+    cursor: u64,
+) -> Result<Option<u64>> {
+    let applied = (checkpoint.frame + 1..=cursor).rev();
+    for number in applied.take(MAX_OWN_CHAIN_FRAMES as usize) {
+        let header = held_header(clock, &session.filter, number)?;
+        if let Some(generation) = header.as_ref().and_then(certified_generation) {
+            return Ok(Some(generation));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether the state of a member at `cursor`, past `checkpoint` and without
 /// a readable frame right after it, is an earlier session's. That frame names
 /// the genesis of the session it belongs to; without it, the certificate
@@ -2651,11 +2754,8 @@ fn earlier_sessions_head(
             .as_ref()
             .and_then(certified_generation))
     };
-    let applied = (checkpoint.frame + 1..=cursor).rev();
-    for number in applied.take(MAX_OWN_CHAIN_FRAMES as usize) {
-        if let Some(generation) = certified(number)? {
-            return Ok(generation < session.generation);
-        }
+    if let Some(generation) = applied_generation(clock, session, checkpoint, cursor)? {
+        return Ok(generation < session.generation);
     }
     // A prune keeps a shard's latest frame, which may lie past the cursor.
     let latest = clock
@@ -3539,6 +3639,41 @@ pub(crate) fn commit_clock_head(
     txn.commit()
 }
 
+/// Delete what this member recorded of `filter`'s frames `from..=to` as it
+/// applied them: relay records (fee total, settlements, spends, accumulator
+/// digest) and shard commits.
+fn delete_frame_records(
+    shard: &Arc<HypergraphCrdt>,
+    clock: &dyn ClockStore,
+    filter: &[u8],
+    from: u64,
+    to: u64,
+) -> Result<()> {
+    use quil_store::encoding;
+    let app = filter
+        .get(..32)
+        .ok_or_else(|| QuilError::InvalidArgument("not a shard filter".into()))?;
+    let records = clock.new_transaction(false)?;
+    for frame in from..=to {
+        for key in [
+            encoding::clock_shard_frame_fee_total_key(filter, frame),
+            encoding::clock_shard_frame_settlements_key(filter, frame),
+            encoding::clock_shard_frame_spends_key(filter, frame),
+            encoding::clock_shard_frame_accumulator_key(filter, frame),
+        ] {
+            if let Err(error) = records.delete(&key) {
+                let _ = records.abort();
+                return Err(error);
+            }
+        }
+    }
+    records.commit()?;
+    for frame in from..=to {
+        shard.invalidate_domain_shard_commit(frame, app)?;
+    }
+    Ok(())
+}
+
 /// The local frames a rebase dropped, `from..=to`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rebased {
@@ -3572,9 +3707,6 @@ pub fn rebase_for_reanchor(
     discard_above: impl FnOnce(u64) -> Result<()>,
 ) -> Result<Rebased> {
     use quil_store::encoding;
-    let app = filter
-        .get(..32)
-        .ok_or_else(|| QuilError::InvalidArgument("a re-anchor needs a shard filter".into()))?;
     if anchor < marker.fence {
         return Err(QuilError::InvalidArgument(
             "a re-anchor never anchors below its fence".into(),
@@ -3593,24 +3725,7 @@ pub fn rebase_for_reanchor(
     let top = cursor.max(stored).max(marker.from_cursor);
     let from = anchor.min(marker.fence.saturating_add(1));
     if from <= top {
-        let records = clock.new_transaction(false)?;
-        for frame in from..=top {
-            for key in [
-                encoding::clock_shard_frame_fee_total_key(filter, frame),
-                encoding::clock_shard_frame_settlements_key(filter, frame),
-                encoding::clock_shard_frame_spends_key(filter, frame),
-                encoding::clock_shard_frame_accumulator_key(filter, frame),
-            ] {
-                if let Err(error) = records.delete(&key) {
-                    let _ = records.abort();
-                    return Err(error);
-                }
-            }
-        }
-        records.commit()?;
-        for frame in from..=top {
-            shard.invalidate_domain_shard_commit(frame, app)?;
-        }
+        delete_frame_records(shard, clock, filter, from, top)?;
         clock.delete_shard_clock_frame_range(filter, from, top + 1)?;
     }
     // Before the cursor moves: a crash after it would leave records above
