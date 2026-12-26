@@ -12,6 +12,12 @@
 //! holds none and cannot be updated; its owner deploys it again with a fresh
 //! read key.
 //!
+//! A code finalize, which every build without the frame refuses, applies in a
+//! frame from the owner key frame on, to a compute application that holds an
+//! owner key, when the application's write key signed it
+//! ([`code_finalize_key`]). A leader citing an anchor before the frame only
+//! gets it refused, so voters need no check of their own for it.
+//!
 //! An application shard's frame is judged by its GLOBAL anchor, which its
 //! leader picks among the GLOBAL frames its voters hold. A voter whose own
 //! latest GLOBAL frame has reached the owner key frame therefore refuses a
@@ -215,6 +221,34 @@ pub fn stored_application(
 ) -> Result<Option<StoredApplication>> {
     Ok(crate::config_replay::metadata_vertex(state, domain)?
         .and_then(|vertex| StoredApplication::decode(&vertex, type_domain)))
+}
+
+/// The write key of the compute application at `address`, which signs its code
+/// finalizes; for a frame from the owner key frame on ([`owner_key_stored`]).
+/// An application holding no owner key is refused, as its updates are: it was
+/// deployed before the frame, or naming no owner.
+pub fn code_finalize_key(
+    state: &crate::hypergraph_state::HypergraphState,
+    address: &[u8],
+) -> Result<Vec<u8>> {
+    let refused = |reason: &str| {
+        QuilError::InvalidArgument(format!(
+            "code finalize of {}: {reason}",
+            hex::encode(address)
+        ))
+    };
+    let application = stored_application(state, address, &crate::domains::COMPUTE)?
+        .ok_or_else(|| refused("no compute application is deployed there"))?;
+    if application.owner_public_key().is_none() {
+        return Err(refused(
+            "it holds no owner key: it was deployed before the owner key frame or without an \
+             owner; deploy it again with an owner and a fresh read key",
+        ));
+    }
+    application
+        .write_public_key()
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| refused("it holds no write key"))
 }
 
 /// The kind of application an update changes.

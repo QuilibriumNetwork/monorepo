@@ -2652,12 +2652,8 @@ impl ComputeExecutionEngine {
                     }
                     let mut domain = [0u8; 32];
                     domain.copy_from_slice(&address[..32]);
-                    // Load the Ed448 write_public_key from the deployed
-                    // ComputeConfiguration metadata vertex, NOT from
-                    // the routing address — the 32-byte routing address
-                    // is not a valid 57-byte Ed448 key. Mirrors the
-                    // ComputeUpdate arm below which loads from the same
-                    // vertex.
+                    // The application's write key signs a finalize; it is
+                    // read from the metadata vertex.
                     let s = state.ok_or_else(|| {
                         QuilError::InvalidArgument(
                             "code finalize: hypergraph state not installed — \
@@ -2665,29 +2661,13 @@ impl ComputeExecutionEngine {
                                 .into(),
                         )
                     })?;
-                    let va_disc = crate::hypergraph_state::vertex_adds_discriminator()?;
-                    let metadata_addr = crate::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS;
-                    let prior_blob =
-                        s.get(address, &metadata_addr, &va_disc)?.ok_or_else(|| {
-                            QuilError::InvalidArgument(
-                                "code finalize: compute config metadata vertex \
-                             not found for this domain"
-                                    .into(),
-                            )
-                        })?;
-                    let prior_cfg = crate::compute_intrinsic::config::ComputeConfiguration::from_canonical_bytes(&prior_blob)?;
-                    if prior_cfg.write_public_key.is_empty() {
-                        return Err(QuilError::InvalidArgument(
-                            "code finalize: compute config has empty \
-                             write_public_key"
-                                .into(),
-                        ));
-                    }
+                    let write_key = if crate::owner_key::owner_key_stored(context) {
+                        crate::owner_key::code_finalize_key(s, address)?
+                    } else {
+                        unscheduled_code_finalize_key(s, address)?
+                    };
                     let _ = crate::compute_intrinsic::intrinsic::verify_code_finalize(
-                        &fin,
-                        &domain,
-                        &prior_cfg.write_public_key,
-                        km,
+                        &fin, &domain, &write_key, km,
                     )?;
                     crate::compute_intrinsic::materialize::materialize_code_finalize(
                         s,
@@ -2795,6 +2775,36 @@ impl ComputeExecutionEngine {
             )),
         }
     }
+}
+
+/// The key a code finalize is verified with before the owner key frame, read
+/// as builds without that frame read it, so that every node gives the same
+/// verdict. It takes the metadata vertex for a canonical configuration, which
+/// a deploy never writes there: the finalize of any deployed application is
+/// refused here.
+fn unscheduled_code_finalize_key(
+    state: &crate::hypergraph_state::HypergraphState,
+    address: &[u8],
+) -> Result<Vec<u8>> {
+    let vertex = state
+        .get(
+            address,
+            &crate::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS,
+            &crate::hypergraph_state::vertex_adds_discriminator()?,
+        )?
+        .ok_or_else(|| {
+            QuilError::InvalidArgument(
+                "code finalize: compute config metadata vertex not found for this domain".into(),
+            )
+        })?;
+    let config =
+        crate::compute_intrinsic::config::ComputeConfiguration::from_canonical_bytes(&vertex)?;
+    if config.write_public_key.is_empty() {
+        return Err(QuilError::InvalidArgument(
+            "code finalize: compute config has empty write_public_key".into(),
+        ));
+    }
+    Ok(config.write_public_key)
 }
 
 /// Hypergraph execution engine — handles vertex/hyperedge add/remove.
