@@ -1,4 +1,4 @@
-//! The install tree stays root's. qclient, run as root, installs and
+//! The host's install tree stays root's. qclient, run as root, installs and
 //! checks releases under the install root by path, so whoever can write a
 //! directory there can replace what root runs. The Go client gave the node
 //! release tree to the operator's account; before each install or update
@@ -54,16 +54,29 @@ pub(crate) fn as_root() -> Option<Access<'static>> {
     None
 }
 
+/// Whether only root and the account `me` can write what has this `(owner
+/// uid, mode)`.
+fn own_only((uid, mode): (u32, u32), me: u32) -> bool {
+    (uid == 0 || uid == me) && mode & 0o022 == 0
+}
+
 /// Whether only root can write what has this `(owner uid, mode)`.
-fn root_only((uid, mode): (u32, u32)) -> bool {
-    uid == 0 && mode & 0o022 == 0
+#[cfg(unix)]
+fn root_only(found: (u32, u32)) -> bool {
+    own_only(found, 0)
 }
 
 /// Where `path` leads, links resolved, if only root can write that and
 /// every directory above it (`stat` reads each one's owner and mode).
 pub(crate) fn root_only_path(path: &Path, stat: Stat) -> Option<PathBuf> {
+    own_path(path, 0, stat)
+}
+
+/// [`root_only_path`], where the account `me` may write too.
+pub(crate) fn own_path(path: &Path, me: u32, stat: Stat) -> Option<PathBuf> {
     let real = std::fs::canonicalize(path).ok()?;
-    let safe = real.ancestors().all(|p| stat(p).is_ok_and(root_only));
+    let own = |p: &Path| stat(p).is_ok_and(|found| own_only(found, me));
+    let safe = real.ancestors().all(own);
     safe.then_some(real)
 }
 
@@ -72,16 +85,8 @@ pub(crate) fn root_only_path(path: &Path, stat: Stat) -> Option<PathBuf> {
 /// owner and mode): any other may change after its signatures were checked,
 /// so it is neither run nor kept as verified.
 pub(crate) fn is_own_file(path: &Path, stat: Stat) -> bool {
-    let own = |uid: u32| {
-        #[cfg(unix)]
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let me = unsafe { libc::geteuid() };
-        #[cfg(not(unix))]
-        let me = 0;
-        uid == 0 || uid == me
-    };
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
-        && stat(path).is_ok_and(|(uid, mode)| own(uid) && mode & 0o022 == 0)
+        && stat(path).is_ok_and(|found| own_only(found, system::euid()))
 }
 
 /// Take back the install root `root`, created if absent, after checking
@@ -89,7 +94,7 @@ pub(crate) fn is_own_file(path: &Path, stat: Stat) -> bool {
 #[cfg(unix)]
 pub(crate) fn take_root(root: &Path, access: Access) -> anyhow::Result<()> {
     if !take_dir(root, false, access)? {
-        system::ensure_symlink_dir(root)?;
+        system::ensure_install_dir(root)?;
     }
     Ok(())
 }

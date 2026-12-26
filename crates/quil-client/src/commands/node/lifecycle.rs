@@ -2,12 +2,16 @@
 //!
 //! Port of `client/cmd/node/{install,update,link,uninstall}.go`. Reuses the
 //! shared release download+verify ([`crate::release`]) and service management
-//! ([`super::service`]). Install/symlink paths require root.
+//! ([`super::service`]). The host's install takes root to change, an
+//! account's own none ([`system::InstallLayout`]).
 
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 
 use quil_config::release_source::{owner_and_mode, Stat};
 
+use super::service::Manager;
+use super::{hold, user_service};
 use crate::bounded_command::{output_within, COMMAND_LIMIT};
 use crate::install_tree::{self, Access};
 use crate::release_source::{self, ReleaseSource, ReleaseSourceArgs};
@@ -22,8 +26,7 @@ use crate::{release, system};
 /// never overlap.
 pub(crate) fn lock_node_updates(path: &Path) -> anyhow::Result<std::fs::File> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| anyhow::anyhow!("create {}: {e} (root required)", dir.display()))?;
+        system::ensure_install_dir(dir).map_err(|e| release::root_required(e, dir))?;
     }
     let file = open_lock(path)?;
     match file.try_lock() {
@@ -53,11 +56,11 @@ pub(crate) fn open_lock(path: &Path) -> anyhow::Result<std::fs::File> {
     }
     // Each command fails on a lock file: run again, it removes no held lock.
     let refused = || {
-        let lock = install_tree::shell_word(path);
+        let (lock, sudo) = (install_tree::shell_word(path), system::sudo_for(path));
         let command = match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_dir() => format!("sudo rm -r {lock}/"),
-            Ok(meta) if meta.is_symlink() => format!("sudo test -L {lock} && sudo rm {lock}"),
-            _ => format!("sudo test ! -f {lock} && sudo rm {lock}"),
+            Ok(meta) if meta.is_dir() => format!("{sudo}rm -r {lock}/"),
+            Ok(meta) if meta.is_symlink() => format!("{sudo}test -L {lock} && {sudo}rm {lock}"),
+            _ => format!("{sudo}test ! -f {lock} && {sudo}rm {lock}"),
         };
         anyhow::anyhow!(
             "{} is not a regular file; run '{command}' and retry",
@@ -68,7 +71,7 @@ pub(crate) fn open_lock(path: &Path) -> anyhow::Result<std::fs::File> {
         .open(path)
         .map_err(|e| match std::fs::symlink_metadata(path) {
             Ok(meta) if !meta.is_file() => refused(),
-            _ => anyhow::anyhow!("open {}: {e} (root required)", path.display()),
+            _ => anyhow::anyhow!("open {}: {e}{}", path.display(), system::root_hint(path)),
         })?;
     let meta = file
         .metadata()
@@ -99,15 +102,89 @@ pub(crate) fn lock_install_tree(
 }
 
 /// [`lock_install_tree`] on this host, before releases are installed,
-/// checked or linked.
+/// checked or linked; refused as root where only the sudo user's own
+/// install exists.
 pub(crate) fn lock_host_tree() -> anyhow::Result<std::fs::File> {
+    system::refuse_sudo_on_own_install()?;
     lock_install_tree(&system::update_lock_path(), true, install_tree::as_root())
+}
+
+/// The node install that a command changes.
+struct NodeInstall {
+    manager: Manager,
+    /// The `quilibrium-node` link.
+    link: PathBuf,
+    /// The hold file ([`hold`]).
+    hold: PathBuf,
+}
+
+impl NodeInstall {
+    /// The one of this process.
+    fn here() -> Self {
+        Self {
+            manager: Manager::here(),
+            link: system::default_node_symlink_path(),
+            hold: hold::path(&system::update_lock_path()),
+        }
+    }
+
+    fn linked(&self) -> Option<String> {
+        release::linked_version(&self.link, system::RELEASE_TYPE_NODE)
+    }
+
+    /// Install and link `version` with `fetch`, then its service with
+    /// `service`: refused, as where only root turns lingering on, the
+    /// release stays linked for what else may start it.
+    async fn install(
+        &self,
+        version: &str,
+        fetch: impl Future<Output = anyhow::Result<release::Installed>>,
+        service: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let linked = self.linked();
+        println!("Installing Quilibrium node {version}...");
+        let installed = fetch.await?;
+        println!("Installed node to {}", installed.path.display());
+        hold::note_change(&self.hold, linked.as_deref(), version, true)?;
+        system::print_path_note();
+        service()
+    }
+
+    /// Install and link `version` with `fetch`, unless it is held and the
+    /// operator did not name it (`asked`), then [`finish_update`].
+    async fn update(
+        &self,
+        version: &str,
+        asked: bool,
+        restart: bool,
+        fetch: impl Future<Output = anyhow::Result<release::Installed>>,
+    ) -> anyhow::Result<()> {
+        let linked = self.linked();
+        if !asked {
+            let held = hold::held(&self.hold)?;
+            let (os, sudo) = (system::os_type(), self.manager.sudo());
+            let skips = hold::skips(os, sudo, held.as_deref(), linked.as_deref(), version);
+            if let Some(line) = skips {
+                println!("{line}");
+                return match linked {
+                    Some(on) => finish_update(&self.manager, false, &self.link, restart, &on),
+                    None => Ok(()),
+                };
+            }
+        }
+        println!("Updating Quilibrium node to {version}...");
+        let installed = fetch.await?;
+        hold::note_change(&self.hold, linked.as_deref(), version, asked)?;
+        let (fresh, path) = (installed.fresh, &installed.path);
+        finish_update(&self.manager, fresh, path, restart, version)
+    }
 }
 
 /// `node install [version]` — download+verify+install the node binary from
 /// the release source `source` names (else the stored or official one),
-/// then install the system service. An older version than the linked one
-/// needs `--allow-downgrade` in `overrides`.
+/// then install its service, which an account's own install may be refused:
+/// then the release stays installed, and this fails. An older version than
+/// the linked one needs `--allow-downgrade` in `overrides`.
 pub async fn install(
     version: Option<&str>,
     overrides: release::Overrides,
@@ -117,26 +194,31 @@ pub async fn install(
     let _lock = lock_host_tree()?;
     let source = release_source::active(source)?;
     let version = resolve_version(version, &source).await?;
-    super::service::check_install_user()?;
-    println!("Installing Quilibrium node {version}...");
-    let installed = release::download_and_install(
+    let node = NodeInstall::here();
+    let no_service = super::service::check_install_user(&node.manager)?;
+    let fetch = release::download_and_install(
         &source,
         system::RELEASE_TYPE_NODE,
         &version,
-        &system::default_node_symlink_path(),
+        &node.link,
         overrides,
-    )
-    .await?;
-    println!("Installed node to {}", installed.path.display());
-    super::service::run("install")?;
-    Ok(())
+    );
+    let service = || match no_service {
+        Some(why) => {
+            println!("{why}");
+            Ok(())
+        }
+        None => super::service::run("install"),
+    };
+    node.install(&version, fetch, service).await
 }
 
 /// `node update [version] [--restart]` — install a newer
 /// node version from the release source `source` names (else the stored or
 /// official one) and optionally restart the service if it runs; a stopped
 /// service stays stopped. An older version than the linked one needs
-/// `--allow-downgrade` in `overrides`.
+/// `--allow-downgrade` in `overrides`. With no `version`, one that is held
+/// ([`hold`]) is not linked again.
 pub async fn update(
     version: Option<&str>,
     restart: bool,
@@ -155,18 +237,27 @@ pub async fn update(
             Err(e) => eprintln!("warning: root's auto-update job is not checked: {e}"),
         }
     }
+    let node = NodeInstall::here();
+    if let Some(linked) = node.linked().filter(|_| restart) {
+        let noted = super::service::own_restarts(&node.manager)
+            .and_then(|restarts| hold::note_crashes(&node.hold, &linked, restarts));
+        match noted {
+            Ok(Some(warning)) => eprintln!("{warning}"),
+            Ok(None) => {}
+            Err(e) => eprintln!("warning: node crashes are not checked: {e}"),
+        }
+    }
     let source = release_source::active(source)?;
+    let asked = version.is_some_and(|v| !v.is_empty());
     let version = resolve_version(version, &source).await?;
-    println!("Updating Quilibrium node to {version}...");
-    let installed = release::download_and_install(
+    let fetch = release::download_and_install(
         &source,
         system::RELEASE_TYPE_NODE,
         &version,
-        &system::default_node_symlink_path(),
+        &node.link,
         overrides,
-    )
-    .await?;
-    finish_update(installed.fresh, &installed.path, restart, &version)
+    );
+    node.update(&version, asked, restart, fetch).await
 }
 
 /// What `node update` does once `version` is installed at `path`
@@ -174,11 +265,17 @@ pub async fn update(
 /// if it runs ([`restart_after_update`]). A release an earlier run
 /// installed may still await its restart, if that one failed: then restart
 /// a service that runs another file ([`super::service::restart_if_outdated`]).
-fn finish_update(fresh: bool, path: &Path, restart: bool, version: &str) -> anyhow::Result<()> {
+fn finish_update(
+    manager: &Manager,
+    fresh: bool,
+    path: &Path,
+    restart: bool,
+    version: &str,
+) -> anyhow::Result<()> {
     if !fresh {
         println!("Node {version} is already installed; nothing to update");
         if restart {
-            let found = super::service::restart_if_outdated(path)?;
+            let found = super::service::restart_if_outdated(manager, path)?;
             if let Some(line) = outdated_line(&found, version) {
                 println!("{line}");
             }
@@ -186,7 +283,9 @@ fn finish_update(fresh: bool, path: &Path, restart: bool, version: &str) -> anyh
         return Ok(());
     }
     println!("Updated node to {}", path.display());
-    let line = restart_after_update(restart, version, super::service::restart_if_running)?;
+    let line = restart_after_update(restart, version, || {
+        super::service::restart_if_running(manager)
+    })?;
     if let Some(line) = line {
         println!("{line}");
     }
@@ -229,7 +328,7 @@ fn restart_after_update(
     Ok(None)
 }
 
-/// `node link [version]` — point `/usr/local/bin/quilibrium-node` at an
+/// `node link [version]` — point the `quilibrium-node` link at an
 /// installed version (latest if unspecified) that the node's startup check
 /// starts: signed by the official signatories, or by the release source
 /// stored in its install root. `skip_library_check` links it whatever
@@ -252,28 +351,48 @@ pub fn link(version: Option<&str>, skip_library_check: bool) -> anyhow::Result<(
         &owner_and_mode,
     )?;
     println!("Linked {} → {}", link.display(), bin_path.display());
-    match current_crontab() {
-        Ok(crontab) => {
-            if let Some(note) = auto_update_note(&crontab, &version) {
-                println!("{note}");
-            }
+    system::print_path_note();
+    let manager = Manager::here();
+    match auto_update_runs(&manager) {
+        Ok(true) => {
+            let held = hold::held(&hold::path(&system::update_lock_path()))?;
+            let sudo = manager.sudo();
+            println!("{}", auto_update_note(sudo, &version, held.as_deref()));
         }
+        Ok(false) => {}
         Err(e) => eprintln!("warning: cannot tell whether auto-update will undo this: {e}"),
     }
     Ok(())
 }
 
-/// What `node link` says when `crontab` holds the auto-update job, whose
-/// next run links the latest release again, undoing a rollback to
-/// `version`.
-fn auto_update_note(crontab: &str, version: &str) -> Option<String> {
+/// Whether the auto-update job of `manager`'s install is on.
+fn auto_update_runs(manager: &Manager) -> anyhow::Result<bool> {
+    match manager {
+        Manager::Host => Ok(crontab_runs(&current_crontab()?)),
+        Manager::Own { home, .. } => Ok(user_service::timer_enabled(system::os_type(), home)),
+    }
+}
+
+/// Whether `crontab` holds the auto-update job.
+fn crontab_runs(crontab: &str) -> bool {
     let runs = |l: &str| l.contains(CRON_MARKER) && !l.trim_start().starts_with('#');
-    crontab.lines().any(runs).then(|| {
-        format!(
-            "Auto-update is on: within 10 minutes it links the latest release again, if that is \
-             not {version}. To stay on {version}, run 'sudo qclient node auto-update disable'"
-        )
-    })
+    crontab.lines().any(runs)
+}
+
+/// What `node link` says while auto-update is on: its next run links the
+/// latest release again, or with `held`, the version a rollback to
+/// `version` left ([`hold`]), only one newer than that.
+fn auto_update_note(sudo: &str, version: &str, held: Option<&str>) -> String {
+    let next = match held {
+        Some(held) => format!("it links the first release newer than {held}"),
+        None => {
+            format!("within 10 minutes it links the latest release again, if that is not {version}")
+        }
+    };
+    format!(
+        "Auto-update is on: {next}. To stay on {version}, run '{sudo}qclient node auto-update \
+         disable'"
+    )
 }
 
 /// Point `link` at the installed release `bin_path` (of `version`) only if
@@ -284,7 +403,8 @@ fn auto_update_note(crontab: &str, version: &str) -> Option<String> {
 /// ([`crate::runtime_libs::check`]). All run under the
 /// update lock at `lock`, so no install, update or source change runs
 /// between the check and the link: linked, a release the check refuses
-/// stops the node at its next start.
+/// stops the node at its next start. Linking an older release than the
+/// linked one holds that ([`hold::note_change`]).
 fn link_startable(
     bin_path: &Path,
     version: &str,
@@ -298,7 +418,10 @@ fn link_startable(
         anyhow::bail!("node binary not found: {}", bin_path.display());
     }
     // Older than the linked one, when this is a rollback.
-    let reinstall = format!("'sudo qclient node install {version} --allow-downgrade'");
+    let reinstall = format!(
+        "'{}qclient node install {version} --allow-downgrade'",
+        system::sudo_for(bin_path)
+    );
     if !install_tree::is_own_file(bin_path, stat) {
         anyhow::bail!(
             "refusing {}: another account can write it or it is a link; reinstall it with \
@@ -311,25 +434,56 @@ fn link_startable(
     if !skip_library_check {
         crate::runtime_libs::check(bin_path)?;
     }
+    // Held first: a link without its hold would be undone by auto-update.
+    let from = release::linked_version(link, system::RELEASE_TYPE_NODE);
+    hold::note_change(&hold::path(lock), from.as_deref(), version, true)?;
     release::switch_symlink(bin_path, link)
 }
 
 /// `node uninstall` — stop+remove the service and delete the node binaries +
 /// symlink (configs are preserved).
 pub fn uninstall() -> anyhow::Result<()> {
+    system::refuse_sudo_on_own_install()?;
     uninstall_with(
         &system::update_lock_path(),
         install_tree::as_root(),
         &system::default_node_symlink_path(),
         &system::node_data_path(),
-        &|| super::service::run("uninstall"),
+        &|| {
+            let manager = Manager::here();
+            if let Manager::Own { home, .. } = &manager {
+                let (os, systemd) = (system::os_type(), user_service::systemd_runs());
+                user_service::disable_timer(&manager, os, systemd, home)?;
+            } else {
+                stop_host_updates(system::is_root());
+            }
+            super::service::run("uninstall")
+        },
     )
+}
+
+/// Take the auto-update job out of root's crontab, as `is_root`: it would
+/// install the node again. Only a warning if that fails, so that a host
+/// whose crontab cannot be read still loses its node.
+fn stop_host_updates(is_root: bool) {
+    let done = if is_root {
+        cron_disable()
+    } else {
+        Err(anyhow::anyhow!("only root reads root's crontab"))
+    };
+    if let Err(e) = done {
+        eprintln!(
+            "warning: auto-update may still be on and would install the node again: {e}. Turn it \
+             off with 'sudo qclient node auto-update disable'"
+        );
+    }
 }
 
 /// [`uninstall`] of the link `link` and the node releases in `data`, with
 /// `stop` removing the service, under the update lock at `lock`: an update
 /// running meanwhile would put back what this removes. Without an install
-/// root there is nothing to lock.
+/// root there is nothing to lock. If `stop` fails, the node may still run
+/// and its binaries stay.
 fn uninstall_with(
     lock: &Path,
     access: Option<Access>,
@@ -343,11 +497,18 @@ fn uninstall_with(
     let _lock = installed
         .then(|| lock_install_tree(lock, false, access))
         .transpose()?;
-    let _ = stop();
-    let _ = std::fs::remove_file(link);
+    stop().map_err(|e| anyhow::anyhow!("{e}. The node binaries were not removed"))?;
+    match std::fs::remove_file(link) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            anyhow::bail!("remove {}: {e}{}", link.display(), system::root_hint(link))
+        }
+        _ => {}
+    }
+    let _ = hold::lift(&hold::path(lock));
     if data.exists() {
-        std::fs::remove_dir_all(data)
-            .map_err(|e| anyhow::anyhow!("remove {}: {e} (root required)", data.display()))?;
+        std::fs::remove_dir_all(data).map_err(|e| {
+            anyhow::anyhow!("remove {}: {e}{}", data.display(), system::root_hint(data))
+        })?;
     }
     println!("Uninstalled node binaries (configs preserved)");
     Ok(())
@@ -357,9 +518,10 @@ const CRON_MARKER: &str = "# quilibrium-auto-update";
 /// The comment lines the Go client wrote around its cron entry.
 const GO_CRON_BLOCK: (&str, &str) = ("### qclient-auto-update", "### end-qclient-auto-update");
 
-/// `node auto-update [enable|disable|status]` — manage a cron job that runs
-/// `qclient node update --restart` every 10 minutes. The job lives in
-/// root's crontab, so each action needs root. `enable` stores the release
+/// `node auto-update [enable|disable|status]` — manage a job that runs
+/// `qclient node update --restart` every 10 minutes. The host's install
+/// has it in root's crontab, so each action needs root; an account's own
+/// has a timer of that account's. `enable` stores the release
 /// source `source` names for the job ([`release_source::store`]).
 pub fn auto_update(action: &str, source: &ReleaseSourceArgs) -> anyhow::Result<()> {
     let named = source.named()?;
@@ -370,12 +532,76 @@ pub fn auto_update(action: &str, source: &ReleaseSourceArgs) -> anyhow::Result<(
         "enable" | "disable" | "status" => {}
         other => anyhow::bail!("must specify 'enable', 'disable', or 'status' (got {other:?})"),
     }
+    if action == "enable" {
+        system::refuse_sudo_on_own_install()?;
+    }
+    let manager = Manager::here();
+    if let Manager::Own { home, .. } = &manager {
+        return own_auto_update(action, &manager, home, named);
+    }
     require_root(action, system::is_root())?;
     match action {
         "enable" => cron_enable(named),
         "disable" => cron_disable(),
         _ => cron_status(),
     }
+}
+
+/// [`auto_update`] of the install of the account whose home is `home`.
+fn own_auto_update(
+    action: &str,
+    manager: &Manager,
+    home: &Path,
+    named: Option<ReleaseSource>,
+) -> anyhow::Result<()> {
+    let os = system::os_type();
+    match action {
+        "enable" => {
+            let qclient = system::client_data_path().join(system::QCLIENT_ROOT_LINK);
+            let user = system::current_user_name()?;
+            let store = || store_locked(&system::update_lock_path(), named, release_source::store);
+            let systemd = user_service::systemd_runs();
+            own_enable(manager, home, os, systemd, &user, &qclient, store)?;
+        }
+        "disable" => {
+            let systemd = user_service::systemd_runs();
+            let stopped = user_service::disable_timer(manager, os, systemd, home)?;
+            println!(
+                "Auto-update {}",
+                if stopped {
+                    "disabled"
+                } else {
+                    "is not enabled"
+                }
+            );
+        }
+        _ => {
+            println!("{}", user_service::timer_state(manager, os, home));
+            let source = release_source::resolve(None, release_source::load_stored)?;
+            println!("Release source: {}", source.describe());
+        }
+    }
+    Ok(())
+}
+
+/// `auto-update enable` of the install of the account `user` whose home is
+/// `home`: `store` stores the release source only once nothing is known to
+/// stop the job ([`user_service::check_timer`]).
+fn own_enable(
+    manager: &Manager,
+    home: &Path,
+    os: &str,
+    systemd: bool,
+    user: &str,
+    qclient: &Path,
+    store: impl FnOnce() -> anyhow::Result<ReleaseSource>,
+) -> anyhow::Result<()> {
+    user_service::check_timer(manager, os, systemd, user, qclient)?;
+    let source = store()?;
+    println!("Auto-update release source: {}", source.describe());
+    user_service::enable_timer(manager, os, home, user, qclient)?;
+    println!("Auto-update enabled (every 10 minutes)");
+    Ok(())
 }
 
 /// Fail unless `is_root`. The job installs node releases and restarts the
@@ -395,13 +621,21 @@ fn require_root(action: &str, is_root: bool) -> anyhow::Result<()> {
 }
 
 /// The invoking user's crontab, empty when there is none or no `crontab`
-/// command. One that does not end is an error, never an empty crontab,
-/// which `auto-update` would write back over the user's.
+/// command. One that does not end, or is refused, is an error, never an
+/// empty crontab, which `auto-update` would write back over the user's.
 fn current_crontab() -> anyhow::Result<String> {
     let mut list = std::process::Command::new("crontab");
     list.arg("-l");
     match output_within(&mut list, COMMAND_LIMIT) {
-        Ok(Some(output)) => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+        Ok(Some(output)) => {
+            let said = String::from_utf8_lossy(&output.stderr);
+            // What cron says of a user with no crontab, and BusyBox's.
+            let none = said.contains("no crontab") || said.contains("No such file");
+            if !output.status.success() && !none {
+                anyhow::bail!("'crontab -l' failed ({}): {}", output.status, said.trim());
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
         Ok(None) => anyhow::bail!(
             "'crontab -l' did not end within {} s",
             COMMAND_LIMIT.as_secs()
@@ -595,17 +829,22 @@ fn cron_enable(named: Option<ReleaseSource>) -> anyhow::Result<()> {
     let line = cron_line()?;
     let source = store_locked(&system::update_lock_path(), named, release_source::store)?;
     println!("Auto-update release source: {}", source.describe());
-    let (ours, others) = split_crontab(&current);
-    if ours == [line.as_str()] {
-        println!("Auto-update is already enabled");
-        return Ok(());
+    println!("{}", put_cron_line(&current, &line)?);
+    Ok(())
+}
+
+/// Make `line` the auto-update entry of the crontab, which reads `current`:
+/// what to say once it is.
+fn put_cron_line(current: &str, line: &str) -> anyhow::Result<String> {
+    let (ours, others) = split_crontab(current);
+    if ours == [line] {
+        return Ok("Auto-update is already enabled".into());
     }
     // An entry from an earlier qclient may run another executable: replace it.
     let mut lines = others;
-    println!("Auto-update enabled (every 10 minutes): {line}");
-    lines.push(&line);
+    lines.push(line);
     write_crontab(&(lines.join("\n") + "\n"))?;
-    Ok(())
+    Ok(format!("Auto-update enabled (every 10 minutes): {line}"))
 }
 
 fn cron_disable() -> anyhow::Result<()> {
@@ -861,8 +1100,15 @@ mod tests {
     fn update_restart_leaves_a_stopped_node_stopped() {
         for fresh in [true, false] {
             let manager = ServiceManager::new(false, 0, Path::new("/opt/node"));
-            let done =
-                manager.run(|| finish_update(fresh, Path::new("/opt/node"), true, "2.1.0.26"));
+            let done = manager.run(|| {
+                finish_update(
+                    &Manager::Host,
+                    fresh,
+                    Path::new("/opt/node"),
+                    true,
+                    "2.1.0.26",
+                )
+            });
             let mut ran = manager.ran();
             ran.retain(|l| !l.starts_with("sudo "));
             assert!(
@@ -896,9 +1142,10 @@ mod tests {
         let (_tmp, release, link) = linked_release();
         let manager = ServiceManager::new(true, std::process::id(), &link);
         manager.fail_next_restart();
-        let first = manager.run(|| finish_update(true, &release, true, "2.1.0.26"));
+        let first = manager.run(|| finish_update(&Manager::Host, true, &release, true, "2.1.0.26"));
         assert!(first.is_err() && manager.restarts() == 1, "{first:?}");
-        let second = manager.run(|| finish_update(false, &release, true, "2.1.0.26"));
+        let second =
+            manager.run(|| finish_update(&Manager::Host, false, &release, true, "2.1.0.26"));
         assert!(
             second.is_ok() && manager.restarts() == 2,
             "restart_still_owed: {second:?}, ran {:?}",
@@ -920,7 +1167,8 @@ mod tests {
             (&release, &exe, "other_program_restarted"),
         ] {
             let manager = ServiceManager::new(true, std::process::id(), program);
-            let done = manager.run(|| finish_update(false, linked, true, "2.1.0.26"));
+            let done =
+                manager.run(|| finish_update(&Manager::Host, false, linked, true, "2.1.0.26"));
             assert!(
                 done.is_ok() && manager.restarts() == 0,
                 "{case}: {done:?}, ran {:?}",
@@ -937,24 +1185,33 @@ mod tests {
         let (_tmp, release, link) = linked_release();
         let manager = ServiceManager::new(true, std::process::id(), &link);
         manager
-            .run(|| finish_update(false, &release, false, "2.1.0.26"))
+            .run(|| finish_update(&Manager::Host, false, &release, false, "2.1.0.26"))
             .unwrap();
         assert!(manager.ran().is_empty(), "{:?}", manager.ran());
     }
 
-    /// `node link` says that auto-update will undo it, and how to stop
-    /// that, only while the job is in the crontab.
+    /// `node link` says what auto-update does next, and how to stop that,
+    /// only while the job is in the crontab: with a hold, it waits for a
+    /// release newer than the one held.
     #[test]
     fn link_names_the_auto_update_that_undoes_it() {
         let job = cron_entry(Path::new("/q/current"));
-        let note = auto_update_note(&format!("MAILTO=op\n{job}\n"), "2.1.0.25");
-        let note = note.expect("rollback_undone_unsaid");
+        assert!(
+            crontab_runs(&format!("MAILTO=op\n{job}\n")),
+            "rollback_undone_unsaid"
+        );
+        let note = auto_update_note("sudo ", "2.1.0.25", None);
         assert!(
             note.contains("2.1.0.25") && note.contains("'sudo qclient node auto-update disable'"),
             "{note}"
         );
-        assert_eq!(auto_update_note("MAILTO=op\n", "2.1.0.25"), None);
-        assert_eq!(auto_update_note(&format!("#{job}\n"), "2.1.0.25"), None);
+        let note = auto_update_note("", "2.1.0.25", Some("2.1.0.26"));
+        assert!(
+            note.contains("newer than 2.1.0.26") && note.contains("run 'qclient node auto-update"),
+            "{note}"
+        );
+        assert!(!crontab_runs("MAILTO=op\n"));
+        assert!(!crontab_runs(&format!("#{job}\n")));
     }
 
     /// Reading the service's state on Linux takes no root.
@@ -963,7 +1220,7 @@ mod tests {
     fn status_runs_without_sudo() {
         let manager = ServiceManager::new(true, 0, Path::new("/opt/node"));
         manager
-            .run(|| super::super::service::run("status"))
+            .run(|| super::super::service::control(&Manager::Host, "status"))
             .unwrap();
         assert_eq!(
             manager.ran(),
@@ -989,7 +1246,7 @@ mod tests {
     #[test]
     fn cron_entry_runs_the_installed_qclient() {
         assert_eq!(
-            cron_entry(&system::client_data_path().join(system::QCLIENT_ROOT_LINK)),
+            cron_entry(Path::new("/var/quilibrium/bin/qclient/current")),
             "*/10 * * * * /var/quilibrium/bin/qclient/current node update --restart \
              # quilibrium-auto-update"
         );
@@ -1270,6 +1527,159 @@ mod tests {
         assert!(err.contains("libQ.so.6"), "{err}");
     }
 
+    /// `node link` back to an older release holds the newer one, so that
+    /// the next auto-update run does not link it again.
+    #[cfg(unix)]
+    #[test]
+    fn linking_an_older_release_holds_the_newer_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let bin = custom_release_in(&root, " ");
+        let link = root.join("quilibrium-node");
+        std::os::unix::fs::symlink("/gone/node-2.1.0.26-linux-amd64", &link).unwrap();
+        let lock = root.join(".auto-update.lock");
+        link_startable(&bin, "2.1.0.25", &link, &lock, true, &root_only).unwrap();
+        let held = hold::held(&hold::path(&lock)).unwrap();
+        assert_eq!(held.as_deref(), Some("2.1.0.26"), "link_held_nothing");
+        let line = hold::skips("linux", "", held.as_deref(), Some("2.1.0.25"), "2.1.0.26");
+        assert!(line.is_some(), "tick_relinks_rolled_back");
+    }
+
+    /// `step` to its end, on this thread.
+    #[cfg(unix)]
+    fn wait<T>(step: impl Future<Output = T>) -> T {
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        runtime.unwrap().block_on(step)
+    }
+
+    /// The host's install is held too: after a rollback neither the
+    /// auto-update job nor an `update` naming no version links the release
+    /// left, until `update` names it.
+    #[cfg(unix)]
+    #[test]
+    fn a_rolled_back_host_install_stays_until_the_version_is_named() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let old = custom_release_in(&root, " ");
+        let new = Path::new("/gone/node-2.1.0.26-linux-amd64");
+        let lock = root.join(".auto-update.lock");
+        let node = NodeInstall {
+            manager: Manager::Host,
+            link: root.join("quilibrium-node"),
+            hold: hold::path(&lock),
+        };
+        std::os::unix::fs::symlink(new, &node.link).unwrap();
+        link_startable(&old, "2.1.0.25", &node.link, &lock, true, &root_only).unwrap();
+
+        let service = ServiceManager::new(false, 0, &node.link);
+        let update = |asked, restart| {
+            let fetch = async {
+                release::switch_symlink(new, &node.link)?;
+                Ok(release::Installed {
+                    path: new.to_path_buf(),
+                    fresh: true,
+                })
+            };
+            service.run(|| wait(node.update("2.1.0.26", asked, restart, fetch)))
+        };
+        for restart in [true, false] {
+            update(false, restart).unwrap();
+            let on = node.linked();
+            assert_eq!(on.as_deref(), Some("2.1.0.25"), "host_rollback_undone");
+        }
+        update(true, false).unwrap();
+        assert_eq!(node.linked().as_deref(), Some("2.1.0.26"));
+        assert_eq!(hold::held(&node.hold).unwrap(), None, "hold_not_lifted");
+    }
+
+    /// Where only root turns lingering on, `node install` links the release
+    /// for what else may start it, then fails with the command that lets it
+    /// have its service, writing no unit; after that command it completes.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_service_leaves_the_release_installed() {
+        let own = user_service::tests::OwnHost::new();
+        let root = std::fs::canonicalize(&own.home).unwrap();
+        let bin = custom_release_in(&root, " ");
+        let node = NodeInstall {
+            manager: own.manager.clone(),
+            link: root.join("quilibrium-node"),
+            hold: root.join(".held-version"),
+        };
+        let unit = user_service::unit_path(&own.home, "quilibrium-node.service");
+        let install = || {
+            let fetch = async {
+                release::switch_symlink(&bin, &node.link)?;
+                Ok(release::Installed {
+                    path: bin.clone(),
+                    fresh: true,
+                })
+            };
+            let service = || {
+                let (manager, home) = (&own.manager, &own.home);
+                let node = own.node();
+                super::super::service::install_own(manager, home, &node, "linux", true, "install")
+            };
+            own.run(|| wait(node.install("2.1.0.25", fetch, service)))
+        };
+        let err = install().expect_err("linger_off_silent").to_string();
+        assert!(err.contains("'sudo loginctl enable-linger op'"), "{err}");
+        let linked = std::fs::read_link(&node.link).ok();
+        assert_eq!(linked.as_ref(), Some(&bin), "refused_before_the_release");
+        assert!(!unit.exists(), "unit_without_linger");
+        own.allow_linger();
+        install().unwrap();
+        assert!(unit.exists());
+    }
+
+    /// [`own_enable`] on Linux with an installed qclient: its result and
+    /// whether the release source was stored.
+    #[cfg(unix)]
+    fn enable_own(own: &user_service::tests::OwnHost, systemd: bool) -> (anyhow::Result<()>, bool) {
+        let qclient = own.home.join("current");
+        std::fs::write(&qclient, "").unwrap();
+        let mut stored = false;
+        let store = || {
+            stored = true;
+            Ok(ReleaseSource::official())
+        };
+        let (manager, home) = (&own.manager, &own.home);
+        let done = own.run(|| own_enable(manager, home, "linux", systemd, "op", &qclient, store));
+        (done, stored)
+    }
+
+    /// Without systemd, or without lingering, `auto-update enable` stores no
+    /// release source, and its error names the way out.
+    #[cfg(unix)]
+    #[test]
+    fn auto_update_without_a_timer_stores_nothing() {
+        let own = user_service::tests::OwnHost::new();
+        let line = format!("*/10 * * * * {}/current node update\n", own.home.display());
+        for (systemd, way_out) in [(false, line.as_str()), (true, "enable-linger op'")] {
+            let (done, stored) = enable_own(&own, systemd);
+            assert!(!stored, "stored_before_the_check");
+            let err = done.expect_err("enabled_without_a_timer").to_string();
+            assert!(err.contains(way_out), "{err}");
+        }
+    }
+
+    /// `auto-update enable` stores the source, then starts the timer and
+    /// sets it to start at boot.
+    #[cfg(unix)]
+    #[test]
+    fn auto_update_starts_its_timer_now_and_at_boot() {
+        let own = user_service::tests::OwnHost::new();
+        own.allow_linger();
+        let (done, stored) = enable_own(&own, true);
+        done.unwrap();
+        assert!(stored);
+        let log = own.log();
+        assert!(
+            log.ends_with("--user enable --now quilibrium-auto-update.timer\n"),
+            "timer_not_enabled: {log}"
+        );
+    }
+
     /// With the library check skipped, `node link` links a release
     /// reported to miss a library.
     #[cfg(target_os = "linux")]
@@ -1319,6 +1729,43 @@ mod tests {
         let none = "echo 'no crontab for root' >&2; exit 1";
         let read = crate::test_binaries::with_command("crontab", none, current_crontab);
         assert_eq!(read.unwrap(), "");
+        let refused = "echo 'crontab: authentication error' >&2; exit 1";
+        let read = crate::test_binaries::with_command("crontab", refused, current_crontab);
+        let err = read.expect_err("refused_crontab_read_as_empty").to_string();
+        assert!(err.contains("authentication error"), "{err}");
+    }
+
+    /// `auto-update enable` says it is enabled only once the crontab is
+    /// written; a refused write is an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_crontab_write_enables_nothing() {
+        let line = cron_entry(Path::new("/q/current"));
+        let put = |stub| {
+            crate::test_binaries::with_command("crontab", stub, || {
+                put_cron_line("0 0 * * * job\n", &line)
+            })
+        };
+        let said = put("cat > /dev/null; exit 1");
+        assert!(said.is_err(), "enabled_without_a_job: {said:?}");
+        let said = put("cat > /dev/null").unwrap();
+        assert!(said.contains("enabled") && said.contains(&line), "{said}");
+    }
+
+    /// Uninstalling the host's node takes its auto-update job out of root's
+    /// crontab and leaves the other jobs.
+    #[cfg(unix)]
+    #[test]
+    fn uninstalling_the_hosts_node_ends_its_auto_update() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tab = tmp.path().join("tab");
+        let job = cron_entry(Path::new("/q/current"));
+        std::fs::write(&tab, format!("0 0 * * * job\n{job}\n")).unwrap();
+        let at = tab.display();
+        let stub = format!("if [ \"$1\" = -l ]; then cat '{at}'; else cat > '{at}'; fi");
+        crate::test_binaries::with_command("crontab", &stub, || stop_host_updates(true));
+        let left = std::fs::read_to_string(&tab).unwrap();
+        assert_eq!(left, "0 0 * * * job\n", "auto_update_reinstalls_the_node");
     }
 
     /// `node link` does not link while an install, update or source change
@@ -1471,6 +1918,40 @@ mod tests {
         drop(held);
         uninstall_with(&lock, None, &link, &data, &stop).unwrap();
         assert!(!data.exists() && !link.exists() && stopped.get() == 1);
+    }
+
+    /// `node uninstall` keeps the binaries of a node whose service it could
+    /// not stop, and fails.
+    #[test]
+    fn uninstall_keeps_the_binaries_of_a_node_it_cannot_stop() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lock = tmp.path().join(".auto-update.lock");
+        let data = tmp.path().join("node");
+        std::fs::create_dir(&data).unwrap();
+        let link = tmp.path().join("quilibrium-node");
+        std::fs::write(&link, "").unwrap();
+        let stop = || anyhow::bail!("it runs");
+        let result = uninstall_with(&lock, None, &link, &data, &stop);
+        assert!(
+            data.exists() && link.exists(),
+            "running_node_removed: {result:?}"
+        );
+        let err = result.expect_err("running_node_removed").to_string();
+        assert!(err.contains("it runs"), "{err}");
+    }
+
+    /// `node uninstall` fails if the node's link stays.
+    #[test]
+    fn uninstall_does_not_pass_over_a_link_that_stays() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lock = tmp.path().join(".auto-update.lock");
+        // A directory, which removing a file refuses.
+        let link = tmp.path().join("quilibrium-node");
+        std::fs::create_dir(&link).unwrap();
+        let data = tmp.path().join("node");
+        let result = uninstall_with(&lock, None, &link, &data, &|| Ok(()));
+        let err = result.expect_err("kept_link_unsaid").to_string();
+        assert!(err.contains("quilibrium-node"), "{err}");
     }
 
     /// An entry from an earlier qclient runs a file outside the install

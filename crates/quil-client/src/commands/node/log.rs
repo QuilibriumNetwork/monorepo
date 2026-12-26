@@ -16,6 +16,7 @@ use std::process::Command;
 use clap::Subcommand;
 use quil_rpc::log_export::is_rotated_log;
 
+use crate::commands::node::service;
 use crate::context::GlobalArgs;
 use crate::{nodeconfig, system};
 
@@ -172,7 +173,8 @@ fn service_location() -> Option<ServiceLocation> {
     if system::os_type() != "linux" {
         return None;
     }
-    let show = Command::new("systemctl")
+    let show = service::Manager::here()
+        .command("systemctl", true)
         .args([
             "show",
             system::NODE_SERVICE_NAME,
@@ -220,7 +222,7 @@ fn view(global: &GlobalArgs, lines: u64, follow: bool, core: u32) -> anyhow::Res
                 "-o",
                 "cat",
                 "--no-pager",
-                "-u",
+                service::journal_unit_flag(),
                 system::NODE_SERVICE_NAME,
             ]);
             if follow {

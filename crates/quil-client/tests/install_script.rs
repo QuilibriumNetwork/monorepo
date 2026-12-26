@@ -157,7 +157,7 @@ fn the_script_installs_the_node_runtime_packages_the_host_lacks() {
     for (dry_run, installs) in cases {
         std::fs::write(&log, "").unwrap();
         let out = run(
-            &format!("install_runtime_packages {dry_run}"),
+            &format!("ACCOUNT_HOME=; install_runtime_packages {dry_run}"),
             &[("PATH", Path::new(&path)), ("APT_LOG", &log)],
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -179,4 +179,140 @@ fn the_script_installs_the_node_runtime_packages_the_host_lacks() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+/// The script picks the install qclient itself would: root the host's; an
+/// account its own, unless the host has one and the account none and does
+/// not ask for it.
+#[test]
+fn the_script_chooses_the_install_as_qclient_does() {
+    for (uid, host, own, user, mine) in [
+        (0, false, true, "false", false),
+        (1000, false, false, "false", true),
+        (1000, true, false, "false", false),
+        (1000, true, true, "false", true),
+        (1000, true, false, "true", true),
+    ] {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host_root = tmp.path().join("host");
+        let home = tmp.path().join("home");
+        let own_root = home.join(".local/share/quilibrium");
+        for (path, there) in [(&host_root, host), (&own_root, own)] {
+            if there {
+                std::fs::create_dir_all(path).unwrap();
+            }
+        }
+        let out = run(
+            &format!(
+                "install_root() {{ echo \"$HOST\"; }}; choose_install {uid} Linux \"$OWN\" {user}; \
+                 echo \"$ROOT $SYMLINK\""
+            ),
+            &[("HOST", host_root.as_path()), ("OWN", home.as_path())],
+        );
+        let want = if mine {
+            format!(
+                "{} {}/.local/bin/qclient",
+                own_root.display(),
+                home.display()
+            )
+        } else {
+            format!("{} /usr/local/bin/qclient", host_root.display())
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            want,
+            "script_chose_other_install: uid {uid}, host {host}, own {own}, --user {user}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    for home in ["", "/"] {
+        let out = run(
+            &format!(
+                "install_root() {{ echo /none/host; }}; choose_install 1000 Linux '{home}' true; \
+                 echo \"$ROOT $SYMLINK $ACCOUNT_HOME\""
+            ),
+            &[],
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "/none/host /usr/local/bin/qclient",
+            "home {home:?}"
+        );
+    }
+}
+
+/// Without root the script changes no package: it names the one command
+/// that installs what the node lacks.
+#[test]
+fn without_root_the_script_names_the_package_command() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let log = tmp.path().join("apt.log");
+    stub(tmp.path(), "dpkg-query", "exit 1");
+    stub(tmp.path(), "apt-get", r#"echo "$*" >> "$APT_LOG""#);
+    let path = std::ffi::OsString::from(format!("{}:/usr/bin:/bin", tmp.path().display()));
+    let out = run(
+        "ACCOUNT_HOME=/home/op; install_runtime_packages false",
+        &[("PATH", Path::new(&path)), ("APT_LOG", &log)],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!log.exists(), "rootless_ran_apt: {stdout}");
+    assert!(
+        stdout.contains("sudo apt-get install libmpfr6 libgmp10 libstdc++6 libgcc-s1\n"),
+        "rootless_ran_apt: {stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The source the script stores is one qclient and the node read back: its
+/// URL, keys in order and quorum. A quorum over the keys, a repeated or
+/// short key and a plain http:// URL are refused, and another stored source
+/// is not replaced.
+#[test]
+fn the_script_stores_the_source_qclient_reads() {
+    let key = |byte: &str| byte.repeat(57);
+    let (a, b) = (key("ab"), key("cd"));
+    let url = "https://releases.example.org";
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let store = |args: &str| {
+        run(
+            &format!(
+                "ROOT=\"$TREE\"; STAGE=\"$TREE/stage\"; mkdir -p \"$STAGE\"; \
+                 use_release_source {args}; \
+                 check_stored_source; store_release_source"
+            ),
+            &[("TREE", root.as_path())],
+        )
+    };
+    for bad in [
+        format!("http://releases.example.org '' {a}"),
+        format!("{url} 2 {a}"),
+        format!("{url} 2 {a} {}", a.to_uppercase()),
+        format!("{url} '' abcd"),
+        format!("{url} ''"),
+    ] {
+        assert!(!store(&bad).status.success(), "bad_source_taken: {bad}");
+    }
+    let file = root.join(quil_config::release_source::RELEASE_SOURCE_FILE);
+    assert!(!file.exists());
+    let stored = || {
+        quil_config::release_source::load_release_source_at(&file, &|_| Ok((0, 0o644)))
+            .unwrap()
+            .expect("a stored source")
+    };
+    for _ in 0..2 {
+        let out = store(&format!("{url} 2 {a} {b}"));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let source = stored();
+        assert_eq!(source.url, url);
+        assert_eq!(source.keys, [a.clone(), b.clone()]);
+        assert_eq!(source.quorum, 2);
+    }
+    let out = store(&format!("{url} 1 {a}"));
+    assert!(!out.status.success(), "stored_source_replaced");
+    assert_eq!(stored().quorum, 2, "stored_source_replaced");
 }

@@ -107,7 +107,10 @@ pub enum Commands {
     Compute(commands::compute::ComputeArgs),
     /// Download and install the latest (or a specific) qclient release.
     ///
-    /// Installs to /var/quilibrium/bin/qclient/<version> on Linux and
+    /// Installs to ~/.local/share/quilibrium/bin/qclient/<version> and links
+    /// ~/.local/bin/qclient to it. As root, or where the host already has an
+    /// install and your account none, it installs to
+    /// /var/quilibrium/bin/qclient/<version> on Linux and
     /// /opt/quilibrium/bin/qclient/<version> on macOS (/var/quilibrium while
     /// an earlier install there exists and /opt/quilibrium does not), and
     /// links /usr/local/bin/qclient to it.
@@ -147,7 +150,8 @@ pub enum Commands {
         #[arg(long)]
         version: Option<String>,
     },
-    /// Create a symlink to the qclient binary in /usr/local/bin (requires sudo).
+    /// Link qclient in ~/.local/bin, or for the host's install in
+    /// /usr/local/bin (requires sudo).
     Link,
     /// Diagnostics identities: ask other nodes for diagnostics without
     /// revealing this node's identity.

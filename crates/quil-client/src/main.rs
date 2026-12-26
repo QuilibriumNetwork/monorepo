@@ -134,8 +134,9 @@ fn signature_check(cli: &Cli) -> anyhow::Result<()> {
         Err(e) => anyhow::bail!(
             "signature check failed: {e} — {}; a release keeps its .dgst and \
              .dgst.sig.N files beside it, which 'qclient download-signatures' fetches for an \
-             official release; a release from another source starts only under the source \
-             stored with 'qclient node auto-update enable --release-source'",
+             official release; a release from another source starts only under the source that \
+             root or, for a process not run by root, the release's owner stored with 'qclient \
+             node auto-update enable --release-source'",
             e.hint()
         ),
     }

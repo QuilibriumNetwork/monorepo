@@ -51,6 +51,11 @@ pub const BASE_RELEASE_URL: &str = "https://releases.quilibrium.com";
 /// environment file, update lock and service logs where it left them.
 /// Releases sit in `<root>/bin/{node,qclient}/<version>`; the links stay in
 /// [`DEFAULT_SYMLINK_DIR`] and configs in `~/.quilibrium/configs`.
+///
+/// An account other than root can hold an install of its own, which takes
+/// no root to make or to change: the root is [`USER_ROOT_DIR`] in its home,
+/// the links are in [`USER_LINK_DIR`] there, and its own service manager
+/// runs the node. See [`InstallLayout::for_account`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallLayout {
     /// Holds `bin/`, `quilibrium.env` and the auto-update lock.
@@ -59,7 +64,15 @@ pub struct InstallLayout {
     pub var_layout: bool,
     /// macOS only: the `/var` layout kept for an existing install.
     pub kept_var_install: bool,
+    /// The home of the account whose own install this is; `None` for the
+    /// host's install, which root makes.
+    pub user_home: Option<PathBuf>,
 }
+
+/// The root of an account's own install, in its home.
+pub const USER_ROOT_DIR: &str = ".local/share/quilibrium";
+/// The links of an account's own install, in its home.
+pub const USER_LINK_DIR: &str = ".local/bin";
 
 impl InstallLayout {
     /// The layout on `os` (`darwin` or `linux`, as [`os_type`] names
@@ -69,6 +82,7 @@ impl InstallLayout {
             root: PathBuf::from(VAR_ROOT_PATH),
             var_layout: true,
             kept_var_install,
+            user_home: None,
         };
         if os != "darwin" {
             return var(false);
@@ -80,7 +94,65 @@ impl InstallLayout {
             root: PathBuf::from(OPT_ROOT_PATH),
             var_layout: false,
             kept_var_install: false,
+            user_home: None,
         }
+    }
+
+    /// The own install of the account whose home is `home`.
+    pub fn for_user(home: &Path) -> Self {
+        Self {
+            root: home.join(USER_ROOT_DIR),
+            var_layout: false,
+            kept_var_install: false,
+            user_home: Some(home.to_path_buf()),
+        }
+    }
+
+    /// The layout on `os` for an account whose home is `home`, `None` for
+    /// root. Root has the host's install. Another account has its own once
+    /// that exists, else the host's where there is one, as before accounts
+    /// could hold one, else its own.
+    pub fn for_account(os: &str, home: Option<&Path>, exists: &dyn Fn(&Path) -> bool) -> Self {
+        let host = Self::for_os(os, exists);
+        let Some(home) = home else { return host };
+        let own = Self::for_user(home);
+        if exists(&own.root) || !exists(&host.root) {
+            own
+        } else {
+            host
+        }
+    }
+
+    /// Where the `qclient` and `quilibrium-node` links go.
+    pub fn link_dir(&self) -> PathBuf {
+        match &self.user_home {
+            Some(home) => home.join(USER_LINK_DIR),
+            None => PathBuf::from(DEFAULT_SYMLINK_DIR),
+        }
+    }
+
+    /// What a command changing `path` starts with: nothing in the home of
+    /// an account's own install, else `sudo `.
+    pub fn sudo_for(&self, path: &Path) -> &'static str {
+        match &self.user_home {
+            Some(home) if path.starts_with(home) => "",
+            _ => "sudo ",
+        }
+    }
+
+    /// The line that puts [`InstallLayout::link_dir`] on `PATH`, `None`
+    /// when `path_var` has it or it is the host's.
+    pub fn path_note(&self, path_var: Option<&std::ffi::OsStr>) -> Option<String> {
+        self.user_home.as_ref()?;
+        let dir = self.link_dir();
+        if std::env::split_paths(path_var?).any(|p| p == dir) {
+            return None;
+        }
+        Some(format!(
+            "{} is not on PATH; add it: export PATH=\"$HOME/{USER_LINK_DIR}:$PATH\" (in \
+             ~/.profile, to keep it)",
+            dir.display()
+        ))
     }
 
     /// Where the node service's stdout and stderr go for the node config
@@ -147,17 +219,108 @@ impl InstallLayout {
     }
 }
 
-/// This host's [`InstallLayout`], resolved once per process. On macOS the
-/// first call prints its [`InstallLayout::notice`] to stderr.
+/// The layout [`install_layout`] resolved.
+static LAYOUT: std::sync::OnceLock<InstallLayout> = std::sync::OnceLock::new();
+
+/// This process's [`InstallLayout`], resolved once. On macOS the first call
+/// prints its [`InstallLayout::notice`] to stderr. The home is the user
+/// database's: `$HOME` can name another account's.
 pub fn install_layout() -> &'static InstallLayout {
-    static LAYOUT: std::sync::OnceLock<InstallLayout> = std::sync::OnceLock::new();
     LAYOUT.get_or_init(|| {
-        let layout = InstallLayout::for_os(os_type(), &|p| p.exists());
+        let layout = InstallLayout::for_account(os_type(), own_home().as_deref(), &|p| p.exists());
         if os_type() == "darwin" {
             eprintln!("{}", layout.notice());
         }
         layout
     })
+}
+
+/// The home of the account this process runs as; `None` for root and for
+/// one without a home of its own.
+fn own_home() -> Option<PathBuf> {
+    if is_root() {
+        return None;
+    }
+    home_of(euid()).filter(|home| is_own_home(home))
+}
+
+/// Whether `home`, as the user database gives it, is an account's own: a
+/// service account's can be empty or `/`.
+fn is_own_home(home: &Path) -> bool {
+    home.is_absolute() && home.parent().is_some()
+}
+
+/// Use this account's own install, though the host has one (`node install
+/// --user`). Called before anything asks for the layout.
+pub fn use_own_install() -> anyhow::Result<()> {
+    let home = own_home().ok_or_else(|| {
+        anyhow::anyhow!(
+            "--user makes an install of your own account: run it as that account, not as root, \
+             and give the account a home directory if it has none"
+        )
+    })?;
+    let own = InstallLayout::for_user(&home);
+    if LAYOUT.get_or_init(|| own.clone()) != &own {
+        anyhow::bail!("--user came after the host's install was chosen");
+    }
+    Ok(())
+}
+
+/// Why root may not run a node command here: it runs under sudo for an
+/// account that holds its own install, and the host has none. Root would
+/// make a second one, and a second service on the same config.
+pub fn refuse_sudo_on_own_install() -> anyhow::Result<()> {
+    let sudo_home = std::env::var("SUDO_UID")
+        .ok()
+        .and_then(|uid| uid.parse().ok())
+        .filter(|uid| is_root() && *uid != 0)
+        .and_then(home_of);
+    match sudo_refusal(sudo_home.as_deref(), os_type(), &|p| p.exists()) {
+        Some(refusal) => anyhow::bail!(refusal),
+        None => Ok(()),
+    }
+}
+
+/// [`refuse_sudo_on_own_install`] for the home `sudo_home` of the account
+/// that ran sudo.
+fn sudo_refusal(
+    sudo_home: Option<&Path>,
+    os: &str,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Option<String> {
+    let own = InstallLayout::for_user(sudo_home?).root;
+    let host = InstallLayout::for_os(os, exists).root;
+    (exists(&own) && !exists(&host)).then(|| {
+        format!(
+            "the install is your own account's, in {}: run the command again without sudo. \
+             For an install run by root instead, first remove yours: 'qclient node uninstall', \
+             then delete that directory",
+            own.display()
+        )
+    })
+}
+
+/// Print [`InstallLayout::path_note`], after a command that set a link.
+pub fn print_path_note() {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(note) = install_layout().path_note(Some(&path)) {
+        println!("{note}");
+    }
+}
+
+/// [`InstallLayout::sudo_for`] of this process's install.
+pub fn sudo_for(path: &Path) -> &'static str {
+    install_layout().sudo_for(path)
+}
+
+/// What an error on `path` ends with: ` (root required)`, or nothing where
+/// [`sudo_for`] needs none.
+pub fn root_hint(path: &Path) -> &'static str {
+    if sudo_for(path).is_empty() {
+        ""
+    } else {
+        " (root required)"
+    }
 }
 
 /// [`InstallLayout::binary_path`] of this host.
@@ -193,14 +356,14 @@ pub fn release_source_path() -> PathBuf {
     install_layout().release_source_path()
 }
 
-/// `client/utils/client.go` — `/usr/local/bin/qclient`.
+/// `qclient` in [`InstallLayout::link_dir`].
 pub fn default_qclient_symlink_path() -> PathBuf {
-    Path::new(DEFAULT_SYMLINK_DIR).join(RELEASE_TYPE_QCLIENT)
+    install_layout().link_dir().join(RELEASE_TYPE_QCLIENT)
 }
 
-/// `client/utils/node.go:23` — `/usr/local/bin/quilibrium-node`.
+/// `quilibrium-node` in [`InstallLayout::link_dir`].
 pub fn default_node_symlink_path() -> PathBuf {
-    Path::new(DEFAULT_SYMLINK_DIR).join(NODE_SERVICE_NAME)
+    install_layout().link_dir().join(NODE_SERVICE_NAME)
 }
 
 /// [`InstallLayout::node_env_path`] of this host
@@ -244,8 +407,7 @@ pub fn system_info() -> anyhow::Result<(&'static str, &'static str)> {
 /// the home is the effective user's in the user database.
 #[cfg(unix)]
 pub fn current_user_home() -> anyhow::Result<PathBuf> {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
+    let euid = euid();
     let sudo_user = std::env::var("SUDO_USER").ok();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     home_for(
@@ -294,8 +456,7 @@ fn home_for(
 /// user the user database knows, else the effective user.
 #[cfg(unix)]
 pub fn current_user_name() -> anyhow::Result<String> {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
+    let euid = euid();
     let sudo_user = std::env::var("SUDO_USER").ok();
     user_name_for(euid, sudo_user.as_deref(), &user_by_name, &user_by_uid)
         .ok_or_else(|| anyhow::anyhow!("no user database entry for user id {euid}"))
@@ -369,10 +530,15 @@ fn user_by_uid(uid: libc::uid_t) -> Option<UserEntry> {
 }
 
 /// The home directory of user id `uid` in the user database; `None` when it
-/// has no entry.
-#[cfg(unix)]
+/// has no entry, as off unix.
 pub(crate) fn home_of(uid: u32) -> Option<PathBuf> {
-    user_by_uid(uid).map(|entry| entry.home)
+    #[cfg(unix)]
+    return user_by_uid(uid).map(|entry| entry.home);
+    #[cfg(not(unix))]
+    {
+        let _ = uid;
+        None
+    }
 }
 
 /// The largest buffer [`user_entry`] offers a lookup, 1 MiB.
@@ -420,33 +586,39 @@ fn user_entry(
     }
 }
 
-/// Whether this process runs as root (effective user id 0).
+/// This process's effective user id.
 #[cfg(unix)]
-pub fn is_root() -> bool {
+pub fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
-    unsafe { libc::geteuid() == 0 }
+    unsafe { libc::geteuid() }
 }
 
-/// Whether this process runs as root: never off unix.
+/// Off unix, where nothing has an owner: an id that is not root's.
 #[cfg(not(unix))]
-pub fn is_root() -> bool {
-    false
+pub fn euid() -> u32 {
+    u32::MAX
 }
 
-/// Create the link directory `dir` (such as [`DEFAULT_SYMLINK_DIR`], which
-/// a fresh macOS host may lack) and any missing parents: each new one mode
-/// 0755 and, run as root, owned by root and group 0 (`wheel` on macOS), or
-/// the parent's group where the system passes that on. An existing
-/// directory is left as it is.
+/// Whether this process runs as root (effective user id 0): never off unix.
+pub fn is_root() -> bool {
+    euid() == 0
+}
+
+/// Create a directory of the install, `dir` (one of the tree, or that of
+/// the links, which a fresh macOS host may lack), and any missing parents:
+/// each new one mode 0755 whatever the umask, as a stored release source is
+/// refused below one others can write, and, run as root, owned by root and
+/// group 0 (`wheel` on macOS), or the parent's group where the system
+/// passes that on. An existing directory is left as it is.
 #[cfg(unix)]
-pub fn ensure_symlink_dir(dir: &Path) -> anyhow::Result<()> {
+pub fn ensure_install_dir(dir: &Path) -> anyhow::Result<()> {
     create_dirs(dir, is_root().then_some((0, 0)))
 }
 
-/// Off unix there are no release links to place.
+/// Off unix: create `dir` and its parents.
 #[cfg(not(unix))]
-pub fn ensure_symlink_dir(_dir: &Path) -> anyhow::Result<()> {
-    Ok(())
+pub fn ensure_install_dir(dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))
 }
 
 /// Create `dir` and any missing parents, each mode 0755 and, run as root,
@@ -497,7 +669,7 @@ fn make_dir_as(path: &Path, parent: &File, owner: Option<(u32, u32)>) -> std::io
     Ok(quil_config::make_dir_as(parent, name, 0o755, owner)?)
 }
 
-/// [`ensure_symlink_dir`], creating each directory as `owner`, `(uid, gid)`.
+/// [`ensure_install_dir`], creating each directory as `owner`, `(uid, gid)`.
 #[cfg(unix)]
 fn create_dirs(dir: &Path, owner: Option<(u32, u32)>) -> anyhow::Result<()> {
     create_dirs_noting(dir, owner, &|_| {})
@@ -550,8 +722,13 @@ fn create_dirs_with(
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let mut parent = File::open(parent_path)
-        .map_err(|e| anyhow::anyhow!("open {}: {e} (root required)", parent_path.display()))?;
+    let mut parent = File::open(parent_path).map_err(|e| {
+        anyhow::anyhow!(
+            "open {}: {e}{}",
+            parent_path.display(),
+            root_hint(parent_path)
+        )
+    })?;
     // One owner for all: a directory swapped in on the way has no say.
     let owner = owner_in(parent_path, &parent)
         .map_err(|e| anyhow::anyhow!("stat {}: {e}", parent_path.display()))?;
@@ -570,8 +747,7 @@ fn create_dirs_with(
                 let meta = new
                     .metadata()
                     .map_err(|e| anyhow::anyhow!("stat {}: {e}", path.display()))?;
-                // SAFETY: geteuid has no preconditions and cannot fail.
-                let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
+                let uid = owner.map_or_else(euid, |(uid, _)| uid);
                 if meta.uid() != uid || meta.mode() & 0o777 != 0o755 {
                     anyhow::bail!(
                         "{} is not as qclient created it: owner uid {}, mode {:o}, not uid \
@@ -590,7 +766,7 @@ fn create_dirs_with(
                 Some((uid, gid)) => {
                     anyhow::bail!("create {} as uid {uid}, gid {gid}: {e}", path.display())
                 }
-                None => anyhow::bail!("create {}: {e} (root required)", path.display()),
+                None => anyhow::bail!("create {}: {e}{}", path.display(), root_hint(path)),
             },
         };
         parent = new;
@@ -731,15 +907,112 @@ mod tests {
     }
 
     #[test]
-    fn symlinks_stay_in_usr_local_bin() {
-        assert_eq!(
-            default_qclient_symlink_path(),
-            PathBuf::from("/usr/local/bin/qclient")
-        );
-        assert_eq!(
-            default_node_symlink_path(),
-            PathBuf::from("/usr/local/bin/quilibrium-node")
-        );
+    fn the_hosts_links_stay_in_usr_local_bin() {
+        for os in ["linux", "darwin"] {
+            assert_eq!(
+                layout(os, false, false).link_dir(),
+                Path::new("/usr/local/bin")
+            );
+        }
+    }
+
+    /// The layout an account with the home `/home/op` gets where only
+    /// `there` exist.
+    fn account(home: Option<&str>, there: &[&str]) -> InstallLayout {
+        InstallLayout::for_account("linux", home.map(Path::new), &|p| {
+            there.iter().any(|t| Path::new(t) == p)
+        })
+    }
+
+    /// Root has the host's install whatever exists. Another account keeps
+    /// using a host install, gets one of its own where there is none, and
+    /// uses its own once it exists.
+    #[test]
+    fn an_account_gets_its_own_install_only_without_a_hosts() {
+        const VAR: &str = "/var/quilibrium";
+        const OWN: &str = "/home/op/.local/share/quilibrium";
+        let own = InstallLayout::for_user(Path::new("/home/op"));
+        assert_eq!(own.root, Path::new(OWN));
+        assert_eq!(own.link_dir(), Path::new("/home/op/.local/bin"));
+        for (there, root) in [
+            (&[][..], OWN),
+            (&[VAR][..], VAR),
+            (&[OWN][..], OWN),
+            (&[VAR, OWN][..], OWN),
+        ] {
+            let got = account(Some("/home/op"), there);
+            assert_eq!(got.root, Path::new(root), "own_tree_choice: {there:?}");
+            assert_eq!(got.user_home.is_some(), root == OWN, "{there:?}");
+            assert_eq!(account(None, there).root, Path::new(VAR), "{there:?}");
+        }
+        for (home, own) in [("/home/op", true), ("/", false), ("", false)] {
+            assert_eq!(is_own_home(Path::new(home)), own, "home {home:?}");
+        }
+    }
+
+    /// `sudo qclient node ...` is refused, naming the command without sudo,
+    /// only where the account that ran sudo holds the one install.
+    #[test]
+    fn sudo_is_refused_where_only_the_users_own_install_exists() {
+        let home = Path::new("/home/op");
+        let own = InstallLayout::for_user(home).root;
+        let refuse = |there: &[&Path], home: Option<&Path>| {
+            sudo_refusal(home, "linux", &|p| there.contains(&p))
+        };
+        let text = refuse(&[&own], Some(home)).expect("sudo_made_a_second_install");
+        assert!(text.contains("without sudo"), "{text}");
+        let var = Path::new(VAR_ROOT_PATH);
+        assert_eq!(refuse(&[&own, var], Some(home)), None);
+        assert_eq!(refuse(&[], Some(home)), None);
+        assert_eq!(refuse(&[&own], None), None);
+    }
+
+    /// The own install's commands take no sudo, another path's do; and the
+    /// line for `PATH` is given until its link directory is there.
+    #[test]
+    fn an_own_install_names_no_sudo_and_its_path_line() {
+        let own = InstallLayout::for_user(Path::new("/home/op"));
+        assert_eq!(own.sudo_for(&own.update_lock_path()), "", "own_names_sudo");
+        assert_eq!(own.sudo_for(Path::new("/var/quilibrium")), "sudo ");
+        let host = layout("linux", false, true);
+        assert_eq!(host.sudo_for(&own.root), "sudo ");
+        let path = std::ffi::OsStr::new;
+        assert!(own
+            .path_note(Some(path("/usr/bin")))
+            .is_some_and(|n| n.contains("export PATH=")));
+        let with = path("/usr/bin:/home/op/.local/bin");
+        assert_eq!(own.path_note(Some(with)), None);
+        assert_eq!(host.path_note(Some(path("/usr/bin"))), None);
+    }
+
+    /// Under umask 002, many hosts' default, the parents made for an
+    /// account's install are closed to its group all the same: the start
+    /// check refuses a stored source below one the group can write.
+    #[cfg(unix)]
+    #[test]
+    fn an_installs_parents_are_closed_under_umask_002() {
+        use std::os::unix::fs::PermissionsExt;
+        const HOME: &str = "QUIL_TEST_UMASK_HOME";
+        if let Some(home) = std::env::var_os(HOME) {
+            ensure_install_dir(&InstallLayout::for_user(Path::new(&home)).root).unwrap();
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        // A umask is the whole process's: set it in one of its own.
+        let done = std::process::Command::new("sh")
+            .args(["-c", "umask 002 && exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("system::tests::an_installs_parents_are_closed_under_umask_002")
+            .env(HOME, tmp.path())
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+        let root = InstallLayout::for_user(tmp.path()).root;
+        for dir in root.ancestors().take_while(|d| *d != tmp.path()) {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o755, "umask_opened_parent: {}", dir.display());
+        }
     }
 
     /// A missing link directory and its missing parents are created 0755;
@@ -928,6 +1201,7 @@ mod tests {
             root: PathBuf::from("/opt/quilibrium"),
             var_layout: false,
             kept_var_install: false,
+            user_home: None,
         };
         assert_eq!(
             opt.notice(),
@@ -938,6 +1212,7 @@ mod tests {
             root: PathBuf::from("/var/quilibrium"),
             var_layout: true,
             kept_var_install: true,
+            user_home: None,
         };
         assert_eq!(
             kept.notice(),

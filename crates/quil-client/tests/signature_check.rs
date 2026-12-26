@@ -242,6 +242,43 @@ fn a_release_in_a_group_writable_directory_names_the_fix() {
     assert!(out.status.success(), "closed_dir_refused: {}", stderr(&out));
 }
 
+/// Run as root, a release of another account's install with that account's
+/// source is refused and told to run without sudo: the account, not root,
+/// chooses its signers. Only root can give the files away, so run as
+/// another account this shows only that the account's own qclient starts.
+#[cfg(unix)]
+#[test]
+fn root_refuses_an_accounts_own_release() {
+    fn give(path: &Path, uid: u32) {
+        std::os::unix::fs::chown(path, Some(uid), Some(uid)).unwrap();
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                give(&entry.unwrap().path(), uid);
+            }
+        }
+    }
+    let (_scratch, root) = install_root();
+    let exe = installed_qclient(&root, &release_file_name("qclient"));
+    let home = tempfile::TempDir::new().unwrap();
+    let run = || qclient_at(&exe, home.path(), None, &["config", "print"]);
+    let out = run();
+    assert!(out.status.success(), "own_refused: {}", stderr(&out));
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        println!("REACH euid: not root, the refusal is not covered");
+        return;
+    }
+    give(&root, 1000);
+    let out = run();
+    let err = stderr(&out);
+    println!("REACH euid: root, the install is uid 1000's");
+    assert_eq!(out.status.code(), Some(1), "root_ran_users_release: {err}");
+    assert!(
+        err.contains("run without sudo"),
+        "root_ran_users_release: {err}"
+    );
+}
+
 /// A signed release whose label names another release, here the node's,
 /// stays refused under any name, and the refusal says what the operator
 /// does about it instead of suggesting a build from source.

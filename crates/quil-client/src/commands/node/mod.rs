@@ -17,11 +17,13 @@ pub mod diagnostics_dial;
 pub mod diagnostics_grants;
 pub mod diagnostics_logs;
 pub mod doctor;
+mod hold;
 pub mod lifecycle;
 pub mod log;
 pub mod nodeconfig;
 pub mod prover;
 pub mod service;
+mod user_service;
 
 #[derive(Debug, Subcommand)]
 pub enum NodeCommand {
@@ -85,7 +87,14 @@ pub enum NodeCommand {
         /// Config name (defaults to the resolved default config).
         config: Option<String>,
     },
-    /// Manage the node system service (start/stop/status/install/…).
+    /// Manage the node service (start/stop/status/install/…): the host's,
+    /// through sudo, or that of your account's own install, without.
+    ///
+    /// Your own service runs under `systemctl --user`. To start at boot
+    /// and run while you are logged out it needs lingering, which install
+    /// turns on, or names the command root runs once where the host lets
+    /// only root do that. install also sets it to start at boot (on macOS,
+    /// when you log in); start starts it now.
     ///
     /// The service runs with the environment of quilibrium.env in the
     /// install root. systemd reads the file at each start; launchd (macOS)
@@ -109,9 +118,15 @@ pub enum NodeCommand {
         #[arg(long)]
         node: bool,
     },
-    /// Download, verify, and install the node binary (+ system service).
+    /// Download, verify, and install the node binary (+ service).
     ///
-    /// Installs to /var/quilibrium/bin/node/<version> on Linux and
+    /// Run by an account other than root, installs to
+    /// ~/.local/share/quilibrium/bin/node/<version> and links
+    /// ~/.local/bin/quilibrium-node to it, with no root; except that where
+    /// the host has an install and the account has none, the host's is
+    /// used, unless --user is given.
+    ///
+    /// Run by root, installs to /var/quilibrium/bin/node/<version> on Linux and
     /// /opt/quilibrium/bin/node/<version> on macOS (/var/quilibrium while
     /// an earlier install there exists and /opt/quilibrium does not), and
     /// links /usr/local/bin/quilibrium-node to it. On macOS the service
@@ -120,6 +135,9 @@ pub enum NodeCommand {
     /// /var/quilibrium root). Configs stay in ~/.quilibrium/configs.
     Install {
         version: Option<String>,
+        /// Make an install of your own account, though the host has one.
+        #[arg(long)]
+        user: bool,
         #[command(flatten)]
         overrides: crate::release::Overrides,
         #[command(flatten)]
@@ -160,7 +178,12 @@ pub enum NodeCommand {
         #[command(flatten)]
         source: ReleaseSourceArgs,
     },
-    /// Symlink /usr/local/bin/quilibrium-node to an installed version.
+    /// Point the quilibrium-node link at an installed version.
+    ///
+    /// Going back to an older version also holds the newer one: auto-update
+    /// links nothing until a release newer than it is out. Restart the
+    /// service to run the linked version. On Linux auto-update holds a
+    /// version that keeps crashing the same way.
     Link {
         version: Option<String>,
         /// Link the release even if this system seems to lack a shared
@@ -171,7 +194,9 @@ pub enum NodeCommand {
     },
     /// Stop the service and remove node binaries (configs preserved).
     Uninstall,
-    /// Manage a cron job to auto-update the node (enable|disable|status).
+    /// Manage the job that updates the node every 10 minutes
+    /// (enable|disable|status): in root's crontab for the host's install,
+    /// a timer of your own account for its own.
     ///
     /// `enable --release-source URL --release-key HEX` makes the job, and
     /// every later install naming no source, install from that source,
@@ -199,9 +224,15 @@ pub async fn run(global: GlobalArgs, cmd: &NodeCommand) -> anyhow::Result<()> {
         NodeCommand::Clean { all, logs, node } => clean(&global, *all, *logs, *node),
         NodeCommand::Install {
             version,
+            user,
             overrides,
             source,
-        } => lifecycle::install(version.as_deref(), *overrides, source).await,
+        } => {
+            if *user {
+                crate::system::use_own_install()?;
+            }
+            lifecycle::install(version.as_deref(), *overrides, source).await
+        }
         NodeCommand::Update {
             version,
             restart,
