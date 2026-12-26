@@ -169,6 +169,28 @@ impl Admission {
     ) -> Option<Reservation> {
         started(self, receiver, kept)
     }
+
+    /// Whether work due now waits for memory through `passes` more passes,
+    /// each asked for here; false once none waits.
+    pub(crate) fn waits_through_for_tests(&self, passes: u64) -> bool {
+        let from = self.state().passes;
+        let hang = Instant::now() + HANG;
+        loop {
+            let mut state = self.state();
+            let waits = |waiting: &Waiting| waiting.urgency == Urgency::Due;
+            if !state.waiting.iter().any(waits) {
+                return false;
+            }
+            if state.passes >= from + passes {
+                return true;
+            }
+            state.stale = true;
+            drop(state);
+            self.changed.notify_all();
+            assert!(Instant::now() < hang, "setup: no pass ran");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 /// [`Admission::reserve_verifier`] of a 3 GiB check on a thread of its own,

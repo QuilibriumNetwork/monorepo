@@ -43,6 +43,10 @@ pub struct Held {
     /// back past its bound waits for memory: frames' checks wait for it
     /// (`crate::storage_jobs::Admission`).
     pub due_overdue: bool,
+    /// Bytes of [`Self::bytes`] that settlements hold, which count together
+    /// against the headroom beside the jobs' share
+    /// (`crate::storage_jobs::Admission::reserve_settlement_until`).
+    pub settling: u64,
 }
 
 /// One process's record: what its storage jobs hold, and the bytes the
@@ -56,10 +60,11 @@ struct Record {
 }
 
 /// A record's length; one whose frame check waits for memory, or whose
-/// work due now held back by frames' checks waits past its bound, has one
-/// more byte of flags ([`FRAME_WAITING`], [`DUE_OVERDUE`]), which a process
-/// of a build before that byte cannot read, so it counts that record as
-/// holding nothing only meanwhile.
+/// work due now held back by frames' checks waits past its bound, or whose
+/// settlements hold memory, has one more byte of flags ([`FRAME_WAITING`],
+/// [`DUE_OVERDUE`], [`SETTLING`]), and with the last [`Held::settling`]
+/// after it. A process of a build before them cannot read those, so it
+/// counts that record as holding nothing only meanwhile.
 const RECORD_LEN: usize = 25;
 
 /// The flag byte's bit for [`Held::frame_waiting`].
@@ -67,6 +72,8 @@ const FRAME_WAITING: u8 = 1;
 
 /// The flag byte's bit for [`Held::due_overdue`].
 const DUE_OVERDUE: u8 = 2;
+/// The flag byte's bit for [`Held::settling`], in the 8 bytes after it.
+const SETTLING: u8 = 4;
 
 fn encode(record: Record) -> Vec<u8> {
     let mut out = vec![0u8; RECORD_LEN];
@@ -75,23 +82,35 @@ fn encode(record: Record) -> Vec<u8> {
     out[16] = u8::from(record.held.due_waiting);
     out[17..].copy_from_slice(&record.labels_pending.to_le_bytes());
     let flags = (u8::from(record.held.frame_waiting) * FRAME_WAITING)
-        | (u8::from(record.held.due_overdue) * DUE_OVERDUE);
+        | (u8::from(record.held.due_overdue) * DUE_OVERDUE)
+        | (u8::from(record.held.settling > 0) * SETTLING);
     if flags != 0 {
         out.push(flags);
+    }
+    if record.held.settling > 0 {
+        out.extend_from_slice(&record.held.settling.to_le_bytes());
     }
     out
 }
 
 fn decode(bytes: &[u8]) -> Option<Record> {
-    let flags = match bytes.len() {
-        RECORD_LEN => 0,
-        len if len == RECORD_LEN + 1
-            && bytes[RECORD_LEN] != 0
-            && bytes[RECORD_LEN] & !(FRAME_WAITING | DUE_OVERDUE) == 0 =>
-        {
-            bytes[RECORD_LEN]
+    const FLAGGED: usize = RECORD_LEN + 1;
+    const WITH_SETTLING: usize = FLAGGED + 8;
+    let flags = bytes.get(RECORD_LEN).copied().unwrap_or(0);
+    let known = match bytes.len() {
+        RECORD_LEN => true,
+        FLAGGED => flags != 0 && flags & !(FRAME_WAITING | DUE_OVERDUE) == 0,
+        WITH_SETTLING => {
+            flags & SETTLING != 0 && flags & !(FRAME_WAITING | DUE_OVERDUE | SETTLING) == 0
         }
-        _ => return None,
+        _ => false,
+    };
+    if !known {
+        return None;
+    }
+    let settling = match bytes.get(FLAGGED..) {
+        Some(settling) if !settling.is_empty() => u64::from_le_bytes(settling.try_into().ok()?),
+        _ => 0,
     };
     if bytes[16] > 1 {
         return None;
@@ -103,6 +122,7 @@ fn decode(bytes: &[u8]) -> Option<Record> {
             due_waiting: bytes[16] == 1,
             frame_waiting: flags & FRAME_WAITING != 0,
             due_overdue: flags & DUE_OVERDUE != 0,
+            settling,
         },
         labels_pending: u64::from_le_bytes(bytes[17..RECORD_LEN].try_into().ok()?),
     })
@@ -235,6 +255,7 @@ impl HostLedger {
                 sum.held.due_waiting |= held.due_waiting;
                 sum.held.frame_waiting |= held.frame_waiting;
                 sum.held.due_overdue |= held.due_overdue;
+                sum.held.settling = sum.held.settling.saturating_add(held.settling);
                 sum.labels_pending = sum.labels_pending.saturating_add(record.labels_pending);
             }
         }
@@ -364,6 +385,7 @@ mod tests {
             due_waiting: false,
             frame_waiting: false,
             due_overdue: false,
+            settling: 0,
         })
         .unwrap();
         b.publish(Held {
@@ -372,6 +394,7 @@ mod tests {
             due_waiting: true,
             frame_waiting: false,
             due_overdue: false,
+            settling: 0,
         })
         .unwrap();
         c.publish(Held {
@@ -380,6 +403,7 @@ mod tests {
             due_waiting: false,
             frame_waiting: true,
             due_overdue: false,
+            settling: 0,
         })
         .unwrap();
         assert_eq!(
@@ -390,6 +414,7 @@ mod tests {
                 due_waiting: true,
                 frame_waiting: true,
                 due_overdue: false,
+                settling: 0,
             }
         );
         drop(c);
@@ -401,6 +426,7 @@ mod tests {
                 due_waiting: true,
                 frame_waiting: false,
                 due_overdue: false,
+                settling: 0,
             }
         );
         assert!(!dir.join("c.res").exists() && !dir.join("c.lock").exists());
@@ -422,6 +448,7 @@ mod tests {
             due_waiting: true,
             frame_waiting: false,
             due_overdue: false,
+            settling: 0,
         };
         let record = Record {
             held,
@@ -473,6 +500,36 @@ mod tests {
         }
     }
 
+    /// A record says what settlements hold after the flags, only while they
+    /// hold any, beside either flag; one cut short or longer is not read.
+    #[test]
+    fn what_settlements_hold_follows_the_flags() {
+        let record = |settling, frame_waiting| Record {
+            held: Held {
+                bytes: 7,
+                ahead: 2,
+                due_waiting: true,
+                frame_waiting,
+                due_overdue: false,
+                settling,
+            },
+            labels_pending: 9,
+        };
+        let without = encode(record(0, false));
+        assert_eq!(without.len(), RECORD_LEN);
+        for frame_waiting in [false, true] {
+            let bytes = encode(record(5, frame_waiting));
+            assert_eq!(bytes[..RECORD_LEN], without[..], "the old layout changed");
+            assert_eq!(
+                decode(&bytes),
+                Some(record(5, frame_waiting)),
+                "SETTLING-UNREAD: what settlements hold is not read back"
+            );
+            assert_eq!(decode(&bytes[..bytes.len() - 1]), None, "cut short, read");
+            assert_eq!(decode(&[&bytes[..], &[0]].concat()), None, "longer, read");
+        }
+    }
+
     /// One process at a time holds the alone lock.
     #[test]
     fn one_process_at_a_time_runs_alone() {
@@ -519,6 +576,7 @@ mod tests {
                 due_waiting: false,
                 frame_waiting: false,
                 due_overdue: false,
+                settling: 0,
             })
             .unwrap();
         let _turn = ledger.grant_turn(Duration::from_secs(60)).unwrap().unwrap();

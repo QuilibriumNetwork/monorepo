@@ -135,6 +135,47 @@ fn directory_bytes(path: &Path) -> u64 {
         .sum()
 }
 
+/// What the proof of a seat's settlement of `epoch` will reserve
+/// ([`crate::storage_epoch_batch::proving_bytes`]), its `held` leaves opened
+/// at `frames` frames, known before anything is built.
+fn settlement_reservation(
+    member: [u8; 32],
+    filter: &[u8],
+    epoch: u64,
+    held: Vec<epoch_proof::HeldLeaf>,
+    frames: usize,
+) -> Result<u64> {
+    let frames: Vec<_> = (0..frames as u64)
+        .map(|j| epoch_proof::CommittedFrame {
+            frame_number: j + 10,
+            rho_n: [1; 32],
+            root: [0; 32],
+        })
+        .collect();
+    crate::storage_epoch_batch::proving_bytes([&crate::storage_epoch_batch::PreparedSeat {
+        member,
+        part: epoch_proof::SeatProof {
+            shard_filter: filter.to_vec(),
+            epoch,
+            settles: true,
+            frames: frames.clone(),
+            ..Default::default()
+        },
+        claim: epoch_proof::SeatClaim {
+            settle_epoch: epoch,
+            held,
+            frames,
+            ..Default::default()
+        },
+        witness: epoch_proof::SeatWitness {
+            certificates: Vec::new(),
+            seals: Vec::new(),
+            opened: Vec::new(),
+        },
+        solo: false,
+    }])
+}
+
 /// Fully measure one shard; never extrapolates a sampled sector into a GO.
 /// The caller authenticates `snapshot` against a finalized GLOBAL checkpoint.
 pub fn measure_snapshot(
@@ -192,33 +233,21 @@ fn measure_with_store(
         measured.replica_bytes = measured.replica_bytes.saturating_add(n.saturating_mul(32));
         plans.push((prefix.clone(), exact, n));
     }
-    let dummy = epoch_proof::EpochClaim {
-        member: options.member,
-        seats: vec![epoch_proof::SeatClaim {
-            settle_epoch: snapshot.epoch,
-            held: plans
-                .iter()
-                .map(|(prefix, _, n)| epoch_proof::HeldLeaf {
-                    leaf_id: quil_execution::global_intrinsic::leaf_id_bytes(&filter, prefix),
-                    n: *n,
-                    comm_r: [0; 32],
-                })
-                .collect(),
-            frames: (0..options.frames)
-                .map(|j| epoch_proof::CommittedFrame {
-                    frame_number: j as u64 + 10,
-                    rho_n: [1; 32],
-                    root: [0; 32],
-                })
-                .collect(),
-            ..Default::default()
-        }],
-    };
-    measured.estimated_settlement_peak_bytes = protocol::estimate_epoch_proving_memory_bytes(
-        &dummy.statement(),
-        &quil_crypto::sdr::SdrParams::default(),
-    )
-    .map_err(QuilError::InvalidArgument)?
+    let held = plans
+        .iter()
+        .map(|(prefix, _, n)| epoch_proof::HeldLeaf {
+            leaf_id: quil_execution::global_intrinsic::leaf_id_bytes(&filter, prefix),
+            n: *n,
+            comm_r: [0; 32],
+        })
+        .collect();
+    measured.estimated_settlement_peak_bytes = settlement_reservation(
+        options.member,
+        &filter,
+        snapshot.epoch,
+        held,
+        options.frames,
+    )?
     .saturating_add(measured.replica_bytes);
     fits(
         measured.estimated_settlement_peak_bytes,
@@ -792,6 +821,25 @@ fn measure_with_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The preflight asks for what the settlement's proof reserves: 7 leaves
+    /// at 720 frames were measured to take 4.26 GB, over the 3.00 GB the
+    /// estimate alone gives.
+    #[test]
+    fn the_preflight_asks_for_what_the_settlements_proof_reserves() {
+        let held = (0..7u8)
+            .map(|leaf| epoch_proof::HeldLeaf {
+                leaf_id: vec![7, leaf],
+                n: 1 << 24,
+                comm_r: [0; 32],
+            })
+            .collect();
+        let bytes = settlement_reservation([98; 32], &[97; 35], 1500, held, 720).unwrap();
+        assert!(
+            bytes >= 4_260_000_000,
+            "PREFLIGHT-UNDER: the preflight asks for {bytes} bytes, measured to take 4.26 GB"
+        );
+    }
 
     #[test]
     fn historical_rehearsal_enables_stable_keys_for_leaf_threads_and_restores_the_caller() {
