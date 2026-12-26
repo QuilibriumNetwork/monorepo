@@ -12,6 +12,10 @@ repository = "https://github.com/lolo32/ed448-rust"
 [features]
 docinclude = [] # Used only for activating `doc(include="...")` on stable.
 
+# The signer; the version the node already ships.
+[dependencies.ed448-goldilocks-plus]
+version = "0.16.0"
+
 [dependencies.lazy_static]
 version = "1.4.0"
 

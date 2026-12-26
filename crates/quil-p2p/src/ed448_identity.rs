@@ -243,6 +243,31 @@ mod tests {
         assert_eq!(pid1, pid2);
     }
 
+    /// Seeds with the peer IDs earlier releases give them, in this module and
+    /// in the libp2p key a node runs with.
+    #[test]
+    fn fixed_seeds_keep_their_peer_ids() {
+        let counting: [u8; 57] = core::array::from_fn(|i| i as u8);
+        for (seed, expected) in [
+            ([0x00; 57], "QmZsgkfK5vXELwodphQC8KikAUTKfiMppfQhDYSGVRkkem"),
+            ([0xff; 57], "QmZDf9ZFbW3j78GCoBgfYDVzAdbbv99aWSJcpsiRWk4RdP"),
+            (counting, "QmZBsS7SFVveMcXBW39Pd1uaxGzF5NuBQqh8gBTZPVvrUb"),
+        ] {
+            let peer_id = peer_id_from_ed448_pubkey(&derive_public_key(&seed));
+            assert_eq!(
+                bs58::encode(peer_id).into_string(),
+                expected,
+                "another peer ID"
+            );
+            let keypair = libp2p::identity::Keypair::ed448_from_bytes(&seed).unwrap();
+            assert_eq!(
+                keypair.public().to_peer_id().to_base58(),
+                expected,
+                "another libp2p peer ID"
+            );
+        }
+    }
+
     #[test]
     fn test_invalid_config_hex() {
         assert!(Ed448Identity::from_config_hex("deadbeef").is_err());

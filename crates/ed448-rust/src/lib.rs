@@ -227,6 +227,8 @@ mod error;
 mod point;
 mod private_key;
 mod public_key;
+#[cfg(test)]
+mod signer_tests;
 
 #[allow(
     missing_docs,

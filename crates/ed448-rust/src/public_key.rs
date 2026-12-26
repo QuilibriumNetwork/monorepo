@@ -151,23 +151,7 @@ impl PublicKey {
 impl From<&PrivateKey> for PublicKey {
     #[inline]
     fn from(private_key: &PrivateKey) -> Self {
-        let (s, _) = &private_key.expand();
-        // 3.  Interpret the buffer as the little-endian integer, forming a
-        //     secret scalar s.
-        Self::from(BigInt::from_bytes_le(Sign::Plus, s))
-    }
-}
-
-/// Do not use, it's for internal use only to generate the PublicKey
-#[doc(hidden)]
-impl From<BigInt> for PublicKey {
-    #[inline]
-    fn from(s: BigInt) -> Self {
-        //     Perform a known-base-point scalar multiplication [s]B.
-        let A = Point::default() * s;
-
-        // 4.  The public key A is the encoding of the point [s]B.
-        Self(A)
+        Self::from(private_key.public_bytes())
     }
 }
 

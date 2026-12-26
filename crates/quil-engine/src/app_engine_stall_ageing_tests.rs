@@ -728,9 +728,11 @@ async fn a_lone_copy_of_one_operation_does_not_evict_its_bundle() {
 }
 
 /// A signature of `message` by the Ed448 key of `private` made with the
-/// signer's own choice of `nonce`, where RFC 8032 derives it from the
-/// message: as valid as the derived one, and another for every nonce.
-fn signed_with_nonce(private: [u8; 57], message: &[u8], nonce: u32) -> [u8; 114] {
+/// signer's own choice of nonce, where RFC 8032 derives it from the
+/// message: as valid as the derived one, and another for every `nonce`.
+/// The nonce is the scalar of a key of its own, so that key's public half
+/// is the commitment.
+fn signed_with_nonce(private: [u8; 57], message: &[u8], nonce: u8) -> [u8; 114] {
     use num_bigint::{BigInt, Sign};
     use sha3::digest::{ExtendableOutput, Update, XofReader};
     let shake = |parts: &[&[u8]]| {
@@ -747,18 +749,18 @@ fn signed_with_nonce(private: [u8; 57], message: &[u8], nonce: u32) -> [u8; 114]
         - "13818066809895115352007386748515426880336692474882178609894547503885"
             .parse::<BigInt>()
             .unwrap();
-    let expanded = shake(&[&private]);
-    let mut secret = [0; 57];
-    secret.copy_from_slice(&expanded[..57]);
-    secret[0] &= 0xfc;
-    secret[55] |= 0x80;
-    secret[56] = 0;
+    let scalar = |key: &[u8; 57]| {
+        let mut scalar = shake(&[key]);
+        scalar[0] &= 0xfc;
+        scalar[55] |= 0x80;
+        BigInt::from_bytes_le(Sign::Plus, &scalar[..56])
+    };
+    let nonce_key = [nonce; 57];
     let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
-    let commitment = ed448_rust::PublicKey::from(BigInt::from(nonce)).as_byte();
+    let commitment = quil_crypto::Ed448Signer::derive_public(&nonce_key).unwrap();
     let challenge = shake(&[b"SigEd448\0\0", &commitment, &public, message]);
     let challenge = BigInt::from_bytes_le(Sign::Plus, &challenge);
-    let secret = BigInt::from_bytes_le(Sign::Plus, &secret);
-    let response: BigInt = (challenge * secret + nonce) % order;
+    let response: BigInt = (challenge * scalar(&private) + scalar(&nonce_key)) % order;
     let response = response.to_bytes_le().1;
     let mut signature = [0; 114];
     signature[..57].copy_from_slice(&commitment);
