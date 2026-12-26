@@ -1,0 +1,102 @@
+//! What the size reads of committed trees found missing: a part the store
+//! lost counts as nothing or at an older size, and only this log tells such a
+//! size from a whole store's.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use quil_forest::{MissingPart, TreeGap};
+
+/// Places counted apart; the others share one count, so the log stays small
+/// however much of a store is lost.
+const MAX_PLACES: usize = 256;
+
+/// Why a size read could not count a part.
+pub(super) enum Reason<'a> {
+    Absent(&'a TreeGap),
+    Unreadable(&'a dyn std::fmt::Display),
+}
+
+/// The missing parts met so far, by shard, phase and path, and how often. A
+/// state and its execution branches share one.
+#[derive(Default)]
+pub(super) struct TreeGapLog(Mutex<HashMap<Place, u64>>);
+
+/// Shard, phase and path; the place all others share has no shard.
+type Place = (Vec<u8>, usize, String);
+
+impl TreeGapLog {
+    /// Count one read of `phase` under `shard` that missed a part, and warn
+    /// at its 1st, 2nd, 4th, 8th ... time. `frame` is the last global frame
+    /// whose sizes are recorded, unknown while that record is being written.
+    pub(super) fn note(&self, frame: Option<u64>, shard: Vec<u8>, phase: usize, reason: Reason) {
+        let (path, version, reason) = match reason {
+            Reason::Absent(gap) => (
+                gap.path.as_str(),
+                Some(gap.version),
+                match gap.missing {
+                    MissingPart::Root => "root absent".to_string(),
+                    MissingPart::Node => "node absent".to_string(),
+                    MissingPart::Value => "value absent or older".to_string(),
+                },
+            ),
+            Reason::Unreadable(error) => ("", None, format!("unreadable: {error}")),
+        };
+        let (repeats, shared) = self.count((shard.clone(), phase, path.to_string()));
+        if !repeats.is_power_of_two() {
+            return;
+        }
+        tracing::warn!(
+            frame,
+            shard = %hex::encode(shard),
+            phase,
+            path,
+            version,
+            reason,
+            repeats,
+            shared,
+            "a committed size read met a part of the tree this store lost and counted it as \
+             nothing or at an older size, so the size may differ from other nodes'; check the disk, then sync the \
+             shard again (repeats count this place, or with shared every place past the first \
+             ones)"
+        );
+    }
+
+    /// How often `place` was met, this time included, and whether it shares
+    /// its count.
+    fn count(&self, place: Place) -> (u64, bool) {
+        let mut met = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = met.len() >= MAX_PLACES && !met.contains_key(&place);
+        let place = if shared { Place::default() } else { place };
+        let count = met.entry(place).or_insert(0);
+        *count = count.saturating_add(1);
+        (*count, shared)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_past_the_first_ones_share_one_count() {
+        let log = TreeGapLog::default();
+        let place = |i: usize| (vec![1; 32], 0, format!("{i:x}"));
+        for i in 0..MAX_PLACES {
+            assert_eq!(log.count(place(i)), (1, false));
+        }
+        assert_eq!(
+            log.count(place(0)),
+            (2, false),
+            "a known place keeps its own"
+        );
+        for i in 0..MAX_PLACES {
+            assert_eq!(
+                log.count(place(MAX_PLACES + i)),
+                (i as u64 + 1, true),
+                "GAP-LOG-GROWS: a new place past the limit got a count of its own"
+            );
+        }
+        assert_eq!(log.0.lock().unwrap().len(), MAX_PLACES + 1);
+    }
+}

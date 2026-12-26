@@ -815,6 +815,64 @@ mod tests {
         set_stable_replica_key_epoch_for_thread(prior);
     }
 
+    /// A seat of the most leaves a merge may leave a shard seals and settles
+    /// each round through the code a member runs, with small sectors.
+    #[test]
+    fn a_seat_at_the_merge_bound_seals_and_settles() {
+        const LEAVES: usize = crate::coverage::MERGE_MAX_LEAVES;
+        quil_crypto::init();
+        quil_types::consensus::set_stable_replica_key_epoch_for_thread(Some(u64::MAX));
+        crate::storage_jobs::set_available_for_test(Some(64 << 30));
+        super::super::super::leaves::set_leaf_caps_for_thread(Some(
+            super::super::super::leaves::LeafCaps::bytes(150),
+        ));
+        let graph = super::super::super::tests::test_crdt();
+        let app = [88; 32];
+        for lead in 0..LEAVES as u8 {
+            let mut data_address = [1; 32];
+            data_address[0] = lead << 4;
+            graph
+                .add_vertex(
+                    &quil_hypergraph::Location {
+                        app_address: app,
+                        data_address,
+                    },
+                    &[lead + 1; 100],
+                )
+                .unwrap();
+        }
+        graph.commit(1).unwrap();
+        let snapshot = current_source(&graph, &app, 1424).snapshot;
+        let dir = tempfile::tempdir().unwrap();
+        let options = BenchmarkOptions {
+            profile: Default::default(),
+            initial_setup_complete: Arc::new(AtomicBool::new(false)),
+            regeneration_probe: Arc::new(AtomicBool::new(false)),
+            directory: dir.path().to_owned(),
+            member: [99; 32],
+            beacon: vec![31; 32],
+            rounds: 2,
+            frames: 2,
+            memory_budget_bytes: 64 << 30,
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let store = LabelStore::with_space(
+            dir.path().join("labels"),
+            crate::storage_labels::ample_space(),
+        );
+        let measured =
+            measure_with_store(graph, snapshot, app.to_vec(), &options, &store, None).unwrap();
+        super::super::super::leaves::set_leaf_caps_for_thread(None);
+        assert_eq!(measured.sectors, LEAVES);
+        assert_eq!(measured.rounds.len(), 2);
+        for round in measured.rounds {
+            assert!(round.seal_message_bytes > 0);
+            assert!(round.settlement_message_bytes > 0);
+        }
+        crate::storage_jobs::set_available_for_test(None);
+        quil_types::consensus::set_stable_replica_key_epoch_for_thread(None);
+    }
+
     #[test]
     fn authentic_snapshot_runs_cold_and_two_full_encode_settlement_rounds() {
         for profile in [

@@ -887,7 +887,9 @@ impl LeafNode {
     }
 
     /// Gets the associated value hash.
-    pub(crate) fn value_hash(&self) -> ValueHash {
+    // Quilibrium: exposed so the forest can tell a leaf's own stored value from
+    // an older one. Upstream keeps this pub(crate); visibility only.
+    pub fn value_hash(&self) -> ValueHash {
         self.value_hash
     }
 

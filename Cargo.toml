@@ -172,7 +172,8 @@ commonware-consensus = { path = "crates/commonware-consensus" }
 # jmt: vendored 0.11.0 with a visibility-only patch (gen_child_node_key +
 # NibblePath::new made pub) so the forest's efficient Merkle-diff sync
 # (quil-forest/src/sync.rs) can walk two trees top-down and transfer only
-# differing subtrees. No behavior change; see crates/jmt patch comments.
+# differing subtrees, and LeafNode::value_hash so size sums can check a stored
+# value. No behavior change; see crates/jmt patch comments.
 jmt = { path = "crates/jmt" }
 # Fork libp2p-identity to add Ed448 (KeyType=4) support for Quilibrium peer IDs
 libp2p-identity = { path = "crates/libp2p-identity" }

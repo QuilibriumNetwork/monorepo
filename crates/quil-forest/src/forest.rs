@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::commit_timing::{TimedReader, TreeCommitTiming};
 use crate::overlay::KvStore;
-use crate::store::SizeIndex;
+use crate::store::{stored_leaf_size, SizeIndex};
 use crate::{commit_pruning, ForestStore, MemTreeStore, RocksTreeStore, TreeId};
 
 /// A per-tree store the forest opens on demand, over either RocksDB or an
@@ -409,32 +409,84 @@ pub fn subtree_leaf_count<R: TreeReader>(
 /// once memoized it is O(1). Because the memo key is the version-stamped
 /// [`NodeKey`] and JMT is copy-on-write, only freshly-rewritten nodes miss
 /// after warm-up, so a post-insert read costs O(depth) — the rewritten path
-/// plus already-cached siblings.
+/// plus already-cached siblings. A node or value the store does not hold
+/// counts as nothing, a leaf's lost value as its key's older one if there is
+/// one, and no sum over it is memoized.
 pub fn node_size_sum<S: TreeReader + SizeIndex>(store: &S, node_key: &NodeKey) -> Result<u128> {
-    if let Some(s) = store.get_size_sum(node_key)? {
-        return Ok(s);
+    Ok(node_size_sum_held(store, node_key)?.0)
+}
+
+/// What a tree names and the store does not hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingPart {
+    /// The root of the version read.
+    Root,
+    /// A node its parent names.
+    Node,
+    /// The value of a leaf the tree holds. An older one may remain.
+    Value,
+}
+
+/// The first part a size read missed: the read counted it as nothing, or a
+/// value at its older size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeGap {
+    pub missing: MissingPart,
+    /// The version its node key names.
+    pub version: u64,
+    /// The way to it from the root, one hex digit a nibble.
+    pub path: String,
+}
+
+impl TreeGap {
+    fn at(missing: MissingPart, key: &NodeKey) -> Self {
+        Self {
+            missing,
+            version: key.version(),
+            path: key
+                .nibble_path()
+                .nibbles()
+                .map(|nibble| format!("{nibble:x}"))
+                .collect(),
+        }
     }
-    let node = match store.get_node_option(node_key)? {
-        Some(n) => n,
-        None => return Ok(0),
+}
+
+/// [`node_size_sum`], and the first node or value under `node_key` the store
+/// does not hold. A sum memoized earlier is trusted; only a complete one is
+/// memoized.
+pub(crate) fn node_size_sum_held<S: TreeReader + SizeIndex>(
+    store: &S,
+    node_key: &NodeKey,
+) -> Result<(u128, Option<TreeGap>)> {
+    if let Some(s) = store.get_size_sum(node_key)? {
+        return Ok((s, None));
+    }
+    let Some(node) = store.get_node_option(node_key)? else {
+        return Ok((0, Some(TreeGap::at(MissingPart::Node, node_key))));
     };
-    let s = match node {
-        Node::Null => 0u128,
-        Node::Leaf(leaf) => store
-            .get_value_option(node_key.version(), leaf.key_hash())?
-            .map(|v| crate::vertex_leaf_size(&v))
-            .unwrap_or(0),
+    let (s, gap) = match node {
+        Node::Null => (0, None),
+        Node::Leaf(leaf) => {
+            let (size, own) = stored_leaf_size(store, node_key.version(), &leaf)?;
+            let gap = (!own).then(|| TreeGap::at(MissingPart::Value, node_key));
+            (size, gap)
+        }
         Node::Internal(int) => {
-            let mut acc = 0u128;
+            let (mut acc, mut first) = (0u128, None);
             for (nibble, child) in int.children_sorted() {
                 let ck = node_key.gen_child_node_key(child.version, nibble);
-                acc = acc.saturating_add(node_size_sum(store, &ck)?);
+                let (s, gap) = node_size_sum_held(store, &ck)?;
+                acc = acc.saturating_add(s);
+                first = first.or(gap);
             }
-            acc
+            (acc, first)
         }
     };
-    store.put_size_sum(node_key, s)?;
-    Ok(s)
+    if gap.is_none() {
+        store.put_size_sum(node_key, s)?;
+    }
+    Ok((s, gap))
 }
 
 /// Summed leaf `size` under the subtree at `bit_path` in `version` — the
@@ -448,13 +500,23 @@ pub fn subtree_size<S: TreeReader + SizeIndex>(
     version: u64,
     bit_path: &[bool],
 ) -> Result<u128> {
+    Ok(subtree_size_with_gap(store, version, bit_path)?.0)
+}
+
+/// [`subtree_size`], and the first part of the subtree the store does not
+/// hold, which that size counts as nothing or at an older size.
+fn subtree_size_with_gap<S: TreeReader + SizeIndex>(
+    store: &S,
+    version: u64,
+    bit_path: &[bool],
+) -> Result<(u128, Option<TreeGap>)> {
     let mut cur_key = NodeKey::new(version, NibblePath::new(vec![]));
     let mut cur_node = match store.get_node_option(&cur_key)? {
         Some(n) => n,
-        None => return Ok(0),
+        None => return Ok((0, Some(TreeGap::at(MissingPart::Root, &cur_key)))),
     };
     if bit_path.is_empty() {
-        return node_size_sum(store, &cur_key);
+        return node_size_sum_held(store, &cur_key);
     }
     let full = bit_path.len() / 4;
     let rem = bit_path.len() % 4;
@@ -462,13 +524,13 @@ pub fn subtree_size<S: TreeReader + SizeIndex>(
         let nib_val = bits_to_nibble(&bit_path[i * 4..i * 4 + 4]);
         let int = match cur_node {
             Node::Leaf(leaf) => {
-                return Ok(if leaf_count_if_under(&leaf, bit_path) == 1 {
-                    node_size_sum(store, &cur_key)?
+                return if leaf_count_if_under(&leaf, bit_path) == 1 {
+                    node_size_sum_held(store, &cur_key)
                 } else {
-                    0
-                });
+                    Ok((0, None))
+                };
             }
-            Node::Null => return Ok(0),
+            Node::Null => return Ok((0, None)),
             Node::Internal(int) => int,
         };
         let child = int
@@ -477,42 +539,179 @@ pub fn subtree_size<S: TreeReader + SizeIndex>(
             .map(|(nibble, c)| (nibble, c.version));
         let (nibble, cver) = match child {
             Some(x) => x,
-            None => return Ok(0),
+            None => return Ok((0, None)),
         };
         cur_key = cur_key.gen_child_node_key(cver, nibble);
         cur_node = match store.get_node_option(&cur_key)? {
             Some(n) => n,
-            None => return Ok(0),
+            None => return Ok((0, Some(TreeGap::at(MissingPart::Node, &cur_key)))),
         };
     }
     Ok(match cur_node {
-        Node::Null => 0,
+        Node::Null => (0, None),
         Node::Leaf(leaf) => {
             if leaf_count_if_under(&leaf, bit_path) == 1 {
-                node_size_sum(store, &cur_key)?
+                node_size_sum_held(store, &cur_key)?
             } else {
-                0
+                (0, None)
             }
         }
         Node::Internal(int) => {
             if rem == 0 {
-                node_size_sum(store, &cur_key)?
+                node_size_sum_held(store, &cur_key)?
             } else {
                 let top = bits_to_nibble(&bit_path[full * 4..]);
                 let width = 16u8 >> rem;
                 let start = top << (4 - rem);
-                let mut acc = 0u128;
+                let (mut acc, mut first) = (0u128, None);
                 for (nibble, child) in int.children_sorted() {
                     let n = nibble.as_usize() as u8;
                     if n >= start && n < start + width {
                         let ck = cur_key.gen_child_node_key(child.version, nibble);
-                        acc = acc.saturating_add(node_size_sum(store, &ck)?);
+                        let (size, gap) = node_size_sum_held(store, &ck)?;
+                        acc = acc.saturating_add(size);
+                        first = first.or(gap);
                     }
                 }
-                acc
+                (acc, first)
             }
         }
     })
+}
+
+/// [`node_size_sum`], where a node or value the store does not hold is an
+/// error instead of nothing. A sum memoized earlier is trusted; only a
+/// complete one is memoized.
+fn node_size_sum_checked<S: TreeReader + SizeIndex>(store: &S, node_key: &NodeKey) -> Result<u128> {
+    if let Some(sum) = store.get_size_sum(node_key)? {
+        return Ok(sum);
+    }
+    let sum = match referenced_node(store, node_key)? {
+        Node::Null => 0,
+        Node::Leaf(leaf) => {
+            let (size, own) = stored_leaf_size(store, node_key.version(), &leaf)?;
+            anyhow::ensure!(
+                own,
+                "no value for the leaf at version {}",
+                node_key.version()
+            );
+            size
+        }
+        Node::Internal(int) => {
+            let mut sum = 0u128;
+            for (nibble, child) in int.children_sorted() {
+                let child = node_key.gen_child_node_key(child.version, nibble);
+                sum = sum.saturating_add(node_size_sum_checked(store, &child)?);
+            }
+            sum
+        }
+    };
+    store.put_size_sum(node_key, sum)?;
+    Ok(sum)
+}
+
+/// A node its parent names, so one the store must hold.
+fn referenced_node<R: TreeReader>(reader: &R, key: &NodeKey) -> Result<Node> {
+    reader.get_node_option(key)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "the tree names a node the store does not hold: version {}, depth {}",
+            key.version(),
+            key.nibble_path().num_nibbles()
+        )
+    })
+}
+
+/// The deepest node on the way to `bit_path`: the one at its last whole
+/// nibble, or the leaf the way ends at. A node the tree names and the store
+/// does not hold is an error. `None` when the store holds no root at
+/// `version`; a path with no branch ends at [`Node::Null`].
+fn descend_checked<R: TreeReader>(
+    reader: &R,
+    version: u64,
+    bit_path: &[bool],
+) -> Result<Option<(NodeKey, Node)>> {
+    let mut key = NodeKey::new(version, NibblePath::new(vec![]));
+    let Some(mut node) = reader.get_node_option(&key)? else {
+        return Ok(None);
+    };
+    for bits in bit_path.chunks_exact(4) {
+        let Node::Internal(int) = &node else {
+            break;
+        };
+        let wanted = bits_to_nibble(bits);
+        let Some((nibble, child)) = int
+            .children_sorted()
+            .find(|(nibble, _)| nibble.as_usize() as u8 == wanted)
+        else {
+            return Ok(Some((key, Node::Null)));
+        };
+        key = key.gen_child_node_key(child.version, nibble);
+        node = referenced_node(reader, &key)?;
+    }
+    Ok(Some((key, node)))
+}
+
+/// [`subtree_leaf_count`], where a node the tree names and the store does not
+/// hold is an error, not an empty subtree. `None` when the store holds no
+/// root at `version`.
+fn subtree_leaf_count_checked<R: TreeReader>(
+    reader: &R,
+    version: u64,
+    bit_path: &[bool],
+) -> Result<Option<u64>> {
+    let Some((_, node)) = descend_checked(reader, version, bit_path)? else {
+        return Ok(None);
+    };
+    Ok(Some(match node {
+        Node::Null => 0,
+        Node::Leaf(leaf) => leaf_count_if_under(&leaf, bit_path),
+        Node::Internal(int) => {
+            let partial = bit_path.chunks_exact(4).remainder();
+            if partial.is_empty() {
+                int.leaf_count() as u64
+            } else {
+                let start = bits_to_nibble(partial) << (4 - partial.len());
+                int.subtree_leaf_count(start, 16u8 >> partial.len()) as u64
+            }
+        }
+    }))
+}
+
+/// The leaf count and summed leaf size under `bit_path` in one descent:
+/// [`subtree_leaf_count`] and [`subtree_size`], where a node or value the
+/// tree names and the store does not hold is an error, not an empty subtree.
+/// `None` when the store holds no root at `version`; a path with no branch
+/// is honestly `(0, 0)`.
+fn subtree_layout_checked<S: TreeReader + SizeIndex>(
+    store: &S,
+    version: u64,
+    bit_path: &[bool],
+) -> Result<Option<(u64, u128)>> {
+    let Some((key, node)) = descend_checked(store, version, bit_path)? else {
+        return Ok(None);
+    };
+    Ok(Some(match node {
+        Node::Null => (0, 0),
+        Node::Leaf(leaf) if leaf_count_if_under(&leaf, bit_path) == 0 => (0, 0),
+        Node::Leaf(_) => (1, node_size_sum_checked(store, &key)?),
+        Node::Internal(int) => {
+            let partial = bit_path.chunks_exact(4).remainder();
+            if partial.is_empty() {
+                (int.leaf_count() as u64, node_size_sum_checked(store, &key)?)
+            } else {
+                let width = 16u8 >> partial.len();
+                let start = bits_to_nibble(partial) << (4 - partial.len());
+                let mut size = 0u128;
+                for (nibble, child) in int.children_sorted() {
+                    if (start..start + width).contains(&(nibble.as_usize() as u8)) {
+                        let child = key.gen_child_node_key(child.version, nibble);
+                        size = size.saturating_add(node_size_sum_checked(store, &child)?);
+                    }
+                }
+                (int.subtree_leaf_count(start, width) as u64, size)
+            }
+        }
+    }))
 }
 
 /// A shard's committed state after one frame: the four phase roots (the
@@ -1157,6 +1356,46 @@ impl Forest {
         store.get_value_option(version, KeyHash(key_hash))
     }
 
+    /// The part of a shard/phase tree at `version` whose loss hides the value
+    /// of `key_hash`: the root, a node named on the way to it, or the leaf's
+    /// own value. `None` when the tree holds the value or no such leaf.
+    pub fn leaf_value_gap(
+        &self,
+        shard_id: &[u8],
+        phase: Phase,
+        version: u64,
+        key_hash: [u8; 32],
+    ) -> Result<Option<TreeGap>> {
+        let store = self.store(&TreeId::shard_phase(shard_id, phase));
+        let mut key = NodeKey::new(version, NibblePath::new(vec![]));
+        let Some(mut node) = store.get_node_option(&key)? else {
+            return Ok(Some(TreeGap::at(MissingPart::Root, &key)));
+        };
+        for nibble in key_hash.iter().flat_map(|byte| [byte >> 4, byte & 0xf]) {
+            let Node::Internal(int) = &node else {
+                break;
+            };
+            let Some((nibble, child)) = int
+                .children_sorted()
+                .find(|(at, _)| at.as_usize() as u8 == nibble)
+            else {
+                return Ok(None);
+            };
+            key = key.gen_child_node_key(child.version, nibble);
+            node = match store.get_node_option(&key)? {
+                Some(node) => node,
+                None => return Ok(Some(TreeGap::at(MissingPart::Node, &key))),
+            };
+        }
+        let Node::Leaf(leaf) = node else {
+            return Ok(None);
+        };
+        if leaf.key_hash().0 != key_hash || stored_leaf_size(&store, key.version(), &leaf)?.1 {
+            return Ok(None);
+        }
+        Ok(Some(TreeGap::at(MissingPart::Value, &key)))
+    }
+
     /// Staged form of [`commit_app_shards`]: returns the [`AppCommit`] plus all
     /// the raw `(key, value)` puts across the app's shard trees, for the caller to
     /// stage into its own atomic transaction. Aggregation is identical.
@@ -1450,6 +1689,20 @@ impl Forest {
         subtree_leaf_count(&store, version, bit_path)
     }
 
+    /// [`Self::app_subtree_leaf_count`], where a node the tree names and the
+    /// store does not hold is an error, not an empty subtree. `None` when the
+    /// tree has no root at `version`.
+    pub fn app_subtree_leaf_count_checked(
+        &self,
+        app_address: &[u8],
+        phase: Phase,
+        version: u64,
+        bit_path: &[bool],
+    ) -> Result<Option<u64>> {
+        let store = self.store(&TreeId::shard_phase(app_address, phase));
+        subtree_leaf_count_checked(&store, version, bit_path)
+    }
+
     /// Summed leaf `size` under `bit_path` in the app's phase tree — the SIZE
     /// counterpart of [`Self::app_subtree_leaf_count`], via the memoized
     /// [`crate::subtree_size`] Merkle-sum side index. `bit_path == []` is the
@@ -1466,6 +1719,36 @@ impl Forest {
     ) -> Result<u128> {
         let store = self.store(&TreeId::shard_phase(app_address, phase));
         subtree_size(&store, version, bit_path)
+    }
+
+    /// [`Self::app_subtree_size`], and the first node or value under
+    /// `bit_path` the store does not hold, which that size counts as nothing or
+    /// at an older size.
+    /// Costs what the size alone does.
+    pub fn app_subtree_size_with_gap(
+        &self,
+        app_address: &[u8],
+        phase: Phase,
+        version: u64,
+        bit_path: &[bool],
+    ) -> Result<(u128, Option<TreeGap>)> {
+        let store = self.store(&TreeId::shard_phase(app_address, phase));
+        subtree_size_with_gap(&store, version, bit_path)
+    }
+
+    /// [`Self::app_subtree_leaf_count`] and [`Self::app_subtree_size`] in one
+    /// read that never takes a missing node or value for an empty subtree
+    /// ([`subtree_layout_checked`]). `None` when the tree has no root at
+    /// `version`.
+    pub fn app_subtree_layout_checked(
+        &self,
+        app_address: &[u8],
+        phase: Phase,
+        version: u64,
+        bit_path: &[bool],
+    ) -> Result<Option<(u64, u128)>> {
+        let store = self.store(&TreeId::shard_phase(app_address, phase));
+        subtree_layout_checked(&store, version, bit_path)
     }
 
     /// One-time backfill: force-populate the memoized [`crate::SizeIndex`] for
@@ -1526,6 +1809,8 @@ impl Forest {
     /// Both returned children are guaranteed non-empty, so a split at these
     /// prefixes never produces an empty child. `max_extra_bits` bounds the descent
     /// (a shard prefix + this many bits); keep it modest (the split cost is O(bits)).
+    ///
+    /// A node the store lost is an error, never an empty side.
     pub fn first_split_bifurcation(
         &self,
         app_address: &[u8],
@@ -1535,8 +1820,13 @@ impl Forest {
         max_extra_bits: usize,
         reachable: &dyn Fn(&[bool]) -> bool,
     ) -> Result<SplitBifurcation> {
+        let leaves = |bits: &[bool]| -> Result<u64> {
+            Ok(self
+                .app_subtree_leaf_count_checked(app_address, phase, version, bits)?
+                .unwrap_or(0))
+        };
         // Empty-split guard: a shard with <2 leaves can't split meaningfully.
-        if self.app_subtree_leaf_count(app_address, phase, version, shard_bits)? < 2 {
+        if leaves(shard_bits)? < 2 {
             return Ok(SplitBifurcation::Unsplittable);
         }
         let mut prefix = shard_bits.to_vec();
@@ -1545,8 +1835,8 @@ impl Forest {
             p0.push(false);
             let mut p1 = prefix.clone();
             p1.push(true);
-            let c0 = self.app_subtree_leaf_count(app_address, phase, version, &p0)?;
-            let c1 = self.app_subtree_leaf_count(app_address, phase, version, &p1)?;
+            let c0 = leaves(&p0)?;
+            let c1 = leaves(&p1)?;
             let (kept, empty) = match (c0 > 0, c1 > 0) {
                 (true, true) => return Ok(SplitBifurcation::Children(vec![p0, p1])),
                 (true, false) => (p0, p1), // all data on the 0 side — descend
@@ -2063,6 +2353,852 @@ mod tests {
             .unwrap();
         assert_eq!(written, expected, "the walked sums are the stored ones");
         assert_eq!(parts.size_sum_fallbacks, 1, "fallbacks_counted: {parts:?}");
+    }
+
+    /// The checked layout reads what the count and the size read of a whole
+    /// tree, at any path, and is an error, never a smaller subtree, once a
+    /// node or value under the path is lost. No root is no layout.
+    #[test]
+    fn a_checked_layout_is_the_count_and_size_or_an_error() {
+        let namespace = b"checked-layout-test/";
+        let (app, phase) = ([7; 32], Phase::VertexAdds);
+        let leaves: Vec<(Vec<u8>, Vec<u8>)> = (0u8..64)
+            .map(|i| {
+                let mut key = vec![i; 32];
+                key[0] = i.wrapping_mul(37);
+                key[1] = i.wrapping_mul(91);
+                (key, vec![i; 1 + i as usize])
+            })
+            .collect();
+        let build = || {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::CoordinatedDb::new(rocksdb::DB::open_default(dir.path()).unwrap());
+            let forest = Forest::with_namespace(db.clone(), namespace);
+            forest
+                .commit_shard_phase_raw(&app, phase, 0, leaves.clone())
+                .unwrap();
+            (dir, db, forest)
+        };
+        let bits = |first: u8, depth: usize| -> Vec<bool> {
+            (0..depth).map(|at| first >> (7 - at) & 1 == 1).collect()
+        };
+        let (_dir, _db, forest) = build();
+        for first in 0..=255u8 {
+            for depth in 0..=8 {
+                let bits = bits(first, depth);
+                let count = forest
+                    .app_subtree_leaf_count(&app, phase, 0, &bits)
+                    .unwrap();
+                let size = forest.app_subtree_size(&app, phase, 0, &bits).unwrap();
+                assert_eq!(
+                    forest
+                        .app_subtree_layout_checked(&app, phase, 0, &bits)
+                        .unwrap(),
+                    Some((count, size)),
+                    "path {bits:?}"
+                );
+            }
+        }
+        assert_eq!(
+            forest
+                .app_subtree_layout_checked(&app, phase, 9, &[])
+                .unwrap(),
+            None,
+            "no root"
+        );
+
+        // Lose each child of the root, then each leaf's value.
+        let root_key = NodeKey::new(0, NibblePath::new(vec![]));
+        let Node::Internal(root) = forest
+            .shard_phase_reader(&app, phase)
+            .get_node_option(&root_key)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected branch");
+        };
+        let mut tree = namespace.to_vec();
+        tree.extend_from_slice(&TreeId::shard_phase(&app, phase).prefix());
+        for (nibble, child) in root.children_sorted() {
+            let (_dir, db, forest) = build();
+            let mut lost = tree.clone();
+            lost.push(b'n');
+            let key = root_key.gen_child_node_key(child.version, nibble);
+            lost.extend_from_slice(&borsh::to_vec(&key).unwrap());
+            assert!(db.get(&lost).unwrap().is_some());
+            db.delete(lost).unwrap();
+            let bits = bits((nibble.as_usize() as u8) << 4, 4);
+            assert!(
+                forest
+                    .app_subtree_layout_checked(&app, phase, 0, &bits)
+                    .is_err(),
+                "LOST-NODE: a subtree the store lost was read"
+            );
+        }
+    }
+
+    /// The leaves of [`SizedTree`]: two under each of two branches.
+    const SIZED_LEAVES: [(u8, u64); 4] = [(0x00, 1), (0x01, 20), (0x10, 300), (0x11, 4000)];
+
+    /// A tree of [`SIZED_LEAVES`] at version 0, for tests that lose a part of
+    /// it.
+    struct SizedTree {
+        _dir: tempfile::TempDir,
+        db: crate::CoordinatedDb,
+        forest: Forest,
+    }
+
+    impl SizedTree {
+        const NAMESPACE: &'static [u8] = b"sized-tree-test/";
+        const APP: [u8; 32] = [7; 32];
+        const PHASE: Phase = Phase::VertexAdds;
+
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open_db(dir.path());
+            let forest = Forest::with_namespace(db.clone(), Self::NAMESPACE);
+            let tree = Self {
+                _dir: dir,
+                db,
+                forest,
+            };
+            tree.commit(0, SIZED_LEAVES.map(|(first, size)| (first, Some(size))));
+            tree
+        }
+
+        fn key(first: u8) -> Vec<u8> {
+            let mut key = vec![0; 32];
+            key[0] = first;
+            key
+        }
+
+        fn store(&self) -> TreeStore {
+            self.forest
+                .store(&TreeId::shard_phase(&Self::APP, Self::PHASE))
+        }
+
+        /// Give each leaf its size, or remove it.
+        fn commit(&self, version: u64, leaves: impl IntoIterator<Item = (u8, Option<u64>)>) {
+            let leaves = leaves
+                .into_iter()
+                .map(|(first, size)| (Self::key(first), size.map(sized_value)));
+            change_leaves(&self.store(), version, leaves);
+        }
+
+        /// The node at `path` in `version`.
+        fn node(&self, version: u64, path: &[usize]) -> NodeKey {
+            let mut key = NodeKey::new(version, NibblePath::new(vec![]));
+            for step in path {
+                let Some(Node::Internal(node)) = self.store().get_node_option(&key).unwrap() else {
+                    panic!("expected branch");
+                };
+                let (nibble, child) = node
+                    .children_sorted()
+                    .find(|(nibble, _)| nibble.as_usize() == *step)
+                    .unwrap();
+                key = key.gen_child_node_key(child.version, nibble);
+            }
+            key
+        }
+
+        fn memo(&self, node: &NodeKey) -> Option<u128> {
+            self.store().get_size_sum(node).unwrap()
+        }
+
+        /// Delete a row of the tree and return it.
+        fn lose(&self, tag: u8, key: &[u8]) -> (Vec<u8>, Vec<u8>) {
+            let mut row = Self::NAMESPACE.to_vec();
+            row.extend_from_slice(&TreeId::shard_phase(&Self::APP, Self::PHASE).prefix());
+            row.push(tag);
+            row.extend_from_slice(key);
+            let value = self.db.get(&row).unwrap().expect("a row to lose");
+            self.db.delete(&row).unwrap();
+            (row, value)
+        }
+
+        /// Lose the memo of `node`.
+        fn forget(&self, node: &NodeKey) {
+            self.lose(b'z', &borsh::to_vec(node).unwrap());
+        }
+
+        /// Lose the first leaf, written at `version`: its value, or its node.
+        fn lose_leaf(&self, version: u64, value: bool) -> (Vec<u8>, Vec<u8>) {
+            if value {
+                let key = [Self::key(0), version.to_be_bytes().to_vec()].concat();
+                self.lose(b'v', &key)
+            } else {
+                let leaf = self.node(version, &[0, 0]);
+                self.lose(b'n', &borsh::to_vec(&leaf).unwrap())
+            }
+        }
+
+        fn size(&self, version: u64) -> u128 {
+            self.forest
+                .app_subtree_size(&Self::APP, Self::PHASE, version, &[])
+                .unwrap()
+        }
+
+        fn checked(&self, version: u64) -> Result<Option<(u64, u128)>> {
+            self.forest
+                .app_subtree_layout_checked(&Self::APP, Self::PHASE, version, &[])
+        }
+    }
+
+    /// A leaf value that carries `size`.
+    fn sized_value(size: u64) -> Vec<u8> {
+        [vec![0; 32], size.to_be_bytes().to_vec()].concat()
+    }
+
+    /// Commit `leaves` at their raw keys, `None` to remove one.
+    fn change_leaves(
+        store: &TreeStore,
+        version: u64,
+        leaves: impl IntoIterator<Item = (Vec<u8>, Option<Vec<u8>>)>,
+    ) {
+        let leaves = leaves
+            .into_iter()
+            .map(|(key, value)| (crate::shard_path_key_hash(&key), value));
+        let (_, batch) = Sha256Jmt::new(store)
+            .put_value_set(leaves, version)
+            .unwrap();
+        store.apply_update(&batch).unwrap();
+    }
+
+    /// A size read over a lost node or value is as small as ever, but it is
+    /// not kept: the checked reader still finds the loss, and the size is
+    /// right once the store holds the part again.
+    #[test]
+    fn a_size_read_over_a_lost_part_is_not_memoized() {
+        for value in [false, true] {
+            let tree = SizedTree::new();
+            let nodes = [&[][..], &[0], &[0, 0]].map(|path| tree.node(0, path));
+            let lost = tree.lose_leaf(0, value);
+            for node in &nodes {
+                tree.forget(node);
+            }
+            for _ in 0..2 {
+                assert_eq!(tree.size(0), 4320);
+            }
+            let checked = tree.checked(0);
+            assert!(
+                checked.is_err(),
+                "LOST-MEMO: a partial size was trusted: {checked:?}"
+            );
+            for node in &nodes {
+                assert_eq!(tree.memo(node), None, "LOST-MEMO: {node:?}");
+            }
+            tree.db.put(&lost.0, &lost.1).unwrap();
+            assert_eq!(tree.size(0), 4321);
+            assert_eq!(tree.memo(&nodes[0]), Some(4321));
+            assert_eq!(tree.checked(0).unwrap(), Some((4, 4321)));
+        }
+    }
+
+    /// A commit memoizes no parent whose sum met a lost node or value, nor a
+    /// leaf it moves without its value. The rest of its nodes get their
+    /// memos, and the size is right once the store holds the part again.
+    #[test]
+    fn a_commit_over_a_lost_part_memoizes_no_partial_sum() {
+        // What is lost, the sibling's new size, and the whole tree's then. A
+        // removed sibling moves the leaf up to its parent's place.
+        for (value, sibling, whole) in [
+            (false, Some(50), 4351),
+            (true, Some(50), 4351),
+            (true, None, 4301),
+        ] {
+            let tree = SizedTree::new();
+            let leaf = tree.node(0, &[0, 0]);
+            let lost = tree.lose_leaf(0, value);
+            tree.forget(&leaf);
+            tree.commit(1, [(0x01, sibling)]);
+            let checked = tree.checked(1);
+            assert!(
+                checked.is_err(),
+                "LOST-PARENT: a partial size was trusted: {checked:?}"
+            );
+            for path in [&[][..], &[0]] {
+                let node = tree.node(1, path);
+                assert_eq!(tree.memo(&node), None, "LOST-PARENT: {node:?}");
+            }
+            if sibling.is_some() {
+                assert_eq!(tree.memo(&tree.node(1, &[0, 1])), Some(50));
+            }
+            assert_eq!(tree.memo(&tree.node(1, &[1])), Some(4300));
+            assert_eq!(tree.size(1), whole - 1);
+            tree.db.put(&lost.0, &lost.1).unwrap();
+            assert_eq!(tree.size(1), whole);
+            assert_eq!(tree.checked(1).unwrap().unwrap().1, whole);
+        }
+    }
+
+    /// The bulk seed returns the size of what it finds, and memoizes no sum
+    /// that met a lost node or value, one lost after its key was removed and
+    /// added again included.
+    #[test]
+    fn a_seed_over_a_lost_part_memoizes_no_partial_sum() {
+        for (value, head) in [(false, 0), (true, 0), (true, 2)] {
+            let tree = SizedTree::new();
+            if head == 2 {
+                tree.commit(1, [(0x00, None)]);
+                tree.commit(2, [(0x00, Some(1))]);
+            }
+            let nodes = [&[][..], &[0], &[0, 0]].map(|path| tree.node(head, path));
+            let lost = tree.lose_leaf(head, value);
+            tree.forest
+                .clear_size_index(&SizedTree::APP, SizedTree::PHASE)
+                .unwrap();
+            let seeded = tree
+                .forest
+                .seed_size_index(&SizedTree::APP, SizedTree::PHASE, head, &|_| {})
+                .unwrap();
+            assert_eq!(seeded, 4320);
+            let checked = tree.checked(head);
+            assert!(
+                checked.is_err(),
+                "LOST-SEED: a partial size was trusted: {checked:?}"
+            );
+            for node in &nodes {
+                assert_eq!(tree.memo(node), None, "LOST-SEED: {node:?}");
+            }
+            assert_eq!(tree.memo(&tree.node(head, &[1])), Some(4300));
+            tree.db.put(&lost.0, &lost.1).unwrap();
+            assert_eq!(tree.size(head), 4321);
+            assert_eq!(tree.checked(head).unwrap(), Some((4, 4321)));
+        }
+    }
+
+    /// An older value of a leaf's key is not the leaf's own: once the newest
+    /// is lost, no read, commit or seed takes a sum over the older one for
+    /// whole, and the size is right once the store holds the newest again.
+    #[test]
+    fn a_leafs_older_value_does_not_pass_for_its_own() {
+        for seeded in [false, true] {
+            let tree = SizedTree::new();
+            tree.commit(1, [(0x00, Some(100))]);
+            let lost = tree.lose_leaf(1, true);
+            // The leaf moves up, so this commit reads its value back.
+            tree.commit(2, [(0x01, None)]);
+            if seeded {
+                tree.forest
+                    .clear_size_index(&SizedTree::APP, SizedTree::PHASE)
+                    .unwrap();
+                let size = tree
+                    .forest
+                    .seed_size_index(&SizedTree::APP, SizedTree::PHASE, 2, &|_| {})
+                    .unwrap();
+                assert_eq!(size, 4301);
+            }
+            assert_eq!(tree.size(2), 4301, "the unchecked size is as ever");
+            let checked = tree.checked(2);
+            assert!(
+                checked.is_err(),
+                "OLDER-VALUE: a partial size was trusted: {checked:?}"
+            );
+            for path in [&[][..], &[0]] {
+                let node = tree.node(2, path);
+                assert_eq!(tree.memo(&node), None, "OLDER-VALUE: {node:?}");
+            }
+            tree.db.put(&lost.0, &lost.1).unwrap();
+            assert_eq!(tree.size(2), 4400);
+            assert_eq!(tree.checked(2).unwrap(), Some((3, 4400)));
+        }
+    }
+
+    /// What of the first leaf cannot be read.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum FailedRead {
+        Memo,
+        Node,
+        Value,
+    }
+
+    /// The store of a [`SizedTree`], with a read of its first leaf that fails
+    /// while `failed` names it.
+    struct FailingReads {
+        store: TreeStore,
+        leaf: NodeKey,
+        failed: std::cell::Cell<Option<FailedRead>>,
+    }
+
+    impl FailingReads {
+        fn read(&self, part: FailedRead, first_leaf: bool) -> Result<()> {
+            anyhow::ensure!(
+                !first_leaf || self.failed.get() != Some(part),
+                "the disk failed"
+            );
+            Ok(())
+        }
+    }
+
+    impl TreeReader for FailingReads {
+        fn get_node_option(&self, node_key: &NodeKey) -> Result<Option<Node>> {
+            self.read(FailedRead::Node, *node_key == self.leaf)?;
+            self.store.get_node_option(node_key)
+        }
+
+        fn get_value_option(
+            &self,
+            max_version: Version,
+            key_hash: KeyHash,
+        ) -> Result<Option<OwnedValue>> {
+            let first = crate::shard_path_key_hash(&SizedTree::key(0));
+            self.read(FailedRead::Value, key_hash == first)?;
+            self.store.get_value_option(max_version, key_hash)
+        }
+
+        fn get_rightmost_leaf(&self) -> Result<Option<(NodeKey, LeafNode)>> {
+            self.store.get_rightmost_leaf()
+        }
+    }
+
+    impl SizeIndex for FailingReads {
+        fn get_size_sum(&self, node_key: &NodeKey) -> Result<Option<u128>> {
+            self.read(FailedRead::Memo, *node_key == self.leaf)?;
+            self.store.get_size_sum(node_key)
+        }
+
+        fn put_size_sum(&self, node_key: &NodeKey, size: u128) -> Result<()> {
+            self.store.put_size_sum(node_key, size)
+        }
+    }
+
+    /// The size a commit at version 1 memoizes for the root, where the first
+    /// leaf's sibling gets `size` or is removed.
+    fn committed_size(reads: &FailingReads, size: Option<u64>) -> Result<u128> {
+        let sibling = crate::shard_path_key_hash(&SizedTree::key(1));
+        let (_, update) =
+            Sha256Jmt::new(&reads.store).put_value_set([(sibling, size.map(sized_value))], 1)?;
+        let timing = &mut TreeCommitTiming::default();
+        let sums = crate::store::batch_size_sums(reads, &update.node_batch, timing)?;
+        let root = NodeKey::new(1, NibblePath::new(vec![]));
+        let root = sums.into_iter().find(|(node, _)| *node == root);
+        Ok(root.expect("a complete sum").1)
+    }
+
+    /// A store read that fails is not a part the store lost: each size reader
+    /// gives the error to its caller and memoizes no sum over the part, and
+    /// gives the right size once the read succeeds.
+    #[test]
+    fn a_failed_read_is_an_error_and_memoizes_nothing() {
+        use FailedRead::{Memo, Node as NodeRow, Value};
+        type Reader = fn(&FailingReads) -> Result<u128>;
+        const HALF: [bool; 3] = [false; 3];
+        const FIRST: [bool; 8] = [false; 8];
+        let readers: [(&str, Reader, &[FailedRead], u128); 8] = [
+            (
+                "size",
+                |reads| subtree_size(reads, 0, &[]),
+                &[Memo, NodeRow, Value],
+                4321,
+            ),
+            (
+                "size of a part",
+                |reads| subtree_size(reads, 0, &HALF),
+                &[Memo, NodeRow, Value],
+                4321,
+            ),
+            (
+                "size and gap",
+                |reads| Ok(subtree_size_with_gap(reads, 0, &FIRST)?.0),
+                &[Memo, NodeRow, Value],
+                1,
+            ),
+            (
+                "layout",
+                |reads| Ok(subtree_layout_checked(reads, 0, &[])?.expect("a root").1),
+                &[Memo, NodeRow, Value],
+                4321,
+            ),
+            (
+                "layout of a part",
+                |reads| Ok(subtree_layout_checked(reads, 0, &HALF)?.expect("a root").1),
+                &[Memo, NodeRow, Value],
+                4321,
+            ),
+            (
+                "leaf count",
+                |reads| {
+                    Ok(subtree_leaf_count_checked(reads, 0, &FIRST)?
+                        .expect("a root")
+                        .into())
+                },
+                &[NodeRow],
+                1,
+            ),
+            (
+                "commit beside it",
+                |reads| committed_size(reads, Some(50)),
+                &[Memo, NodeRow, Value],
+                4351,
+            ),
+            (
+                "commit that moves it",
+                |reads| committed_size(reads, None),
+                &[Value],
+                4301,
+            ),
+        ];
+        for (name, read, parts, size) in readers {
+            for part in parts {
+                let tree = SizedTree::new();
+                let nodes = [&[][..], &[0], &[0, 0]].map(|path| tree.node(0, path));
+                for node in &nodes {
+                    tree.forget(node);
+                }
+                let reads = FailingReads {
+                    store: tree.store(),
+                    leaf: nodes[2].clone(),
+                    failed: std::cell::Cell::new(Some(*part)),
+                };
+                for _ in 0..2 {
+                    let failed = read(&reads);
+                    assert!(
+                        failed.is_err(),
+                        "READ-ERROR: {name}, {part:?}: a failed read gave {failed:?}"
+                    );
+                    for node in &nodes {
+                        assert_eq!(
+                            tree.memo(node),
+                            None,
+                            "READ-ERROR: {name}, {part:?}: {node:?}"
+                        );
+                    }
+                }
+                reads.failed.set(None);
+                assert_eq!(read(&reads).unwrap(), size, "{name}, {part:?}");
+                assert_eq!(tree.size(0), 4321, "{name}, {part:?}");
+                assert_eq!(tree.checked(0).unwrap(), Some((4, 4321)));
+            }
+        }
+    }
+
+    /// The same through the forest's own store: a node row that cannot be
+    /// decoded fails the reads, the bulk seed and a commit beside it, and
+    /// none leaves a memo or a part of the commit.
+    #[test]
+    fn an_unreadable_node_row_fails_reads_seed_and_commit() {
+        let tree = SizedTree::new();
+        let nodes = [&[][..], &[0], &[0, 0]].map(|path| tree.node(0, path));
+        for node in &nodes {
+            tree.forget(node);
+        }
+        let row = tree.lose_leaf(0, false);
+        tree.db.put(&row.0, b"bad").unwrap();
+        let (app, phase) = (&SizedTree::APP, SizedTree::PHASE);
+        let seed = || tree.forest.seed_size_index(app, phase, 0, &|_| {});
+        let commit = || {
+            let store = tree.store();
+            let sibling = crate::shard_path_key_hash(&SizedTree::key(1));
+            let (_, update) =
+                Sha256Jmt::new(&store).put_value_set([(sibling, Some(sized_value(50)))], 1)?;
+            store.apply_update(&update)
+        };
+        assert!(tree.forest.app_subtree_size(app, phase, 0, &[]).is_err());
+        assert!(tree
+            .forest
+            .app_subtree_size_with_gap(app, phase, 0, &[])
+            .is_err());
+        assert!(tree
+            .forest
+            .app_subtree_leaf_count_checked(app, phase, 0, &[false; 8])
+            .is_err());
+        assert!(tree.checked(0).is_err());
+        assert!(seed().is_err());
+        assert!(commit().is_err());
+        for node in &nodes {
+            assert_eq!(tree.memo(node), None, "{node:?}");
+        }
+        assert_eq!(tree.checked(1).unwrap(), None, "no part of the commit");
+
+        tree.db.put(&row.0, &row.1).unwrap();
+        assert_eq!(seed().unwrap(), 4321);
+        assert_eq!(tree.memo(&nodes[0]), Some(4321));
+        commit().unwrap();
+        assert_eq!(tree.checked(1).unwrap(), Some((4, 4351)));
+    }
+
+    /// Where nothing is lost, commits and the bulk seed memoize every node a
+    /// readable version holds, at the sum of the leaves under it, through
+    /// added, resized and removed leaves and a prune. The seed knows only the
+    /// newest value of a key, so it leaves out the nodes over an older one.
+    #[test]
+    fn every_node_of_a_whole_tree_is_memoized() {
+        /// Sum `node` from its leaves alone and note each node's sum.
+        fn sum(
+            store: &TreeStore,
+            node: NodeKey,
+            leaf_size: &mut dyn FnMut(&NodeKey, KeyHash) -> Option<u128>,
+            sums: &mut HashMap<NodeKey, Option<u128>>,
+        ) -> Option<u128> {
+            let total = match store.get_node_option(&node).unwrap().expect("a whole tree") {
+                Node::Null => return Some(0),
+                Node::Leaf(leaf) => leaf_size(&node, leaf.key_hash()),
+                Node::Internal(int) => int
+                    .children_sorted()
+                    .map(|(nibble, child)| {
+                        let child = node.gen_child_node_key(child.version, nibble);
+                        sum(store, child, leaf_size, sums)
+                    })
+                    // Visit every child, also after one without a size.
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .sum(),
+            };
+            sums.insert(node, total);
+            total
+        }
+        const HEAD: u64 = 7;
+        let phase = Phase::VertexAdds;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % below
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let forests = [Forest::in_memory(), Forest::new(open_db(dir.path()))];
+        // Leaves of old versions whose key was resized or removed since.
+        let mut outdated = 0;
+        for tree in 0..60u8 {
+            let app = [tree; 32];
+            let stores = forests
+                .each_ref()
+                .map(|forest| forest.store(&TreeId::shard_phase(&app, phase)));
+            let mut live: Vec<Vec<u8>> = Vec::new();
+            for version in 0..=HEAD {
+                let mut changes: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
+                for _ in 0..1 + random(12) {
+                    let value = match random(4) {
+                        0 => vec![1; 5],
+                        _ => sized_value(random(1 << 40)),
+                    };
+                    if live.is_empty() || random(3) == 0 {
+                        // Few first bytes, so that branches fall deep too.
+                        let mut key = vec![0; 32];
+                        key[0] = random(4) as u8 * 0x11;
+                        key[1] = random(256) as u8;
+                        if !live.contains(&key) {
+                            live.push(key.clone());
+                        }
+                        changes.insert(key, Some(value));
+                    } else {
+                        let at = random(live.len() as u64) as usize;
+                        if live.len() > 1 && random(2) == 0 {
+                            let key = live.swap_remove(at);
+                            // One added in this commit is not in the tree yet.
+                            if changes.remove(&key).is_none() {
+                                changes.insert(key, None);
+                            } else {
+                                live.push(key.clone());
+                                changes.insert(key, Some(value));
+                            }
+                        } else {
+                            changes.insert(live[at].clone(), Some(value));
+                        }
+                    }
+                }
+                for store in &stores {
+                    change_leaves(store, version, changes.clone());
+                }
+            }
+            let oldest = if tree % 2 == 0 { 0 } else { HEAD / 2 };
+            for (forest, store) in forests.iter().zip(&stores) {
+                if oldest > 0 {
+                    forest.prune_shard_phase(&app, phase, oldest).unwrap();
+                }
+                let check =
+                    |step: &str, leaf_size: &mut dyn FnMut(&NodeKey, KeyHash) -> Option<u128>| {
+                        let mut sums = HashMap::new();
+                        for version in oldest..=HEAD {
+                            let root = NodeKey::new(version, NibblePath::new(vec![]));
+                            sum(store, root, leaf_size, &mut sums);
+                        }
+                        for (node, sum) in sums {
+                            assert_eq!(
+                                store.get_size_sum(&node).unwrap(),
+                                sum,
+                                "WHOLE-DIFFERS: {step}, tree {tree}, {node:?}"
+                            );
+                        }
+                    };
+                let value =
+                    |version: u64, key: KeyHash| store.get_value_option(version, key).unwrap();
+                check("commit", &mut |node, key| {
+                    let own = value(node.version(), key).expect("a whole tree");
+                    Some(crate::vertex_leaf_size(&own))
+                });
+                if forest.db().is_none() {
+                    continue;
+                }
+                forest.clear_size_index(&app, phase).unwrap();
+                forest.seed_size_index(&app, phase, HEAD, &|_| {}).unwrap();
+                check("seed", &mut |node, key| {
+                    let own = value(node.version(), key).expect("a whole tree");
+                    if value(HEAD, key).as_ref() != Some(&own) {
+                        outdated += 1;
+                        return None;
+                    }
+                    Some(crate::vertex_leaf_size(&own))
+                });
+            }
+        }
+        assert!(outdated > 100, "{outdated}");
+    }
+
+    /// No split point is chosen over a node the store lost: the side it
+    /// roots is not an empty one to pass, nor to wait for data in.
+    #[test]
+    fn a_split_point_over_a_lost_node_is_an_error() {
+        let namespace = b"lost-split-side-test/";
+        let (app, phase) = ([7; 32], Phase::VertexAdds);
+        let key = |first: u8| {
+            let mut key = vec![0; 32];
+            key[0] = first;
+            key
+        };
+        // Both sides of bit 3 hold data, and each divides again below it.
+        let split = SplitBifurcation::Children(vec![bit_path("0000"), bit_path("0001")]);
+        for lost in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::CoordinatedDb::new(rocksdb::DB::open_default(dir.path()).unwrap());
+            let forest = Forest::with_namespace(db.clone(), namespace);
+            let leaves = [0x00, 0x08, 0x10, 0x18].map(|first| (key(first), vec![first]));
+            forest
+                .commit_shard_phase_raw(&app, phase, 0, leaves)
+                .unwrap();
+            let point = |reachable: bool| {
+                forest.first_split_bifurcation(&app, phase, 0, &[], 16, &|side: &[bool]| {
+                    reachable && side.len() == 4
+                })
+            };
+            assert_eq!(point(false).unwrap(), split);
+            assert_eq!(point(true).unwrap(), split);
+            let root_key = NodeKey::new(0, NibblePath::new(vec![]));
+            let Node::Internal(root) = forest
+                .shard_phase_reader(&app, phase)
+                .get_node_option(&root_key)
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected branch");
+            };
+            let (nibble, child) = root.children_sorted().nth(lost).unwrap();
+            let node = root_key.gen_child_node_key(child.version, nibble);
+            let mut encoded = namespace.to_vec();
+            encoded.extend_from_slice(&TreeId::shard_phase(&app, phase).prefix());
+            encoded.push(b'n');
+            encoded.extend_from_slice(&borsh::to_vec(&node).unwrap());
+            assert!(db.get(&encoded).unwrap().is_some());
+            db.delete(encoded).unwrap();
+            for reachable in [false, true] {
+                let point = point(reachable);
+                assert!(
+                    point.is_err(),
+                    "LOST-SIDE: a split point was read over lost child {lost}: {point:?}"
+                );
+            }
+        }
+    }
+
+    /// Over a whole tree the checked count is the count, and a split point is
+    /// the one the counts give, on random shards of trees of every shape.
+    #[test]
+    fn checked_counts_and_split_points_equal_the_old_ones_on_whole_trees() {
+        const BUDGET: usize = 24;
+        let (app, phase) = ([7; 32], Phase::VertexAdds);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % below
+        };
+        let bit = |key: &[u8], i: usize| key[i / 8] >> (7 - i % 8) & 1 == 1;
+        // Children, withheld and unsplittable points, all to be met.
+        let mut met = [0usize; 3];
+        for tree in 0..150 {
+            let forest = Forest::in_memory();
+            // Keys that share prefixes of random lengths, so that branches
+            // fall at every depth.
+            let mut keys: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..2 + random(40) {
+                let mut key: Vec<u8> = (0..32).map(|_| random(256) as u8).collect();
+                if !keys.is_empty() {
+                    let near = keys[random(keys.len() as u64) as usize].clone();
+                    let shared = random(5) as usize;
+                    key[..shared].copy_from_slice(&near[..shared]);
+                    let mask = 0xffu8 << random(8);
+                    key[shared] = near[shared] & mask | key[shared] & !mask;
+                }
+                keys.push(key);
+            }
+            keys.sort();
+            keys.dedup();
+            // Two commits, so that nodes stand at different versions.
+            let (first, second) = keys.split_at(keys.len() / 2);
+            for (version, keys) in [first, second].into_iter().enumerate() {
+                let leaves = keys.iter().map(|key| (key.clone(), key.clone()));
+                forest
+                    .commit_shard_phase_raw(&app, phase, version as u64, leaves)
+                    .unwrap();
+            }
+            for _ in 0..40 {
+                let depth = random(34) as usize;
+                let shard: Vec<bool> = if random(4) == 0 {
+                    (0..depth).map(|_| random(2) == 1).collect()
+                } else {
+                    let near = &keys[random(keys.len() as u64) as usize];
+                    (0..depth).map(|i| bit(near, i)).collect()
+                };
+                let count =
+                    |bits: &[bool]| forest.app_subtree_leaf_count(&app, phase, 1, bits).unwrap();
+                assert_eq!(
+                    forest
+                        .app_subtree_leaf_count_checked(&app, phase, 1, &shard)
+                        .unwrap(),
+                    Some(count(&shard)),
+                    "COUNT-DIFFERS: tree {tree}, shard {shard:?}"
+                );
+                let salt = random(4) as usize;
+                let reach = |side: &[bool]| salt == 0 && side.len().is_multiple_of(3);
+                let mut expected = SplitBifurcation::Unsplittable;
+                let mut prefix = shard.clone();
+                for _ in 0..BUDGET {
+                    if count(&shard) < 2 {
+                        break;
+                    }
+                    let sides = [false, true].map(|bit| [&prefix[..], &[bit]].concat());
+                    let empty = match [count(&sides[0]) > 0, count(&sides[1]) > 0] {
+                        [true, true] => {
+                            expected = SplitBifurcation::Children(sides.to_vec());
+                            break;
+                        }
+                        [true, false] => 1,
+                        [false, true] => 0,
+                        [false, false] => break,
+                    };
+                    if reach(&sides[empty]) {
+                        expected = SplitBifurcation::Withheld(sides[empty].clone());
+                        break;
+                    }
+                    prefix = sides[1 - empty].clone();
+                }
+                met[match expected {
+                    SplitBifurcation::Children(_) => 0,
+                    SplitBifurcation::Withheld(_) => 1,
+                    SplitBifurcation::Unsplittable => 2,
+                }] += 1;
+                assert_eq!(
+                    forest
+                        .first_split_bifurcation(&app, phase, 1, &shard, BUDGET, &reach)
+                        .unwrap(),
+                    expected,
+                    "SPLIT-DIFFERS: tree {tree}, shard {shard:?}"
+                );
+            }
+        }
+        assert!(met.iter().all(|met| *met >= 100), "{met:?}");
     }
 
     /// A proof whose sibling the store lost (the width-1 sibling of the

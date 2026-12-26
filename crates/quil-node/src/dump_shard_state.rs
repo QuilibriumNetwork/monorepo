@@ -42,6 +42,51 @@ fn filter_bits(filter: &[u8]) -> (&'static str, Vec<bool>) {
     }
 }
 
+/// The QUIL app trees' leaf counts and what they say of the consolidation.
+fn print_forest_stats(stats: &quil_hypergraph::crdt::AppForestStats) {
+    let phase_names = [
+        "VertexAdds",
+        "VertexRemoves",
+        "HyperedgeAdds",
+        "HyperedgeRemoves",
+    ];
+    println!("\n--- QUIL UNIFIED app tree (keyed by bare app address) ---");
+    for (pi, (count, root, ver)) in stats.unified.iter().enumerate() {
+        println!(
+            "  phase {pi} {:<17} leaves={count:<12} ver={ver:<4} root={}",
+            phase_names[pi],
+            hex::encode(root)
+        );
+    }
+    let unified_state_leaves = stats.unified[0].0; // VertexAdds = live vertex/coin count
+    println!("  UNIFIED VertexAdds leaves (QUIL state size): {unified_state_leaves}");
+    println!("\n--- QUIL LEGACY per-prefix byte-suffix trees (addr_path_shard_id(QUIL,[i])) ---");
+    println!(
+        "  legacy trees with data: {}   total legacy VertexAdds leaves: {}",
+        stats.legacy_nonempty.len(),
+        stats.legacy_total_vertex_adds
+    );
+    for (i, count) in &stats.legacy_nonempty {
+        println!("    shard [{i:>2}] leaves={count}");
+    }
+    let legacy = stats.legacy_total_vertex_adds;
+    let verdict = if unified_state_leaves == 0 && legacy > 0 {
+        "STRANDED — state is ONLY in legacy per-prefix trees; unified tree EMPTY (consolidation did not drain)"
+    } else if unified_state_leaves == 0 && legacy == 0 {
+        "EMPTY — no QUIL VertexAdds leaves in either unified or legacy trees"
+    } else if unified_state_leaves >= legacy && legacy > 0 {
+        // Unified holds the full count; the legacy copies were never deleted
+        // (put-only forest) — orphaned duplicates, benign for correctness.
+        "POPULATED — unified tree holds the full state; legacy trees are orphaned put-only residue (reclaimable disk, not read on the live path)"
+    } else if unified_state_leaves > 0 && legacy == 0 {
+        "POPULATED — unified tree holds the state, legacy drained (healthy)"
+    } else {
+        // unified > 0 but strictly fewer than legacy ⇒ consolidation moved only part.
+        "PARTIAL — unified tree has FEWER leaves than legacy; consolidation is incomplete"
+    };
+    println!("  VERDICT: {verdict}");
+}
+
 fn bits_str(bits: &[bool]) -> String {
     bits.iter().map(|&b| if b { '1' } else { '0' }).collect()
 }
@@ -191,48 +236,10 @@ pub fn run_dump_shard_state(
     // byte-suffix trees `addr_path_shard_id(QUIL, [i])`. If the unified tree holds the
     // state, reads land; if state is still stranded in the legacy trees, the one-time
     // consolidation never drained it — the post-v5 empty-shards suspect.
-    let stats = crdt.dump_app_forest_stats(&quil);
-    let phase_names = [
-        "VertexAdds",
-        "VertexRemoves",
-        "HyperedgeAdds",
-        "HyperedgeRemoves",
-    ];
-    println!("\n--- QUIL UNIFIED app tree (keyed by bare app address) ---");
-    for (pi, (count, root, ver)) in stats.unified.iter().enumerate() {
-        println!(
-            "  phase {pi} {:<17} leaves={count:<12} ver={ver:<4} root={}",
-            phase_names[pi],
-            hex::encode(root)
-        );
+    match crdt.dump_app_forest_stats(&quil) {
+        Ok(stats) => print_forest_stats(&stats),
+        Err(error) => println!("\n--- QUIL app trees UNREADABLE, leaf counts unknown: {error} ---"),
     }
-    let unified_state_leaves = stats.unified[0].0; // VertexAdds = live vertex/coin count
-    println!("  UNIFIED VertexAdds leaves (QUIL state size): {unified_state_leaves}");
-    println!("\n--- QUIL LEGACY per-prefix byte-suffix trees (addr_path_shard_id(QUIL,[i])) ---");
-    println!(
-        "  legacy trees with data: {}   total legacy VertexAdds leaves: {}",
-        stats.legacy_nonempty.len(),
-        stats.legacy_total_vertex_adds
-    );
-    for (i, count) in &stats.legacy_nonempty {
-        println!("    shard [{i:>2}] leaves={count}");
-    }
-    let legacy = stats.legacy_total_vertex_adds;
-    let verdict = if unified_state_leaves == 0 && legacy > 0 {
-        "STRANDED — state is ONLY in legacy per-prefix trees; unified tree EMPTY (consolidation did not drain)"
-    } else if unified_state_leaves == 0 && legacy == 0 {
-        "EMPTY — no QUIL VertexAdds leaves in either unified or legacy trees"
-    } else if unified_state_leaves >= legacy && legacy > 0 {
-        // Unified holds the full count; the legacy copies were never deleted
-        // (put-only forest) — orphaned duplicates, benign for correctness.
-        "POPULATED — unified tree holds the full state; legacy trees are orphaned put-only residue (reclaimable disk, not read on the live path)"
-    } else if unified_state_leaves > 0 && legacy == 0 {
-        "POPULATED — unified tree holds the state, legacy drained (healthy)"
-    } else {
-        // unified > 0 but strictly fewer than legacy ⇒ consolidation moved only part.
-        "PARTIAL — unified tree has FEWER leaves than legacy; consolidation is incomplete"
-    };
-    println!("  VERDICT: {verdict}");
 
     // ---- PERSISTED SIZE BUCKETS (what GetAppShards / the reward basis read) ----
     // `sub_meta_for` folds these by `addr_path_shard_id(app, current-CRDT-prefix)`.

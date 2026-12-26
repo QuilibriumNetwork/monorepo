@@ -1671,6 +1671,7 @@ pub(super) fn prepare(
         };
         Ok((binding, seal, leaf))
     })?;
+    let mut bytes = 0;
     for (binding, seal, leaf) in prepared {
         let n = leaf.n;
         bindings.push(binding);
@@ -1685,18 +1686,18 @@ pub(super) fn prepare(
                     .map(|bytes| total + bytes.len() + 8)
             })
             .map_err(QuilError::InvalidArgument)?;
-        let bytes = proof_bytes
+        bytes = proof_bytes
             + bindings
                 .iter()
                 .map(|binding| binding.to_bytes().len() + 4)
                 .sum::<usize>();
-        if bytes > quil_types::consensus::STORAGE_SEAL_BYTES_PER_FRAME.saturating_sub(4096) {
-            return Err(unavailable(
-                "persistent snapshot proof exceeds GLOBAL message budget".into(),
-            ));
+        let reached = claim.seals.len() + 1;
+        if let Some(refusal) = super::leaves::over_budget(bytes, reached, slot.leaves.len()) {
+            return Err(refusal);
         }
         claim.seals.push(leaf);
     }
+    super::leaves::note_seal_bytes(member, bytes, claim.seals.len());
     Ok(crate::storage_epoch_batch::PreparedSeat {
         member: *member,
         part: SeatProof {

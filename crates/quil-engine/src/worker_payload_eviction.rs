@@ -621,7 +621,8 @@ pub(crate) fn lineage_drop_records(
 /// The shards whose data this store holds, with their materialized cursors:
 /// a lineage ([`lineages`]) that no current dropped-lineage record names
 /// and, while the store commits unified trees, whose subtree holds committed
-/// leaves ([`crate::app_shard_metadata::has_committed_shard_data`]). Binding
+/// leaves ([`crate::app_shard_metadata::has_committed_shard_data`]) or cannot
+/// be read: no reason to think its data gone. Binding
 /// a shard to the worker that holds it saves an archive install of it.
 /// Each lineage costs point reads and subtree leaf counts, so a store that
 /// served many shards takes long: run it off a worker's runtime thread.
@@ -639,7 +640,8 @@ pub(crate) fn held_shards(crdt: &HypergraphCrdt) -> Result<HeldShards> {
             .is_some_and(|bytes| bytes == cursor.to_be_bytes());
         if dropped
             || (crdt.unified_tree()
-                && !crate::app_shard_metadata::has_committed_shard_data(crdt, &filter))
+                && crate::app_shard_metadata::has_committed_shard_data(crdt, &filter)
+                    == Some(false))
         {
             continue;
         }
@@ -1507,8 +1509,8 @@ mod tests {
             vec![0; 32]
         );
         assert_eq!(
-            target.unified_subtree_leaf_count("vertex", "adds", &APP, &[true]),
-            0
+            target.unified_subtree_leaf_count_checked("vertex", "adds", &APP, &[true]),
+            Some(0)
         );
         assert_eq!(
             held_shards(&target).unwrap().held,
@@ -1564,6 +1566,106 @@ mod tests {
         filters
     }
 
+    /// A subtree the store lost a node of is not an empty one: the
+    /// confinement that drops it records its lineage.
+    #[test]
+    fn a_lineage_whose_subtree_lost_a_node_gets_its_drop_record() {
+        let (db, _, crdt) = open();
+        for key in [1, 2, 129, 130] {
+            crdt.add_vertex(&location(key), &[key; 48]).unwrap();
+        }
+        crdt.commit(1).unwrap();
+        let served = lower_half();
+        let dropped = quil_forest::encode_shard_bit_path(&APP, &[true, false, false, false]);
+        for (filter, cursor) in [(&served[0], 40u64), (&dropped, 31)] {
+            db.inner()
+                .put(
+                    quil_store::encoding::consensus_materialized_cursor_key(filter),
+                    cursor.to_be_bytes(),
+                )
+                .unwrap();
+        }
+        let mut both = vec![served[0].clone(), dropped.clone()];
+        both.sort();
+        assert_eq!(drop_record_filters(&crdt), both);
+        // The node at the dropped shard's path: the last one level deep.
+        let mut prefix = quil_store::FOREST_NAMESPACE.to_vec();
+        prefix.extend_from_slice(&[3, 33, quil_forest::Phase::VertexAdds as u8]);
+        prefix.extend_from_slice(&APP);
+        prefix.push(b'n');
+        // Then the node's version and its depth, eight bytes each.
+        let depth = prefix.len() + 8;
+        let node = db
+            .inner()
+            .iterator(rocksdb::IteratorMode::From(
+                &prefix,
+                rocksdb::Direction::Forward,
+            ))
+            .map(|row| row.unwrap().0)
+            .take_while(|key| key.starts_with(&prefix))
+            .filter(|key| key[depth..depth + 8] == 1u64.to_le_bytes())
+            .last()
+            .expect("a node one level deep");
+        db.inner().delete(&node).unwrap();
+        assert_eq!(
+            drop_record_filters(&crdt),
+            both,
+            "LOST-LINEAGE: an unreadable subtree was taken for an empty one"
+        );
+
+        evict_outside(&crdt, &served).unwrap();
+        let records = lineage_drop_records(&crdt).unwrap();
+        let confined = crdt
+            .confine_forest_recording(&served, 1, &records, &|| true)
+            .unwrap();
+        assert_eq!(confined.dropped_lineages, vec![dropped]);
+        assert_eq!(drop_record_filters(&crdt), served, "now it is empty");
+    }
+
+    /// A shard whose subtree cannot be read is held, and neither present nor
+    /// absent: nobody may drop it or replace it as empty.
+    #[test]
+    fn a_shard_whose_subtree_cannot_be_read_stays_held() {
+        let (db, store, crdt, held, quiet) = lineage_store();
+        // The empty half: it has no persisted size, so only the tree can tell.
+        let mut shard_key =
+            quil_hypergraph::addressing::get_bloom_filter_indices(&APP, 256, 3).to_vec();
+        shard_key.extend_from_slice(&APP);
+        let leaves = |crdt: &HypergraphCrdt| {
+            crate::app_shard_metadata::partition_shard_leaves(
+                crdt,
+                &shard_key,
+                &[quil_forest::BIT_PATH_PREFIX_SENTINEL, 1],
+            )
+        };
+        assert!(leaves(&crdt).unwrap().is_empty(), "read, it is empty");
+        let forest = quil_forest::Forest::with_namespace(db.inner(), quil_store::FOREST_NAMESPACE);
+        let (head, _) = forest
+            .head_version_put(&APP, quil_forest::PHASES[0], 1)
+            .unwrap();
+        db.inner().put(&head, b"bad").unwrap();
+        let reopened =
+            HypergraphCrdt::new(store, Arc::new(quil_types::crypto::NoopInclusionProver));
+        reopened.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        reopened.set_unified_tree(true);
+        let mut both = vec![(held.clone(), 4), (quiet, 3)];
+        both.sort();
+        let mut kept = held_shards(&reopened).unwrap().held;
+        kept.sort();
+        assert_eq!(kept, both, "HELD-DROPPED: an unreadable shard was let go");
+        assert_eq!(
+            crate::app_shard_metadata::has_committed_shard_data(&reopened, &held),
+            None
+        );
+        assert!(
+            leaves(&reopened).is_err(),
+            "an unreadable half was taken for an empty one"
+        );
+    }
+
     /// A lineage whose subtree holds no leaf gets no dropped-lineage record.
     #[test]
     fn a_lineage_whose_subtree_is_empty_gets_no_drop_record() {
@@ -1597,11 +1699,6 @@ mod tests {
             quil_store::FOREST_NAMESPACE,
         ));
         reopened.set_unified_tree(true);
-        assert_eq!(
-            reopened.unified_subtree_leaf_count("vertex", "adds", &APP, &[true]),
-            0,
-            "the unchecked count"
-        );
         assert_eq!(
             reopened.unified_subtree_leaf_count_checked("vertex", "adds", &APP, &[true]),
             None

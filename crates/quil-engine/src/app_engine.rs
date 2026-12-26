@@ -69,6 +69,8 @@ const CONSENSUS_START: &str = "shard consensus start";
 const LEGACY_HISTORY: &str = "discard of the legacy app history";
 const EXECUTION_HEADER: &str = "read of the finalized header a received frame executes under";
 const REQUESTS_ROOT: &str = "requests root of a received frame";
+const STAGED_DATA: &str =
+    "check that the shard's data is present (the shard stays not ready and asks for a copy)";
 const SYNC_CHECKPOINT: &str = "shard sync checkpoint (the shard stays not ready)";
 /// Longest one materialization waits for the GLOBAL frames its reward
 /// citations name ([`AppConsensusEngine::fetch_cited_global_frames`]); one
@@ -12362,7 +12364,8 @@ impl AppConsensusEngine {
     /// Whether this member's own CRDT holds committed data in the covered
     /// subtree. Unified trees are read directly from the persisted forest;
     /// metadata buckets may be absent after sync. Empty subtrees require the
-    /// authenticated bootstrap/replay path before readiness becomes sticky.
+    /// authenticated bootstrap/replay path before readiness becomes sticky, and
+    /// so does a subtree this store cannot read whole.
     fn covered_data_staged(&self) -> bool {
         if self
             .inherit_pending
@@ -12373,7 +12376,16 @@ impl AppConsensusEngine {
         let Some(hg) = self.hypergraph.as_ref() else {
             return true;
         };
-        crate::app_shard_metadata::has_committed_shard_data(hg, &self.filter)
+        let staged = crate::app_shard_metadata::has_committed_shard_data(hg, &self.filter);
+        bounded_warn::note_shard_retry(
+            STAGED_DATA,
+            &self.filter,
+            self.last_materialized_frame,
+            staged
+                .is_none()
+                .then_some("this store cannot read the shard's subtree; check its disk"),
+        );
+        staged.unwrap_or(false)
     }
 
     /// Refresh only from authenticated lifecycle state and local staging.
@@ -25360,6 +25372,54 @@ mod fence_reanchor_tests {
                 "failure {key}: a subtree holding data waits"
             );
         }
+    }
+
+    /// A local subtree this node lost a node of is not read as empty: its
+    /// replay mismatch waits, as any other.
+    #[tokio::test]
+    async fn a_subtree_with_a_lost_node_waits_as_any_replay_mismatch() {
+        let (mut engine, crdt, frame) = engine_at_head_five();
+        let app = quil_execution::domains::QUIL_TOKEN;
+        for key in 1..=3u8 {
+            let location = quil_hypergraph::Location {
+                app_address: app,
+                data_address: [key; 32],
+            };
+            crdt.add_vertex(&location, &[key; 48]).unwrap();
+        }
+        crdt.commit(1).unwrap();
+        let filter = engine.filter.clone();
+        assert!(!local_subtree_empty(&crdt, &filter));
+        let db = crdt.forest_store().unwrap();
+        let mut prefix = quil_store::FOREST_NAMESPACE.to_vec();
+        prefix.extend_from_slice(&[3, 33, quil_forest::Phase::VertexAdds as u8]);
+        prefix.extend_from_slice(&app);
+        prefix.push(b'n');
+        let nodes: Vec<_> = db
+            .iterator(rocksdb::IteratorMode::From(
+                &prefix,
+                rocksdb::Direction::Forward,
+            ))
+            .map(|row| row.unwrap().0)
+            .take_while(|key| key.starts_with(&prefix))
+            .collect();
+        assert!(!nodes.is_empty());
+        for node in nodes {
+            db.delete(&node).unwrap();
+        }
+        let error = engine
+            .replay_archive_frame_with(frame, None, |_| Ok(true))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("pre-state mismatch at phase 0"),
+            "{error}"
+        );
+        assert_eq!(engine.replay_mismatch.failures, 1);
+        assert!(
+            engine.replay_mismatch.considered.is_none(),
+            "LOST-LOCAL: an unreadable subtree was taken for an empty one"
+        );
     }
 
     fn write_dropped_lineage(engine: &AppConsensusEngine, cursor: u64) {
