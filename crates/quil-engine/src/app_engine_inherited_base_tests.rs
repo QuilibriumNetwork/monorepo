@@ -1,0 +1,804 @@
+//! The start of a shard that a split re-created: split, merged, split again.
+use super::tests::{import_owned_coin_blocks, shared_db_manager, sub_shard_roots};
+use super::*;
+use crate::app_handoff::successor_tests::{commit, global_state};
+use crate::prover_tree_syncer::{
+    recover_shard_from_latest, ProverTreeSyncer, ShardRecoveryProgress,
+};
+use quil_cw_consensus::handoff::{Checkpoint, Seal, Session};
+use quil_execution::global_intrinsic::handoff::{self, CertificateSubmission, DesiredCommittee};
+use quil_types::crypto::Signer as _;
+use quil_types::proto::global::AppShardFrame;
+
+const APPLICATION: [u8; 32] = quil_execution::domains::QUIL_TOKEN;
+/// The last frame of the half's first session.
+pub(super) const BASE: u64 = 40;
+
+struct RestorePolicy(Option<quil_types::consensus::CommitteeHandoffPolicy>);
+
+impl Drop for RestorePolicy {
+    fn drop(&mut self) {
+        quil_types::consensus::set_committee_handoff_policy(self.0);
+    }
+}
+
+fn install_policy() -> RestorePolicy {
+    let restore = RestorePolicy(quil_types::consensus::committee_handoff_policy());
+    quil_types::consensus::set_committee_handoff_policy(Some(
+        quil_types::consensus::CommitteeHandoffPolicy {
+            activation_frame: 0,
+            chain_id: [7; 32],
+            legacy_history: quil_types::consensus::LegacyHistory::Discard,
+            membership_boundary_frame: u64::MAX,
+            first_session_boundary_frame: u64::MAX,
+        },
+    ));
+    restore
+}
+
+/// GLOBAL state in which `half` split off `whole`, merged back and split off
+/// again, and what an archive holds of both shards.
+pub(super) struct Recreated {
+    _policy: RestorePolicy,
+    global: Arc<quil_hypergraph::HypergraphCrdt>,
+    state: quil_execution::hypergraph_state::HypergraphState,
+    /// The half's committee, in the session's member order.
+    signers: Vec<quil_crypto::FalconSigner>,
+    whole: Vec<u8>,
+    half: Vec<u8>,
+    /// The half's last frame before the merge.
+    pub(super) old_frame: AppShardFrame,
+}
+
+fn falcon(signer: &quil_crypto::FalconSigner) -> Box<quil_crypto::FalconSigner> {
+    Box::new(quil_crypto::FalconSigner::from_bytes(
+        signer.private_key(),
+        signer.public_key(),
+    ))
+}
+
+/// Frame [`BASE`] of `filter`, its output the one its header produces.
+fn last_frame(filter: &[u8]) -> AppShardFrame {
+    let mut header = quil_types::proto::global::FrameHeader {
+        address: filter.to_vec(),
+        frame_number: BASE,
+        rank: BASE,
+        parent_selector: vec![0x39; 32],
+        state_roots: vec![vec![1; 32]; 4],
+        ..Default::default()
+    };
+    header.output = quil_crypto::porep::deterministic_app_frame_output(
+        &header.parent_selector,
+        &header.requests_root,
+        &header.state_roots,
+        &quil_crypto::porep::derive_storage_beacon(0, &[]),
+        header.frame_number,
+        header.rank,
+        &header.prover,
+        header.difficulty,
+        header.fee_multiplier_vote,
+        header.timestamp,
+        &header.storage_attestation_root,
+        quil_execution::global_intrinsic::frame_header::fee_total_from_bytes(&header.fee_total),
+        &header.settlements,
+        &header.accumulator,
+        &header.spends,
+    )
+    .to_vec();
+    AppShardFrame {
+        header: Some(header),
+        ..Default::default()
+    }
+}
+
+/// [`recreated_with`] one member and certified origins.
+pub(super) fn recreated() -> Recreated {
+    recreated_with(1, true)
+}
+
+/// A half of `members` members. Unless `certified`, its origin's seal names
+/// no state roots.
+fn recreated_with(members: usize, certified: bool) -> Recreated {
+    let policy = install_policy();
+    let path = |bits: &[bool]| quil_forest::encode_shard_bit_path(&APPLICATION, bits);
+    let whole = path(&[false, false]);
+    let halves = [path(&[false, false, false]), path(&[false, false, true])];
+    let mut signers: Vec<_> = std::iter::repeat_with(quil_crypto::FalconSigner::generate)
+        .take(members)
+        .collect();
+    signers.sort_by(|a, b| a.public_key().cmp(b.public_key()));
+    let members: Vec<_> = signers.iter().map(|s| s.public_key().to_vec()).collect();
+    let committee = |filter: &Vec<u8>| DesiredCommittee {
+        filter: filter.clone(),
+        members: members.clone(),
+    };
+    let (_db, _clock, archive) = shared_db_manager();
+    import_owned_coin_blocks(&archive, APPLICATION, &whole, 0);
+    let merged_roots = archive
+        .crdt()
+        .capture_committed_shard(&whole)
+        .unwrap()
+        .roots;
+    let old_frame = last_frame(&halves[0]);
+    let old_output = &old_frame.header.as_ref().unwrap().output;
+    let old_digest = quil_crypto::poseidon::hash_bytes_to_32(old_output).unwrap();
+
+    let (global, state) = global_state();
+    commit(&global, &state, 1);
+    let first = Session {
+        chain_id: [7; 32],
+        filter: whole.clone(),
+        generation: 1,
+        genesis: quil_crypto::poseidon::hash_bytes_to_32(&[0; 32]).unwrap(),
+        base_frame: 0,
+        authorization: [0; 32],
+        members: members.clone(),
+    };
+    handoff::initialize(&state, 2, &first).unwrap();
+    commit(&global, &state, 2);
+    // Execute `filter`'s session through `frame` and close it for `request`.
+    let close = |at: u64, request: [u8; 32], filter: &[u8], frame, digest, state_roots| {
+        let session = handoff::head(&state, filter).unwrap().unwrap();
+        let seal = Seal {
+            request,
+            session: session.id().unwrap(),
+            view: frame + 2,
+            checkpoint: Checkpoint {
+                frame,
+                view: frame + 1,
+                digest,
+                state_roots,
+                history_root: [0x67; 32],
+            },
+        };
+        let certificate = crate::test_support::certify_seal(&session, &signers, &seal);
+        handoff::record_session_tip(&state, at, &seal.session, &seal.checkpoint).unwrap();
+        handoff::apply_submission(&state, at, &CertificateSubmission { seal, certificate })
+            .unwrap();
+        commit(&global, &state, at);
+    };
+    let schedule = |at: u64, sources: &[Vec<u8>], targets: &[Vec<u8>]| {
+        let targets = targets.iter().map(committee).collect();
+        let request = handoff::schedule(&state, at, sources.to_vec(), targets).unwrap();
+        commit(&global, &state, at);
+        request.id().unwrap()
+    };
+    let wholes = std::slice::from_ref(&whole);
+    let split = schedule(3, wholes, &halves);
+    close(4, split, &whole, 6, [0x66; 32], [[0x51; 32]; 4]);
+    let merge = schedule(5, &halves, wholes);
+    close(6, merge, &halves[0], BASE, old_digest, [[0x52; 32]; 4]);
+    close(7, merge, &halves[1], BASE - 1, [0x39; 32], [[0x53; 32]; 4]);
+    let again = schedule(8, wholes, &halves);
+    let sealed = if certified {
+        merged_roots
+    } else {
+        [[0; 32]; 4]
+    };
+    close(9, again, &whole, 50, [0x50; 32], sealed);
+    let session = handoff::head(&state, &halves[0]).unwrap().unwrap();
+    assert_eq!((session.generation, session.base_frame), (2, BASE));
+    Recreated {
+        _policy: policy,
+        global,
+        state,
+        signers,
+        whole,
+        half: halves[0].clone(),
+        old_frame,
+    }
+}
+
+impl Recreated {
+    /// GLOBAL executed the half's first frame after its second split.
+    fn execute_first_frame(&self) {
+        let session = handoff::head(&self.state, &self.half).unwrap().unwrap();
+        let tip = Checkpoint {
+            frame: BASE + 1,
+            view: 1,
+            digest: [0x41; 32],
+            state_roots: [[0x54; 32]; 4],
+            history_root: [0; 32],
+        };
+        handoff::record_session_tip(&self.state, 10, &session.id().unwrap(), &tip).unwrap();
+        commit(&self.global, &self.state, 10);
+    }
+}
+
+/// A worker's stores, which outlive its engine.
+pub(super) struct Stores {
+    _db: Arc<quil_store::RocksDb>,
+    clock: Arc<quil_store::RocksClockStore>,
+    manager: Arc<quil_execution::ExecutionEngineManager>,
+}
+
+/// The stores of a worker that holds nothing of the half.
+pub(super) fn stores() -> Stores {
+    let (db, clock, manager) = shared_db_manager();
+    let global_frame = quil_types::proto::global::GlobalFrame {
+        header: Some(quil_types::proto::global::GlobalFrameHeader {
+            frame_number: 9,
+            output: vec![9; 516],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let txn = clock.new_transaction(false).unwrap();
+    clock
+        .put_global_clock_frame(&global_frame, txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+    Stores {
+        _db: db,
+        clock,
+        manager,
+    }
+}
+
+type Engine = (
+    AppConsensusEngine,
+    AppEngineHandle,
+    mpsc::UnboundedReceiver<AppEngineEvent>,
+);
+
+/// [`member_engine`] of the half's first member.
+pub(super) fn engine(shard: &Recreated, stores: &Stores) -> Engine {
+    member_engine(shard, &shard.signers[0], stores)
+}
+
+/// The engine of the half's member `signer` over `stores`, its cursor
+/// restored.
+fn member_engine(shard: &Recreated, signer: &quil_crypto::FalconSigner, stores: &Stores) -> Engine {
+    let public = signer.public_key().to_vec();
+    let address = quil_crypto::poseidon::hash_bytes_to_32(&public)
+        .unwrap()
+        .to_vec();
+    let seat =
+        super::started_leader_tests::seated(public.clone(), address.clone(), shard.half.clone());
+    let (events, received) = mpsc::unbounded_channel();
+    let deps = AppEngineDeps {
+        delivery_frame_source: None,
+        clock_store: stores.clock.clone(),
+        global_anchor_store: Some(stores.clock.clone()),
+        global_hypergraph: Some(shard.global.clone()),
+        prover_registry: Arc::new(crate::test_support::TestProverRegistry::with_prover(seat)),
+        frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+        message_collector: Arc::new(MessageCollector::new()),
+        fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
+        local_prover_address: address,
+        local_bls_pubkey: public,
+        bls_signer: falcon(signer),
+        reward_greedy: false,
+        min_active_provers_for_propose: 1,
+        coverage_publish: None,
+        hypergraph: Some(stores.manager.crdt()),
+        storage_source_hypergraph: None,
+        topology: None,
+        execution_engine: Some(stores.manager.clone()),
+        inclusion_prover: Some(Arc::new(quil_tries::ShaInclusionProver)),
+        kv_db: None,
+        // No journal on disk, so the seat votes at once.
+        db_config: quil_config::DbConfig {
+            path: String::new(),
+            worker_path_prefix: String::new(),
+            ..Default::default()
+        },
+        unified_cutover_hook: None,
+    };
+    let (mut engine, handle) = AppConsensusEngine::new(1, shard.half.clone(), deps, events);
+    let cursor = engine.load_materialized_cursor().unwrap();
+    engine.set_materialized_frame(cursor);
+    (engine, handle, received)
+}
+
+fn signer_source(
+    signer: &quil_crypto::FalconSigner,
+) -> Arc<dyn Fn() -> Box<dyn quil_types::crypto::Signer> + Send + Sync> {
+    let (private, public) = (signer.private_key().to_vec(), signer.public_key().to_vec());
+    Arc::new(move || Box::new(quil_crypto::FalconSigner::from_bytes(&private, &public)))
+}
+
+/// Install the state the merged shard sealed.
+pub(super) fn install_sealed(shard: &Recreated, stores: &Stores) {
+    import_owned_coin_blocks(&stores.manager, APPLICATION, &shard.whole, 0);
+}
+
+/// Install the merged shard's state at another of its frames: a coin block's
+/// root differs.
+pub(super) fn install_other(shard: &Recreated, stores: &Stores) {
+    use quil_execution::hypergraph_state::{vertex_adds_discriminator, HypergraphState};
+    use quil_execution::token_intrinsic::{coin_blocks, state};
+    install_sealed(shard, stores);
+    let staged = HypergraphState::new(stores.manager.crdt());
+    let block = coin_blocks::block_id(6, 0).unwrap();
+    let address = state::block_record_address(state::BLOCK_ROOT_TAG, block);
+    let disc = vertex_adds_discriminator().unwrap();
+    staged
+        .set(&APPLICATION, &address, &disc, 0, vec![0x77; 64])
+        .unwrap();
+    staged.commit().unwrap();
+    stores
+        .manager
+        .commit_frame_with_app_cursor(0, &shard.whole)
+        .unwrap();
+}
+
+/// This worker's roots of the merged shard's range.
+fn roots(shard: &Recreated, stores: &Stores) -> [[u8; 32]; 4] {
+    stores
+        .manager
+        .crdt()
+        .capture_committed_shard(&shard.whole)
+        .unwrap()
+        .roots
+}
+
+/// The roots the merged shard sealed.
+fn sealed_roots(shard: &Recreated) -> [[u8; 32]; 4] {
+    let sealed = stores();
+    install_sealed(shard, &sealed);
+    roots(shard, &sealed)
+}
+
+/// What one archive answers to a sync pinned to the sealed roots.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Copy {
+    Sealed,
+    /// It lags the seal, or no longer keeps that state.
+    Other,
+    /// It fails the read, once.
+    Unreachable,
+}
+
+/// Archives asked in turn, the next one after a failure. Unpinned, each
+/// serves the range as it stands there, which is not as sealed.
+struct Archives<'a> {
+    shard: &'a Recreated,
+    stores: &'a Stores,
+    copies: std::sync::Mutex<std::collections::VecDeque<Copy>>,
+    /// Each sync: the copy asked, and whether it was pinned.
+    asked: std::sync::Mutex<Vec<(Copy, bool)>>,
+}
+
+impl<'a> Archives<'a> {
+    fn new(shard: &'a Recreated, stores: &'a Stores, copies: &[Copy]) -> Self {
+        Self {
+            shard,
+            stores,
+            copies: std::sync::Mutex::new(copies.iter().copied().collect()),
+            asked: Default::default(),
+        }
+    }
+
+    fn asked(&self) -> Vec<(Copy, bool)> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ProverTreeSyncer for Archives<'_> {
+    async fn sync_prover_tree(&self, _: &[Vec<u8>]) -> Result<bool> {
+        unreachable!("a shard recovery syncs no prover tree")
+    }
+    async fn get_app_shard_frame(&self, _: &[u8], number: u64) -> Result<Option<AppShardFrame>> {
+        Ok((number == 0 || number == BASE).then(|| self.shard.old_frame.clone()))
+    }
+    async fn sync_shard_tree(&self, _: &[u8], roots: &[Vec<u8>]) -> Result<bool> {
+        let mut copies = self.copies.lock().unwrap();
+        let copy = *copies.front().expect("an archive is known");
+        self.asked.lock().unwrap().push((copy, !roots.is_empty()));
+        if roots.is_empty() {
+            install_other(self.shard, self.stores);
+            return Ok(true);
+        }
+        if copy == Copy::Sealed {
+            install_sealed(self.shard, self.stores);
+            let held = sub_shard_roots(self.stores.manager.crdt().as_ref(), &self.shard.whole);
+            return Ok(held == roots);
+        }
+        copies.pop_front();
+        if copy == Copy::Unreachable {
+            return Err(QuilError::Internal("archive connect: refused".into()));
+        }
+        Ok(false)
+    }
+}
+
+/// Run `engine` while its shard recovers from `archives`, at most `attempts`
+/// times, until an attempt installs its state. Each attempt's outcome, with
+/// whether the worker could vote after it.
+async fn recover(
+    archives: &Archives<'_>,
+    signer: &quil_crypto::FalconSigner,
+    engine: AppConsensusEngine,
+    handle: &AppEngineHandle,
+    attempts: usize,
+) -> Vec<(Result<ShardRecoveryProgress>, bool)> {
+    let ready = engine.data_ready.clone();
+    let recovery = async {
+        let mut outcomes = Vec::new();
+        for _ in 0..attempts {
+            let half = &archives.shard.half;
+            let outcome = recover_shard_from_latest(archives, half, None, handle, &[], None).await;
+            let installed = matches!(outcome, Ok(ShardRecoveryProgress::Inherited { .. }));
+            outcomes.push((outcome, ready.load(std::sync::atomic::Ordering::Acquire)));
+            if installed {
+                break;
+            }
+        }
+        outcomes
+    };
+    tokio::select! {
+        () = engine.run(signer_source(signer)) => panic!("the engine stopped"),
+        outcomes = recovery => outcomes,
+    }
+}
+
+/// Whether `outcomes` are `failures` attempts that left the worker unable to
+/// vote, then the sealed state.
+fn waited_for_sealed(outcomes: &[(Result<ShardRecoveryProgress>, bool)], failures: usize) -> bool {
+    let Some(((last, ready), failed)) = outcomes.split_last() else {
+        return false;
+    };
+    failed.len() == failures
+        && failed.iter().all(|(outcome, ready)| {
+            matches!(outcome, Ok(ShardRecoveryProgress::NotReady(_))) && !ready
+        })
+        && matches!(last, Ok(ShardRecoveryProgress::Inherited { pinned: true }))
+        && *ready
+}
+
+/// The seat of a member that staged its session's base from the sealed state.
+async fn staged(shard: &Recreated, stores: &Stores) -> Engine {
+    let (mut engine, handle, mut events) = engine(shard, stores);
+    install_sealed(shard, stores);
+    let base = engine.unstaged_inherited_base().unwrap().unwrap();
+    assert!(base.state_held);
+    engine
+        .complete_inherited_base(base.session, Some(shard.old_frame.clone()))
+        .await
+        .unwrap();
+    assert!(engine.data_ready.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(engine.last_materialized_frame, BASE);
+    state_requests(&mut events);
+    (engine, handle, events)
+}
+
+/// Six seals in a row named other roots than this worker's.
+fn disagree(engine: &mut AppConsensusEngine) {
+    engine.pre_state_heal = (engine.last_materialized_frame, None);
+    engine
+        .seal_roots
+        .1
+        .store(6, std::sync::atomic::Ordering::Release);
+    engine.heal_disagreeing_pre_state();
+}
+
+/// An archive whose newest frame of the half is its last from before the
+/// merge, and which holds the merged shard's sealed state.
+struct Archive<'a> {
+    shard: &'a Recreated,
+    stores: &'a Stores,
+    synced: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl ProverTreeSyncer for Archive<'_> {
+    async fn sync_prover_tree(&self, _: &[Vec<u8>]) -> Result<bool> {
+        unreachable!("a shard recovery syncs no prover tree")
+    }
+    async fn get_app_shard_frame(&self, _: &[u8], number: u64) -> Result<Option<AppShardFrame>> {
+        Ok((number == 0 || number == BASE).then(|| self.shard.old_frame.clone()))
+    }
+    async fn sync_shard_tree(&self, filter: &[u8], roots: &[Vec<u8>]) -> Result<bool> {
+        self.synced.lock().unwrap().push(filter.to_vec());
+        if filter != self.shard.whole {
+            return Ok(false);
+        }
+        let manager = &self.stores.manager;
+        import_owned_coin_blocks(manager, APPLICATION, filter, 0);
+        Ok(sub_shard_roots(manager.crdt().as_ref(), filter) == roots)
+    }
+}
+
+fn state_requests(events: &mut mpsc::UnboundedReceiver<AppEngineEvent>) -> usize {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| matches!(event, AppEngineEvent::ShardDataBootstrapRequested { .. }))
+        .count()
+}
+
+/// A worker seated in a shard that a split re-created holds no cursor at the
+/// session's base: its start asks for the shard's state, once and not at each
+/// retry, and says what it waits for. It asked for nothing, and a committee
+/// of such workers never started (a devnet, 20 minutes to its end).
+#[tokio::test]
+async fn a_worker_below_its_sessions_base_asks_for_the_shards_state() {
+    let shard = recreated();
+    let stores = stores();
+    let (mut engine, _handle, mut events) = engine(&shard, &stores);
+    for asked in [1, 0] {
+        let refused = match engine.start_consensus_cw(falcon(&shard.signers[0])).await {
+            Ok(_) => panic!("started without the shard's state"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            state_requests(&mut events),
+            asked,
+            "base_state_requests: refused with {refused}"
+        );
+        let text = refused.to_string();
+        for part in ["starts at frame 40", "through 0;", "shard sync: "] {
+            assert!(
+                text.contains(part),
+                "refusal_unexplained: {part:?} not in {text}"
+            );
+        }
+        let (state, blocker, _) =
+            classify_start_refusal(&refused, &StartContext::default()).record();
+        assert_eq!(
+            (state, blocker),
+            ("waiting", "staging shard data"),
+            "refusal_unclassified"
+        );
+    }
+}
+
+/// The recovery serves that request from the merged shard's sealed state,
+/// though an archive still holds the shard's last frame from before the
+/// merge, and stages the base: the frame, the cursor and no relay record of
+/// the old session. The worker then starts and proposes the next frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_re_created_shard_starts_from_its_origins_state() {
+    let shard = recreated();
+    let stores = stores();
+    // The worker relayed a fee in the old session.
+    record_fee_total(
+        &Default::default(),
+        stores.clock.as_ref(),
+        &shard.half,
+        BASE,
+        77,
+    );
+    let (running, handle, _events) = engine(&shard, &stores);
+    let archive = Archive {
+        shard: &shard,
+        stores: &stores,
+        synced: Default::default(),
+    };
+    let signers = signer_source(&shard.signers[0]);
+    let recovery = recover_shard_from_latest(&archive, &shard.half, None, &handle, &[], None);
+    let recovered = tokio::select! {
+        () = running.run(signers) => panic!("the engine stopped"),
+        recovered = recovery => recovered,
+    };
+    assert!(
+        matches!(
+            recovered,
+            Ok(ShardRecoveryProgress::Inherited { pinned: true })
+        ),
+        "base_state_unserved: {:?}, synced {:?}",
+        recovered.as_ref().err(),
+        archive.synced.lock().unwrap()
+    );
+    assert_eq!(*archive.synced.lock().unwrap(), [shard.whole.clone()]);
+    assert_eq!(
+        stores
+            .clock
+            .get_shard_frame_fee_total(&shard.half, BASE)
+            .unwrap(),
+        Some(0),
+        "old_relay_record_kept"
+    );
+
+    // Restarted, so from what the stores hold.
+    let (mut restarted, _handle, mut events) = engine(&shard, &stores);
+    assert_eq!(
+        restarted.last_materialized_frame, BASE,
+        "base_cursor_unwritten"
+    );
+    restarted
+        .data_ready
+        .store(true, std::sync::atomic::Ordering::Release);
+    let host = restarted
+        .start_consensus_cw(falcon(&shard.signers[0]))
+        .await
+        .unwrap_or_else(|error| panic!("start_refused_with_state_held: {error}"));
+    assert_eq!(state_requests(&mut events), 0);
+    // The test runner bounds the wait.
+    while !restarted
+        .frame_requests
+        .lock()
+        .unwrap()
+        .contains_key(&(BASE + 1))
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    host.shutdown_and_join().await.unwrap();
+}
+
+/// Once GLOBAL executed a frame of the new session, archives hold its state:
+/// the recovery installs their checkpoint and does not replay the lineage
+/// from before the merge.
+#[tokio::test]
+async fn a_lineage_from_before_the_merge_is_replaced_once_the_new_session_ran() {
+    let shard = recreated();
+    let stores = stores();
+    let (mut engine, _handle, _events) = engine(&shard, &stores);
+    engine
+        .data_ready
+        .store(true, std::sync::atomic::Ordering::Release);
+    engine.set_materialized_frame(BASE - 1);
+    let now = std::time::Instant::now();
+    assert_eq!(engine.recovery_installs(now), None);
+    shard.execute_first_frame();
+    assert!(
+        engine.recovery_installs(now).is_some(),
+        "old_lineage_replayed"
+    );
+}
+
+/// A failed read of the sealed state ends the attempt, and the next one
+/// installs it: no attempt takes a copy that nothing certifies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_sync_of_the_sealed_state_installs_no_other_copy() {
+    let shard = recreated();
+    let stores = stores();
+    let archives = Archives::new(&shard, &stores, &[Copy::Unreachable, Copy::Sealed]);
+    let (engine, handle, _events) = engine(&shard, &stores);
+    let outcomes = recover(&archives, &shard.signers[0], engine, &handle, 2).await;
+    assert_eq!(
+        archives.asked(),
+        [(Copy::Unreachable, true), (Copy::Sealed, true)],
+        "uncertified_copy_installed: {outcomes:?}"
+    );
+    assert!(waited_for_sealed(&outcomes, 1), "{outcomes:?}");
+    assert_eq!(roots(&shard, &stores), sealed_roots(&shard));
+}
+
+/// An archive that lags the seal, or no longer keeps its state, is not the
+/// last one asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archive_without_the_sealed_state_leaves_it_to_another() {
+    let shard = recreated();
+    let stores = stores();
+    let archives = Archives::new(&shard, &stores, &[Copy::Other, Copy::Other, Copy::Sealed]);
+    let (engine, handle, _events) = engine(&shard, &stores);
+    let outcomes = recover(&archives, &shard.signers[0], engine, &handle, 3).await;
+    assert!(
+        waited_for_sealed(&outcomes, 2),
+        "lagging_archive_settled: {outcomes:?}, asked {:?}",
+        archives.asked()
+    );
+    assert_eq!(roots(&shard, &stores), sealed_roots(&shard));
+}
+
+/// Members that sync from different archives hold the same state before any
+/// of them can vote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn members_synced_from_different_archives_hold_the_same_roots_before_a_vote() {
+    let shard = recreated_with(3, true);
+    let sealed = sealed_roots(&shard);
+    let known: [&[Copy]; 3] = [
+        &[Copy::Sealed],
+        &[Copy::Other, Copy::Sealed],
+        &[Copy::Unreachable, Copy::Other, Copy::Sealed],
+    ];
+    for (signer, copies) in shard.signers.iter().zip(known) {
+        let stores = stores();
+        let archives = Archives::new(&shard, &stores, copies);
+        let (engine, handle, _events) = member_engine(&shard, signer, &stores);
+        assert!(!engine.data_ready.load(std::sync::atomic::Ordering::Acquire));
+        let outcomes = recover(&archives, signer, engine, &handle, copies.len()).await;
+        assert_eq!(
+            roots(&shard, &stores),
+            sealed,
+            "members_differ: {copies:?} gave {outcomes:?}"
+        );
+        assert!(
+            waited_for_sealed(&outcomes, copies.len() - 1),
+            "{outcomes:?}"
+        );
+    }
+}
+
+/// A member that holds the sealed state keeps its vote when others propose
+/// from another state: it was gated for a sync that found nothing to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_heal_at_the_base_on_the_sealed_state_ends_able_to_vote() {
+    let shard = recreated();
+    let stores = stores();
+    let (mut engine, handle, mut events) = staged(&shard, &stores).await;
+    let ready = engine.data_ready.clone();
+    disagree(&mut engine);
+    let requested = state_requests(&mut events);
+    let archives = Archives::new(&shard, &stores, &[Copy::Sealed]);
+    let outcomes = recover(&archives, &shard.signers[0], engine, &handle, requested).await;
+    assert!(
+        ready.load(std::sync::atomic::Ordering::Acquire),
+        "vote_gated_for_good: {requested} requested, {outcomes:?}"
+    );
+    assert_eq!(roots(&shard, &stores), sealed_roots(&shard));
+}
+
+/// A member at the base whose state is not the sealed one installs that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_heal_at_the_base_on_other_state_ends_on_the_sealed_state() {
+    let shard = recreated();
+    let stores = stores();
+    let (mut engine, handle, mut events) = staged(&shard, &stores).await;
+    install_other(&shard, &stores);
+    assert_ne!(roots(&shard, &stores), sealed_roots(&shard));
+    disagree(&mut engine);
+    assert_eq!(state_requests(&mut events), 1, "other_state_kept");
+    assert!(!engine.data_ready.load(std::sync::atomic::Ordering::Acquire));
+    let archives = Archives::new(&shard, &stores, &[Copy::Sealed]);
+    let outcomes = recover(&archives, &shard.signers[0], engine, &handle, 1).await;
+    assert_eq!(
+        roots(&shard, &stores),
+        sealed_roots(&shard),
+        "other_state_kept: {outcomes:?}"
+    );
+    assert!(waited_for_sealed(&outcomes, 0), "{outcomes:?}");
+}
+
+/// Other state than sealed admits no vote, whoever brought it: neither the
+/// check for staged data nor the end of a shard sync takes it. The check asks
+/// for the sealed state, at the pace of the start's requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn other_state_at_the_base_admits_no_vote() {
+    let shard = recreated();
+    let stores = stores();
+    let (mut engine, handle, mut events) = engine(&shard, &stores);
+    install_other(&shard, &stores);
+    let ready = engine.data_ready.clone();
+    let voting = || ready.load(std::sync::atomic::Ordering::Acquire);
+    engine.request_data_bootstrap_if_unstaged();
+    engine.request_data_bootstrap_if_unstaged();
+    assert!(!voting(), "other_state_counted_as_staged");
+    assert_eq!(
+        state_requests(&mut events),
+        1,
+        "base_state_requests_unpaced"
+    );
+    let synced = async {
+        let message = AppEngineMessage::ShardSyncCompleted { synced_to_frame: 0 };
+        assert!(handle.msg_tx.send(message).await.is_ok());
+        // Answered after the message above.
+        handle.unstaged_inherited_base().await.unwrap().unwrap()
+    };
+    tokio::select! {
+        () = engine.run(signer_source(&shard.signers[0])) => panic!("the engine stopped"),
+        base = synced => assert!(!base.state_held),
+    }
+    assert!(!voting(), "synced_other_state_admitted");
+}
+
+/// Without certified roots for the origins' state nothing tells copies apart:
+/// the member starts from the archive's, and a heal installs it anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_base_without_certified_roots_starts_from_an_archives_copy() {
+    let shard = recreated_with(1, false);
+    let stores = stores();
+    let archives = Archives::new(&shard, &stores, &[Copy::Sealed]);
+    let (mut engine, handle, mut events) = engine(&shard, &stores);
+    let base = engine.unstaged_inherited_base().unwrap().unwrap();
+    assert!(base.anchors.is_empty());
+    install_other(&shard, &stores);
+    engine
+        .complete_inherited_base(base.session, Some(shard.old_frame.clone()))
+        .await
+        .expect("uncertified_start_refused");
+    assert!(engine.data_ready.load(std::sync::atomic::Ordering::Acquire));
+    state_requests(&mut events);
+    disagree(&mut engine);
+    assert_eq!(state_requests(&mut events), 1, "uncertified_heal_unserved");
+    let outcomes = recover(&archives, &shard.signers[0], engine, &handle, 1).await;
+    assert!(
+        matches!(
+            outcomes[..],
+            [(Ok(ShardRecoveryProgress::Inherited { pinned: false }), true)]
+        ),
+        "uncertified_heal_unserved: {outcomes:?}"
+    );
+    assert_eq!(archives.asked(), [(Copy::Sealed, false)]);
+}

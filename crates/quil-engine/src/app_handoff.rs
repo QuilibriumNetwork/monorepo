@@ -2349,6 +2349,109 @@ pub fn origin_anchors(
     Ok(anchors)
 }
 
+/// What a session of a re-created shard starts from. A split or merge can
+/// name a filter that ran before: its new session is based at the filter's
+/// last sealed frame, while its state is that of the other shards it was
+/// authorized from. Nothing a member holds under the filter is that state,
+/// and the filter's own frame at the base only numbers the chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InheritedBase {
+    /// The session's id.
+    pub session: [u8; 32],
+    pub generation: u64,
+    pub frame: u64,
+    /// The identity GLOBAL sealed for the filter's frame at the base.
+    pub digest: [u8; 32],
+    /// The origins' sealed state ([`origin_anchors`]); empty when any part
+    /// has no certified roots.
+    pub anchors: Vec<(Vec<u8>, [[u8; 32]; 4])>,
+    /// This member's committed state is the origins' sealed state.
+    pub state_held: bool,
+    /// The filter's frame at the base is this member's clock head.
+    pub frame_held: bool,
+    /// GLOBAL executed a frame of the session: archives serve its state.
+    pub executed: bool,
+}
+
+impl InheritedBase {
+    /// Whether this member holds all its session starts from.
+    pub fn held(&self) -> bool {
+        self.state_held && self.frame_held
+    }
+
+    /// Whether GLOBAL sealed roots for all of the state, and this member's
+    /// differ from them.
+    pub fn state_refused(&self) -> bool {
+        !self.anchors.is_empty() && !self.state_held
+    }
+}
+
+/// The [`InheritedBase`] of `filter`'s current session, for a member whose
+/// cursor is at or below it. `None` when the session continues the filter's
+/// own chain, starts at frame 0, or `cursor` is past its base.
+pub fn inherited_base(
+    global: &Arc<HypergraphCrdt>,
+    shard: &Arc<HypergraphCrdt>,
+    clock: &dyn ClockStore,
+    filter: &[u8],
+    cursor: u64,
+) -> Result<Option<InheritedBase>> {
+    let view = CommittedView::capture(global)?;
+    let Some(session) = handoff::head(&view, filter)? else {
+        return Ok(None);
+    };
+    if session.generation == 0 || session.base_frame == 0 || cursor > session.base_frame {
+        return Ok(None);
+    }
+    let origins = match effective_origins(&view, &session) {
+        Ok(effective) => effective.origins,
+        Err(QuilError::ExecutionUnavailable(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if origins.is_empty() || origins.iter().any(|(source, _)| source.filter == filter) {
+        return Ok(None);
+    }
+    let Some(digest) = sealed_frame_digest_in(&view, filter, session.base_frame)? else {
+        return Ok(None);
+    };
+    let anchors = origin_anchors(global, filter)?;
+    let mut state_held = !anchors.is_empty();
+    for (source, roots) in &anchors {
+        state_held = state_held && shard.capture_committed_shard(source)?.roots == *roots;
+    }
+    let frame_held = match clock.get_latest_shard_clock_frame(filter) {
+        Ok(head) => is_frame(&head, filter, session.base_frame, &digest)?,
+        Err(QuilError::NotFound(_)) => false,
+        Err(error) => return Err(error),
+    };
+    let id = session.id()?;
+    Ok(Some(InheritedBase {
+        session: id,
+        generation: session.generation,
+        frame: session.base_frame,
+        digest,
+        anchors,
+        state_held,
+        frame_held,
+        executed: handoff::session_tip(&view, &id)?.is_some(),
+    }))
+}
+
+/// Whether `frame` is `filter`'s frame `number` of identity `digest`.
+pub(crate) fn is_frame(
+    frame: &quil_types::proto::global::AppShardFrame,
+    filter: &[u8],
+    number: u64,
+    digest: &[u8; 32],
+) -> Result<bool> {
+    let Some(header) = frame.header.as_ref() else {
+        return Ok(false);
+    };
+    Ok(header.address == filter
+        && header.frame_number == number
+        && quil_crypto::poseidon::hash_bytes_to_32(&header.output)? == *digest)
+}
+
 /// A shard head past its session's fence that this node cannot rewind: the
 /// frames above the fence are the fenced predecessor's, which the fence
 /// discarded, and the frames or state the rewind needs are not held here.

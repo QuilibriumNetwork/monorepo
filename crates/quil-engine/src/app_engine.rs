@@ -33,6 +33,8 @@ use crate::outage::OutageEvent;
 
 #[path = "app_parent.rs"]
 mod app_parent;
+#[path = "app_inherited_base.rs"]
+mod inherited_base;
 #[path = "app_seat_prewarm.rs"]
 mod seat_prewarm;
 use crate::consensus_wire;
@@ -183,6 +185,18 @@ pub enum AppEngineMessage {
     /// (`app_handoff::sealed_state_mismatch`).
     SealedStateMismatch {
         reply: tokio::sync::oneshot::Sender<Option<crate::app_handoff::SealedStateMismatch>>,
+    },
+    /// What this worker's session starts from, when it does not hold it
+    /// ([`AppConsensusEngine::unstaged_inherited_base`]).
+    InheritedBase {
+        reply: tokio::sync::oneshot::Sender<Result<Option<crate::app_handoff::InheritedBase>>>,
+    },
+    /// A sync installed what `session` starts from
+    /// ([`AppConsensusEngine::complete_inherited_base`]).
+    InheritedBaseSynced {
+        session: [u8; 32],
+        frame: Option<quil_types::proto::global::AppShardFrame>,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
     /// The fence of the re-anchor this shard owes, if any
     /// (`app_handoff::ReanchorMarker`).
@@ -4433,6 +4447,9 @@ pub struct AppConsensusEngine {
     /// Republished until GLOBAL state records it; the sealed session is never
     /// restarted, since every later view could only nullify.
     sealed_session: Option<([u8; 32], Vec<u8>)>,
+    /// The start of a session whose shard was re-created
+    /// ([`Self::admit_inherited_base`]).
+    inherited_base: inherited_base::InheritedBaseProgress,
     /// When this member last published its closing certificate.
     seal_published_at: Option<std::time::Instant>,
     /// The partial drain this member last published and the view moves
@@ -4696,6 +4713,7 @@ impl AppConsensusEngine {
             own_votes: Default::default(),
             private_parents: None,
             sealed_session: None,
+            inherited_base: Default::default(),
             seal_published_at: None,
             seal_follow: Default::default(),
             seal_drain_progress: Default::default(),
@@ -6067,6 +6085,9 @@ impl AppConsensusEngine {
         if self.holds_no_shard_state() {
             return Some(GENESIS_WITHOUT_STATE);
         }
+        if self.lineage_before_recreation() {
+            return Some(inherited_base::LINEAGE_BEFORE_RECREATION);
+        }
         self.data_import_hold_bound(now)
             .then_some(DATA_IMPORT_HOLD_INSTALL)
     }
@@ -6691,10 +6712,11 @@ impl AppConsensusEngine {
             || ("unknown".to_string(), "unknown".to_string()),
             |(generation, origins)| (generation.to_string(), origins.to_string()),
         );
-        // Not handled yet: a member with a local lineage has no path to
-        // install the origin-pinned state of a session whose origins are
-        // other shards'. The ordinary sync replays its lineage, which cannot
-        // chain onto that session; the line says so, for a report.
+        // A session whose origins are other shards' installs their state over
+        // a lineage at or below its base ([`Self::admit_inherited_base`]).
+        // Not handled yet: a lineage past that base. The ordinary sync
+        // replays it, which cannot chain onto that session; the line says so,
+        // for a report.
         let lineage = self
             .clock_store
             .get_latest_shard_clock_frame(&self.filter)
@@ -8880,21 +8902,30 @@ impl AppConsensusEngine {
             return Ok(None);
         }
         // The certificate is verified above; the rest without it.
+        Ok(self
+            .output_binds_header(frame)?
+            .then(|| header.state_roots.clone()))
+    }
+
+    /// Whether `frame`'s output, authenticated by the caller, is the one its
+    /// header produces, so that the header is authentic too.
+    fn output_binds_header(
+        &mut self,
+        frame: &quil_types::proto::global::AppShardFrame,
+    ) -> Result<bool> {
         let mut bare = frame.clone();
         if let Some(header) = bare.header.as_mut() {
             header.public_key_signature_bls48581 = None;
         }
         let validator = self.frame_validator();
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             validator.validate_linked_without_storage(&bare)
-        })) {
-            Ok(Ok(true)) => Ok(Some(header.state_roots.clone())),
-            Ok(Ok(false)) => Ok(None),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(QuilError::Internal(
+        }))
+        .unwrap_or_else(|_| {
+            Err(QuilError::Internal(
                 "base attestation validation panicked".into(),
-            )),
-        }
+            ))
+        })
     }
 
     /// Keep why the shard sync's archive anchor was refused, for the warning
@@ -9738,6 +9769,9 @@ impl AppConsensusEngine {
                 .store(true, std::sync::atomic::Ordering::Release);
             return;
         }
+        if !self.base_state_request_due() {
+            return;
+        }
         self.tip_gate
             .recovery(self.last_materialized_frame, std::time::Instant::now());
         let _ = self
@@ -10100,6 +10134,12 @@ impl AppConsensusEngine {
                             };
                             let _ = reply.send(mismatch);
                         }
+                        Some(AppEngineMessage::InheritedBase { reply }) => {
+                            let _ = reply.send(self.unstaged_inherited_base());
+                        }
+                        Some(AppEngineMessage::InheritedBaseSynced { session, frame, reply }) => {
+                            let _ = reply.send(self.complete_inherited_base(session, frame).await);
+                        }
                         Some(AppEngineMessage::ReanchorFence { reply }) => {
                             use crate::prover_tree_syncer::ReanchorAttempt;
                             self.absorb_reanchor_yield();
@@ -10170,6 +10210,14 @@ impl AppConsensusEngine {
                                 continue;
                             }
                             bounded_warn::note_shard_retry(SYNC_CHECKPOINT, &self.filter, synced_to_frame, None::<&QuilError>);
+                            if !matches!(self.base_state_refused(), Ok(false)) {
+                                if let Some(attempts) = bounded_warn::due("synced state refused at the session base", &self.filter, &[]) {
+                                    warn!(attempts, core_id = self.core_id, filter = hex::encode(&self.filter), scope = "archive",
+                                        "a shard sync left other state than GLOBAL sealed for this session's base; not \
+                                        voting on it; it ends when an archive supplies the sealed state or a frame of the session");
+                                }
+                                continue;
+                            }
                             // Covered data is now staged — un-gate propose/vote.
                             self.inherit_pending.store(false, std::sync::atomic::Ordering::Release);
                             self.data_ready.store(true, std::sync::atomic::Ordering::Release);
@@ -12344,14 +12392,22 @@ impl AppConsensusEngine {
         {
             return;
         }
-        warn!(core_id = self.core_id, filter = hex::encode(&self.filter), mismatches,
-            seal_roots_agreed = agreed, seal_roots_differed = differed,
-            materialized = self.last_materialized_frame, reason,
-            "this member's state matches no one else's and no frame materializes: inheriting the shard's range from an archive");
         self.pre_state_heal = (seen, Some(std::time::Instant::now()));
         self.pre_state_mismatches.store(0, Ordering::Release);
         self.seal_roots.0.store(0, Ordering::Release);
         self.seal_roots.1.store(0, Ordering::Release);
+        if self.base_state_certified() {
+            warn!(core_id = self.core_id, filter = hex::encode(&self.filter), mismatches,
+                seal_roots_agreed = agreed, seal_roots_differed = differed,
+                materialized = self.last_materialized_frame, reason, scope = "other members",
+                "this member holds the state GLOBAL sealed for its session's base, and others propose from another: \
+                it keeps its state and votes; frames resume once a quorum holds the sealed state");
+            return;
+        }
+        warn!(core_id = self.core_id, filter = hex::encode(&self.filter), mismatches,
+            seal_roots_agreed = agreed, seal_roots_differed = differed,
+            materialized = self.last_materialized_frame, reason,
+            "this member's state matches no one else's and no frame materializes: inheriting the shard's range from an archive");
         self.inherit_pending.store(true, Ordering::Release);
         self.data_ready.store(false, Ordering::Release);
         let _ = self
@@ -12364,12 +12420,14 @@ impl AppConsensusEngine {
     /// Whether this member's own CRDT holds committed data in the covered
     /// subtree. Unified trees are read directly from the persisted forest;
     /// metadata buckets may be absent after sync. Empty subtrees require the
-    /// authenticated bootstrap/replay path before readiness becomes sticky, and
-    /// so does a subtree this store cannot read whole.
+    /// authenticated bootstrap/replay path before readiness becomes sticky.
+    /// So do a subtree this store cannot read whole and, at a session's
+    /// inherited base, other state than its origins sealed.
     fn covered_data_staged(&self) -> bool {
         if self
             .inherit_pending
             .load(std::sync::atomic::Ordering::Acquire)
+            || !matches!(self.base_state_refused(), Ok(false))
         {
             return false;
         }
@@ -12857,6 +12915,7 @@ impl AppConsensusEngine {
                     )));
                 }
             } else {
+                self.admit_inherited_base().await?;
                 let _probe = probe::section(probe::Section::SessionGenesis);
                 let view =
                     quil_execution::global_intrinsic::handoff::CommittedView::capture(global)?;
@@ -21088,6 +21147,8 @@ fn refused_check(error: &QuilError, text: &str) -> &'static str {
         "outgoing history unrecovered"
     } else if text.contains("to look through") {
         "session chain unresolvable"
+    } else if text.contains(inherited_base::ORIGINS_STATE_WAIT) {
+        "staging shard data"
     } else if quil_execution::global_intrinsic::handoff::global_sync_in_progress(error) {
         "awaiting GLOBAL state sync"
     } else if text.contains(REANCHOR_IN_PROGRESS) {
@@ -21434,6 +21495,18 @@ fn classify_start_refusal(error: &QuilError, context: &StartContext) -> StartRef
             format!("this worker's prover is not seated in the committee (allocation status {} at GLOBAL frame {}); \
                 start refused with: {text}", seat.describe(), seat.global_frame),
             ThisNode, action, true,
+        );
+    }
+    if text.contains(inherited_base::ORIGINS_STATE_WAIT) {
+        // One key: the sync's progress in the text is no new refusal.
+        return refusal(
+            inherited_base::ORIGINS_STATE_WAIT.into(),
+            text,
+            ExpectedWait(Awaited::Event("staging shard data")),
+            "a split or merge re-created this shard; the shard sync installs its origins' state from an archive, \
+                asked for once a minute, and the shard starts once it is in; if it persists, the reason is the sync's \
+                last error in this line",
+            true,
         );
     }
     const SUCCESSOR_WAIT: &str =
@@ -35759,7 +35832,7 @@ mod tests {
 
     /// A production-like worker store: state and clock records share one
     /// RocksDB, with the unified tree and forest.
-    fn shared_db_manager() -> (
+    pub(super) fn shared_db_manager() -> (
         Arc<quil_store::RocksDb>,
         Arc<quil_store::RocksClockStore>,
         Arc<quil_execution::ExecutionEngineManager>,
@@ -35793,7 +35866,7 @@ mod tests {
     /// Write the coin-block records (frontier and root) of two blocks the
     /// shard `[false, false, false]` owns, without the private block summary,
     /// as a data import leaves them, and commit them at `cursor`.
-    fn import_owned_coin_blocks(
+    pub(super) fn import_owned_coin_blocks(
         manager: &quil_execution::ExecutionEngineManager,
         application: [u8; 32],
         filter: &[u8],
@@ -36091,7 +36164,10 @@ mod tests {
 
     /// `filter`'s pre-state roots in `crdt` as voters and the archive replay
     /// compute them: the unified subtree commitments, an empty one as zeros.
-    fn sub_shard_roots(crdt: &quil_hypergraph::HypergraphCrdt, filter: &[u8]) -> Vec<Vec<u8>> {
+    pub(super) fn sub_shard_roots(
+        crdt: &quil_hypergraph::HypergraphCrdt,
+        filter: &[u8],
+    ) -> Vec<Vec<u8>> {
         [
             ("vertex", "adds"),
             ("vertex", "removes"),
@@ -39195,3 +39271,7 @@ mod moved_delivery_tests;
 #[cfg(test)]
 #[path = "app_engine_started_leader_tests.rs"]
 mod started_leader_tests;
+
+#[cfg(test)]
+#[path = "app_engine_inherited_base_tests.rs"]
+mod inherited_base_tests;

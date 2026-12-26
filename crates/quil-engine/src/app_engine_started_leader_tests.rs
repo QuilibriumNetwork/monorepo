@@ -131,7 +131,7 @@ fn commit_delivery(
 }
 
 /// A prover seated on `filter`.
-fn seated(public_key: Vec<u8>, address: Vec<u8>, filter: Vec<u8>) -> ProverInfo {
+pub(super) fn seated(public_key: Vec<u8>, address: Vec<u8>, filter: Vec<u8>) -> ProverInfo {
     ProverInfo {
         public_key,
         address,
