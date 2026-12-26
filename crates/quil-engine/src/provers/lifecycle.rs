@@ -28,6 +28,7 @@ use quil_types::consensus::{ProverRegistry, ProverShardSummary, ProverStatus};
 use quil_types::error::Result;
 
 use crate::halt_state::HaltState;
+use crate::provers::leave_waits::{LeaveCycle, LeaveWaits, Renewal};
 use crate::provers::proposer::{self, ShardDescriptor, Strategy};
 use crate::provers::seniority_guard::{penalised_departure, SeniorityGuard};
 use crate::worker::{manually_managed_filters, WorkerManager, WorkerView};
@@ -1087,6 +1088,8 @@ pub struct ProverLifecycle {
     /// Seats the capacity shed spares while their storage renewal is under
     /// way, with the frame it first did (`report_storage_spared`).
     storage_shed_spared: std::sync::Mutex<HashMap<Vec<u8>, u64>>,
+    /// Leaves that wait for their seat's renewal (`super::leave_waits`).
+    leave_waits: LeaveWaits,
     /// Rejected operator joins already reported, by filter and join frame
     /// (`report_rejected_joins`).
     rejected_joins_reported: std::sync::Mutex<std::collections::HashSet<(Vec<u8>, u64)>>,
@@ -1209,6 +1212,7 @@ impl ProverLifecycle {
             unbound_renewals_reported: std::sync::Mutex::new(HashMap::new()),
             unlanded_leaves_reported: Default::default(),
             storage_shed_spared: std::sync::Mutex::new(HashMap::new()),
+            leave_waits: LeaveWaits::default(),
             rejected_joins_reported: Default::default(),
             capacity_shield_reported: std::sync::Mutex::new(HashMap::new()),
             silence_shield_reported: std::sync::Mutex::new(HashMap::new()),
@@ -3038,6 +3042,27 @@ impl ProverLifecycle {
         }
     }
 
+    /// Why `allocation` joins, leaves or is about to, for the operator's view
+    /// at `frame`: its pending join or leave's reason
+    /// (`AllocationReasons::reason_or_inferred`), or `R` for an Active seat
+    /// whose leave waits for the seat's renewal (`super::leave_waits`).
+    pub fn allocation_reason(
+        &self,
+        allocation: &quil_types::consensus::ProverAllocationInfo,
+        allocations: &[quil_types::consensus::ProverAllocationInfo],
+        frame: u64,
+        worker_capacity: usize,
+    ) -> Option<String> {
+        if allocation.effective_status(frame) == quil_types::consensus::EffectiveStatus::Active {
+            let waits = self
+                .leave_waits
+                .since(&allocation.confirmation_filter, frame);
+            return waits.map(|_| "R".to_string());
+        }
+        self.allocation_reasons
+            .reason_or_inferred(allocation, allocations, frame, worker_capacity)
+    }
+
     /// Log where each draining worker stands, once per epoch while any
     /// drains (`super::draining`).
     fn log_drain_summary(
@@ -3092,6 +3117,7 @@ impl ProverLifecycle {
                     proposed.get(&w.filter).copied(),
                     shield_active,
                     selection.picks.contains(&w.filter),
+                    self.leave_waits.since(&w.filter, frame_number),
                 );
                 (w.core_id, w.filter.clone(), seat)
             })
@@ -3934,6 +3960,8 @@ impl ProverLifecycle {
             frame_number,
         );
         self.end_storage_spares(frame_number, &storage_protected, &expired_epoch_filters);
+        let renewing: std::collections::HashSet<Vec<u8>> =
+            expired_epoch_filters.iter().cloned().collect();
         // Nor may joins take the node past its capacity: every filter held or
         // bound occupies a slot, whichever worker record serves it. A join
         // published but not yet in the registry is not counted: after the
@@ -4273,7 +4301,10 @@ impl ProverLifecycle {
                     }
                 }})
                 .collect();
-            super::session_hosting::note_renewals_withheld(frame_number, withheld_renewals);
+            super::session_hosting::note_renewals_withheld(
+                frame_number,
+                withheld_renewals.iter().cloned(),
+            );
             if let Some((_, until)) = settling.first() {
                 if hosting.report_settling() {
                     tracing::info!(frame = frame_number, seats = settling.len(), settle_until = until,
@@ -4284,6 +4315,29 @@ impl ProverLifecycle {
             }
             renewals
         };
+        // Where each seat's renewal stands, for the leaves that wait for it.
+        let renewal_of = |filter: &Vec<u8>| {
+            if !active_filters.contains(filter) {
+                if renewing.contains(filter) {
+                    Renewal::Lapsed
+                } else {
+                    Renewal::Gone
+                }
+            } else if !held_over.contains_key(filter)
+                && !workers
+                    .iter()
+                    .any(|w| !w.manually_managed && &w.filter == filter)
+            {
+                Renewal::Unserved
+            } else if withheld_renewals.iter().any(|(f, _)| f == filter) {
+                Renewal::Withheld
+            } else if renewing.contains(filter) {
+                Renewal::Due
+            } else {
+                Renewal::Landed
+            }
+        };
+        let mut leave_cycle = LeaveCycle::default();
         // Seats a worker served at startup keep it until this decision,
         // which waits for the settle period's seats.
         if settling.is_empty() {
@@ -4447,7 +4501,19 @@ impl ProverLifecycle {
                 &storage_protected,
                 surplus_selection.picks.len(),
             );
-            let surplus = surplus_selection.picks.clone();
+            // A pick whose seat has not renewed waits (`super::leave_waits`),
+            // but one on a shard that is gone. A wait is no surplus leave:
+            // it holds off neither joins nor the sweep below.
+            let (held, surplus): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+                surplus_selection.picks.iter().cloned().partition(|f| {
+                    !retired.contains(f)
+                        && !settled_split_away(f)
+                        && self.leave_waits.holds(f, renewal_of(f), frame_number)
+                });
+            leave_cycle.picked.extend(surplus_selection.picks.clone());
+            leave_cycle
+                .held
+                .extend(held.into_iter().map(|f| (f, "surplus")));
             if !surplus.is_empty() {
                 let last_join = self.allocator.last_join_attempt();
                 let cooldown_ok = last_join == 0
@@ -5400,6 +5466,38 @@ impl ProverLifecycle {
                 guard.withheld(frame_number, "proposal", &penalty_withheld);
             }
 
+            // The score, swap and overcapacity leaves wait for their seats'
+            // renewals (`super::leave_waits`), all while any of them or a
+            // surplus leave does: one sent alone would hold off the rest's
+            // replacements until it departs. Seats left for another cause
+            // too go now.
+            let may_wait = |f: &Vec<u8>| {
+                (leave_plan.filters.contains(f) || overcapacity_filters.contains(f))
+                    && !empty_allocated_filters.contains(f)
+                    && !unrecoverable_orphan_filters.contains(f)
+                    && !split_parent_filters.contains(f)
+                    && !retired_filters.contains(f)
+            };
+            for f in leave_candidates.iter().filter(|f| may_wait(f)) {
+                if self.leave_waits.holds(f, renewal_of(f), frame_number)
+                    && !leave_cycle.held.iter().any(|(held, _)| held == f)
+                {
+                    let cause = if leave_plan.halt_risk_swaps.contains(f) {
+                        "halt_risk_swap"
+                    } else if leave_plan.filters.contains(f) {
+                        "score"
+                    } else {
+                        "overcapacity"
+                    };
+                    leave_cycle.held.push((f.clone(), cause));
+                }
+            }
+            leave_cycle.picked.extend(leave_candidates.iter().cloned());
+            leave_cycle.complete = true;
+            if !leave_cycle.held.is_empty() {
+                leave_candidates.retain(|f| !may_wait(f));
+            }
+
             if leave_candidates.len() > MAX_PROPOSALS_PER_CYCLE {
                 leave_candidates.truncate(MAX_PROPOSALS_PER_CYCLE);
             }
@@ -5953,6 +6051,7 @@ impl ProverLifecycle {
                     &held_descriptors,
                     self.strategy,
                     &penalised_rejections,
+                    own_allocations,
                 );
                 for (filter, joining, reason) in proposal_reasons {
                     let accepted = actions.iter().any(|a| match a {
@@ -5976,6 +6075,17 @@ impl ProverLifecycle {
                     frame_number,
                 );
                 self.commit_plan_attempts(&actions, frame_number, forced_rejection);
+                let sent: Vec<Vec<u8>> = actions
+                    .iter()
+                    .filter_map(|a| match a {
+                        LifecycleAction::ProposeLeave { filters, .. } => Some(filters),
+                        _ => None,
+                    })
+                    .flatten()
+                    .cloned()
+                    .collect();
+                self.leave_waits
+                    .settle(frame_number, &leave_cycle, &sent, renewal_of);
                 self.commit_seat_lends(&actions, &offered_lends, frame_number);
                 if !draining_cores.is_empty() {
                     self.note_drain_leaves(
@@ -6048,15 +6158,23 @@ fn leave_rejection_reason(
 /// One line per leave the node has just rejected: nothing else tells the
 /// operator, whose seat only reads Active again. `new_rejections` holds each
 /// leave once (`LeaveDecisions::commit`), so a leave logs once however often
-/// the plan repeats its rejection, including across a restart.
+/// the plan repeats its rejection, including across a restart. With the epoch
+/// the seat is registered through, and whether it lapses until it renews.
 fn log_leave_rejections(
     frame_number: u64,
     new_rejections: &[(Vec<u8>, u64)],
     held: &[ShardDescriptor],
     strategy: Strategy,
     penalised: &[Vec<u8>],
+    allocations: &[quil_types::consensus::ProverAllocationInfo],
 ) {
     for (filter, leave_frame) in new_rejections {
+        let registered_epoch = allocations
+            .iter()
+            .find(|a| &a.confirmation_filter == filter)
+            .map(|a| a.epoch);
+        let lapsed_until_renewal = registered_epoch
+            .map(|epoch| epoch < quil_types::consensus::epoch_for_frame(frame_number));
         let reason = leave_rejection_reason(
             held.iter().find(|d| &d.filter == filter),
             strategy,
@@ -6070,7 +6188,7 @@ fn log_leave_rejections(
              and send the leave again"
         };
         info!(frame = frame_number, filter = %hex::encode(filter), leave_frame, reason, action,
-            scope = "local",
+            registered_epoch, lapsed_until_renewal, scope = "local",
             "lifecycle: rejecting a leave, not a manual worker's; the seat returns to Active");
     }
 }
@@ -13200,21 +13318,35 @@ mod proposal_loop_tests {
         }
     }
 
+    /// The leaves that began to wait for their seats' renewals
+    /// (`super::leave_waits`), as an evaluation logged them.
+    fn waiting_leaves(logged: &str) -> Vec<Vec<u8>> {
+        logged
+            .lines()
+            .filter(|line| line.contains("a leave waits for its seat's renewal"))
+            .map(|line| {
+                let filter = line.split(" filter=").nth(1).unwrap();
+                hex::decode(filter.split(' ').next().unwrap()).unwrap()
+            })
+            .collect()
+    }
+
     /// Oct28: the overcapacity shed picked the worst-scoring seat while its
     /// storage for the next epoch was encoding; the leave skipped the seat's
     /// renewal and it lost its storage registration for the epoch. A seat
     /// whose storage is encoding or encoded is spared while the renewal's
-    /// grace frame is ahead; the next-worst seat goes instead.
+    /// grace frame is ahead; the next-worst seat goes instead. With no storage
+    /// under way the worst seat is picked, and its leave waits for its renewal.
     #[test]
     fn overcapacity_sheds_another_seat_while_the_worst_ones_storage_renews() {
         let _epoch = super::buckets_tests::epoch_length_guard();
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(0));
         let address = vec![0xCDu8; 32];
         let (a1, a2, a3) = (filter_bytes(0xA1), filter_bytes(0xA2), filter_bytes(0xA3));
-        for (storage, shed) in [
-            (None, a1.clone()),
-            (Some(RenewalStorage::Encoding), a2.clone()),
-            (Some(RenewalStorage::Encoded), a2.clone()),
+        for (storage, shed, waits) in [
+            (None, Vec::new(), vec![a1.clone()]),
+            (Some(RenewalStorage::Encoding), vec![a2.clone()], Vec::new()),
+            (Some(RenewalStorage::Encoded), vec![a2.clone()], Vec::new()),
         ] {
             // Two workers and three seats with room for three: the surplus
             // path sheds nothing, the overcapacity shed one. 0xA3, the best,
@@ -13238,26 +13370,25 @@ mod proposal_loop_tests {
                 note_storage(&lc, 790, &a1, storage);
             }
             lc.set_prover_root_verified_frame(800);
-            let actions = lc.evaluate(800, 1, reg.as_ref(), wm.as_ref()).unwrap();
+            let (actions, logged) = evaluate_logged(&lc, 800, reg.as_ref(), wm.as_ref());
             assert_eq!(
-                proposed_leaves(&actions),
-                vec![shed],
+                (proposed_leaves(&actions), waiting_leaves(&logged)),
+                (shed, waits),
+                "{storage:?}: (leaves sent, leaves that wait): {actions:?}"
+            );
+            assert_eq!(
+                renewed(&actions),
+                vec![a1.clone()],
                 "{storage:?}: {actions:?}"
             );
-            // A leave of a seat outranks its renewal in the compiled plan.
-            let renews = if storage.is_some() {
-                vec![a1.clone()]
-            } else {
-                Vec::new()
-            };
-            assert_eq!(renewed(&actions), renews, "{storage:?}: {actions:?}");
         }
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     }
 
     /// When every seat the capacity shed could take has its storage renewal
     /// under way, the shed waits, bounded: it takes the worst seat once that
-    /// seat's renewal lands, or at the renewal's grace frame if it has not.
+    /// seat's renewal lands, or at the renewal's grace frame if it has not,
+    /// when the leave waits for the renewal itself.
     /// Each spare is reported as it starts and as it ends.
     #[test]
     fn the_capacity_shed_waits_for_storage_renewals_until_they_land_or_the_grace_passes() {
@@ -13324,10 +13455,16 @@ mod proposal_loop_tests {
                 grace_frame
             };
             let (actions, logged) = evaluate(frame);
+            let picked = vec![worst.clone()];
             assert_eq!(
-                proposed_leaves(&actions),
-                vec![worst.clone()],
-                "landed {landed}: the worst seat goes once spared no more: {actions:?}"
+                (proposed_leaves(&actions), waiting_leaves(&logged)),
+                if landed {
+                    (picked, Vec::new())
+                } else {
+                    (Vec::new(), picked)
+                },
+                "landed {landed}: (leaves sent, leaves that wait), the worst seat once spared no \
+                 more: {actions:?}"
             );
             assert_eq!(logged.matches(spares_end).count(), 1, "{logged}");
             let reason = if landed {
@@ -13516,9 +13653,10 @@ mod proposal_loop_tests {
             lc.set_prover_root_verified_frame(frame);
             evaluate_logged(&lc, frame, reg.as_ref(), wm.as_ref())
         };
-        // Control: nothing encoding, the plan picks its sources.
-        let (actions, _) = run(800, &[]);
-        let sources = proposed_leaves(&actions);
+        // Control: nothing encoding, the plan picks its sources. No seat has
+        // renewed, so each pick's leave waits.
+        let (actions, logged) = run(800, &[]);
+        let sources = waiting_leaves(&logged);
         assert!(
             !sources.is_empty(),
             "control proposes replacements: {actions:?}"
@@ -13526,7 +13664,7 @@ mod proposal_loop_tests {
 
         // The same seats mid-encode are not sources; others go instead.
         let (actions, logged) = run(800, &sources);
-        let spared = proposed_leaves(&actions);
+        let spared = waiting_leaves(&logged);
         assert!(
             spared.iter().all(|f| !sources.contains(f)),
             "replacement plan picked a seat whose next-epoch storage is encoding as its source: \
@@ -13538,20 +13676,21 @@ mod proposal_loop_tests {
                 && logged.contains("path=\"replacement\""),
             "{logged}"
         );
-        assert_eq!(renewed(&actions).len(), 8 - spared.len(), "{actions:?}");
+        assert_eq!(renewed(&actions).len(), 8, "{actions:?}");
 
         // Every seat encoding: no source, no leave, until the grace frame.
         let all: Vec<Vec<u8>> = (1..=8u8).map(|c| filter_bytes(0xA0 + c)).collect();
-        let (actions, _) = run(800, &all);
+        let (actions, logged) = run(800, &all);
         assert!(proposed_leaves(&actions).is_empty(), "{actions:?}");
+        assert!(waiting_leaves(&logged).is_empty(), "{logged}");
 
         // At the grace frame the replacement proceeds as in the control.
-        let (control, _) = run(1056, &[]);
-        let (actions, _) = run(1056, &all);
-        assert!(!proposed_leaves(&control).is_empty(), "{control:?}");
+        let (_, control) = run(1056, &[]);
+        let (actions, logged) = run(1056, &all);
+        assert!(!waiting_leaves(&control).is_empty(), "{control}");
         assert_eq!(
-            proposed_leaves(&actions),
-            proposed_leaves(&control),
+            waiting_leaves(&logged),
+            waiting_leaves(&control),
             "past the grace frame the encoding spares nothing: {actions:?}"
         );
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
@@ -13622,9 +13761,10 @@ mod proposal_loop_tests {
                 && logged.contains(&format!("{}:encoding", hex::encode(&a1))),
             "{logged}"
         );
-        // Control: a store with no note sheds the worst seat.
-        let (actions, _) = first_shed(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
-        assert_eq!(proposed_leaves(&actions), vec![a1], "{actions:?}");
+        // Control: a store with no note picks the worst seat, whose leave
+        // waits for its renewal.
+        let (_, logged) = first_shed(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        assert_eq!(waiting_leaves(&logged), vec![a1], "{logged}");
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     }
 
@@ -16641,7 +16781,7 @@ mod proposal_loop_tests {
     /// A seat with no slot whose storage renewal is under way is spared,
     /// and no credited seat leaves in its place: the shed waits
     /// (`ShedOrder::pick`). Once the renewal's grace frame passes, the
-    /// spared seat leaves.
+    /// spared seat is picked, and leaves once it renews.
     #[test]
     fn a_spared_seat_with_no_slot_is_not_replaced_by_a_credited_one() {
         let _epoch = super::buckets_tests::epoch_length_guard();
@@ -16676,9 +16816,9 @@ mod proposal_loop_tests {
         note_storage(&lc, 790, &spared, RenewalStorage::Encoding);
         let evaluate = |frame: u64| {
             lc.set_prover_root_verified_frame(frame);
-            lc.evaluate(frame, 1, reg.as_ref(), wm.as_ref()).unwrap()
+            evaluate_logged(&lc, frame, reg.as_ref(), wm.as_ref())
         };
-        let actions = evaluate(800);
+        let (actions, _) = evaluate(800);
         println!("REACH spare-wait");
         assert_eq!(
             proposed_leaves(&actions),
@@ -16686,11 +16826,11 @@ mod proposal_loop_tests {
             "SPARE-WAIT: no credited seat leaves in place of the spared seat with no slot: \
              {actions:?}"
         );
-        let actions = evaluate(grace_frame);
+        let (actions, logged) = evaluate(grace_frame);
         assert_eq!(
-            proposed_leaves(&actions),
-            vec![spared],
-            "SPARE-END: past the grace frame the seat with no slot leaves: {actions:?}"
+            (proposed_leaves(&actions), waiting_leaves(&logged)),
+            (Vec::new(), vec![spared]),
+            "SPARE-END: past the grace frame the seat with no slot is picked: {actions:?}"
         );
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     }
@@ -17355,7 +17495,8 @@ mod proposal_loop_tests {
     /// A seat with no slot whose storage renewal is under way is no source
     /// for a score replacement, nor is a credited seat in its place: the
     /// plan waits, as the capacity shed does (`ShedOrder::pick`). Once the
-    /// renewal's grace frame passes, the seat with no slot leaves.
+    /// renewal's grace frame passes, the seat with no slot is picked, and
+    /// leaves once it renews.
     #[test]
     fn a_score_replacement_waits_for_a_seat_with_no_slot_to_renew() {
         let _epoch = super::buckets_tests::epoch_length_guard();
@@ -17384,11 +17525,11 @@ mod proposal_loop_tests {
                 "the wait is reported once: {logged}"
             );
         }
-        let (actions, _) = evaluate(grace_frame);
+        let (actions, logged) = evaluate(grace_frame);
         assert_eq!(
-            proposed_leave_filters(&actions),
-            vec![strong],
-            "REPLACE-WAIT-END: past the grace frame the seat with no slot leaves: {actions:?}"
+            (proposed_leave_filters(&actions), waiting_leaves(&logged)),
+            (Vec::new(), vec![strong]),
+            "REPLACE-WAIT-END: past the grace frame the seat with no slot is picked: {actions:?}"
         );
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     }
@@ -19436,9 +19577,114 @@ mod proposal_loop_tests {
             "expected lexicographically-last filter rejected"
         );
     }
+
+    /// The line for a rejected leave says whether the seat it returns has
+    /// lapsed: one sent before the seat renewed gets back a seat registered
+    /// only through the epoch before.
+    #[test]
+    fn a_rejected_leave_says_whether_its_seat_lapsed() {
+        let _epoch = super::buckets_tests::epoch_length_guard();
+        let held = filter_bytes(0xA1);
+        for (registered, lapsed) in [(0u64, true), (1, false)] {
+            let (wm, reg, lc) = pending_leave(allocated_worker(1, held.clone()), 53, 10, true);
+            let mut leaving = alloc(held.clone(), ProverStatus::Leaving, 10);
+            leaving.leave_frame_number = 10;
+            leaving.epoch = registered;
+            reg.set_prover(prover(vec![0xCD; 32], vec![leaving]));
+            let (_, logged) = evaluate_logged(&lc, 720, reg.as_ref(), wm.as_ref());
+            let lines = leave_rejection_lines(&logged);
+            assert!(
+                lines.len() == 1
+                    && lines[0].contains(&format!("registered_epoch={registered} "))
+                    && lines[0].contains(&format!("lapsed_until_renewal={lapsed} ")),
+                "REJECT-FIELDS: registered through epoch {registered}: {lines:?}"
+            );
+        }
+    }
+
+    /// While a draining seat's leave waits, the operator's view gives its
+    /// reason as `R` and the draining summary names the wait; the kept seat
+    /// has neither.
+    #[test]
+    fn a_waiting_leave_shows_in_the_seat_and_the_draining_summary() {
+        let _epoch = super::buckets_tests::epoch_length_guard();
+        let address = vec![0xCDu8; 32];
+        let (kept, held) = (filter_bytes(0xA1), filter_bytes(0xA2));
+        let wm = Arc::new(ConfigurableWorkerManager::new());
+        wm.add(allocated_worker(1, kept.clone()));
+        wm.add(allocated_worker(2, held.clone()));
+        wm.set_configured_count(1);
+        let reg = Arc::new(ConfigurableRegistry::new());
+        let mut seats = vec![renewing(kept.clone()), renewing(held.clone())];
+        reg.set_prover(prover(address.clone(), seats.clone()));
+        reg.set_summaries(sized_summaries(&[kept, held]));
+        let lc = make_lifecycle(address.clone(), wm.clone(), reg.clone());
+        lc.set_prover_root_verified_frame(800);
+        let (actions, logged) = evaluate_logged(&lc, 800, reg.as_ref(), wm.as_ref());
+        let reason = |seat: &ProverAllocationInfo, seats: &[ProverAllocationInfo], frame| {
+            lc.allocation_reason(seat, seats, frame, 1)
+        };
+        assert_eq!(
+            (
+                proposed_leaves(&actions),
+                reason(&seats[0], &seats, 800),
+                reason(&seats[1], &seats, 800),
+                logged.contains("leave waits for the seat's renewal since frame 800"),
+            ),
+            (Vec::new(), None, Some("R".to_string()), true),
+            "WAIT-SHOWN: (leaves sent, kept seat's reason, waiting seat's reason, in the \
+             draining summary): {logged}"
+        );
+        seats[1].epoch = 2;
+        reg.set_prover(prover(address, seats.clone()));
+        lc.set_prover_root_verified_frame(804);
+        let actions = lc.evaluate(804, 1, reg.as_ref(), wm.as_ref()).unwrap();
+        assert_eq!(
+            (
+                proposed_leaves(&actions).len(),
+                reason(&seats[1], &seats, 804)
+            ),
+            (1, None),
+            "WAIT-SHOWN: the seat reads plain active once its leave is sent"
+        );
+    }
+
+    /// A seat a split moved off the shard its worker still serves renews
+    /// with no worker bound to it, so its leave waits for that renewal too.
+    #[test]
+    fn a_held_over_seats_leave_waits_for_its_renewal() {
+        let _epoch = super::buckets_tests::epoch_length_guard();
+        let address = vec![0xCD; 32];
+        let (child, wm, reg) = held_over_split(&address);
+        let kept = filter_bytes(0xA9);
+        wm.add(allocated_worker(2, kept.clone()));
+        wm.set_allocation_capacity(1);
+        let mut seats = reg.get_prover_info(&address).unwrap().unwrap().allocations;
+        seats.push(alloc(kept.clone(), ProverStatus::Active, 10));
+        reg.set_summaries(sized_summaries(&[child.clone(), kept]));
+        let lc = make_lifecycle(address.clone(), wm.clone(), reg.clone());
+        let mut left = Vec::new();
+        for (frame, registered) in [(725, 1), (729, 2)] {
+            seats[1].epoch = registered;
+            reg.set_prover(prover(address.clone(), seats.clone()));
+            lc.set_prover_root_verified_frame(frame);
+            let actions = lc.evaluate(frame, 1, reg.as_ref(), wm.as_ref()).unwrap();
+            left.push(proposed_leaves(&actions));
+        }
+        assert_eq!(
+            left,
+            vec![Vec::new(), vec![child]],
+            "HELD-OVER-WAITS: leaves sent before and after the seat renewed"
+        );
+    }
+
     mod scenarios {
         use super::*;
         include!("lifecycle_scenarios.rs");
+    }
+    mod leave_waits {
+        use super::*;
+        include!("lifecycle_leave_waits.rs");
     }
 }
 

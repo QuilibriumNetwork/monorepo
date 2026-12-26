@@ -573,7 +573,8 @@ message ShardRewardInfo {
   // Absent on older servers; false means ring/reward are unavailable.
   optional bool ring_known = 10;
   GlobalAppFrameHead global_head = 11;
-  // Recorded local proposal intent; absent on older servers or without history.
+  // Recorded local proposal intent, or "R" on an active seat whose leave waits
+  // for its renewal; absent on older servers or without history.
   optional string allocation_reason = 14;
   FrameCadence frame_cadence = 15;
   // The shard's provers by lifecycle phase at frame_number; absent on older

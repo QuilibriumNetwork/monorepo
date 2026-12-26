@@ -1718,6 +1718,14 @@ fn warning_slot(text: &str, color_coding: bool) -> String {
 }
 
 pub(super) fn allocation_status_text(m: &Model, a: &AllocationRow) -> String {
+    if a.status_name == "active" && a.allocation_reason.as_deref() == Some("R") {
+        let waits = if m.compact_actions {
+            "R"
+        } else {
+            "leave waits"
+        };
+        return format!("active({waits})");
+    }
     if !matches!(
         a.status_name.as_str(),
         "joining" | "activating" | "leaving" | "departing"
@@ -4443,7 +4451,7 @@ fn help_items() -> Vec<HelpItem> {
         kv("KPI separators", "Middle dot `·` separates KPIs; pipe `|` separates the lowercase fields within a KPI"),
         kv("Workers", "This node's workers:"),
         item("`run` (expanded: `running`): reported workers; `of N` (expanded: `of N configured`): the configured worker count, which caps the allocations the node holds"),
-        item("`drain` (expanded: `draining`): workers above the configured count, shown when any. They take no new seat; their seats leave through the surplus leave, lowest reward first, and each stops once it holds none. A seat on a shard at the halt-risk count stays until the shard gains provers (expected wait)"),
+        item("`drain` (expanded: `draining`): workers above the configured count, shown when any. They take no new seat; their seats leave through the surplus leave, lowest reward first, and each stops once it holds none. A seat on a shard at the halt-risk count stays until the shard gains provers, and one not yet renewed for the next epoch until it renews (expected waits)"),
         item("`assigned`: workers marked allocated; a binding may outlive its live allocation"),
         item("`auto` / `manual`: workers in each management mode, idle ones included; compact shows only a nonzero `manual`"),
         kv("Status", "Allocations rows by effective protocol status, including unassigned, bound and idle rows; ignores filters. Compact shows nonzero counts only. Compact / expanded labels:"),
@@ -4518,6 +4526,7 @@ fn help_items() -> Vec<HelpItem> {
         kv("Worker", "Core the allocation is bound to; `-` means none is bound, `red` while the node reports the allocation without a worker"),
         kv("Status", "Effective protocol status of the row:"),
         item("`joining`, `active`, `paused`, `leaving`, `rejected`, `kicked`: protocol status"),
+        item("`active(R)` (expanded: `active(leave waits)`): the node chose to leave this seat and sends the leave once the seat's renewal for the next epoch lands, so a rejected leave keeps the seat; expected wait, no action needed"),
         item("`activating`: join confirmed; it joins its committee at the next epoch boundary"),
         item("`departing`: leave confirmed; it keeps serving until the next epoch boundary"),
         item("`expiredJoin` / `expiredLeave`: confirm window missed"),
@@ -7805,6 +7814,50 @@ mod tests {
         assert!(expanded.contains("leaving(worker shortage)"), "{expanded}");
     }
 
+    /// An active seat whose leave waits for its renewal reads apart from an
+    /// active seat; the reason of a seat in another state is not taken for it.
+    #[test]
+    fn a_leave_that_waits_for_a_renewal_renders_on_the_active_seat() {
+        let mut m = Model::new();
+        m.data_loaded = true;
+        m.running_workers = 3;
+        m.allocated_workers = 3;
+        m.worker_capacity = 2;
+        m.allocations = (1..=3u8)
+            .map(|i| {
+                let mut a = row(
+                    &format!("{:064x}", 0x9000900 + u32::from(i)),
+                    10,
+                    1_000_000,
+                    i64::from(i),
+                    "",
+                    "",
+                );
+                a.status = 2;
+                a.status_name = "active".into();
+                if i == 2 {
+                    a.allocation_reason = Some("R".into());
+                }
+                a
+            })
+            .collect();
+        let compact = render_text(&mut m, 160, 40);
+        m.compact_actions = false;
+        let expanded = render_text(&mut m, 200, 40);
+        assert_eq!(
+            (
+                compact.matches("active(R)").count(),
+                expanded.matches("active(leave waits)").count()
+            ),
+            (1, 1),
+            "LEAVE-WAITS-SHOWN: compact, then expanded: {compact}{expanded}"
+        );
+        assert!(
+            help_text().contains("sends the leave once the seat's renewal"),
+            "LEAVE-WAITS-SHOWN: the help explains it"
+        );
+    }
+
     /// A node running more workers than configured shows the configured
     /// count and, while any drain, the draining workers; a node that predates
     /// the configured count keeps the old line.
@@ -7869,7 +7922,7 @@ mod tests {
             help.contains("drain (expanded: draining): workers above the configured count"),
             "{help}"
         );
-        assert!(help.contains("stays until the shard gains provers (expected wait)"));
+        assert!(help.contains("stays until the shard gains provers, and one not yet renewed"));
     }
 
     #[test]

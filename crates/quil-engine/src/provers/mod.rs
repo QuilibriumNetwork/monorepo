@@ -3,6 +3,7 @@ pub mod allocation_reasons;
 pub mod draining;
 pub(crate) mod hosted_sessions;
 pub(crate) mod leave_decisions;
+pub(crate) mod leave_waits;
 pub mod lifecycle;
 pub(crate) mod plan;
 pub(crate) mod plan_repeats;
