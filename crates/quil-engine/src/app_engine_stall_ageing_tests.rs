@@ -217,7 +217,7 @@ async fn a_bundle_filed_again_by_the_same_turn_is_not_reported() {
 }
 
 /// A root [`two_shard_rig`] publishes as GLOBAL does, and one nobody did.
-const KNOWN_ROOT: u8 = 3;
+pub(super) const KNOWN_ROOT: u8 = 3;
 const UNKNOWN_ROOT: u8 = 9;
 
 fn token_network() -> [u8; 32] {
@@ -227,7 +227,7 @@ fn token_network() -> [u8; 32] {
 /// A rig of the QUIL token's lower half with the upper half live beside it,
 /// so about half of all transfers are routed to the other one, and
 /// [`KNOWN_ROOT`] published.
-fn two_shard_rig() -> Rig {
+pub(super) fn two_shard_rig() -> Rig {
     use quil_lattice_ct::confidential::{
         coin_tree::RootRecord,
         relation::membership::{Node, NODE_BYTES},
@@ -311,7 +311,7 @@ fn routed_away(data: &[u8]) -> bool {
 
 /// The next `count` bundles of one junk transfer that the rig's shard leaves
 /// to the other one, numbered from `*n` on.
-fn routed_junk(n: &mut u32, root: u8, proof_len: usize, count: usize) -> Vec<Vec<u8>> {
+pub(super) fn routed_junk(n: &mut u32, root: u8, proof_len: usize, count: usize) -> Vec<Vec<u8>> {
     let mut found = Vec::new();
     while found.len() < count {
         *n += 1;
@@ -343,7 +343,7 @@ fn holds(rig: &Rig, data: &[u8]) -> bool {
 
 /// Verify every proof of `bundles` here; the background queue may hold the
 /// worker's one slot meanwhile.
-fn verify_all(rig: &Rig, bundles: &[Vec<u8>]) {
+pub(super) fn verify_all(rig: &Rig, bundles: &[Vec<u8>]) {
     let exec = rig.engine.execution_engine.clone().unwrap();
     let pairs: Vec<_> = bundles
         .iter()

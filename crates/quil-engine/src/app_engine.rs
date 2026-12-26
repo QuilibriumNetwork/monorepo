@@ -1028,6 +1028,9 @@ struct RoutingSeen {
     /// The materialized frame when a proposal first carried it through a
     /// stall ([`stall_carry_allowed`]).
     carried_from: Option<u64>,
+    /// It arrived while this node's shards were halted, and no proposal has
+    /// collected it since ([`restart_halted_stamps`]).
+    halted: bool,
     /// The collector's key of the bundle
     /// ([`crate::message_collector::message_key`]), to ask it whether the
     /// bundle is still held.
@@ -1081,6 +1084,7 @@ fn routing_waits(
                 arrived: now,
                 logged: false,
                 carried_from: None,
+                halted: false,
                 message: message(index),
             });
             let first = !std::mem::replace(&mut entry.logged, true);
@@ -1118,10 +1122,30 @@ fn stamp_arrival(
             arrived: now,
             logged: false,
             carried_from: None,
+            halted: false,
             message: crate::message_collector::message_key(canonical),
         },
     );
     true
+}
+
+/// Count the wait of the bundles of `hashes` that arrived while this node's
+/// shards were halted from `now`, their first collection since. No shard
+/// proposes while halted, so a wait counted from arrival would be over on
+/// every shard of the application at once, and each would propose the bundle
+/// ahead of its designated shard. The mempool bounds how long such a bundle
+/// is kept, from its arrival ([`drop_halted_arrivals`]).
+fn restart_halted_stamps(
+    seen: &mut HashMap<[u8; 32], RoutingSeen>,
+    hashes: &[[u8; 32]],
+    now: std::time::Instant,
+) {
+    for hash in hashes {
+        if let Some(entry) = seen.get_mut(hash).filter(|entry| entry.halted) {
+            entry.arrived = now;
+            entry.halted = false;
+        }
+    }
 }
 
 /// Whether a stamp stays: younger than [`ROUTING_CLOCK_TTL`], of a bundle the
@@ -2121,6 +2145,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         {
             (Vec::new(), Vec::new())
         } else {
+            drop_halted_arrivals(&self.filter, &self.mempool, &self.message_collector);
             self.message_collector.collect_and_age(rank)
         };
         let mut request_bundles: Vec<quil_types::proto::global::MessageBundle> =
@@ -2394,7 +2419,8 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
             let now = std::time::Instant::now();
             // Before `routing_waits`, which stamps the missing ones now.
             {
-                let seen = self.routing_seen.lock().unwrap_or_else(|e| e.into_inner());
+                let mut seen = self.routing_seen.lock().unwrap_or_else(|e| e.into_inner());
+                restart_halted_stamps(&mut seen, &hashes, now);
                 for ((hash, ops), source) in hashes.iter().zip(&operations).zip(&sources) {
                     if *ops > 0 {
                         let turn = if source.is_some() || shards.is_empty() {
@@ -13678,9 +13704,14 @@ impl AppConsensusEngine {
     }
 
     /// [`Self::handle_prover_message`] for one the connected peer `via`
-    /// relayed (empty: this node's own).
+    /// relayed (empty: this node's own). Every submission a client sends
+    /// comes this way, so it is collected while halted too
+    /// ([`Self::add_app_message_by`]): it is judged by the same checks on
+    /// arrival and again by the proposal that collects it, and the global
+    /// commit decides each operation once, so a late one cannot take effect
+    /// twice.
     fn handle_prover_message_by(&mut self, data: &[u8], via: &[u8]) {
-        if self.halted.load(std::sync::atomic::Ordering::Relaxed) || data.len() < 4 {
+        if data.len() < 4 {
             return;
         }
         // Add to message collector for inclusion in next frame
@@ -15030,9 +15061,10 @@ impl AppConsensusEngine {
     }
 
     /// [`Self::handle_dispatch_message`] for one the connected peer `via`
-    /// relayed (empty: this node's own).
+    /// relayed (empty: this node's own). Collected while halted too, as a
+    /// prover message is.
     fn handle_dispatch_message_by(&mut self, data: &[u8], via: &[u8]) {
-        if self.halted.load(std::sync::atomic::Ordering::Relaxed) || data.len() < 4 {
+        if data.len() < 4 {
             return;
         }
         // Dispatch messages are collected for inclusion in frames
@@ -15227,6 +15259,13 @@ impl AppConsensusEngine {
     /// [`Self::add_app_message`] for a message the connected peer `via`
     /// relayed (empty: this node's own), collected within that peer's share
     /// of the rank ([`MessageCollector::add_message_newest_by`]).
+    ///
+    /// While this node's shards are halted it is checked and collected as at
+    /// any other time, within the same rank, and waits: nothing is proposed
+    /// until they recover ([`AppLeaderProvider::prove_next_state`]). The
+    /// first proposal after that drops what waited [`STALL_CARRY_MAX`] or
+    /// longer ([`drop_halted_arrivals`]). The mempool is in memory only: a
+    /// restart loses what it holds and when that arrived.
     fn add_app_message_by(&mut self, data: &[u8], via: &[u8]) {
         // A bundle no leader proposes is dropped undecoded (logged there).
         // Kept as received, each check below and in the collector decoded
@@ -15322,6 +15361,17 @@ impl AppConsensusEngine {
             stamp_arrival(&self.routing_seen, &data, now, &|key| {
                 self.message_collector.holds_key(key)
             });
+        }
+        if collected && self.halted.load(std::sync::atomic::Ordering::Relaxed) {
+            self.message_collector.mark_halted(&data, now);
+            let key = routing_key(&data);
+            if operations > 0 {
+                let mut seen = self.routing_seen.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = seen.get_mut(&key) {
+                    entry.halted = true;
+                }
+            }
+            note_halted_arrival(&self.filter, &key);
         }
         self.verify_on_arrival(&data, collected, now);
     }
@@ -18980,6 +19030,54 @@ fn note_aged_out(
     }
 }
 
+/// Say that a submission was collected while this node's shards are halted,
+/// at most as often as [`bounded_warn::due`] allows a shard.
+fn note_halted_arrival(filter: &[u8], key: &[u8; 32]) {
+    let Some(submissions) = bounded_warn::due("submission_while_halted", filter, &[]) else {
+        return;
+    };
+    warn!(
+        filter = %hex::encode(filter),
+        bundle = %hex::encode(&key[..4]),
+        submissions,
+        kept_at_most_s = STALL_CARRY_MAX.as_secs(),
+        reason = "this node sees a shard halted for too few provers, or a GLOBAL alert, and proposes on none of its shards meanwhile",
+        scope = "this node: other members of the shard on older versions may not keep the submission",
+        action = "check this node's coverage halt lines and the halted shards' active provers; restart it only if a GLOBAL alert stopped it, as a restart loses what waits here",
+        "submission collected while halted: it waits here for recovery"
+    );
+}
+
+/// Drop from `mempool` what was collected while halted and is
+/// [`STALL_CARRY_MAX`] old or older, just before a proposal collects, and name
+/// it in one line. It arrived that long ago by this node's monotonic clock.
+/// The mark outlives the first proposal after recovery, so one that proposal
+/// left out is held to the same bound. `collector` is what the proposal
+/// collects from, a copy of `mempool` for a private parent.
+fn drop_halted_arrivals(filter: &[u8], mempool: &MessageCollector, collector: &MessageCollector) {
+    let dropped = mempool.drop_halted(std::time::Instant::now(), STALL_CARRY_MAX);
+    if dropped.is_empty() {
+        return;
+    }
+    let raw: Vec<Vec<u8>> = dropped.iter().map(|(raw, _)| raw.clone()).collect();
+    collector.remove(&raw);
+    let bundles: Vec<String> = dropped
+        .iter()
+        .take(AGED_OUT_NAMED)
+        .map(|(raw, age)| format!("{}:{}s", hex::encode(&routing_key(raw)[..4]), age.as_secs()))
+        .collect();
+    warn!(
+        filter = %hex::encode(filter),
+        dropped = dropped.len(),
+        bundles = %bundles.join(","),
+        named_at_most = AGED_OUT_NAMED,
+        max_age_s = STALL_CARRY_MAX.as_secs(),
+        scope = "this node: another member of the shard may still hold them",
+        action = "none on this node; the wallet's `token inclusion` shows whether an operation committed",
+        "submissions collected while halted dropped by age at recovery"
+    );
+}
+
 /// How many frames materialized since a proposal first carried a verified
 /// bundle end the carry: frames ran, so one that left it out or skipped it
 /// had its chance, and it ages out as any other message does.
@@ -19006,6 +19104,7 @@ fn stall_carry_allowed(
         arrived: now,
         logged: false,
         carried_from: None,
+        halted: false,
         message: message(),
     });
     let from = *entry.carried_from.get_or_insert(materialized);
@@ -30719,6 +30818,7 @@ mod tests {
                         arrived: t0,
                         logged: false,
                         carried_from: None,
+                        halted: false,
                         message: key(n),
                     },
                 );
@@ -39128,6 +39228,14 @@ mod storage_attestation_pause_tests {
 #[cfg(test)]
 #[path = "app_engine_stall_ageing_tests.rs"]
 mod stall_ageing_tests;
+
+#[cfg(test)]
+#[path = "app_engine_halted_intake_tests.rs"]
+mod halted_intake_tests;
+
+#[cfg(test)]
+#[path = "app_engine_halted_age_tests.rs"]
+mod halted_age_tests;
 
 #[cfg(test)]
 #[path = "app_engine_proof_backlog_tests.rs"]

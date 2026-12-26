@@ -235,7 +235,7 @@ fn network() -> [u8; 32] {
 /// A batch shield with only a valid carrier header: type, version, network,
 /// application, an arbitrary owner, `source` first. No proof, no signature, no
 /// fee, no such coin; `pad` arbitrary bytes.
-fn junk_shield(n: u64, source: [u8; 32], pad: usize) -> Vec<u8> {
+pub(super) fn junk_shield(n: u64, source: [u8; 32], pad: usize) -> Vec<u8> {
     let tp = quil_execution::token_engine::TYPE_LATTICE_SHIELD;
     let mut inner = tp.to_be_bytes().to_vec();
     inner.extend_from_slice(b"QCT3SH\0\x03");

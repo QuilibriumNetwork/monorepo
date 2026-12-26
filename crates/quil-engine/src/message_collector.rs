@@ -183,6 +183,10 @@ struct CollectedMessage {
     /// message not so marked. The mark lives and leaves with the message,
     /// so the buffers bound it.
     deferred: bool,
+    /// When it was collected here while this node's shards were halted
+    /// ([`MessageCollector::mark_halted`]); `None` for any other. The mark
+    /// lives and leaves with the message, as `deferred` does.
+    halted_at: Option<Instant>,
     /// For a held storage epoch proof: a GLOBAL proposal refused it for good
     /// ([`MessageCollector::remove_refused`]), and it was sent again since.
     /// It takes only room no other proof needs, and gives it up to any that
@@ -212,6 +216,11 @@ struct CollectedMessage {
     /// one's proof here ([`MessageCollector::carry_forward_proven`]); empty
     /// until then.
     proofs: Vec<[u8; 32]>,
+}
+
+/// The earlier of two times, or the one there is.
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    a.into_iter().chain(b).min()
 }
 
 /// The sequence [`CollectedMessage::admitted`] takes its numbers from.
@@ -305,6 +314,7 @@ impl CollectedMessage {
             seat_parts: kinds.seat_parts,
             too_many_seats: kinds.too_many_seats,
             deferred: false,
+            halted_at: None,
             refused: false,
             rank_sender: None,
             lifecycle_sender: None,
@@ -327,6 +337,7 @@ impl CollectedMessage {
         copy.prover = self.prover;
         copy.vouched = self.vouched;
         copy.deferred = self.deferred;
+        copy.halted_at = self.halted_at;
         copy.refused = self.refused;
         copy.passed = self.passed;
         copy.carried = self.carried;
@@ -3644,6 +3655,20 @@ impl RankBuffer {
             .get(key)
             .and_then(|arrival| self.messages.get(arrival))
             .is_some_and(|message| message.deferred)
+    }
+
+    /// Mark the held message with `key` as collected at `at` while halted
+    /// ([`CollectedMessage::halted_at`]); an earlier mark stays.
+    fn mark_halted(&mut self, key: &[u8; 32], at: Instant) {
+        let arrival = self.seen.get(key);
+        if let Some(message) = arrival.and_then(|arrival| self.messages.get_mut(arrival)) {
+            message.halted_at = earliest(message.halted_at, Some(at));
+        }
+    }
+
+    /// When the held message with `key` was collected, if while halted.
+    fn halted_at(&self, key: &[u8; 32]) -> Option<Instant> {
+        self.messages.get(self.seen.get(key)?)?.halted_at
     }
 
     /// The single-shard proof with `key`'s shard frame.
@@ -7485,7 +7510,9 @@ impl MessageCollector {
                 }
                 match pruned.entry(m.hash) {
                     std::collections::hash_map::Entry::Occupied(mut held) => {
-                        held.get_mut().deferred |= m.deferred;
+                        let held = held.get_mut();
+                        held.deferred |= m.deferred;
+                        held.halted_at = earliest(held.halted_at, m.halted_at);
                     }
                     std::collections::hash_map::Entry::Vacant(slot) => {
                         slot.insert(m);
@@ -8899,6 +8926,53 @@ impl MessageCollector {
         }
     }
 
+    /// Mark the held message `raw` as collected at `at` while this node's
+    /// shards were halted, for [`Self::drop_halted`]. `at` is this node's own
+    /// monotonic clock, never a time the message names. Nothing stores the
+    /// mempool, so a restart loses the message and its mark, as it loses any
+    /// other pending message.
+    pub(crate) fn mark_halted(&self, raw: &[u8], at: Instant) {
+        let key = message_key(raw);
+        for buf in self.buffers.write().unwrap().values_mut() {
+            buf.mark_halted(&key, at);
+        }
+    }
+
+    /// Remove the messages collected while halted ([`Self::mark_halted`])
+    /// that are `max_age` old at `now` or older, and return each with its
+    /// age, the oldest first. Like [`Self::remove`]'s they are not
+    /// blacklisted.
+    pub(crate) fn drop_halted(&self, now: Instant, max_age: Duration) -> Vec<(Vec<u8>, Duration)> {
+        let mut dropped: Vec<(Vec<u8>, Duration)> = Vec::new();
+        {
+            let buffers = self.buffers.read().unwrap();
+            let mut seen = HashSet::new();
+            for (_, message) in buffers.values().flat_map(RankBuffer::iter) {
+                let Some(at) = message.halted_at else {
+                    continue;
+                };
+                let age = now.saturating_duration_since(at);
+                if age >= max_age && seen.insert(message.hash) {
+                    dropped.push((message.data.clone(), age));
+                }
+            }
+        }
+        dropped.sort_by_key(|(_, age)| std::cmp::Reverse(*age));
+        let raw: Vec<Vec<u8>> = dropped.iter().map(|(raw, _)| raw.clone()).collect();
+        self.remove(&raw);
+        dropped
+    }
+
+    /// Move every mark of [`Self::mark_halted`] `by` into the past.
+    #[cfg(test)]
+    pub(crate) fn backdate_halted(&self, by: Duration) {
+        for buf in self.buffers.write().unwrap().values_mut() {
+            for message in buf.messages.values_mut() {
+                message.halted_at = message.halted_at.and_then(|at| at.checked_sub(by));
+            }
+        }
+    }
+
     /// Those of `raw_msgs` [`Self::mark_deferred`] marked, for a private copy
     /// of this collector to mark alike.
     fn deferred_among(&self, raw_msgs: &[Vec<u8>]) -> Vec<Vec<u8>> {
@@ -9269,14 +9343,21 @@ impl MessageCollector {
                 continue;
             }
             // The held record itself moves, so the message keeps its sender's
-            // share, its mark ([`Self::mark_deferred`], also one the last
-            // collection aged out) and its checks. Only a message this
+            // share, its marks ([`Self::mark_deferred`],
+            // [`Self::mark_halted`], also those of one the last collection
+            // aged out) and its checks. Only a message this
             // collector never held, or no longer holds, is made from its
             // bytes, and charged to nobody.
             let aged_copy = aged.remove(&hash);
             let deferred = arrived.deferred(&hash)
                 || buffers.values().any(|buf| buf.deferred(&hash))
                 || aged_copy.as_ref().is_some_and(|m| m.deferred);
+            let halted_at = buffers
+                .values()
+                .filter_map(|buf| buf.halted_at(&hash))
+                .chain(arrived.halted_at(&hash))
+                .chain(aged_copy.as_ref().and_then(|m| m.halted_at))
+                .min();
             let mut held = arrived.take(&hash);
             for buf in buffers.values_mut() {
                 if let Some(copy) = buf.take(&hash) {
@@ -9287,6 +9368,7 @@ impl MessageCollector {
                 .or(aged_copy)
                 .unwrap_or_else(|| CollectedMessage::new(data.clone()));
             m.deferred = deferred;
+            m.halted_at = halted_at;
             m.carried = m.rank_sender.is_some();
             if !proofs.is_empty() {
                 m.proofs = proofs.to_vec();
@@ -11619,18 +11701,48 @@ mod tests {
         held.prover = false;
         held.vouched = true;
         held.deferred = true;
+        held.halted_at = Some(Instant::now());
         let union = held.with_signers(b"held copy with more signers".to_vec());
         assert!(
             union.rank_sender == held.rank_sender
                 && !union.prover
                 && union.vouched
-                && union.deferred,
-            "UNION RECORD LOST: sender kept {}, prover {}, vouched {}, deferred {}",
+                && union.deferred
+                && union.halted_at == held.halted_at,
+            "UNION RECORD LOST: sender kept {}, prover {}, vouched {}, deferred {}, halted {:?}",
             union.rank_sender == held.rank_sender,
             union.prover,
             union.vouched,
-            union.deferred
+            union.deferred,
+            union.halted_at
         );
+    }
+
+    /// The time a message was collected while halted stays with it through a
+    /// carry, a second mark and the collection that prunes it, and only a
+    /// message so marked is ever dropped by it.
+    #[test]
+    fn the_time_of_a_message_collected_while_halted_stays_with_it() {
+        let mc = MessageCollector::new();
+        let (marked, plain) = (b"collected while halted".to_vec(), b"any other".to_vec());
+        assert!(mc.add_message(1, marked.clone()) && mc.add_message(1, plain.clone()));
+        let at = Instant::now();
+        let bound = Duration::from_secs(60);
+        mc.mark_halted(&marked, at);
+        mc.mark_halted(&marked, at + bound);
+        mc.carry_forward(2, &[marked.clone(), plain.clone()]);
+        // Pruned by this collection, then filed again by its turn.
+        let (_, aged) = mc.collect_and_age(100);
+        assert_eq!(aged.len(), 2, "setup: both aged out");
+        mc.carry_forward(100, &[marked.clone(), plain.clone()]);
+        let early = mc.drop_halted(at + bound - Duration::from_secs(1), bound);
+        assert!(early.is_empty(), "DROPPED EARLY: {early:?}");
+        assert_eq!(
+            mc.drop_halted(at + bound, bound),
+            vec![(marked, bound)],
+            "HALT TIME LOST"
+        );
+        assert_eq!(mc.collect_for_rank(100), vec![plain]);
     }
 
     /// A peer's bundle bigger than its byte share of a rank (gossip carries

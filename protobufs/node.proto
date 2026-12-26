@@ -106,6 +106,10 @@ message NodeInfoResponse {
   // How fast the master store's reads and the disk under it are, over the
   // latest interval; absent from older nodes and before the first interval.
   quilibrium.node.diagnostics.pb.StoreIoHealth store_io = 17;
+  // How many shards this node sees halted for too few provers. While there is
+  // one, it proposes on none of its shards; submissions wait in its memory.
+  // Absent from older nodes, which drop them.
+  optional uint32 halted_shards = 19;
 }
 
 // One process's gossip messages by bitmask class, since the process started.
