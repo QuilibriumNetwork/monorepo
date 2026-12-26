@@ -74,7 +74,7 @@ pub use database::{
     thread_store_write_time, trace_uncaptured_watched_writes, CoordinatedDb, DatabaseCommitError,
     DatabaseWriteGuard, DisjointBatch, ExitHold, FileBytes, KeyPrefixSet, RangeCompactionError,
     UncapturedWatchedWrite, WatchedBatch, WatchedCapture, WeakCoordinatedDb, WriteTimesSample,
-    REPLICA_CHUNKS_FAMILY,
+    REPLICA_CHUNKS_FAMILY, WRITE_BARRIER,
 };
 mod local_projection;
 pub use jmt::storage::TreeReader;

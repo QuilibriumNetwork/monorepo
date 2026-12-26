@@ -71,6 +71,15 @@ impl Drop for Holding {
     }
 }
 
+/// Who holds the frame lock now, as `execution in place at GLOBAL frame N`,
+/// the first to have taken it; `None` when nobody does.
+pub fn frame_lock_holder() -> Option<String> {
+    held()
+        .iter()
+        .find(|slot| slot.hold == Hold::FrameLock)
+        .map(|slot| format!("{} at GLOBAL frame {}", slot.holder, slot.frame))
+}
+
 /// What holds GLOBAL execution now, as `frame lock held by execution in
 /// place at GLOBAL frame N for Ss`, frame lock first, each in the order
 /// taken, joined with `; `; empty when nothing does.
@@ -107,7 +116,12 @@ mod tests {
         assert_eq!(describe(), "");
         let start = now_ms();
         let lease = hold(Hold::Lease, "verification", 1_257_121);
+        assert_eq!(frame_lock_holder(), None, "a lease is no frame lock");
         let execution = hold(Hold::FrameLock, "execution in place", 1_257_120);
+        assert_eq!(
+            frame_lock_holder().as_deref(),
+            Some("execution in place at GLOBAL frame 1257120")
+        );
         let described = describe_at(start + 181_000);
         assert!(
             described.starts_with(

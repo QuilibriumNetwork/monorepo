@@ -188,6 +188,7 @@ fn share_full_lines_count_every_refusal_once() {
         capacity_sender: None,
         sender: None,
         unverified: (0, 0),
+        unverified_why: UnverifiedWhy::default(),
         unverified_sender: None,
     };
     let t0 = Instant::now();
@@ -560,6 +561,7 @@ fn a_refusal_after_a_quiet_interval_begins_an_episode() {
         capacity_sender: None,
         sender: None,
         unverified: (0, 0),
+        unverified_why: UnverifiedWhy::default(),
         unverified_sender: None,
     };
     let t0 = Instant::now();

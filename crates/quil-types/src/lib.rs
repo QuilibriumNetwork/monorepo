@@ -7,6 +7,7 @@ pub mod global_execution;
 pub mod lifecycle;
 pub mod lock_holders;
 pub mod lock_patience;
+pub mod lock_wait;
 pub mod p2p;
 pub mod proto;
 pub mod protojson;

@@ -434,9 +434,7 @@ impl store::ExecutionPublicationObserver for ClockPublication<'_> {
     /// The frame is stored, so this cannot give up: it waits for the readers,
     /// who only copy from the cache, and empties a cache left half changed.
     fn adopt(&mut self) {
-        self.memory
-            .cache
-            .write()
+        quil_types::lock_wait::write("GLOBAL frame cache", &self.memory.cache)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .invalidate();
         self.memory.cache.clear_poison();
@@ -2989,9 +2987,17 @@ impl store::ClockStore for RocksClockStore {
         // Clock writers hold this briefly; a conflict here discards an
         // executed frame, so wait them out within a deadline.
         let patience = quil_types::lock_patience::Patience::new();
-        let writes = patience.lock(&self.global_memory.writes).ok_or_else(|| {
-            QuilError::ExecutionUnavailable("clock publication writer is busy or poisoned".into())
-        })?;
+        let holder = || {
+            let hold = self.global_memory.writer_hold.lock().ok()?;
+            hold.current.map(|(name, _)| name.to_owned())
+        };
+        let writes = patience
+            .lock_held_by("GLOBAL frame writer", &self.global_memory.writes, holder)
+            .ok_or_else(|| {
+                QuilError::ExecutionUnavailable(
+                    "clock publication writer is busy or poisoned".into(),
+                )
+            })?;
         if self.global_memory.cache.is_poisoned() {
             return Err(QuilError::ExecutionUnavailable(
                 "clock publication cache is poisoned".into(),

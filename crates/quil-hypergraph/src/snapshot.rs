@@ -315,7 +315,7 @@ impl SnapshotManager {
     ) -> quil_types::error::Result<PreparedSnapshotPublication<'_>> {
         use quil_types::error::QuilError;
         let mut inner = quil_types::lock_patience::Patience::new()
-            .write(&self.inner)
+            .write("snapshot manager", &self.inner)
             .ok_or_else(|| {
                 QuilError::ExecutionUnavailable("snapshot publication is busy or poisoned".into())
             })?;

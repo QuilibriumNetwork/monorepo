@@ -81,7 +81,7 @@ impl RegistryCell {
     /// [`Self::writer`] within `patience`. `None` also when either lock is
     /// poisoned, so that a publication refuses before it commits.
     pub(super) fn writer_within(&self, patience: &Patience) -> Option<RegistryWriter<'_>> {
-        let guard = patience.lock(&self.writer)?;
+        let guard = patience.lock("prover registry writer", &self.writer)?;
         (!self.cache.is_poisoned()).then_some(RegistryWriter {
             cell: self,
             _guard: guard,
@@ -98,7 +98,7 @@ impl RegistryCell {
     /// [`Self::edit`] within `patience`. `None` also when poisoned.
     pub(super) fn edit_within(&self, patience: &Patience) -> Option<RegistryEdit<'_>> {
         let writer = self.writer_within(patience)?;
-        let cache = patience.write(&self.cache)?;
+        let cache = patience.write("prover registry", &self.cache)?;
         Some(RegistryEdit::count(writer, cache))
     }
 
@@ -131,10 +131,7 @@ impl RegistryWriter<'_> {
     /// the edit: a refresh that read the store before the commit must read it
     /// again. Never fails, and waits for as long as a reader reads.
     pub(super) fn publish(&self, incoming: &mut InMemoryProverRegistry) {
-        let mut cache = self
-            .cell
-            .cache
-            .write()
+        let mut cache = quil_types::lock_wait::write("prover registry", &self.cell.cache)
             .unwrap_or_else(PoisonError::into_inner);
         std::mem::swap(&mut *cache, incoming);
         // Nothing of the poisoned value is left.

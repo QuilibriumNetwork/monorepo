@@ -663,6 +663,10 @@ impl WriteTimes {
     }
 }
 
+/// The write barrier's name in [`quil_types::lock_wait`]: whoever holds it is
+/// writing to the store or about to.
+pub const WRITE_BARRIER: &str = "store write barrier";
+
 thread_local! {
     /// How long this thread's store writes took.
     static THREAD_WRITE_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1241,10 +1245,7 @@ impl CoordinatedDb {
     /// then this barrier. Never call another DB writer while holding the guard.
     pub fn lock_writes(&self) -> Result<DatabaseWriteGuard<'_>, DatabaseCommitError> {
         let asked = std::time::Instant::now();
-        let guard = self
-            .0
-            .writes
-            .lock()
+        let guard = quil_types::lock_wait::lock(WRITE_BARRIER, &self.0.writes)
             .map_err(|_| DatabaseCommitError::Poisoned)?;
         let since = std::time::Instant::now();
         let waited = since.duration_since(asked).as_micros() as u64;
@@ -2055,8 +2056,15 @@ impl DatabaseWriteGuard<'_> {
     ) -> Result<(), DatabaseCommitError> {
         self.check_execution_base(source, expected, touched)?;
         #[cfg(any(test, feature = "test-utils"))]
-        if !self.database.0.state.pass_gate() {
-            return Err(DatabaseCommitError::PriorWriteFailed);
+        {
+            // A test's gate stands for a slow write, so its stand is one to
+            // this thread's total.
+            let stood = std::time::Instant::now();
+            if !self.database.0.state.pass_gate() {
+                return Err(DatabaseCommitError::PriorWriteFailed);
+            }
+            let stood = stood.elapsed().as_micros() as u64;
+            THREAD_WRITE_US.with(|us| us.set(us.get().saturating_add(stood)));
         }
         let mut options = WriteOptions::default();
         options.set_sync(true);

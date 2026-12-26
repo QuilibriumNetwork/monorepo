@@ -108,6 +108,39 @@ struct Tip {
     signers: usize,
 }
 
+/// Why a shard frame carrier is held unverified.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HeldUnverified {
+    /// Every verification slot was taken, or another copy's verdict was not
+    /// in yet.
+    VerifierBusy,
+    /// The verifier could not judge it yet.
+    Unjudged,
+    /// The collector has no verifier.
+    #[default]
+    NoVerifier,
+}
+
+/// The carriers a rank holds unverified, by reason, and their shards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UnverifiedWhy {
+    busy: usize,
+    unjudged: usize,
+    no_verifier: usize,
+    /// Distinct ones; a bundle of several shard frames adds none.
+    shards: usize,
+}
+
+impl UnverifiedWhy {
+    fn count(&mut self, why: HeldUnverified) -> &mut usize {
+        match why {
+            HeldUnverified::VerifierBusy => &mut self.busy,
+            HeldUnverified::Unjudged => &mut self.unjudged,
+            HeldUnverified::NoVerifier => &mut self.no_verifier,
+        }
+    }
+}
+
 /// A collected message with its identity ([`message_key`]) for deduplication.
 #[derive(Clone)]
 struct CollectedMessage {
@@ -121,6 +154,8 @@ struct CollectedMessage {
     /// Its shard frames passed the collector's verifier (or that of the public
     /// collector a private proposal copied it from).
     verified: bool,
+    /// Why not, for a shard frame carrier that is not.
+    unverified_why: HeldUnverified,
     /// It carries a storage epoch proof, which a proposal takes within
     /// [`SEAL_BYTES_PER_PROPOSAL`] and the room every other message leaves.
     seal: bool,
@@ -288,6 +323,7 @@ impl CollectedMessage {
             shard,
             proof,
             verified: false,
+            unverified_why: HeldUnverified::default(),
             seal: kinds.seal,
             class,
             kind: kinds.kind,
@@ -324,6 +360,7 @@ impl CollectedMessage {
         copy.rank_sender = self.rank_sender;
         copy.lifecycle_sender = self.lifecycle_sender;
         copy.sender = self.sender;
+        copy.unverified_why = self.unverified_why;
         copy.prover = self.prover;
         copy.vouched = self.vouched;
         copy.deferred = self.deferred;
@@ -2342,6 +2379,9 @@ struct Shares {
     /// ([`CollectedMessage::sender`]).
     unverified: (usize, usize),
     unverified_senders: HashMap<[u8; 32], (usize, usize)>,
+    /// The same carriers by reason and, those of one shard, by its address.
+    unverified_why: UnverifiedWhy,
+    unverified_shards: HashMap<Vec<u8>, usize>,
     /// Messages by the sender they are charged to ([`sender_share`]).
     senders: HashMap<[u8; 32], (usize, usize)>,
     /// Carried records by their relay ([`CARRIED_MESSAGES_PER_RELAY`]).
@@ -2902,6 +2942,14 @@ impl Shares {
         if message.unverified_reserved() {
             self.unverified.0 += 1;
             self.unverified.1 += len;
+            *self.unverified_why.count(message.unverified_why) += 1;
+            if let Some(shard) = &message.shard {
+                *self
+                    .unverified_shards
+                    .entry(shard.address.clone())
+                    .or_default() += 1;
+                self.unverified_why.shards = self.unverified_shards.len();
+            }
             if let Some(sender) = message.sender {
                 let held = self.unverified_senders.entry(sender).or_default();
                 held.0 += 1;
@@ -2958,6 +3006,16 @@ impl Shares {
         if message.unverified_reserved() {
             self.unverified.0 -= 1;
             self.unverified.1 -= len;
+            *self.unverified_why.count(message.unverified_why) -= 1;
+            if let Some(shard) = &message.shard {
+                if let Some(held) = self.unverified_shards.get_mut(&shard.address) {
+                    *held -= 1;
+                    if *held == 0 {
+                        self.unverified_shards.remove(&shard.address);
+                    }
+                }
+                self.unverified_why.shards = self.unverified_shards.len();
+            }
             if let Some(sender) = message.sender {
                 if let Some(held) = self.unverified_senders.get_mut(&sender) {
                     held.0 -= 1;
@@ -5613,6 +5671,7 @@ struct ShareFullState {
     sender: Option<(String, (usize, usize))>,
     /// The rank's shard frame carriers held unverified.
     unverified: (usize, usize),
+    unverified_why: UnverifiedWhy,
     /// Who delivered a refused unverified carrier, with its held ones at
     /// the rank.
     unverified_sender: Option<(String, (usize, usize))>,
@@ -5880,6 +5939,10 @@ impl MessageCollector {
                     unverified_bytes = state.unverified.1,
                     unverified_max = UNVERIFIED_PER_RANK,
                     unverified_max_bytes = UNVERIFIED_BYTES_PER_RANK,
+                    unverified_busy = state.unverified_why.busy,
+                    unverified_unjudged = state.unverified_why.unjudged,
+                    unverified_no_verifier = state.unverified_why.no_verifier,
+                    unverified_shards = state.unverified_why.shards,
                     unverified_sender_refused = unverified_sender,
                     latest_unverified_sender = %latest_unverified_sender,
                     unverified_sender_pending,
@@ -5915,7 +5978,7 @@ impl MessageCollector {
                     first_share = share_label(first_share),
                     first_rank_fill = %first_fill,
                     latest_member = %state.member.map(hex::encode).unwrap_or_default(),
-                    "message collector: refusing submits over their class share of the rank, so shard frame headers and storage epoch proofs keep their reserved room; counts are since the previous line: capacity_refused, other_capacity_refused and member_refused are persistent-sector capacity messages over the rank's share, over its half for senders that are no known active prover (other_capacity_bytes, at most other_capacity_max_bytes) or over one sender's share (latest_capacity_sender names the last refused, holding member_pending of member_bytes, at most member_max_bytes; latest_member is the member its message names, which nothing verified), unreserved_refused any other message over the room outside the reserve, handoff_refused committee handoffs over that room and their part of the reserve (handoff_pending of handoff_bytes held there, at most handoff_max_bytes less what prover operations hold there), seal_refused storage epoch proofs from active provers over what this archive holds for its frames (seal_bytes held across all ranks, at most seal_max_bytes), seal_kept_refused those that would fit but the room is kept for a refused proof due no later, other_seal_refused those from other senders over their own share (other_seal_bytes, at most other_seal_max_bytes), sender_seal_refused those over one sender's share across both (latest_sender names the last, holding sender_seal_pending proofs of sender_seal_bytes, at most sender_seal_max_bytes, or one proof up to a frame's seal budget, and one per seat; one proof over a frame's seal budget is held at a time from active provers and one from others), unverified_refused shard frame headers over the rank's share of those held unverified (unverified_pending of unverified_bytes, at most unverified_max or unverified_max_bytes: held while the verifier is busy, cannot judge them yet or is not installed), unverified_sender_refused those over one sender's share of it (latest_unverified_sender names the last, holding unverified_sender_pending of unverified_sender_bytes, at most unverified_sender_max or unverified_sender_max_bytes; check that sender if one name repeats, and this node's verifier if unverified_pending stays near its bound); latest_share names the share the last refusal was over and latest_seat its proof's first seat (member/shard/epoch/part; empty on a line the node's timer logs after the last refusal); rank_fill is what that refusal's rank holds by kind (kind=messages/bytes, most bytes first), and first_rank, first_share and first_rank_fill the same for the first refusal since the previous line; refused_held_pending proofs of refused_held_bytes are held storage epoch proofs a GLOBAL proposal refused for good, sent again since: they give way to any other; reopened counts the times the shares accepted again in between, as each frame frees room the next submits fill, and refused_total the refusals since for_secs ago. seal_refused during an epoch's proof wave is expected and senders resend: an interval refusing only storage epoch proofs logs at info. Senders retry until their window ends. A long stretch of capacity refusals means members send capacity messages faster than GLOBAL carries them: check latest_capacity_sender's release; many senders in turn under other_capacity_refused are identities that are no prover, and provers keep the other half. Ends once a whole interval passes without a refusal"
+                    "message collector: refusing submits over their class share of the rank, so shard frame headers and storage epoch proofs keep their reserved room; counts are since the previous line: capacity_refused, other_capacity_refused and member_refused are persistent-sector capacity messages over the rank's share, over its half for senders that are no known active prover (other_capacity_bytes, at most other_capacity_max_bytes) or over one sender's share (latest_capacity_sender names the last refused, holding member_pending of member_bytes, at most member_max_bytes; latest_member is the member its message names, which nothing verified), unreserved_refused any other message over the room outside the reserve, handoff_refused committee handoffs over that room and their part of the reserve (handoff_pending of handoff_bytes held there, at most handoff_max_bytes less what prover operations hold there), seal_refused storage epoch proofs from active provers over what this archive holds for its frames (seal_bytes held across all ranks, at most seal_max_bytes), seal_kept_refused those that would fit but the room is kept for a refused proof due no later, other_seal_refused those from other senders over their own share (other_seal_bytes, at most other_seal_max_bytes), sender_seal_refused those over one sender's share across both (latest_sender names the last, holding sender_seal_pending proofs of sender_seal_bytes, at most sender_seal_max_bytes, or one proof up to a frame's seal budget, and one per seat; one proof over a frame's seal budget is held at a time from active provers and one from others), unverified_refused shard frame headers over the rank's share of those held unverified (unverified_pending of unverified_bytes, at most unverified_max or unverified_max_bytes, from unverified_shards shards: unverified_busy held because this node's verifier was busy, unverified_unjudged because it cannot judge them before this node executes further, unverified_no_verifier because none is installed), unverified_sender_refused those over one sender's share of it (latest_unverified_sender names the last, holding unverified_sender_pending of unverified_sender_bytes, at most unverified_sender_max or unverified_sender_max_bytes; check that sender if one name repeats; otherwise nothing while unverified_unjudged is most of them and this node's GLOBAL execution advances, and this node's load (CPU, drive) if unverified_busy stays most of them); latest_share names the share the last refusal was over and latest_seat its proof's first seat (member/shard/epoch/part; empty on a line the node's timer logs after the last refusal); rank_fill is what that refusal's rank holds by kind (kind=messages/bytes, most bytes first), and first_rank, first_share and first_rank_fill the same for the first refusal since the previous line; refused_held_pending proofs of refused_held_bytes are held storage epoch proofs a GLOBAL proposal refused for good, sent again since: they give way to any other; reopened counts the times the shares accepted again in between, as each frame frees room the next submits fill, and refused_total the refusals since for_secs ago. seal_refused during an epoch's proof wave is expected and senders resend: an interval refusing only storage epoch proofs logs at info. Senders retry until their window ends. A long stretch of capacity refusals means members send capacity messages faster than GLOBAL carries them: check latest_capacity_sender's release; many senders in turn under other_capacity_refused are identities that are no prover, and provers keep the other half. Ends once a whole interval passes without a refusal"
                 )
             };
         }
@@ -6945,6 +7008,7 @@ impl MessageCollector {
                 });
                 if slot.is_none() {
                     held = Some(Intake::HeldVerifierBusy);
+                    message.unverified_why = HeldUnverified::VerifierBusy;
                 }
                 if let Some(slot) = slot {
                     let verdict = verify(&message.data, provenance);
@@ -6987,6 +7051,7 @@ impl MessageCollector {
                         }
                         ShardFrameVerdict::Unavailable(reason) => {
                             held = Some(Intake::HeldUnverifiable);
+                            message.unverified_why = HeldUnverified::Unjudged;
                             tracing::debug!(%reason, ?provenance, "message collector: shard frame not verifiable now; held unverified only from this node or an active prover");
                         }
                         ShardFrameVerdict::Full(reason) => {
@@ -7213,6 +7278,7 @@ impl MessageCollector {
                     .map(|c| (sender_label(sender), buffer.sender_capacity(&c.share))),
                 sender: held_seal.then(|| (sender_label(sender), from_sender.held)),
                 unverified: buffer.shares.unverified,
+                unverified_why: buffer.shares.unverified_why,
                 unverified_sender: unverified.then(|| {
                     let held = message
                         .sender
@@ -8615,6 +8681,7 @@ impl MessageCollector {
                 capacity_sender: None,
                 sender: Some((sender_label(sender), from_sender.held)),
                 unverified: buffer.shares.unverified,
+                unverified_why: buffer.shares.unverified_why,
                 unverified_sender: None,
             };
             self.note_share_full(Instant::now(), state, || ShareFullDetail {
@@ -10898,6 +10965,7 @@ mod tests {
             capacity_sender: None,
             sender: None,
             unverified: (0, 0),
+            unverified_why: UnverifiedWhy::default(),
             unverified_sender: None,
         };
         let detail = || ShareFullDetail {

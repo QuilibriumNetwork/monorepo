@@ -59,6 +59,7 @@ fn share_line(share: Share) -> String {
         capacity_sender: None,
         sender: None,
         unverified: (0, 0),
+        unverified_why: UnverifiedWhy::default(),
         unverified_sender: None,
     };
     tracing::subscriber::with_default(subscriber, || {

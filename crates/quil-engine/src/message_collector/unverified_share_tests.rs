@@ -100,9 +100,15 @@ fn assert_counts_exact(mc: &MessageCollector, tag: &str) {
     for (rank, buffer) in mc.buffers.read().unwrap().iter() {
         let mut all = (0, 0);
         let mut by: HashMap<[u8; 32], (usize, usize)> = HashMap::new();
+        let mut why = UnverifiedWhy::default();
+        let mut shards: HashMap<Vec<u8>, usize> = HashMap::new();
         for m in buffer.messages.values().filter(|m| m.unverified_reserved()) {
             all.0 += 1;
             all.1 += m.data.len();
+            *why.count(m.unverified_why) += 1;
+            if let Some(shard) = &m.shard {
+                *shards.entry(shard.address.clone()).or_default() += 1;
+            }
             if let Some(sender) = m.sender {
                 let held = by.entry(sender).or_default();
                 held.0 += 1;
@@ -116,6 +122,15 @@ fn assert_counts_exact(mc: &MessageCollector, tag: &str) {
         assert_eq!(
             buffer.shares.unverified_senders, by,
             "{tag}: rank {rank} counts senders' unverified carriers it does not hold"
+        );
+        why.shards = shards.len();
+        assert_eq!(
+            (
+                buffer.shares.unverified_why,
+                &buffer.shares.unverified_shards
+            ),
+            (why, &shards),
+            "{tag}: rank {rank} counts reasons or shards of unverified carriers it does not hold"
         );
     }
 }
@@ -134,6 +149,53 @@ fn assert_one_place_freed(mc: &MessageCollector, rank: u64, tag: &str) {
         "{tag}: a carrier left a full rank, and its place was not freed exactly once"
     );
     assert_counts_exact(mc, tag);
+}
+
+/// The refusal line says why the rank's unverified carriers are held, and
+/// from how many shards.
+#[test]
+fn a_refusal_counts_the_held_carriers_by_reason_and_shard() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mc = collector();
+    let hold = |id: u32, frame: u64| {
+        let outcome = send(&mc, 1, carrier(id, frame, 0), 1);
+        assert_eq!(outcome, SubmitOutcome::Accepted, "premise: held");
+    };
+    // Without a verifier: three, of two shards.
+    hold(1, 6);
+    hold(1, 7);
+    hold(2, 6);
+    // It cannot judge them yet: two, one of them of a shard held above.
+    mc.set_shard_frame_verifier(std::sync::Arc::new(|_: &[u8]| {
+        ShardFrameVerdict::Unavailable("not executed yet".into())
+    }));
+    hold(2, 7);
+    hold(3, 6);
+    // Every slot taken: a sender's whole share, each of its own shard.
+    mc.verifications.store(MAX_CONCURRENT_VERIFICATIONS, SeqCst);
+    let mut busy = 0;
+    let line = crate::frame_materializer::tests::logged(|| {
+        while send(&mc, 1, late(busy), LATE) == SubmitOutcome::Accepted {
+            busy += 1;
+        }
+    });
+    assert_eq!(
+        busy as usize, UNVERIFIED_PER_SENDER,
+        "premise: over its share"
+    );
+    for (field, count) in [
+        ("unverified_no_verifier", 3),
+        ("unverified_unjudged", 2),
+        ("unverified_busy", busy),
+        ("unverified_shards", 3 + busy),
+        ("unverified_pending", 5 + busy),
+    ] {
+        assert!(
+            line.contains(&format!(" {field}={count} ")),
+            "HELD-WHY {field}: not {count} in {line}"
+        );
+    }
+    assert_counts_exact(&mc, "held for each reason");
 }
 
 /// A rank holds its count of unverified carriers and refuses one more, as
