@@ -373,6 +373,16 @@ type Paid = (Vec<Vec<(usize, u64, i128)>>, Option<u64>, [u8; 32]);
 
 const PROVERS: [u8; 32] = [0xff; 32];
 
+/// A size's part of the basis, by the square root of its count: a fixed rule
+/// of this test, so a change of the network's own does not move the pin below.
+fn share_of(basis: &BigInt, size: &BigInt, world: &BigInt, count: u64) -> BigInt {
+    if size <= &BigInt::from(0) || count == 0 {
+        return BigInt::from(0);
+    }
+    let sqrt = (BigInt::from(count) << 106u32).sqrt();
+    ((size * basis) << 53u32) / (world * 2 * sqrt)
+}
+
 fn paid(node: &Node) -> Paid {
     let (apps, _) = sizes(node);
     node.crdt.record_prover_root(1, Vec::new());
@@ -380,13 +390,7 @@ fn paid(node: &Node) -> Paid {
     let basis = quil_execution::pricing::frame_pomw_basis(160_000, world.unwrap()).unwrap();
     let mut row = Vec::new();
     for (count, size) in apps.into_iter().flatten() {
-        let share = quil_execution::pricing::allocation_ring_reward(
-            &basis.into(),
-            &size,
-            &world.unwrap().into(),
-            0,
-            count,
-        );
+        let share = share_of(&basis.into(), &size, &world.unwrap().into(), count);
         row.extend_from_slice(format!("{share} ").as_bytes());
     }
     node.crdt
