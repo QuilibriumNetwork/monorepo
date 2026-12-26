@@ -4351,6 +4351,43 @@ impl HypergraphCrdt {
         Ok(all)
     }
 
+    /// The applications whose committed tree holds state while the loaded
+    /// sizes have no bucket for them, each with the leaf count and size its
+    /// tree gives by the rule in use. Loaded sizes keep such a gap from start
+    /// to start, and the GLOBAL roots carry it. Reads only.
+    ///
+    /// One key read per shard and phase tree ([`Forest::committed_shard_ids`])
+    /// plus, for each application without a bucket, O(shards × depth) reads
+    /// of the size index. Off the unified tree sizing one scans its leaves, so
+    /// nothing is compared and the list is empty.
+    pub fn applications_missing_from_sizes(&self) -> Result<Vec<([u8; 32], u64, i128)>> {
+        if !self.unified_tree() {
+            return Ok(Vec::new());
+        }
+        let sized: std::collections::HashSet<[u8; 32]> = self
+            .sub_meta
+            .read()
+            .unwrap()
+            .keys()
+            .filter_map(|key| key.first_chunk().copied())
+            .collect();
+        let mut missing = Vec::new();
+        for app in self.committed_applications(&[])? {
+            if sized.contains(&app) {
+                continue;
+            }
+            let mut buckets = HashMap::new();
+            self.forest_app_buckets(&app, &mut buckets)?;
+            let (count, size) = buckets.values().fold((0, 0), |(count, size), bucket| {
+                (count + bucket.0, size + bucket.1)
+            });
+            if !buckets.is_empty() {
+                missing.push((app, count, size));
+            }
+        }
+        Ok(missing)
+    }
+
     /// Stage the size record of a commit. The buckets in memory are complete
     /// only once loaded ([`Self::warm_sizes`]): until then a commit never
     /// writes them, and one that `changes_sizes` drops the record it makes
@@ -9373,11 +9410,10 @@ impl HypergraphCrdt {
 /// Raw leaf count and live size per shard id.
 type SizeBuckets = HashMap<Vec<u8>, (u64, i128)>;
 
-/// Whether an id's 6-bit-nibble representation begins with `path`. The KZG
-/// vector trie branched 64-ary (6 bits per level); the PoRep path is such a
-/// nibble sequence. Bytes are big-endian bit order.
 /// KV key for the persisted per-sub-shard live-size buckets (one small blob).
-const SIZE_BUCKETS_KEY: &[u8] = b"hgsz:buckets";
+/// A writer that adds an application's tree without its buckets deletes the
+/// record; the next [`HypergraphCrdt::warm_sizes`] then counts them all.
+pub const SIZE_BUCKETS_KEY: &[u8] = b"hgsz:buckets";
 /// Marker: the forest Merkle-sum size index has been backfilled over this DB's
 /// pre-existing tree ([`HypergraphCrdt::warm_size_index`]). Present ⇒ the index
 /// is warm and kept so by write-time maintenance; absent ⇒ backfill on boot.
@@ -9492,6 +9528,9 @@ fn address_before(address: &[u8; 32]) -> Option<[u8; 32]> {
     Some(before)
 }
 
+/// Whether an id's 6-bit-nibble representation begins with `path`. The KZG
+/// vector trie branched 64-ary (6 bits per level); the PoRep path is such a
+/// nibble sequence. Bytes are big-endian bit order.
 fn id_matches_path(id: &[u8], path: &[i32]) -> bool {
     for (level, &nib) in path.iter().enumerate() {
         let bit = level * 6;

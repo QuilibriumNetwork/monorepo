@@ -19,6 +19,8 @@ const INLINE_SHARD_CHANGES: &str = "shard splits and merges due at a GLOBAL fram
 const ADMISSION_REFRESH: &str = "shard admission refresh";
 const INLINE_COMMIT: &str = "hypergraph commit of a GLOBAL frame";
 const INLINE_REFRESH: &str = "prover registry refresh after a GLOBAL frame";
+const INLINE_LAYOUTS: &str =
+    "refresh of the application shard layouts after a GLOBAL frame (state roots keep the earlier ones)";
 const INLINE_PROCESSING: &str = "execution of a GLOBAL frame by the poller";
 const WORKER_ALLOCATION: &str = "worker allocation at a GLOBAL frame";
 const FRAME_INGEST: &str = "ingest of the application frames a GLOBAL frame waits for";
@@ -4974,9 +4976,14 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     // epoch boundary) is reflected in the NEXT frame's app
                                     // root — deterministically on every node. Cheap: reuses
                                     // the store the poller already reads.
-                                    super::engines::refresh_crdt_shard_prefixes(
+                                    let layouts = super::engines::refresh_crdt_shard_prefixes(
                                         crdt_for_poller.as_ref(),
                                         shards_store_for_poller.as_ref(),
+                                    );
+                                    quil_engine::bounded_warn::note_retry(
+                                        INLINE_LAYOUTS,
+                                        frame_num,
+                                        layouts.as_ref().err(),
                                     );
                                 }
                             }

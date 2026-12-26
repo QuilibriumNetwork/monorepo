@@ -107,17 +107,16 @@ pub(crate) fn init_engines(
     // multi-hour boot stall that wedged the fleet at the epoch-1084 split. The index
     // is maintained at write time thereafter (`quil_forest::batch_size_sums`), so this
     // is the ONLY full walk this DB ever does; subsequent boots skip it via the marker.
+    let layouts = read_shard_layouts(storage.shards_store.as_ref())?;
     {
         let mut seed_apps: Vec<[u8; 32]> = Vec::new();
-        if let Ok(rows) = storage.shards_store.range_app_shards() {
-            let mut seen = std::collections::HashSet::new();
-            for s in rows {
-                if s.shard_key.len() == 35 {
-                    let mut l2 = [0u8; 32];
-                    l2.copy_from_slice(&s.shard_key[3..35]);
-                    if seen.insert(l2) {
-                        seed_apps.push(l2);
-                    }
+        let mut seen = std::collections::HashSet::new();
+        for s in &layouts {
+            if s.shard_key.len() == 35 {
+                let mut l2 = [0u8; 32];
+                l2.copy_from_slice(&s.shard_key[3..35]);
+                if seen.insert(l2) {
+                    seed_apps.push(l2);
                 }
             }
         }
@@ -155,7 +154,7 @@ pub(crate) fn init_engines(
     // boundary) is picked up deterministically on every node. With the size index
     // now seeded (above) AND unified pre-gated, a post-split re-partition here is
     // O(shards×depth), not a walk.
-    let populated = refresh_crdt_shard_prefixes(crdt.as_ref(), storage.shards_store.as_ref());
+    let populated = apply_shard_layouts(crdt.as_ref(), &layouts).map_err(layouts_not_loaded)?;
     if populated > 0 {
         info!(
             apps = populated,
@@ -188,22 +187,20 @@ pub(crate) fn init_engines(
     {
         let mut primed_keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         let mut primed_count = 0usize;
-        if let Ok(shards) = storage.shards_store.range_app_shards() {
-            for s in shards {
-                if s.shard_key.len() != 35 {
-                    continue;
-                }
-                if !primed_keys.insert(s.shard_key.clone()) {
-                    continue;
-                }
-                let mut l1 = [0u8; 3];
-                l1.copy_from_slice(&s.shard_key[..3]);
-                let mut l2 = [0u8; 32];
-                l2.copy_from_slice(&s.shard_key[3..35]);
-                crdt.ensure_all_phase_trees(&quil_types::store::ShardKey { l1, l2 });
-                committed_apps.push(l2);
-                primed_count += 1;
+        for s in &layouts {
+            if s.shard_key.len() != 35 {
+                continue;
             }
+            if !primed_keys.insert(s.shard_key.clone()) {
+                continue;
+            }
+            let mut l1 = [0u8; 3];
+            l1.copy_from_slice(&s.shard_key[..3]);
+            let mut l2 = [0u8; 32];
+            l2.copy_from_slice(&s.shard_key[3..35]);
+            crdt.ensure_all_phase_trees(&quil_types::store::ShardKey { l1, l2 });
+            committed_apps.push(l2);
+            primed_count += 1;
         }
         info!(
             shards = primed_count,
@@ -276,6 +273,7 @@ pub(crate) fn init_engines(
             );
         }
     }
+    warn_applications_without_sizes(crdt.as_ref());
     // Eagerly run one commit at startup so the per-shard tree blob
     // lands at `[0x2F, vertex, adds, {l1=[0;3], l2=[0xff;32]}]`
     // before any sync probe arrives. Without an eager commit the
@@ -414,28 +412,60 @@ pub(crate) fn bootstrap_genesis(
 /// split) shard set rather than the uniform QUIL default. Groups `ShardInfo`
 /// rows by app address (`shard_key[3..35]`); `set_app_shard_prefixes` resolves
 /// the QUIL-vs-split-marker prefix overload via canonical bit-paths. Returns the
-/// number of apps populated (0 = empty store ⇒ the QUIL default stands). Called
+/// number of apps populated (0 = empty store ⇒ the QUIL default stands), or an
+/// error when the rows do not read or an application keeps its earlier layout
+/// because its sizes could not be rebuilt; the next call retries. Called
 /// at engine init AND every frame by the poller, so a mid-run split (applied at
 /// an epoch boundary, written to the shards store there) is reflected in the
 /// committed state root deterministically on every node — no restart needed.
 pub(crate) fn refresh_crdt_shard_prefixes(
     crdt: &quil_hypergraph::HypergraphCrdt,
     shards_store: &dyn quil_types::store::ShardsStore,
-) -> usize {
-    let rows = match shards_store.range_app_shards() {
-        Ok(r) => r,
-        Err(_) => return 0,
-    };
+) -> quil_types::error::Result<usize> {
+    apply_shard_layouts(crdt, &shards_store.range_app_shards()?)
+}
+
+/// The application shard rows, for a start.
+fn read_shard_layouts(
+    shards_store: &dyn quil_types::store::ShardsStore,
+) -> anyhow::Result<Vec<quil_types::store::ShardInfo>> {
+    shards_store.range_app_shards().map_err(layouts_not_loaded)
+}
+
+/// Why a start ends without the application shard layouts. The per-shard sizes
+/// and roots under the GLOBAL roots follow them: with none, or an earlier one,
+/// it would restore sizes stored for another layout and commit roots no peer
+/// computes.
+fn layouts_not_loaded(error: quil_types::error::QuilError) -> anyhow::Error {
+    let next_step = damaged_master_next_step();
+    tracing::error!(
+        %error,
+        "application shard layouts not loaded; the node stops, its stored sizes are unchanged. Check the disk, its free space and earlier store errors, then start the node again. If it stops here again, its store is damaged: {next_step}"
+    );
+    anyhow::anyhow!("load application shard layouts: {error}")
+}
+
+fn damaged_master_next_step() -> String {
+    quil_forest::storage_health::damaged_state_next_step(Some(quil_forest::StoreRole::Master))
+}
+
+/// The rows of [`refresh_crdt_shard_prefixes`], applied: every application's
+/// layout that can be, then the first failure.
+fn apply_shard_layouts(
+    crdt: &quil_hypergraph::HypergraphCrdt,
+    rows: &[quil_types::store::ShardInfo],
+) -> quil_types::error::Result<usize> {
     let mut by_app: std::collections::HashMap<[u8; 32], Vec<Vec<u32>>> =
         std::collections::HashMap::new();
     for row in rows {
         if row.shard_key.len() >= 35 {
             let mut l2 = [0u8; 32];
             l2.copy_from_slice(&row.shard_key[3..35]);
-            by_app.entry(l2).or_default().push(row.prefix);
+            by_app.entry(l2).or_default().push(row.prefix.clone());
         }
     }
     let app_count = by_app.len();
+    let mut failed = None;
     for (app, prefixes) in by_app {
         // A `true` return means the app's registered shard set just TRANSITIONED
         // (a split/merge landed this frame) — re-partition its size buckets so the
@@ -456,11 +486,17 @@ pub(crate) fn refresh_crdt_shard_prefixes(
             Ok(true) => info!(app = %hex::encode(app), ms = t.elapsed().as_millis() as u64,
                 "shard set changed (split/merge) — re-partitioned size buckets"),
             Ok(false) => {}
-            Err(e) => warn!(app = %hex::encode(app), error = %e,
-                "refresh_crdt_shard_prefixes: layout unchanged after rebuild failure; will retry"),
+            Err(e) => {
+                failed.get_or_insert_with(|| {
+                    quil_types::error::QuilError::ExecutionUnavailable(format!(
+                        "application {} keeps its earlier layout, its sizes were not rebuilt: {e}",
+                        hex::encode(app)
+                    ))
+                });
+            }
         }
     }
-    app_count
+    failed.map_or(Ok(app_count), Err)
 }
 
 /// Re-prime + eagerly commit the app-shard phase trees AFTER genesis bootstrap.
@@ -488,24 +524,23 @@ pub(crate) fn reprime_after_genesis(
 ) -> anyhow::Result<()> {
     // 1. Re-feed the (now-populated) shard-prefix sets so `commit_inner`
     //    aggregates the seeded/registered sub-shards.
-    let apps = refresh_crdt_shard_prefixes(crdt, shards_store);
+    let layouts = read_shard_layouts(shards_store)?;
+    let apps = apply_shard_layouts(crdt, &layouts).map_err(layouts_not_loaded)?;
     // 2. Ensure the lazy phase trees exist for every registered app shard so the
     //    eager commit below materializes their roots (all 4 phases — remote
     //    verifiers check commitments across every phase, not just vertex_adds).
     let mut committed_apps: Vec<[u8; 32]> = Vec::new();
-    if let Ok(shards) = shards_store.range_app_shards() {
-        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-        for s in shards {
-            if s.shard_key.len() != 35 || !seen.insert(s.shard_key.clone()) {
-                continue;
-            }
-            let mut l1 = [0u8; 3];
-            l1.copy_from_slice(&s.shard_key[..3]);
-            let mut l2 = [0u8; 32];
-            l2.copy_from_slice(&s.shard_key[3..35]);
-            crdt.ensure_all_phase_trees(&quil_types::store::ShardKey { l1, l2 });
-            committed_apps.push(l2);
+    let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    for s in layouts {
+        if s.shard_key.len() != 35 || !seen.insert(s.shard_key.clone()) {
+            continue;
         }
+        let mut l1 = [0u8; 3];
+        l1.copy_from_slice(&s.shard_key[..3]);
+        let mut l2 = [0u8; 32];
+        l2.copy_from_slice(&s.shard_key[3..35]);
+        crdt.ensure_all_phase_trees(&quil_types::store::ShardKey { l1, l2 });
+        committed_apps.push(l2);
     }
     // 3. Seed the per-sub-shard live-size baseline for the genesis-created shards
     //    (the seeded coins never passed through `add_vertex`, so the reward
@@ -534,10 +569,44 @@ fn load_application_sizes(
     apps: &[[u8; 32]],
 ) -> anyhow::Result<()> {
     crdt.warm_sizes(apps).map_err(|error| {
+        let next_step = damaged_master_next_step();
         tracing::error!(
             %error,
-            "application sizes not loaded; the node stops, its stored sizes are unchanged. Check the disk, its free space and earlier store errors, then start the node again"
+            "application sizes not loaded; the node stops, its stored sizes are unchanged. Check the disk, its free space and earlier store errors, then start the node again. If it stops here again, its store is damaged: {next_step}"
         );
         anyhow::anyhow!("load application sizes: {error}")
     })
+}
+
+/// The most applications one [`warn_applications_without_sizes`] line names.
+const NAMED_APPLICATIONS: usize = 32;
+
+/// Compare the loaded sizes with the committed tree and warn, in one line, of
+/// each application the sizes leave out. Changes no size: a node correcting
+/// its own sizes would change its GLOBAL roots at a frame of its own.
+fn warn_applications_without_sizes(crdt: &quil_hypergraph::HypergraphCrdt) {
+    let started = std::time::Instant::now();
+    let missing = match crdt.applications_missing_from_sizes() {
+        Ok(missing) if missing.is_empty() => return,
+        Ok(missing) => missing,
+        Err(error) => {
+            warn!(
+                %error,
+                "application sizes not compared with the committed tree; the start goes on. Check the disk and earlier store errors"
+            );
+            return;
+        }
+    };
+    let named: Vec<String> = missing
+        .iter()
+        .take(NAMED_APPLICATIONS)
+        .map(|(app, leaves, size)| format!("{} ({leaves} leaves, {size} bytes)", hex::encode(app)))
+        .collect();
+    let next_step = damaged_master_next_step();
+    warn!(
+        missing = missing.len(),
+        applications = %named.join(", "),
+        check_ms = started.elapsed().as_millis() as u64,
+        "stored application sizes leave out applications the committed tree holds: this node's world size, rewards and GLOBAL roots differ from other nodes' and no restart corrects them. {next_step}"
+    );
 }

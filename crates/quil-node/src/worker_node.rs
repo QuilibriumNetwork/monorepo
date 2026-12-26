@@ -17,7 +17,8 @@ fn open_hypergraph(
 ) -> quil_types::error::Result<Arc<quil_hypergraph::HypergraphCrdt>> {
     use crate::master_node::worker_manager;
     let crdt = worker_manager::open_worker_hypergraph(db, inclusion_prover, mainnet_quil_grid);
-    worker_manager::initialize_worker_size_accounting(&crdt, "worker")?;
+    let store = db.inner().path().display().to_string();
+    worker_manager::initialize_worker_size_accounting(&crdt, &store)?;
     worker_manager::start_worker_store_upkeep(&crdt, db);
     Ok(crdt)
 }

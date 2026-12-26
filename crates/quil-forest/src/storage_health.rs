@@ -188,6 +188,15 @@ pub fn space_class(class: &str) -> bool {
 /// a tight loop when the block is met again soon after.
 pub const CORRUPTION_EXIT_DELAY: Duration = Duration::from_secs(300);
 
+/// The store of `role`, before "directory".
+fn store_of(role: Option<StoreRole>) -> &'static str {
+    match role {
+        Some(StoreRole::Master) => "the master store's",
+        Some(StoreRole::Worker(_)) => "the worker store's",
+        None => "the store's",
+    }
+}
+
 /// Where the operator finds the directory of the store of `role` (the
 /// directory itself is never logged).
 fn store_location(role: Option<StoreRole>) -> &'static str {
@@ -228,11 +237,7 @@ pub fn corruption_next_step(role: Option<StoreRole>) -> String {
 /// archive keeps its store, copies it before any repair and checks the
 /// hardware first.
 fn corruption_next_step_as(role: Option<StoreRole>, archive: bool) -> String {
-    let store = match role {
-        Some(StoreRole::Master) => "the master store's",
-        Some(StoreRole::Worker(_)) => "the worker store's",
-        None => "the store's",
-    };
+    let store = store_of(role);
     if archive {
         return format!(
             "stop the node and keep {store} directory ({}): copy it before any repair, check the disk and the \
@@ -243,6 +248,26 @@ fn corruption_next_step_as(role: Option<StoreRole>, archive: bool) -> String {
     format!(
         "stop the node, move {store} directory aside ({}) and start the node: it syncs the store again from the \
          network; check the RAM and the disk",
+        store_location(role)
+    )
+}
+
+/// What the operator does about a store of `role` whose content is damaged
+/// so that a start or restart meets the damage again. A regular node syncs
+/// the store again; an archive has no node to sync from and gets a sound copy
+/// back.
+pub fn damaged_state_next_step(role: Option<StoreRole>) -> String {
+    damaged_state_next_step_as(role, ARCHIVE_NODE.load(Ordering::Relaxed))
+}
+
+fn damaged_state_next_step_as(role: Option<StoreRole>, archive: bool) -> String {
+    if !archive {
+        return corruption_next_step_as(role, false);
+    }
+    format!(
+        "stop the node, keep a copy of {} directory ({}), restore it from a backup or from a healthy \
+         archive and start the node; check the RAM and the disk",
+        store_of(role),
         store_location(role)
     )
 }
@@ -2050,6 +2075,28 @@ mod tests {
             assert!(
                 regular.contains("directory aside") && regular.contains("syncs the store again"),
                 "regular_resync_lost: {role:?}: {regular}"
+            );
+        }
+    }
+
+    /// Damage a restart meets again: a regular node syncs the store again,
+    /// an archive restores it and is never sent into another plain restart.
+    #[test]
+    fn a_damaged_store_is_replaced_not_only_restarted() {
+        for role in [Some(StoreRole::Master), Some(StoreRole::Worker(3)), None] {
+            let regular = damaged_state_next_step_as(role, false);
+            assert!(
+                regular.contains("directory aside") && regular.contains("syncs the store again"),
+                "regular_not_told_to_resync: {role:?}: {regular}"
+            );
+            let archive = damaged_state_next_step_as(role, true);
+            assert!(
+                archive.contains("keep a copy") && archive.contains("restore it from a backup"),
+                "archive_not_told_to_restore: {role:?}: {archive}"
+            );
+            assert!(
+                !archive.contains("aside") && !archive.contains("sync"),
+                "archive_told_to_resync: {role:?}: {archive}"
             );
         }
     }
