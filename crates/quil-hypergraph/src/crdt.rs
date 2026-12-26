@@ -2561,7 +2561,7 @@ impl HypergraphCrdt {
         };
         let fallback = self.forest_version.load(Ordering::SeqCst);
         let read = self
-            .sizes_recovered(forest, app, phase_idx, (head, fallback), &[bits])
+            .sizes_recovered(forest, app, phase_idx, (head, fallback), &[bits], false)
             .map_err(fault)?
             .pop()
             .unwrap_or_default();
@@ -2580,7 +2580,8 @@ impl HypergraphCrdt {
 
     /// The sizes of one phase of `app`'s unified tree under each of `paths` at
     /// its `head` (`fallback` without one), and what the store lost of each
-    /// ([`Forest::app_subtree_sizes_recovered`]).
+    /// ([`Forest::app_subtree_sizes_recovered`]). `stored` sizes are paid by
+    /// ([`quil_forest::LostParts::stored`]).
     fn sizes_recovered(
         &self,
         forest: &Forest,
@@ -2588,6 +2589,7 @@ impl HypergraphCrdt {
         phase_idx: usize,
         (head, fallback): (Option<u64>, u64),
         paths: &[&[bool]],
+        stored: bool,
     ) -> anyhow::Result<Vec<quil_forest::RecoveredSize>> {
         let version = head.unwrap_or(fallback);
         let root = |unreadable: bool| {
@@ -2605,6 +2607,7 @@ impl HypergraphCrdt {
             memory: &self.lost_nodes,
             frame: self.last_sized_frame(),
             root: &root,
+            stored,
         };
         forest.app_subtree_sizes_recovered(app, PHASES[phase_idx], version, paths, &parts)
     }
@@ -2612,10 +2615,11 @@ impl HypergraphCrdt {
     /// The leaves and the size of one phase of `app`'s unified tree under each
     /// of `paths`, for its size buckets, which are stored and paid by. The
     /// part under a lost node is summed from its own leaves, if they give the
-    /// node's committed hash. If they do not, or a node cannot be read, there
-    /// are no buckets: the caller keeps those it has and asks again. Only
-    /// where the leaves of a missing node are too many to check is it left
-    /// out, as it was before they were read.
+    /// node's committed hash. A missing node they do not prove is left out, for
+    /// whatever reason, and told of as an error: many archives may have lost
+    /// the same one, and none may stop for it. Only an unreadable row that
+    /// nothing proves leaves no buckets: the caller keeps those it has and
+    /// asks again.
     fn phase_layouts_recovered(
         &self,
         forest: &Forest,
@@ -2627,7 +2631,7 @@ impl HypergraphCrdt {
         let read_error =
             |e| QuilError::ExecutionUnavailable(format!("size accounting forest read: {e:#}"));
         let reads = self
-            .sizes_recovered(forest, app, phase_idx, (head, fallback), paths)
+            .sizes_recovered(forest, app, phase_idx, (head, fallback), paths, true)
             .map_err(read_error)
             .inspect_err(|error| {
                 self.note_size_gap(app, &[], phase_idx, tree_gaps::Reason::Unreadable(error));
@@ -2645,11 +2649,10 @@ impl HypergraphCrdt {
                 continue;
             };
             forest.note_lost_data();
-            let left_out = matches!(why, quil_forest::Unproven::Limit(_));
-            if (node.unreadable.is_some() || !left_out) && refused.is_none() {
+            if node.unreadable.is_some() && refused.is_none() {
                 refused = Some(format!(
-                    "the store lost the node at {:?} of phase {phase_idx} of application {}, and \
-                     its leaves do not make up for it: {why}",
+                    "the store cannot read the node at {:?} of phase {phase_idx} of application \
+                     {}, and its leaves do not make up for it: {why}",
                     node.gap.path,
                     hex::encode(app),
                 ));

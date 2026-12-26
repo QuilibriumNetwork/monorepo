@@ -99,6 +99,7 @@ impl MemTreeStore {
             rows: u64::MAX,
             leaves: max_leaves,
             bytes: max_bytes,
+            ..RebuildLimits::default()
         };
         let sweep = self.sweep_leaves(version, first, last, after, &limits)?;
         Ok((sweep.leaves, sweep.more))
@@ -529,6 +530,7 @@ impl RocksTreeStore {
             rows: u64::MAX,
             leaves: max_leaves,
             bytes: max_bytes,
+            ..RebuildLimits::default()
         };
         let sweep = self.sweep_leaves(version, first, last, after, &limits)?;
         Ok((sweep.leaves, sweep.more))

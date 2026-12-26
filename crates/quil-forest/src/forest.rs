@@ -25,6 +25,10 @@ use crate::overlay::KvStore;
 use crate::store::{stored_leaf_size, SizeIndex, Sweep};
 use crate::{commit_pruning, ForestStore, MemTreeStore, RocksTreeStore, TreeId};
 
+#[cfg(any(test, feature = "test-utils"))]
+#[path = "forest_damage.rs"]
+mod damage;
+
 /// A per-tree store the forest opens on demand, over either RocksDB or an
 /// in-memory backing. A concrete enum (not a trait object) so JMT's generic
 /// `TreeReader`/`TreeWriter` bounds accept it directly.
@@ -1773,8 +1777,9 @@ impl Forest {
     /// recorded of the node ([`crate::LostNodes`]). A subtree the store holds whole
     /// is read as [`Self::app_subtree_size`] reads it.
     ///
-    /// Only leaf values that cannot be read are an error; in an execution
-    /// overlay any failed read is, as it discards the branch.
+    /// Only leaf values that cannot be read are an error, and for sizes that
+    /// are stored ([`LostParts::stored`]) those of a missing node are not; in
+    /// an execution overlay any failed read is, as it discards the branch.
     pub fn app_subtree_size_recovered(
         &self,
         app_address: &[u8],

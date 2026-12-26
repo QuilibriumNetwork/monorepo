@@ -1,5 +1,7 @@
-use super::size_gap_tests::{has_all, warned, Sized, APP};
+use super::size_gap_tests::{a_block_a_row, has_all, warned, Sized, APP};
 use quil_forest::{Phase, RebuildLimits};
+use quil_hypergraph::HypergraphCrdt;
+use std::time::Duration;
 
 /// A lost node over more leaves than one rebuild may read is left out of the
 /// buckets, as it was before its leaves were read, and told of in one line
@@ -7,9 +9,16 @@ use quil_forest::{Phase, RebuildLimits};
 /// error.
 #[test]
 fn past_the_limits_a_bucket_is_what_it_was_and_told_once() {
-    for unreadable in [false, true] {
+    for (phase, unreadable) in [
+        (Phase::VertexAdds, false),
+        (Phase::VertexAdds, true),
+        // Its leaves are not counted, which would meet the row too.
+        (Phase::VertexRemoves, true),
+    ] {
         let tree = Sized::new();
-        let phase = Phase::VertexAdds;
+        if phase == Phase::VertexRemoves {
+            tree.remove_upper();
+        }
         if unreadable {
             tree.forest().clear_size_index(&APP, phase).unwrap();
             tree.db.put(tree.newest_node(phase, 1), b"bad").unwrap();
@@ -29,13 +38,15 @@ fn past_the_limits_a_bucket_is_what_it_was_and_told_once() {
             assert_eq!(node.total_size(), 96.into(), "LIMIT-SIZE");
         }
         let application = format!("application=\"{}\" ", hex::encode(APP));
+        let of_phase = format!("phase={} ", phase as u8);
         let told = [
             "ERROR ",
             &application,
-            "phase=0 ",
+            &of_phase,
             "path=\"8\" ",
             "why=its leaves pass the limit of one rebuild",
-            "restore this archive's store from a healthy archive",
+            "this archive's sizes may differ from the others': restore its store from a healthy \
+             archive",
         ];
         assert!(
             lines.len() == 1 && has_all(&lines[0], &told),
@@ -46,4 +57,86 @@ fn past_the_limits_a_bucket_is_what_it_was_and_told_once() {
         assert_eq!(lines.len(), 2, "told at the 2nd and 4th time: {lines:?}");
         assert_eq!(node.lost_node_rebuilds(), 1, "LIMIT-TWICE");
     }
+}
+
+/// A store without the node over the upper half, one of whose leaves cannot be
+/// read, and that leaf's value: damaging it again mends it.
+fn unread_upper() -> (Sized, Vec<u8>) {
+    let options = a_block_a_row();
+    let tree = Sized::filled(tempfile::tempdir().unwrap(), &options);
+    let phase = Phase::VertexAdds;
+    tree.lose_upper(phase);
+    // Not the last leaf: a look for the next tree's root may read its block.
+    let value = tree.db.get(tree.value_row(phase, 0x81)).unwrap().unwrap();
+    let value = value.to_vec();
+    tree.db.flush().unwrap();
+    let Sized { dir, db, store } = tree;
+    drop((db, store));
+    crate::test_damage::flip_in_table(dir.path(), &value);
+    (Sized::opened(dir, &options), value)
+}
+
+/// Buckets over a missing node whose leaves cannot be read are those of a
+/// plain read, and the leaves are not read again before the wait is over,
+/// whatever the frame. Then they are, and a node that reads is at once.
+#[test]
+fn unread_leaves_are_read_again_only_after_a_wait() {
+    let phase = Phase::VertexAdds;
+    let node = |tree: &Sized, unread_wait| {
+        let mut node = tree.open();
+        node.set_rebuild_limits(RebuildLimits {
+            unread_wait,
+            ..RebuildLimits::default()
+        });
+        node
+    };
+    let refresh = |node: &HypergraphCrdt, frame| {
+        node.record_prover_root(frame, Vec::new());
+        let counted = node.rebucket_app(&APP);
+        assert!(counted.is_ok(), "UNREAD-STOPS: {counted:?}");
+        node.total_size()
+    };
+    let (tree, value) = unread_upper();
+    let held = {
+        let whole = Sized::new();
+        let row = whole.newest_node(phase, 1);
+        (row.clone(), whole.db.get(&row).unwrap().unwrap().to_vec())
+    };
+
+    let waits = node(&tree, Duration::MAX);
+    let (_, lines) = warned(|| {
+        for frame in 10..13 {
+            assert_eq!(refresh(&waits, frame), 96.into(), "the other half");
+        }
+    });
+    assert!(
+        !lines.is_empty()
+            && lines.iter().all(|line| has_all(
+                line,
+                &[
+                    "ERROR ",
+                    "this node's leaves cannot be read; this archive's sizes may differ",
+                ]
+            )),
+        "UNREAD-TOLD: {lines:?}"
+    );
+    assert!(waits.unified_live_size_at_bits(&APP, &[]).is_err());
+    assert_eq!(
+        waits.lost_node_rebuilds(),
+        1,
+        "UNREAD-AGAIN: the leaves were read again before the wait was over"
+    );
+
+    let asks = node(&tree, Duration::ZERO);
+    for sweeps in 1..4 {
+        assert_eq!(refresh(&asks, 10), 96.into());
+        assert_eq!(asks.lost_node_rebuilds(), sweeps, "UNREAD-HELD");
+    }
+    crate::test_damage::flip_in_table(tree.dir.path(), &value);
+    assert_eq!(refresh(&asks, 10), 192.into(), "UNREAD-HELD");
+    assert_eq!(asks.lost_node_rebuilds(), 4);
+
+    tree.db.put(&held.0, &held.1).unwrap();
+    assert_eq!(refresh(&waits, 13), 192.into(), "UNREAD-STICKS");
+    assert_eq!(waits.lost_node_rebuilds(), 1, "nothing left to prove");
 }

@@ -9609,6 +9609,61 @@ pub(crate) mod successor_tests {
         );
     }
 
+    /// A rewind sizes the application anew after the state went back. A part a
+    /// sibling lost, which nothing proves, does not stop it there: the cursor
+    /// and the clock follow the state.
+    #[test]
+    fn a_rewind_over_an_unproven_loss_moves_its_cursor() {
+        use quil_types::store::ClockStore as _;
+
+        let app = [0x05u8; 32];
+        let bits = [false, false, false, false, false, true, false, false];
+        let filter = quil_forest::encode_shard_bit_path(&app, &bits);
+        let at = |first: u8, last: u8| {
+            let mut data_address = [last; 32];
+            data_address[0] = first;
+            quil_hypergraph::Location {
+                app_address: app,
+                data_address,
+            }
+        };
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let shard = crdt_on(&db);
+        shard.set_unified_tree(true);
+        let clock = quil_store::RocksClockStore::new(db.inner());
+        let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(&filter);
+        let commit = |frame: u64| {
+            shard
+                .commit_with_frame_cursor_and_records(frame, &cursor_key, &[])
+                .unwrap();
+            let header = header_frame(&filter, frame, frame as u8).header;
+            store_header(&clock, header.unwrap());
+        };
+        for location in [at(0x04, 1), at(0x04, 2), at(0x81, 1), at(0x82, 1)] {
+            shard.add_vertex(&location, b"held").unwrap();
+        }
+        commit(4);
+        let target = shard.capture_committed_shard(&filter).unwrap().roots;
+        shard.add_vertex(&at(0x04, 3), b"later").unwrap();
+        commit(5);
+        quil_forest::Forest::with_namespace(db.inner(), quil_store::FOREST_NAMESPACE)
+            .lose_unproven(&app, quil_forest::Phase::VertexAdds, 8)
+            .unwrap();
+
+        let rewound = rewind_shard(&shard, &clock, &filter, 4, 5, &target);
+        assert!(rewound.is_ok(), "REWIND-STOPS: {rewound:?}");
+        assert_eq!(shard.read_frame_cursor(&cursor_key).unwrap(), 4);
+        assert_eq!(
+            clock.get_latest_shard_clock_frame_number(&filter).unwrap(),
+            Some(4)
+        );
+        assert_eq!(
+            shard.capture_committed_shard(&filter).unwrap().roots,
+            target
+        );
+        assert_eq!(shard.total_size(), 8.into(), "without the lost part");
+    }
+
     /// With no committee-handoff policy (mainnet today) a regular node never
     /// records the GLOBAL cursor a committed view needs. Its shards still start,
     /// as legacy, instead of failing to read GLOBAL session state forever.

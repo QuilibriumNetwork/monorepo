@@ -565,32 +565,62 @@ fn a_store_that_lost_a_node_pays_by_the_sizes_of_a_whole_one() {
     }
 }
 
-/// Sizes over a lost node whose leaves do not give its hash are an error every
-/// way: the stored buckets stay, and are counted once the node reads.
+/// A lost node its leaves do not prove, or a root, stops no way of counting:
+/// the buckets are those of a plain read, which leaves the node out, and these
+/// values are what other nodes with the same loss hold.
 #[test]
-fn buckets_that_cannot_be_proven_replace_none() {
+fn a_loss_that_cannot_be_proven_pays_by_the_sizes_of_a_plain_read() {
+    let paid_with = |halves: &[(usize, u64, i128)], world, root| -> Paid {
+        let apps = vec![
+            halves.to_vec(),
+            vec![(36, 1, 4), (36, 1, 11), (36, 1, 11)],
+            vec![(32, 3, 24)],
+            vec![(32, 0, 13)],
+        ];
+        (apps, Some(world), root)
+    };
+    let pinned = [
+        (
+            1,
+            paid_with(
+                &[(36, 1, 10), (36, 2, 10)],
+                83,
+                [
+                    0x96, 0x02, 0x9a, 0x97, 0x90, 0xac, 0x38, 0xae, 0x4d, 0x72, 0xbd, 0x33, 0x27,
+                    0xf9, 0xfe, 0xb2, 0xf1, 0xa9, 0x7d, 0x5c, 0x73, 0x14, 0x18, 0xbd, 0x29, 0x52,
+                    0x73, 0x86, 0x53, 0x64, 0x17, 0x92,
+                ],
+            ),
+        ),
+        (
+            0,
+            paid_with(
+                &[],
+                63,
+                [
+                    0xf4, 0x54, 0x0b, 0xd5, 0xd3, 0x2e, 0x01, 0x01, 0x6d, 0x0a, 0x7d, 0xea, 0x41,
+                    0xa0, 0x6b, 0xd6, 0x17, 0xe3, 0x53, 0x24, 0xa0, 0x24, 0x36, 0xdd, 0x09, 0x77,
+                    0x14, 0x8e, 0xf0, 0x03, 0x02, 0x31,
+                ],
+            ),
+        ),
+    ];
     for way in WAYS {
-        let dir = tempfile::tempdir().unwrap();
-        let node = before(way, dir.path());
-        let record = node.db.get(SIZE_RECORD).unwrap();
-        let (row, held) = newest_node(&node, 1);
-        node.db.delete(&row).unwrap();
-        let (value, leaf) = rows(&node, b'v', &[0xff]).pop().expect("the last leaf");
-        node.db.delete(&value).unwrap();
-        for _ in 0..2 {
+        for (nibbles, pinned) in &pinned {
+            let dir = tempfile::tempdir().unwrap();
+            let node = before(way, dir.path());
+            let (row, _) = newest_node(&node, *nibbles);
+            node.db.delete(&row).unwrap();
+            let (value, _) = rows(&node, b'v', &[0xff]).pop().expect("the last leaf");
+            node.db.delete(&value).unwrap();
             let counted = count(way, &node);
-            assert!(counted.is_err(), "UNPROVEN-COUNTED: {way:?}");
-            assert_eq!(node.db.get(SIZE_RECORD).unwrap(), record, "{way:?}");
+            assert!(counted.is_ok(), "UNPROVEN-STOPS: {way:?}: {counted:?}");
+            assert_eq!(node.crdt.exact_sizes(), matches!(way, Way::Exact));
+            assert_eq!(
+                paid(&node),
+                *pinned,
+                "UNPROVEN-MOVED: {way:?}, {nibbles} deep"
+            );
         }
-        assert_eq!(node.crdt.lost_node_rebuilds(), 1, "{way:?}");
-        assert!(!node.crdt.exact_sizes());
-        node.db.put(&value, &leaf).unwrap();
-        node.db.put(&row, &held).unwrap();
-        count(way, &node).unwrap();
-        assert!(
-            paid(&node) == paid_whole(way),
-            "{way:?}: {:?}",
-            stored(&node)
-        );
     }
 }

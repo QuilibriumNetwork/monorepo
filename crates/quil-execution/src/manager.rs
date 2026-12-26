@@ -4353,10 +4353,16 @@ mod tests {
     }
 
     fn build_manager(include_global: bool) -> ExecutionEngineManager {
+        manager_over(Arc::new(MemStore::new()), include_global)
+    }
+
+    fn manager_over(
+        store: Arc<dyn quil_types::store::HypergraphStore>,
+        include_global: bool,
+    ) -> ExecutionEngineManager {
         let inclusion_prover: Arc<dyn InclusionProver> = Arc::new(NoopInclusionProver);
-        let mem_store: Arc<dyn quil_types::store::HypergraphStore> = Arc::new(MemStore::new());
         let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
-            mem_store,
+            store,
             inclusion_prover.clone(),
         ));
         let stubs = crate::testing::NoopExecutionCrypto::new();
@@ -4401,6 +4407,39 @@ mod tests {
         manager.prepare_exact_state_sizes(first + 1).unwrap();
         assert_eq!(crdt.total_size(), BigInt::from(12), "rebuilds once");
         quil_types::consensus::set_exact_state_size_epoch_for_thread(None);
+    }
+
+    /// Every archive switches at the same frame, so a lost tree node that
+    /// nothing proves, which all of them may lack, must not stop the switch.
+    #[test]
+    fn an_unproven_loss_does_not_stop_the_switch_to_exact_sizes() {
+        let first = 2 * quil_types::consensus::epoch_length_frames();
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let manager = manager_over(store, true);
+        let crdt = manager.crdt();
+        let forest = quil_forest::Forest::with_namespace(db.inner(), quil_store::FOREST_NAMESPACE);
+        crdt.set_forest(forest.clone());
+        crdt.set_unified_tree(true);
+        let app = [0x42; 32];
+        for key in [0x07, 0x81, 0x82] {
+            let vertex = quil_hypergraph::Location {
+                app_address: app,
+                data_address: [key; 32],
+            };
+            crdt.add_vertex(&vertex, b"original").unwrap();
+        }
+        manager.commit_frame(first - 1).unwrap();
+        forest
+            .lose_unproven(&app, quil_forest::Phase::VertexAdds, 8)
+            .unwrap();
+
+        quil_types::consensus::set_exact_state_size_epoch_for_thread(Some(2));
+        let switched = manager.prepare_exact_state_sizes(first);
+        quil_types::consensus::set_exact_state_size_epoch_for_thread(None);
+        assert!(switched.is_ok(), "SWITCH-STOPS: {switched:?}");
+        assert!(crdt.exact_sizes());
+        assert_eq!(crdt.total_size(), BigInt::from(8), "without the lost part");
     }
 
     #[cfg(feature = "confidential-tokens")]

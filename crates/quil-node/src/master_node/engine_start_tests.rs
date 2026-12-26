@@ -1,5 +1,6 @@
 //! A node whose application sizes cannot be read does not start, and leaves
-//! its stored sizes as they are for the next start.
+//! its stored sizes as they are for the next start. One that only lost a part
+//! of its trees does.
 
 use std::sync::Arc;
 
@@ -140,4 +141,34 @@ async fn a_failed_size_read_stops_the_start_and_keeps_the_stored_sizes() {
     let engines = start(&storage).unwrap();
     assert_eq!(engines.crdt.total_size(), total);
     assert_eq!(engines.crdt.dump_persisted_size_buckets(&APP).len(), 2);
+}
+
+/// A lost tree node that nothing proves may be lost on every archive, so none
+/// may stop for it: a split application whose shards are sized from the tree
+/// starts, without the part it lost.
+#[tokio::test]
+async fn an_unproven_loss_does_not_stop_the_start_of_a_split_application() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(dir.path());
+    put_shards(&storage, &[vec![]]);
+    let engines = start(&storage).unwrap();
+    write(&engines.crdt);
+    drop(engines);
+    put_cutover_frame(&storage);
+
+    delete_shard(&storage, &[]);
+    put_shards(&storage, &[vec![0], vec![128]]);
+    quil_forest::Forest::with_namespace(storage.db_arc.inner(), quil_store::FOREST_NAMESPACE)
+        .lose_unproven(&APP, quil_forest::Phase::VertexAdds, 8)
+        .unwrap();
+
+    let started = start(&storage);
+    assert!(
+        started.is_ok(),
+        "START-STOPS: {:?}",
+        started.err().map(|error| error.to_string())
+    );
+    let crdt = started.unwrap().crdt;
+    assert_eq!(crdt.total_size(), b"committed".len().into());
+    assert_eq!(crdt.dump_persisted_size_buckets(&APP).len(), 2);
 }

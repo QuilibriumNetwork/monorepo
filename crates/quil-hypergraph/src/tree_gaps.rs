@@ -112,6 +112,7 @@ impl TreeGapLog {
                     Unproven::Limit(_) => {
                         "this node's leaves are too many to check against the committed hash"
                     }
+                    Unproven::LeavesUnread(_) => "this node's leaves cannot be read",
                     Unproven::NoRecord => "this node has no record of the committed hash",
                     Unproven::RecordUnread(_) => {
                         "this node's record of the committed hash cannot be read"
@@ -129,9 +130,9 @@ impl TreeGapLog {
                     %why,
                     repeats,
                     shared,
-                    "{lost} and {unproven}; sizes here may be wrong: restore this archive's store \
-                     from a healthy archive (repeats count this node, or with shared every one \
-                     past the first ones)"
+                    "{lost} and {unproven}; this archive's sizes may differ from the others': \
+                     restore its store from a healthy archive (repeats count this node, or with \
+                     shared every one past the first ones)"
                 );
             }
         }

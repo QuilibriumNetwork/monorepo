@@ -48,9 +48,9 @@ pub(super) fn warned<T>(read: impl FnOnce() -> T) -> (T, Vec<String>) {
 
 /// A store with four vertices of 48 bytes, two in each half of the app.
 pub(super) struct Sized {
-    _dir: tempfile::TempDir,
+    pub(super) dir: tempfile::TempDir,
     pub(super) db: CoordinatedDb,
-    store: Arc<RocksHypergraphStore>,
+    pub(super) store: Arc<RocksHypergraphStore>,
 }
 
 impl Sized {
@@ -60,17 +60,13 @@ impl Sized {
         Self::filled(tempfile::tempdir().unwrap(), &options)
     }
 
-    fn opened(dir: tempfile::TempDir, options: &rocksdb::Options) -> Self {
+    pub(super) fn opened(dir: tempfile::TempDir, options: &rocksdb::Options) -> Self {
         let db = CoordinatedDb::new(rocksdb::DB::open(options, dir.path()).unwrap());
         let store = Arc::new(RocksHypergraphStore::new(db.clone()));
-        Self {
-            _dir: dir,
-            db,
-            store,
-        }
+        Self { dir, db, store }
     }
 
-    fn filled(dir: tempfile::TempDir, options: &rocksdb::Options) -> Self {
+    pub(super) fn filled(dir: tempfile::TempDir, options: &rocksdb::Options) -> Self {
         let tree = Self::opened(dir, options);
         let node = tree.open();
         for key in [0x01, 0x02, 0x81, 0x82] {
@@ -101,7 +97,7 @@ impl Sized {
     }
 
     /// Remove the upper half's two vertices.
-    fn remove_upper(&self) {
+    pub(super) fn remove_upper(&self) {
         let node = self.open();
         for key in [0x81, 0x82] {
             node.remove_vertex(&Self::vertex(key)).unwrap();
@@ -142,7 +138,7 @@ impl Sized {
     }
 
     /// The row key of that value.
-    fn value_row(&self, phase: Phase, key: u8) -> Box<[u8]> {
+    pub(super) fn value_row(&self, phase: Phase, key: u8) -> Box<[u8]> {
         let mut prefix = FOREST_NAMESPACE.to_vec();
         prefix.extend_from_slice(&[3, 33, phase as u8]);
         prefix.extend_from_slice(&APP);
@@ -197,9 +193,10 @@ fn names_upper(lines: &[String], phase: usize) -> bool {
 /// The text of a line that tells of a lost node made up for, and of one that
 /// is not.
 const RECOMPUTED: &str = "recomputed from this node's own leaves and matches the committed hash";
-const UNPROVEN: &str =
-    "this node's leaves do not match the committed hash; sizes here may be wrong";
-const UNRECORDED: &str = "this node has no record of the committed hash; sizes here may be wrong";
+const UNPROVEN: &str = "this node's leaves do not match the committed hash; this archive's sizes \
+                        may differ from the others'";
+const UNRECORDED: &str = "this node has no record of the committed hash; this archive's sizes may \
+                          differ from the others'";
 
 /// A lost node of the adds changes neither the size a split goes by nor the
 /// one a rebucket stores, and each reader names the node.
@@ -733,7 +730,7 @@ fn many_reads_over_a_lost_root_search_the_records_once() {
 }
 
 /// Options of a store with a block for every row, so damage is of one row.
-fn a_block_a_row() -> rocksdb::Options {
+pub(super) fn a_block_a_row() -> rocksdb::Options {
     let mut options = rocksdb::Options::default();
     options.create_if_missing(true);
     options.set_compression_type(rocksdb::DBCompressionType::None);
@@ -768,7 +765,7 @@ fn a_record_that_failed_to_read_is_read_again_in_the_next_frame() {
     tree.db.delete(tree.newest_node(phase, 0)).unwrap();
     tree.db.flush().unwrap();
     let record = [head.to_be_bytes(), frame.to_be_bytes()].concat();
-    let flip = || crate::test_damage::flip_in_table(tree._dir.path(), &record);
+    let flip = || crate::test_damage::flip_in_table(tree.dir.path(), &record);
     flip();
 
     let node = tree.open();
@@ -807,11 +804,7 @@ fn unreadable_leaf_values_are_an_error() {
         }
         let value = tree.db.get(tree.value_row(phase, 0x82)).unwrap().unwrap();
         tree.db.flush().unwrap();
-        let Sized {
-            _dir: dir,
-            db,
-            store,
-        } = tree;
+        let Sized { dir, db, store } = tree;
         drop((db, store));
         crate::test_damage::flip_in_table(dir.path(), &value);
 

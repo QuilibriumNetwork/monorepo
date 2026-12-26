@@ -103,6 +103,7 @@ impl Tree {
             memory: &self.memory,
             frame,
             root,
+            stored: false,
         }
     }
 
@@ -279,6 +280,7 @@ fn leaves_are_proven_by_hash_and_count() {
             memory: &memory,
             frame: None,
             root: &root,
+            stored: false,
         };
         let mut recovery = Recovery::new(&store, Vec::new(), &parts, 0);
         let ((leaves, size), found) = recovery.proven(&node, expected, false).unwrap();
@@ -505,6 +507,7 @@ fn the_oldest_lost_nodes_are_forgotten() {
         Arc::new(Remembered {
             found: Err(Unproven::NoRecord),
             sums: Sums(vec![(1, 1, 1); sums]),
+            unread: None,
         })
     };
     let knows = |n: usize| memory.knows(&n.to_be_bytes());
@@ -526,4 +529,77 @@ fn the_oldest_lost_nodes_are_forgotten() {
         entries.by_key.len()
     );
     assert_eq!(entries.by_key.len(), entries.trees.len());
+}
+
+/// Where nothing proves a missing node, a stored size is a plain read's under
+/// every prefix, whatever sums of it are memoized.
+#[test]
+fn a_stored_size_without_proof_is_a_plain_reads() {
+    for path in [&[][..], &[5], &[5, 10], &[5, 10, 5]] {
+        // How many sums on the way to the lost node are memoized, from the root.
+        for memoized in 0..=path.len() + 1 {
+            let tree = Tree::new(RebuildLimits::default());
+            for bits in prefixes() {
+                tree.plain(0, &bits);
+            }
+            let (node, _) = tree.node(0, path);
+            let sums: Vec<_> = (0..=path.len())
+                .map(|depth| tree.node(0, &path[..depth]).0)
+                .map(|key| (tree.store().get_size_sum(&key).unwrap(), key))
+                .collect();
+            tree.lose(&node);
+            for (sum, key) in sums.into_iter().take(memoized) {
+                let sum = sum.expect("a memoized sum");
+                tree.store().put_size_sum(&key, sum).unwrap();
+            }
+            // The last leaf's value, so that the rest give another hash.
+            let mut value = NAMESPACE.to_vec();
+            value.extend_from_slice(&TreeId::shard_phase(&APP, PHASE).prefix());
+            value.push(b'v');
+            value.extend_from_slice(&Tree::key(30));
+            value.extend_from_slice(&0u64.to_be_bytes());
+            assert!(tree.db.get(&value).unwrap().is_some());
+            tree.db.delete(&value).unwrap();
+
+            let hash = tree.forest.shard_phase_root(&APP, PHASE, 0);
+            let hash = hash.ok().flatten().unwrap_or([1; 32]);
+            let root = |_: bool| LostRoot::Recorded(hash);
+            let parts = LostParts {
+                stored: true,
+                ..tree.parts(None, &root)
+            };
+            // Once more by what the first round remembered.
+            for _ in 0..2 {
+                for bits in prefixes() {
+                    let read = tree
+                        .forest
+                        .app_subtree_size_recovered(&APP, PHASE, 0, &bits, &parts)
+                        .unwrap();
+                    assert_eq!(
+                        read.size,
+                        tree.plain(0, &bits),
+                        "STORED-DIFFERS: {path:?}, memoized {memoized}, {bits:?}: {:?}",
+                        read.lost
+                    );
+                }
+            }
+            assert!(tree
+                .memory
+                .knows(&TreeId::shard_phase(&APP, PHASE).prefix()));
+        }
+    }
+}
+
+/// The wait before leaves that failed to read are read again doubles with
+/// each failure, to a bound.
+#[test]
+fn the_wait_after_unread_leaves_grows_to_a_bound() {
+    let first = RebuildLimits::default().unread_wait;
+    let mut wait = next_wait(first, None);
+    let mut waits = vec![wait.as_secs()];
+    for _ in 0..7 {
+        wait = next_wait(first, Some(wait));
+        waits.push(wait.as_secs());
+    }
+    assert_eq!(waits, [10, 20, 40, 80, 160, 320, 320, 320], "UNREAD-WAIT");
 }

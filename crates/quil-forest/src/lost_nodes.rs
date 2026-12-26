@@ -18,8 +18,9 @@ use crate::forest::{leaf_count_if_under, tree_generation, MissingPart, TreeGap, 
 use crate::store::{stored_leaf_size, SizeIndex, Sweep};
 use crate::sync::{key_range_under, listed_subtree_root, PLACEHOLDER};
 
-/// The most one rebuild reads. Past any of these its leaves count as not
-/// verified, and the reason names the limit.
+/// The most one rebuild reads: past any of these its leaves count as not
+/// verified, and the reason names the limit. And how soon it is made again
+/// after a leaf failed to read.
 #[derive(Clone, Copy, Debug)]
 pub struct RebuildLimits {
     /// Stored value rows, every retained version of a key counted. A row
@@ -29,6 +30,9 @@ pub struct RebuildLimits {
     pub leaves: usize,
     /// Bytes of the values held at once.
     pub bytes: usize,
+    /// The wait after the first failure. Each further one doubles it, up to
+    /// [`LONGEST_WAIT`].
+    pub unread_wait: Duration,
 }
 
 impl Default for RebuildLimits {
@@ -37,9 +41,13 @@ impl Default for RebuildLimits {
             rows: 64_000_000,
             leaves: 8_000_000,
             bytes: 1 << 30,
+            unread_wait: Duration::from_secs(10),
         }
     }
 }
+
+/// The longest wait between two rebuilds whose leaves failed to read.
+const LONGEST_WAIT: Duration = Duration::from_secs(320);
 
 /// Lost nodes remembered; the oldest go first.
 const MAX_ENTRIES: usize = 16_384;
@@ -76,6 +84,12 @@ pub struct LostParts<'a> {
     /// Tells of the root when the store does not hold it, given whether its
     /// read failed.
     pub root: &'a dyn Fn(bool) -> LostRoot,
+    /// The sizes are stored and paid by, so where nothing proves a missing
+    /// node they must be those of a plain read ([`crate::Forest::app_subtree_size`]):
+    /// the size of a subtree whose own node is missing is nothing, also when a
+    /// sum of it is memoized, and leaves that cannot be read leave the node
+    /// out. Otherwise such a sum counts, and such leaves are an error.
+    pub stored: bool,
 }
 
 /// One lost or unreadable node a size read met.
@@ -98,6 +112,9 @@ pub enum Unproven {
     /// The leaves were not all read, so nothing is known of them.
     #[error("{0}")]
     Limit(String),
+    /// A leaf cannot be read now.
+    #[error("its leaves cannot be read: {0}")]
+    LeavesUnread(String),
     /// Nothing tells which hash the leaves of a lost root should give.
     #[error("this node has no record of the root of that version")]
     NoRecord,
@@ -151,6 +168,22 @@ struct LostKey {
 struct Remembered {
     found: Result<Proven, Unproven>,
     sums: Sums,
+    /// When the leaves of an [`Unproven::LeavesUnread`] failed to read, and
+    /// how long they are not read again.
+    unread: Option<(Instant, Duration)>,
+}
+
+impl Remembered {
+    fn holds(&self) -> bool {
+        self.unread.is_none_or(|(read, wait)| read.elapsed() < wait)
+    }
+}
+
+/// The wait after leaves failed to read once more, given the last one.
+fn next_wait(first: Duration, last: Option<Duration>) -> Duration {
+    last.map_or(first, |last| {
+        last.saturating_mul(2).min(LONGEST_WAIT.max(first))
+    })
 }
 
 /// The leaves under each non-empty subtree up to [`TABLE_BITS`] below a top:
@@ -302,8 +335,9 @@ impl Entries {
 
 /// The lost nodes met so far and what their leaves proved, in memory only. A
 /// proof reads every value under the node, so each is made once; a failed one
-/// is kept too, until the node itself reads again. A state and its execution
-/// branches share one: what one frame paid for answers the next.
+/// is kept too, until the node itself reads again, or for a while when a leaf
+/// failed to read. A state and its execution branches share one: what one
+/// frame paid for answers the next.
 pub struct LostNodes {
     entries: Mutex<Entries>,
     rebuilds: AtomicU64,
@@ -441,9 +475,9 @@ impl<'a> Recovery<'a> {
     }
 
     /// The size under `bits`. Only a leaf value that cannot be read is an
-    /// error, except in an execution overlay: any failed read there already
-    /// discards its branch, so it is returned at once and the frame runs
-    /// again on the database itself.
+    /// error ([`LostParts::stored`] tells when not), except in an execution
+    /// overlay: any failed read there already discards its branch, so it is
+    /// returned at once and the frame runs again on the database itself.
     pub(crate) fn size(&mut self, bits: &'a [bool]) -> Result<RecoveredSize> {
         self.bits = bits;
         self.met = RecoveredSize::default();
@@ -516,23 +550,27 @@ impl<'a> Recovery<'a> {
 
     /// The part of the node at `key` that is under the asked bits.
     fn child(&mut self, key: &NodeKey, expected: Expected) -> Result<Part> {
-        if self.whole(key) {
-            match self.store.get_size_sum(key) {
-                Ok(Some(size)) => {
-                    return Ok(Part {
-                        leaves: expected.leaves.unwrap_or_default(),
-                        size,
-                        held: true,
-                    })
-                }
-                Err(error) if self.store.in_overlay() => return Err(error),
-                // A memo that cannot be read is only a sum to make again.
-                Ok(None) | Err(_) => {}
+        let boundary = path_len(key) == self.bits.len();
+        if self.whole(key) && !(self.parts.stored && boundary) {
+            if let Some(size) = self.memoized(key)? {
+                return Ok(Part {
+                    leaves: expected.leaves.unwrap_or_default(),
+                    size,
+                    held: true,
+                });
             }
         }
         match self.node(key)? {
             Ok(Some(node)) => self.held(key, node),
             lost => self.lost(key, Ok(Some(expected)), lost.err()),
+        }
+    }
+
+    fn memoized(&self, key: &NodeKey) -> Result<Option<u128>> {
+        match self.store.get_size_sum(key) {
+            Err(error) if self.store.in_overlay() => Err(error),
+            // A memo that cannot be read is only a sum to make again.
+            sum => Ok(sum.unwrap_or_default()),
         }
     }
 
@@ -542,6 +580,25 @@ impl<'a> Recovery<'a> {
             size: 0,
             held: true,
         };
+        if self.parts.stored {
+            // A plain read takes the sum of the node it ends at.
+            let ends = match &node {
+                Node::Null => None,
+                Node::Leaf(leaf) => Some(1).filter(|_| leaf_count_if_under(leaf, self.bits) == 1),
+                Node::Internal(node) => {
+                    Some(node.leaf_count() as u64).filter(|_| path_len(key) == self.bits.len())
+                }
+            };
+            if let Some(leaves) = ends {
+                if let Some(size) = self.memoized(key)? {
+                    return Ok(Part {
+                        leaves,
+                        size,
+                        held: true,
+                    });
+                }
+            }
+        }
         let part = match node {
             Node::Null => empty,
             Node::Leaf(leaf) if leaf_count_if_under(&leaf, self.bits) == 0 => return Ok(empty),
@@ -612,6 +669,9 @@ impl<'a> Recovery<'a> {
             Ok(expected) => self.proven(node, expected, unreadable.is_some())?,
             Err(error) => ((0, 0), Err(Unproven::RecordUnread(error))),
         };
+        if let (false, Err(why @ Unproven::LeavesUnread(_))) = (self.parts.stored, &found) {
+            return Err(why.clone().into());
+        }
         let missing = if path_len(node) == 0 {
             MissingPart::Root
         } else {
@@ -647,12 +707,17 @@ impl<'a> Recovery<'a> {
         let asked = self.bits.get(path_len(node)..).unwrap_or_default();
         let (below, asked) =
             asked.split_at(asked.len().saturating_sub(1) / TABLE_BITS * TABLE_BITS);
+        let mut last_wait = None;
         {
             let mut entries = self.parts.memory.entries();
             for start in [&[][..], below] {
                 let Some(entry) = entries.by_key.get(&key(start)).cloned() else {
                     continue;
                 };
+                if !entry.holds() {
+                    last_wait = entry.unread.map(|(_, wait)| wait);
+                    break;
+                }
                 entries.meet(&place, unreadable, entry.found.is_err());
                 if entry.found.is_err() {
                     return Ok(((0, 0), entry.found.clone()));
@@ -674,12 +739,16 @@ impl<'a> Recovery<'a> {
                     });
                 }
                 Err(why) => {
+                    let first = self.parts.memory.limits.unread_wait;
+                    let unread = matches!(why, Unproven::LeavesUnread(_))
+                        .then(|| (Instant::now(), next_wait(first, last_wait)));
                     let mut entries = self.parts.memory.entries();
                     entries.insert(
                         key(&[]),
                         Arc::new(Remembered {
                             found: Err(why.clone()),
                             sums: Sums::default(),
+                            unread,
                         }),
                     );
                     entries.meet(&place, unreadable, true);
@@ -698,13 +767,15 @@ impl<'a> Recovery<'a> {
             Arc::new(Remembered {
                 found: Ok(*proven),
                 sums: Sums::of(&leaves[from..to], path.len()),
+                unread: None,
             })
         };
         let asked_table = table(below);
         let under = asked_table.sums.under(asked);
         let own_key = key(&[]);
-        let own_known =
-            below.is_empty() || self.parts.memory.entries().by_key.contains_key(&own_key);
+        let own_known = below.is_empty()
+            || (self.parts.memory.entries().by_key.get(&own_key))
+                .is_some_and(|entry| entry.found.is_ok());
         let own_table = (!own_known).then(|| table(&[]));
         let mut entries = self.parts.memory.entries();
         if let Some(own_table) = own_table {
@@ -730,9 +801,15 @@ impl<'a> Recovery<'a> {
         let started = Instant::now();
         let limits = &self.parts.memory.limits;
         let (first, last) = key_range_under(path);
-        let Sweep { leaves, more, rows } =
-            self.store
-                .sweep_leaves(node.version(), &first, &last, None, limits)?;
+        let swept = self
+            .store
+            .sweep_leaves(node.version(), &first, &last, None, limits);
+        let Sweep { leaves, more, rows } = match swept {
+            Err(error) if !self.store.in_overlay() => {
+                return Ok(Err(Unproven::LeavesUnread(format!("{error:#}"))))
+            }
+            swept => swept?,
+        };
         let count = leaves.len() as u64;
         let why = if more {
             Some(Unproven::Limit(format!(
