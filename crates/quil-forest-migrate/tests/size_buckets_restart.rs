@@ -366,3 +366,231 @@ fn exact_buckets_are_not_replaced_by_clamped_ones() {
     restarted.crdt.warm_sizes(&[SPLIT, GRID]).unwrap();
     assert_same_node(&restarted, &running);
 }
+
+/// What a node pays by: every application's stored buckets, the size its
+/// header names, and the prover root over a row that holds what those give.
+type Paid = (Vec<Vec<(usize, u64, i128)>>, Option<u64>, [u8; 32]);
+
+const PROVERS: [u8; 32] = [0xff; 32];
+
+fn paid(node: &Node) -> Paid {
+    let (apps, _) = sizes(node);
+    node.crdt.record_prover_root(1, Vec::new());
+    let world = node.crdt.world_size_at(1);
+    let basis = quil_execution::pricing::frame_pomw_basis(160_000, world.unwrap()).unwrap();
+    let mut row = Vec::new();
+    for (count, size) in apps.into_iter().flatten() {
+        let share = quil_execution::pricing::allocation_ring_reward(
+            &basis.into(),
+            &size,
+            &world.unwrap().into(),
+            0,
+            count,
+        );
+        row.extend_from_slice(format!("{share} ").as_bytes());
+    }
+    node.crdt
+        .add_vertex(&at(PROVERS, 0x77, 1), &row)
+        .expect("a row of the global tree");
+    node.crdt.commit(2).unwrap();
+    let root = node.crdt.current_forest_phase_root(&PROVERS, 0).unwrap();
+    (stored(node), world, root)
+}
+
+/// The ways a node comes to buckets counted from its tree.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    /// A layout change while it runs.
+    Rebucket,
+    /// A start after a layout change.
+    Warm,
+    /// A start without a stored record.
+    Tree,
+    /// The switch to exact sizes.
+    Exact,
+}
+
+const WAYS: [Way; 4] = [Way::Rebucket, Way::Warm, Way::Tree, Way::Exact];
+
+/// A node that is one step from counting its buckets this `way`, and what
+/// that step gives.
+fn before(way: Way, path: &Path) -> Node {
+    let node = first_run(path);
+    match way {
+        Way::Rebucket => node,
+        Way::Exact => {
+            node.crdt
+                .refresh_app_shard_prefixes(SPLIT, halves())
+                .unwrap();
+            node
+        }
+        Way::Warm | Way::Tree => {
+            drop(node);
+            let node = open(path);
+            if matches!(way, Way::Tree) {
+                node.db.delete(SIZE_RECORD).unwrap();
+            }
+            node.crdt.set_app_shard_prefixes(SPLIT, halves());
+            node.crdt.set_app_shard_prefixes(GRID, numbered_grid());
+            node
+        }
+    }
+}
+
+fn count(way: Way, node: &Node) -> quil_types::error::Result<()> {
+    match way {
+        Way::Rebucket => node
+            .crdt
+            .refresh_app_shard_prefixes(SPLIT, halves())
+            .map(|changed| assert!(changed)),
+        Way::Warm | Way::Tree => node.crdt.warm_sizes(&[SPLIT, GRID]),
+        Way::Exact => node
+            .crdt
+            .activate_exact_sizes(&[SPLIT, GRID])
+            .map(|rebuild| assert!(rebuild.is_some())),
+    }
+}
+
+/// What a node with all its rows pays by.
+fn paid_whole(way: Way) -> Paid {
+    let dir = tempfile::tempdir().unwrap();
+    let node = before(way, dir.path());
+    count(way, &node).unwrap();
+    paid(&node)
+}
+
+/// A stored key and its value.
+type Row = (Box<[u8]>, Box<[u8]>);
+
+/// The rows of the split application's vertex adds that `kind` and then
+/// `rest` begin, oldest first.
+fn rows(node: &Node, kind: u8, rest: &[u8]) -> Vec<Row> {
+    let mut prefix = FOREST_NAMESPACE.to_vec();
+    prefix.extend_from_slice(&[3, 33, 0]);
+    prefix.extend_from_slice(&SPLIT);
+    prefix.push(kind);
+    prefix.extend_from_slice(rest);
+    let from = rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward);
+    node.db
+        .iterator(from)
+        .map(|row| row.unwrap())
+        .take_while(|(key, _)| key.starts_with(&prefix))
+        .collect()
+}
+
+/// The newest node row `nibbles` levels deep: the root, or the last leaf of
+/// the upper half. Drops the memoized sums that would answer for it.
+fn newest_node(node: &Node, nibbles: u64) -> Row {
+    Forest::with_namespace(node.db.clone(), FOREST_NAMESPACE.to_vec())
+        .clear_size_index(&SPLIT, quil_forest::Phase::VertexAdds)
+        .unwrap();
+    // After the prefix the node's version and its depth, eight bytes each.
+    let depth = FOREST_NAMESPACE.len() + 3 + 32 + 1 + 8;
+    let mut nodes = rows(node, b'n', &[]);
+    nodes.retain(|(key, _)| key[depth..depth + 8] == nibbles.to_le_bytes());
+    nodes.pop().expect("a node that deep")
+}
+
+/// The buckets a whole store counts, and what follows from them, are the same
+/// whichever way they are counted, and never change: other nodes hold them.
+#[test]
+fn a_whole_store_pays_by_the_same_sizes_every_way() {
+    let mut ways = Vec::new();
+    for way in WAYS {
+        let dir = tempfile::tempdir().unwrap();
+        let node = before(way, dir.path());
+        count(way, &node).unwrap();
+        // The trees' own counts and sums, read apart.
+        let forest = Forest::with_namespace(node.db.clone(), FOREST_NAMESPACE.to_vec());
+        let head = forest
+            .read_head_version(&SPLIT, quil_forest::Phase::VertexAdds)
+            .unwrap()
+            .unwrap();
+        let half = |bits: &[bool]| {
+            let phase = quil_forest::Phase::VertexAdds;
+            let leaves = forest.app_subtree_leaf_count(&SPLIT, phase, head, bits);
+            let size = forest.app_subtree_size(&SPLIT, phase, head, bits);
+            (36, leaves.unwrap(), size.unwrap() as i128)
+        };
+        let paid = paid(&node);
+        let halves = [half(&[false]), half(&[true])];
+        assert_eq!(paid.0[0], halves, "BUCKET-READ: {way:?}");
+        assert_eq!(node.crdt.lost_node_rebuilds(), 0, "WHOLE-REBUILT: {way:?}");
+        ways.push(paid);
+    }
+    let [first, rest @ ..] = &ways[..] else {
+        unreachable!()
+    };
+    assert!(rest.iter().all(|way| way == first), "WAYS-DIFFER: {ways:?}");
+    let pinned: Paid = (
+        vec![
+            vec![(36, 1, 10), (36, 2, 14)],
+            vec![(36, 1, 4), (36, 1, 11), (36, 1, 11)],
+            vec![(32, 3, 24)],
+            vec![(32, 0, 13)],
+        ],
+        Some(87),
+        [
+            0x33, 0x57, 0x89, 0x69, 0x29, 0xe9, 0xea, 0xcc, 0x10, 0x8f, 0x95, 0x9c, 0x5e, 0xe3,
+            0x3e, 0x2c, 0x29, 0x68, 0xb1, 0xd4, 0x0c, 0x6b, 0xed, 0x91, 0xda, 0x85, 0xfd, 0xbb,
+            0x43, 0xa0, 0x2d, 0x9c,
+        ],
+    );
+    assert_eq!(*first, pinned, "BUCKETS-MOVED");
+}
+
+/// A store that lost a tree node, or cannot read it, counts what a whole one
+/// does, every way.
+#[test]
+fn a_store_that_lost_a_node_pays_by_the_sizes_of_a_whole_one() {
+    for way in WAYS {
+        let whole = paid_whole(way);
+        for (nibbles, unreadable) in [(1, false), (0, false), (1, true), (0, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = before(way, dir.path());
+            let (row, _) = newest_node(&node, nibbles);
+            if unreadable {
+                node.db.put(&row, b"bad").unwrap();
+            } else {
+                node.db.delete(&row).unwrap();
+            }
+            let counted = count(way, &node);
+            assert!(
+                counted.is_ok() && paid(&node) == whole,
+                "LOST-PAID: {way:?}, {nibbles} deep, unreadable {unreadable}: {counted:?}, {:?}",
+                stored(&node)
+            );
+            assert_eq!(node.crdt.lost_node_rebuilds(), 1, "LOST-TWICE: {way:?}");
+        }
+    }
+}
+
+/// Sizes over a lost node whose leaves do not give its hash are an error every
+/// way: the stored buckets stay, and are counted once the node reads.
+#[test]
+fn buckets_that_cannot_be_proven_replace_none() {
+    for way in WAYS {
+        let dir = tempfile::tempdir().unwrap();
+        let node = before(way, dir.path());
+        let record = node.db.get(SIZE_RECORD).unwrap();
+        let (row, held) = newest_node(&node, 1);
+        node.db.delete(&row).unwrap();
+        let (value, leaf) = rows(&node, b'v', &[0xff]).pop().expect("the last leaf");
+        node.db.delete(&value).unwrap();
+        for _ in 0..2 {
+            let counted = count(way, &node);
+            assert!(counted.is_err(), "UNPROVEN-COUNTED: {way:?}");
+            assert_eq!(node.db.get(SIZE_RECORD).unwrap(), record, "{way:?}");
+        }
+        assert_eq!(node.crdt.lost_node_rebuilds(), 1, "{way:?}");
+        assert!(!node.crdt.exact_sizes());
+        node.db.put(&value, &leaf).unwrap();
+        node.db.put(&row, &held).unwrap();
+        count(way, &node).unwrap();
+        assert!(
+            paid(&node) == paid_whole(way),
+            "{way:?}: {:?}",
+            stored(&node)
+        );
+    }
+}

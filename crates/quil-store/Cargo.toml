@@ -39,6 +39,7 @@ tokio-util = "0.7"
 
 [dev-dependencies]
 quil-forest = { path = "../quil-forest" }
+quil-hypergraph = { path = "../quil-hypergraph", features = ["test-utils"] }
 quil-execution = { path = "../quil-execution" }
 sha3 = "0.10"
 

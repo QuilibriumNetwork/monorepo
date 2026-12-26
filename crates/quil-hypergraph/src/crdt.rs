@@ -2559,28 +2559,12 @@ impl HypergraphCrdt {
                 None
             }
         };
-        let version = head.unwrap_or_else(|| self.forest_version.load(Ordering::SeqCst));
-        let root = |unreadable: bool| {
-            if !unreadable && Self::tree_is_empty(forest, app, phase_idx, head) {
-                return LostRoot::Empty;
-            }
-            let (set, phase) = PHASE_STR[phase_idx];
-            match self.store.root_at_version(set, phase, app, version) {
-                Ok(Some(root)) => LostRoot::Recorded(root),
-                Ok(None) => LostRoot::Unrecorded,
-                Err(error) => LostRoot::Unread(error.to_string()),
-            }
-        };
-        let read = forest
-            .app_subtree_size_recovered(
-                app,
-                PHASES[phase_idx],
-                version,
-                bits,
-                &self.lost_nodes,
-                &root,
-            )
-            .map_err(fault)?;
+        let fallback = self.forest_version.load(Ordering::SeqCst);
+        let read = self
+            .sizes_recovered(forest, app, phase_idx, (head, fallback), &[bits])
+            .map_err(fault)?
+            .pop()
+            .unwrap_or_default();
         for node in &read.lost {
             self.tree_gaps
                 .note_lost(self.last_sized_frame(), app, phase_idx, node);
@@ -2592,6 +2576,112 @@ impl HypergraphCrdt {
             self.note_size_gap(app, bits, phase_idx, tree_gaps::Reason::Absent(gap));
         }
         Ok(read.size)
+    }
+
+    /// The sizes of one phase of `app`'s unified tree under each of `paths` at
+    /// its `head` (`fallback` without one), and what the store lost of each
+    /// ([`Forest::app_subtree_sizes_recovered`]).
+    fn sizes_recovered(
+        &self,
+        forest: &Forest,
+        app: &[u8; 32],
+        phase_idx: usize,
+        (head, fallback): (Option<u64>, u64),
+        paths: &[&[bool]],
+    ) -> anyhow::Result<Vec<quil_forest::RecoveredSize>> {
+        let version = head.unwrap_or(fallback);
+        let root = |unreadable: bool| {
+            if !unreadable && Self::tree_is_empty(forest, app, phase_idx, head) {
+                return LostRoot::Empty;
+            }
+            let (set, phase) = PHASE_STR[phase_idx];
+            match self.store.root_at_version(set, phase, app, version) {
+                Ok(Some(root)) => LostRoot::Recorded(root),
+                Ok(None) => LostRoot::Unrecorded,
+                Err(error) => LostRoot::Unread(error.to_string()),
+            }
+        };
+        let parts = quil_forest::LostParts {
+            memory: &self.lost_nodes,
+            frame: self.last_sized_frame(),
+            root: &root,
+        };
+        forest.app_subtree_sizes_recovered(app, PHASES[phase_idx], version, paths, &parts)
+    }
+
+    /// The leaves and the size of one phase of `app`'s unified tree under each
+    /// of `paths`, for its size buckets, which are stored and paid by. The
+    /// part under a lost node is summed from its own leaves, if they give the
+    /// node's committed hash. If they do not, or a node cannot be read, there
+    /// are no buckets: the caller keeps those it has and asks again. Only
+    /// where the leaves of a missing node are too many to check is it left
+    /// out, as it was before they were read.
+    fn phase_layouts_recovered(
+        &self,
+        forest: &Forest,
+        app: &[u8; 32],
+        phase_idx: usize,
+        (head, fallback): (Option<u64>, u64),
+        paths: &[&[bool]],
+    ) -> Result<Vec<(u64, u128)>> {
+        let read_error =
+            |e| QuilError::ExecutionUnavailable(format!("size accounting forest read: {e:#}"));
+        let reads = self
+            .sizes_recovered(forest, app, phase_idx, (head, fallback), paths)
+            .map_err(read_error)
+            .inspect_err(|error| {
+                self.note_size_gap(app, &[], phase_idx, tree_gaps::Reason::Unreadable(error));
+            })?;
+        // A node many shards are under is told of once.
+        let mut told = std::collections::HashSet::new();
+        let mut refused = None;
+        for node in reads.iter().flat_map(|read| &read.lost) {
+            if !told.insert(node.gap.path.as_str()) {
+                continue;
+            }
+            self.tree_gaps
+                .note_lost(self.last_sized_frame(), app, phase_idx, node);
+            let Err(why) = &node.found else {
+                continue;
+            };
+            forest.note_lost_data();
+            let left_out = matches!(why, quil_forest::Unproven::Limit(_));
+            if (node.unreadable.is_some() || !left_out) && refused.is_none() {
+                refused = Some(format!(
+                    "the store lost the node at {:?} of phase {phase_idx} of application {}, and \
+                     its leaves do not make up for it: {why}",
+                    node.gap.path,
+                    hex::encode(app),
+                ));
+            }
+        }
+        if let Some(refused) = refused {
+            return Err(QuilError::ExecutionUnavailable(refused));
+        }
+        let version = head.unwrap_or(fallback);
+        let mut layouts = Vec::with_capacity(paths.len());
+        for (bits, read) in paths.iter().zip(&reads) {
+            if let Some(gap) = &read.value_gap {
+                self.note_size_gap(app, bits, phase_idx, tree_gaps::Reason::Absent(gap));
+            }
+            let left_out = read.lost.iter().any(|node| node.found.is_err());
+            let leaves = match read.leaves {
+                Some(leaves) if !left_out => leaves,
+                // The buckets count only the leaves of the vertex adds.
+                _ if phase_idx == 0 => forest
+                    .app_subtree_leaf_count(app, PHASES[phase_idx], version, bits)
+                    .map_err(read_error)?,
+                _ => 0,
+            };
+            layouts.push((leaves, read.size));
+        }
+        Ok(layouts)
+    }
+
+    /// Forget the lost tree nodes met so far, and rebuild within `limits`.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_rebuild_limits(&mut self, limits: quil_forest::RebuildLimits) {
+        self.lost_nodes = Arc::new(quil_forest::LostNodes::with_limits(limits));
     }
 
     /// How many times this state and its branches read leaves to prove a lost
@@ -4585,7 +4675,7 @@ impl HypergraphCrdt {
         let prefixes = self.app_prefixes(app);
         let single = prefixes.len() == 1 && prefixes[0].is_empty();
         let bit_paths = if single {
-            Vec::new()
+            vec![Vec::new()]
         } else {
             self.shard_bit_paths(app)
         };
@@ -4602,25 +4692,23 @@ impl HypergraphCrdt {
                     self.note_size_gap(app, &[], ph, tree_gaps::Reason::Unreadable(error));
                 })?;
         }
-        let ver_va = heads[0].unwrap_or(fallback_ver);
-        if !single && bit_paths.len() != prefixes.len() {
+        if bit_paths.len() != prefixes.len() {
             return Err(QuilError::ExecutionUnavailable(
                 "size accounting has misaligned shard paths".into(),
             ));
         }
-        let read_error =
-            |e| QuilError::ExecutionUnavailable(format!("size accounting forest read: {e}"));
+        let paths: Vec<&[bool]> = bit_paths.iter().map(Vec::as_slice).collect();
+        let phase = |ph: usize| {
+            self.phase_layouts_recovered(&forest, app, ph, (heads[ph], fallback_ver), &paths)
+        };
+        let phases = [phase(0)?, phase(1)?, phase(2)?, phase(3)?];
         // Exact buckets keep the raw sum; legacy ones clamp each shard at zero.
         let floor = if exact { i128::MIN } else { 0 };
-        let empty_bits: Vec<bool> = Vec::new();
         for (i, prefix) in prefixes.iter().enumerate() {
-            let bits: &[bool] = if single { &empty_bits } else { &bit_paths[i] };
             // COUNT: raw VertexAdds leaf count — INCLUDING removed leaves (whose add
             // leaf, or an empty placeholder, is retained), matching
             // `scan_app_buckets` (`e.0 += 1` for every add, no `v_removed` check).
-            let count = forest
-                .app_subtree_leaf_count(app, PHASES[0], ver_va, bits)
-                .map_err(read_error)?;
+            let count = phases[0][i].0;
             // SIZE: LIVE size = adds − removes across both vertex and hyperedge
             // phases. The forest add-trees RETAIN removed leaves (removes are a
             // SEPARATE phase tree, not deletions), and each removes-phase tombstone
@@ -4630,17 +4718,8 @@ impl HypergraphCrdt {
             // `blob.len()` sum == (VertexAdds − VertexRemoves) + (HyperedgeAdds −
             // HyperedgeRemoves) — a pure O(depth) subtree subtraction, no leaf scan.
             // Clamp at 0 (a shard can't have negative live size).
-            // A part the store lost counts as nothing, and is logged.
             let size_at = |ph: usize| -> Result<i128> {
-                let (size, gap) = self
-                    .phase_size_read(&forest, app, ph, (heads[ph], fallback_ver), bits)
-                    .inspect_err(|error| {
-                        self.note_size_gap(app, bits, ph, tree_gaps::Reason::Unreadable(error));
-                    })?;
-                if let Some(gap) = &gap {
-                    self.note_size_gap(app, bits, ph, tree_gaps::Reason::Absent(gap));
-                }
-                i128::try_from(size)
+                i128::try_from(phases[ph][i].1)
                     .map_err(|_| QuilError::ExecutionUnavailable("size accounting overflow".into()))
             };
             let (va, vr, ha, hr) = (size_at(0)?, size_at(1)?, size_at(2)?, size_at(3)?);

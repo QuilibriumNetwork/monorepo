@@ -62,7 +62,7 @@ pub use forest::{
     SubtreeRootMismatch, TreeGap, WrittenHeads, PHASES,
 };
 pub use lost_nodes::{
-    LostNode, LostNodes, LostRoot, Proven, RebuildLimits, RecoveredSize, Unproven,
+    LostNode, LostNodes, LostParts, LostRoot, Proven, RebuildLimits, RecoveredSize, Unproven,
 };
 pub use scope::ScopeDeletion;
 pub use storage_health::{DiskThresholds, StoreRole};
