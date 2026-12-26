@@ -1565,7 +1565,7 @@ fn a_waiting_topology_change_never_builds_the_prover_scan() {
             change,
             Some(&unused),
             true,
-            &|_| 0,
+            &|_| Ok(0),
         )
         .unwrap()
     };
@@ -1637,7 +1637,7 @@ fn scheduler_holds_a_governed_split_until_its_parent_seals() {
         panic!("parent must be closing");
     };
     let request = request(&state, &request_id).unwrap().unwrap();
-    let planned = schedule::split_assignment(&scan, &change, 3, true);
+    let planned = schedule::split_assignment(&scan, &change, 3, true).unwrap();
     assert_eq!(planned.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2]);
     for (target, members) in request.targets.iter().zip(&planned) {
         assert_eq!(&target.committee.members, members);

@@ -5,11 +5,11 @@ use std::sync::Mutex;
 
 const APP: [u8; 32] = [0x11; 32];
 
-/// The warn lines of the size reads, every field in them as `name=value`.
+/// The warn and error lines of the size reads, every field in them as
+/// `name=value`.
 #[derive(Clone, Default)]
 struct Warnings(Arc<Mutex<Vec<String>>>);
 
-#[derive(Default)]
 struct Line(String);
 
 impl tracing::field::Visit for Line {
@@ -22,7 +22,7 @@ impl tracing::Subscriber for Warnings {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.is_event()
             && metadata.target().starts_with("quil_hypergraph")
-            && *metadata.level() == tracing::Level::WARN
+            && *metadata.level() <= tracing::Level::WARN
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)
@@ -32,7 +32,7 @@ impl tracing::Subscriber for Warnings {
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        let mut line = Line::default();
+        let mut line = Line(format!("{} ", event.metadata().level()));
         event.record(&mut line);
         self.0.lock().unwrap().push(line.0);
     }
@@ -55,14 +55,23 @@ struct Sized {
 
 impl Sized {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let db = CoordinatedDb::new(rocksdb::DB::open_default(dir.path()).unwrap());
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        Self::filled(tempfile::tempdir().unwrap(), &options)
+    }
+
+    fn opened(dir: tempfile::TempDir, options: &rocksdb::Options) -> Self {
+        let db = CoordinatedDb::new(rocksdb::DB::open(options, dir.path()).unwrap());
         let store = Arc::new(RocksHypergraphStore::new(db.clone()));
-        let tree = Self {
+        Self {
             _dir: dir,
             db,
             store,
-        };
+        }
+    }
+
+    fn filled(dir: tempfile::TempDir, options: &rocksdb::Options) -> Self {
+        let tree = Self::opened(dir, options);
         let node = tree.open();
         for key in [0x01, 0x02, 0x81, 0x82] {
             node.add_vertex(&Self::vertex(key), &[key; 48]).unwrap();
@@ -127,55 +136,107 @@ impl Sized {
             .expect("a node that deep")
     }
 
+    /// Lose the stored value of the leaf at `key`.
+    fn lose_value(&self, phase: Phase, key: u8) {
+        self.db.delete(self.value_row(phase, key)).unwrap();
+    }
+
+    /// The row key of that value.
+    fn value_row(&self, phase: Phase, key: u8) -> Box<[u8]> {
+        let mut prefix = FOREST_NAMESPACE.to_vec();
+        prefix.extend_from_slice(&[3, 33, phase as u8]);
+        prefix.extend_from_slice(&APP);
+        prefix.extend_from_slice(&[b'v', key]);
+        let mode = rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward);
+        let row = self.db.iterator(mode).next().expect("a value row");
+        let row = row.unwrap().0;
+        assert!(row.starts_with(&prefix));
+        row
+    }
+
+    /// The size a split goes by, and the lines told, on a node of its own.
+    fn split(&self) -> (Option<u64>, Vec<String>) {
+        warned(|| {
+            self.open()
+                .unified_live_size_at_bits(&APP, &[])
+                .expect("only unread leaf values stop a frame")
+        })
+    }
+
     /// The live size both consensus readers give, each on a node of its own.
     fn sizes(&self) -> (Option<u64>, num_bigint::BigInt) {
-        let split = self.open().unified_live_size_at_bits(&APP, &[]);
+        let split = self.open().unified_live_size_at_bits(&APP, &[]).unwrap();
         let node = self.open();
         node.rebucket_app(&APP).unwrap();
         (split, node.total_size())
     }
 }
 
-/// Whether every line names the lost upper half of `phase`.
-fn names_upper(lines: &[String], phase: usize) -> bool {
-    // The app and an empty bit path.
-    let shard = format!("shard={}0000 ", hex::encode(APP));
-    lines.iter().all(|line| {
-        [
-            shard.as_str(),
-            &format!("phase={phase} "),
-            "path=\"8\" ",
-            "reason=\"node absent\" ",
-            "repeats=1 ",
-        ]
-        .iter()
-        .all(|field| line.contains(field))
-    })
+fn has_all(line: &str, fields: &[&str]) -> bool {
+    fields.iter().all(|field| line.contains(field))
 }
 
-/// A lost node of the adds makes a size smaller. The value stays what it was
-/// (every node must size a shard alike), and each reader names the node.
+/// Whether the lines name the lost upper half of `phase`: one that its size
+/// was recomputed, for a split, and one that a rebucket went without it.
+fn names_upper(lines: &[String], phase: usize) -> bool {
+    let (app, phase) = (hex::encode(APP), format!("phase={phase} "));
+    // The app and an empty bit path.
+    let (app, shard) = (
+        format!("application=\"{app}\" "),
+        format!("shard={app}0000 "),
+    );
+    let both = [phase.as_str(), "path=\"8\" ", "repeats=1 "];
+    let split = [
+        &app,
+        "WARN ",
+        RECOMPUTED,
+        "reason=\"missing\" ",
+        "leaves=2 ",
+    ];
+    let rebucket = [&shard, "WARN ", "reason=\"node absent\" "];
+    lines.iter().all(|line| has_all(line, &both))
+        && has_all(&lines[0], &split)
+        && has_all(&lines[1], &rebucket)
+}
+
+/// The text of a line that tells of a lost node made up for, and of one that
+/// is not.
+const RECOMPUTED: &str = "recomputed from this node's own leaves and matches the committed hash";
+const UNPROVEN: &str =
+    "this node's leaves do not match the committed hash; sizes here may be wrong";
+
+/// A lost node of the adds makes a rebucketed size smaller, but not the one a
+/// split goes by, and each reader names the node.
 #[test]
-fn a_size_over_a_lost_adds_node_is_kept_and_named() {
+fn a_size_over_a_lost_adds_node_is_whole_for_a_split_and_named() {
     let tree = Sized::new();
     tree.lose_upper(Phase::VertexAdds);
     let (sizes, lines) = warned(|| tree.sizes());
-    assert_eq!(sizes, (Some(96), 96.into()), "the value changed");
+    assert_eq!(
+        sizes,
+        (Some(192), 96.into()),
+        "GAP-ZERO: a split went by a size without the lost node"
+    );
     assert!(
         lines.len() == 2 && names_upper(&lines, 0),
         "GAP-SILENT-ADDS: a size without a lost node was not told: {lines:?}"
     );
 }
 
-/// A lost node of the removes makes a size larger: removed data counts again.
+/// A lost node of the removes makes a rebucketed size larger, as removed data
+/// counts again, but not the one a split goes by.
 #[test]
-fn a_size_over_a_lost_removes_node_is_kept_and_named() {
+fn a_size_over_a_lost_removes_node_is_whole_for_a_split_and_named() {
     let tree = Sized::new();
     tree.remove_upper();
     assert_eq!(tree.sizes(), (Some(96), 96.into()));
     tree.lose_upper(Phase::VertexRemoves);
     let (sizes, lines) = warned(|| tree.sizes());
-    assert_eq!(sizes, (Some(192), 192.into()), "the value changed");
+    assert_eq!(
+        sizes,
+        (Some(96), 192.into()),
+        "GAP-ZERO: a split went by a size without the lost node"
+    );
     assert!(
         lines.len() == 2 && names_upper(&lines, 1),
         "GAP-SILENT-REMOVES: a size without a lost node was not told: {lines:?}"
@@ -211,7 +272,9 @@ fn a_whole_store_is_sized_as_ever_without_a_line() {
         let (sizes, lines) = warned(|| tree.sizes());
         assert_eq!(sizes, (Some(96), 96.into()));
         assert_eq!(
-            tree.open().unified_live_size_at_bits(&APP, &[true]),
+            tree.open()
+                .unified_live_size_at_bits(&APP, &[true])
+                .unwrap(),
             Some(0)
         );
         assert!(lines.is_empty(), "WHOLE-WARNED: {lines:?}");
@@ -227,7 +290,7 @@ fn repeats_of_a_gap_are_counted_and_warned_ever_less() {
     let node = tree.open();
     let (_, lines) = warned(|| {
         for _ in 0..10 {
-            node.unified_live_size_at_bits(&APP, &[]);
+            node.unified_live_size_at_bits(&APP, &[]).unwrap();
         }
     });
     let repeats: Vec<bool> = ["repeats=1 ", "repeats=2 ", "repeats=4 ", "repeats=8 "]
@@ -371,4 +434,269 @@ fn a_failed_node_read_is_unknown_until_it_succeeds() {
         );
     }
     assert!(node.settle_synced_subtree(&APP, &[], &roots).unwrap());
+}
+
+/// A node row that cannot be read is made up for like a missing one, and is
+/// not read again.
+#[test]
+fn a_split_size_over_an_unreadable_node_is_whole() {
+    for (nibbles, leaves) in [(1, "leaves=2 "), (0, "leaves=4 ")] {
+        let tree = Sized::new();
+        let phase = Phase::VertexAdds;
+        tree.forest().clear_size_index(&APP, phase).unwrap();
+        tree.db
+            .put(tree.newest_node(phase, nibbles), b"bad")
+            .unwrap();
+        let (size, lines) = tree.split();
+        assert_eq!(size, Some(192), "GAP-UNREAD: {lines:?}");
+        assert!(
+            lines.len() == 1
+                && has_all(
+                    &lines[0],
+                    &["WARN ", RECOMPUTED, "reason=\"unreadable\" ", leaves]
+                ),
+            "GAP-UNREAD: {lines:?}"
+        );
+    }
+}
+
+/// Leaves that do not give the node's hash are not counted: the size is what
+/// it was, the frame goes on, and an error names the store as damaged.
+#[test]
+fn a_split_size_without_proof_is_what_it_was_and_told_as_an_error() {
+    for unreadable in [false, true] {
+        let tree = Sized::new();
+        let phase = Phase::VertexAdds;
+        tree.lose_value(phase, 0x82);
+        if unreadable {
+            tree.forest().clear_size_index(&APP, phase).unwrap();
+            tree.db.put(tree.newest_node(phase, 1), b"bad").unwrap();
+        } else {
+            tree.lose_upper(phase);
+        }
+        let (size, lines) = tree.split();
+        // A node that cannot be read always emptied its whole phase.
+        let was = if unreadable { 0 } else { 96 };
+        assert_eq!(size, Some(was), "GAP-UNPROVEN: {lines:?}");
+        assert!(
+            lines.len() == 1
+                && has_all(
+                    &lines[0],
+                    &[
+                        "ERROR ",
+                        UNPROVEN,
+                        "why=\"its 1 leaves give another hash\" ",
+                        "path=\"8\" ",
+                    ]
+                ),
+            "GAP-UNPROVEN: {lines:?}"
+        );
+    }
+}
+
+/// A lost root is proven by the record of the root of that very version, and
+/// is never an empty tree; without the record its leaves are not counted.
+#[test]
+fn a_lost_root_is_proven_by_its_own_record() {
+    let tree = Sized::new();
+    let phase = Phase::VertexAdds;
+    // Another version, whose root is recorded too.
+    tree.remove_upper();
+    let node = tree.open();
+    node.add_vertex(&Sized::vertex(0x03), &[3; 48]).unwrap();
+    node.commit(3).unwrap();
+    assert_eq!(tree.split(), (Some(144), vec![]));
+    let head = tree.forest().read_head_version(&APP, phase).unwrap();
+    let head = head.expect("a committed tree");
+    let root = tree
+        .store
+        .root_at_version("vertex", "adds", &APP, head)
+        .unwrap()
+        .expect("the root's record");
+
+    tree.forest().clear_size_index(&APP, phase).unwrap();
+    tree.db.delete(tree.newest_node(phase, 0)).unwrap();
+    let (size, lines) = tree.split();
+    assert_eq!(size, Some(144), "GAP-ROOT: {lines:?}");
+    assert!(
+        lines.len() == 1 && has_all(&lines[0], &["WARN ", RECOMPUTED, "leaves=5 ", "depth=0 "]),
+        "GAP-ROOT: {lines:?}"
+    );
+
+    let record = crate::encoding::hypergraph_root_version_key("vertex", "adds", &APP, &root);
+    assert!(tree.db.get(&record).unwrap().is_some());
+    tree.db.delete(&record).unwrap();
+    let (size, lines) = tree.split();
+    // Nothing added, and two vertices removed.
+    assert_eq!(size, Some(0), "GAP-ROOT: {lines:?}");
+    assert!(
+        lines.len() == 1 && has_all(&lines[0], &["ERROR ", UNPROVEN, "no record of the root"]),
+        "GAP-ROOT: {lines:?}"
+    );
+}
+
+/// The records of a tree's roots, by version: the newest frame's where two
+/// have one version, and never those of another tree.
+#[test]
+fn a_root_is_found_by_its_version() {
+    let tree = Sized::new();
+    let put = |app: &[u8], root: [u8; 32], version, frame| {
+        let txn = tree.store.new_transaction(false).unwrap();
+        tree.store
+            .put_root_version(txn.as_ref(), "vertex", "adds", app, &root, version, frame)
+            .unwrap();
+        txn.commit().unwrap();
+    };
+    let app = [0x33; 32];
+    put(&app, [1; 32], 7, 20);
+    put(&app, [2; 32], 7, 30);
+    put(&app, [3; 32], 7, 10);
+    put(&app, [4; 32], 8, 40);
+    put(&[&app[..], &[0; 4]].concat(), [0; 32], 9, 50);
+    let find = |version| {
+        tree.store
+            .root_at_version("vertex", "adds", &app, version)
+            .unwrap()
+    };
+    assert_eq!(
+        find(7),
+        Some([2; 32]),
+        "ROOT-VERSION: another root was found"
+    );
+    assert_eq!(find(8), Some([4; 32]));
+    assert_eq!(find(9), None);
+    assert_eq!(
+        tree.store
+            .root_at_version("vertex", "removes", &app, 7)
+            .unwrap(),
+        None
+    );
+}
+
+fn overlay_store(
+    overlay: Arc<quil_forest::ExecutionOverlay>,
+) -> quil_types::error::Result<Arc<dyn HypergraphStore>> {
+    Ok(Arc::new(OverlayHypergraphStore::new(overlay)))
+}
+
+/// An execution branch of `node`, as a frame gets one. The node's own size
+/// record is loaded, from before any damage: that is no read of the tree.
+fn branch(node: &HypergraphCrdt) -> Arc<HypergraphCrdt> {
+    let limits = quil_hypergraph::ExecutionForkLimits {
+        overlay: quil_forest::OverlayLimits {
+            max_delta_bytes: 16 << 20,
+            max_delta_entries: 100_000,
+            max_record_bytes: 2 << 20,
+            max_read_bytes: 128 << 20,
+            max_read_operations: 100_000,
+            max_cursors: 32,
+        },
+        max_metadata_entries: 10_000,
+        max_metadata_bytes: 4 << 20,
+    };
+    let capture = node.lock_execution_capture().unwrap();
+    capture.fork(limits, overlay_store).unwrap().crdt
+}
+
+/// Frames run on branches of one node, and all go by one proof of a lost
+/// node, whether its leaves gave the hash or not.
+#[test]
+fn a_later_frame_does_not_read_the_leaves_again() {
+    for proven in [true, false] {
+        let tree = Sized::new();
+        tree.open().warm_sizes(&[APP]).unwrap();
+        if !proven {
+            tree.lose_value(Phase::VertexAdds, 0x82);
+        }
+        tree.lose_upper(Phase::VertexAdds);
+        let node = tree.open();
+        node.warm_sizes(&[APP]).unwrap();
+        assert_eq!(node.lost_node_rebuilds(), 0);
+        let whole = if proven { 192 } else { 96 };
+        for _ in 0..3 {
+            let frame = branch(&node);
+            for _ in 0..2 {
+                let size = frame.unified_live_size_at_bits(&APP, &[]).unwrap();
+                assert_eq!(size, Some(whole));
+            }
+        }
+        node.unified_live_size_at_bits(&APP, &[]).unwrap();
+        assert_eq!(
+            node.lost_node_rebuilds(),
+            1,
+            "GAP-AGAIN: a later frame paid for the proof again"
+        );
+    }
+}
+
+/// A row that cannot be read fails a branch, whose frame then runs on the
+/// node itself. That answers, and the next branch goes by its proof.
+#[test]
+fn a_branch_that_met_an_unreadable_node_does_not_fail_again() {
+    let tree = Sized::new();
+    let phase = Phase::VertexAdds;
+    tree.open().warm_sizes(&[APP]).unwrap();
+    tree.forest().clear_size_index(&APP, phase).unwrap();
+    tree.db.put(tree.newest_node(phase, 1), b"bad").unwrap();
+    let node = tree.open();
+    node.warm_sizes(&[APP]).unwrap();
+    let size = |node: &HypergraphCrdt| node.unified_live_size_at_bits(&APP, &[]);
+    assert!(size(&branch(&node)).is_err());
+    assert_eq!(size(&node).unwrap(), Some(192));
+    for _ in 0..2 {
+        assert_eq!(
+            size(&branch(&node)).ok(),
+            Some(Some(192)),
+            "GAP-LOOP: a later branch failed on the same row"
+        );
+    }
+    assert_eq!(node.lost_node_rebuilds(), 1);
+}
+
+/// Leaf values that cannot be read give no size at all, over a lost node and
+/// under a held one: the frame must not apply on a guess.
+#[test]
+fn unreadable_leaf_values_are_an_error() {
+    for lost in [true, false] {
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        options.set_compression_type(rocksdb::DBCompressionType::None);
+        // A block for every row, so the damage is of one row.
+        let mut table = rocksdb::BlockBasedOptions::default();
+        table.set_block_size(1);
+        options.set_block_based_table_factory(&table);
+        let dir = tempfile::tempdir().unwrap();
+        let tree = Sized::filled(dir, &options);
+        let phase = Phase::VertexAdds;
+        if lost {
+            tree.lose_upper(phase);
+        } else {
+            tree.forest().clear_size_index(&APP, phase).unwrap();
+        }
+        let value = tree.db.get(tree.value_row(phase, 0x82)).unwrap().unwrap();
+        tree.db.flush().unwrap();
+        let Sized {
+            _dir: dir,
+            db,
+            store,
+        } = tree;
+        drop((db, store));
+        crate::test_damage::flip_in_table(dir.path(), &value);
+
+        let tree = Sized::opened(dir, &options);
+        let node = tree.open();
+        let size = node.unified_live_size_at_bits(&APP, &[]);
+        assert!(
+            matches!(
+                size,
+                Err(quil_types::error::QuilError::ExecutionUnavailable(_))
+            ),
+            "GAP-VALUES: a size without unread values was given: {size:?}"
+        );
+        assert_eq!(
+            node.unified_live_size_at_bits(&APP, &[false]).unwrap(),
+            Some(96),
+            "the other half is read"
+        );
+    }
 }

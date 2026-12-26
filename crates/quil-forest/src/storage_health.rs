@@ -841,13 +841,30 @@ static DAMAGED: Mutex<Vec<Option<StoreRole>>> = Mutex::new(Vec::new());
 /// Whether a background pass over this process's open store of `role` met a
 /// damaged block and has not finished without one since; until a restart for
 /// a pass that runs once ([`DamageWatch::once`]). Such a store still
-/// takes writes, unlike one that is latched ([`store_latched`]).
+/// takes writes, unlike one that is latched ([`store_latched`]). So does one
+/// that lost data for good ([`note_lost_data`]).
 pub fn store_damaged(role: StoreRole) -> bool {
     store_open(role)
-        && DAMAGED
+        && (DAMAGED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&Some(role))
+            || LOST_DATA
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&role))
+}
+
+/// The stores a read found without data nothing else in them stands in for.
+static LOST_DATA: Mutex<BTreeSet<StoreRole>> = Mutex::new(BTreeSet::new());
+
+/// Count the store of `role` as damaged until a restart. Its passes start no
+/// compaction meanwhile, as for a damaged block.
+pub(crate) fn note_lost_data(role: StoreRole) {
+    LOST_DATA
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(role);
 }
 
 struct DamageEpisode {

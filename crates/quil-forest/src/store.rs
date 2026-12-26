@@ -23,6 +23,7 @@ use jmt::storage::{
 use jmt::{KeyHash, OwnedValue, ValueHash, Version};
 
 use crate::commit_timing::TreeCommitTiming;
+use crate::lost_nodes::RebuildLimits;
 use crate::overlay::{KvIterator, KvStore};
 use crate::TreeId;
 
@@ -94,12 +95,45 @@ impl MemTreeStore {
         max_leaves: usize,
         max_bytes: usize,
     ) -> Result<(Vec<(KeyHash, OwnedValue)>, bool)> {
+        let limits = RebuildLimits {
+            rows: u64::MAX,
+            leaves: max_leaves,
+            bytes: max_bytes,
+        };
+        let sweep = self.sweep_leaves(version, first, last, after, &limits)?;
+        Ok((sweep.leaves, sweep.more))
+    }
+
+    /// [`RocksTreeStore::sweep_leaves`] over the in-memory store.
+    pub(crate) fn sweep_leaves(
+        &self,
+        version: Version,
+        first: &[u8; 32],
+        last: &[u8; 32],
+        after: Option<&[u8; 32]>,
+        limits: &RebuildLimits,
+    ) -> Result<Sweep> {
+        let (max_leaves, max_bytes) = (limits.leaves, limits.bytes);
         let values = self.values.read().unwrap();
+        let in_range = |key: &KeyHash| {
+            key.0 >= *first && key.0 <= *last && after.is_none_or(|after| key.0 > *after)
+        };
+        let rows: usize = values
+            .iter()
+            .filter(|(key, _)| in_range(key))
+            .map(|(_, history)| history.len())
+            .sum();
+        let rows = rows as u64;
+        if rows > limits.rows {
+            return Ok(Sweep {
+                leaves: Vec::new(),
+                more: true,
+                rows: limits.rows,
+            });
+        }
         let mut live: Vec<(KeyHash, OwnedValue)> = values
             .iter()
-            .filter(|(key, _)| {
-                key.0 >= *first && key.0 <= *last && after.is_none_or(|after| key.0 > *after)
-            })
+            .filter(|(key, _)| in_range(key))
             .filter_map(|(key, history)| {
                 let value = history
                     .iter()
@@ -117,13 +151,21 @@ impl MemTreeStore {
         for (key, value) in live {
             if !leaves.is_empty() && (leaves.len() >= max_leaves || bytes + value.len() > max_bytes)
             {
-                return Ok((leaves, true));
+                return Ok(Sweep {
+                    leaves,
+                    more: true,
+                    rows,
+                });
             }
             bytes += value.len();
             leaves.push((key, value));
         }
         debug_assert_eq!(leaves.len(), total);
-        Ok((leaves, false))
+        Ok(Sweep {
+            leaves,
+            more: false,
+            rows,
+        })
     }
 }
 
@@ -265,6 +307,15 @@ pub trait SizeIndex {
     fn get_size_sum(&self, node_key: &NodeKey) -> Result<Option<u128>>;
     /// Memoize `size` as the summed leaf size under `node_key`.
     fn put_size_sum(&self, node_key: &NodeKey, size: u128) -> Result<()>;
+}
+
+/// The live leaves one read of the value rows listed.
+pub(crate) struct Sweep {
+    pub leaves: Vec<(KeyHash, OwnedValue)>,
+    /// A limit stopped the read: more leaves may follow the last one.
+    pub more: bool,
+    /// Stored rows read, every version of a key counted.
+    pub rows: u64,
 }
 
 /// The size in a value read back from the store, and the value's hash.
@@ -474,6 +525,27 @@ impl RocksTreeStore {
         max_leaves: usize,
         max_bytes: usize,
     ) -> Result<(Vec<(KeyHash, OwnedValue)>, bool)> {
+        let limits = RebuildLimits {
+            rows: u64::MAX,
+            leaves: max_leaves,
+            bytes: max_bytes,
+        };
+        let sweep = self.sweep_leaves(version, first, last, after, &limits)?;
+        Ok((sweep.leaves, sweep.more))
+    }
+
+    /// [`Self::leaves_between`] that also stops before it has read more than
+    /// `limits.rows` stored rows, older versions of a key included.
+    pub(crate) fn sweep_leaves(
+        &self,
+        version: Version,
+        first: &[u8; 32],
+        last: &[u8; 32],
+        after: Option<&[u8; 32]>,
+        limits: &RebuildLimits,
+    ) -> Result<Sweep> {
+        let (max_leaves, max_bytes) = (limits.leaves, limits.bytes);
+        let mut rows = 0u64;
         let at = |key: &[u8; 32], past_versions: bool| {
             let mut k = self.prefix.clone();
             k.push(TAG_VALUE);
@@ -513,13 +585,25 @@ impl RocksTreeStore {
                     if !leaves.is_empty()
                         && (leaves.len() >= max_leaves || bytes + value.len() > max_bytes)
                     {
-                        return Ok((leaves, true));
+                        return Ok(Sweep {
+                            leaves,
+                            more: true,
+                            rows,
+                        });
                     }
                     bytes += value.len();
                     leaves.push((KeyHash(key), value));
                 }
             }
             let Some(k) = entry else { break };
+            if rows == limits.rows {
+                return Ok(Sweep {
+                    leaves,
+                    more: true,
+                    rows,
+                });
+            }
+            rows += 1;
             if let Some(key) = next_key {
                 let written = u64::from_be_bytes(k[khs + 32..khs + 40].try_into().unwrap());
                 let slot = current.get_or_insert((key, None));
@@ -532,7 +616,17 @@ impl RocksTreeStore {
             }
             it.next()?;
         }
-        Ok((leaves, false))
+        Ok(Sweep {
+            leaves,
+            more: false,
+            rows,
+        })
+    }
+
+    /// Whether this store is an execution overlay, where a failed read
+    /// discards the branch.
+    pub(crate) fn in_overlay(&self) -> bool {
+        matches!(self.db, KvStore::Overlay(_))
     }
 
     /// One-time backfill of the `TAG_SIZE` Merkle-sum index over the whole tree at

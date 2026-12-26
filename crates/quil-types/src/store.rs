@@ -1678,6 +1678,20 @@ pub trait HypergraphStore: Send + Sync {
         Ok(None)
     }
 
+    /// The root of a `(shard, phase)` tree at exactly `version`, by the same
+    /// records, for a tree whose own root node is lost. Of several recorded at
+    /// one version, the one of the newest frame. `None` without a record.
+    /// Reads every record the tree has.
+    fn root_at_version(
+        &self,
+        _set_type: &str,
+        _phase_type: &str,
+        _shard_id: &[u8],
+        _version: u64,
+    ) -> Result<Option<[u8; 32]>> {
+        Ok(None)
+    }
+
     /// Record a split app's `app_root → [(prefix, sub_root, version)]` manifest,
     /// staged into `txn`, so a sync-by-hash of the aggregate root can be split
     /// into per-sub-shard syncs. `entries` are `(prefix_bytes, sub_root(32), ver)`.

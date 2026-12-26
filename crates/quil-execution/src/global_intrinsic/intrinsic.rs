@@ -6494,7 +6494,7 @@ impl GlobalIntrinsic {
                     let order =
                         super::prover_rings::children_by_value(&change.children, |filter| {
                             self.split_child_size(filter)
-                        });
+                        })?;
                     let ranked = others
                         .iter()
                         .map(|(item, address, key)| (item.clone(), address.as_slice(), *key))
@@ -6776,7 +6776,7 @@ impl GlobalIntrinsic {
                         }
                         let order = super::prover_rings::children_by_value(&children, |filter| {
                             self.split_child_size(filter)
-                        });
+                        })?;
                         let ranked = provers
                             .iter()
                             .map(|p| (p.clone(), p.1.as_slice(), p.2))
@@ -6833,18 +6833,21 @@ impl GlobalIntrinsic {
     /// A split child's reward basis: its live state size in the unified app
     /// tree (the forest's Merkle-sum index over committed state, which every
     /// archive holds alike once sequenced ingest has run). 0 off the unified
-    /// tree or without a hypergraph.
-    fn split_child_size(&self, filter: &[u8]) -> u128 {
+    /// tree or without a hypergraph. A failed read of the leaves is an error:
+    /// the frame must not apply on a guess.
+    fn split_child_size(&self, filter: &[u8]) -> Result<u128> {
         let Some(hg) = self.hypergraph.as_ref() else {
-            return 0;
+            return Ok(0);
         };
         let Some((app, bits)) = quil_forest::decode_shard_filter_or_root(filter, 32) else {
-            return 0;
+            return Ok(0);
         };
         let Ok(app) = <[u8; 32]>::try_from(app.as_slice()) else {
-            return 0;
+            return Ok(0);
         };
-        u128::from(hg.unified_live_size_at_bits(&app, &bits).unwrap_or(0))
+        Ok(u128::from(
+            hg.unified_live_size_at_bits(&app, &bits)?.unwrap_or(0),
+        ))
     }
 
     /// Re-key one allocation from `old_filter` to `new_filter`: write the new

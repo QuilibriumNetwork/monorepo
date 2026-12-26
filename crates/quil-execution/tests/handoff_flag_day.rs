@@ -557,3 +557,181 @@ fn a_split_moves_its_most_senior_provers_together_onto_its_most_valuable_child()
     assert_eq!(members(&below_right), vec![60, 70]);
     assert_eq!(members(&below_left), vec![30]);
 }
+
+/// What an archive lost of the tree that holds the application's vertices.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Damage {
+    None,
+    /// The node over the vertices of the right child has no row.
+    LostNode,
+    /// Its row cannot be read.
+    UnreadableNode,
+    /// It has no row, and neither has the value of a leaf under it.
+    LostNodeAndLeaf,
+    /// The root has no row.
+    LostRoot,
+}
+
+/// What a split leaves on an archive: the seniorities of the provers on the
+/// left and the right child, and every root of the frame that applied it.
+type Split = (Vec<u64>, Vec<u64>, Vec<(Vec<u8>, Vec<Vec<u8>>)>);
+
+/// Split an application whose right half holds three times the state of its
+/// left one, twice it with a vertex lost, on an archive with `damage`.
+fn split_with(damage: Damage) -> Split {
+    install_policy();
+    let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+    let shards: Arc<dyn ShardsStore> = Arc::new(quil_store::RocksShardsStore::new(db.inner()));
+    let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+        Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+        Arc::new(quil_hypergraph::testing::StubProver),
+    ));
+    let forest = quil_forest::Forest::with_namespace(db.inner(), quil_store::FOREST_NAMESPACE);
+    crdt.set_forest(forest.clone());
+    crdt.set_unified_tree(true);
+    let intrinsic = GlobalIntrinsic::new(Arc::new(AcceptAll))
+        .with_shards_store(shards.clone())
+        .with_shards_db(db.clone())
+        .with_hypergraph(crdt.clone());
+
+    let app = [0x31u8; 32];
+    for d in [0x20u8, 0x81, 0x82, 0x83] {
+        let at = quil_hypergraph::Location {
+            app_address: app,
+            data_address: [d; 32],
+        };
+        crdt.add_vertex(&at, &[d; 256]).unwrap();
+    }
+    crdt.commit(0).unwrap();
+    {
+        let txn = db.new_batch(false).unwrap();
+        let root = ShardInfo {
+            shard_key: grid_key(&app),
+            prefix: quil_forest::bit_path_to_prefix(&[]),
+            size: vec![],
+            data_shards: 0,
+            commitment: vec![],
+        };
+        shards.put_app_shard(txn.as_ref(), &root).unwrap();
+        txn.commit().unwrap();
+    }
+    let state = HypergraphState::new(crdt.clone());
+    let seniority = [10u64, 70, 30, 60, 20];
+    let provers: Vec<Prover> = (0x10..)
+        .zip(seniority)
+        .map(|(n, s)| seed(&state, n, s, &[(&app[..], 0)]))
+        .collect();
+    state.commit().unwrap();
+    state.abort();
+    crdt.commit(1).unwrap();
+
+    if damage != Damage::None {
+        let phase = quil_forest::Phase::VertexAdds;
+        forest.clear_size_index(&app, phase).unwrap();
+        let store = db.inner();
+        let mut tree = quil_store::FOREST_NAMESPACE.to_vec();
+        tree.extend_from_slice(&[3, 33, phase as u8]);
+        tree.extend_from_slice(&app);
+        // The last row under `tag` that `wanted` takes, by the rest of its key.
+        let row = |tag: u8, wanted: &dyn Fn(&[u8]) -> bool| {
+            let prefix = [&tree[..], &[tag]].concat();
+            let from = rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward);
+            store
+                .iterator(from)
+                .map(|row| row.unwrap().0)
+                .take_while(|key| key.starts_with(&prefix))
+                .filter(|key| wanted(&key[prefix.len()..]))
+                .last()
+                .expect("a row to damage")
+        };
+        // A node by its version and its depth, eight bytes each; the last one
+        // a level deep is the one of the right half.
+        let node = |depth: u64| row(b'n', &|key| key[8..16] == depth.to_le_bytes());
+        let (upper, root) = (node(1), node(0));
+        match damage {
+            Damage::None => {}
+            Damage::LostNode => store.delete(upper).unwrap(),
+            Damage::UnreadableNode => store.put(upper, b"bad").unwrap(),
+            Damage::LostNodeAndLeaf => {
+                store.delete(upper).unwrap();
+                store.delete(row(b'v', &|key| key[0] == 0x82)).unwrap();
+            }
+            Damage::LostRoot => store.delete(root).unwrap(),
+        }
+    }
+
+    let left = quil_forest::encode_shard_bit_path(&app, &[false]);
+    let right = quil_forest::encode_shard_bit_path(&app, &[true]);
+    let children = vec![left.clone(), right.clone()];
+    put_split(&shards, &db, &app[..], children, ACTIVATION / EPOCH);
+    let state = HypergraphState::new(crdt.clone());
+    intrinsic
+        .apply_due_shard_changes(ACTIVATION, &state)
+        .unwrap();
+    let on = |filter: &[u8]| -> Vec<u64> {
+        let mut found: Vec<u64> = provers
+            .iter()
+            .zip(seniority)
+            .filter(|(p, _)| status(&state, p, filter) == Some(1))
+            .map(|(_, s)| s)
+            .collect();
+        found.sort();
+        found
+    };
+    let (on_left, on_right) = (on(&left), on(&right));
+    state.commit().unwrap();
+    state.abort();
+    let mut roots: Vec<_> = crdt
+        .commit(ACTIVATION)
+        .unwrap()
+        .into_iter()
+        .map(|(shard, roots)| ([&shard.l1[..], &shard.l2].concat(), roots))
+        .collect();
+    roots.sort();
+    assert!(!roots.is_empty());
+    (on_left, on_right, roots)
+}
+
+fn assert_splits_like_a_whole_archive(damage: Damage) {
+    let whole = split_with(Damage::None);
+    assert_eq!(
+        (&whole.0[..], &whole.1[..]),
+        (&[10, 20][..], &[30, 60, 70][..])
+    );
+    let split = split_with(damage);
+    assert_eq!(
+        (&split.0, &split.1),
+        (&whole.0, &whole.1),
+        "SPLIT-FORK: {damage:?} moved the provers to other children"
+    );
+    assert_eq!(split.2, whole.2, "SPLIT-FORK: {damage:?} gave other roots");
+}
+
+/// An archive whose store lost a tree node seats a split's provers, and so
+/// commits the prover tree, as every whole archive does.
+#[test]
+fn a_split_over_a_lost_node_moves_the_same_provers() {
+    assert_splits_like_a_whole_archive(Damage::LostNode);
+}
+
+#[test]
+fn a_split_over_an_unreadable_node_moves_the_same_provers() {
+    assert_splits_like_a_whole_archive(Damage::UnreadableNode);
+}
+
+#[test]
+fn a_split_over_a_lost_root_moves_the_same_provers() {
+    assert_splits_like_a_whole_archive(Damage::LostRoot);
+}
+
+/// Without the leaf values to make up for a lost node the frame still
+/// applies, by the size the store holds.
+#[test]
+fn a_split_over_a_lost_node_and_leaf_still_applies() {
+    let split = split_with(Damage::LostNodeAndLeaf);
+    assert_eq!(
+        (&split.0[..], &split.1[..]),
+        (&[30, 60, 70][..], &[10, 20][..]),
+        "SPLIT-UNPROVEN: leaves that prove nothing were counted"
+    );
+}

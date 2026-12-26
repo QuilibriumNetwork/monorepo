@@ -2158,6 +2158,17 @@ impl KvStore {
             Self::Overlay(_) => None,
         }
     }
+    /// The role of the database, or of the one an overlay is over while it is
+    /// open.
+    pub(crate) fn store_role(&self) -> Option<crate::StoreRole> {
+        match self {
+            Self::Rocks(db) => db.store_role(),
+            Self::Overlay(overlay) => {
+                let inner = overlay.inner.lock().ok()?;
+                inner.base.as_ref()?._db.store_role()
+            }
+        }
+    }
     pub(crate) fn batch(&self) -> KvBatch {
         match self {
             Self::Rocks(_) => KvBatch::Rocks(rocksdb::WriteBatch::default()),
