@@ -3202,11 +3202,64 @@ mod tests {
 
     /// A store that says its records lie beside a replica stored whole, and
     /// counts the lookups made while a value is shown
-    /// ([`KvDb::get_with`]).
+    /// ([`KvDb::get_with`]). It can hold one range read at its end
+    /// ([`Self::hold_next_scan`]).
     struct BesideWhole {
         inner: crate::RocksDb,
         showing: std::sync::atomic::AtomicBool,
         beside_shown: AtomicU64,
+        next_scan: Mutex<Option<ScanHold>>,
+    }
+
+    /// Tells that a range read has read all it will, then holds it until
+    /// told to go on or the other end is gone.
+    struct ScanHold {
+        read: std::sync::mpsc::Sender<()>,
+        go_on: std::sync::mpsc::Receiver<()>,
+    }
+
+    /// A range read held as it closes.
+    struct HeldScan {
+        inner: Box<dyn quil_types::store::Iterator>,
+        hold: Option<ScanHold>,
+    }
+
+    impl quil_types::store::Iterator for HeldScan {
+        fn key(&self) -> &[u8] {
+            self.inner.key()
+        }
+        fn value(&self) -> &[u8] {
+            self.inner.value()
+        }
+        fn first(&mut self) -> bool {
+            self.inner.first()
+        }
+        fn next(&mut self) -> bool {
+            self.inner.next()
+        }
+        fn prev(&mut self) -> bool {
+            self.inner.prev()
+        }
+        fn valid(&self) -> bool {
+            self.inner.valid()
+        }
+        fn close(&mut self) -> Result<()> {
+            self.inner.close()?;
+            if let Some(hold) = self.hold.take() {
+                let _ = hold.read.send(());
+                let _ = hold.go_on.recv();
+            }
+            Ok(())
+        }
+        fn seek_lt(&mut self, target: &[u8]) -> bool {
+            self.inner.seek_lt(target)
+        }
+        fn seek_ge(&mut self, target: &[u8]) -> bool {
+            self.inner.seek_ge(target)
+        }
+        fn last(&mut self) -> bool {
+            self.inner.last()
+        }
     }
 
     impl BesideWhole {
@@ -3215,8 +3268,18 @@ mod tests {
                 inner: crate::RocksDb::open_in_memory().unwrap(),
                 showing: Default::default(),
                 beside_shown: AtomicU64::new(0),
+                next_scan: Mutex::new(None),
             });
             (db.clone(), ReplicaStore::new(db))
+        }
+
+        /// Hold the next range read at its end: what tells that it is
+        /// there, and what lets it go on.
+        fn hold_next_scan(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (read, at_end) = std::sync::mpsc::channel();
+            let (release, go_on) = std::sync::mpsc::channel();
+            *self.next_scan.lock().unwrap() = Some(ScanHold { read, go_on });
+            (at_end, release)
         }
 
         fn looked_up(&self) {
@@ -3253,7 +3316,9 @@ mod tests {
             upper: &[u8],
         ) -> Result<Box<dyn quil_types::store::Iterator>> {
             self.looked_up();
-            self.inner.new_iter(lower, upper)
+            let inner = self.inner.new_iter(lower, upper)?;
+            let hold = self.next_scan.lock().unwrap().take();
+            Ok(Box::new(HeldScan { inner, hold }))
         }
         fn holds_file_spanning(&self, _: &[u8], _: &[u8], _: u64) -> Result<bool> {
             Ok(true)
@@ -3315,18 +3380,20 @@ mod tests {
 
     /// Beside a replica stored whole, snapshot sources are looked up in the
     /// background once, without the caller waiting for the memory; those
-    /// stored meanwhile and after are in the answer, and a lookup given no
-    /// memory is made again.
+    /// stored before its read, between the read and its answer, and after
+    /// are in the answer, and a lookup given no memory is made again.
     #[test]
     fn snapshot_sources_stored_while_they_are_looked_up_are_found() {
-        let (_db, s) = BesideWhole::open();
+        let (db, s) = BesideWhole::open();
         s.put_snapshot_sources(5, b"a", b"old").unwrap();
         s.put_snapshot_sources(5, b"b", b"kept").unwrap();
+        s.put_snapshot_sources(5, b"e", b"read").unwrap();
         assert!(s.try_get_snapshot_sources(5, || None::<()>).is_err());
         assert_eq!(
             wait_for_background_work(std::time::Duration::from_secs(120)),
             0
         );
+        let (at_end, release) = db.hold_next_scan();
         let (free, memory) = std::sync::mpsc::channel::<()>();
         let waiting = s.try_get_snapshot_sources(5, move || memory.recv().ok());
         assert!(
@@ -3336,6 +3403,16 @@ mod tests {
         s.put_snapshot_sources(5, b"a", b"new").unwrap();
         s.put_snapshot_sources(5, b"c", b"late").unwrap();
         free.send(()).unwrap();
+        // The read is over and its answer not in place: the answer has the
+        // records stored now only if they are kept for it.
+        at_end
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the lookup reads the records");
+        s.put_snapshot_sources(5, b"e", b"replaced").unwrap();
+        s.put_snapshot_sources(5, b"f", b"added").unwrap();
+        let unanswered = s.try_get_snapshot_sources(5, || None::<()>);
+        assert!(unanswered.is_err(), "SOURCES-UNANSWERED: {unanswered:?}");
+        release.send(()).unwrap();
         let found = || {
             let again = || -> Option<()> { panic!("SOURCES-ONCE: looked up again") };
             let mut found = until_looked_up(|| s.try_get_snapshot_sources(5, again));
@@ -3347,10 +3424,12 @@ mod tests {
             record(b"a", b"new"),
             record(b"b", b"kept"),
             record(b"c", b"late"),
+            record(b"e", b"replaced"),
+            record(b"f", b"added"),
         ];
         assert_eq!(found(), expected, "SOURCES-KEPT");
-        s.put_snapshot_sources(5, b"d", b"after").unwrap();
-        expected.push(record(b"d", b"after"));
+        s.put_snapshot_sources(5, b"g", b"after").unwrap();
+        expected.push(record(b"g", b"after"));
         assert_eq!(found(), expected, "SOURCES-CURRENT");
         s.evict_below_epoch(6).unwrap();
         let evicted = until_looked_up(|| s.try_get_snapshot_sources(5, || Some(())));
