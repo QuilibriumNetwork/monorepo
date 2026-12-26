@@ -45,6 +45,8 @@ mod session_links;
 use held_frames::HeldFrames;
 use session_links::{Link, Links, Published, Verdict, ViewError};
 
+const SEALED_STATES: &str = "index of a sealed shard state an applied frame brought";
+
 /// Warn with the `attempts` a [`crate::bounded_warn::due`] line counts, or
 /// log an occurrence it left out at debug.
 macro_rules! warn_due {
@@ -3566,6 +3568,11 @@ impl ArchiveAppShardIngest {
                 frame.header.as_ref().map_or(0, |h| h.global_frame_number),
             )?;
             self.set_materialized_height(address, next);
+            // At once, as one GLOBAL frame can bring many: the state must be
+            // found before the shard's changes leave a lookup's reach. After a
+            // failure or a crash the next GLOBAL frame settles it.
+            let settled = crate::sealed_shards::settle_applied(&self.hypergraph, address, next);
+            crate::bounded_warn::note_retry(SEALED_STATES, next, settled.as_ref().err());
             let linking = Instant::now();
             if let Some(header) = frame.header.as_ref() {
                 self.check_frame_below(address, header, identity);
@@ -6872,6 +6879,65 @@ pub(crate) mod tests {
             frames.push(frame);
         }
         frames
+    }
+
+    /// A recorded sealed state is indexed as soon as the shard's sealed frame
+    /// is applied, before any GLOBAL frame executes: one GLOBAL frame can
+    /// bring more of the shard's frames than a lookup searches back over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_applied_sealed_frame_is_indexed_before_the_next_global_frame() {
+        let app = quil_execution::domains::QUIL_TOKEN;
+        let filter = [app.as_slice(), &[0, 1, 0]].concat();
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            store.clone(),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        ));
+        crdt.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        crdt.set_unified_tree(true);
+        let location = quil_hypergraph::Location {
+            app_address: app,
+            data_address: [1; 32],
+        };
+        crdt.add_vertex(&location, b"sealed").unwrap();
+        crdt.commit(1).unwrap();
+        let root: [u8; 32] = crdt
+            .sub_shard_commitment_for_filter("vertex", "adds", &filter)
+            .try_into()
+            .unwrap();
+        let key = quil_store::encoding::owed_sealed_shards_key();
+        let sealed = quil_hypergraph::SealedShard {
+            filter: filter.clone(),
+            generation: 1,
+            sealed_frame: 2,
+            recorded_at: 1,
+            roots: [root, [0; 32], [0; 32], [0; 32]],
+        };
+        crdt.settle_sealed_shards(&key, 1, &[sealed], &[], &[])
+            .unwrap();
+
+        let mut ingest = fixture_over(crdt.clone(), None).sequenced();
+        for frame in chain(&filter, 2) {
+            ingest.admit(&filter, frame, true);
+        }
+        let settled = |ingest: &mut ArchiveAppShardIngest, through| {
+            assert!(ingest.materialize_through(&filter, through).unwrap());
+            let entry = quil_types::store::HypergraphStore::get_root_version(
+                store.as_ref(),
+                "vertex",
+                "adds",
+                &filter,
+                &root,
+            );
+            let owed = crdt.owed_sealed_shards(&key).unwrap().unwrap().len();
+            (entry.unwrap().is_some(), owed)
+        };
+        assert_eq!(settled(&mut ingest, 1), (false, 1), "not applied yet");
+        assert_eq!(settled(&mut ingest, 2), (true, 0), "applied");
     }
 
     /// The step sum of materialized frames names the commit step's parts and

@@ -57,6 +57,7 @@ const REQUEST_OUTCOMES: &str = "record of a GLOBAL frame's request outcomes";
 const ADMISSION_REFRESH: &str = "shard admission refresh after a GLOBAL commit";
 const REGISTRY_REFRESH: &str = "prover registry refresh (eviction waits for it)";
 const ALT_SHARD_UPDATES: &str = "record of alt shard updates";
+const SEALED_ROOTS: &str = "index of the shard states a GLOBAL frame sealed";
 const PROVER_SNAPSHOT: &str = "prover root snapshot for sync clients";
 
 /// What [`keep_committed_prover_rows`] did with a CRDT.
@@ -2343,6 +2344,11 @@ impl FrameMaterializer {
         };
         stage("compute_local_prover_root done (delta = the SECOND full commit(N+1))");
 
+        // Before `settle`: a crash until then completes the frame again.
+        let indexed = self.index_sealed_roots(frame_number, frame);
+        self.settle_duty(SEALED_ROOTS, frame_number, indexed)?;
+        stage("sealed roots indexed (delta = the lookup of each sealed state applied since)");
+
         settle()?;
         stage("execution checkpoint done (delta = its state hash and receipt write)");
 
@@ -3235,6 +3241,67 @@ impl FrameMaterializer {
     /// ([`Self::retry_held_boundary_pass`]).
     pub fn boundary_held_frame(&self) -> Option<u64> {
         Some(self.held_boundary_frame.load(Ordering::SeqCst)).filter(|frame| *frame != u64::MAX)
+    }
+
+    /// On an archive, index the states of the shard sessions this frame sealed
+    /// and of those sealed before, as far as it has applied them
+    /// ([`crate::sealed_shards`]). A session sealed at its base never ran, and
+    /// its successors start from an earlier seal. A seal whose records cannot
+    /// be read is reported and left out; the others are settled.
+    fn index_sealed_roots(
+        &self,
+        frame_number: u64,
+        frame: Option<&quil_types::proto::global::GlobalFrame>,
+    ) -> Result<()> {
+        use quil_execution::global_intrinsic::handoff;
+        use quil_types::proto::global::message_request::Request as MsgReq;
+
+        if !self.archive_mode || !self.execution_role.committed() {
+            return Ok(());
+        }
+        let state = quil_execution::hypergraph_state::HypergraphState::new(self.hypergraph.clone());
+        let (mut sealed, mut unread) = (Vec::new(), Vec::new());
+        let bundles = frame.iter().flat_map(|frame| &frame.requests);
+        for request in bundles.flat_map(|bundle| &bundle.requests) {
+            let Some(MsgReq::CommitteeHandoff(bytes)) = &request.request else {
+                continue;
+            };
+            // Execution refuses one that does not decode.
+            let Ok(carried) = handoff::SealSubmission::from_canonical_bytes(bytes) else {
+                continue;
+            };
+            let source = match handoff::recorded_seal_source(&state, &carried.submission) {
+                Ok(Some(source)) => source,
+                Ok(None) => continue,
+                Err(error) => {
+                    let session = hex::encode(carried.submission.seal.session);
+                    unread.push(format!("{session}: {error}"));
+                    continue;
+                }
+            };
+            let checkpoint = &carried.submission.seal.checkpoint;
+            if checkpoint.frame == source.base_frame {
+                continue;
+            }
+            sealed.push(quil_hypergraph::SealedShard {
+                filter: source.filter,
+                generation: source.generation,
+                sealed_frame: checkpoint.frame,
+                recorded_at: frame_number,
+                roots: checkpoint.state_roots,
+            });
+        }
+        if !unread.is_empty() {
+            warn!(
+                frame = frame_number,
+                failed = unread.len(),
+                sessions = %crate::sealed_shards::named(unread.into_iter()),
+                "seals this GLOBAL frame carried could not be read and their states are not \
+                 indexed; a successor that starts late may need another archive for them; check \
+                 this archive's store"
+            );
+        }
+        crate::sealed_shards::settle(&self.hypergraph, frame_number, sealed)
     }
 
     /// Extract AltShardUpdate messages from the frame and persist each
@@ -4297,6 +4364,10 @@ fn wait_out_busy_proof_worker<T>(
         clock.sleep(wait, shutdown);
     }
 }
+
+#[cfg(test)]
+#[path = "frame_materializer_sealed_root_tests.rs"]
+mod sealed_root_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -5750,7 +5821,7 @@ pub(crate) mod tests {
 
     /// An archive's materializer over `store`, and the registry its epoch
     /// boundary pass reads.
-    fn boundary_pass_materializer_over(
+    pub(super) fn boundary_pass_materializer_over(
         store: Arc<dyn HypergraphStore>,
     ) -> (FrameMaterializer, Arc<ConcreteProverRegistry>) {
         let prover = Arc::new(quil_types::crypto::NoopInclusionProver);

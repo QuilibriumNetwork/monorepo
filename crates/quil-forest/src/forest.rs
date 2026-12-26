@@ -1686,7 +1686,8 @@ impl Forest {
     /// `bit_path` had `root`, looking back over at most `max_changes` of that
     /// subtree's own changes. Commits elsewhere in the app do not count, so a
     /// shard idle for days is as cheap to search as one that changed a minute
-    /// ago. `None` when not found within them, or when a node is unreadable.
+    /// ago. `None` when not found within them, or when an older version is no
+    /// longer retained; an unreadable node is an error.
     pub fn app_subtree_version_of(
         &self,
         app_address: &[u8],
@@ -1695,18 +1696,20 @@ impl Forest {
         bit_path: &[bool],
         root: [u8; 32],
         max_changes: usize,
-    ) -> Option<u64> {
+    ) -> Result<Option<u64>> {
         let mut version = head;
         for _ in 0..max_changes {
-            let (found, changed) = self
-                .app_subtree_root_changed(app_address, phase, version, bit_path)
-                .ok()?;
+            let (found, changed) =
+                self.app_subtree_root_changed(app_address, phase, version, bit_path)?;
             if found == root {
-                return Some(version);
+                return Ok(Some(version));
             }
-            version = changed.checked_sub(1)?;
+            let Some(older) = changed.checked_sub(1) else {
+                return Ok(None);
+            };
+            version = older;
         }
-        None
+        Ok(None)
     }
 
     /// The number of leaves under `bit_path` in the app's phase tree — the COUNT
@@ -3689,19 +3692,27 @@ mod tests {
             head
         );
         assert_eq!(
-            forest.app_subtree_version_of(&app, phase, head, &bits_x, after, 1),
+            forest
+                .app_subtree_version_of(&app, phase, head, &bits_x, after, 1)
+                .unwrap(),
             Some(head)
         );
         assert_eq!(
-            forest.app_subtree_version_of(&app, phase, head, &bits_x, before, 2),
+            forest
+                .app_subtree_version_of(&app, phase, head, &bits_x, before, 2)
+                .unwrap(),
             Some(0)
         );
         assert_eq!(
-            forest.app_subtree_version_of(&app, phase, head, &bits_x, before, 1),
+            forest
+                .app_subtree_version_of(&app, phase, head, &bits_x, before, 1)
+                .unwrap(),
             None
         );
         assert_eq!(
-            forest.app_subtree_version_of(&app, phase, head, &bits_x, [7; 32], 720),
+            forest
+                .app_subtree_version_of(&app, phase, head, &bits_x, [7; 32], 720)
+                .unwrap(),
             None
         );
         // The nibble-aligned parent holds both shards: it changes with Y.

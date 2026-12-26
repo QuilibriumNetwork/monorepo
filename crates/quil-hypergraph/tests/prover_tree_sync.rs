@@ -1017,6 +1017,89 @@ fn unified_shard_sync_uses_the_header_subtree_at_its_retained_version() {
     }
 }
 
+/// An indexed shard root is served in full after more changes of the shard's
+/// subtree than a lookup searches; one that was not indexed is unavailable.
+#[test]
+fn an_indexed_shard_root_syncs_after_more_changes_than_a_lookup_searches() {
+    use quil_forest::{bit_path_to_prefix, shard_prefix_to_filter, SubtreeSyncAnchor};
+    let app = [0x52; 32];
+    let bits = [false];
+    let filter = shard_prefix_to_filter(&app, &bit_path_to_prefix(&bits));
+    // A real store: the in-memory one keeps no root index.
+    let db = quil_store::RocksDb::open_in_memory().unwrap();
+    let archive = Arc::new(HypergraphCrdt::new(
+        Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+        Arc::new(StubProver),
+    ));
+    archive.set_forest(quil_forest::Forest::with_namespace(
+        db.inner(),
+        quil_store::FOREST_NAMESPACE,
+    ));
+    archive.set_unified_tree(true);
+    let write = |tag: u64, frame: u64| {
+        let mut data_address = [0; 32];
+        data_address[24..].copy_from_slice(&tag.to_be_bytes());
+        let location = Location {
+            app_address: app,
+            data_address,
+        };
+        archive.add_vertex(&location, &tag.to_be_bytes()).unwrap();
+        archive.commit(frame).unwrap();
+        let root: [u8; 32] = archive
+            .sub_shard_commitment_for_filter("vertex", "adds", &filter)
+            .try_into()
+            .unwrap();
+        root
+    };
+    write(1, 1);
+    let sealed = write(2, 2);
+    let unindexed = write(3, 3);
+    let index = |root: [u8; 32]| {
+        let shard = quil_hypergraph::SealedShard {
+            filter: filter.clone(),
+            generation: 1,
+            sealed_frame: 2,
+            recorded_at: 2,
+            roots: [root, [0; 32], [0; 32], [0; 32]],
+        };
+        let settled = archive.settle_sealed_shards(b"test/owed", 1, &[], &[shard], &[]);
+        settled.unwrap().indexed.remove(0).unwrap()
+    };
+    let first = index(sealed);
+    assert_eq!((first.added, first.missing), (1, vec![]));
+    let again = index(sealed);
+    assert_eq!((again.added, again.missing), (0, vec![]), "written once");
+    let unknown = index([7; 32]);
+    assert_eq!((unknown.added, unknown.missing), (0, vec![0]));
+    for change in 0..=720 {
+        write(100 + change, 10 + change);
+    }
+    assert!(archive.resolve_root(&filter, 0, unindexed).is_none());
+
+    let (version, _) = archive
+        .resolve_root(&filter, 0, sealed)
+        .expect("the indexed root");
+    let member = fresh_crdt();
+    member.set_unified_tree(true);
+    let reader = InProcTreeReader {
+        source: archive.clone(),
+        shard_id: app.to_vec(),
+        phase: 0,
+    };
+    let (got, _, changed) = member
+        .sync_shard_subtree_phase_from(
+            &reader,
+            version,
+            &app,
+            0,
+            &bits,
+            Some(SubtreeSyncAnchor::SubtreeRoot(sealed)),
+        )
+        .unwrap();
+    assert_eq!(got, sealed);
+    assert_eq!(changed.len(), 2, "exactly the sealed records");
+}
+
 /// Re-syncing an already-converged follower is a no-op: the root is unchanged
 /// (the diff is empty). Guards against a re-sync perturbing an in-sync node —
 /// which would manifest as a node that oscillates in/out of "mismatch".
