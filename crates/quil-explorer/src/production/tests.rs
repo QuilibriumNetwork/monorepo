@@ -832,6 +832,31 @@ fn memory_state(
     .with_archive_grid(Arc::new(move || grid.lock().clone()))
 }
 
+/// By its header alone a frame would count as one without requests: it is
+/// waited for, then counted missing, as one never stored.
+#[test]
+fn a_frame_held_by_its_header_alone_is_not_indexed_as_empty() {
+    let db = quil_store::RocksDb::open_in_memory().unwrap();
+    let clock = quil_store::RocksClockStore::new(db.inner());
+    clock.keep_global_headers_only().unwrap();
+    for n in 1..=3 {
+        let mut frame = frame(n, Vec::new());
+        if n == 2 {
+            frame.header.as_mut().unwrap().requests_root = vec![7; 64];
+        }
+        clock.put_global_frame(&frame, None).unwrap();
+    }
+    let mut idx = ProductionIndex::new(1, Decoders::default());
+    let waits = idx.advance(&StoreSource(&clock), 3, u64::MAX, &mut || Some(2));
+    assert_eq!(
+        (waits.indexed, waits.waiting),
+        (1, Some(2)),
+        "HEADER-ALONE-INDEXED"
+    );
+    let steps = idx.advance(&StoreSource(&clock), 3, u64::MAX, &mut || Some(u64::MAX));
+    assert_eq!((steps.indexed, steps.missing), (2, vec![2]));
+}
+
 #[test]
 fn an_indexer_restarted_with_its_history_file_reads_no_row_it_saved() {
     let tmp = history::persist::TempPath::new("indexer");

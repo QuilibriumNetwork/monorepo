@@ -928,7 +928,9 @@ pub fn prover_shard_dump(
 /// path), for archives that disagree on a head's state:
 /// - per frame: the parent prover root its header binds, the forest version
 ///   holding that root here, and every request with its kind, identity and
-///   the outcome this node recorded when it executed it;
+///   the outcome this node recorded when it executed it. `requests` is null
+///   and `requests_kept` false for a frame stored by its header alone, as a
+///   node that is no archive stores them;
 /// - per record in `records`: each value it held after each of those frames,
 ///   read from the retained forest version the next header binds (the head's
 ///   own from the live root).
@@ -996,6 +998,8 @@ pub fn global_frame_history(
                 })
             })
             .collect();
+        // An empty list would read as a frame without requests.
+        let requests_kept = store.clock.holds_global_frame_whole(number)?;
         writeln!(
             out,
             "{}",
@@ -1005,7 +1009,8 @@ pub fn global_frame_history(
                 "parent_prover_root": hex::encode(&header.prover_tree_commitment),
                 "parent_version": parent_version,
                 "outcomes_recorded": outcomes.len(),
-                "requests": requests,
+                "requests_kept": requests_kept,
+                "requests": requests_kept.then_some(requests),
             })
         )?;
     }

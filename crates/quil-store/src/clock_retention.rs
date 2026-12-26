@@ -75,12 +75,22 @@ pub struct RequestPrune {
     /// may run after it or alone, failed: the bodies stay removed, and
     /// RocksDB's own compaction frees their space.
     pub compaction_failed: Option<String>,
+    /// In a store that strips request bundles
+    /// ([`RocksClockStore::strip_global_requests`]), the bytes of bodies it
+    /// still holds after the pass, counted as `dead_bytes`; `None` in any
+    /// other.
+    pub backlog_left: Option<u64>,
 }
 
 /// A rewrite of the store ([`RocksClockStore::rewrite_store`]) still running
 /// after this logs one overrun warning: a request prune interval, so passes
 /// wait for it.
 const REWRITE_BUDGET: Duration = Duration::from_secs(600);
+/// How often a pass that waits for a collection of blob files looks at it.
+const COLLECTION_POLL: Duration = Duration::from_millis(100);
+/// Looks in a row that find RocksDB without compaction work before the
+/// collection counts as over: one may fall between two of its compactions.
+const COLLECTION_IDLE_POLLS: u32 = 10;
 /// The wait after a failed rewrite, doubled by each failure after it up to
 /// [`REWRITE_RETRY_MAX`]: one that fails late has written most of the store.
 const REWRITE_RETRY: Duration = Duration::from_secs(3600);
@@ -309,6 +319,69 @@ impl RocksClockStore {
         self.read_u64_index(&encoding::clock_global_requests_retained_index())
     }
 
+    /// Whether this store holds the frame at `number` whole: a stored request
+    /// row, or a header that commits to no requests. Before committee
+    /// sessions govern such a header does not tell a frame without requests
+    /// from one whose bodies were pruned, so below the boundary only a row
+    /// counts. The frame cache is not asked.
+    pub fn holds_global_frame_whole(&self, number: u64) -> Result<bool> {
+        let kept_from = self.global_requests_retained_from().unwrap_or(0);
+        self.frame_whole_under(number, kept_from)
+    }
+
+    /// [`Self::holds_global_frame_whole`] under the boundary `kept_from`.
+    fn frame_whole_under(&self, number: u64, kept_from: u64) -> Result<bool> {
+        let record = self.db.get(encoding::clock_global_frame_key(number));
+        let Some(record) = record.map_err(store)? else {
+            return Ok(false);
+        };
+        let Ok(header) = global::GlobalFrameHeader::decode(record.as_slice()) else {
+            return Ok(false);
+        };
+        let row = encoding::clock_global_frame_request_key(number, 0);
+        if self.db.get(row).map_err(store)?.is_some() {
+            return Ok(true);
+        }
+        Ok(header.requests_root.iter().all(|&byte| byte == 0)
+            && (number >= kept_from || quil_types::consensus::committee_handoff_active(number)))
+    }
+
+    /// Lower the request-retention boundary past the frames right below it
+    /// that this store holds whole again: an archive that was a regular node
+    /// fetches the frames it held by their headers, and may then serve them.
+    /// The first frame not held whole ends the run, so none below the new
+    /// boundary is offered. Looks at up to `max_frames` frames, without the
+    /// writer lock. Returns the new boundary; `None` when it stays.
+    pub fn lower_requests_boundary(&self, max_frames: u64) -> Result<Option<u64>> {
+        let key = encoding::clock_global_requests_retained_index();
+        if self.strips_global_requests() {
+            return Ok(None);
+        }
+        let Some(from) = self.read_u64_index_checked(&key)? else {
+            return Ok(None);
+        };
+        let mut lowered = from;
+        while lowered > from.saturating_sub(max_frames)
+            && self.frame_whole_under(lowered - 1, from)?
+        {
+            lowered -= 1;
+        }
+        if lowered == from {
+            return Ok(None);
+        }
+        let _writes = self.global_memory.lock_writes("GLOBAL request boundary");
+        // Moved since: what was read under the old one no longer counts.
+        if self.read_u64_index_checked(&key)? != Some(from) {
+            return Ok(None);
+        }
+        let mut batch = quil_forest::DisjointBatch::new(encoding::GLOBAL_REQUEST_PREFIXES);
+        batch.put(&key, lowered.to_be_bytes()).map_err(store)?;
+        self.db
+            .write_disjoint(batch, &rocksdb::WriteOptions::default())
+            .map_err(store)?;
+        Ok(Some(lowered))
+    }
+
     /// Delete the request bodies of global frames more than `keep` frames
     /// below the head, keeping every header. The boundary is recorded in the
     /// same write, and readers that would hand a frame to someone else refuse
@@ -320,6 +393,12 @@ impl RocksClockStore {
     /// The pass does not compact: RocksDB's own compaction drops the bodies.
     /// Once the pruned bodies reach [`Self::REQUEST_RECLAIM_BYTES`], the pass
     /// compacts the range, so they stay below that plus one pass's bodies.
+    ///
+    /// A store that strips request bundles
+    /// ([`Self::strip_global_requests`]) moves the boundary itself as it
+    /// stores each frame. There the passes only clear the bodies written
+    /// before: all below the boundary go, at once and compacted, and with
+    /// none left a pass writes nothing.
     pub fn prune_global_frame_requests(&self, keep: u64) -> Result<RequestPrune> {
         self.prune_global_frame_requests_reclaiming_at(keep, Self::REQUEST_RECLAIM_BYTES)
     }
@@ -329,12 +408,18 @@ impl RocksClockStore {
         keep: u64,
         reclaim_at: u64,
     ) -> Result<RequestPrune> {
+        if self.strips_global_requests() {
+            return self.clear_stripped_requests(keep, reclaim_at);
+        }
         let Some(limit) = self
             .get_latest_frame_number()
             .and_then(|head| head.checked_sub(keep))
         else {
             return Ok(RequestPrune::default());
         };
+        // Read under the lock: a frame writer may move the boundary too, and
+        // this write must never lower it.
+        let writes = self.global_memory.writes.lock().unwrap();
         let recorded = self.global_requests_retained_from();
         let previous = recorded.unwrap_or(0);
         if limit <= previous {
@@ -343,7 +428,6 @@ impl RocksClockStore {
                 ..RequestPrune::default()
             });
         }
-        let writes = self.global_memory.writes.lock().unwrap();
         let mut batch = quil_forest::DisjointBatch::new(encoding::GLOBAL_REQUEST_PREFIXES);
         let start = encoding::clock_global_frame_request_key(0, 0);
         let end = encoding::clock_global_frame_request_key(limit, 0);
@@ -381,7 +465,105 @@ impl RocksClockStore {
             compacted,
             withheld,
             compaction_failed,
+            backlog_left: None,
         })
+    }
+
+    /// The prune pass of a store that strips request bundles: delete the
+    /// bodies below the boundary, or below `keep` frames under the head
+    /// where that is higher (no frame was stored since the store began to
+    /// strip), and reclaim their space. What is due is read off the bytes
+    /// still held, not off the rows still visible: a pass stopped between
+    /// its deletion and the end of its compaction leaves no row and all the
+    /// bytes. Frames whole in the cache stay there, the only place that has
+    /// their bodies.
+    fn clear_stripped_requests(&self, keep: u64, reclaim_at: u64) -> Result<RequestPrune> {
+        let old_enough = self
+            .get_latest_frame_number()
+            .and_then(|head| head.checked_sub(keep));
+        let writes = self.global_memory.writes.lock().unwrap();
+        let boundary = encoding::clock_global_requests_retained_index();
+        let recorded = self.read_u64_index_checked(&boundary)?;
+        let Some(limit) = recorded.max(old_enough) else {
+            return Ok(RequestPrune {
+                backlog_left: Some(self.stripped_request_backlog()?),
+                ..RequestPrune::default()
+            });
+        };
+        let start = encoding::clock_global_frame_request_key(0, 0);
+        let end = encoding::clock_global_frame_request_key(limit, 0);
+        let first_row = {
+            let mut options = rocksdb::ReadOptions::default();
+            options.fill_cache(false);
+            options.set_iterate_upper_bound(end.clone());
+            let mut rows = self.db.raw_iterator_opt(options);
+            rows.seek(&start);
+            rows.status().map_err(store)?;
+            let height = rows.key().and_then(|key| key.get(2..10)?.try_into().ok());
+            height.map(u64::from_be_bytes)
+        };
+        let mut batch = quil_forest::DisjointBatch::new(encoding::GLOBAL_REQUEST_PREFIXES);
+        if first_row.is_some() {
+            batch.delete_range(&start, &end).map_err(store)?;
+        }
+        if recorded != Some(limit) {
+            batch.put(&boundary, limit.to_be_bytes()).map_err(store)?;
+        }
+        if !batch.is_empty() {
+            self.db
+                .write_disjoint(batch, &rocksdb::WriteOptions::default())
+                .map_err(store)?;
+        }
+        drop(writes);
+        let mut pass = RequestPrune {
+            retained_from: Some(limit),
+            frames: first_row.map_or(0, |first| limit.saturating_sub(first)),
+            dead_bytes: self.dead_request_bytes(&start, &end)?,
+            ..RequestPrune::default()
+        };
+        let reclaimed = &self.global_memory.backlog_reclaimed;
+        let first_pass = !reclaimed.load(std::sync::atomic::Ordering::Relaxed);
+        let due = first_row.is_some()
+            || pass.dead_bytes >= reclaim_at
+            || (first_pass && pass.dead_bytes > 0);
+        let collecting = self
+            .global_memory
+            .blob_garbage_collecting
+            .lock()
+            .unwrap()
+            .is_some();
+        pass.withheld = due && self.db.damage_known();
+        if due || first_pass || collecting {
+            // The deletion has committed: a failure from here on keeps its
+            // counts, and the bytes still held bring the next pass back.
+            pass.compaction_failed = self
+                .reclaim_request_bodies(&start, &end, due && !pass.withheld)
+                .err()
+                .map(|error| error.to_string());
+            pass.compacted = due && !pass.withheld && pass.compaction_failed.is_none();
+            if !pass.withheld && pass.compaction_failed.is_none() {
+                reclaimed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        pass.backlog_left = Some(if pass.compacted {
+            self.dead_request_bytes(&start, &end)?
+        } else {
+            pass.dead_bytes
+        });
+        Ok(pass)
+    }
+
+    /// About how many bytes of request bodies this store holds, deleted ones
+    /// no compaction has dropped included: what a store that strips request
+    /// bundles has still to clear.
+    pub fn stripped_request_backlog(&self) -> Result<u64> {
+        let above = self
+            .get_latest_frame_number()
+            .map_or(0, |head| head.saturating_add(1));
+        self.dead_request_bytes(
+            &encoding::clock_global_frame_request_key(0, 0),
+            &encoding::clock_global_frame_request_key(above, 0),
+        )
     }
 
     /// Compact the deleted range `[start, end)` of request bodies where
@@ -408,7 +590,50 @@ impl RocksClockStore {
         if self.db.damage_known() {
             return Ok(());
         }
-        self.collect_mixed_blob_files()
+        let collection = self.collect_mixed_blob_files();
+        if !self.strips_global_requests() || matches!(collection, Ok(false)) {
+            return collection.map(|_| ());
+        }
+        // No later pass of a store that strips request bundles has bodies to
+        // delete: this one sees the collection through and puts the cutoff
+        // back, whatever ends it.
+        let seen_through = collection.and_then(|_| self.await_blob_collection());
+        let restored = self.set_blob_gc_age_cutoff(crate::rocksdb_store::MASTER_BLOB_GC_AGE_CUTOFF);
+        seen_through.and(restored)
+    }
+
+    /// Wait for the collection [`Self::collect_mixed_blob_files`] had RocksDB
+    /// start: until the dead values take less than a quarter of the blob
+    /// bytes, RocksDB has no compaction left to do, or [`REWRITE_BUDGET`] is
+    /// over. What is left then is the next pass's to judge.
+    fn await_blob_collection(&self) -> Result<()> {
+        let property = |name: &str| {
+            let value = self.db.property_int_value(name).map_err(store)?;
+            Ok::<u64, QuilError>(value.unwrap_or(0))
+        };
+        let started = Instant::now();
+        let mut idle = 0;
+        while idle < COLLECTION_IDLE_POLLS && started.elapsed() < REWRITE_BUDGET {
+            let total = property("rocksdb.live-blob-file-size")?;
+            let garbage = property("rocksdb.live-blob-file-garbage-size")?;
+            if garbage.saturating_mul(4) < total || total == 0 {
+                let mut collecting = self.global_memory.blob_garbage_collecting.lock().unwrap();
+                *collecting = None;
+                *self.global_memory.rewrite_wait.lock().unwrap() = RewriteWait::default();
+                tracing::info!(
+                    blob_mib = total >> 20,
+                    garbage_mib = garbage >> 20,
+                    secs = started.elapsed().as_secs(),
+                    "collected the dead values in the store's blob files"
+                );
+                return Ok(());
+            }
+            let busy = property("rocksdb.num-running-compactions")? > 0
+                || property("rocksdb.compaction-pending")? > 0;
+            idle = if busy { 0 } else { idle + 1 };
+            std::thread::sleep(COLLECTION_POLL);
+        }
+        Ok(())
     }
 
     /// Free the blob files that hold a live value beside dead ones, once the
@@ -434,7 +659,9 @@ impl RocksClockStore {
     /// third of the live ones, but for what dies while a collection runs, or
     /// while the disk has no room for a rewrite or a failed one waits
     /// ([`Self::rewrite_may_start`]).
-    fn collect_mixed_blob_files(&self) -> Result<()> {
+    ///
+    /// Returns whether it raised the cutoff.
+    fn collect_mixed_blob_files(&self) -> Result<bool> {
         let property = |name: &str| {
             let value = self.db.property_int_value(name).map_err(store)?;
             Ok::<u64, QuilError>(value.unwrap_or(0))
@@ -452,7 +679,7 @@ impl RocksClockStore {
                     "collected the dead values in the store's blob files"
                 );
             }
-            return Ok(());
+            return Ok(false);
         }
         // Noted before the cutoff rises: a pass after an error lowers it.
         let last = collecting.replace(garbage);
@@ -464,10 +691,10 @@ impl RocksClockStore {
                 cutoff,
                 "collecting the dead values in the store's blob files: their live values move"
             );
-            return self.set_blob_gc_age_cutoff(cutoff);
+            return self.set_blob_gc_age_cutoff(cutoff).map(|()| true);
         }
         if !self.rewrite_may_start(garbage_mib) {
-            return Ok(());
+            return Ok(false);
         }
         tracing::info!(
             blob_mib,
@@ -492,7 +719,7 @@ impl RocksClockStore {
             secs = started.elapsed().as_secs(),
             "rewrote the store to free the dead values in its blob files"
         );
-        Ok(())
+        Ok(false)
     }
 
     /// Whether the rewrite may start: no failed one is waiting, and the
@@ -689,6 +916,8 @@ impl RocksClockStore {
 mod tests {
     use super::*;
     use quil_types::store::ClockStore;
+
+    mod headers_only;
 
     fn open(dir: &std::path::Path) -> RocksClockStore {
         let mut opts = rocksdb::Options::default();

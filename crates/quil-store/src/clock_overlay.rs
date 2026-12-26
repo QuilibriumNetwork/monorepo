@@ -283,8 +283,21 @@ impl OverlayClockStore {
         let prefix = &first[..first.len() - 2];
         t.delete_range(prefix, &upper(prefix)?)
             .map_err(unavailable)?;
-        for (i, request) in frame.requests.iter().enumerate() {
-            self.put_message(t, &request_key(i as u16), request)?;
+        // As the primary store writes it. A candidate keeps its bundles: it
+        // is no canonical record, and the boundary says nothing of it.
+        let strip = !candidate
+            && super::clock::strips_requests_at(self.db.0.strips_global_requests(), h.frame_number);
+        if strip {
+            self.index(
+                t,
+                &e::clock_global_requests_retained_index(),
+                h.frame_number.saturating_add(1),
+                false,
+            )?;
+        } else {
+            for (i, request) in frame.requests.iter().enumerate() {
+                self.put_message(t, &request_key(i as u16), request)?;
+            }
         }
         if !candidate {
             self.index(t, &e::clock_global_latest_index(), h.frame_number, false)?;

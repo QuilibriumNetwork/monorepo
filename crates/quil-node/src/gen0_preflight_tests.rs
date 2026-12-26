@@ -927,6 +927,55 @@ fn the_global_halt_report_names_the_head_candidates_and_committee() {
     assert!(report["next_frame_binds"]["prover_root"].is_string());
 }
 
+/// The frame history tells a frame held by its header alone from one without
+/// requests, and lists those of a frame held whole.
+#[test]
+fn the_frame_history_says_which_frames_lack_their_requests() {
+    use quil_types::store::ClockStore as _;
+    let fixture = fixture(1);
+    let master_path = fixture._dirs[0].path().to_path_buf();
+    let clock = &fixture.master.clock;
+    let frame = |number: u64, bundles: usize| quil_types::proto::global::GlobalFrame {
+        header: Some(quil_types::proto::global::GlobalFrameHeader {
+            frame_number: number,
+            output: vec![number as u8; 516],
+            requests_root: vec![u8::from(bundles > 0); 64],
+            ..Default::default()
+        }),
+        requests: vec![Default::default(); bundles],
+    };
+    let bare = frame(20, 2).header.unwrap();
+    let txn = clock.new_transaction(false).unwrap();
+    txn.set(
+        &quil_store::encoding::clock_global_frame_key(20),
+        &prost::Message::encode_to_vec(&bare),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    clock.put_global_frame(&frame(21, 0), None).unwrap();
+    clock.put_global_frame(&frame(22, 2), None).unwrap();
+    let mut out = Vec::new();
+    super::global_frame_history(&master_path, NETWORK, true, Some(20), &[], &mut out).unwrap();
+    let lines: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&out)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let shown = |number: u64| {
+        let line = lines.iter().find(|line| line["frame"] == number).unwrap();
+        (
+            line["requests_kept"].clone(),
+            line["requests"].as_array().map(Vec::len),
+        )
+    };
+    assert_eq!(shown(21), (true.into(), Some(0)), "it has none");
+    assert_eq!(shown(22), (true.into(), Some(2)));
+    assert_eq!(
+        shown(20),
+        (false.into(), None),
+        "HEADER-ALONE-SHOWN-EMPTY: {lines:?}"
+    );
+}
+
 /// The prover-record listing ends with a summary a second archive's listing
 /// can be compared against; `show` prints nothing for an absent address.
 #[test]

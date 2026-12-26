@@ -888,6 +888,18 @@ impl ExecutionOverlay {
         })
     }
 
+    /// [`CoordinatedDb::strips_global_requests`](crate::CoordinatedDb::strips_global_requests)
+    /// of the database this branch was captured from; `false` once closed,
+    /// when nothing can be written.
+    pub fn strips_global_requests(&self) -> bool {
+        self.lock_inner().is_ok_and(|inner| {
+            inner
+                .base
+                .as_ref()
+                .is_some_and(|base| base._db.strips_global_requests())
+        })
+    }
+
     /// Check the current footprint before preparing publication. The durable
     /// commit checks again under its write barrier with the final footprint.
     pub fn check_commit_base(&self, destination: &crate::CoordinatedDb) -> Result<()> {
