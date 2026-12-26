@@ -32,7 +32,7 @@ use quil_cw_consensus::falcon_base::{FalconPrivateKey, FalconPublicKey};
 use quil_cw_consensus::falcon_simplex::SimplexFalconScheme;
 use quil_cw_consensus::p2p_bridge::{inbound_message, Outbound};
 use quil_cw_consensus::vote_ledger::{
-    BootTime, Identity, Ledger, LedgerFile, Reason, Start, BOOT_CLOCK_RESOLUTION,
+    BootTime, Ledger, LedgerFile, Reason, Start, BOOT_CLOCK_RESOLUTION,
 };
 use tokio::sync::mpsc;
 
@@ -999,13 +999,13 @@ fn a_vote_ledger_beside_its_journal_reads_each_start() {
             Reason::NoJournal,
         ),
         (
-            "a new generation above one that started cold here",
+            "a new generation",
             &ledger,
             &journal,
             6,
             boot_at(t0 + 3 * second),
             Start::Cold,
-            Reason::AfterCold,
+            Reason::NewGeneration,
         ),
         (
             "an older generation",
@@ -1267,7 +1267,7 @@ fn a_new_generation_reads_cold_after_the_one_below_settled_its_cold_start_here()
 /// each, not its votes: the window counts from the host's own start,
 /// whatever the ledger holds. Three generations open here and none settles;
 /// the seat starts in the next one, signs nothing inside its window, then
-/// votes.
+/// votes before a second window would end.
 #[test]
 fn a_seat_whose_generations_roll_before_their_gates_settle_votes_after_one_window() {
     let directory = Directory::new();
@@ -1302,6 +1302,10 @@ fn a_seat_whose_generations_roll_before_their_gates_settle_votes_after_one_windo
         assert!(
             waited >= window,
             "the seat voted {waited:?} after its start, inside its {window:?} window"
+        );
+        assert!(
+            waited < 2 * window,
+            "the seat voted only {waited:?} after its start, more than one {window:?} window"
         );
     });
 }
@@ -3413,127 +3417,94 @@ fn cold_seat_a_hundred_views_behind_a_nullify_only_committee_signs_nothing_bindi
     assert!(outcome.rejoined.is_some(), "the cold seat did not rejoin");
 }
 
-/// When a seat may sign at once (Fresh), by the product rule
-/// ([`Ledger::start`]). A clean restart is Fresh; a
-/// restored snapshot older than the window, a boot clock behind the last
-/// sync, another boot, no boot clock, a moved ledger, a cold mark, a cold
-/// start of the generation below and a generation opened before are Cold.
-/// Decided residual: a snapshot restored within the window of its sync reads
-/// Fresh (it can miss only a generation that signed for less than the
-/// window); one a moment older reads Cold.
+/// A ledger file put back in place (same machine, device and inode) as it
+/// was earlier: once that is longer ago than the window, no start from it
+/// signs at once. Decided residual: within the window a restart of the
+/// generation it holds reads Fresh (it can miss only votes signed for less
+/// than the window); a moment older reads Cold. A new generation is Cold
+/// either way.
 #[test]
 fn rolled_back_ledger_is_cold() {
-    const HERE: Identity = Identity {
-        machine: 1,
-        device: 2,
-        inode: 3,
-    };
     let window = Duration::from_secs(55);
-    let heartbeat = window / 2;
     // A clean restart measured 0.23 s.
     let restart = Duration::from_millis(230);
     let t0 = Duration::from_secs(1_000);
-    let synced_at = |since: Duration| BTreeMap::from([(6, boot_at(since).unwrap())]);
-    // A snapshot of the ledger with generation 6 opened, synced at t0.
-    let snapshot = Ledger {
-        identity: HERE,
-        opened: BTreeSet::from([6]),
-        cold: BTreeSet::new(),
-        kept: Default::default(),
-        synced: synced_at(t0),
+    let directory = Directory::new();
+    let journal = directory.0.join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    std::fs::write(journal.join("blob"), [7u8; 16]).unwrap();
+    let ledger = directory.0.join("app-00.vote-ledger");
+    let settled = |generation, now| {
+        let (_, _, file) = LedgerFile::open(&ledger, &journal, generation, now, window);
+        let mut file = file.expect("the ledger was written");
+        file.settle(now, 0).unwrap();
+        file
     };
+    // A snapshot of the ledger with generation 6 settled, synced at t0.
+    drop(settled(6, boot_at(t0)));
+    let snapshot = std::fs::read(&ledger).unwrap();
     // The seat then ran generation 7 for ten minutes and signed in it.
     let stopped = t0 + Duration::from_secs(600);
-    let mut current = snapshot.clone();
-    current.opened.insert(7);
-    current
-        .synced
-        .insert(7, boot_at(stopped - heartbeat).unwrap());
-    let now = boot_at(stopped + restart);
+    settled(7, boot_at(t0 + restart))
+        .sync(boot_at(stopped))
+        .unwrap();
+    let (start, reason, _) =
+        LedgerFile::open(&ledger, &journal, 7, boot_at(stopped + restart), window);
+    assert_eq!(
+        (start, reason),
+        (Start::Fresh, Reason::Restart),
+        "a clean restart"
+    );
+    // An age reads a resolution step longer than the clock shows.
+    let edge = t0 + window - BOOT_CLOCK_RESOLUTION;
+    let past = edge + Duration::from_millis(1);
+    let cases = [
+        (6, stopped + restart, Start::Cold, Reason::Aged),
+        (7, stopped + restart, Start::Cold, Reason::Aged),
+        (6, edge, Start::Fresh, Reason::Restart),
+        (6, past, Start::Cold, Reason::Aged),
+        (7, edge, Start::Cold, Reason::NewGeneration),
+    ];
+    for (generation, now, start, reason) in cases {
+        std::fs::write(&ledger, &snapshot).unwrap();
+        let read = LedgerFile::open(&ledger, &journal, generation, boot_at(now), window);
+        assert_eq!(
+            (read.0, read.1),
+            (start, reason),
+            "generation {generation} from a snapshot {:?} old",
+            now - t0
+        );
+    }
+}
 
-    assert_eq!(
-        current.start(HERE, 8, now, window),
-        Start::Fresh,
-        "a clean restart into a new generation"
+/// A new generation reads Cold whatever the ledger says of the one below:
+/// here a ledger that shows no cold start at all, synced a second ago.
+#[test]
+fn a_new_generation_reads_cold_above_one_with_no_cold_start_on_record() {
+    let window = Duration::from_secs(55);
+    let directory = Directory::new();
+    let journal = directory.0.join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    std::fs::write(journal.join("blob"), [7u8; 16]).unwrap();
+    let ledger = directory.0.join("app-00.vote-ledger");
+    let t0 = Duration::from_secs(1_000);
+    let second = Duration::from_secs(1);
+    let (_, _, file) = LedgerFile::open(&ledger, &journal, 6, boot_at(t0), window);
+    file.expect("the ledger was written")
+        .settle(boot_at(t0), 3)
+        .unwrap();
+    let text = std::fs::read_to_string(&ledger).unwrap();
+    assert!(text.contains("\nkept 6:3\n"), "{text}");
+    std::fs::write(&ledger, text.replace("\nkept 6:3\n", "\nkept \n")).unwrap();
+    let below = Ledger::read(&ledger).expect("a readable ledger");
+    assert!(
+        below.opened.contains(&6) && below.cold.is_empty() && below.kept.is_empty(),
+        "{below:?}"
     );
+    let (start, reason, _) = LedgerFile::open(&ledger, &journal, 7, boot_at(t0 + second), window);
     assert_eq!(
-        snapshot.start(HERE, 7, now, window),
+        start,
         Start::Cold,
-        "a snapshot restored ten minutes old"
-    );
-    let behind = boot_at(stopped - heartbeat - Duration::from_secs(1));
-    assert_eq!(
-        current.start(HERE, 8, behind, window),
-        Start::Cold,
-        "a boot clock behind the last sync"
-    );
-    let rebooted = Some(BootTime {
-        boot: BOOT + 1,
-        since_boot: stopped + restart,
-    });
-    assert_eq!(
-        current.start(HERE, 8, rebooted, window),
-        Start::Cold,
-        "another boot, its clock reading a moment after the last sync"
-    );
-    assert_eq!(
-        current.start(HERE, 8, None, window),
-        Start::Cold,
-        "no boot clock"
-    );
-    let mut unclocked = current.clone();
-    unclocked.synced.remove(&7);
-    assert_eq!(
-        unclocked.start(HERE, 8, now, window),
-        Start::Cold,
-        "a ledger synced without a boot clock"
-    );
-    let moved = Identity { inode: 4, ..HERE };
-    assert_eq!(
-        current.start(moved, 8, now, window),
-        Start::Cold,
-        "a moved ledger"
-    );
-    let unsettled = Ledger {
-        cold: BTreeSet::from([8]),
-        ..current.clone()
-    };
-    assert_eq!(
-        unsettled.start(HERE, 8, now, window),
-        Start::Cold,
-        "a cold mark"
-    );
-    assert_eq!(
-        current.start(HERE, 7, now, window),
-        Start::Cold,
-        "a generation opened here before"
-    );
-    // The decided residual, at its edge: an age reads a resolution step
-    // longer than the clock shows.
-    let edge = stopped + restart - window + BOOT_CLOCK_RESOLUTION;
-    let within = Ledger {
-        synced: synced_at(edge),
-        ..snapshot.clone()
-    };
-    assert_eq!(
-        within.start(HERE, 7, now, window),
-        Start::Fresh,
-        "a snapshot restored within the window reads Fresh (residual)"
-    );
-    let past = Ledger {
-        synced: synced_at(edge - Duration::from_millis(1)),
-        ..snapshot.clone()
-    };
-    assert_eq!(
-        past.start(HERE, 7, now, window),
-        Start::Cold,
-        "a snapshot a moment older than the window"
-    );
-    println!(
-        "measured: Fresh rule: rolled back {:?} old reads Cold; restored within {:?} of its \
-         sync reads Fresh (decided residual), {:?} Cold",
-        snapshot.age(now).unwrap(),
-        window,
-        window + Duration::from_millis(1),
+        "generation 7 signs at once, though the seat may have run it on another store ({reason:?})"
     );
 }
