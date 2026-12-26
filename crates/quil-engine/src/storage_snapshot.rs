@@ -44,6 +44,7 @@ use quil_execution::global_intrinsic::storage_binding::{
 
 mod leaves;
 mod persistent;
+mod seat_leaves;
 pub use leaves::merge_leaf_counter;
 pub use persistent::readiness::{
     measure_allocation, measure_snapshot, BenchmarkInput, BenchmarkOptions, RoundMeasurement,
@@ -1183,7 +1184,8 @@ fn encode_member_until(
     }
     // No leaf asks for memory while another has no certified sector.
     if quil_types::consensus::persistent_storage_at(captured.epoch) {
-        persistent::sectors_certified(captured, member, store)?;
+        let leaves = seat_leaves::SeatLeaves::of(captured)?;
+        persistent::sectors_certified(&leaves, member, store)?;
     }
     let plan = quil_execution::global_intrinsic::storage_snapshot::encode_plan(&[(
         captured.filter.clone(),
@@ -1670,6 +1672,8 @@ pub fn note_grace_passed(member: &[u8], epoch: u64) {
     }
     passed.retain(|(_, e)| e.saturating_add(2) >= epoch);
     passed.insert((member.to_vec(), epoch));
+    drop(passed);
+    seat_leaves::forget_member(member, epoch);
 }
 
 /// Whether `member`'s renewal's grace frame for `epoch` passed
@@ -1698,7 +1702,10 @@ fn snapshots_given_up() -> std::sync::MutexGuard<'static, GivenUp> {
 fn give_up_snapshot(member: &[u8], filter: &[u8], epoch: u64) -> bool {
     let mut given_up = snapshots_given_up();
     given_up.retain(|(_, _, e)| e.saturating_add(2) >= epoch);
-    given_up.insert((member.to_vec(), filter.to_vec(), epoch))
+    let first = given_up.insert((member.to_vec(), filter.to_vec(), epoch));
+    drop(given_up);
+    seat_leaves::forget(member, filter, epoch);
+    first
 }
 
 /// Whether `member`'s snapshot of `filter` for `epoch` was given up
@@ -1717,7 +1724,11 @@ static GLOBAL_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// snapshot's leaf that cannot be labelled by the renewal's grace frame is
 /// not started ([`misses_grace`]).
 pub fn note_global_frame(frame: u64) {
-    GLOBAL_FRAME.fetch_max(frame, std::sync::atomic::Ordering::Relaxed);
+    let before = GLOBAL_FRAME.fetch_max(frame, std::sync::atomic::Ordering::Relaxed);
+    let epoch = quil_types::consensus::epoch_for_frame(frame);
+    if epoch > quil_types::consensus::epoch_for_frame(before) {
+        seat_leaves::epoch_began(epoch);
+    }
     quil_types::consensus::note_frame_time_head(frame);
 }
 
@@ -1867,17 +1878,37 @@ pub fn request_member(
         if snapshot_given_up(&member, &filter, epoch) {
             return Ok(());
         }
+        let gated = quil_types::consensus::persistent_storage_at(epoch);
+        // A retry asks the gate from the leaves its first capture kept: that
+        // capture may sync a source, which its waits would repeat.
+        if gated {
+            if let Some(leaves) = seat_leaves::kept(&crdt, &member, &filter, epoch, &sources) {
+                persistent::sectors_certified(
+                    &leaves,
+                    &member,
+                    crate::storage_labels::installed(),
+                )?;
+            }
+            seat_leaves::forget(&member, &filter, epoch);
+        }
         let captured = capture_at(&crdt, &filter, epoch, &sources)?;
         leaves::note_seal_size(&member, &captured);
         // A seat waiting on its sectors logs only its wait, through its
         // job: each retry, once a minute, logged an encode start and end
         // besides (2026-11-19: up to 1,080 lines an hour on 9 seats).
-        if quil_types::consensus::persistent_storage_at(epoch) {
-            if let Err(wait @ QuilError::StorageWaiting(_)) = persistent::sectors_certified(
-                &captured,
-                &member,
-                crate::storage_labels::installed(),
-            ) {
+        if gated {
+            let gate = seat_leaves::SeatLeaves::of(&captured).and_then(|leaves| {
+                let certified = persistent::sectors_certified(
+                    &leaves,
+                    &member,
+                    crate::storage_labels::installed(),
+                );
+                if certified.is_err() {
+                    seat_leaves::keep(&crdt, &member, &sources, leaves);
+                }
+                certified
+            });
+            if let Err(wait @ QuilError::StorageWaiting(_)) = gate {
                 return Err(wait);
             }
         }
@@ -2892,6 +2923,14 @@ impl JobState {
     }
 }
 
+/// The snapshot jobs queued, running or failed, by key ([`request`]).
+fn job_states() -> &'static std::sync::Mutex<std::collections::HashMap<Vec<u8>, JobState>> {
+    static STATE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<Vec<u8>, JobState>>,
+    > = std::sync::OnceLock::new();
+    STATE.get_or_init(Default::default)
+}
+
 /// Run the snapshot job for `key` in `lane`, for `epoch`
 /// (`crate::storage_jobs::spawn_in_epoch`), unless one is queued or
 /// running, or the last failed less than its wait ago
@@ -2905,14 +2944,11 @@ pub fn request(
     epoch: u64,
     job: impl FnOnce() -> Result<()> + Send + 'static,
 ) {
-    use std::collections::HashMap;
     use std::time::Duration;
-    static STATE: std::sync::OnceLock<std::sync::Mutex<HashMap<Vec<u8>, JobState>>> =
-        std::sync::OnceLock::new();
     // A failed job no caller asked for again within twice the longest wait
     // is forgotten.
     let forget = Duration::from_secs(2 * (SNAPSHOT_RETRY_SECS << IO_RETRY_DOUBLINGS));
-    let state = STATE.get_or_init(Default::default);
+    let state = job_states();
     {
         let Ok(mut jobs) = state.lock() else { return };
         jobs.retain(|_, job| job.failed.is_none_or(|(at, _)| at.elapsed() < forget));
@@ -5710,6 +5746,14 @@ pub(crate) mod tests {
         wait_on_state(lanes, &|| working_state(lanes), LANES_STALL, done)
     }
 
+    /// Let each snapshot job that failed be asked again at once.
+    pub(super) fn retry_at_once() {
+        job_states()
+            .lock()
+            .unwrap()
+            .retain(|_, job| job.failed.is_none());
+    }
+
     /// [`lanes_until`] no job runs or is queued in `lanes`.
     fn lanes_ended(lanes: &[&[u8]]) -> std::result::Result<(), String> {
         lanes_until(lanes, &|| {
@@ -7353,7 +7397,11 @@ pub(crate) mod tests {
     }
 
     /// `replicas` holds each leaf of `captured` as `expected` does.
-    fn same_replicas(captured: &Captured, replicas: &ReplicaStore, expected: &ReplicaStore) {
+    pub(super) fn same_replicas(
+        captured: &Captured,
+        replicas: &ReplicaStore,
+        expected: &ReplicaStore,
+    ) {
         for leaf_id in leaf_ids(captured) {
             let stored = replicas.get_hash(captured.epoch, &leaf_id).unwrap();
             assert!(stored.is_some());

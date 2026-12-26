@@ -1,6 +1,7 @@
 //! Local, durable sector pool. Fixed capacities and IDs survive changes to
 //! logical shard ownership. Leases prevent two concurrent leaves selecting the
 //! same physical sector; GLOBAL independently enforces that invariant.
+use super::seat_leaves::SeatLeaves;
 use super::*;
 use crate::storage_labels::{committed_cap, LabelStore, Labelling, Refusal, Stage};
 use quil_crypto::{
@@ -1226,7 +1227,7 @@ fn proof_verifies(
 /// seal report classifies by it (`crate::seal_report::Reason::classify`).
 pub(crate) const UNCERTIFIED: &str = "sector certification must finish before data registration";
 
-/// Fail unless every leaf of `captured` has a certified sector to be
+/// Fail unless every one of `seat`'s leaves has a certified sector to be
 /// encoded into ([`reserve`]), before any leaf asks for memory. The leaves
 /// of a seat encode side by side, and one without such a sector fails the
 /// seat's encode: a sibling waiting for memory meanwhile would make sector
@@ -1238,23 +1239,21 @@ pub(crate) const UNCERTIFIED: &str = "sector certification must finish before da
 /// A refusal is noted for the certificate poll, which reports where each
 /// sector of the seat stands ([`seat_waits_report`]).
 pub(super) fn sectors_certified(
-    captured: &Captured,
+    seat: &SeatLeaves,
     member: &[u8],
     store: Option<&LabelStore>,
 ) -> Result<()> {
     let store = store
         .ok_or_else(|| unavailable("persistent storage requires a sector directory".into()))?;
-    let certified = leaves_certified(captured, member, store);
-    note_seat_wait(captured, member, store, certified.as_ref().err());
+    let certified = leaves_certified(seat, member, store);
+    note_seat_wait(seat, member, store, certified.as_ref().err());
     certified
 }
 
 /// [`sectors_certified`], unnoted.
-fn leaves_certified(captured: &Captured, member: &[u8], store: &LabelStore) -> Result<()> {
-    for prefix in &captured.prefixes {
-        let leaf = quil_execution::global_intrinsic::leaf_id_bytes(&captured.filter, prefix);
-        let exact = captured.node_count(prefix)?;
-        let (dir, _, _) = reserve(store, member, &leaf, captured.epoch, exact)?;
+fn leaves_certified(seat: &SeatLeaves, member: &[u8], store: &LabelStore) -> Result<()> {
+    for (leaf, exact) in &seat.leaves {
+        let (dir, _, _) = reserve(store, member, leaf, seat.epoch, *exact)?;
         if !Sector::load(dir)?.is_some_and(|sector| sector.certified) {
             return Err(waiting(UNCERTIFIED));
         }
@@ -2279,16 +2278,16 @@ static SECTOR_STAGES: Mutex<std::collections::BTreeMap<PathBuf, (CertStage, u64)
 /// ten minutes at 10 s frames.
 const SEAT_WAIT_LOG_FRAMES: u64 = 60;
 
-/// Note the gate's verdict on `captured`'s seat: a wait (`refused`) with its
+/// Note the gate's verdict on `seat`: a wait (`refused`) with its
 /// leaves' sectors, or its end.
 fn note_seat_wait(
-    captured: &Captured,
+    seat: &SeatLeaves,
     member: &[u8],
     store: &LabelStore,
     refused: Option<&QuilError>,
 ) {
     let root = home(store, member);
-    let key = (root.clone(), captured.filter.clone(), captured.epoch);
+    let key = (root.clone(), seat.filter.clone(), seat.epoch);
     let mut waits = SEAT_WAITS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2303,12 +2302,11 @@ fn note_seat_wait(
     }
     // Read only: the gate reserved what it reached, and a leaf past it
     // keeps no sector until its turn.
-    let sectors = captured
-        .prefixes
+    let sectors = seat
+        .leaves
         .iter()
-        .map(|prefix| {
-            let leaf = quil_execution::global_intrinsic::leaf_id_bytes(&captured.filter, prefix);
-            fs::read(root.join(format!("leaf-{}", hex::encode(digest(&leaf)))))
+        .map(|(leaf, _)| {
+            fs::read(root.join(format!("leaf-{}", hex::encode(digest(leaf)))))
                 .ok()
                 .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
         })
@@ -5990,6 +5988,211 @@ mod tests {
             leaves.len(),
             named.iter().zip(&sectors).filter(|(a, b)| a == b).count()
         );
+        gates(false);
+    }
+    /// A joiner's seat: its shard's snapshot, held by another node only and
+    /// synced from it, each sync counted.
+    struct JoinerSeat {
+        _dir: tempfile::TempDir,
+        store: &'static LabelStore,
+        member: [u8; 32],
+        app: [u8; 32],
+        holder: Arc<HypergraphCrdt>,
+        joiner: Arc<HypergraphCrdt>,
+        replicas: ReplicaStore,
+        syncs: Arc<AtomicU64>,
+    }
+    impl JoinerSeat {
+        const EPOCH: u64 = 1500;
+        fn new(member: [u8; 32], app: [u8; 32]) -> Self {
+            gates(true);
+            let dir = tempfile::tempdir().unwrap();
+            crate::storage_labels::install_with_space(
+                dir.path().to_owned(),
+                crate::storage_labels::ample_space(),
+            );
+            let holder = super::super::tests::shard_of_leaves(app);
+            let syncs = Arc::new(AtomicU64::new(0));
+            let (held, counted) = (holder.clone(), syncs.clone());
+            super::super::install_remote(Arc::new(
+                move |_: &[u8], _: &[u8; 32], _: &[bool], _: &[[u8; 32]; 4]| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Ok(super::super::Synced {
+                        crdt: held.clone(),
+                        keep: Box::new(()),
+                    })
+                },
+            ));
+            Self {
+                _dir: dir,
+                store: crate::storage_labels::installed().unwrap(),
+                member,
+                app,
+                holder,
+                joiner: super::super::tests::test_crdt(),
+                replicas: ReplicaStore::new(Arc::new(
+                    quil_store::RocksDb::open_in_memory().unwrap(),
+                )),
+                syncs,
+            }
+        }
+        /// The shard's snapshot at the holder's current roots.
+        fn source(&self) -> super::super::Source {
+            current_source(&self.holder, &self.app, Self::EPOCH)
+        }
+        fn captured(&self) -> Captured {
+            capture_at(&self.holder, &self.app, Self::EPOCH, &[self.source()]).unwrap()
+        }
+        /// One try of the seat's encode from `sources`, to its end.
+        fn try_once(&self, sources: Vec<super::super::Source>) {
+            super::super::tests::retry_at_once();
+            super::super::request_member(
+                self.joiner.clone(),
+                self.replicas.clone(),
+                self.member.to_vec(),
+                &self.app,
+                self.app.to_vec(),
+                Self::EPOCH,
+                sources,
+            );
+            super::super::tests::lanes_end(&[&self.app]);
+        }
+        fn syncs(&self) -> u64 {
+            self.syncs.load(Ordering::SeqCst)
+        }
+        fn encoded(&self) -> bool {
+            super::super::snapshot_encoded(&self.app, Self::EPOCH)
+        }
+    }
+    /// A seat whose snapshot is synced from another node syncs it once
+    /// however often it retries while its sectors wait on certification:
+    /// each retry, once a minute, synced its whole shard again.
+    #[test]
+    fn a_seat_waiting_on_its_sectors_syncs_its_snapshot_once() {
+        let logs = super::super::tests::capture_logs();
+        let seat = JoinerSeat::new([0x61; 32], [0x62; 32]);
+        for _ in 0..4 {
+            seat.try_once(vec![seat.source()]);
+        }
+        let syncs = seat.syncs();
+        assert!(!seat.encoded(), "a seat without certified sectors encoded");
+        // Its wait's end counts the tries: each waited, none was skipped.
+        crate::storage_jobs::wait_over(&seat.app, "member", JoinerSeat::EPOCH);
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("waits no more") && line.contains("tries=4")),
+            "each try waits on its sectors:\n{logs}"
+        );
+        assert_eq!(
+            syncs, 1,
+            "SYNCED-AT-EACH-RETRY: a seat waiting on its sectors synced its snapshot again"
+        );
+        assert_eq!(
+            logs.matches("storage job waits for what").count(),
+            1,
+            "its wait is logged once:\n{logs}"
+        );
+        assert!(!logs.contains("WARN"), "{logs}");
+        gates(false);
+    }
+    /// Once its sectors are certified, a seat that waited syncs its snapshot
+    /// again and stores the replicas one that never waited does.
+    #[test]
+    fn a_seat_that_waited_encodes_once_certified_as_one_that_never_did() {
+        let seat = JoinerSeat::new([0x63; 32], [0x64; 32]);
+        for _ in 0..3 {
+            seat.try_once(vec![seat.source()]);
+        }
+        let captured = seat.captured();
+        certify_all(seat.store, &seat.member, &captured);
+        seat.try_once(vec![seat.source()]);
+        assert!(
+            seat.encoded(),
+            "CERTIFIED-SEAT-WAITS: a seat whose sectors are certified did not encode"
+        );
+        assert_eq!(seat.syncs(), 2, "one sync to wait, one to encode");
+        let expected = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        super::super::encode_member_until(
+            &captured,
+            &seat.member,
+            &expected,
+            Some(seat.store),
+            &|| false,
+        )
+        .unwrap();
+        super::super::tests::same_replicas(&captured, &seat.replicas, &expected);
+        gates(false);
+    }
+    /// A waiting seat whose snapshot is recorded at other roots captures it
+    /// again, and so does one whose sources a merge changed.
+    #[test]
+    fn a_waiting_seat_captures_a_snapshot_of_other_sources_again() {
+        let seat = JoinerSeat::new([0x65; 32], [0x66; 32]);
+        seat.try_once(vec![seat.source()]);
+        seat.try_once(vec![seat.source()]);
+        assert_eq!(seat.syncs(), 1);
+        seat.holder
+            .add_vertex(
+                &quil_hypergraph::Location {
+                    app_address: seat.app,
+                    data_address: [0x77; 32],
+                },
+                &vec![7; 900],
+            )
+            .unwrap();
+        seat.holder.commit(2).unwrap();
+        for _ in 0..2 {
+            seat.try_once(vec![seat.source()]);
+        }
+        assert_eq!(
+            seat.syncs(),
+            2,
+            "OTHER-ROOTS-NOT-CAPTURED: a snapshot at other roots is synced once"
+        );
+        let halves: Vec<_> = [false, true]
+            .iter()
+            .map(|bit| {
+                let half = quil_forest::encode_shard_bit_path(&seat.app, &[*bit]);
+                current_source(&seat.holder, &half, JoinerSeat::EPOCH)
+            })
+            .collect();
+        for _ in 0..2 {
+            seat.try_once(halves.clone());
+        }
+        assert_eq!(seat.syncs(), 4, "each of the merged shards is synced once");
+        gates(false);
+    }
+    /// What a waiting seat keeps of its snapshot is dropped at its renewal's
+    /// grace frame, once its snapshot is given up and as its epoch begins,
+    /// and a capture that ends after any of them keeps nothing.
+    #[test]
+    fn a_waiting_seat_keeps_its_leaves_no_longer_than_it_waits() {
+        use super::super::seat_leaves::{keep, kept};
+        let seat = JoinerSeat::new([0x67; 32], [0x68; 32]);
+        let epoch = JoinerSeat::EPOCH;
+        let source = [seat.source()];
+        let leaves = SeatLeaves::of(&seat.captured()).unwrap();
+        let held = |member: &[u8]| kept(&seat.joiner, member, &seat.app, epoch, &source).is_some();
+        let hold = |member: &[u8]| keep(&seat.joiner, member, &source, leaves.clone());
+        let (graced, given_up, waiting) = ([1; 32], [2; 32], [3; 32]);
+        for member in [&graced, &given_up, &waiting] {
+            hold(member);
+            assert!(held(member), "a waiting seat's leaves are kept");
+        }
+        super::super::note_grace_passed(&graced, epoch);
+        assert!(!held(&graced), "KEPT-PAST-GRACE");
+        assert!(super::super::give_up_snapshot(&given_up, &seat.app, epoch));
+        assert!(!held(&given_up), "KEPT-ONCE-GIVEN-UP");
+        assert!(held(&waiting), "another member's leaves stay");
+        super::super::note_global_frame(quil_types::consensus::epoch_start_frame(epoch) - 1);
+        assert!(held(&waiting), "the epoch before keeps them");
+        super::super::note_global_frame(quil_types::consensus::epoch_start_frame(epoch));
+        assert!(!held(&waiting), "KEPT-PAST-ITS-EPOCH");
+        for member in [&graced, &given_up, &waiting] {
+            hold(member);
+            assert!(!held(member), "KEPT-LATE: a wait that ended keeps leaves");
+        }
         gates(false);
     }
     /// A seat's wait ends once its encode's gate opens: its end is logged
