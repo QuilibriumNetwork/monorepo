@@ -196,10 +196,57 @@ fn vertex_key(address: &[u8; 32]) -> Vec<u8> {
     key
 }
 
+/// One `adds` row. Most of the shard's rows feed no record and only count, so
+/// a row takes the space of a [`DecodedRow`] only when it has one to hold.
 #[derive(Clone)]
 struct AddedRow {
     value_len: usize,
-    decoded: DecodedRow,
+    decoded: HeldDecoded,
+}
+
+/// A [`DecodedRow`]: by name for the rows that carry nothing, boxed otherwise.
+#[derive(Clone)]
+enum HeldDecoded {
+    Nothing,
+    Unknown,
+    Reward,
+    Boxed(Box<DecodedRow>),
+}
+
+impl DecodedRow {
+    const fn plain(first: FirstPass) -> Self {
+        Self {
+            first,
+            committed_ring: CommittedRing::Invalid,
+            allocation: None,
+        }
+    }
+}
+
+static NOTHING_ROW: DecodedRow = DecodedRow::plain(FirstPass::Nothing);
+static UNKNOWN_ROW: DecodedRow = DecodedRow::plain(FirstPass::Unknown);
+static REWARD_ROW: DecodedRow = DecodedRow::plain(FirstPass::Reward);
+
+impl AddedRow {
+    fn new(value_len: usize, decoded: DecodedRow) -> Self {
+        // Without an allocation the committed ring is always `Invalid`.
+        let decoded = match (&decoded.first, &decoded.allocation) {
+            (FirstPass::Nothing, None) => HeldDecoded::Nothing,
+            (FirstPass::Unknown, None) => HeldDecoded::Unknown,
+            (FirstPass::Reward, None) => HeldDecoded::Reward,
+            _ => HeldDecoded::Boxed(Box::new(decoded)),
+        };
+        Self { value_len, decoded }
+    }
+
+    fn decoded(&self) -> &DecodedRow {
+        match &self.decoded {
+            HeldDecoded::Nothing => &NOTHING_ROW,
+            HeldDecoded::Unknown => &UNKNOWN_ROW,
+            HeldDecoded::Reward => &REWARD_ROW,
+            HeldDecoded::Boxed(decoded) => decoded,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -286,7 +333,7 @@ impl RegistryRows {
                     // Removing a tombstone can reveal the cached add.
                     if let (Some(kind), Some(row)) = (index.get(&address), self.adds.get(&address))
                     {
-                        if append_committee_row(&mut scan, &row.decoded, kind).is_none() {
+                        if append_committee_row(&mut scan, row.decoded(), kind).is_none() {
                             return Ok(None);
                         }
                     }
@@ -332,13 +379,8 @@ impl RegistryRows {
             if let (Some(index), Some(entry)) = (&mut self.committee, entry) {
                 index.insert(address, entry);
             }
-            self.adds.insert(
-                address,
-                AddedRow {
-                    value_len: data.len(),
-                    decoded,
-                },
-            );
+            self.adds
+                .insert(address, AddedRow::new(data.len(), decoded));
         });
     }
 
@@ -387,7 +429,7 @@ impl RegistryRows {
         if self.removes.contains_key(address) {
             return None;
         }
-        self.adds.get(address).map(|row| &row.decoded)
+        self.adds.get(address).map(AddedRow::decoded)
     }
 
     fn index(&mut self, address: &[u8; 32], row: &DecodedRow) {
@@ -657,7 +699,7 @@ pub(super) fn rows_of_keys(keys: impl IntoIterator<Item = Vec<u8>>) -> BTreeMap<
 pub(super) struct Change {
     address: [u8; 32],
     committee: Option<CommitteeRow>,
-    adds: Option<Option<(usize, DecodedRow)>>,
+    adds: Option<Option<AddedRow>>,
     removes: Option<Option<usize>>,
 }
 
@@ -699,16 +741,14 @@ pub(super) fn read_changes(
         let adds = if phases.adds {
             Some(
                 measure(timing.as_ref().map(|t| &t.read), || read_add(address))?.map(|data| {
-                    (
-                        data.len(),
-                        measure(timing.as_ref().map(|t| &t.decode), || {
-                            decode_row(
-                                &vertex_key(address),
-                                &data,
-                                committee_indexed.then_some(&mut committee),
-                            )
-                        }),
-                    )
+                    let decoded = measure(timing.as_ref().map(|t| &t.decode), || {
+                        decode_row(
+                            &vertex_key(address),
+                            &data,
+                            committee_indexed.then_some(&mut committee),
+                        )
+                    });
+                    AddedRow::new(data.len(), decoded)
                 }),
             )
         } else {
@@ -755,7 +795,7 @@ impl InMemoryProverRegistry {
         };
         let mut retired_keys: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
         for (address, row) in effective() {
-            match &row.decoded.first {
+            match &row.decoded().first {
                 FirstPass::Nothing => {}
                 FirstPass::Unknown => self.unknown_vertex_count += 1,
                 FirstPass::Prover { info, retired_key } => {
@@ -802,7 +842,7 @@ impl InMemoryProverRegistry {
             }
         }
         for (address, row) in effective() {
-            let Some(allocation) = &row.decoded.allocation else {
+            let Some(allocation) = &row.decoded().allocation else {
                 continue;
             };
             self.allocation_vertex_count += 1;
@@ -887,10 +927,10 @@ impl InMemoryProverRegistry {
             let old_adds = rows
                 .adds
                 .get(&change.address)
-                .map(|row| (row.value_len, &row.decoded));
+                .map(|row| (row.value_len, row.decoded()));
             let old_removes = rows.removes.get(&change.address).copied();
             let new_adds = match &change.adds {
-                Some(new) => new.as_ref().map(|(len, decoded)| (*len, decoded)),
+                Some(new) => new.as_ref().map(|row| (row.value_len, row.decoded())),
                 None => old_adds,
             };
             let new_removes = change.removes.unwrap_or(old_removes);
@@ -929,8 +969,8 @@ impl InMemoryProverRegistry {
         let mut snapshot_keys: HashSet<SnapshotKey> = HashSet::new();
         for change in &changes {
             let new = match &change.adds {
-                Some(new) => new.as_ref().map(|(_, decoded)| decoded),
-                None => rows.adds.get(&change.address).map(|row| &row.decoded),
+                Some(new) => new.as_ref().map(AddedRow::decoded),
+                None => rows.adds.get(&change.address).map(AddedRow::decoded),
             }
             .filter(|_| {
                 change
@@ -984,10 +1024,9 @@ impl InMemoryProverRegistry {
                 if let Some(old) = rows.adds.remove(&change.address) {
                     rows.forget_size(old.value_len);
                 }
-                if let Some((value_len, decoded)) = adds {
-                    rows.note_size(value_len);
-                    rows.adds
-                        .insert(change.address, AddedRow { value_len, decoded });
+                if let Some(row) = adds {
+                    rows.note_size(row.value_len);
+                    rows.adds.insert(change.address, row);
                 }
             }
             if let Some(removes) = change.removes {
