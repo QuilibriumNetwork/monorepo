@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use quil_forest::{LostNode, MissingPart, TreeGap};
+use quil_forest::{LostNode, MissingPart, TreeGap, Unproven};
 
 /// Places counted apart; the others share one count, so the log stays small
 /// however much of a store is lost.
@@ -79,9 +79,13 @@ impl TreeGapLog {
         let application = hex::encode(application);
         let (version, path) = (node.gap.version, node.gap.path.as_str());
         let depth = path.len();
-        let (reason, error) = match &node.unreadable {
-            Some(error) => ("unreadable", Some(error.as_str())),
-            None => ("missing", None),
+        let (reason, error, lost) = match &node.unreadable {
+            Some(error) => (
+                "unreadable",
+                Some(error.as_str()),
+                "a stored tree node cannot be read",
+            ),
+            None => ("missing", None, "a stored tree node is missing"),
         };
         match &node.found {
             Ok(proven) => tracing::warn!(
@@ -98,26 +102,38 @@ impl TreeGapLog {
                 error,
                 repeats,
                 shared,
-                "a stored tree node is missing; its size was recomputed from this node's own \
-                 leaves and matches the committed hash (repeats count this node, or with shared \
-                 every one past the first ones)"
+                "{lost}; its size was recomputed from this node's own leaves and matches the \
+                 committed hash (repeats count this node, or with shared every one past the first \
+                 ones)"
             ),
-            Err(why) => tracing::error!(
-                frame,
-                application,
-                phase,
-                version,
-                depth,
-                path,
-                reason,
-                error,
-                why,
-                repeats,
-                shared,
-                "a stored tree node is missing and this node's leaves do not match the committed \
-                 hash; sizes here may be wrong: restore this archive's store from a healthy \
-                 archive (repeats count this node, or with shared every one past the first ones)"
-            ),
+            Err(why) => {
+                let unproven = match why {
+                    Unproven::Mismatch(_) => "this node's leaves do not match the committed hash",
+                    Unproven::Limit(_) => {
+                        "this node's leaves are too many to check against the committed hash"
+                    }
+                    Unproven::NoRecord => "this node has no record of the committed hash",
+                    Unproven::RecordUnread(_) => {
+                        "this node's record of the committed hash cannot be read"
+                    }
+                };
+                tracing::error!(
+                    frame,
+                    application,
+                    phase,
+                    version,
+                    depth,
+                    path,
+                    reason,
+                    error,
+                    %why,
+                    repeats,
+                    shared,
+                    "{lost} and {unproven}; sizes here may be wrong: restore this archive's store \
+                     from a healthy archive (repeats count this node, or with shared every one \
+                     past the first ones)"
+                );
+            }
         }
     }
 

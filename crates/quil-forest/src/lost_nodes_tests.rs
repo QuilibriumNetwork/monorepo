@@ -74,15 +74,16 @@ impl Tree {
         (key, hash)
     }
 
-    /// Lose a node, and every memoized sum.
-    fn lose(&self, node: &NodeKey) {
+    /// Lose a node, and every memoized sum. Returns its row.
+    fn lose(&self, node: &NodeKey) -> (Vec<u8>, Vec<u8>) {
         self.forest.clear_size_index(&APP, PHASE).unwrap();
         let mut row = NAMESPACE.to_vec();
         row.extend_from_slice(&TreeId::shard_phase(&APP, PHASE).prefix());
         row.push(b'n');
         row.extend_from_slice(&borsh::to_vec(node).unwrap());
-        assert!(self.db.get(&row).unwrap().is_some(), "a row to lose");
+        let held = self.db.get(&row).unwrap().expect("a row to lose");
         self.db.delete(&row).unwrap();
+        (row, held.to_vec())
     }
 
     fn plain(&self, version: u64, bits: &[bool]) -> u128 {
@@ -227,7 +228,7 @@ fn a_rebuild_stops_at_its_limits() {
             match &lost.found {
                 Ok(found) => assert_eq!((found.leaves, found.rows, read.size), (40, 60, 820)),
                 Err(why) => {
-                    assert!(why.contains("limit of one rebuild"), "{why}");
+                    assert!(matches!(why, Unproven::Limit(_)), "LIMIT-KIND: {why:?}");
                     assert_eq!(read.size, 0, "today's value");
                 }
             }
@@ -253,7 +254,7 @@ fn leaves_are_proven_by_hash_and_count() {
             met: RecoveredSize::default(),
         };
         let (size, found) = recovery.proven(&node, expected, false).unwrap();
-        (size, found.is_ok(), memory.rebuilds())
+        (size, found.map(|_| ()), memory.rebuilds())
     };
     let under = |hash, leaves| {
         Some(Expected {
@@ -262,10 +263,96 @@ fn leaves_are_proven_by_hash_and_count() {
         })
     };
     let (size, found, _) = proven(under(hash, 20));
-    assert!(found && size > 0, "the leaves of the node: {size}");
-    assert_eq!(proven(under(hash, 21)), (0, false, 1), "PROOF-COUNT");
-    assert_eq!(proven(under([9; 32], 20)), (0, false, 1), "PROOF-HASH");
-    assert_eq!(proven(None), (0, false, 0));
+    assert!(found.is_ok() && size > 0, "the leaves of the node: {size}");
+    for (expected, control) in [
+        (under(hash, 21), "PROOF-COUNT"),
+        (under([9; 32], 20), "PROOF-HASH"),
+    ] {
+        let (size, found, rebuilds) = proven(expected);
+        assert_eq!((size, rebuilds), (0, 1), "{control}");
+        assert!(
+            matches!(found, Err(Unproven::Mismatch(_))),
+            "{control}: {found:?}"
+        );
+    }
+    assert_eq!(proven(None), (0, Err(Unproven::NoRecord), 0));
+}
+
+/// The record of a lost root is looked for once, whatever it says: that reads
+/// all the records of its tree. An empty tree is not remembered as one.
+#[test]
+fn the_record_of_a_lost_root_is_looked_for_once() {
+    for known in [true, false] {
+        let tree = Tree::new(RebuildLimits::default());
+        let (node, hash) = tree.node(0, &[]);
+        let (row, held) = tree.lose(&node);
+        let looks = std::cell::Cell::new(0);
+        let read = |says: &LostRoot| {
+            let look = |_: bool| {
+                looks.set(looks.get() + 1);
+                says.clone()
+            };
+            tree.forest
+                .app_subtree_size_recovered(&APP, PHASE, 0, &[], &tree.memory, &look)
+                .unwrap()
+                .size
+        };
+        for _ in 0..2 {
+            assert_eq!(read(&LostRoot::Empty), 0);
+        }
+        assert_eq!(looks.replace(0), 2);
+
+        let (says, size) = if known {
+            (LostRoot::Recorded(hash), 820)
+        } else {
+            (LostRoot::Unread("test".into()), 0)
+        };
+        for _ in 0..5 {
+            assert_eq!(read(&says), size);
+        }
+        assert_eq!(looks.replace(0), 1, "ROOT-SCANS: five reads of one root");
+
+        if known {
+            // The root reads, and is lost anew: it is looked for anew.
+            tree.db.put(&row, &held).unwrap();
+            assert_eq!(read(&says), 820);
+            tree.lose(&node);
+            assert_eq!(read(&says), 820);
+            assert_eq!(looks.get(), 1);
+        }
+    }
+}
+
+/// What was concluded without a node goes once the node reads again, and only
+/// that.
+#[test]
+fn a_node_that_reads_again_is_forgotten() {
+    let tree = Tree::new(RebuildLimits::default());
+    let whole = tree.plain(0, &[]);
+    let nodes = [&[5][..], &[0]].map(|path| tree.node(0, path).0);
+    let (row, held) = tree.lose(&nodes[0]);
+    tree.lose(&nodes[1]);
+    let read = || {
+        let read = tree.recovered(0, &[], LostRoot::Unrecorded);
+        (read.size, read.lost.len())
+    };
+    assert_eq!(read(), (whole, 2));
+    tree.db.put(&row, &held).unwrap();
+    assert_eq!(read(), (whole, 1));
+    let entries = tree.memory.entries();
+    let left = [
+        entries.by_key.len(),
+        entries.order.len(),
+        entries.places.len(),
+        entries.trees.values().sum(),
+    ];
+    assert_eq!(left, [1; 4]);
+    let sums: usize = entries
+        .by_key
+        .values()
+        .map(|entry| entry.sums.0.len())
+        .sum();
+    assert_eq!(entries.sums, sums);
 }
 
 /// The same place in another version is another node, proven by itself.
@@ -277,7 +364,9 @@ fn a_rewritten_node_is_proven_again() {
     assert_eq!(whole[1] - whole[0], 1_000 - 21);
     let nodes = [0, 1].map(|version| tree.node(version, &[5]).0);
     assert_ne!(nodes[0], nodes[1]);
-    nodes.iter().for_each(|node| tree.lose(node));
+    for node in &nodes {
+        tree.lose(node);
+    }
     for _ in 0..2 {
         for (version, whole) in whole.iter().enumerate() {
             let read = tree.recovered(version as u64, &[], LostRoot::Unrecorded);
@@ -302,7 +391,7 @@ fn the_oldest_lost_nodes_are_forgotten() {
     };
     let entry = |sums: usize| {
         Arc::new(Remembered {
-            found: Err("test".into()),
+            found: Err(Unproven::NoRecord),
             sums: Sums(vec![(1, 1); sums]),
         })
     };

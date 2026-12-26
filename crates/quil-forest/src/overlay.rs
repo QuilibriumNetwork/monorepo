@@ -1486,6 +1486,29 @@ impl ExecutionOverlay {
         self.get_at(key, None)
     }
 
+    /// The row of `key` below this overlay, for a caller that expects the read
+    /// to fail: it is neither a dependency of the branch nor, on a failure, a
+    /// failure of it. No result may rest on it; read with [`Self::get`] next.
+    pub(crate) fn probe(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let inner = self.lock_inner()?;
+        let base = inner
+            .base
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("execution overlay closed"))?;
+        let view = base.view()?;
+        let value = view
+            .as_ref()
+            .expect("view() holds the snapshot")
+            .get_pinned(key)?;
+        ensure!(
+            value
+                .as_ref()
+                .is_none_or(|value| value.len() <= self.limits.max_record_bytes),
+            "overlay record byte limit"
+        );
+        Ok(value.map(|value| value.to_vec()))
+    }
+
     fn get_at(&self, key: &[u8], captured: Option<&Delta>) -> Result<Option<Vec<u8>>> {
         self.observe(self.get_at_inner(key, captured))
     }

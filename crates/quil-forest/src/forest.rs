@@ -100,6 +100,14 @@ impl TreeStore {
             TreeStore::Mem(_) => false,
         }
     }
+
+    /// See [`RocksTreeStore::probe_node`].
+    pub(crate) fn probe_node(&self, node_key: &NodeKey) -> Result<()> {
+        match self {
+            TreeStore::Rocks(s) => s.probe_node(node_key),
+            TreeStore::Mem(_) => Ok(()),
+        }
+    }
 }
 
 impl crate::BatchTreeReader for TreeStore {}
@@ -678,7 +686,7 @@ fn descend_checked<R: TreeReader>(
 /// [`subtree_leaf_count`], where a node the tree names and the store does not
 /// hold is an error, not an empty subtree. `None` when the store holds no
 /// root at `version`.
-fn subtree_leaf_count_checked<R: TreeReader>(
+pub fn subtree_leaf_count_checked<R: TreeReader>(
     reader: &R,
     version: u64,
     bit_path: &[bool],

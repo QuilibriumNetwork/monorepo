@@ -180,11 +180,8 @@ fn nodes(db: &quil_forest::CoordinatedDb, depth: u64) -> Vec<(Vec<u8>, Vec<u8>)>
     .collect()
 }
 
-/// A tree this node lost part of is refused with one warning a cooldown, not
-/// read as empty, and its merge is proposed once the part is back.
-#[test]
-fn an_unreadable_shard_is_refused_until_it_reads() {
-    let logs = capture_logs();
+/// A store, and a node on it whose app holds 16 values in 16 leaves.
+fn held_in_a_database() -> (quil_store::RocksDb, Arc<HypergraphCrdt>) {
     let db = quil_store::RocksDb::open_in_memory().unwrap();
     let crdt = Arc::new(HypergraphCrdt::new(
         Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
@@ -201,6 +198,34 @@ fn an_unreadable_shard_is_refused_until_it_reads() {
     }
     crdt.commit(1).unwrap();
     split_in_halves(&crdt);
+    (db, crdt)
+}
+
+/// A merge whose halves are over the bound by their sizes is refused for that
+/// over a tree with a lost node too, whose leaves cannot be counted.
+#[test]
+fn an_over_bound_merge_over_a_lost_node_is_refused_by_its_sizes() {
+    let logs = capture_logs();
+    let (db, crdt) = held_in_a_database();
+    let mut inventory = pair(&crdt);
+    let (key, _) = nodes(&db.inner(), 1).pop().expect("a node");
+    db.inner().delete(&key).unwrap();
+    // 9 leaves and 8.
+    inventory[0].size = 17 << 29;
+    inventory[1].size = 15 << 29;
+    let (monitor, events) = leader(&crdt);
+    monitor.propose_merge_rebalance(100, &inventory);
+    assert!(merge_events(&events).is_empty());
+    let told = [TOO_MANY, UNREADABLE].map(|text| lines(&logs, text).len());
+    assert_eq!(told, [1, 0], "OVER-BOUND: not refused by its sizes");
+}
+
+/// A tree this node lost part of is refused with one warning a cooldown, not
+/// read as empty, and its merge is proposed once the part is back.
+#[test]
+fn an_unreadable_shard_is_refused_until_it_reads() {
+    let logs = capture_logs();
+    let (db, crdt) = held_in_a_database();
     let inventory = pair(&crdt);
     assert!(inventory.iter().all(|half| half.size > 0));
     let (monitor, events) = leader(&crdt);

@@ -5,10 +5,10 @@
 //! they rebuild the hash its parent (for a root, a record of the root) holds.
 //! No peer is asked, and nothing is written: the store still lacks the node.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use jmt::storage::{NibblePath, Node, NodeKey, TreeReader};
@@ -47,6 +47,11 @@ const MAX_ENTRIES: usize = 16_384;
 const MAX_SUMS: usize = 1 << 20;
 /// Levels, in bits, one table of sums covers below its top.
 const TABLE_BITS: usize = 12;
+/// Roots whose record is remembered.
+const MAX_ROOTS: usize = 1_024;
+/// How long a record that could not be read is not looked for again: finding
+/// one reads every record its tree has.
+const RECORD_RETRY: Duration = Duration::from_secs(600);
 
 /// The root of the version read, where the store does not hold it.
 #[derive(Clone, Debug)]
@@ -69,7 +74,24 @@ pub struct LostNode {
     pub unreadable: Option<String>,
     /// Its leaves and the cost of the rebuild that proved them, or why they
     /// are not proven. An unproven missing node counts as nothing.
-    pub found: Result<Proven, String>,
+    pub found: Result<Proven, Unproven>,
+}
+
+/// Why a lost node's leaves are not counted.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Unproven {
+    /// The leaves were all read, and are not the ones the node was over.
+    #[error("{0}")]
+    Mismatch(String),
+    /// The leaves were not all read, so nothing is known of them.
+    #[error("{0}")]
+    Limit(String),
+    /// Nothing tells which hash the leaves of a lost root should give.
+    #[error("this node has no record of the root of that version")]
+    NoRecord,
+    /// What tells it cannot be read now.
+    #[error("the root's record cannot be read: {0}")]
+    RecordUnread(String),
 }
 
 /// Leaves with their values, in key order.
@@ -112,7 +134,7 @@ struct LostKey {
 }
 
 struct Remembered {
-    found: Result<Proven, String>,
+    found: Result<Proven, Unproven>,
     sums: Sums,
 }
 
@@ -167,8 +189,10 @@ fn bit(key: &KeyHash, i: usize) -> bool {
 struct Entries {
     by_key: HashMap<LostKey, Arc<Remembered>>,
     order: VecDeque<LostKey>,
-    /// The remembered nodes whose row fails to read.
-    unreadable: HashSet<Place>,
+    /// The remembered nodes, and whether the row of each failed to read.
+    places: HashMap<Place, bool>,
+    /// What the store's records say of lost roots, and when they were read.
+    roots: HashMap<Place, (LostRoot, Instant)>,
     /// How many entries each tree has.
     trees: HashMap<Vec<u8>, usize>,
     sums: usize,
@@ -187,24 +211,45 @@ impl Entries {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            if let Some(old) = self.by_key.remove(&oldest) {
-                self.sums -= old.sums.0.len();
+            if !self.order.iter().any(|key| key.place == oldest.place) {
+                self.places.remove(&oldest.place);
             }
-            self.unreadable.remove(&oldest.place);
-            if let Some(count) = self.trees.get_mut(&oldest.place.tree) {
-                *count -= 1;
-                if *count == 0 {
-                    self.trees.remove(&oldest.place.tree);
-                }
+            self.remove(&oldest);
+        }
+    }
+
+    /// Remove one entry that is out of `order`.
+    fn remove(&mut self, key: &LostKey) {
+        if let Some(old) = self.by_key.remove(key) {
+            self.sums -= old.sums.0.len();
+        }
+        if let Some(count) = self.trees.get_mut(&key.place.tree) {
+            *count -= 1;
+            if *count == 0 {
+                self.trees.remove(&key.place.tree);
+            }
+        }
+    }
+
+    /// The node at `place` reads: what was concluded without it is void.
+    fn found_again(&mut self, place: &Place) {
+        self.places.remove(place);
+        self.roots.remove(place);
+        let order = std::mem::take(&mut self.order);
+        for key in order {
+            if key.place == *place {
+                self.remove(&key);
+            } else {
+                self.order.push_back(key);
             }
         }
     }
 }
 
 /// The lost nodes met so far and what their leaves proved, in memory only. A
-/// proof reads every value under the node, so each is made once; a failed
-/// one is kept too, until a restart. A state and its execution branches
-/// share one: what one frame paid for answers the next.
+/// proof reads every value under the node, so each is made once; a failed one
+/// is kept too, until the node itself reads again. A state and its execution
+/// branches share one: what one frame paid for answers the next.
 #[derive(Default)]
 pub struct LostNodes {
     entries: Mutex<Entries>,
@@ -232,6 +277,32 @@ impl LostNodes {
     /// Whether a node of `tree` is known to be lost.
     pub(crate) fn knows(&self, tree: &[u8]) -> bool {
         self.entries().trees.contains_key(tree)
+    }
+
+    /// What the records say of the lost root at `place`. `look` reads all
+    /// that its tree has, so its answer is kept. A failure is kept for
+    /// [`RECORD_RETRY`], and not at all from an execution overlay, where the
+    /// read may have failed by the overlay's own limits.
+    fn root(&self, place: Place, in_overlay: bool, look: impl FnOnce() -> LostRoot) -> LostRoot {
+        if let Some((root, read)) = self.entries().roots.get(&place) {
+            if !matches!(root, LostRoot::Unread(_)) || read.elapsed() < RECORD_RETRY {
+                return root.clone();
+            }
+        }
+        let root = look();
+        let kept = match root {
+            LostRoot::Empty => false,
+            LostRoot::Unread(_) => !in_overlay,
+            LostRoot::Recorded(_) | LostRoot::Unrecorded => true,
+        };
+        if kept {
+            let mut entries = self.entries();
+            if entries.roots.len() >= MAX_ROOTS {
+                entries.roots.clear();
+            }
+            entries.roots.insert(place, (root.clone(), Instant::now()));
+        }
+        root
     }
 }
 
@@ -277,7 +348,8 @@ impl<'a> Recovery<'a> {
             Ok(Some(node)) => read.held(&key, node)?,
             lost => {
                 let unreadable = lost.err();
-                let known = match root(unreadable.is_some()) {
+                let look = || root(unreadable.is_some());
+                let known = match memory.root(read.place(&key), store.in_overlay(), look) {
                     LostRoot::Empty => return Ok(read.met),
                     LostRoot::Recorded(hash) => Ok(Some(Expected { hash, leaves: None })),
                     LostRoot::Unrecorded => Ok(None),
@@ -298,14 +370,24 @@ impl<'a> Recovery<'a> {
     }
 
     /// The node at `key`: `Ok(None)` when the store has none, `Err` when its
-    /// row cannot be read. A row that failed before is not read again: in an
-    /// overlay that alone would discard the branch.
+    /// row cannot be read. A row that failed before is first tried apart: in
+    /// an overlay one failed read would discard the branch.
     fn node(&self, key: &NodeKey) -> Result<Result<Option<Node>, String>> {
-        if self.memory.entries().unreadable.contains(&self.place(key)) {
-            return Ok(Err("an earlier read of it failed".into()));
+        let place = self.place(key);
+        let lost_before = self.memory.entries().places.get(&place).copied();
+        if lost_before == Some(true) {
+            if let Err(error) = self.store.probe_node(key) {
+                return Ok(Err(format!("{error:#}")));
+            }
         }
         match self.store.get_node_option(key) {
             Err(error) if self.store.in_overlay() => Err(error),
+            Ok(Some(node)) => {
+                if lost_before.is_some() {
+                    self.memory.entries().found_again(&place);
+                }
+                Ok(Ok(Some(node)))
+            }
             read => Ok(read.map_err(|error| format!("{error:#}"))),
         }
     }
@@ -391,7 +473,7 @@ impl<'a> Recovery<'a> {
     ) -> Result<u128> {
         let (size, found) = match known {
             Ok(expected) => self.proven(node, expected, unreadable.is_some())?,
-            Err(error) => (0, Err(format!("the root's record cannot be read: {error}"))),
+            Err(error) => (0, Err(Unproven::RecordUnread(error))),
         };
         let missing = if path_len(node) == 0 {
             MissingPart::Root
@@ -411,7 +493,7 @@ impl<'a> Recovery<'a> {
         node: &NodeKey,
         expected: Option<Expected>,
         unreadable: bool,
-    ) -> Result<(u128, Result<Proven, String>)> {
+    ) -> Result<(u128, Result<Proven, Unproven>)> {
         let place = self.place(node);
         let key = |below: &[bool]| LostKey {
             place: place.clone(),
@@ -428,9 +510,7 @@ impl<'a> Recovery<'a> {
                 let Some(entry) = entries.by_key.get(&key(start)).cloned() else {
                     continue;
                 };
-                if unreadable {
-                    entries.unreadable.insert(place.clone());
-                }
+                entries.places.insert(place.clone(), unreadable);
                 if entry.found.is_err() {
                     return Ok((0, entry.found.clone()));
                 }
@@ -443,9 +523,6 @@ impl<'a> Recovery<'a> {
         let (found, leaves) = self.rebuild(node, expected, &path)?;
         let mut sums = Sums::of(&leaves, path.len());
         let mut entries = self.memory.entries();
-        if unreadable {
-            entries.unreadable.insert(place.clone());
-        }
         if !below.is_empty() && found.is_ok() {
             entries.insert(
                 key(&[]),
@@ -469,6 +546,7 @@ impl<'a> Recovery<'a> {
                 sums,
             }),
         );
+        entries.places.insert(place.clone(), unreadable);
         Ok((size, found))
     }
 
@@ -479,10 +557,9 @@ impl<'a> Recovery<'a> {
         node: &NodeKey,
         expected: Option<Expected>,
         path: &[bool],
-    ) -> Result<(Result<Proven, String>, Leaves)> {
+    ) -> Result<(Result<Proven, Unproven>, Leaves)> {
         let Some(expected) = expected else {
-            let why = "this node has no record of the root of that version";
-            return Ok((Err(why.into()), Vec::new()));
+            return Ok((Err(Unproven::NoRecord), Vec::new()));
         };
         self.memory.rebuilds.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
@@ -493,13 +570,13 @@ impl<'a> Recovery<'a> {
                 .sweep_leaves(node.version(), &first, &last, None, limits)?;
         let count = leaves.len() as u64;
         let why = if more {
-            Some(format!(
+            Some(Unproven::Limit(format!(
                 "its leaves pass the limit of one rebuild ({} stored rows, {} leaves, {} bytes) \
                  after {rows} rows and {count} leaves",
                 limits.rows, limits.leaves, limits.bytes,
-            ))
+            )))
         } else {
-            match listed_subtree_root(&leaves, path) {
+            let other = match listed_subtree_root(&leaves, path) {
                 Err(error) => Some(format!("{error:#}")),
                 Ok(_) if count == 0 && expected.hash == PLACEHOLDER => None,
                 Ok(root) if root != expected.hash => {
@@ -509,7 +586,8 @@ impl<'a> Recovery<'a> {
                     .leaves
                     .filter(|recorded| *recorded != count)
                     .map(|recorded| format!("its parent counts {recorded} leaves, not {count}")),
-            }
+            };
+            other.map(Unproven::Mismatch)
         };
         Ok(match why {
             Some(why) => (Err(why), Vec::new()),

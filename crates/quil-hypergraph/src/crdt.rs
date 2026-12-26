@@ -7036,16 +7036,18 @@ impl HypergraphCrdt {
         // the forest version reads the real committed state.
         let ver = resolved.unwrap_or_else(|| self.forest_version.load(Ordering::SeqCst));
         let parent_leaves = forest
-            .app_subtree_leaf_count(app, PHASES[phase_idx], ver, shard_bits)
-            .unwrap_or(0);
+            .app_subtree_leaf_count_checked(app, PHASES[phase_idx], ver, shard_bits)
+            .ok()
+            .flatten();
         // DIAGNOSTIC: whole-tree leaf count at `ver` (empty bit-path) distinguishes
-        // a VERSION problem (whole_tree==0 ⇒ the app tree is empty at `ver`, data
-        // lives at a different version) from a BIT-PATH problem (whole_tree>0 but
+        // a VERSION problem (no whole_tree ⇒ the store holds no whole app tree at
+        // `ver`, or cannot read it) from a BIT-PATH problem (whole_tree>0 but
         // parent_leaves==0 ⇒ data present but not under `shard_bits`). Plus the
         // persisted head version for the app-address key and the raw forest_version.
         let whole_tree_leaves = forest
-            .app_subtree_leaf_count(app, PHASES[phase_idx], ver, &[])
-            .unwrap_or(u64::MAX);
+            .app_subtree_leaf_count_checked(app, PHASES[phase_idx], ver, &[])
+            .ok()
+            .flatten();
         let head_ver_app = forest
             .read_head_version(app, PHASES[phase_idx])
             .ok()
@@ -7086,8 +7088,8 @@ impl HypergraphCrdt {
             used_version = ver,
             forest_version = forest_ver,
             head_ver_app = ?head_ver_app,
-            parent_leaves,
-            whole_tree_leaves,
+            parent_leaves = ?parent_leaves,
+            whole_tree_leaves = ?whole_tree_leaves,
             children = children_bits.as_ref().map(|c| c.len()).unwrap_or(0),
             withheld_empty_side = %withheld
                 .as_ref()

@@ -204,6 +204,7 @@ fn names_upper(lines: &[String], phase: usize) -> bool {
 const RECOMPUTED: &str = "recomputed from this node's own leaves and matches the committed hash";
 const UNPROVEN: &str =
     "this node's leaves do not match the committed hash; sizes here may be wrong";
+const UNRECORDED: &str = "this node has no record of the committed hash; sizes here may be wrong";
 
 /// A lost node of the adds makes a rebucketed size smaller, but not the one a
 /// split goes by, and each reader names the node.
@@ -436,8 +437,8 @@ fn a_failed_node_read_is_unknown_until_it_succeeds() {
     assert!(node.settle_synced_subtree(&APP, &[], &roots).unwrap());
 }
 
-/// A node row that cannot be read is made up for like a missing one, and is
-/// not read again.
+/// A node row that cannot be read is made up for like a missing one, and told
+/// as what it is.
 #[test]
 fn a_split_size_over_an_unreadable_node_is_whole() {
     for (nibbles, leaves) in [(1, "leaves=2 "), (0, "leaves=4 ")] {
@@ -453,7 +454,13 @@ fn a_split_size_over_an_unreadable_node_is_whole() {
             lines.len() == 1
                 && has_all(
                     &lines[0],
-                    &["WARN ", RECOMPUTED, "reason=\"unreadable\" ", leaves]
+                    &[
+                        "WARN ",
+                        "a stored tree node cannot be read; its size was ",
+                        RECOMPUTED,
+                        "reason=\"unreadable\" ",
+                        leaves,
+                    ]
                 ),
             "GAP-UNREAD: {lines:?}"
         );
@@ -476,7 +483,11 @@ fn a_split_size_without_proof_is_what_it_was_and_told_as_an_error() {
         }
         let (size, lines) = tree.split();
         // A node that cannot be read always emptied its whole phase.
-        let was = if unreadable { 0 } else { 96 };
+        let (was, told) = if unreadable {
+            (0, "a stored tree node cannot be read and ")
+        } else {
+            (96, "a stored tree node is missing and ")
+        };
         assert_eq!(size, Some(was), "GAP-UNPROVEN: {lines:?}");
         assert!(
             lines.len() == 1
@@ -484,8 +495,9 @@ fn a_split_size_without_proof_is_what_it_was_and_told_as_an_error() {
                     &lines[0],
                     &[
                         "ERROR ",
+                        told,
                         UNPROVEN,
-                        "why=\"its 1 leaves give another hash\" ",
+                        "why=its 1 leaves give another hash ",
                         "path=\"8\" ",
                     ]
                 ),
@@ -530,7 +542,7 @@ fn a_lost_root_is_proven_by_its_own_record() {
     // Nothing added, and two vertices removed.
     assert_eq!(size, Some(0), "GAP-ROOT: {lines:?}");
     assert!(
-        lines.len() == 1 && has_all(&lines[0], &["ERROR ", UNPROVEN, "no record of the root"]),
+        lines.len() == 1 && has_all(&lines[0], &["ERROR ", UNRECORDED, "no record of the root"]),
         "GAP-ROOT: {lines:?}"
     );
 }
@@ -651,6 +663,78 @@ fn a_branch_that_met_an_unreadable_node_does_not_fail_again() {
         );
     }
     assert_eq!(node.lost_node_rebuilds(), 1);
+}
+
+/// A node whose size could not be proven has its real size once its row reads
+/// again, on the running node and on its branches.
+#[test]
+fn a_node_that_reads_again_has_its_real_size_without_a_restart() {
+    for (damage, in_branch) in [(false, false), (false, true), (true, false), (true, true)] {
+        let tree = Sized::new();
+        let phase = Phase::VertexAdds;
+        tree.open().warm_sizes(&[APP]).unwrap();
+        let node = tree.open();
+        node.warm_sizes(&[APP]).unwrap();
+        let row = tree.newest_node(phase, 1);
+        let held = tree.db.get(&row).unwrap().unwrap().to_vec();
+        let value = tree.value_row(phase, 0x82);
+        let kept = tree.db.get(&value).unwrap().unwrap().to_vec();
+        tree.lose_value(phase, 0x82);
+        tree.lose_upper(phase);
+        if damage {
+            tree.db.put(&row, b"bad").unwrap();
+        }
+        let was = if damage { 0 } else { 96 };
+        let size = |node: &HypergraphCrdt| node.unified_live_size_at_bits(&APP, &[]).ok();
+        for _ in 0..2 {
+            assert_eq!(size(&node), Some(Some(was)));
+            assert_eq!(size(&branch(&node)), Some(Some(was)));
+        }
+        assert_eq!(node.lost_node_rebuilds(), 1);
+
+        tree.db.put(&value, kept).unwrap();
+        tree.db.put(&row, held).unwrap();
+        let read = if in_branch {
+            size(&branch(&node))
+        } else {
+            size(&node)
+        };
+        assert_eq!(
+            read,
+            Some(Some(192)),
+            "GAP-STICKS: unreadable {damage}, in a branch {in_branch}"
+        );
+        assert_eq!(node.lost_node_rebuilds(), 1, "nothing left to prove");
+    }
+}
+
+/// The records are searched for a lost root's once: the node goes on by what
+/// it found when they are gone.
+#[test]
+fn many_reads_over_a_lost_root_search_the_records_once() {
+    let tree = Sized::new();
+    let phase = Phase::VertexAdds;
+    let head = tree.forest().read_head_version(&APP, phase).unwrap();
+    let root = tree
+        .store
+        .root_at_version("vertex", "adds", &APP, head.unwrap())
+        .unwrap()
+        .expect("the root's record");
+    tree.forest().clear_size_index(&APP, phase).unwrap();
+    tree.db.delete(tree.newest_node(phase, 0)).unwrap();
+    let node = tree.open();
+    let size = |node: &HypergraphCrdt| node.unified_live_size_at_bits(&APP, &[]).unwrap();
+    assert_eq!(size(&node), Some(192));
+    let record = crate::encoding::hypergraph_root_version_key("vertex", "adds", &APP, &root);
+    tree.db.delete(&record).unwrap();
+    for _ in 0..5 {
+        assert_eq!(
+            size(&node),
+            Some(192),
+            "ROOT-SCANS: the records were read again"
+        );
+    }
+    assert_eq!(size(&tree.open()), Some(0), "a node started now finds none");
 }
 
 /// Leaf values that cannot be read give no size at all, over a lost node and
