@@ -39,7 +39,9 @@ pub fn read_reward_balance_for(
     }
 }
 
-use quil_types::consensus::{ProverAllocation, ProverInfo, ProverRegistry, RewardIssuance};
+use quil_types::consensus::{
+    ProverAllocation, ProverInfo, ProverRegistry, RewardIssuance, ShardRewardDivisor,
+};
 use quil_types::crypto::FrameProver;
 use quil_types::error::{QuilError, Result};
 
@@ -105,6 +107,8 @@ pub struct HeaderIssuance {
     /// header credit epoch one below the tip that GLOBAL never executed does,
     /// once (`handoff::credit_header`).
     pub credit: bool,
+    /// What the shard's reward is divided by ([`header_reward_divisor`]).
+    pub divisor: ShardRewardDivisor,
 }
 
 impl HeaderIssuance {
@@ -114,8 +118,20 @@ impl HeaderIssuance {
         Self {
             difficulty: u64::from(frame_header.difficulty),
             credit: true,
+            divisor: header_reward_divisor(frame_header),
         }
     }
+}
+
+/// The divisor of a header's reward: byte chunks from
+/// [`quil_types::consensus::MAINNET_SHARE_DIVISOR_EPOCH`], compared with the
+/// epoch of the GLOBAL frame the header anchors to (epoch 0 without an
+/// anchor), so every node replays a header alike whichever GLOBAL frame
+/// executes it.
+pub fn header_reward_divisor(frame_header: &FrameHeader) -> ShardRewardDivisor {
+    ShardRewardDivisor::at_epoch(quil_types::consensus::epoch_for_frame(
+        frame_header.global_frame_number,
+    ))
 }
 
 /// The difficulty GLOBAL prices a header's issuance at under the anchored
@@ -1204,6 +1220,7 @@ fn materialize_shard_update_timed(
             world_state_size,
             REWARD_UNITS,
             &[alloc_map],
+            issuance.divisor,
         )?;
         if outputs.len() != 1 {
             return Err(QuilError::InvalidArgument(
@@ -3077,6 +3094,7 @@ mod tests {
             _world_state_bytes: u64,
             _units: u64,
             provers: &[HashMap<String, ProverAllocation>],
+            _divisor: ShardRewardDivisor,
         ) -> Result<Vec<BigInt>> {
             // Return `self.0` for each input allocation.
             Ok(provers.iter().map(|_| self.0.clone()).collect())
@@ -3754,10 +3772,87 @@ mod tests {
             _world_state_bytes: u64,
             _units: u64,
             provers: &[HashMap<String, ProverAllocation>],
+            _divisor: ShardRewardDivisor,
         ) -> Result<Vec<BigInt>> {
             self.0.lock().unwrap().push(difficulty);
             Ok(provers.iter().map(|_| BigInt::from(8_000)).collect())
         }
+    }
+
+    /// Records the divisor each issuance calculation was given.
+    struct DivisorProbe(std::sync::Mutex<Vec<ShardRewardDivisor>>);
+    impl RewardIssuance for DivisorProbe {
+        fn calculate(
+            &self,
+            _difficulty: u64,
+            _world_state_bytes: u64,
+            _units: u64,
+            provers: &[HashMap<String, ProverAllocation>],
+            divisor: ShardRewardDivisor,
+        ) -> Result<Vec<BigInt>> {
+            self.0.lock().unwrap().push(divisor);
+            Ok(provers.iter().map(|_| BigInt::from(8_000)).collect())
+        }
+    }
+
+    /// From the share divisor epoch a header anchored to a GLOBAL frame of
+    /// that epoch is divided by byte chunks, one anchored before it (or not
+    /// at all) by data objects, whichever GLOBAL frame executes it; the
+    /// materializer hands issuance the header's divisor.
+    #[test]
+    fn a_header_takes_the_divisor_of_its_anchor_epoch() {
+        use ShardRewardDivisor::{ByteChunks, DataObjects};
+        let epoch = 5;
+        let first = epoch * quil_types::consensus::epoch_length_frames();
+        quil_types::consensus::set_share_divisor_epoch_for_thread(Some(epoch));
+        let mut header = fake_header(vec![0xADu8; 32], 10);
+        for (anchor, expected) in [
+            (0, DataObjects),
+            (first - 1, DataObjects),
+            (first, ByteChunks),
+            (first + 1, ByteChunks),
+        ] {
+            header.global_frame_number = anchor;
+            assert_eq!(header_reward_divisor(&header), expected, "anchor {anchor}");
+            assert_eq!(HeaderIssuance::claimed(&header).divisor, expected);
+        }
+
+        let state = make_state();
+        let filter = header.address.clone();
+        let provers: Vec<ProverInfo> = (1u8..=3)
+            .map(|s| fake_prover(s, s as u64, 0, &filter))
+            .collect();
+        for p in &provers {
+            seed_alloc_blob(&state, p, &filter);
+        }
+        let probe = Arc::new(DivisorProbe(std::sync::Mutex::new(Vec::new())));
+        let reward_issuance: Arc<dyn RewardIssuance> = probe.clone();
+        let md = ShardMetadata {
+            state_size: 1024,
+            shard_count: 1,
+        };
+        for (frame, anchor) in [(first + 2, first - 1), (first + 3, first)] {
+            header.global_frame_number = anchor;
+            materialize_prover_shard_update_with_fees(
+                &header,
+                frame,
+                &state,
+                &noop_registry(),
+                &noop_frame_prover(),
+                &reward_issuance,
+                4096,
+                provers.clone(),
+                &[0, 1, 2],
+                md,
+                0,
+                None,
+                None,
+                HeaderIssuance::claimed(&header),
+            )
+            .unwrap();
+        }
+        quil_types::consensus::set_share_divisor_epoch_for_thread(None);
+        assert_eq!(*probe.0.lock().unwrap(), vec![DataObjects, ByteChunks]);
     }
 
     /// Under the anchored issuance rules a leader's difficulty below the
@@ -3874,6 +3969,7 @@ mod tests {
             HeaderIssuance {
                 difficulty: 160_000,
                 credit: true,
+                divisor: ShardRewardDivisor::DataObjects,
             },
         );
         assert_eq!(*probe.0.lock().unwrap(), vec![160_000]);
@@ -3887,6 +3983,7 @@ mod tests {
             HeaderIssuance {
                 difficulty: 160_000,
                 credit: false,
+                divisor: ShardRewardDivisor::DataObjects,
             },
         );
         assert_eq!(probe.0.lock().unwrap().len(), 1, "not priced");
@@ -4658,6 +4755,7 @@ mod tests {
                 _: u64,
                 _: u64,
                 provers: &[HashMap<String, ProverAllocation>],
+                _: ShardRewardDivisor,
             ) -> Result<Vec<BigInt>> {
                 let ring = provers
                     .first()
@@ -5261,6 +5359,7 @@ mod tests {
                 _: u64,
                 _: u64,
                 provers: &[HashMap<String, ProverAllocation>],
+                _: ShardRewardDivisor,
             ) -> Result<Vec<BigInt>> {
                 let ring = provers
                     .first()

@@ -930,6 +930,109 @@ pub fn set_anchored_issuance_epoch_for_thread(epoch: Option<u64>) {
     ANCHORED_ISSUANCE_OVERRIDE.with(|cell| cell.set(epoch));
 }
 
+/// The epoch from which issuance divides a shard's reward by the number of
+/// byte chunks it holds (`max(1, sqrt(K x S / W))`, [`ShardRewardDivisor`])
+/// instead of the square root of its data-object count, which falls as
+/// shards fill. Compared with the epoch of the GLOBAL frame a shard header
+/// anchors to. Consensus-affecting: every node that executes GLOBAL frames
+/// must run a build carrying the epoch before it; each change of the chunk
+/// count is a new epoch. None on mainnet until archives and workers adopt
+/// it; `QUIL_SHARE_DIVISOR_EPOCH` elsewhere, never by default.
+pub const MAINNET_SHARE_DIVISOR_EPOCH: Option<u64> = None;
+
+/// A header without an anchor takes the divisor of epoch 0, so its leader
+/// could choose the old rule by leaving the anchor out. GLOBAL refuses such
+/// headers from [`MAINNET_REQUIRED_ANCHOR_EPOCH`], so the share divisor
+/// epoch (`share`) is safe only at or after it (`anchor`).
+const fn share_divisor_epoch_needs_no_anchorless_header(
+    share: Option<u64>,
+    anchor: Option<u64>,
+) -> bool {
+    match (share, anchor) {
+        (None, _) => true,
+        (Some(share), Some(anchor)) => share >= anchor,
+        (Some(_), None) => false,
+    }
+}
+
+const _: () = assert!(
+    share_divisor_epoch_needs_no_anchorless_header(
+        MAINNET_SHARE_DIVISOR_EPOCH,
+        MAINNET_REQUIRED_ANCHOR_EPOCH,
+    ),
+    "MAINNET_SHARE_DIVISOR_EPOCH precedes MAINNET_REQUIRED_ANCHOR_EPOCH: \
+     a header without an anchor could choose its reward divisor",
+);
+
+static SHARE_DIVISOR_EPOCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+thread_local! {
+    static SHARE_DIVISOR_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn share_divisor_epoch_for(network: u8, setting: Option<&str>) -> u64 {
+    if network == 0 {
+        return MAINNET_SHARE_DIVISOR_EPOCH.unwrap_or(u64::MAX);
+    }
+    setting
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(u64::MAX)
+}
+
+/// Fix this process's share divisor epoch from its network, and return it.
+/// Called at startup before any frame is processed; the first call decides.
+pub fn init_share_divisor_epoch(network: u8) -> u64 {
+    *SHARE_DIVISOR_EPOCH.get_or_init(|| {
+        share_divisor_epoch_for(
+            network,
+            std::env::var("QUIL_SHARE_DIVISOR_EPOCH").ok().as_deref(),
+        )
+    })
+}
+
+/// The epoch fixed by [`init_share_divisor_epoch`]; the mainnet epoch in a
+/// process that never called it, so the setting cannot reach mainnet.
+/// `u64::MAX` when the network has none.
+pub fn share_divisor_epoch() -> u64 {
+    if let Some(epoch) = SHARE_DIVISOR_OVERRIDE.with(|cell| cell.get()) {
+        return epoch;
+    }
+    *SHARE_DIVISOR_EPOCH.get_or_init(|| share_divisor_epoch_for(0, None))
+}
+
+/// Set the share divisor epoch for the calling thread only (tests).
+/// `Some(u64::MAX)` disables it; `None` restores the process setting.
+pub fn set_share_divisor_epoch_for_thread(epoch: Option<u64>) {
+    SHARE_DIVISOR_OVERRIDE.with(|cell| cell.set(epoch));
+}
+
+/// What issuance divides a shard's reward by, besides its ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShardRewardDivisor {
+    /// The square root of the shard's data-object count: the rule before
+    /// [`MAINNET_SHARE_DIVISOR_EPOCH`], kept bit-for-bit for replay.
+    DataObjects,
+    /// The square root of the shard's byte chunks, at least one.
+    ByteChunks,
+}
+
+impl ShardRewardDivisor {
+    /// The divisor of a shard header anchored to a GLOBAL frame of `epoch`.
+    pub fn at_epoch(epoch: u64) -> Self {
+        if epoch >= share_divisor_epoch() {
+            Self::ByteChunks
+        } else {
+            Self::DataObjects
+        }
+    }
+
+    /// The divisor at the latest GLOBAL frame this process noted
+    /// ([`note_frame_time_head`]), for reward estimates with no frame at hand.
+    pub fn at_head() -> Self {
+        Self::at_epoch(epoch_for_frame(frame_time_head()))
+    }
+}
+
 /// The epoch from which GLOBAL also credits a header of an authorized session
 /// that it executes after the frame's successor, once: the anchored issuance
 /// rules credit nothing at or below the session's executed tip, so a frame
@@ -3864,6 +3967,7 @@ pub trait RewardIssuance: Send + Sync {
         world_state_bytes: u64,
         units: u64,
         provers: &[HashMap<String, ProverAllocation>],
+        divisor: ShardRewardDivisor,
     ) -> Result<Vec<BigInt>>;
 }
 
@@ -4852,6 +4956,53 @@ mod seniority_succession_epoch_tests {
         assert_eq!(
             super::anchored_issuance_epoch(),
             super::MAINNET_ANCHORED_ISSUANCE_EPOCH.unwrap_or(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn only_a_test_network_reads_the_share_divisor_setting() {
+        for setting in [None, Some("4"), Some("0"), Some("bad")] {
+            assert_eq!(
+                super::share_divisor_epoch_for(0, setting),
+                super::MAINNET_SHARE_DIVISOR_EPOCH.unwrap_or(u64::MAX)
+            );
+        }
+        assert_eq!(super::share_divisor_epoch_for(1, Some("4")), 4);
+        assert_eq!(super::share_divisor_epoch_for(1, Some("x")), u64::MAX);
+        assert_eq!(super::share_divisor_epoch_for(1, None), u64::MAX);
+        assert_eq!(super::MAINNET_SHARE_DIVISOR_EPOCH, None);
+    }
+
+    #[test]
+    fn share_divisor_epoch_never_precedes_the_required_anchor_epoch() {
+        use super::share_divisor_epoch_needs_no_anchorless_header as ordered;
+        assert!(ordered(
+            super::MAINNET_SHARE_DIVISOR_EPOCH,
+            super::MAINNET_REQUIRED_ANCHOR_EPOCH
+        ));
+        assert_eq!(super::MAINNET_REQUIRED_ANCHOR_EPOCH, Some(1311));
+        assert!(!ordered(Some(1000), Some(1311)), "epoch 1000 accepted");
+        assert!(!ordered(Some(1310), Some(1311)));
+        assert!(ordered(Some(1311), Some(1311)));
+        assert!(!ordered(Some(1311), None));
+        assert!(ordered(None, None));
+    }
+
+    #[test]
+    fn share_divisor_counts_byte_chunks_from_its_epoch() {
+        use super::ShardRewardDivisor::{ByteChunks, DataObjects};
+        super::set_share_divisor_epoch_for_thread(Some(u64::MAX));
+        assert_eq!(
+            super::ShardRewardDivisor::at_epoch(u64::MAX - 1),
+            DataObjects
+        );
+        super::set_share_divisor_epoch_for_thread(Some(10));
+        assert_eq!(super::ShardRewardDivisor::at_epoch(9), DataObjects);
+        assert_eq!(super::ShardRewardDivisor::at_epoch(10), ByteChunks);
+        super::set_share_divisor_epoch_for_thread(None);
+        assert_eq!(
+            super::ShardRewardDivisor::at_epoch(u64::MAX - 1),
+            DataObjects
         );
     }
 
