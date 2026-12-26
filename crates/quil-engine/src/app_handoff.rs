@@ -1000,10 +1000,11 @@ pub async fn recover_sealed_history(
     Ok(installed)
 }
 
-/// Frames past a checkpoint that [`own_session_chain`] and
-/// [`earlier_sessions_head`] walk at most: a longer local chain is not taken
-/// as the session's own, nor as an earlier session's. Sessions seen on
-/// mainnet ran a few hundred frames past their fence.
+/// Frames past a checkpoint that [`own_session_chain`],
+/// [`applied_old_lineage`] and [`earlier_sessions_head`] walk at most: a
+/// longer local chain is not taken as the session's own, nor as an earlier
+/// session's. Sessions seen on mainnet ran a few hundred frames past their
+/// fence.
 const MAX_OWN_CHAIN_FRAMES: u64 = 4096;
 
 /// The prefix of [`fence_rewind`]'s refusal of the frames at a fence.
@@ -2499,26 +2500,73 @@ pub fn drop_old_lineage_past_base(
 }
 
 /// Whether the state of a member at `cursor`, past `base`, is the old
-/// shard's. The frame after the base says so by another parent than
-/// `session`'s genesis, unless a certificate of the session's lies between
-/// it and the cursor: an archive checkpoint installed on the session's chain
-/// keeps the frames below it. Without that frame, [`earlier_sessions_head`].
+/// shard's. A frame after the base that names `session`'s genesis says no.
+/// Else the certificate nearest the cursor's frame tells, below it and then
+/// above, but only over held frames that each link to the next
+/// ([`crate::frame_validator::app_frame_links_to_child`]); linked down to the
+/// frame after the base, the state is the old shard's. An archive checkpoint
+/// is installed at a frame that may carry no certificate, over old frames it
+/// does not link to: judged by one of those, the session's own state was
+/// dropped at the next start. When nothing linked tells, the state stays,
+/// with a bounded warning, since nothing replaces it if it is the old
+/// shard's; but a failed read of the frame after the base is returned, as is
+/// one met on the way.
 fn applied_old_lineage(
     clock: &dyn ClockStore,
     session: &Session,
     base: &Checkpoint,
     cursor: u64,
 ) -> Result<bool> {
-    let unread = match held_header(clock, &session.filter, base.frame + 1) {
-        Ok(Some(first)) if first.parent_selector == session.genesis => return Ok(false),
-        Ok(Some(_)) => {
-            return Ok(applied_generation(clock, session, base, cursor)?
-                .is_none_or(|generation| generation < session.generation))
+    use crate::frame_validator::app_frame_links_to_child;
+    let held = |number: u64| held_header(clock, &session.filter, number);
+    let first = held(base.frame + 1);
+    if matches!(&first, Ok(Some(first)) if first.parent_selector == session.genesis) {
+        return Ok(false);
+    }
+    let limit = MAX_OWN_CHAIN_FRAMES as usize;
+    let mut child = None;
+    for number in (base.frame + 1..=cursor).rev().take(limit) {
+        let Some(header) = held(number)?.filter(|header| {
+            child
+                .as_ref()
+                .is_none_or(|child| app_frame_links_to_child(header, child))
+        }) else {
+            break;
+        };
+        if let Some(generation) = certified_generation(&header) {
+            return Ok(generation < session.generation);
         }
-        Ok(None) => None,
-        Err(error) => Some(error),
-    };
-    earlier_sessions_head(clock, session, base, cursor, unread)
+        if number == base.frame + 1 {
+            return Ok(true);
+        }
+        child = Some(header);
+    }
+    let mut parent = held(cursor)?;
+    for number in (cursor + 1..).take(limit) {
+        let Some(below) = parent else {
+            break;
+        };
+        parent = held(number)?.filter(|header| app_frame_links_to_child(&below, header));
+        if let Some(generation) = parent.as_ref().and_then(certified_generation) {
+            return Ok(generation < session.generation);
+        }
+    }
+    first?;
+    if let Some(attempts) =
+        crate::bounded_warn::due("re-created-shard-state-undecided", &session.filter, &[])
+    {
+        tracing::warn!(
+            filter = hex::encode(&session.filter), generation = session.generation,
+            base_frame = base.frame, local_head = cursor, attempts, walk_limit = MAX_OWN_CHAIN_FRAMES,
+            scope = "this node",
+            action = "compare local_head with the shard's frame on another node: none while it advances; \
+                      if it stays, this worker may hold the old shard's state, which nothing replaces: \
+                      report this line",
+            "cannot tell whether this worker's state is of this session or of the shard before it was \
+             re-created: no certified frame it holds links to its head; the state is kept",
+        );
+    }
+    Ok(false)
 }
 
 /// Whether `frame` is `filter`'s frame `number` of identity `digest`.
@@ -2709,25 +2757,6 @@ fn held_header(
     }
 }
 
-/// The generation of the highest certified frame above `checkpoint`, at or
-/// below `cursor`, among the first [`MAX_OWN_CHAIN_FRAMES`] from the cursor
-/// down.
-fn applied_generation(
-    clock: &dyn ClockStore,
-    session: &Session,
-    checkpoint: &Checkpoint,
-    cursor: u64,
-) -> Result<Option<u64>> {
-    let applied = (checkpoint.frame + 1..=cursor).rev();
-    for number in applied.take(MAX_OWN_CHAIN_FRAMES as usize) {
-        let header = held_header(clock, &session.filter, number)?;
-        if let Some(generation) = header.as_ref().and_then(certified_generation) {
-            return Ok(Some(generation));
-        }
-    }
-    Ok(None)
-}
-
 /// Whether the state of a member at `cursor`, past `checkpoint` and without
 /// a readable frame right after it, is an earlier session's. That frame names
 /// the genesis of the session it belongs to; without it, the certificate
@@ -2754,8 +2783,11 @@ fn earlier_sessions_head(
             .as_ref()
             .and_then(certified_generation))
     };
-    if let Some(generation) = applied_generation(clock, session, checkpoint, cursor)? {
-        return Ok(generation < session.generation);
+    let applied = (checkpoint.frame + 1..=cursor).rev();
+    for number in applied.take(MAX_OWN_CHAIN_FRAMES as usize) {
+        if let Some(generation) = certified(number)? {
+            return Ok(generation < session.generation);
+        }
     }
     // A prune keeps a shard's latest frame, which may lie past the cursor.
     let latest = clock

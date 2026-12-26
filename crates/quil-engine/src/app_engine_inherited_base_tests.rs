@@ -236,6 +236,12 @@ impl Recreated {
         self.certified(2, BASE + 1, &session.genesis)
     }
 
+    /// Frame `number` over `parent` at view `rank`, held without a
+    /// certificate.
+    fn uncertified(&self, number: u64, rank: u64, parent: &AppShardFrame) -> AppShardFrame {
+        frame(&self.half, number, rank, &identity(parent))
+    }
+
     /// GLOBAL executed the half's first frame after its second split.
     fn execute_first_frame(&self) {
         let session = handoff::head(&self.state, &self.half).unwrap().unwrap();
@@ -1034,6 +1040,90 @@ async fn a_member_past_the_base_on_its_own_session_stays() {
             (engine.last_materialized_frame, stores.head(&shard)),
             (BASE + 2, Some(BASE + 2)),
             "own_state_dropped: {refused:?}"
+        );
+    }
+}
+
+/// An archive's checkpoint is installed at the frame below the one it names,
+/// which may carry no certificate, and that next frame may wait. Old frames
+/// the member holds that do not link to it, below or above, say nothing of
+/// its state: the state stays with its records, and one line names the shard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkpoint_without_a_certificate_over_an_old_frame_stays() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logging = logs.install();
+    let shard = recreated();
+    let half = hex::encode(&shard.half);
+    let second = shard.certified(2, BASE + 2, &identity(&shard.first_frame()));
+    let checkpoint = shard.uncertified(BASE + 3, 3, &second);
+    let below = shard.certified(1, BASE + 2, &identity(&shard.discarded()));
+    let above = shard.certified(1, BASE + 4, &[0x43; 32]);
+    for executed in [false, true] {
+        if executed {
+            // A frame this member does not hold.
+            shard.execute_first_frame();
+        }
+        for frames in [
+            [shard.discarded(), checkpoint.clone()],
+            [below.clone(), checkpoint.clone()],
+            [checkpoint.clone(), above.clone()],
+        ] {
+            let stores = stores();
+            install_sealed(&shard, &stores);
+            stores.hold(&shard, &frames);
+            let clock = stores.clock.as_ref();
+            record_fee_total(&Default::default(), clock, &shard.half, BASE + 3, 77);
+            stores.apply(&shard, BASE + 3);
+            let head = stores.head(&shard);
+            let refused = refusal(&shard, &stores).await;
+            let (engine, _handle, _events) = engine(&shard, &stores);
+            let record = clock.get_shard_frame_fee_total(&shard.half, BASE + 3);
+            assert_eq!(
+                (
+                    engine.last_materialized_frame,
+                    stores.head(&shard),
+                    record.unwrap()
+                ),
+                (BASE + 3, head, Some(77)),
+                "undecided_state_dropped: executed {executed}, {refused:?}"
+            );
+            assert!(stores.holds(&shard, &checkpoint), "undecided_state_dropped");
+        }
+    }
+    let said = logs.lines_with("cannot tell whether this worker's state");
+    assert!(
+        matches!(&said[..], [line] if line.contains("WARN") && line.contains(&half)),
+        "undecided_unsaid: {said:?}"
+    );
+}
+
+/// A member whose old state ends at a frame without a certificate is taken
+/// back to the base when held frames link it to the old session: to its
+/// certified frame below or above, or to the frame after the base, which
+/// names another parent than the session's genesis.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_state_that_held_frames_link_to_the_old_session_is_left() {
+    let shard = recreated();
+    let first = shard.discarded();
+    let bare = shard.uncertified(BASE + 1, BASE + 1, &shard.old_frame);
+    let second = shard.uncertified(BASE + 2, BASE + 2, &first);
+    let third = shard.certified(1, BASE + 3, &identity(&second));
+    let old = shard.old_frame.clone();
+    for (link, frames, cursor) in [
+        ("below", vec![old.clone(), first, second.clone()], BASE + 2),
+        ("above", vec![old.clone(), second, third], BASE + 2),
+        ("first", vec![old, bare], BASE + 1),
+    ] {
+        let stores = stores();
+        install_other(&shard, &stores);
+        stores.hold(&shard, &frames);
+        stores.apply(&shard, cursor);
+        let refused = refusal(&shard, &stores).await;
+        let (engine, _handle, _events) = engine(&shard, &stores);
+        assert_eq!(
+            (engine.last_materialized_frame, stores.head(&shard)),
+            (BASE, Some(BASE)),
+            "linked_old_state_kept: {link}, {refused:?}"
         );
     }
 }
