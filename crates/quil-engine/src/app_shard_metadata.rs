@@ -442,7 +442,7 @@ pub fn retire_unchallengeable_replicas(
         return false;
     }
     crate::storage_snapshot::note_replica_eviction(current_epoch);
-    match replica_store.evict_below_epoch_once(keep_from, &hex::encode(filter)) {
+    match crate::storage_snapshot::evict_replicas(replica_store, keep_from, &hex::encode(filter)) {
         Ok(false) => {
             retired_below.fetch_max(keep_from, Ordering::AcqRel);
             false
@@ -460,6 +460,8 @@ pub fn retire_unchallengeable_replicas(
             );
             true
         }
+        // In the background, which logs its end; asked again until then.
+        Err(quil_types::error::QuilError::ExecutionUnavailable(_)) => false,
         Err(error) => {
             tracing::warn!(
                 frame = frame_number,
@@ -2261,6 +2263,34 @@ mod tests {
             b"f",
             4
         ));
+    }
+
+    /// Beside a replica stored whole, an eviction looks the chunks up that
+    /// later epochs read only within a full leaf's memory, and evicts.
+    #[test]
+    fn replica_retirement_looks_nothing_up_beside_a_whole_replica_without_memory() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (db, replicas) = crate::storage_snapshot::tests::BesideWhole::open();
+        for epoch in 3..=6 {
+            replicas.put(epoch, b"leaf", &[epoch as u8]).unwrap();
+        }
+        let retired_below = AtomicU64::new(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while retired_below.load(Ordering::Acquire) < 5 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "RETIRE-ENDS: the boundary is not applied"
+            );
+            retire_unchallengeable_replicas(&replicas, &retired_below, 6, b"f", 1);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let unreserved = db.unreserved();
+        assert!(
+            unreserved.is_empty(),
+            "RETIRE-UNRESERVED: an eviction looked up {unreserved:?}"
+        );
+        assert_eq!(replicas.get(4, b"leaf").unwrap(), None);
+        assert_eq!(replicas.get(5, b"leaf").unwrap(), Some(vec![5]));
     }
 
     #[test]

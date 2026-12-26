@@ -1212,6 +1212,7 @@ fn encode_member_until(
         // longer hashes up to its registration. Aliased or encoded, its
         // source is recorded last, once all stored beside it is whole.
         let source = leaf_source(member, &leaf_id, captured.epoch, &plan, &params);
+        let lookups = encode_lookup_memory(replicas, captured.epoch, stop)?;
         let damaged = match replicas.stored_from(captured.epoch, &leaf_id, &source, stop) {
             Ok(StoredFrom::Whole(n)) => {
                 replicas.note_snapshot(captured.epoch, &leaf_id, &fingerprint)?;
@@ -1240,6 +1241,8 @@ fn encode_member_until(
                 return Ok((leaf.n, true, 0, None, false));
             }
         }
+        // Not held while the encode waits for its own.
+        drop(lookups);
         let size = captured.leaf_size(prefix)?;
         // A leaf's data is at least its values (`Captured::leaf_size`), so a
         // leaf with no labels kept at that many nodes or more is labelled now
@@ -1298,8 +1301,10 @@ fn encode_member_until(
         // the largest allowed count, so finding them never enlarges a held
         // reservation after the payload has already been allocated.
         let planned_nodes = quil_crypto::storage_proof::max_padded_nodes(layout_nodes);
+        // Storing the replica looks up the records beside it.
+        let beside = replicas.records_beside_whole()?;
         let memory = crate::storage_jobs::reserve_until_near(
-            encoding_bytes(planned_nodes),
+            encoding_bytes(planned_nodes).max(storing_bytes(planned_nodes, beside)),
             &|| stop() || late(),
             &|| near_grace(captured.epoch),
             near_grace_from(captured.epoch),
@@ -1363,10 +1368,11 @@ fn encode_member_until(
             _ => (exact, 0),
         };
         let nodes = ahead.as_ref().map_or(count, |(labels, _)| labels.n);
-        memory.resize(ahead.as_ref().map_or_else(
+        let encoding = ahead.as_ref().map_or_else(
             || encoding_bytes(nodes),
             |(labels, _)| quil_crypto::storage_proof::encoding_owned_with_labels_bytes(labels.n),
-        ));
+        );
+        memory.resize(encoding.max(storing_bytes(nodes, beside)));
         // A leaf to label now that cannot end by the renewal's grace frame
         // would hold its memory for nothing: its seat renews without it.
         if ahead.is_none()
@@ -1858,14 +1864,18 @@ pub fn captured_for(
     {
         return Ok(captured);
     }
-    let plan = replicas
-        .get_snapshot_sources(epoch, filter)?
-        .ok_or_else(|| {
-            unavailable(format!(
-                "no recorded snapshot sources of {} for epoch {epoch}",
-                hex::encode(filter)
-            ))
-        })?;
+    let lookup = beside_whole_memory(replicas, &|_| {
+        reserve_lookup(epoch, full_leaf_nodes())
+            .ok_or_else(|| unavailable("the snapshot sources' lookup got no memory".into()))
+    })?;
+    let plan = replicas.get_snapshot_sources(epoch, filter)?;
+    drop(lookup);
+    let plan = plan.ok_or_else(|| {
+        unavailable(format!(
+            "no recorded snapshot sources of {} for epoch {epoch}",
+            hex::encode(filter)
+        ))
+    })?;
     let sources = quil_execution::global_intrinsic::storage_snapshot::decode_plan(&plan)
         .and_then(|plan| plan.into_iter().find(|(shard, _)| shard == filter))
         .map(|(_, sources)| sources)
@@ -2704,6 +2714,63 @@ fn beside_whole_memory(
         .transpose()
 }
 
+/// [`beside_whole_memory`] for what an encode for `epoch` looks up before it
+/// has its own memory: the leaf as stored before, and the epoch it may
+/// reuse. Waited for as that is, until `stop` says so.
+fn encode_lookup_memory(
+    replicas: &ReplicaStore,
+    epoch: u64,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<crate::storage_jobs::Reservation>> {
+    beside_whole_memory(replicas, &|bytes| {
+        crate::storage_jobs::reserve_until_near(
+            bytes,
+            stop,
+            &|| near_grace(epoch),
+            near_grace_from(epoch),
+        )
+        .filter(|_| !stop())
+        .ok_or_else(|| unavailable("the storage snapshot's encode was stopped".into()))
+    })
+}
+
+/// Bytes storing an encoded replica of `n` nodes holds where a lookup of the
+/// records beside it may read a whole one (`beside`): the replica, the last
+/// layer it was encoded from, and that whole replica. None elsewhere, where
+/// it holds less than the encode did.
+fn storing_bytes(n: u64, beside: bool) -> u64 {
+    if !beside {
+        return 0;
+    }
+    n.saturating_mul(2 * quil_crypto::storage_proof::NODE_BYTES as u64)
+        .saturating_add(conversion_bytes(full_leaf_nodes()))
+}
+
+/// The snapshot sources recorded for `epoch`, by shard, for a frame, which
+/// waits for no memory: [`QuilError::ExecutionUnavailable`] while they are
+/// looked up in the background beside a whole replica
+/// ([`ReplicaStore::try_get_snapshot_sources`]).
+pub(crate) fn frame_snapshot_sources(
+    replicas: &ReplicaStore,
+    epoch: u64,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    replicas.try_get_snapshot_sources(epoch, move || reserve_lookup(epoch, full_leaf_nodes()))
+}
+
+/// Evict `replicas` below `keep_from`, once
+/// ([`ReplicaStore::try_evict_below_epoch_once`]): whether this call did.
+/// Where that may read a whole replica it runs in the background, waiting
+/// for a full leaf's memory until the node stops, and this call did not.
+pub(crate) fn evict_replicas(replicas: &ReplicaStore, keep_from: u64, store: &str) -> Result<bool> {
+    let memory = || {
+        crate::storage_jobs::reserve_until(
+            conversion_bytes(full_leaf_nodes()),
+            &crate::storage_jobs::stopping,
+        )
+    };
+    replicas.try_evict_below_epoch_once(keep_from, store, memory)
+}
+
 /// Shard `filter`'s partition for `epoch`, for a renewal or the labelling
 /// before it, never waited for: where looking it up may read a whole
 /// replica, that is done once, in the background within a full leaf's memory
@@ -2856,6 +2923,7 @@ pub fn prepare_member_seat(
         })?;
     }
     if let Some((slot, _)) = settle.filter(|(slot, _)| slot.sealed_at.is_some()) {
+        let _lookups = beside_whole_memory(replicas, &|bytes| settlement_memory(bytes, epoch))?;
         persistent::observe_sealed(replicas, member, filter, slot)?;
     }
     if let Some((slot, output, captured)) =
@@ -2891,6 +2959,11 @@ pub fn prepare_member_seat(
         seal.map(|(slot, _, _)| (epoch + 2, slot.leaves.as_slice())),
         settle.map(|(slot, _)| (epoch, slot.leaves.as_slice())),
     )?;
+    // A leaf not stored is looked up with this memory.
+    let bytes = match &lookups {
+        Some(_) => bytes.max(conversion_bytes(full_leaf_nodes())),
+        None => bytes,
+    };
     drop(lookups);
     let _memory = memory(bytes)?;
     let mut claim = SeatClaim {
@@ -3258,6 +3331,168 @@ pub(crate) mod tests {
         let mut address = [tail; 32];
         address[0] = lead;
         address
+    }
+
+    /// A store that says its records lie beside a replica stored whole, as
+    /// one table file of it would show, and keeps every key looked up that
+    /// would read that replica while the storage jobs hold less than a full
+    /// leaf's memory: each iterator's first key, and each key not found.
+    pub(crate) struct BesideWhole {
+        inner: quil_store::RocksDb,
+        unreserved: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl BesideWhole {
+        pub(crate) fn open() -> (Arc<Self>, ReplicaStore) {
+            let db = Arc::new(Self {
+                inner: quil_store::RocksDb::open_in_memory().unwrap(),
+                unreserved: Default::default(),
+            });
+            (db.clone(), ReplicaStore::new(db))
+        }
+
+        fn looked_up(&self, key: &[u8]) {
+            let record = key.first() == Some(&quil_store::encoding::STORAGE_REPLICA);
+            let held = crate::storage_jobs::held_bytes();
+            if record && held < conversion_bytes(full_leaf_nodes()) {
+                let line = format!("{} with {held} bytes held", hex::encode(key));
+                self.unreserved.lock().unwrap().push(line);
+            }
+        }
+
+        /// The lookups made without a full leaf's memory.
+        pub(crate) fn unreserved(&self) -> Vec<String> {
+            self.unreserved.lock().unwrap().clone()
+        }
+    }
+
+    impl quil_types::store::KvDb for BesideWhole {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+            let found = quil_types::store::KvDb::get(&self.inner, key)?;
+            if found.is_none() {
+                self.looked_up(key);
+            }
+            Ok(found)
+        }
+        fn set(&self, key: &[u8], value: &[u8]) -> Result<()> {
+            quil_types::store::KvDb::set(&self.inner, key, value)
+        }
+        fn delete(&self, key: &[u8]) -> Result<()> {
+            quil_types::store::KvDb::delete(&self.inner, key)
+        }
+        fn new_batch(&self, indexed: bool) -> Result<Box<dyn quil_types::store::Transaction>> {
+            quil_types::store::KvDb::new_batch(&self.inner, indexed)
+        }
+        fn new_iter(
+            &self,
+            lower: &[u8],
+            upper: &[u8],
+        ) -> Result<Box<dyn quil_types::store::Iterator>> {
+            self.looked_up(lower);
+            quil_types::store::KvDb::new_iter(&self.inner, lower, upper)
+        }
+        fn holds_file_spanning(&self, _: &[u8], _: &[u8], _: u64) -> Result<bool> {
+            Ok(true)
+        }
+        fn may_hold_key(&self, key: &[u8]) -> Result<bool> {
+            quil_types::store::KvDb::may_hold_key(&self.inner, key)
+        }
+        fn compact(&self, start: &[u8], end: &[u8], parallelize: bool) -> Result<()> {
+            quil_types::store::KvDb::compact(&self.inner, start, end, parallelize)
+        }
+        fn compact_all(&self) -> Result<()> {
+            quil_types::store::KvDb::compact_all(&self.inner)
+        }
+        fn close(&self) -> Result<()> {
+            quil_types::store::KvDb::close(&self.inner)
+        }
+        fn delete_range(&self, start: &[u8], end: &[u8]) -> Result<()> {
+            quil_types::store::KvDb::delete_range(&self.inner, start, end)
+        }
+    }
+
+    /// `app`'s snapshot for `epoch`, of a little data.
+    pub(crate) fn small_snapshot(app: &[u8; 32], epoch: u64) -> Captured {
+        let crdt = test_crdt();
+        crdt.add_vertex(
+            &Location {
+                app_address: *app,
+                data_address: [1; 32],
+            },
+            &vec![7; 500],
+        )
+        .unwrap();
+        crdt.commit(1).unwrap();
+        capture_at(&crdt, app, epoch, &[current_source(&crdt, app, epoch)]).unwrap()
+    }
+
+    /// An encode beside a replica stored whole looks its leaf up as stored
+    /// before, the epoch it may reuse and the chunks it may share only
+    /// within a full leaf's memory: such a lookup may read that replica.
+    #[test]
+    fn an_encode_looks_nothing_up_beside_a_whole_replica_without_memory() {
+        let (app, epoch) = ([0x71u8; 32], 3);
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(epoch - 1));
+        let (db, replicas) = BesideWhole::open();
+        let captured = small_snapshot(&app, epoch);
+        encode_member(&captured, &[0x5E; 32], &replicas).unwrap();
+        let unreserved = db.unreserved();
+        assert!(
+            unreserved.is_empty(),
+            "ENCODE-UNRESERVED: an encode looked up {unreserved:?}"
+        );
+        let leaf = quil_execution::global_intrinsic::leaf_id_bytes(&app, &captured.prefixes[0]);
+        assert!(replicas.get_hash_leaf(epoch, &leaf).unwrap().is_some());
+    }
+
+    /// Nor does taking a snapshot again whose sources were not recorded.
+    #[test]
+    fn a_snapshot_taken_again_looks_nothing_up_beside_a_whole_replica_without_memory() {
+        let (db, replicas) = BesideWhole::open();
+        assert!(captured_for(&test_crdt(), &replicas, &[0x72; 32], 3).is_err());
+        let unreserved = db.unreserved();
+        assert!(
+            unreserved.is_empty(),
+            "SOURCES-UNRESERVED: taking a snapshot again looked up {unreserved:?}"
+        );
+    }
+
+    /// Nor does a settlement of a leaf that is not stored, whether it looks
+    /// it up to note its sector or to open it.
+    #[test]
+    fn a_settlement_looks_nothing_up_beside_a_whole_replica_without_memory() {
+        let epoch = 3;
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(epoch - 1));
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install(dir.path().join("labels"));
+        let (db, replicas) = BesideWhole::open();
+        let slot = quil_types::consensus::StorageSeatSlot {
+            epoch,
+            leaves: vec![vec![0]],
+            registered_at: 1,
+            sealed_at: Some(2),
+            frames: 1,
+            accumulator: [0; 32],
+            chained: vec![(40, 331)],
+            open: true,
+        };
+        let settled = prepare_member_seat(
+            &replicas,
+            &[0x5F; 32],
+            &[0x73; 32],
+            epoch,
+            None,
+            Some((&slot, &[[0x31; 32]])),
+        );
+        let Err(error) = settled else {
+            panic!("a leaf that is not stored was settled");
+        };
+        assert!(is_missing_replica(&error), "SETTLE-REACHED: {error}");
+        let unreserved = db.unreserved();
+        assert!(
+            unreserved.is_empty(),
+            "SETTLE-UNRESERVED: a settlement looked up {unreserved:?}"
+        );
     }
 
     /// The whole shard's data is read at the roots GLOBAL recorded, even

@@ -3140,13 +3140,14 @@ fn prune_confirmation_replicas(
     // frames until it publishes, and each eviction writes range deletions
     // and starts a compaction.
     for (store, replicas) in master.into_iter().chain(workers) {
-        match replicas.evict_below_epoch_once(keep_from, &store) {
+        match crate::storage_snapshot::evict_replicas(&replicas, keep_from, &store) {
             Ok(true) => tracing::info!(
                 store = %store,
                 keep_from_epoch = keep_from,
                 "evicted storage replicas no frame can challenge"
             ),
-            Ok(false) => {}
+            // The background one logs its end.
+            Ok(false) | Err(QuilError::ExecutionUnavailable(_)) => {}
             Err(error) => warn!(
                 store = %store,
                 keep_from_epoch = keep_from,
@@ -3216,6 +3217,32 @@ mod tests {
             assert_eq!(store.get(6, b"leaf").unwrap(), None);
             assert_eq!(store.get(7, b"leaf").unwrap(), Some(vec![7]));
         }
+    }
+
+    /// Beside a replica stored whole, a confirmation's eviction looks
+    /// nothing up without a full leaf's memory, and evicts.
+    #[test]
+    fn confirmation_looks_nothing_up_beside_a_whole_replica_without_memory() {
+        let (db, replicas) = crate::storage_snapshot::tests::BesideWhole::open();
+        for epoch in 5..=7 {
+            replicas.put(epoch, b"leaf", &[epoch as u8]).unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while replicas.evicted_floor() != Some(6) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PRUNE-ENDS: the boundary is not applied"
+            );
+            super::prune_confirmation_replicas(Some(&replicas), None, &[], 7);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let unreserved = db.unreserved();
+        assert!(
+            unreserved.is_empty(),
+            "PRUNE-UNRESERVED: a confirmation looked up {unreserved:?}"
+        );
+        assert_eq!(replicas.get(5, b"leaf").unwrap(), None);
+        assert_eq!(replicas.get(6, b"leaf").unwrap(), Some(vec![6]));
     }
 
     #[test]
