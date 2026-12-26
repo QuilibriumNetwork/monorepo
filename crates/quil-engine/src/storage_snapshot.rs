@@ -2040,14 +2040,21 @@ pub enum ReplicaGap {
     /// record of it, or (`runs`) a record reading an earlier epoch's chunks
     /// no longer stored.
     LeafMissing { runs: bool },
+    /// Not looked up: with a replica stored whole beside the records, that
+    /// may read it ([`ReplicaStore::records_beside_whole`]).
+    Unread,
 }
 
 impl ReplicaGap {
     /// Why `replicas` holds no replica of `leaf_id`, of shard `filter`, at
-    /// `epoch`, read from its partitions, records and evictions.
+    /// `epoch`, read from its partitions, records and evictions, never from
+    /// a whole replica.
     pub fn of(replicas: &ReplicaStore, filter: &[u8], epoch: u64, leaf_id: &[u8]) -> Result<Self> {
         if let Some(below) = replicas.evicted_floor().filter(|&below| below > epoch) {
             return Ok(Self::Evicted { below });
+        }
+        if replicas.records_beside_whole()? {
+            return Ok(Self::Unread);
         }
         if replicas.get_partition(epoch, filter)?.is_none() {
             return Ok(Self::NotEncoded);
@@ -2074,6 +2081,10 @@ impl std::fmt::Display for ReplicaGap {
             ),
             Self::LeafMissing { runs: true } => f.write_str(
                 "leaf missing: its record reads an earlier epoch's chunks the store no longer holds",
+            ),
+            Self::Unread => f.write_str(
+                "reason not looked up: a replica an earlier build stored whole lies beside the \
+                 store's records",
             ),
         }
     }
@@ -2106,6 +2117,14 @@ pub fn held_epochs_shown(replicas: &ReplicaStore) -> String {
         .filter(|(held, at, _)| held.is(replicas) && *at == generation)
     {
         return shown.clone();
+    }
+    match replicas.records_beside_whole() {
+        Ok(false) => {}
+        Ok(true) => {
+            return "unread (a replica an earlier build stored whole lies beside their records)"
+                .into()
+        }
+        Err(error) => return format!("unread ({error})"),
     }
     #[cfg(test)]
     HELD_LISTINGS_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2465,7 +2484,9 @@ impl HeldReplicas {
 /// seat at once: it reads only each opened node's subtree below the cap
 /// (`quil_store::replica_store::CHUNK_NODES` nodes, 32 KiB) and the leaf's
 /// cached cap, never a whole replica, and never waits on another seat's
-/// replica conversion.
+/// replica conversion, nor on memory: a leaf still to be looked up or
+/// converted is, in the background, once its memory is free
+/// ([`lookup_memory`]), and until then the frame commits no root.
 pub fn commitment(
     replicas: &ReplicaStore,
     member: &[u8],
@@ -2481,7 +2502,11 @@ pub fn commitment(
     for prefix in &slot.leaves {
         let leaf_id = quil_execution::global_intrinsic::leaf_id_bytes(filter, prefix);
         let leaf = replicas
-            .try_get_hash_leaf(slot.epoch, &leaf_id)?
+            .try_get_hash_leaf(
+                slot.epoch,
+                &leaf_id,
+                lookup_memory(replicas, filter, slot.epoch, prefix),
+            )?
             .ok_or_else(|| missing_replica(replicas, filter, slot.epoch, &leaf_id))?;
         let registered =
             quil_crypto::storage_proof::parse_registration_root(&leaf.registration_root)
@@ -2561,6 +2586,82 @@ fn settled_leaf_bytes(n: u64) -> u64 {
         .saturating_add(openings)
 }
 
+/// The nodes of a full leaf.
+fn full_leaf_nodes() -> u64 {
+    quil_crypto::storage_proof::data_node_count(crate::app_shard_metadata::LEAF_MAX_BYTES)
+}
+
+/// Bytes looking up or converting a leaf of `n` nodes stored whole holds:
+/// the replica, read in one piece, and what opening it holds.
+fn conversion_bytes(n: u64) -> u64 {
+    n.saturating_mul(quil_crypto::storage_proof::NODE_BYTES as u64)
+        .saturating_add(settled_leaf_bytes(n))
+}
+
+/// The reservation a background lookup of leaf `prefix` of `filter` at
+/// `epoch` holds (`ReplicaStore::try_get_hash_leaf`): waited for until the
+/// node stops or `epoch`'s settlement window closed, when nothing opens the
+/// leaf any more. A full leaf's where its node count was not recorded, or
+/// where looking that up may itself read a whole replica.
+pub(crate) fn lookup_memory(
+    replicas: &ReplicaStore,
+    filter: &[u8],
+    epoch: u64,
+    prefix: &[u32],
+) -> impl FnOnce() -> Option<crate::storage_jobs::Reservation> + Send + 'static {
+    let (replicas, filter, prefix) = (replicas.clone(), filter.to_vec(), prefix.to_vec());
+    move || {
+        let recorded = matches!(replicas.records_beside_whole(), Ok(false))
+            .then(|| leaf_node_counts(&replicas, &filter, epoch, &[prefix]).ok())
+            .flatten()
+            .and_then(|counts| counts.first().copied());
+        reserve_lookup(epoch, recorded.unwrap_or_else(full_leaf_nodes))
+    }
+}
+
+/// The memory a background lookup for `epoch` holds that may read a replica
+/// of `n` nodes ([`lookup_memory`] says how long it is waited for).
+fn reserve_lookup(epoch: u64, n: u64) -> Option<crate::storage_jobs::Reservation> {
+    crate::storage_jobs::reserve_until_near(
+        conversion_bytes(n),
+        &|| crate::storage_jobs::stopping() || settlement_closed(epoch, 0),
+        &|| near_grace(epoch),
+        near_grace_from(epoch),
+    )
+}
+
+/// A full leaf's memory from `reserve`, where looking up a record `replicas`
+/// may not hold can read a whole replica
+/// ([`ReplicaStore::records_beside_whole`]): held meanwhile.
+fn beside_whole_memory(
+    replicas: &ReplicaStore,
+    reserve: &dyn Fn(u64) -> Result<crate::storage_jobs::Reservation>,
+) -> Result<Option<crate::storage_jobs::Reservation>> {
+    replicas
+        .records_beside_whole()?
+        .then(|| reserve(conversion_bytes(full_leaf_nodes())))
+        .transpose()
+}
+
+/// Shard `filter`'s partition for `epoch`, for a renewal or the labelling
+/// before it, never waited for: where looking it up may read a whole
+/// replica, that is done once, in the background within a full leaf's memory
+/// ([`ReplicaStore::try_get_partition`]), and until then it is
+/// [`QuilError::StorageSnapshotPending`].
+pub(crate) fn renewal_partition(
+    replicas: &ReplicaStore,
+    filter: &[u8],
+    epoch: u64,
+) -> Result<Option<Vec<Vec<u32>>>> {
+    let memory = move || reserve_lookup(epoch, full_leaf_nodes());
+    replicas
+        .try_get_partition(epoch, filter, memory)
+        .map_err(|error| match error {
+            QuilError::ExecutionUnavailable(why) => QuilError::StorageSnapshotPending(why),
+            error => error,
+        })
+}
+
 /// Each of `leaves`' node count at `epoch` as the store recorded it; a full
 /// leaf's where it was not.
 fn leaf_node_counts(
@@ -2569,8 +2670,7 @@ fn leaf_node_counts(
     epoch: u64,
     leaves: &[Vec<u32>],
 ) -> Result<Vec<u64>> {
-    let full =
-        quil_crypto::storage_proof::data_node_count(crate::app_shard_metadata::LEAF_MAX_BYTES);
+    let full = full_leaf_nodes();
     let recorded: std::collections::HashMap<Vec<u32>, u64> = match (
         replicas.get_partition(epoch, filter)?,
         replicas.get_leaf_nodes(epoch, filter)?,
@@ -2586,19 +2686,23 @@ fn leaf_node_counts(
         .collect())
 }
 
-/// Convert the leaves of `epoch` a settlement opens that an earlier build
+/// Convert the leaves of `epoch` a seat's part opens that an earlier build
 /// stored whole to the chunked layout, holding the memory of the largest
-/// that may be (`ReplicaStore::may_be_stored_whole`) from before any is
-/// looked up: looking one up or converting it reads it whole, one at a time,
-/// which opening the leaves never does ([`settled_leaf_bytes`]). A settlement
-/// can be the first to read them: after an upgrade from such a build once
-/// the frames challenging `epoch` are over, no frame converted them.
-fn convert_settled_whole(
+/// that may be (`ReplicaStore::may_be_stored_whole`), from `reserve`, from
+/// before any is looked up: looking one up or converting it reads it whole,
+/// one at a time, which opening the leaves never does
+/// ([`settled_leaf_bytes`]). Where telling which may be can read a whole
+/// replica already, a full leaf's is held from before that. A part can be
+/// the first to read them: a settlement after an upgrade from such a build
+/// once the frames challenging `epoch` are over, or a seal before they begin.
+fn convert_whole(
     replicas: &ReplicaStore,
     filter: &[u8],
     epoch: u64,
     leaves: &[Vec<u32>],
+    reserve: &dyn Fn(u64) -> Result<crate::storage_jobs::Reservation>,
 ) -> Result<()> {
+    let beside = beside_whole_memory(replicas, reserve)?;
     let mut whole = Vec::new();
     for (prefix, n) in leaves
         .iter()
@@ -2609,17 +2713,13 @@ fn convert_settled_whole(
             whole.push((leaf_id, n));
         }
     }
-    let Some(bytes) = whole
-        .iter()
-        .map(|(_, n)| {
-            n.saturating_mul(quil_crypto::storage_proof::NODE_BYTES as u64)
-                .saturating_add(settled_leaf_bytes(*n))
-        })
-        .max()
-    else {
+    let Some(bytes) = whole.iter().map(|(_, n)| conversion_bytes(*n)).max() else {
         return Ok(());
     };
-    let _memory = settlement_memory(bytes, epoch)?;
+    let _memory = match beside {
+        Some(memory) => memory,
+        None => reserve(bytes)?,
+    };
     for (leaf_id, _) in whole {
         replicas.get_hash_leaf(epoch, &leaf_id)?;
     }
@@ -2685,7 +2785,14 @@ pub fn prepare_member_seat(
     settle: Option<(&quil_types::consensus::StorageSeatSlot, &[[u8; 32]])>,
 ) -> Result<crate::storage_epoch_batch::PreparedSeat> {
     if let Some((slot, _)) = settle {
-        convert_settled_whole(replicas, filter, epoch, &slot.leaves)?;
+        convert_whole(replicas, filter, epoch, &slot.leaves, &|bytes| {
+            settlement_memory(bytes, epoch)
+        })?;
+    }
+    if let Some((slot, _, _)) = seal {
+        convert_whole(replicas, filter, epoch + 2, &slot.leaves, &|bytes| {
+            Ok(crate::storage_jobs::reserve(bytes))
+        })?;
     }
     if let Some((slot, _)) = settle.filter(|(slot, _)| slot.sealed_at.is_some()) {
         persistent::observe_sealed(replicas, member, filter, slot)?;
@@ -2704,6 +2811,18 @@ pub fn prepare_member_seat(
         self as epoch_proof, SeatClaim, SeatProof,
     };
     use quil_types::error::QuilError;
+    // A settlement alone loads its held replicas for seconds, and never
+    // waits behind seals relabelling: GLOBAL withholds the member's storage
+    // share (before epoch 1342: kicks it) when its roots go unproven by the
+    // window's end.
+    let memory = |bytes| {
+        if seal.is_none() {
+            settlement_memory(bytes, epoch)
+        } else {
+            Ok(crate::storage_jobs::reserve(bytes))
+        }
+    };
+    let lookups = beside_whole_memory(replicas, &memory)?;
     let bytes = seat_part_bytes(
         replicas,
         member,
@@ -2711,15 +2830,8 @@ pub fn prepare_member_seat(
         seal.map(|(slot, _, _)| (epoch + 2, slot.leaves.as_slice())),
         settle.map(|(slot, _)| (epoch, slot.leaves.as_slice())),
     )?;
-    // A settlement alone loads its held replicas for seconds, and never
-    // waits behind seals relabelling: GLOBAL withholds the member's storage
-    // share (before epoch 1342: kicks it) when its roots go unproven by the
-    // window's end.
-    let _memory = if seal.is_none() {
-        settlement_memory(bytes, epoch)?
-    } else {
-        crate::storage_jobs::reserve(bytes)
-    };
+    drop(lookups);
+    let _memory = memory(bytes)?;
     let mut claim = SeatClaim {
         seal_epoch: epoch + 2,
         settle_epoch: epoch,
@@ -3561,18 +3673,77 @@ pub(crate) mod tests {
     /// its window closes, as proving it does: GLOBAL refuses it from then.
     #[test]
     fn a_persistent_settlement_part_gives_up_memory_as_its_window_closes() {
-        part_gives_up_as_its_window_closes("opening its leaves", false);
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        part_gives_up_as_its_window_closes("opening its leaves", ReplicaStore::new(Arc::new(db)));
     }
 
     /// So does converting a leaf an earlier build stored whole, before it.
     #[test]
     fn converting_a_persistent_settlements_leaf_gives_up_memory_as_its_window_closes() {
-        part_gives_up_as_its_window_closes("converting a leaf", true);
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        // Its key is all that is looked at before the memory is held.
+        let leaf_id = quil_execution::global_intrinsic::leaf_id_bytes(&[0x6C; 32], &[0]);
+        let key = [
+            &[quil_store::encoding::STORAGE_REPLICA][..],
+            &1500u64.to_be_bytes(),
+            &leaf_id,
+        ]
+        .concat();
+        quil_types::store::KvDb::set(&*db, &key, &[1]).unwrap();
+        part_gives_up_as_its_window_closes("converting a leaf", ReplicaStore::new(db));
     }
 
-    /// A persistent settlement's part, of a leaf stored `whole` or nowhere,
-    /// waits for memory (`what`) and gives up once its window closed.
-    fn part_gives_up_as_its_window_closes(what: &str, whole: bool) {
+    /// A settlement given no memory reads no replica an earlier build stored
+    /// whole beside the records it looks up: one block on disk, which a
+    /// lookup of a record that is not stored reads. Settlements start beside
+    /// the job holding memory where the headroom left has room for them, so
+    /// it is made too small.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_settlement_given_no_memory_reads_no_replica_beside_its_records() {
+        use quil_types::store::KvDb as _;
+        use rand::RngCore as _;
+        let bytes_read = || -> u64 {
+            std::fs::read_to_string("/proc/self/io")
+                .expect("/proc/self/io")
+                .lines()
+                .find_map(|line| line.strip_prefix("rchar: ")?.trim().parse().ok())
+                .expect("rchar")
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(quil_store::RocksDb::open(dir.path()).unwrap());
+        // Of another leaf, in one table file with a key after the records.
+        let mut whole = vec![0u8; 160 << 20];
+        rand::thread_rng().fill_bytes(&mut whole);
+        let bytes = whole.len() as u64;
+        let mut key = vec![quil_store::encoding::STORAGE_REPLICA];
+        key.extend_from_slice(&1400u64.to_be_bytes());
+        key.extend_from_slice(&[0xEE; 40]);
+        db.set(&key, &whole).unwrap();
+        db.set(&[0xF0, 0xFF, 1], &[1]).unwrap();
+        db.inner().flush().unwrap();
+        let replicas = ReplicaStore::new(db);
+
+        let before = bytes_read();
+        part_gives_up_as_its_window_closes("looking its records up", replicas.clone());
+        let read = bytes_read() - before;
+        assert!(
+            read < bytes / 2,
+            "SETTLE-BESIDE: a settlement given no memory read {read} bytes beside a replica of \
+             {bytes}"
+        );
+        let before = bytes_read();
+        assert_eq!(replicas.get_partition(1500, &[0x6C; 32]).unwrap(), None);
+        let read = bytes_read() - before;
+        assert!(
+            read >= bytes,
+            "the control: a lookup beside a replica stored whole read {read} bytes"
+        );
+    }
+
+    /// A persistent settlement's part, of a leaf of `replicas`, waits for
+    /// memory (`what`) and gives up once its window closed.
+    fn part_gives_up_as_its_window_closes(what: &str, replicas: ReplicaStore) {
         let epoch = 1500;
         let (from, until) =
             quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
@@ -3583,19 +3754,6 @@ pub(crate) mod tests {
         let (ended, ended_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             quil_types::consensus::set_persistent_storage_epoch_for_thread(Some(epoch));
-            let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
-            if whole {
-                // Its key is all that is looked at before the memory is held.
-                let leaf_id = quil_execution::global_intrinsic::leaf_id_bytes(&[0x6C; 32], &[0]);
-                let key = [
-                    &[quil_store::encoding::STORAGE_REPLICA][..],
-                    &epoch.to_be_bytes(),
-                    &leaf_id,
-                ]
-                .concat();
-                quil_types::store::KvDb::set(&*db, &key, &[1]).unwrap();
-            }
-            let replicas = ReplicaStore::new(db);
             let slot = quil_types::consensus::StorageSeatSlot {
                 epoch,
                 leaves: vec![vec![0]],

@@ -4970,7 +4970,12 @@ impl StorageEpochCheck {
             return;
         }
         let replicas = quil_store::replica_store::ReplicaStore::new(kv);
-        if !matches!(replicas.get_partition(epoch, &self.filter), Ok(None)) {
+        // Where that lookup may read a whole replica, it is made below, only
+        // for a member holding the seat.
+        let Ok(beside_whole) = replicas.records_beside_whole() else {
+            return;
+        };
+        if !beside_whole && !matches!(replicas.get_partition(epoch, &self.filter), Ok(None)) {
             return;
         }
         // Only a member that will register this shard: an archive executes
@@ -4991,6 +4996,15 @@ impl StorageEpochCheck {
                 })
             });
         if !holds_seat {
+            return;
+        }
+        // A lookup still waiting labels nothing: a later frame asks again.
+        if beside_whole
+            && !matches!(
+                crate::storage_snapshot::renewal_partition(&replicas, &self.filter, epoch),
+                Ok(None)
+            )
+        {
             return;
         }
         let filter = self.filter.clone();
@@ -28811,6 +28825,80 @@ mod tests {
         set_stable_replica_key_epoch_for_thread(None);
         set_hash_storage_proof_epoch_for_thread(None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Labelling ahead finds a partition stored beside a replica an earlier
+    /// build stored whole once: at later frames it queues no job to look it
+    /// up again, each holding a full leaf's memory.
+    #[tokio::test]
+    async fn labelling_ahead_looks_a_stored_partition_up_once() {
+        use quil_types::consensus::{epoch_start_frame, set_hash_storage_proof_epoch_for_thread};
+        use quil_types::store::KvDb;
+        set_hash_storage_proof_epoch_for_thread(Some(0));
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            dir.path().join("labels"),
+            crate::storage_labels::ample_space(),
+        );
+        // Random, as a replica is: a table file holds it uncompressed.
+        let mut x = 0x2545_F491u32;
+        let whole: Vec<u8> = (0..160 << 18)
+            .flat_map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x.to_le_bytes()
+            })
+            .collect();
+        let db = Arc::new(quil_store::RocksDb::open(&dir.path().join("store")).unwrap());
+        let mut key = vec![quil_store::encoding::STORAGE_REPLICA];
+        key.extend_from_slice(&7u64.to_be_bytes());
+        key.extend_from_slice(&[0xEE; 40]);
+        db.set(&key, &whole).unwrap();
+        db.set(&[0xF0, 0xFF, 1], &[1]).unwrap();
+        db.inner().flush().unwrap();
+        let replicas = quil_store::replica_store::ReplicaStore::new(db.clone());
+        assert!(replicas.records_beside_whole().unwrap());
+        let registry = Arc::new(crate::test_support::TestProverRegistry::with_prover(
+            local_prover(quil_types::consensus::ProverStatus::Active),
+        ));
+        let (mut engine, _handle, _events) = test_engine(registry);
+        engine.kv_db = Some(db.clone());
+        let store = quil_store::RocksDb::open_in_memory().unwrap();
+        engine.hypergraph = Some(Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_store::RocksHypergraphStore::new(store.inner())),
+            Arc::new(quil_hypergraph::testing::StubProver),
+        )));
+        let frame = epoch_start_frame(7) + 20;
+        replicas
+            .put_partition(
+                crate::storage_labels::ahead_epoch(frame),
+                &engine.filter,
+                &[vec![0]],
+            )
+            .unwrap();
+        let lane = [b"labels ".as_slice(), &engine.filter].concat();
+        engine.label_storage_ahead(frame);
+        crate::storage_snapshot::tests::lanes_end(&[&lane]);
+        let looking = std::time::Duration::from_secs(120);
+        assert_eq!(
+            quil_store::replica_store::wait_for_background_work(looking),
+            0
+        );
+        let all = crate::storage_jobs::reserve(1 << 60);
+        engine.label_storage_ahead(frame + 1);
+        let again = crate::storage_jobs::lane_state(&lane);
+        // A lookup made again would run on its own thread instead.
+        let looking = std::time::Duration::from_millis(100);
+        let lookups = quil_store::replica_store::wait_for_background_work(looking);
+        drop(all);
+        crate::storage_snapshot::note_global_frame(frame + 2);
+        crate::storage_snapshot::tests::lanes_end(&[&lane]);
+        set_hash_storage_proof_epoch_for_thread(None);
+        assert!(
+            again.is_none() && lookups == 0,
+            "LABELS-AGAIN: a partition found is looked up again: {again:?}, {lookups} lookups"
+        );
     }
 
     /// A settlement due when its job was queued, whose window closed and

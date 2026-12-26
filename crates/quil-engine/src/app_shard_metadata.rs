@@ -624,7 +624,7 @@ pub fn request_storage_snapshots(
             continue;
         };
         // A snapshot given up renews its seat without it.
-        if replica_store.get_partition(epoch, filter)?.is_none()
+        if crate::storage_snapshot::renewal_partition(replica_store, filter, epoch)?.is_none()
             && !crate::storage_snapshot::snapshot_given_up(member, filter, epoch)
         {
             crate::storage_snapshot::request_member(
@@ -695,11 +695,68 @@ fn unregistered_reason(
     }
 }
 
+/// GLOBAL frames a renewal past its grace still leaves a lookup of what its
+/// seat's snapshot stored, from the first try that found it unread: a node
+/// started past the grace reads it then. Well within
+/// [`RENEWAL_INCLUSION_FRAMES`].
+const LOOKUP_FRAMES: u64 = 2;
+
+/// `member`'s renewal on `filter` at `frame` while what its snapshot for
+/// `epoch` stored is not readable yet, for `why`: pending until the grace
+/// frame, and for [`LOOKUP_FRAMES`] after a seat's first such try. Then, as
+/// one whose snapshot is not encoded, without a storage registration: a seat
+/// not renewed by the epoch's end expires.
+fn renew_unread(
+    member: &[u8],
+    filter: &[u8],
+    epoch: u64,
+    frame: u64,
+    why: &str,
+) -> quil_types::error::Result<
+    quil_execution::global_intrinsic::leaf_root_registration::ConfirmLeafRoots,
+> {
+    type Tries = std::collections::BTreeMap<(Vec<u8>, Vec<u8>, u64), u64>;
+    static FIRST: std::sync::Mutex<Tries> = std::sync::Mutex::new(Tries::new());
+    let first = {
+        let mut tries = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+        tries.retain(|(_, _, tried), _| tried.saturating_add(2) >= epoch);
+        *tries
+            .entry((member.to_vec(), filter.to_vec(), epoch))
+            .or_insert(frame)
+    };
+    let grace_frame = renewal_grace_frame(epoch);
+    if frame < grace_frame.max(first.saturating_add(LOOKUP_FRAMES)) {
+        return Err(quil_types::error::QuilError::StorageSnapshotPending(
+            format!(
+                "leaf snapshot of {} for epoch {epoch} not readable yet: {why}",
+                hex::encode(filter)
+            ),
+        ));
+    }
+    if first_unregistered_renewal(member, filter, epoch) {
+        let reason =
+            format!("what its snapshot stored was not read by the renewal's grace frame: {why}");
+        tracing::warn!(frame, epoch, filter = %hex::encode(filter), grace_frame, scope = "local",
+            %reason,
+            action = "check what holds this node's storage job memory (the 'storage job waits' \
+                      lines) and its free memory; the replicas an earlier build stored whole go \
+                      as they are converted or their epochs evicted",
+            "renewing a seat without a storage registration: this seat's frames carry no \
+             storage attestation this epoch");
+    }
+    Ok(
+        quil_execution::global_intrinsic::leaf_root_registration::ConfirmLeafRoots {
+            filter: filter.to_vec(),
+            entries: Vec::new(),
+        },
+    )
+}
+
 /// A hash-proof epoch's registrations: the leaves the member's snapshot for
 /// `epoch` encoded (`crate::storage_snapshot`), never the live data, which has
 /// moved on from the state archives commit to. A snapshot not encoded yet is
 /// taken now from its `snapshots` sources, and the renewal waits for it until
-/// the grace.
+/// the grace, as for one not readable yet ([`renew_unread`]).
 fn snapshot_storage_confirm(
     crdt: &std::sync::Arc<HypergraphCrdt>,
     replica_store: &quil_store::replica_store::ReplicaStore,
@@ -725,17 +782,32 @@ fn snapshot_storage_confirm(
         // Encodes still running are stopped, their memory free for others.
         crate::storage_snapshot::note_grace_passed(member, epoch);
     }
-    request_storage_snapshots(crdt, replica_store, filters, member, epoch, snapshots)?;
+    use quil_types::error::QuilError::StorageSnapshotPending;
+    match request_storage_snapshots(crdt, replica_store, filters, member, epoch, snapshots) {
+        // A shard's partition is not looked up yet: its own turn below says.
+        Err(StorageSnapshotPending(_)) => {}
+        requested => requested?,
+    }
     let mut all = Vec::with_capacity(filters.len());
     for (index, filter) in filters.iter().enumerate() {
-        let Some(prefixes) = replica_store.get_partition(epoch, filter)? else {
+        // One given up (a leaf of it could not be labelled by the grace
+        // frame) has nothing to wait for: it renews without a registration at
+        // once.
+        let given_up = crate::storage_snapshot::snapshot_given_up(member, filter, epoch);
+        let partition =
+            match crate::storage_snapshot::renewal_partition(replica_store, filter, epoch) {
+                Err(StorageSnapshotPending(_)) if given_up => None,
+                Err(StorageSnapshotPending(why)) => {
+                    all.push(renew_unread(member, filter, epoch, frame_number, &why)?);
+                    continue;
+                }
+                partition => partition?,
+            };
+        let Some(prefixes) = partition else {
             // The bound shard (first) waits for its snapshot; a shard a
             // recorded change creates from it waits only while its sources are
             // known, rather than hold the renewal up for one never recorded.
             let sources = snapshots.iter().any(|(shard, _)| shard == filter);
-            // One given up (a leaf of it could not be labelled by the grace
-            // frame) renews without a registration at once.
-            let given_up = crate::storage_snapshot::snapshot_given_up(member, filter, epoch);
             if (index == 0 || sources) && frame_number < grace_frame && !given_up {
                 return Err(quil_types::error::QuilError::StorageSnapshotPending(
                     format!(
@@ -767,10 +839,22 @@ fn snapshot_storage_confirm(
             continue;
         };
         let mut entries = Vec::with_capacity(prefixes.len());
+        let mut waits = None;
         for prefix in prefixes {
             let lid = leaf_id_bytes(filter, &prefix);
-            // The record beside the nodes: a renewal reads no replica.
-            let stored = replica_store.get_hash_leaf(epoch, &lid)?.ok_or_else(|| {
+            // The record beside the nodes: a renewal reads no replica. One an
+            // earlier build stored whole is converted in the background,
+            // within its memory, and a later try registers it.
+            let memory =
+                crate::storage_snapshot::lookup_memory(replica_store, filter, epoch, &prefix);
+            let stored = match replica_store.try_get_hash_leaf(epoch, &lid, memory) {
+                Err(quil_types::error::QuilError::ExecutionUnavailable(why)) => {
+                    waits.get_or_insert(why);
+                    continue;
+                }
+                stored => stored?,
+            }
+            .ok_or_else(|| {
                 unavailable(format!(
                     "leaf {} of the epoch {epoch} snapshot has no replica",
                     hex::encode(&lid)
@@ -781,6 +865,10 @@ fn snapshot_storage_confirm(
                 leaf_root: stored.registration_root.clone(),
                 num_blocks: stored.n,
             });
+        }
+        if let Some(why) = waits {
+            all.push(renew_unread(member, filter, epoch, frame_number, &why)?);
+            continue;
         }
         all.push(ConfirmLeafRoots {
             filter: filter.clone(),

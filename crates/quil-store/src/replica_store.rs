@@ -1221,6 +1221,27 @@ fn legacy_lookups() -> std::sync::MutexGuard<'static, LegacyLookups> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A partition's lookup beside a whole replica
+/// ([`ReplicaStore::try_get_partition`]).
+enum PartitionLookup {
+    /// Queued or running on its own thread.
+    Pending,
+    /// What it found, kept current by [`ReplicaStore::put_partition`].
+    Read(Option<Vec<Vec<u32>>>),
+}
+
+/// By store, epoch and filter; each holds its store weakly, as
+/// [`LeafCache`] does.
+type PartitionLookups = HashMap<LeafCacheKey, (std::sync::Weak<dyn KvDb>, PartitionLookup)>;
+
+fn partition_lookups() -> std::sync::MutexGuard<'static, PartitionLookups> {
+    static LOOKUPS: OnceLock<Mutex<PartitionLookups>> = OnceLock::new();
+    LOOKUPS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 type EvictedBelow = HashMap<usize, (std::sync::Weak<dyn KvDb>, u64)>;
 
 /// The epoch each open store was last evicted below in this process
@@ -1910,7 +1931,18 @@ impl ReplicaStore {
     /// earlier build stored whole is converted to the chunked layout first,
     /// after any other write or conversion in this process.
     pub fn get_hash_leaf(&self, epoch: u64, leaf_id: &[u8]) -> Result<Option<Arc<HashLeaf>>> {
-        self.hash_leaf(epoch, leaf_id, true)
+        let key = (self.identity(), epoch, leaf_id.to_vec());
+        if let Some(leaf) = leaf_cache().get(&key) {
+            return Ok(Some(leaf));
+        }
+        let mut value = self.leaf_value(epoch, leaf_id)?;
+        if value.is_none() {
+            let _writing = hash_writes().lock().unwrap_or_else(PoisonError::into_inner);
+            if self.convert_legacy(epoch, leaf_id)? {
+                value = self.leaf_value(epoch, leaf_id)?;
+            }
+        }
+        value.map(|value| self.keep_leaf(key, &value)).transpose()
     }
 
     /// Whether [`Self::get_hash_leaf`] may read a whole replica to look
@@ -1920,8 +1952,8 @@ impl ReplicaStore {
     /// replica is a single block, which a lookup of its key, or of one
     /// beside it, reads whole. Looking for the chunked record can still read
     /// one: where the leaf has none and no key separates the record's from a
-    /// whole replica in a file spanning it. A leaf not stored at all may
-    /// count.
+    /// whole replica in a file spanning it
+    /// ([`Self::records_beside_whole`]). A leaf not stored at all may count.
     pub fn may_be_stored_whole(&self, epoch: u64, leaf_id: &[u8]) -> Result<bool> {
         if self.leaf_value(epoch, leaf_id)?.is_some() {
             return Ok(false);
@@ -1929,12 +1961,44 @@ impl ReplicaStore {
         self.db.may_hold_key(&replica_key(epoch, leaf_id))
     }
 
-    /// [`Self::get_hash_leaf`] for the proposal path, which never reads a
-    /// whole replica nor waits: a leaf not stored chunked is looked up, and
+    /// Whether looking up a record not stored here (a leaf's, a partition, a
+    /// shard's node counts) may read a whole replica of another leaf: a file
+    /// large enough to hold one spans the records' keys, and may hold none
+    /// of them to end the replica's block before them. Told from the files'
+    /// sizes and key ranges alone. The memory of a full leaf bounds such a
+    /// lookup.
+    pub fn records_beside_whole(&self) -> Result<bool> {
+        self.db.holds_file_spanning(
+            &[STORAGE_REPLICA, META],
+            &[STORAGE_REPLICA + 1],
+            WHOLE_REPLICA_FILE_BYTES,
+        )
+    }
+
+    /// [`Self::get_hash_leaf`] for a caller that may not wait nor hold a
+    /// whole replica: a leaf whose lookup may read one (it is not stored
+    /// chunked, or [`Self::records_beside_whole`]) is looked up, and
     /// converted when an earlier build stored it whole, on a thread of its
     /// own, and is [`QuilError::ExecutionUnavailable`] until that is done.
-    pub fn try_get_hash_leaf(&self, epoch: u64, leaf_id: &[u8]) -> Result<Option<Arc<HashLeaf>>> {
-        self.hash_leaf(epoch, leaf_id, false)
+    /// That thread first takes the memory from `reserve` and holds it
+    /// meanwhile; `None` leaves the leaf as it is, and the next call asks
+    /// again.
+    pub fn try_get_hash_leaf<M>(
+        &self,
+        epoch: u64,
+        leaf_id: &[u8],
+        reserve: impl FnOnce() -> Option<M> + Send + 'static,
+    ) -> Result<Option<Arc<HashLeaf>>> {
+        let key = (self.identity(), epoch, leaf_id.to_vec());
+        if let Some(leaf) = leaf_cache().get(&key) {
+            return Ok(Some(leaf));
+        }
+        if !self.records_beside_whole()? {
+            if let Some(value) = self.leaf_value(epoch, leaf_id)? {
+                return self.keep_leaf(key, &value).map(Some);
+            }
+        }
+        self.look_up_in_background(key, reserve).map(|()| None)
     }
 
     /// This store, for the leaf cache: handles share the `Arc`.
@@ -2065,42 +2129,26 @@ impl ReplicaStore {
         })
     }
 
-    fn hash_leaf(&self, epoch: u64, leaf_id: &[u8], wait: bool) -> Result<Option<Arc<HashLeaf>>> {
-        let key = (self.identity(), epoch, leaf_id.to_vec());
-        if let Some(leaf) = leaf_cache().get(&key) {
-            return Ok(Some(leaf));
-        }
-        let value = match self.leaf_value(epoch, leaf_id)? {
-            Some(value) => value,
-            None => {
-                let converted = if wait {
-                    let _writing = hash_writes().lock().unwrap_or_else(PoisonError::into_inner);
-                    self.convert_legacy(epoch, leaf_id)?
-                } else {
-                    self.convert_in_background(key.clone())?
-                };
-                if !converted {
-                    return Ok(None);
-                }
-                let Some(value) = self.leaf_value(epoch, leaf_id)? else {
-                    return Ok(None);
-                };
-                value
-            }
-        };
-        let leaf = Arc::new(HashLeaf::decode(&value)?);
+    /// The leaf record `value` of `key`, kept in the leaf cache.
+    fn keep_leaf(&self, key: LeafCacheKey, value: &[u8]) -> Result<Arc<HashLeaf>> {
+        let leaf = Arc::new(HashLeaf::decode(value)?);
         leaf_cache().insert(key, &self.db, leaf.clone());
-        Ok(Some(leaf))
+        Ok(leaf)
     }
 
-    /// The proposal path's lookup of a leaf not stored chunked: whether a
-    /// stored legacy leaf was converted (`Ok(false)` once none was found),
-    /// or unavailable while a conversion is queued or running.
-    fn convert_in_background(&self, key: LeafCacheKey) -> Result<bool> {
+    /// Look the leaf of `key` up on its own thread
+    /// ([`Self::try_get_hash_leaf`]): unavailable while that is queued or
+    /// running, `Ok` once no leaf was found.
+    fn look_up_in_background<M>(
+        &self,
+        key: LeafCacheKey,
+        reserve: impl FnOnce() -> Option<M> + Send + 'static,
+    ) -> Result<()> {
         let busy = || {
             QuilError::ExecutionUnavailable(
-                "this leaf's stored replica is being looked up and converted to the chunked \
-                 layout off the proposal path; a later frame reads it"
+                "this leaf's stored replica is being looked up, and converted to the chunked \
+                 layout if stored whole, in the background once its memory is free; a later \
+                 try reads it"
                     .into(),
             )
         };
@@ -2108,7 +2156,7 @@ impl ReplicaStore {
         match lookups.get(&key) {
             Some((store, state)) if store.strong_count() > 0 => {
                 return match state {
-                    LegacyLookup::Absent => Ok(false),
+                    LegacyLookup::Absent => Ok(()),
                     LegacyLookup::Pending => Err(busy()),
                 };
             }
@@ -2131,19 +2179,18 @@ impl ReplicaStore {
                 let _running = running;
                 let key = job;
                 let (_, epoch, leaf_id) = &key;
-                let outcome = {
-                    let _writing = hash_writes().lock().unwrap_or_else(PoisonError::into_inner);
-                    store.convert_legacy(*epoch, leaf_id)
-                };
+                let generation = store.generation();
+                let outcome = store.look_up_whole(*epoch, leaf_id, reserve);
                 let mut lookups = legacy_lookups();
                 match outcome {
-                    Ok(false) => {
+                    // A leaf written meanwhile is looked up again.
+                    Ok(false) if store.generation() == generation => {
                         lookups.insert(
                             key.clone(),
                             (Arc::downgrade(&store.db), LegacyLookup::Absent),
                         );
                     }
-                    Ok(true) => {
+                    Ok(_) => {
                         lookups.remove(&key);
                     }
                     Err(error) => {
@@ -2164,6 +2211,30 @@ impl ReplicaStore {
             legacy_lookups().remove(&key);
         }
         Err(busy())
+    }
+
+    /// Look `leaf_id` up at `epoch`, converting it when stored whole, within
+    /// the memory `reserve` gives where that may read a whole replica:
+    /// `false` when no leaf is stored, `true` when it is, or may be and the
+    /// memory was refused.
+    fn look_up_whole<M>(
+        &self,
+        epoch: u64,
+        leaf_id: &[u8],
+        reserve: impl FnOnce() -> Option<M>,
+    ) -> Result<bool> {
+        if !self.records_beside_whole()? {
+            if self.leaf_value(epoch, leaf_id)?.is_some() {
+                return Ok(true);
+            }
+            if !self.db.may_hold_key(&replica_key(epoch, leaf_id))? {
+                return Ok(false);
+            }
+        }
+        let Some(_memory) = reserve() else {
+            return Ok(true);
+        };
+        Ok(self.get_hash_leaf(epoch, leaf_id)?.is_some())
     }
 
     /// Convert the leaf an earlier build stored whole under its replica key,
@@ -2330,7 +2401,89 @@ impl ReplicaStore {
         }
         self.db.set(&meta_key(PARTITION, epoch, filter), &value)?;
         self.changed();
+        let key = (self.identity(), epoch, filter.to_vec());
+        if let Some((_, lookup)) = partition_lookups().get_mut(&key) {
+            *lookup = PartitionLookup::Read(Some(prefixes.to_vec()));
+        }
         Ok(())
+    }
+
+    /// [`Self::get_partition`] for a caller that may not wait nor hold a
+    /// whole replica: where the lookup may read one
+    /// ([`Self::records_beside_whole`]) it is made once, on a thread of its
+    /// own, and its answer kept; [`QuilError::ExecutionUnavailable`] until
+    /// then. That thread first takes the memory from `reserve`, keeping its
+    /// place in the queue for it between calls, and holds it meanwhile;
+    /// `None` leaves the partition unread, and the next call asks again. It
+    /// does not keep the store open while it waits.
+    pub fn try_get_partition<M>(
+        &self,
+        epoch: u64,
+        filter: &[u8],
+        reserve: impl FnOnce() -> Option<M> + Send + 'static,
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        if !self.records_beside_whole()? {
+            return self.get_partition(epoch, filter);
+        }
+        let busy = || {
+            QuilError::ExecutionUnavailable(
+                "the shard's leaf partition is being looked up in the background once its memory \
+                 is free: a replica an earlier build stored whole lies beside it"
+                    .into(),
+            )
+        };
+        let key = (self.identity(), epoch, filter.to_vec());
+        let mut lookups = partition_lookups();
+        lookups.retain(|_, (open, _)| open.strong_count() > 0);
+        match lookups.get(&key) {
+            Some((_, PartitionLookup::Read(found))) => return Ok(found.clone()),
+            Some((_, PartitionLookup::Pending)) => return Err(busy()),
+            None => {}
+        }
+        let open = Arc::downgrade(&self.db);
+        lookups.insert(key.clone(), (open.clone(), PartitionLookup::Pending));
+        drop(lookups);
+        let job = key.clone();
+        let running = Background::start();
+        let spawned = std::thread::Builder::new()
+            .name("replica-partition".into())
+            .spawn(move || {
+                let _running = running;
+                let (_, epoch, filter) = &job;
+                let memory = reserve();
+                // The store may close with this handle: before the thread is
+                // counted out.
+                let found = memory
+                    .as_ref()
+                    .and_then(|_| open.upgrade())
+                    .map(|db| Self::new(db).get_partition(*epoch, filter));
+                let mut lookups = partition_lookups();
+                // One stored or evicted meanwhile is not overwritten.
+                if !matches!(lookups.get(&job), Some((_, PartitionLookup::Pending))) {
+                    return;
+                }
+                match found {
+                    Some(Ok(found)) => {
+                        lookups.insert(job, (open, PartitionLookup::Read(found)));
+                    }
+                    Some(Err(error)) => {
+                        lookups.remove(&job);
+                        tracing::warn!(epoch = *epoch, filter = %hex::encode(filter), %error,
+                            scope = "this node",
+                            action = "check this node's disk and store health; the seat's next \
+                                      renewal try asks again",
+                            "storage leaf partition lookup failed: its seat renews without a \
+                             storage registration unless it succeeds by the renewal's grace frame");
+                    }
+                    None => {
+                        lookups.remove(&job);
+                    }
+                }
+            });
+        if spawned.is_err() {
+            partition_lookups().remove(&key);
+        }
+        Err(busy())
     }
 
     /// The leaf prefixes [`Self::put_partition`] recorded, or `None`.
@@ -2472,6 +2625,7 @@ impl ReplicaStore {
         self.db.delete_range(&lo, &hi)?;
         self.reclaim_in_background(lo, hi, "evicted");
         forget_leaves(|epoch, _| epoch < keep_from);
+        partition_lookups().retain(|(_, epoch, _), _| *epoch >= keep_from);
         for kind in [
             PARTITION,
             SNAPSHOT_SOURCES,
@@ -3164,17 +3318,20 @@ mod tests {
         // proposal path, here once the write lock is free.
         let held = hash_writes().lock().unwrap();
         assert!(matches!(
-            s.try_get_hash_leaf(4, b"old"),
+            s.try_get_hash_leaf(4, b"old", || Some(())),
             Err(QuilError::ExecutionUnavailable(_))
         ));
         assert!(matches!(
-            s.try_get_hash_leaf(4, b"old"),
+            s.try_get_hash_leaf(4, b"old", || Some(())),
             Err(QuilError::ExecutionUnavailable(_))
         ));
         drop(held);
         // A confirm waits for it.
         let leaf = s.get_hash_leaf(4, b"old").unwrap().unwrap();
-        assert_eq!(s.try_get_hash_leaf(4, b"old").unwrap(), Some(leaf.clone()));
+        assert_eq!(
+            s.try_get_hash_leaf(4, b"old", || Some(())).unwrap(),
+            Some(leaf.clone())
+        );
         assert_eq!((leaf.n, leaf.cap.to_bytes()), (n as u64, cap.clone()));
         assert_eq!(leaf.registration_root, vec![9u8; 96]);
         assert_eq!(s.get(4, b"old").unwrap(), None, "the whole value is gone");
@@ -3189,19 +3346,25 @@ mod tests {
         s.put(4, b"plain", b"replica").unwrap();
         assert_eq!(s.get_hash_leaf(4, b"plain").unwrap(), None);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while s.try_get_hash_leaf(4, b"never").is_err() {
+        while s.try_get_hash_leaf(4, b"never", || Some(())).is_err() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the lookup never settled"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(s.try_get_hash_leaf(4, b"never").unwrap(), None);
+        assert_eq!(s.try_get_hash_leaf(4, b"never", || Some(())).unwrap(), None);
         // Writing it ends the absence.
         let (late, late_cap) = hash_leaf(9, 6);
         s.put_hash(4, b"never", &late, &late_cap, &[3u8; 96])
             .unwrap();
-        assert_eq!(s.try_get_hash_leaf(4, b"never").unwrap().unwrap().n, 9);
+        assert_eq!(
+            s.try_get_hash_leaf(4, b"never", || Some(()))
+                .unwrap()
+                .unwrap()
+                .n,
+            9
+        );
         assert_eq!(
             wait_for_background_work(std::time::Duration::from_secs(60)),
             0
@@ -3345,7 +3508,12 @@ mod tests {
             &legacy_value(&replica, &cap, &[2u8; 96]),
         )
         .unwrap();
+        assert!(!s.records_beside_whole().unwrap(), "no table file holds it");
         db.inner().flush().unwrap();
+        assert!(
+            s.records_beside_whole().unwrap(),
+            "BESIDE-WHOLE: its file, spanning the records' keys, is not noticed"
+        );
         let whole = read_beside(&db);
         assert!(
             whole >= replica.len() as u64,
@@ -3367,6 +3535,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         assert_eq!(s.get(9, b"old").unwrap(), None);
+        assert!(!s.records_beside_whole().unwrap(), "compacted away");
     }
 
     /// Bytes of `db`'s live table files.

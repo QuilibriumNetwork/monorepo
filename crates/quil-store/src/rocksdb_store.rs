@@ -1688,6 +1688,21 @@ impl store::KvDb for RocksDb {
         }))
     }
 
+    /// Of the default column family's files: the only ones holding keys on
+    /// both sides of a range outside the chunks'.
+    fn holds_file_spanning(&self, lower: &[u8], upper: &[u8], min_file_bytes: u64) -> Result<bool> {
+        let files = self
+            .db
+            .live_files()
+            .map_err(|e| QuilError::Store(e.to_string()))?;
+        Ok(files.iter().any(|file| {
+            file.size as u64 >= min_file_bytes
+                && file.column_family_name == family_name(None)
+                && file.start_key.as_deref().is_some_and(|key| key < lower)
+                && file.end_key.as_deref().is_some_and(|key| key >= upper)
+        }))
+    }
+
     /// The files' key ranges first, then the memtable: a key flushed in
     /// between is in a file the seek meets, and counts.
     fn may_hold_key(&self, key: &[u8]) -> Result<bool> {
