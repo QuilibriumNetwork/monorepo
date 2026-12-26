@@ -1313,6 +1313,15 @@ impl ExecutionEngineManager {
             .is_ok_and(|engine| engine == "compute")
     }
 
+    /// Whether this node routes a message addressed to `address` to the
+    /// hypergraph engine, as execution does. Only that engine runs a vertex
+    /// write at an application's metadata address
+    /// ([`crate::metadata_vertex::writes_metadata_vertex`]).
+    pub fn routes_to_hypergraph(&self, address: &[u8]) -> bool {
+        self.select_engine(address)
+            .is_ok_and(|engine| engine == "hypergraph")
+    }
+
     /// Whether a canonical bundle holds an operation dispatch refuses before
     /// any native work ([`TokenPolicy::preflight`]: encoding, context,
     /// dimensions): a pure check of its bytes and this network's limits, run

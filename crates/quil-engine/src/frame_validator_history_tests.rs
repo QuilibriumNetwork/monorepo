@@ -2048,3 +2048,169 @@ async fn replay_waits_on_a_frame_whose_committee_cannot_be_had() {
         "{refused:?}"
     );
 }
+
+/// A frame anchored before a content rule's frame is refused by a vote of a
+/// node past it and by nothing else: every path that takes a certified frame
+/// judges it by its anchor, the same on every node.
+#[test]
+fn a_certified_frame_that_escapes_a_content_rule_is_accepted() {
+    use crate::app_engine::content_rule_tests::{coin_deliveries, metadata_write, proofs};
+    use quil_execution::fee_vote::set_fee_vote_bound_frame_for_thread;
+    let AgedOutRegistration {
+        global_frame,
+        epoch,
+        archive,
+        clock,
+        registry,
+        frame,
+        signer,
+        output,
+        ..
+    } = aged_out_registration(Vec::new());
+    for cap in ["QUIL_PROOF_CAP_FRAME", "QUIL_DELIVERY_CAP_FRAME"] {
+        std::env::set_var(cap, (global_frame + 1).to_string());
+    }
+    quil_types::consensus::set_strict_validation_epoch_for_thread(Some(epoch + 1));
+    let latest = (epoch + 1) * quil_types::consensus::epoch_length_frames();
+    clock.seed_frame(GlobalFrame {
+        header: Some(GlobalFrameHeader {
+            frame_number: latest,
+            output: output.clone(),
+            ..Default::default()
+        }),
+        requests: vec![],
+    });
+    let validator = BlsAppFrameValidator::new(
+        registry,
+        Arc::new(quil_crypto::FalconKeyConstructor),
+        Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+    )
+    .with_clock_store(clock)
+    .with_handoff_authority(archive.crdt.clone());
+    let app: [u8; 32] = frame.header.as_ref().unwrap().address[..]
+        .try_into()
+        .unwrap();
+    for (rule, bundle) in [
+        ("proof cap", proofs(65, 1)),
+        ("delivery cap", coin_deliveries(0, 65)),
+        ("metadata vertex", metadata_write(&app)),
+    ] {
+        let mut frame = frame.clone();
+        frame.requests = vec![crate::consensus_wire::decode_app_message_bundle(&bundle).unwrap()];
+        assert_eq!(
+            validator.content_rule_escaped_now(&frame),
+            Some((latest, rule)),
+            "setup: a voter refuses the frame"
+        );
+        // A vote outside the bounds, as a frame GLOBAL fences carries it.
+        let mut fenced = frame.clone();
+        fenced.header.as_mut().unwrap().fee_multiplier_vote = 0;
+        certify(&mut fenced, &signer, &output);
+        set_fee_vote_bound_frame_for_thread(Some(0));
+        let fence = validator.validate_fee_fence_evidence(&fenced);
+        set_fee_vote_bound_frame_for_thread(None);
+        let refused: Vec<String> = [
+            ("follower and replay", validator.validate(&frame)),
+            (
+                "certified import",
+                validator.validate_certified_without_storage(&frame),
+            ),
+            (
+                "through a certified child",
+                validator.validate_linked_without_storage(&frame),
+            ),
+            (
+                "notarized parent",
+                validator.validate_notarized_parent(&frame),
+            ),
+            ("fee vote fence", fence),
+        ]
+        .into_iter()
+        .filter(|(_, verdict)| !matches!(verdict, Ok(true)))
+        .map(|(path, verdict)| format!("{path}: {verdict:?}"))
+        .collect();
+        assert!(
+            refused.is_empty(),
+            "CERTIFIED-REFUSED ({rule}): {refused:?}"
+        );
+    }
+    quil_types::consensus::set_strict_validation_epoch_for_thread(None);
+}
+
+/// A voter judges a frame by a content rule only between the rule's frame and
+/// its own latest GLOBAL frame: not one set ahead of it, not a frame without
+/// requests, and not without a clock.
+#[test]
+fn a_content_rule_refuses_nothing_outside_its_window() {
+    use crate::app_engine::content_rule_tests::{coin_deliveries, metadata_write, proofs};
+    const APP: [u8; 32] = [8; 32];
+    std::env::set_var("QUIL_PROOF_CAP_FRAME", "7200");
+    std::env::set_var("QUIL_DELIVERY_CAP_FRAME", "7200");
+    let from = quil_types::consensus::epoch_length_frames() * 10;
+    assert_eq!(from, 7200, "setup: every rule starts at one frame");
+    quil_types::consensus::set_strict_validation_epoch_for_thread(Some(10));
+    let validator = || {
+        BlsAppFrameValidator::new(
+            Arc::new(crate::test_support::TestProverRegistry::default()),
+            Arc::new(quil_crypto::FalconKeyConstructor),
+            Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+        )
+    };
+    let at = |latest: u64| {
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        clock.seed_frame(GlobalFrame {
+            header: Some(GlobalFrameHeader {
+                frame_number: latest,
+                ..Default::default()
+            }),
+            requests: vec![],
+        });
+        validator().with_clock_store(clock)
+    };
+    let frame = |anchor: u64, bundles: &[Vec<u8>]| AppShardFrame {
+        header: Some(FrameHeader {
+            address: APP.to_vec(),
+            frame_number: 7,
+            global_frame_number: anchor,
+            ..Default::default()
+        }),
+        requests: bundles
+            .iter()
+            .map(|bundle| crate::consensus_wire::decode_app_message_bundle(bundle).unwrap())
+            .collect(),
+        ..Default::default()
+    };
+    for (rule, bundle) in [
+        ("proof cap", proofs(65, 1)),
+        ("delivery cap", coin_deliveries(0, 65)),
+        ("metadata vertex", metadata_write(&APP)),
+    ] {
+        let stale = frame(from - 1, std::slice::from_ref(&bundle));
+        assert_eq!(
+            at(from + 30).content_rule_escaped_now(&stale),
+            Some((from + 30, rule)),
+            "setup: a stale anchor is refused"
+        );
+        assert_eq!(
+            at(from - 1).content_rule_escaped_now(&stale),
+            None,
+            "FUTURE: refused by a rule that has not started ({rule})"
+        );
+        assert_eq!(
+            at(from + 30).content_rule_escaped_now(&frame(from, &[bundle])),
+            None,
+            "ANCHORED: refused though the rule judges it by its anchor ({rule})"
+        );
+        assert_eq!(
+            validator().content_rule_escaped_now(&stale),
+            None,
+            "CLOCK: refused without a clock ({rule})"
+        );
+    }
+    assert_eq!(
+        at(from + 30).content_rule_escaped_now(&frame(from - 1, &[])),
+        None,
+        "EMPTY: refused a frame without requests"
+    );
+    quil_types::consensus::set_strict_validation_epoch_for_thread(None);
+}

@@ -521,3 +521,99 @@ fn metadata_vertex_ops_apply_as_before_until_the_strict_epoch() {
     }
     quil_types::consensus::set_strict_validation_epoch_for_thread(None);
 }
+
+/// From the strict validation epoch a metadata vertex op refuses the whole
+/// bundle that carries it: a data write beside it applies one frame before
+/// the epoch and not at it. [`crate::metadata_vertex::writes_metadata_vertex`]
+/// finds that bundle, and none that execution judges alike on both sides.
+#[test]
+fn a_metadata_vertex_op_refuses_its_whole_bundle_from_the_strict_epoch() {
+    use crate::message_envelope::CanonicalMessageBundle;
+    use crate::metadata_vertex::writes_metadata_vertex;
+    quil_types::consensus::set_strict_validation_epoch_for_thread(Some(10));
+    // An application holding an owner key refuses the op before the epoch too.
+    crate::owner_key::set_owner_key_frame_for_thread(Some(u64::MAX));
+    let first = 10 * quil_types::consensus::epoch_length_frames();
+    let metadata = crate::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS;
+    let data = [0xBB; 32];
+    let bundle = |ops: Vec<Vec<u8>>| {
+        CanonicalMessageBundle {
+            requests: ops
+                .into_iter()
+                .map(|op| Some(CanonicalMessageRequest::wrap(op).unwrap()))
+                .collect(),
+            timestamp: 1,
+        }
+        .to_canonical_bytes()
+        .unwrap()
+    };
+    // Whether the data write of `bundle` is in the state after it ran.
+    let writes = |engine: &HypergraphExecutionEngine,
+                  crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
+                  domain: &[u8; 32],
+                  anchor: u64,
+                  bundle: &[u8]| {
+        let context = quil_types::execution::FrameExecutionContext {
+            frame_number: first + 5,
+            finalized_global_frame: Some(anchor),
+            venue: None,
+            shard: quil_types::execution::ShardPath::WHOLE,
+            pomw_basis: None,
+        };
+        let ran = engine
+            .process_message_with_context(context, &num_bigint::BigInt::from(0), domain, bundle)
+            .map(|_| ());
+        let location = quil_hypergraph::addressing::Location {
+            app_address: *domain,
+            data_address: data,
+        };
+        (crdt.get_vertex_data(&location).is_some(), ran)
+    };
+    for remove in [false, true] {
+        let (owner, write) = (FalconSigner::generate(), FalconSigner::generate());
+        let ops = |domain: &[u8; 32]| {
+            let op = if remove {
+                signed_vertex_remove(&write, domain, &metadata)
+            } else {
+                signed_vertex_add(&write, domain, &metadata)
+            };
+            bundle(vec![signed_vertex_add(&write, domain, &data), op])
+        };
+        let (engine, crdt, domain) = deployed_hypergraph(&owner, &write);
+        let judged = ops(&domain);
+        assert!(
+            writes_metadata_vertex(&domain, &judged),
+            "PREDICATE: a metadata vertex op (remove {remove}) was missed"
+        );
+        let (written, ran) = writes(&engine, &crdt, &domain, first - 1, &judged);
+        assert!(
+            written && ran.is_ok(),
+            "before the epoch the bundle (remove {remove}) applies: {ran:?}"
+        );
+        let (engine, crdt, domain) = deployed_hypergraph(&owner, &write);
+        let (written, ran) = writes(&engine, &crdt, &domain, first, &ops(&domain));
+        assert!(
+            !written && ran.is_err(),
+            "BUNDLE-APPLIED: from the epoch the bundle (remove {remove}) left its data write: \
+             {ran:?}"
+        );
+    }
+    let write = FalconSigner::generate();
+    let app = [0x42; 32];
+    let mut undecodable = signed_vertex_add(&write, &app, &metadata);
+    undecodable.truncate(undecodable.len() - 1);
+    for (what, op) in [
+        ("another address", signed_vertex_add(&write, &app, &data)),
+        (
+            "another domain",
+            signed_vertex_add(&write, &[0x43; 32], &metadata),
+        ),
+        ("an op that does not decode", undecodable),
+    ] {
+        assert!(
+            !writes_metadata_vertex(&app, &bundle(vec![op])),
+            "PREDICATE: {what} counts as a metadata vertex op"
+        );
+    }
+    quil_types::consensus::set_strict_validation_epoch_for_thread(None);
+}

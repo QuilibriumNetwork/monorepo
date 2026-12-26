@@ -1261,6 +1261,22 @@ impl Deeper {
         (Self::new(rig, &requests, dir), others)
     }
 
+    /// A voter at the rig's latest GLOBAL frame refuses the leader's body as a
+    /// live proposal, by the content rule `rule`.
+    fn assert_a_voter_refuses_by(&self, rule: &'static str) {
+        let voter = crate::frame_validator::BlsAppFrameValidator::new(
+            Arc::new(crate::test_support::TestProverRegistry::default()),
+            Arc::new(quil_crypto::FalconKeyConstructor),
+            Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+        )
+        .with_clock_store(self.rig.clock.clone());
+        assert_eq!(
+            voter.content_rule_escaped_now(&self.leaders),
+            Some((cf::ANCHOR + MAX_PRIVATE_CHAIN as u64, rule)),
+            "setup: a voter at the latest GLOBAL frame refuses the body"
+        );
+    }
+
     /// Hold the body with the leader's header and `requests`, sent by `member`.
     fn hold(&self, requests: Vec<MessageBundle>, member: &[u8]) -> Vec<u8> {
         let mut body = self.leaders.clone();
@@ -1329,6 +1345,25 @@ fn a_leaders_body_past_the_proof_cap_has_no_proof_verified() {
     );
     let verified = runs(deeper.dir.path());
     assert_eq!(verified, 0, "proofs verified of a body past the cap");
+}
+
+/// A notarized parent anchored before the proof cap frame, with more proofs
+/// than the cap, executes on a node past that frame, which refuses to vote
+/// for such a proposal: the notarized body is judged by its anchor.
+#[test]
+fn a_notarized_body_that_escapes_the_proof_cap_executes() {
+    let from = cf::ANCHOR + 2;
+    std::env::set_var("QUIL_PROOF_CAP_FRAME", from.to_string());
+    let past = crate::frame_bound::MAX_PROOF_UNITS as u8 + 1;
+    let (deeper, _) = Deeper::of_shields(past, past.into());
+    deeper.assert_a_voter_refuses_by("proof cap");
+    deeper.hold(deeper.leaders.requests.clone(), b"leader");
+    let prepared = deeper.prepare();
+    assert!(
+        prepared.is_ok(),
+        "NOTARIZED-REFUSED: {:?}",
+        prepared.err().map(|error| error.to_string())
+    );
 }
 
 /// With no other body held the parent is refused at its execution, by the
@@ -1414,6 +1449,27 @@ fn a_leaders_body_past_the_delivery_cap_is_refused() {
     assert!(
         refused.contains("more coin deliveries than a proposal may carry"),
         "{refused}"
+    );
+}
+
+/// So does one with more coin deliveries than the delivery cap, anchored
+/// before that cap's frame.
+#[test]
+fn a_notarized_body_that_escapes_the_delivery_cap_executes() {
+    let from = cf::ANCHOR + 2;
+    std::env::set_var("QUIL_DELIVERY_CAP_FRAME", from.to_string());
+    let fixtures = proven_deliveries(65, FILLER);
+    let dir = tempfile::tempdir().unwrap();
+    let absent = dir.path().join("absent-worker");
+    let rig = token_rig(Some(&fixtures.cited), absent, secs(2));
+    let deeper = Deeper::new(rig, &fixtures.bundles, dir);
+    deeper.assert_a_voter_refuses_by("delivery cap");
+    deeper.hold(deeper.leaders.requests.clone(), b"leader");
+    let prepared = deeper.prepare();
+    assert!(
+        prepared.is_ok(),
+        "NOTARIZED-REFUSED: {:?}",
+        prepared.err().map(|error| error.to_string())
     );
 }
 

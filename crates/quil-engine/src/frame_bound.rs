@@ -94,9 +94,11 @@ pub const MAX_PROOF_UNITS: usize = 64;
 pub(crate) const PAST_PROOF_CAP: &str = "more proofs than a proposal may carry";
 
 /// The GLOBAL frame from which a voter refuses a proposal past
-/// [`MAX_PROOF_UNITS`], judged by the proposal's own GLOBAL anchor. A leader
-/// of an earlier build proposes past it, so on mainnet it waits for the
-/// shard committees to run a release whose leaders keep to it;
+/// [`MAX_PROOF_UNITS`], judged by the proposal's own GLOBAL anchor and, when
+/// it votes, by its latest GLOBAL frame too
+/// ([`crate::frame_validator::BlsAppFrameValidator::content_rule_escaped_now`]).
+/// A leader of an earlier build proposes past it, so on mainnet it waits for
+/// the shard committees to run a release whose leaders keep to it;
 /// [`PROOF_CAP_FRAME_SETTING`] elsewhere, zero (always) by default.
 pub const MAINNET_PROOF_CAP_FRAME: Option<u64> = None;
 
@@ -133,13 +135,15 @@ pub fn init_proof_cap_frame(network: u8) -> u64 {
     *PROOF_CAP_FRAME.get_or_init(|| proof_cap_frame_for(network, proof_cap_setting().as_deref()))
 }
 
+fn proof_cap_frame() -> u64 {
+    // Not initialized: a test, judged as a test network is.
+    *PROOF_CAP_FRAME.get_or_init(|| proof_cap_frame_for(1, proof_cap_setting().as_deref()))
+}
+
 /// Whether members refuse a proposal anchored at GLOBAL frame `anchor` past
 /// [`MAX_PROOF_UNITS`]; never one that names no anchor (zero).
 pub fn proof_cap_binds_at(anchor: u64) -> bool {
-    // Not initialized: a test, judged as a test network is.
-    let from =
-        *PROOF_CAP_FRAME.get_or_init(|| proof_cap_frame_for(1, proof_cap_setting().as_deref()));
-    anchor != 0 && anchor >= from
+    anchor != 0 && anchor >= proof_cap_frame()
 }
 
 /// What the operations of `bundle`, a canonical message bundle, count toward
@@ -163,34 +167,34 @@ pub fn bundle_proof_units(bundle: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
-/// The proof units of `bundle`, a canonical message bundle, when no proposal
-/// anchored at GLOBAL frame `anchor` can carry it: it is past
-/// [`MAX_PROOF_UNITS`] by itself and members refuse it there.
-pub fn unproposable_proof_units(bundle: &[u8], anchor: u64) -> Option<usize> {
-    if !proof_cap_binds_at(anchor) {
-        return None;
-    }
-    Some(bundle_proof_units(bundle)).filter(|units| *units > MAX_PROOF_UNITS)
+/// The proof units of `bundles`, canonical message bundles, together when they
+/// are past [`MAX_PROOF_UNITS`]: the proof cap's judgement of a proposal's
+/// body, and of one bundle by itself.
+pub fn proof_units_past_cap<B: AsRef<[u8]>>(bundles: &[B]) -> Option<usize> {
+    let units = bundles
+        .iter()
+        .map(|bundle| bundle_proof_units(bundle.as_ref()))
+        .sum();
+    (units > MAX_PROOF_UNITS).then_some(units)
 }
 
-/// The proof units of `bundle`, a canonical message bundle, when a node
-/// whose latest GLOBAL frame is `latest` can propose it no more: it is past
-/// [`MAX_PROOF_UNITS`] by itself, and members refuse it at the lowest GLOBAL
-/// anchor the node still proposes at, `GLOBAL_ANCHOR_SAFETY_MARGIN` frames
-/// below `latest`. Up to then some proposal may carry it, so it is not
-/// refused. `latest` is read only for a bundle past the cap.
-pub fn never_proposable_proof_units(bundle: &[u8], latest: impl FnOnce() -> u64) -> Option<usize> {
-    let units = bundle_proof_units(bundle);
-    let margin = quil_execution::token_intrinsic::constants::GLOBAL_ANCHOR_SAFETY_MARGIN;
-    (units > MAX_PROOF_UNITS && proof_cap_binds_at(latest().saturating_sub(margin)))
-        .then_some(units)
+/// The proof units of `bundle`, a canonical message bundle, when it is past
+/// [`MAX_PROOF_UNITS`] by itself and this network has a proof cap frame,
+/// reached or not. Leaders and admission leave such a bundle out from then
+/// on: voters at that frame refuse a proposal carrying it whatever its
+/// anchor.
+pub fn unproposable_proof_units(bundle: &[u8]) -> Option<usize> {
+    if proof_cap_frame() == u64::MAX {
+        return None;
+    }
+    proof_units_past_cap(&[bundle])
 }
 
 /// Why a voter refuses a proposal past [`MAX_DELIVERIES_PER_FRAME`].
 pub(crate) const PAST_DELIVERY_CAP: &str = "more coin deliveries than a proposal may carry";
 
 /// The GLOBAL frame from which a voter refuses a proposal past
-/// [`MAX_DELIVERIES_PER_FRAME`], judged by the proposal's own GLOBAL anchor.
+/// [`MAX_DELIVERIES_PER_FRAME`], judged as [`MAINNET_PROOF_CAP_FRAME`] is.
 /// A leader of an earlier build may propose past it, so on mainnet it waits
 /// for the shard committees to run a release whose leaders keep to it;
 /// [`DELIVERY_CAP_FRAME_SETTING`] elsewhere, zero (always) by default.
@@ -229,13 +233,15 @@ pub fn init_delivery_cap_frame(network: u8) -> u64 {
         .get_or_init(|| delivery_cap_frame_for(network, delivery_cap_setting().as_deref()))
 }
 
+fn delivery_cap_frame() -> u64 {
+    // Not initialized: a test, judged as a test network is.
+    *DELIVERY_CAP_FRAME.get_or_init(|| delivery_cap_frame_for(1, delivery_cap_setting().as_deref()))
+}
+
 /// Whether members refuse a proposal anchored at GLOBAL frame `anchor` past
 /// [`MAX_DELIVERIES_PER_FRAME`]; never one that names no anchor (zero).
 pub fn delivery_cap_binds_at(anchor: u64) -> bool {
-    // Not initialized: a test, judged as a test network is.
-    let from = *DELIVERY_CAP_FRAME
-        .get_or_init(|| delivery_cap_frame_for(1, delivery_cap_setting().as_deref()));
-    anchor != 0 && anchor >= from
+    anchor != 0 && anchor >= delivery_cap_frame()
 }
 
 /// The coin deliveries of `bundle`, a canonical message bundle, which voters,
@@ -256,18 +262,28 @@ pub fn bundle_deliveries(bundle: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
-/// The coin deliveries of `bundle`, a canonical message bundle, when a node
-/// whose latest GLOBAL frame is `latest` can propose it no more: it is past
-/// [`MAX_DELIVERIES_PER_FRAME`] by itself, and members refuse it at the
-/// lowest GLOBAL anchor the node still proposes at
-/// ([`never_proposable_proof_units`]). `latest` is read only for a bundle
-/// past the cap.
-pub fn never_proposable_deliveries(bundle: &[u8], latest: impl FnOnce() -> u64) -> Option<usize> {
-    let deliveries = bundle_deliveries(bundle);
-    let margin = quil_execution::token_intrinsic::constants::GLOBAL_ANCHOR_SAFETY_MARGIN;
-    (deliveries > MAX_DELIVERIES_PER_FRAME
-        && delivery_cap_binds_at(latest().saturating_sub(margin)))
-    .then_some(deliveries)
+/// The coin deliveries of `bundles`, canonical message bundles, together when
+/// they are past [`MAX_DELIVERIES_PER_FRAME`]: the delivery cap's judgement of
+/// a proposal's body, and of one bundle by itself.
+pub fn deliveries_past_cap<B: AsRef<[u8]>>(bundles: &[B]) -> Option<usize> {
+    let deliveries = bundles
+        .iter()
+        .map(|bundle| bundle_deliveries(bundle.as_ref()))
+        .sum();
+    (deliveries > MAX_DELIVERIES_PER_FRAME).then_some(deliveries)
+}
+
+/// The coin deliveries of `bundle`, a canonical message bundle, when it is
+/// past [`MAX_DELIVERIES_PER_FRAME`] by itself and this network has a delivery
+/// cap frame, reached or not, as [`unproposable_proof_units`] judges proofs.
+/// Submission refuses such a bundle from then on. A leader never takes one,
+/// with or without that frame ([`DeliveryBudget`]), and a shard collects no
+/// arriving bundle that carries a delivery.
+pub fn unproposable_deliveries(bundle: &[u8]) -> Option<usize> {
+    if delivery_cap_frame() == u64::MAX {
+        return None;
+    }
+    deliveries_past_cap(&[bundle])
 }
 
 /// What decoding an application shard frame takes ([`check_frame`]).
@@ -851,7 +867,7 @@ impl FrameItemBudget {
 
 /// A proposal's running count of proof units, which keeps it within
 /// [`MAX_PROOF_UNITS`]. A bundle past that by itself is taken when no unit
-/// is, and then no other unit: below the proof cap frame members take such a
+/// is, and then no other unit: without a proof cap frame members take such a
 /// proposal, and the bundle would else age out unproposed.
 #[derive(Debug, Default)]
 pub struct ProofUnitBudget {
@@ -1454,10 +1470,11 @@ mod tests {
         assert_eq!(proof_cap_frame_for(1, Some("x")), 0);
     }
 
-    /// A bundle is unproposable from the proof cap frame and past the cap
-    /// only; a proposal naming no anchor is never held to it.
+    /// Once the proof cap frame is set a bundle past the cap is
+    /// unproposable; a proposal is held to it from that frame, and never
+    /// when it names no anchor.
     #[test]
-    fn a_bundle_is_unproposable_past_the_cap_from_the_frame() {
+    fn a_bundle_past_the_cap_is_unproposable_once_the_frame_is_set() {
         std::env::set_var(PROOF_CAP_FRAME_SETTING, "100");
         let transfers = |count: usize| {
             let tp = quil_execution::token_engine::TYPE_LATTICE_TRANSACTION;
@@ -1470,23 +1487,16 @@ mod tests {
             ])
         };
         let over = transfers(MAX_PROOF_UNITS + 1);
-        assert_eq!(unproposable_proof_units(&over, 100), Some(65));
-        assert_eq!(unproposable_proof_units(&over, 99), None);
-        assert_eq!(unproposable_proof_units(&over, 0), None);
-        assert_eq!(
-            unproposable_proof_units(&transfers(MAX_PROOF_UNITS), 100),
-            None
-        );
-        assert_eq!(bundle_proof_units(&[1, 2, 3]), 0);
-
-        // A node at frame 103 still proposes at anchor 99.
-        assert_eq!(never_proposable_proof_units(&over, || 104), Some(65));
-        assert_eq!(never_proposable_proof_units(&over, || 103), None);
-        assert_eq!(never_proposable_proof_units(&over, || 3), None);
         let at = transfers(MAX_PROOF_UNITS);
+        assert_eq!(unproposable_proof_units(&over), Some(65));
+        assert_eq!(unproposable_proof_units(&at), None);
+        assert_eq!(bundle_proof_units(&[1, 2, 3]), 0);
+        assert_eq!(proof_units_past_cap(&[&at]), None);
+        assert_eq!(proof_units_past_cap(&[&at, &transfers(1)]), Some(65));
         assert_eq!(
-            never_proposable_proof_units(&at, || unreachable!("read for a bundle within the cap")),
-            None
+            [0, 99, 100].map(proof_cap_binds_at),
+            [false, false, true],
+            "a proposal's own anchor"
         );
     }
 
@@ -1522,10 +1532,11 @@ mod tests {
         assert_eq!(delivery_cap_frame_for(1, Some("x")), 0);
     }
 
-    /// A bundle is unproposable from the delivery cap frame and past the cap
-    /// only, whatever else it carries; the latest frame is read for no other.
+    /// Once the delivery cap frame is set a bundle past the cap is
+    /// unproposable, whatever else it carries; a proposal is held to it from
+    /// that frame, and never when it names no anchor.
     #[test]
-    fn a_bundle_is_unproposable_past_the_delivery_cap_from_the_frame() {
+    fn a_bundle_past_the_delivery_cap_is_unproposable_once_the_frame_is_set() {
         std::env::set_var(DELIVERY_CAP_FRAME_SETTING, "100");
         let of = |tp: u32, count: usize| {
             vec![
@@ -1545,16 +1556,49 @@ mod tests {
         assert_eq!(bundle_deliveries(&canonical(of(transfer, 65))), 0);
         assert_eq!(bundle_deliveries(&[1, 2, 3]), 0);
 
-        // A node at frame 103 still proposes at anchor 99.
-        assert_eq!(never_proposable_deliveries(&over, || 104), Some(65));
-        assert_eq!(never_proposable_deliveries(&over, || 103), None);
-        assert_eq!(never_proposable_deliveries(&over, || 3), None);
-        assert!(!delivery_cap_binds_at(0));
         let at = canonical(of(delivery, MAX_DELIVERIES_PER_FRAME));
+        assert_eq!(unproposable_deliveries(&over), Some(65));
+        assert_eq!(unproposable_deliveries(&at), None);
+        assert_eq!(deliveries_past_cap(&[&at]), None);
+        let one = canonical(of(delivery, 1));
+        assert_eq!(deliveries_past_cap(&[&at, &one]), Some(65));
         assert_eq!(
-            never_proposable_deliveries(&at, || unreachable!("read for a bundle within the cap")),
-            None
+            [0, 99, 100].map(delivery_cap_binds_at),
+            [false, false, true],
+            "a proposal's own anchor"
         );
+    }
+
+    /// Without a proof cap frame no bundle is unproposable.
+    #[test]
+    fn without_a_proof_cap_frame_every_bundle_is_proposable() {
+        std::env::set_var(PROOF_CAP_FRAME_SETTING, u64::MAX.to_string());
+        let tp = quil_execution::token_engine::TYPE_LATTICE_TRANSACTION;
+        let over = canonical(vec![
+            Some(CanonicalMessageRequest {
+                inner_type_prefix: tp,
+                inner_bytes: tp.to_be_bytes().to_vec(),
+            });
+            MAX_PROOF_UNITS + 1
+        ]);
+        assert_eq!(proof_units_past_cap(&[&over]), Some(65));
+        assert_eq!(unproposable_proof_units(&over), None);
+    }
+
+    /// Without a delivery cap frame no bundle is refused for its deliveries.
+    #[test]
+    fn without_a_delivery_cap_frame_no_bundle_is_unproposable() {
+        std::env::set_var(DELIVERY_CAP_FRAME_SETTING, u64::MAX.to_string());
+        let tp = quil_execution::token_intrinsic::constants::TYPE_COIN_DELIVERY;
+        let over = canonical(vec![
+            Some(CanonicalMessageRequest {
+                inner_type_prefix: tp,
+                inner_bytes: tp.to_be_bytes().to_vec(),
+            });
+            MAX_DELIVERIES_PER_FRAME + 1
+        ]);
+        assert_eq!(deliveries_past_cap(&[&over]), Some(65));
+        assert_eq!(unproposable_deliveries(&over), None);
     }
 
     /// Refusals are logged at the first, then once per interval with the
