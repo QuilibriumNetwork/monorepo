@@ -1297,6 +1297,7 @@ impl P2PNode {
                                     .inc();
                                 swarm_metrics.connected_peers.set(count as i64);
                                 debug!(%peer_id, peers = count, "peer connected");
+                                log_first_peer();
                             }
                             libp2p::swarm::SwarmEvent::ConnectionClosed { peer_id, connection_id, cause, endpoint, num_established, .. } => {
                                 crate::autonat_servers::apply(
@@ -1887,6 +1888,18 @@ impl P2PNode {
             .await?;
         let port = handle.bound_port(transport, family).await?;
         Ok((handle, inbound, port))
+    }
+}
+
+/// Logs, once per start, that a first peer connected: until then the node
+/// can neither sync from the network nor hear its shards.
+fn log_first_peer() {
+    static LOGGED: quil_types::process_start::Once = quil_types::process_start::Once::new();
+    if LOGGED.first() {
+        info!(
+            since_start_secs = quil_types::process_start::secs(),
+            "first peer connected since this process started"
+        );
     }
 }
 

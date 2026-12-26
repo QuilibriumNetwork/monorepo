@@ -9,6 +9,7 @@ pub mod lock_holders;
 pub mod lock_patience;
 pub mod lock_wait;
 pub mod p2p;
+pub mod process_start;
 pub mod proto;
 pub mod protojson;
 pub mod reward_ring;

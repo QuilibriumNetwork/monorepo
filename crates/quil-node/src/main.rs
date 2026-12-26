@@ -27,6 +27,7 @@ mod archive_pace;
 mod forest_sync;
 mod prover_message_transport_prod;
 mod prover_tree_syncer_prod;
+mod sync_spent;
 
 mod util;
 
@@ -99,6 +100,7 @@ fn memory_worker_count(config: &quil_config::Config, args: &Args) -> i32 {
 }
 
 fn main() -> anyhow::Result<ExitCode> {
+    quil_types::process_start::mark();
     // A native lattice build compiled for CPU features this host lacks dies
     // with SIGILL in its first proof: refuse before anything runs, the proof
     // worker mode included. The error prints as one line on stderr. Linux
