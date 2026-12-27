@@ -244,6 +244,9 @@ pub struct SharedWorkerExecution {
     /// The pacing of recoveries whose attempts stop at a shard frame no
     /// archive serves, by shard.
     archive_gaps: Arc<Mutex<HashMap<Vec<u8>, ArchiveGapPacing>>>,
+    /// The session whose base state this worker seeks, and the archives that
+    /// did not supply it.
+    base_state_asked: Arc<Mutex<([u8; 32], std::collections::BTreeSet<String>)>>,
 }
 
 /// An archive recovery turn as its holder's recovery sees it
@@ -1604,6 +1607,25 @@ pub fn recovery_source(source: &str) {
     });
 }
 
+/// How many archives, the one the recovery on this task reads from included,
+/// did not supply the base state of `session`; elsewhere 0.
+pub(crate) fn base_state_unsupplied(session: [u8; 32]) -> usize {
+    RECOVERING
+        .try_with(|s| {
+            let source = s.snapshot().recovery.map(|r| r.source);
+            let mut asked = s
+                .base_state_asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if asked.0 != session {
+                *asked = (session, Default::default());
+            }
+            asked.1.extend(source.filter(|source| !source.is_empty()));
+            asked.1.len()
+        })
+        .unwrap_or(0)
+}
+
 /// `leaves` more leaves installed durably by the recovery on this task;
 /// elsewhere nothing.
 pub fn recovery_installed(leaves: u64) {
@@ -1811,6 +1833,24 @@ mod restart_readiness_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each archive counts once for a session's base state, and a new session
+    /// starts over.
+    #[tokio::test]
+    async fn an_archive_without_the_base_state_counts_once_a_session() {
+        let shared = SharedWorkerExecution::default();
+        let mut counts = Vec::new();
+        for (session, source) in [(1, "a"), (1, "b"), (1, "a"), (2, "a")] {
+            let attempt = async {
+                recovery_source(source);
+                counts.push(base_state_unsupplied([session; 32]));
+                Ok(ShardRecoveryProgress::NotReady("absent"))
+            };
+            shared.recovering(&[7], attempt).await.unwrap();
+        }
+        assert_eq!(counts, [1, 2, 2, 1], "archives_miscounted");
+        assert_eq!(base_state_unsupplied([1; 32]), 0);
+    }
 
     /// Each report names the build the worker's process runs: the release
     /// the node's health report gives, and its source commit once recorded.
@@ -2841,7 +2881,7 @@ mod tests",
         assert!(written.len() >= 8, "{written:?}");
         written.extend(literals(phase, "(", ')'));
         let chained = literals(chain, "{", '}');
-        assert_eq!(chained.len(), 11, "{chain}");
+        assert_eq!(chained.len(), 12, "{chain}");
         written.extend(
             chained
                 .into_iter()

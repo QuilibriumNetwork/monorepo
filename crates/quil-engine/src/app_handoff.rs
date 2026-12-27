@@ -1000,11 +1000,12 @@ pub async fn recover_sealed_history(
     Ok(installed)
 }
 
-/// Frames past a checkpoint that [`own_session_chain`] and
-/// [`earlier_sessions_head`] walk at most: a longer local chain is not taken
-/// as the session's own, nor as an earlier session's. Sessions seen on
-/// mainnet ran a few hundred frames past their fence.
-const MAX_OWN_CHAIN_FRAMES: u64 = 4096;
+/// Frames past a checkpoint that [`own_session_chain`],
+/// [`applied_old_lineage`] and [`earlier_sessions_head`] walk at most: a
+/// longer local chain is not taken as the session's own, nor as an earlier
+/// session's. Sessions seen on mainnet ran a few hundred frames past their
+/// fence.
+pub(crate) const MAX_OWN_CHAIN_FRAMES: u64 = 4096;
 
 /// The prefix of [`fence_rewind`]'s refusal of the frames at a fence.
 const FENCE_FRAMES_DIFFER: &str = "local frames at the fence differ from the fenced frame";
@@ -2349,6 +2350,384 @@ pub fn origin_anchors(
     Ok(anchors)
 }
 
+/// What a session of a re-created shard starts from. A split or merge can
+/// name a filter that ran before: its new session is based at the filter's
+/// last sealed frame, while its state is that of the other shards it was
+/// authorized from. Nothing a member holds under the filter is that state,
+/// and the filter's own frame at the base only numbers the chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InheritedBase {
+    /// The session's id.
+    pub session: [u8; 32],
+    pub generation: u64,
+    pub frame: u64,
+    /// The identity GLOBAL sealed for the filter's frame at the base.
+    pub digest: [u8; 32],
+    /// The origins' sealed state ([`origin_anchors`]); empty when any part
+    /// has no certified roots.
+    pub anchors: Vec<(Vec<u8>, [[u8; 32]; 4])>,
+    /// This member's committed state is the origins' sealed state.
+    pub state_held: bool,
+    /// This member holds the filter's frame at the base, its clock head there
+    /// or on the session's own frames past it.
+    pub frame_held: bool,
+    /// GLOBAL executed a frame of the session: archives serve its state.
+    pub executed: bool,
+}
+
+impl InheritedBase {
+    /// Whether this member holds all its session starts from.
+    pub fn held(&self) -> bool {
+        self.state_held && self.frame_held
+    }
+
+    /// Whether GLOBAL sealed roots for all of the state, and this member's
+    /// differ from them.
+    pub fn state_refused(&self) -> bool {
+        !self.anchors.is_empty() && !self.state_held
+    }
+}
+
+/// The [`InheritedBase`] of `filter`'s current session, for a member whose
+/// cursor is at or below it. `None` when the session continues the filter's
+/// own chain, starts at frame 0, or `cursor` is past its base.
+pub fn inherited_base(
+    global: &Arc<HypergraphCrdt>,
+    shard: &Arc<HypergraphCrdt>,
+    clock: &dyn ClockStore,
+    filter: &[u8],
+    cursor: u64,
+) -> Result<Option<InheritedBase>> {
+    let view = CommittedView::capture(global)?;
+    let Some(session) = handoff::head(&view, filter)? else {
+        return Ok(None);
+    };
+    if cursor > session.base_frame {
+        return Ok(None);
+    }
+    let Some(digest) = inherited_base_digest(&view, &session)? else {
+        return Ok(None);
+    };
+    let anchors = origin_anchors(global, filter)?;
+    let mut state_held = !anchors.is_empty();
+    for (source, roots) in &anchors {
+        state_held = state_held && shard.capture_committed_shard(source)?.roots == *roots;
+    }
+    let frame_held = holds_base_frame(clock, &session, &digest).unwrap_or_else(|error| {
+        // Not held: the recovery fetches it and stores it anew.
+        if let Some(attempts) =
+            crate::bounded_warn::due("re-created-shard-base-unread", filter, &[])
+        {
+            tracing::warn!(
+                filter = hex::encode(filter), generation = session.generation,
+                base_frame = session.base_frame, attempts, %error, scope = "this node",
+                action = "none once this shard's consensus starts; if its start refusals persist, \
+                          check this node's store and report this line",
+                "the shard's base frame cannot be read: this worker fetches it from an archive",
+            );
+        }
+        false
+    });
+    let id = session.id()?;
+    Ok(Some(InheritedBase {
+        session: id,
+        generation: session.generation,
+        frame: session.base_frame,
+        digest,
+        anchors,
+        state_held,
+        frame_held,
+        executed: handoff::session_tip(&view, &id)?.is_some(),
+    }))
+}
+
+/// Whether this member holds the frame `digest` names at `session`'s base,
+/// its clock head there or past it.
+fn holds_base_frame(clock: &dyn ClockStore, session: &Session, digest: &[u8; 32]) -> Result<bool> {
+    let filter = &session.filter;
+    match clock.get_shard_clock_frame(filter, session.base_frame, false) {
+        Ok(frame) => Ok(is_frame(&frame, filter, session.base_frame, digest)?
+            && clock
+                .get_latest_shard_clock_frame_number(filter)?
+                .is_some_and(|head| head >= session.base_frame)),
+        Err(QuilError::NotFound(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The identity GLOBAL sealed for the frame at `session`'s base, when the
+/// session has an [`InheritedBase`].
+fn inherited_base_digest(view: &CommittedView, session: &Session) -> Result<Option<[u8; 32]>> {
+    if session.generation == 0 || session.base_frame == 0 {
+        return Ok(None);
+    }
+    let origins = match effective_origins(view, session) {
+        Ok(effective) => effective.origins,
+        Err(QuilError::ExecutionUnavailable(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if origins.is_empty()
+        || origins
+            .iter()
+            .any(|(source, _)| source.filter == session.filter)
+    {
+        return Ok(None);
+    }
+    sealed_frame_digest_in(view, &session.filter, session.base_frame)
+}
+
+/// Drop what a member holds of the old shard past the [`InheritedBase`] of
+/// `filter`'s current session: frames an old session finalized above the last
+/// one GLOBAL sealed. They are none of the session's, whose first frame names
+/// its genesis, and a start reads them as its head and refuses it. A member
+/// that applied some goes back to the base first, without the records it made
+/// of them; the state there is its origins', which a sync installs. One on
+/// the session's own state drops those above it
+/// ([`drop_old_frames_above`]). `None` when the session has no such base,
+/// or this member keeps what it holds.
+pub fn drop_old_lineage_past_base(
+    global: &Arc<HypergraphCrdt>,
+    shard: &Arc<HypergraphCrdt>,
+    clock: &dyn ClockStore,
+    filter: &[u8],
+) -> Result<Option<FenceRewind>> {
+    let view = CommittedView::capture(global)?;
+    let Some(session) = handoff::head(&view, filter)? else {
+        return Ok(None);
+    };
+    let Some(digest) = inherited_base_digest(&view, &session)? else {
+        return Ok(None);
+    };
+    let base = Checkpoint {
+        frame: session.base_frame,
+        view: 0,
+        digest,
+        state_roots: [[0; 32]; 4],
+        history_root: [0; 32],
+    };
+    let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(filter);
+    let cursor = shard.read_frame_cursor(&cursor_key)?;
+    if cursor > base.frame {
+        let vouched = handoff::session_tip(&view, &session.id()?)?
+            .is_some_and(|tip| holds_executed_tip(clock, &session, &base, &tip, cursor));
+        let old = if vouched {
+            Some(false)
+        } else {
+            applied_old_lineage(clock, &session, &base, cursor)
+        };
+        match old {
+            Some(true) => {}
+            Some(false) => return drop_old_frames_above(clock, &session, cursor),
+            None => return Ok(None),
+        }
+        // The cursor moves last: interrupted before it, this repeats.
+        delete_frame_records(shard, clock, filter, base.frame + 1, cursor)?;
+        shard.checkpoint_frame_cursor(base.frame, &cursor_key)?;
+    }
+    drop_unapplied_past_fence(clock, &session, &base).map(Some)
+}
+
+/// Whether the state of a member at `cursor`, past `base`, is the old
+/// shard's; `None` when nothing tells. A frame after the base that names
+/// `session`'s genesis says no. Else the certificate nearest the cursor's
+/// frame tells, below it and then above, but only over held frames that each
+/// link to the next ([`crate::frame_validator::app_frame_links_to_child`]);
+/// linked down to the frame after the base, the state is the old shard's. An
+/// archive checkpoint is installed at a frame that may carry no certificate,
+/// over old frames it does not link to: judged by one of those, the
+/// session's own state was dropped at the next start. When nothing linked
+/// tells, the state stays, with a bounded warning, since nothing replaces it
+/// if it is the old shard's. A frame that cannot be read tells nothing
+/// either, and the warning names it: once this member's history is audited a
+/// start needs none of these frames but its head, and returned, the error
+/// refused it for good.
+fn applied_old_lineage(
+    clock: &dyn ClockStore,
+    session: &Session,
+    base: &Checkpoint,
+    cursor: u64,
+) -> Option<bool> {
+    use crate::frame_validator::app_frame_links_to_child;
+    let mut unread = None;
+    let mut held = |number: u64| {
+        held_header(clock, &session.filter, number).unwrap_or_else(|error| {
+            unread.get_or_insert(error);
+            None
+        })
+    };
+    if held(base.frame + 1).is_some_and(|first| first.parent_selector == session.genesis) {
+        return Some(false);
+    }
+    let limit = MAX_OWN_CHAIN_FRAMES as usize;
+    let mut child = None;
+    for number in (base.frame + 1..=cursor).rev().take(limit) {
+        let Some(header) = held(number).filter(|header| {
+            child
+                .as_ref()
+                .is_none_or(|child| app_frame_links_to_child(header, child))
+        }) else {
+            break;
+        };
+        if let Some(generation) = certified_generation(&header) {
+            return Some(generation < session.generation);
+        }
+        if number == base.frame + 1 {
+            return Some(true);
+        }
+        child = Some(header);
+    }
+    let mut parent = held(cursor);
+    for number in (cursor + 1..).take(limit) {
+        let Some(below) = parent else {
+            break;
+        };
+        parent = held(number).filter(|header| app_frame_links_to_child(&below, header));
+        if let Some(generation) = parent.as_ref().and_then(certified_generation) {
+            return Some(generation < session.generation);
+        }
+    }
+    if let Some(attempts) =
+        crate::bounded_warn::due("re-created-shard-state-undecided", &session.filter, &[])
+    {
+        let unread = unread.map_or_else(|| "none".to_string(), |error| error.to_string());
+        tracing::warn!(
+            filter = hex::encode(&session.filter), generation = session.generation,
+            base_frame = base.frame, local_head = cursor, attempts, walk_limit = MAX_OWN_CHAIN_FRAMES,
+            failed_read = %unread, scope = "this node",
+            action = "compare local_head with the shard's frame on another node: none while it advances; \
+                      if it stays, this worker may hold the old shard's state, which nothing replaces: \
+                      report this line",
+            "cannot tell whether this worker's state is of this session or of the shard before it was \
+             re-created: no certified frame it holds links to its head; the state is kept",
+        );
+    }
+    None
+}
+
+/// Drop the old shard's frames that a member on `session`'s own state at
+/// `cursor` holds above it: an archive checkpoint is installed below them,
+/// and the highest stays the clock head, which a start refuses until the
+/// shard passes it. From the head down to the first frame not shown to be
+/// old, those go that carry an older generation's certificate, or link up or
+/// down to one that does; the head becomes the frame below them. Frames that
+/// link down to the cursor's stay. So does all of it when a frame on the way
+/// cannot be read, with a bounded warning. `None` when nothing was dropped.
+fn drop_old_frames_above(
+    clock: &dyn ClockStore,
+    session: &Session,
+    cursor: u64,
+) -> Result<Option<FenceRewind>> {
+    let (stored, lowest, head) = match old_frames_above(clock, session, cursor) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            if let Some(attempts) = crate::bounded_warn::due(
+                "re-created-shard-frames-above-unread",
+                &session.filter,
+                &[],
+            ) {
+                tracing::warn!(
+                    filter = hex::encode(&session.filter), generation = session.generation,
+                    local_head = cursor, attempts, %error, scope = "this node",
+                    action = "none while local_head advances; if consensus start refusals of this shard \
+                              persist, report them with this line",
+                    "cannot tell whether this worker holds frames of the shard before it was re-created \
+                     above its state: a frame there cannot be read; they are kept",
+                );
+            }
+            return Ok(None);
+        }
+    };
+    // Its finalized records are told by what they extend: never `head`,
+    // which the session's own next frame extends.
+    let fenced = lowest.parent_selector.as_slice().try_into();
+    let fenced = fenced.unwrap_or_default();
+    clock.set_latest_shard_clock_frame_number(&session.filter, head)?;
+    clock.delete_shard_clock_frame_range(&session.filter, lowest.frame_number, stored + 1)?;
+    Ok(Some(FenceRewind::Unapplied {
+        fence: head,
+        fenced,
+        generation: session.generation,
+        dropped: stored - lowest.frame_number + 1,
+    }))
+}
+
+/// The clock head, the lowest of the frames [`drop_old_frames_above`] drops
+/// below it and the highest held below that one; `None` when none goes.
+fn old_frames_above(
+    clock: &dyn ClockStore,
+    session: &Session,
+    cursor: u64,
+) -> Result<Option<(u64, quil_types::proto::global::FrameHeader, u64)>> {
+    use crate::frame_validator::app_frame_links_to_child;
+    let held = |number: u64| held_header(clock, &session.filter, number);
+    let limit = MAX_OWN_CHAIN_FRAMES as usize;
+    let Some(stored) = clock
+        .get_latest_shard_clock_frame_number(&session.filter)
+        .map_err(|error| unreadable(&session.filter, "latest frame number", error))?
+        .filter(|&stored| stored > cursor)
+    else {
+        return Ok(None);
+    };
+    let mut lowest = None;
+    // The frame above, and whether it is shown to be old.
+    let mut above: Option<(quil_types::proto::global::FrameHeader, bool)> = None;
+    for number in (cursor + 1..=stored).rev().take(limit) {
+        let header = held(number)?;
+        let linked = header
+            .as_ref()
+            .zip(above.as_ref())
+            .and_then(|(header, (child, old))| {
+                app_frame_links_to_child(header, child).then_some(*old)
+            });
+        // An uncertified run ends without a link to an old frame.
+        if matches!(above, Some((_, false))) && linked.is_none() {
+            break;
+        }
+        above = match header {
+            Some(header) => {
+                let old = match certified_generation(&header) {
+                    Some(generation) if generation >= session.generation => break,
+                    Some(_) => true,
+                    None => linked == Some(true),
+                };
+                if old {
+                    lowest = Some(header.clone());
+                }
+                Some((header, old))
+            }
+            None => None,
+        };
+    }
+    let Some(lowest) = lowest else {
+        return Ok(None);
+    };
+    if held(cursor)?.is_some_and(|own| app_frame_links_to_child(&own, &lowest)) {
+        return Ok(None);
+    }
+    for number in (cursor..lowest.frame_number).rev().take(limit) {
+        if held(number)?.is_some() {
+            return Ok(Some((stored, lowest, number)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `frame` is `filter`'s frame `number` of identity `digest`.
+pub(crate) fn is_frame(
+    frame: &quil_types::proto::global::AppShardFrame,
+    filter: &[u8],
+    number: u64,
+    digest: &[u8; 32],
+) -> Result<bool> {
+    let Some(header) = frame.header.as_ref() else {
+        return Ok(false);
+    };
+    Ok(header.address == filter
+        && header.frame_number == number
+        && quil_crypto::poseidon::hash_bytes_to_32(&header.output)? == *digest)
+}
+
 /// A shard head past its session's fence that this node cannot rewind: the
 /// frames above the fence are the fenced predecessor's, which the fence
 /// discarded, and the frames or state the rewind needs are not held here.
@@ -3436,6 +3815,41 @@ pub(crate) fn commit_clock_head(
     txn.commit()
 }
 
+/// Delete what this member recorded of `filter`'s frames `from..=to` as it
+/// applied them: relay records (fee total, settlements, spends, accumulator
+/// digest) and shard commits.
+fn delete_frame_records(
+    shard: &Arc<HypergraphCrdt>,
+    clock: &dyn ClockStore,
+    filter: &[u8],
+    from: u64,
+    to: u64,
+) -> Result<()> {
+    use quil_store::encoding;
+    let app = filter
+        .get(..32)
+        .ok_or_else(|| QuilError::InvalidArgument("not a shard filter".into()))?;
+    let records = clock.new_transaction(false)?;
+    for frame in from..=to {
+        for key in [
+            encoding::clock_shard_frame_fee_total_key(filter, frame),
+            encoding::clock_shard_frame_settlements_key(filter, frame),
+            encoding::clock_shard_frame_spends_key(filter, frame),
+            encoding::clock_shard_frame_accumulator_key(filter, frame),
+        ] {
+            if let Err(error) = records.delete(&key) {
+                let _ = records.abort();
+                return Err(error);
+            }
+        }
+    }
+    records.commit()?;
+    for frame in from..=to {
+        shard.invalidate_domain_shard_commit(frame, app)?;
+    }
+    Ok(())
+}
+
 /// The local frames a rebase dropped, `from..=to`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rebased {
@@ -3469,9 +3883,6 @@ pub fn rebase_for_reanchor(
     discard_above: impl FnOnce(u64) -> Result<()>,
 ) -> Result<Rebased> {
     use quil_store::encoding;
-    let app = filter
-        .get(..32)
-        .ok_or_else(|| QuilError::InvalidArgument("a re-anchor needs a shard filter".into()))?;
     if anchor < marker.fence {
         return Err(QuilError::InvalidArgument(
             "a re-anchor never anchors below its fence".into(),
@@ -3490,24 +3901,7 @@ pub fn rebase_for_reanchor(
     let top = cursor.max(stored).max(marker.from_cursor);
     let from = anchor.min(marker.fence.saturating_add(1));
     if from <= top {
-        let records = clock.new_transaction(false)?;
-        for frame in from..=top {
-            for key in [
-                encoding::clock_shard_frame_fee_total_key(filter, frame),
-                encoding::clock_shard_frame_settlements_key(filter, frame),
-                encoding::clock_shard_frame_spends_key(filter, frame),
-                encoding::clock_shard_frame_accumulator_key(filter, frame),
-            ] {
-                if let Err(error) = records.delete(&key) {
-                    let _ = records.abort();
-                    return Err(error);
-                }
-            }
-        }
-        records.commit()?;
-        for frame in from..=top {
-            shard.invalidate_domain_shard_commit(frame, app)?;
-        }
+        delete_frame_records(shard, clock, filter, from, top)?;
         clock.delete_shard_clock_frame_range(filter, from, top + 1)?;
     }
     // Before the cursor moves: a crash after it would leave records above

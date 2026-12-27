@@ -723,6 +723,21 @@ pub(crate) trait ShardRecoveryTarget: Send + Sync {
     /// A sync installed the predecessor's sealed state at the checkpoint
     /// `frame`, where the worker's cursor is.
     fn sealed_state_installed(&self, _frame: u64) {}
+    /// What the worker's session starts from, when its shard was re-created
+    /// by a split or merge and the worker does not hold it
+    /// (`app_handoff::InheritedBase`).
+    async fn unstaged_inherited_base(&self) -> Result<Option<crate::app_handoff::InheritedBase>> {
+        Ok(None)
+    }
+    /// The state `session` starts from is installed; `frame`: the shard's
+    /// frame at its base, unless the worker held it.
+    async fn inherited_base_synced(
+        &self,
+        _session: [u8; 32],
+        _frame: Option<AppShardFrame>,
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Retries materializing the frame after the worker's cursor when its
     /// last attempt stopped to wait for this node's proof verification, the
     /// frame committed and kept: that frame while it still waits; `None`
@@ -808,6 +823,16 @@ impl ShardRecoveryTarget for crate::app_engine::AppEngineHandle {
         self.send(crate::app_engine::AppEngineMessage::ShardSyncCompleted {
             synced_to_frame: frame,
         });
+    }
+    async fn unstaged_inherited_base(&self) -> Result<Option<crate::app_handoff::InheritedBase>> {
+        crate::app_engine::AppEngineHandle::unstaged_inherited_base(self).await
+    }
+    async fn inherited_base_synced(
+        &self,
+        session: [u8; 32],
+        frame: Option<AppShardFrame>,
+    ) -> Result<()> {
+        self.complete_inherited_base(session, frame).await
     }
     async fn retry_proof_wait(&self) -> Option<u64> {
         crate::app_engine::AppEngineHandle::retry_proof_wait(self).await
@@ -1186,6 +1211,32 @@ pub(crate) async fn recover_shard_from_latest(
         return handed_back(install_sealed_state(&syncer, filter, mismatch, target).await);
     }
     let sync_wait = &GlobalSyncWait::default();
+    // The latest frame archives hold of a re-created shard is its old one,
+    // which GLOBAL sealed: installed as a checkpoint, it brings the state from
+    // before the shard was split or merged away.
+    match waiting_out_global_sync(
+        sync_wait,
+        target,
+        filter,
+        target.materialized(),
+        "session base lookup",
+        || target.unstaged_inherited_base(),
+    )
+    .await
+    {
+        Ok(None) => {}
+        Ok(Some(base)) => {
+            return handed_back(install_inherited_base(&syncer, filter, base, target).await)
+        }
+        Err(error)
+            if quil_execution::global_intrinsic::handoff::global_sync_in_progress(&error) =>
+        {
+            return Ok(ShardRecoveryProgress::NotReady(
+                crate::worker_execution::GLOBAL_SYNC_STILL_INSTALLING,
+            ));
+        }
+        Err(error) => return Err(error),
+    }
     let local = replayed_lineage(filter, local, target).await;
     // A worker that has materialized no frame and whose state is not the
     // pre-state of the shard's first frame has nothing a replay can reach:
@@ -1451,6 +1502,74 @@ async fn install_sealed_state(
     Ok(ShardRecoveryProgress::SealedStateInstalled {
         frame: mismatch.frame,
     })
+}
+
+/// Install what the session of a re-created shard starts from (`base`): the
+/// shard's own frame at the base, which numbers its chain, and its origins'
+/// state, which neither that frame nor any other of the shard attests.
+async fn install_inherited_base(
+    syncer: &dyn ProverTreeSyncer,
+    filter: &[u8],
+    base: crate::app_handoff::InheritedBase,
+    target: &dyn ShardRecoveryTarget,
+) -> Result<ShardRecoveryProgress> {
+    use crate::worker_execution::recovery_phase;
+    let frame = if base.frame_held {
+        None
+    } else {
+        recovery_phase("fetching_checkpoint");
+        match syncer.get_app_shard_frame(filter, base.frame).await? {
+            Some(frame) => Some(frame),
+            None => return Ok(ShardRecoveryProgress::NotReady(BASE_FRAME_UNAVAILABLE)),
+        }
+    };
+    let pinned = if base.state_held {
+        true
+    } else if base.anchors.is_empty() {
+        match sync_origins(syncer, filter, &base.anchors).await? {
+            Ok(pinned) => pinned,
+            Err(reason) => return Ok(ShardRecoveryProgress::NotReady(reason)),
+        }
+    } else {
+        recovery_phase("installing_leaves");
+        if let Some(unsynced) = sync_pinned_origins(syncer, &base.anchors).await? {
+            log_base_state_wait(filter, &base, &unsynced);
+            return Ok(ShardRecoveryProgress::NotReady(BASE_STATE_UNAVAILABLE));
+        }
+        true
+    };
+    target.inherited_base_synced(base.session, frame).await?;
+    Ok(ShardRecoveryProgress::Inherited { pinned })
+}
+
+/// Why a re-created shard's base was not staged.
+pub(crate) const BASE_FRAME_UNAVAILABLE: &str =
+    "no archive serves the shard's frame its session is based at";
+
+/// Why a re-created shard's base was not staged: an archive that lags, one
+/// that no longer keeps the sealed state and a failed read look alike from
+/// here, and copies of such archives can differ, so members that started from
+/// them could too.
+pub(crate) const BASE_STATE_UNAVAILABLE: &str =
+    "the archive did not supply the state GLOBAL sealed for the session's base; another is asked next";
+
+/// Log that a re-created shard waits for its origins' sealed state.
+fn log_base_state_wait(
+    filter: &[u8],
+    base: &crate::app_handoff::InheritedBase,
+    unsynced: &UnsyncedOrigin<'_>,
+) {
+    let archives_asked = crate::worker_execution::base_state_unsupplied(base.session);
+    let Some(attempts) = crate::bounded_warn::due(BASE_STATE_UNAVAILABLE, filter, &[]) else {
+        return;
+    };
+    tracing::warn!(filter = %hex::encode(filter), session_generation = base.generation, base_frame = base.frame,
+        source = %hex::encode(unsynced.source), sealed_roots = ?unsynced.sealed_roots(),
+        failure = %unsynced.failure, archives_asked, attempts, scope = "archive",
+        action = "it retries at another archive; it ends when one supplies the sealed state, or when GLOBAL \
+            executes a frame of this session, whose state archives then serve; if it persists, ask an archive \
+            operator for this source's state at these roots",
+        "re-created shard waits for its origins' sealed state and does not start from any other");
 }
 
 /// Whether `error` is a tree sync that found no room ([`CountedSyncs`]).
@@ -2548,6 +2667,95 @@ where
         .then_some((anchor, predecessor)))
 }
 
+/// An origin whose sealed state an archive did not supply, and why.
+struct UnsyncedOrigin<'a> {
+    source: &'a [u8],
+    roots: &'a [[u8; 32]; 4],
+    failure: String,
+}
+
+impl UnsyncedOrigin<'_> {
+    fn sealed_roots(&self) -> Vec<String> {
+        self.roots.iter().map(hex::encode).collect()
+    }
+}
+
+/// Sync each origin's range pinned to its sealed roots, which the sync
+/// verifies; the first an archive did not supply ends it.
+async fn sync_pinned_origins<'a>(
+    syncer: &dyn ProverTreeSyncer,
+    origin_anchors: &'a [(Vec<u8>, [[u8; 32]; 4])],
+) -> Result<Option<UnsyncedOrigin<'a>>> {
+    for (source, roots) in origin_anchors {
+        let pinned_roots: Vec<Vec<u8>> = roots.iter().map(|root| root.to_vec()).collect();
+        let failure = match syncer.sync_shard_tree(source, &pinned_roots).await {
+            Ok(true) => continue,
+            Ok(false) => "the archive does not hold it or the synced roots differ".to_string(),
+            Err(error)
+                if crate::worker_execution::turn_spent(&error) || tree_syncs_full(&error) =>
+            {
+                return Err(error)
+            }
+            Err(error) => error.to_string(),
+        };
+        return Ok(Some(UnsyncedOrigin {
+            source,
+            roots,
+            failure,
+        }));
+    }
+    Ok(None)
+}
+
+/// Install the state `filter`'s origins sealed (`origin_anchors`): `Ok`,
+/// whether it was pinned to their certified roots, or why it was not.
+async fn sync_origins(
+    syncer: &dyn ProverTreeSyncer,
+    filter: &[u8],
+    origin_anchors: &[(Vec<u8>, [[u8; 32]; 4])],
+) -> Result<std::result::Result<bool, &'static str>> {
+    // A new child without a certified frame of its own holds its origins'
+    // state. Sync each origin's range pinned to its sealed roots, which the
+    // sync verifies; the origins partition the child's range. Without
+    // certified origins, or when no archive still resolves them (retention),
+    // inherit the covered archive subtree unpinned, as before.
+    crate::worker_execution::recovery_phase("installing_leaves");
+    if !origin_anchors.is_empty() {
+        let Some(unsynced) = sync_pinned_origins(syncer, origin_anchors).await? else {
+            tracing::info!(filter = %hex::encode(filter), origins = origin_anchors.len(),
+                "shard bootstrapped from its origins' sealed state");
+            return Ok(Ok(true));
+        };
+        let (source, sealed_roots) = (unsynced.source, unsynced.sealed_roots());
+        let failure = &unsynced.failure;
+        // A same-filter origin's sealed roots are what this shard's
+        // successor requires at startup (`successor_state_matches`): an
+        // unpinned copy is refused there unless it equals them, and the
+        // worker installed it, reported success and was refused again
+        // every few seconds. Wait for an archive that holds the state.
+        if origin_anchors
+            .iter()
+            .any(|(source, _)| source.as_slice() == filter)
+        {
+            tracing::warn!(filter = %hex::encode(filter), source = %hex::encode(source),
+                ?sealed_roots, %failure,
+                "the predecessor's sealed state could not be synced; not inheriting unpinned state its successor would refuse");
+            return Ok(Err("the predecessor's sealed state could not be synced"));
+        }
+        tracing::warn!(filter = %hex::encode(filter), source = %hex::encode(source),
+            ?sealed_roots, %failure,
+            "an origin's sealed state could not be synced; inheriting the covered subtree unpinned");
+    } else {
+        tracing::info!(filter = %hex::encode(filter),
+            "no certified origin state for this shard; inheriting the covered subtree unpinned");
+    }
+    Ok(if syncer.sync_shard_tree(filter, &[]).await? {
+        Ok(false)
+    } else {
+        Err("the archive could not supply the covered subtree")
+    })
+}
+
 /// [`sync_shard_from_latest_attested`] for a session whose base needs no
 /// attestation.
 #[cfg(test)]
@@ -2608,65 +2816,9 @@ where
         (local, None) => local,
     };
     let Some(anchor) = anchor else {
-        // A new child without a certified frame of its own holds its origins'
-        // state. Sync each origin's range pinned to its sealed roots, which the
-        // sync verifies; the origins partition the child's range. Without
-        // certified origins, or when no archive still resolves them (retention),
-        // inherit the covered archive subtree unpinned, as before.
-        recovery_phase("installing_leaves");
-        if !origin_anchors.is_empty() {
-            let mut unsynced = None;
-            for (source, roots) in origin_anchors {
-                let pinned_roots: Vec<Vec<u8>> = roots.iter().map(|root| root.to_vec()).collect();
-                let failure = match syncer.sync_shard_tree(source, &pinned_roots).await {
-                    Ok(true) => continue,
-                    Ok(false) => {
-                        "the archive does not hold it or the synced roots differ".to_string()
-                    }
-                    Err(error)
-                        if crate::worker_execution::turn_spent(&error)
-                            || tree_syncs_full(&error) =>
-                    {
-                        return Err(error)
-                    }
-                    Err(error) => error.to_string(),
-                };
-                unsynced = Some((source, roots, failure));
-                break;
-            }
-            let Some((source, roots, failure)) = unsynced else {
-                tracing::info!(filter = %hex::encode(filter), origins = origin_anchors.len(),
-                    "shard bootstrapped from its origins' sealed state");
-                return Ok(ShardSyncResult::Inherited { pinned: true });
-            };
-            let sealed_roots = roots.iter().map(hex::encode).collect::<Vec<_>>();
-            // A same-filter origin's sealed roots are what this shard's
-            // successor requires at startup (`successor_state_matches`): an
-            // unpinned copy is refused there unless it equals them, and the
-            // worker installed it, reported success and was refused again
-            // every few seconds. Wait for an archive that holds the state.
-            if origin_anchors
-                .iter()
-                .any(|(source, _)| source.as_slice() == filter)
-            {
-                tracing::warn!(filter = %hex::encode(filter), source = %hex::encode(source),
-                    ?sealed_roots, %failure,
-                    "the predecessor's sealed state could not be synced; not inheriting unpinned state its successor would refuse");
-                return Ok(ShardSyncResult::NotReady(
-                    "the predecessor's sealed state could not be synced",
-                ));
-            }
-            tracing::warn!(filter = %hex::encode(filter), source = %hex::encode(source),
-                ?sealed_roots, %failure,
-                "an origin's sealed state could not be synced; inheriting the covered subtree unpinned");
-        } else {
-            tracing::info!(filter = %hex::encode(filter),
-                "no certified origin state for this shard; inheriting the covered subtree unpinned");
-        }
-        return Ok(if syncer.sync_shard_tree(filter, &[]).await? {
-            ShardSyncResult::Inherited { pinned: false }
-        } else {
-            ShardSyncResult::NotReady("the archive could not supply the covered subtree")
+        return Ok(match sync_origins(syncer, filter, origin_anchors).await? {
+            Ok(pinned) => ShardSyncResult::Inherited { pinned },
+            Err(reason) => ShardSyncResult::NotReady(reason),
         });
     };
     let latest = height(&anchor);
