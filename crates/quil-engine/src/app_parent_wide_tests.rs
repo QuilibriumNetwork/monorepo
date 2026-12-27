@@ -905,6 +905,15 @@ fn shield_requests(
     count: u8,
     exits: &[u8],
 ) -> (Rig, Vec<MessageBundle>, Vec<LegacyCoin>, tempfile::TempDir) {
+    shield_requests_paying(2, count, exits)
+}
+
+/// [`shield_requests`] that each pay `fee`.
+fn shield_requests_paying(
+    fee: u128,
+    count: u8,
+    exits: &[u8],
+) -> (Rig, Vec<MessageBundle>, Vec<LegacyCoin>, tempfile::TempDir) {
     use quil_execution::token_intrinsic::{legacy_migration, materialize as made};
     use quil_lattice_ct::confidential::{
         relation::membership::IDENTITY_BYTES,
@@ -933,7 +942,7 @@ fn shield_requests(
     let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
     let coin = legacy_migration::TransparentCoin {
         owner_address: quil_crypto::poseidon::hash_bytes_to_32(&public).unwrap(),
-        amount: 12,
+        amount: 10 + fee,
     };
     let type_hash = legacy_migration::transparent_type_hash(&application).unwrap();
     let context = parameter_context(&network, &application);
@@ -949,8 +958,8 @@ fn shield_requests(
             application,
             transparent_address: address,
             owner_public_key: public.clone().try_into().unwrap(),
-            amount: 12,
-            fee: 2,
+            amount: coin.amount,
+            fee,
             outputs: vec![Output {
                 commitment: CommitmentKey::derive(&context)
                     .commit(10, &AmountOpening::from_seed(&context, &[n; 32])),

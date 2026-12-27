@@ -40,6 +40,20 @@ fn gated(count: u8) -> (Gate, Arc<Node>, Vec<MessageBundle>, Vec<LegacyCoin>) {
     (gate, node, operations, coins)
 }
 
+/// A proof worker that fails at once while `gate` is shut, and accepts once it
+/// is open.
+fn failing_worker(gate: &Gate) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = gate.0.path().join("worker.sh");
+    let text = format!(
+        "#!/bin/sh\ncat > /dev/null\n[ -e {} ] || exit 1\nexit 80\n",
+        gate.path().display(),
+    );
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
 /// A proposal over the shard's first frame.
 struct Proposed {
     parent: AppShardFrame,
@@ -230,27 +244,48 @@ fn a_source_the_parents_private_state_holds_is_judged_there() {
 /// proofs verified, and again on another executor.
 #[test]
 fn a_certified_parent_with_an_unchecked_operation_executes() {
-    // The worker fails before the view is held, so the parent's own check
-    // finds no verdict.
-    let (rig, operation, coins, _dir) = shield_requests(1, &[1, 1, 80]);
-    let node = Node::over(rig, &coins);
+    // The worker fails until the gate opens, however often it is asked, so no
+    // check finds a verdict before. The operation pays for itself: a frame
+    // skips one that does not before its proof.
+    let (_, operation, coins, _) = shield_requests_paying(1 << 24, 1, &[80]);
+    let gate = Gate(tempfile::tempdir().unwrap());
+    let node = Node::over(token_rig(None, failing_worker(&gate), secs(30)), &coins);
     let proposed = propose(&node, RANK + 1, &operation, |_| ());
     let digest = offer(&node.rig, &proposed.frame);
-    for _ in 0..2 {
-        let executor = plain(&node.rig);
-        until(|| {
-            let refusal = executor.prepare(digest, RANK + 1).err();
-            let refusal = refusal.map(|error| error.to_string());
-            println!("measured: {refusal:?}");
-            assert!(
-                !refusal
-                    .iter()
-                    .any(|why| why.contains("fails proposal validation")),
-                "CERTIFIED PARENT REFUSED: {refusal:?}"
-            );
-            refusal.is_none()
-        });
-    }
+    let refusal = |executor: &AppParentExecutor| {
+        let refusal = executor.prepare(digest, RANK + 1).err();
+        let refusal = refusal.map(|error| error.to_string());
+        println!("measured: {refusal:?}");
+        assert!(
+            !refusal
+                .iter()
+                .any(|why| why.contains("fails proposal validation")),
+            "CERTIFIED PARENT REFUSED: {refusal:?}"
+        );
+        refusal
+    };
+    let executor = plain(&node.rig);
+    let steps = at_steps(&executor, |_| ());
+    let refused = refusal(&executor);
+    assert!(refused.is_some(), "setup: its proof has no verdict");
+    // The frame is the second of its chain.
+    assert!(
+        count(&steps, Step::Frame(1)) > 0,
+        "setup: the parent's own check ran: {refused:?}"
+    );
+    let bytes = canonical(&operation[0]);
+    assert!(
+        !node.rig.manager.verified_to_execute(&APPLICATION, &bytes),
+        "setup: the check found no verdict"
+    );
+    gate.open();
+    until(|| refusal(&executor).is_none());
+    assert!(
+        node.rig.manager.verified_to_execute(&APPLICATION, &bytes),
+        "EXECUTED UNVERIFIED: the operation has no verdict"
+    );
+    let another = plain(&node.rig);
+    until(|| refusal(&another).is_none());
 }
 
 /// A member without a proof worker never has a verdict: it votes on the
@@ -274,6 +309,8 @@ fn operations_over_the_budget_together_are_waited_for_and_queued() {
     let budget = node.rig.manager.token_verification_budget().unwrap();
     std::thread::scope(|scope| {
         scope.spawn(|| {
+            // However late the worker starts, it runs that long.
+            until(|| runs(gate.0.path()) > 0);
             std::thread::sleep(Duration::from_secs_f64(budget * 0.55));
             gate.open();
         });
