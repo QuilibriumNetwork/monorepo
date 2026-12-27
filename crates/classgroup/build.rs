@@ -1,3 +1,6 @@
+#[path = "build_support/mpfr.rs"]
+mod mpfr;
+
 use cc;
 use std::env;
 use std::path::Path;
@@ -130,23 +133,9 @@ fn main() {
     }
 }
 
-/// Link MPFR statically when one of `lib_dirs`, the search directories
-/// given to rustc, holds `libmpfr.a`; else dynamically, with a warning.
 fn link_mpfr_linux(lib_dirs: &[&str]) {
-    let archive = lib_dirs
-        .iter()
-        .map(|dir| Path::new(dir).join("libmpfr.a"))
-        .find(|path| path.exists());
-    if let Some(archive) = archive {
-        println!("cargo:rerun-if-changed={}", archive.display());
-        println!("cargo:rustc-link-lib=static=mpfr");
-    } else {
-        println!(
-            "cargo:warning=no libmpfr.a in {}: linking MPFR dynamically, so \
-             the binary needs libmpfr.so.6 at runtime",
-            lib_dirs.join(", ")
-        );
-        println!("cargo:rustc-link-lib=mpfr");
+    for line in mpfr::directives(lib_dirs) {
+        println!("{line}");
     }
 }
 
