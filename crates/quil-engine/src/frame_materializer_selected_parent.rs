@@ -1724,13 +1724,19 @@ impl GlobalParentExecutor {
     /// once those frames publish. A parent nothing above the published frame
     /// is finalized for executes as before: it may finalize only through the
     /// child, which waiting would never build.
-    pub(crate) fn sequenced_publication_wait(&self, number: u64) -> Option<(u64, u64)> {
+    ///
+    /// An error when only the canonical head could tell and its read failed.
+    /// It holds nothing back: the execution it lets start reads the clock too
+    /// ([`Self::executed_base`]), and its result stands only once the head was
+    /// read ([`Self::settle_ingest`]). Nor does it show that the frames waited
+    /// for published.
+    pub(crate) fn sequenced_publication_wait(&self, number: u64) -> Result<Option<(u64, u64)>> {
         if !self.sequences_with_ingest() {
-            return None;
+            return Ok(None);
         }
         let published = self.source.last_materialized_frame();
         if number <= published {
-            return None;
+            return Ok(None);
         }
         let mut finalized = self.finalized.load(Ordering::Acquire);
         if let Some(marks) = self.ingest.get() {
@@ -1741,13 +1747,9 @@ impl GlobalParentExecutor {
             }
         }
         if finalized <= published {
-            // A failed read holds nothing back here: the execution it lets
-            // start reads the clock too ([`Self::executed_base`]), and its
-            // result stands only once the head was read
-            // ([`Self::settle_ingest`]).
-            finalized = self.canonical_head().unwrap_or(0);
+            finalized = self.canonical_head()?;
         }
-        (finalized > published).then_some((published, finalized))
+        Ok((finalized > published).then_some((published, finalized)))
     }
 
     /// Wait up to [`INGEST_SETTLE`] for the ingest of a finalized frame that
