@@ -151,6 +151,20 @@ pub(crate) mod test_logs {
             self.install_at(tracing::Level::INFO)
         }
 
+        /// [`Self::install`] for every thread of the process, as a storage
+        /// job's.
+        pub(crate) fn install_for_process(&self) {
+            let logs = self.clone();
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::INFO)
+                    .with_ansi(false)
+                    .with_writer(move || logs.clone())
+                    .finish(),
+            )
+            .expect("no other subscriber in this test's process");
+        }
+
         /// [`Self::install`] for `level` and above.
         pub(crate) fn install_at(
             &self,

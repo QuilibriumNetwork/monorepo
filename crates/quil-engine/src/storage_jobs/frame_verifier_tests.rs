@@ -159,6 +159,42 @@ impl Admission {
         )))
     }
 
+    /// [`Self::strict_with_available_for_tests`] of a node that stops at
+    /// [`Self::stop_for_tests`].
+    pub(crate) fn strict_stopping_for_tests(available: u64) -> &'static Admission {
+        Box::leak(Box::new(strict(
+            available,
+            || HostMemory {
+                pressure: Some(1),
+                capacity: None,
+            },
+            stop_asked,
+            Duration::from_millis(800),
+        )))
+    }
+
+    /// Stop the node of [`Self::strict_stopping_for_tests`].
+    pub(crate) fn stop_for_tests() {
+        STOP.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether work due now waits for memory here through passes that began
+    /// after this call; false once `ended` says the work ended.
+    pub(crate) fn still_waits_for_tests(&self, ended: &dyn Fn() -> bool) -> bool {
+        let hang = Instant::now() + HANG;
+        while !ended() {
+            if self.waits_through_for_tests(3) {
+                return true;
+            }
+            assert!(
+                Instant::now() < hang,
+                "setup: the work neither waits nor ends"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
     /// What the work due now on `receiver` returned, granted by a pass of
     /// this admission ([`started`]); panics with `kept` once a pass left it
     /// waiting.

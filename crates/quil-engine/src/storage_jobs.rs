@@ -87,7 +87,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use quil_crypto::storage_hash::Kernel;
@@ -436,6 +436,10 @@ struct JobName {
     epoch: Option<u64>,
     /// The seal it prepares ([`name_seal`]).
     seal: Option<SealName>,
+    /// Whether a wait of the job was warned to have ended with its window
+    /// ([`Admission::reserve_in_window`]): its leaf threads, which share
+    /// this, wait side by side and all end at once.
+    wait_ended: Arc<AtomicBool>,
 }
 
 /// A seat's seal a job prepares: its filter, shown too, and the epoch its
@@ -467,6 +471,7 @@ pub fn name_seal(filter: &[u8], epoch: u64) -> impl Drop {
             label: "seal",
             epoch: None,
             seal: Some(seal),
+            wait_ended: Arc::default(),
         },
     };
     name_job(Some(name))
@@ -718,6 +723,7 @@ impl Jobs {
                 label,
                 epoch,
                 seal: None,
+                wait_ended: Arc::default(),
             }));
             let started = Instant::now();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
@@ -894,20 +900,7 @@ pub fn reserve_until_near(
     near: &dyn Fn() -> bool,
     near_from: u64,
 ) -> Option<Reservation> {
-    let near = Near {
-        reached: near,
-        from: Some(near_from),
-    };
-    admission().reserve_classed(
-        bytes,
-        Urgency::Due,
-        None,
-        true,
-        false,
-        false,
-        expired,
-        Some(near),
-    )
+    admission().reserve_due_near(bytes, expired, near, near_from)
 }
 
 /// When work due now is near its window's end ([`reserve_until_near`]).
@@ -2565,6 +2558,76 @@ impl Admission {
             expired,
             Some(near),
         )
+    }
+
+    /// [`reserve_until_near`] under this admission.
+    fn reserve_due_near(
+        &'static self,
+        bytes: u64,
+        expired: &dyn Fn() -> bool,
+        near: &dyn Fn() -> bool,
+        near_from: u64,
+    ) -> Option<Reservation> {
+        let near = Near {
+            reached: near,
+            from: Some(near_from),
+        };
+        self.reserve_classed(
+            bytes,
+            Urgency::Due,
+            None,
+            true,
+            false,
+            false,
+            expired,
+            Some(near),
+        )
+    }
+
+    /// [`reserve_until_near`] for work of `epoch` whose result GLOBAL takes
+    /// in the frames from `window.start` until `window.end`, which it
+    /// refuses: near its end in the window's last share
+    /// ([`crate::storage_snapshot::near_end_from`]). `None` once this
+    /// process saw GLOBAL reach that end while it waits, warned here once a
+    /// job, or once the node is stopping, not warned: its lane and what it
+    /// holds go to work whose result still counts.
+    pub(crate) fn reserve_in_window(
+        &'static self,
+        bytes: u64,
+        epoch: u64,
+        window: std::ops::Range<u64>,
+    ) -> Option<Reservation> {
+        let started = Instant::now();
+        let reached =
+            |at: u64| crate::storage_snapshot::global_frame().is_some_and(|frame| frame >= at);
+        let near_from = crate::storage_snapshot::near_end_from(window.start, window.end);
+        let reservation = self.reserve_due_near(
+            bytes,
+            &|| reached(window.end) || (self.stopping)(),
+            &|| reached(near_from),
+            near_from,
+        );
+        if reservation.is_none() && !(self.stopping)() {
+            let job = job_name();
+            let warned = job
+                .as_ref()
+                .is_some_and(|job| job.wait_ended.swap(true, Ordering::SeqCst));
+            if !warned {
+                warn!(
+                    epoch,
+                    window_end = window.end,
+                    bytes,
+                    waited_seconds = started.elapsed().as_secs(),
+                    lane = job.as_ref().map(|job| job.lane.as_str()),
+                    label = job.as_ref().map(|job| job.label),
+                    "the wait for storage memory ended because its window closed: GLOBAL refuses \
+                     the job's result from `window_end`, so it is not made and its lane's next \
+                     job runs now. If it repeats, free memory (other applications, the database \
+                     cache, the worker count)"
+                );
+            }
+        }
+        reservation
     }
 
     /// What a verifier reservation of `bytes` waiting now sees.

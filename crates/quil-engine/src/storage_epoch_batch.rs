@@ -1673,11 +1673,17 @@ pub(crate) fn names_window_closed(error: &str) -> bool {
 const WINDOW_OF_EPOCH: &str = "the window of epoch ";
 const HAS_CLOSED: &str = " has closed";
 
-/// The refusal of a settlement of `epoch` that gave up waiting for memory
-/// once its window closed (`crate::storage_snapshot::settlement_memory`), a
+/// The refusal of a settlement or a seal of the part of `epoch` that gave up
+/// waiting for memory once its window closed
+/// (`crate::storage_snapshot::{settlement_memory, seal_memory}`), a
 /// [`window_closed_error`]: its line was warned where it gave up.
 pub(crate) fn memory_gave_up_error(epoch: u64) -> String {
     format!("{GAVE_UP_MEMORY}{}", window_closed_error(epoch))
+}
+
+/// Whether `error` is a [`memory_gave_up_error`].
+pub(crate) fn memory_gave_up(error: &quil_types::error::QuilError) -> bool {
+    error.to_string().contains(GAVE_UP_MEMORY)
 }
 
 const GAVE_UP_MEMORY: &str = "gave up waiting for memory: ";
@@ -1695,7 +1701,7 @@ pub(crate) fn note_settlement_window_closed(
     filter: &[u8],
     error: &quil_types::error::QuilError,
 ) {
-    if error.to_string().contains(GAVE_UP_MEMORY) {
+    if memory_gave_up(error) {
         return;
     }
     let global_frame = crate::storage_snapshot::global_frame().unwrap_or(0);
@@ -3307,8 +3313,8 @@ fn proof_reservation(seats: &[PreparedSeat], persistent: bool) -> Result<u64> {
 /// memory waits until its window closes at most, and near that end it may
 /// start alone on the host (`crate::storage_snapshot::settlement_memory_in`);
 /// so does that of any proof of settlements only on persistent storage's
-/// schedule. A proof with a part that seals waits for its memory without
-/// end.
+/// schedule, and that of a proof with a part that seals, until its latest
+/// part's window closes (`crate::storage_snapshot::seal_memory_in`).
 fn prove_and_publish(seats: Vec<PreparedSeat>, publish: Publish) {
     let held = Proving::hold(&seats);
     prove_held(seats, publish, held);
@@ -3354,17 +3360,17 @@ fn prove_held_in(
         let settles_only = seats
             .iter()
             .all(|seat| seat.part.settles && !seat.part.seals);
-        let _memory = if alone || (persistent && settles_only) {
-            // Its latest epoch's window closes last: GLOBAL refuses every
-            // settlement it carries from then.
-            let epoch = seats.iter().map(|seat| seat.part.epoch).max().unwrap_or(0);
-            match crate::storage_snapshot::settlement_memory_in(admission, bytes, epoch) {
-                Some(memory) => memory,
-                // Unpublished, its stamps go back as it drops.
-                None => return Ok(()),
-            }
+        // Its latest epoch's window closes last: GLOBAL refuses every
+        // settlement and seal it carries from then.
+        let epoch = seats.iter().map(|seat| seat.part.epoch).max().unwrap_or(0);
+        let memory = if alone || (persistent && settles_only) {
+            crate::storage_snapshot::settlement_memory_in(admission, bytes, epoch)
         } else {
-            admission.reserve(bytes)
+            crate::storage_snapshot::seal_memory_in(admission, bytes, epoch)
+        };
+        let Some(_memory) = memory else {
+            // Unpublished, its stamps go back as it drops.
+            return Ok(());
         };
         // Memory may have taken a while: GLOBAL may have settled more.
         let Some(seats) = rebuilt(seats, &publish) else {
@@ -5478,10 +5484,22 @@ mod tests {
 
     impl AboveShare {
         fn prove(seats: Vec<PreparedSeat>) -> Self {
+            Self::prove_under(
+                seats,
+                crate::storage_jobs::Admission::strict_with_available_for_tests,
+            )
+        }
+
+        /// [`Self::prove`] under the admission `admission` makes of the bytes
+        /// available.
+        fn prove_under(
+            seats: Vec<PreparedSeat>,
+            admission: fn(u64) -> &'static crate::storage_jobs::Admission,
+        ) -> Self {
             quil_types::consensus::set_persistent_storage_epoch_for_thread(Some(1500));
             let bytes = proof_reservation(&seats, true).expect("a reservation");
             // Three quarters of what is available is the jobs' share.
-            let admission = crate::storage_jobs::Admission::strict_with_available_for_tests(bytes);
+            let admission = admission(bytes);
             let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
             let publish: Publish = {
                 let sent = sent.clone();
@@ -5627,6 +5645,116 @@ mod tests {
         assert!(
             !stamped() && !recently_proved(&proof.seats[0]),
             "PERSISTENT-STAMPS: a settlement given up kept its stamps"
+        );
+    }
+
+    /// A part of `member` that seals epoch 1502 and settles epoch 1500.
+    fn mixed_part(member: u8, shard: u8) -> PreparedSeat {
+        let mut seat = sealing_and_settling(shard);
+        seat.member = [member; 32];
+        seat.part.epoch = 1500;
+        seat.claim.seal_epoch = 1502;
+        seat.claim.settle_epoch = 1500;
+        seat
+    }
+
+    /// Whether `member` has a stamp of a proof on its way.
+    fn stamped(member: u8) -> bool {
+        let proved = proved().lock().unwrap();
+        proved
+            .iter()
+            .any(|((of, _), stamps)| *of == [member; 32] && !stamps.is_empty())
+    }
+
+    /// A proof with a part that seals stops waiting for memory at the first
+    /// frame GLOBAL refuses it, not one before, unsent, with one warning,
+    /// and its stamps go back: it held its member's lane until memory was
+    /// free, and its stamps dropped the worker's next part.
+    #[test]
+    fn a_proof_with_a_seal_gives_up_memory_as_its_window_closes_and_returns_its_stamps() {
+        let (from, _, until) = window_1500();
+        crate::storage_snapshot::note_global_frame(from);
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        logs.install_for_process();
+        let proof = AboveShare::prove(vec![mixed_part(0xb7, 0x70)]);
+        assert!(!proof.ends(), "setup: the proof did not wait");
+        assert!(stamped(0xb7), "setup: no stamp while it waits");
+        // Memory in use, so that it does not start alone near the end.
+        let hold = proof.admission.reserve(1);
+        crate::storage_snapshot::note_global_frame(until - 1);
+        assert!(
+            !proof.ends(),
+            "MIXED-EARLY: a proof with a seal does not wait for memory at its window's last frame"
+        );
+        crate::storage_snapshot::note_global_frame(until);
+        assert!(
+            proof.ends(),
+            "MIXED-KEPT: a proof with a seal still waits for memory after its window closed"
+        );
+        assert!(
+            proof.sent.lock().unwrap().is_empty(),
+            "sent after its window closed"
+        );
+        assert_eq!(proof.admission.held_bytes(), 1);
+        assert!(
+            !stamped(0xb7) && !recently_proved(&proof.seats[0]),
+            "a proof with a seal given up kept its stamps"
+        );
+        let lines = logs.lines_with(crate::storage_snapshot::tests::WAIT_ENDED);
+        assert!(
+            lines.len() == 1
+                && lines[0].contains("WARN")
+                && lines[0].contains(&format!(" epoch=1500 window_end={until} bytes="))
+                && lines[0].contains(" waited_seconds=")
+                && lines[0].contains(" lane=")
+                && lines[0].contains(" label=\"member epoch proof\""),
+            "{lines:?}"
+        );
+        drop(hold);
+    }
+
+    /// Under strict (macOS) admission a proof with a part that seals, above
+    /// the jobs' share, starts alone once its window's end is near, and not
+    /// before.
+    #[test]
+    fn a_proof_with_a_seal_above_the_share_starts_alone_near_its_windows_end() {
+        let (_, near, _) = window_1500();
+        crate::storage_snapshot::note_global_frame(near - 1);
+        let proof = AboveShare::prove(vec![mixed_part(0xb8, 0x70)]);
+        assert!(
+            !proof.ends(),
+            "MIXED-ALONE-EARLY: a proof with a seal started alone before its window's end was near"
+        );
+        crate::storage_snapshot::note_global_frame(near);
+        assert!(
+            proof.ends(),
+            "MIXED-NEAR-WAITS: a proof with a seal still waits for memory near its window's end"
+        );
+    }
+
+    /// A stopping node ends such a wait inside its window, with no warning.
+    #[test]
+    fn a_stopping_node_ends_a_seals_wait_for_memory_unwarned() {
+        use crate::storage_jobs::Admission;
+        let (from, ..) = window_1500();
+        crate::storage_snapshot::note_global_frame(from);
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        logs.install_for_process();
+        let proof = AboveShare::prove_under(
+            vec![mixed_part(0xb9, 0x70)],
+            Admission::strict_stopping_for_tests,
+        );
+        assert!(!proof.ends(), "setup: the proof did not wait");
+        Admission::stop_for_tests();
+        assert!(
+            proof.ends(),
+            "MIXED-STOPPING: a proof with a seal still waits for memory on a stopping node"
+        );
+        assert!(proof.sent.lock().unwrap().is_empty());
+        let lines = logs.lines_with(crate::storage_snapshot::tests::WAIT_ENDED);
+        assert!(
+            lines.is_empty(),
+            "MIXED-STOP-WARNED: a stopping node warned of a closed window: {lines:?}"
         );
     }
 

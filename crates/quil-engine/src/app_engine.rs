@@ -5661,7 +5661,12 @@ impl StorageEpochCheck {
                         let seal_epoch = epoch + 2;
                         let unsealed = crate::storage_epoch_batch::unsealed_seat_outcome(seal_epoch);
                         let global_frame = crate::storage_snapshot::global_frame().unwrap_or(0);
-                        if !crate::storage_epoch_batch::seal_failed_for_good(&error.to_string()) {
+                        if crate::storage_epoch_batch::memory_gave_up(&error)
+                            || crate::storage_jobs::stopping()
+                        {
+                            // Warned where it gave up, and no attempt is
+                            // left; or the node is stopping.
+                        } else if !crate::storage_epoch_batch::seal_failed_for_good(&error.to_string()) {
                             warn!(epoch, seal_epoch, attempt, global_frame, filter = %hex::encode(&filter), %error, unsealed,
                                 "storage seal part not prepared: withdrawn from the node's batch, so the member's other seats are proved \
                                  without it; the seal is tried again at its next attempt. A missing forest node in the error is a store \
@@ -5739,7 +5744,14 @@ impl StorageEpochCheck {
                     );
                     closed(result)
                 }
-                (seals, settles) => prove(seals, settles),
+                // One that gave up waiting for memory was warned where it did.
+                (seals, settles) => prove(seals, settles).or_else(|error| {
+                    if crate::storage_epoch_batch::memory_gave_up(&error) {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                }),
             }
         };
         for part in jobs {
@@ -27710,6 +27722,83 @@ mod tests {
             "window_closed_line: the line names the closed window and its warning: {line}"
         );
         println!("seal-report reached: {line}");
+    }
+
+    /// A seal whose job waits for memory until its window closes is dropped
+    /// with the one warning of its wait's end: no other says that it was not
+    /// prepared, or its job failed. The part the node was told of is
+    /// withdrawn, and the epoch's seal line names the closed window.
+    #[tokio::test]
+    async fn a_seal_waiting_for_memory_past_its_window_is_warned_of_once() {
+        use crate::storage_epoch_batch::SeatMessage;
+        let warnings = capture_warnings();
+        let (mut engine, published, (from, until)) = engine_owing_a_settlement(5, true, false);
+        let app: [u8; 32] = engine.filter.clone().try_into().unwrap();
+        let (crdt, captured) = crate::storage_snapshot::tests::kept_snapshot(&app, 7);
+        engine.hypergraph = Some(crdt);
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        registry.set_storage_seat_slot(
+            &[1; 32],
+            &engine.filter,
+            quil_types::consensus::StorageSeatSlot {
+                epoch: 7,
+                leaves: captured.prefixes.clone(),
+                registered_at: from - 10,
+                sealed_at: None,
+                frames: 0,
+                accumulator: [0; 32],
+                chained: Vec::new(),
+                open: true,
+            },
+        );
+        engine.prover_registry = registry;
+        crate::storage_jobs::set_available_for_test(Some(1 << 20));
+        let memory = crate::storage_jobs::reserve(u64::MAX / 4);
+        at_global_frame(&mut engine, from + 1);
+        let admission = crate::storage_jobs::admission();
+        // The memory's holder and the seal.
+        assert!(admission.waits_of_for_tests(2), "setup: the seal waits");
+        crate::storage_snapshot::note_global_frame(until);
+        let lane = engine.filter.clone();
+        assert!(
+            !admission.still_waits_for_tests(&|| crate::storage_jobs::lane_state(&lane).is_none()),
+            "SEAL-WAIT-KEPT: the seal still waits for memory after its window closed"
+        );
+        seat_lanes_idle(&engine);
+        conclude_epoch_7(&mut engine, until);
+        drop(memory);
+        crate::storage_jobs::set_available_for_test(None);
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        let lines = seal_lines(&warnings);
+        let logged = String::from_utf8_lossy(&warnings.lock().unwrap()).into_owned();
+        let count = |what: &str| logged.lines().filter(|line| line.contains(what)).count();
+        assert_eq!(
+            count(crate::storage_snapshot::tests::WAIT_ENDED),
+            1,
+            "SEAL-WAIT-ENDED: the seal's wait did not end with its window, warned once: {logged}"
+        );
+        assert_eq!(
+            (
+                count("storage seal part not prepared"),
+                count("storage snapshot job failed"),
+            ),
+            (0, 0),
+            "SEAL-WAIT-TWICE: a wait that ended with its window was warned of again: {logged}"
+        );
+        assert!(
+            published.lock().unwrap().iter().any(|bytes| matches!(
+                SeatMessage::from_bytes(bytes),
+                Ok(SeatMessage::Withdraw(_, key)) if key.seals
+            )),
+            "the announced seal part is withdrawn"
+        );
+        assert!(
+            lines.len() == 1
+                && lines[0].contains("outcome=refused")
+                && lines[0].contains("reason=\"queued past its window\"")
+                && lines[0].contains(" memory_waits=1 "),
+            "{lines:?}"
+        );
     }
 
     /// Past epoch 7's first frame (`until`, where the seal's window ends)

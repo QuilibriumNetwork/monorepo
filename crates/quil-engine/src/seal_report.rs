@@ -115,7 +115,8 @@ impl Reason {
             Reason::WindowClosed => {
                 "the 'storage seal part not proved' warnings and this shard's storage job backlog: \
                  the seal's job waited behind the shard's other storage work until its window \
-                 closed, so GLOBAL would refuse it"
+                 closed, so GLOBAL would refuse it; or 'the wait for storage memory ended' \
+                 warnings: it waited for memory until then"
             }
             Reason::SealedLate => {
                 "the 'storage seal part' and 'storage epoch proof' lines: the seal landed \
