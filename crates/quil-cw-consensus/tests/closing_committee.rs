@@ -12,8 +12,8 @@
 //! A split and a merge close a session the same way: the seal carries the
 //! request's id and nothing of its kind, so a turn stands for either.
 //!
-//! Not modelled: bodies share a store, so a proposal's body is never later
-//! than its vote, and checking a proposal takes no time.
+//! Not modelled: a proposal's body is never later than its vote, unless the
+//! plan keeps the first seal's from a member, and checking one takes no time.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -75,6 +75,10 @@ const EXPIRES_AFTER: u64 = 14;
 /// rest of one leader's turn and the next one's.
 const SETTLES: Duration = Duration::from_secs(2 * LEADER_TIMEOUT_SECS);
 
+/// When the faulty member of a plan with `bodiless` members goes offline:
+/// after the first seal's notarization, well before any wait ends.
+const OFFLINE_AT: Duration = Duration::from_secs(60);
+
 /// How a turn departs from an honest committee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
@@ -98,6 +102,11 @@ struct Plan {
     /// Whether GLOBAL executes the data frame's header.
     carried: bool,
     restart: Option<Restart>,
+    /// Members that never receive the first seal's body, whose turns come
+    /// last. If there are any, each member keeps its own bodies, and the
+    /// faulty one, which counts in the seal's quorum, goes offline at
+    /// [`OFFLINE_AT`].
+    bodiless: usize,
 }
 
 /// Every member stops at `at` and starts again from its journal.
@@ -118,6 +127,7 @@ impl Plan {
             frozen: 0,
             carried: true,
             restart: None,
+            bodiless: 0,
         }
     }
 
@@ -282,9 +292,9 @@ impl Member {
 
 impl FrameFinalizer for Member {
     fn on_notarized(&self, _: u64, digest: Digest, bytes: Option<Vec<u8>>) {
-        let bytes = bytes.expect("bodies share a store");
         let session = self.session.id().unwrap();
-        self.waits.seal_notarized(session, &digest, &bytes);
+        self.waits
+            .seal_notarized(session, &digest, bytes.as_deref());
     }
 
     fn on_finalized(
@@ -295,7 +305,7 @@ impl FrameFinalizer for Member {
         certificate: Option<Vec<u8>>,
         _: bool,
     ) {
-        let bytes = bytes.expect("bodies share a store");
+        let bytes = bytes.expect("a finalized body reached every member");
         if Seal::is_encoding(&bytes) {
             let seal = Seal::decode(&bytes).unwrap();
             let certificate = certificate.expect("a finalization has its certificate");
@@ -312,13 +322,27 @@ impl FrameFinalizer for Member {
     }
 }
 
-/// Tells when its member proposed its first seal, and the seal's view.
-struct Watched(Mutex<Option<mpsc::UnboundedSender<u64>>>);
+/// Brings its member's bodies to the others, and tells when the member
+/// proposed its first seal, and the seal's view.
+struct Watched {
+    proposed: Mutex<Option<mpsc::UnboundedSender<u64>>>,
+    frames: Arc<Frames>,
+    sender: FalconPublicKey,
+    /// Each member's bodies, and whether it receives the first seal's.
+    stores: Vec<(BlockStore, bool)>,
+}
 
 impl FrameSink for Watched {
-    fn broadcast(&self, _: Digest, bytes: Vec<u8>, _: Recipients<FalconPublicKey>) {
-        if let Ok(seal) = Seal::decode(&bytes) {
-            if let Some(proposed) = self.0.lock().unwrap().take() {
+    fn broadcast(&self, digest: Digest, bytes: Vec<u8>, _: Recipients<FalconPublicKey>) {
+        let seal = Seal::decode(&bytes).ok();
+        let first = seal.as_ref().is_some_and(|seal| self.frames.is_first(seal));
+        for (store, receives) in &self.stores {
+            if *receives || !first {
+                store.put_from(digest, bytes.clone(), self.sender.as_ref());
+            }
+        }
+        if let Some(seal) = seal {
+            if let Some(proposed) = self.proposed.lock().unwrap().take() {
                 let _ = proposed.send_lossy(seal.view);
             }
         }
@@ -381,7 +405,8 @@ struct Turn {
 /// What one turn's runs of the committee share.
 struct Shared {
     frames: Arc<Frames>,
-    store: BlockStore,
+    /// Each member's bodies: one store for all unless the plan has `bodiless`.
+    stores: Vec<BlockStore>,
     time: Time,
     kept: Vec<Kept>,
     nullified: Arc<Mutex<Option<u64>>>,
@@ -406,7 +431,11 @@ fn turn(committee: &Committee, plan: Plan, seed: u64) -> Turn {
     let mut shared = Shared {
         kept: kept.collect(),
         frames,
-        store: BlockStore::new(),
+        stores: if plan.bodiless == 0 {
+            vec![BlockStore::new(); plan.size]
+        } else {
+            (0..plan.size).map(|_| BlockStore::new()).collect()
+        },
         time,
         nullified: Arc::default(),
     };
@@ -439,7 +468,7 @@ fn turn(committee: &Committee, plan: Plan, seed: u64) -> Turn {
     turn
 }
 
-/// Run the committee until every member finalized a seal, or until `until`.
+/// Run the committee until every online member finalized a seal, or until `until`.
 fn run(
     runner: deterministic::Runner,
     committee: &Committee,
@@ -452,7 +481,7 @@ fn run(
     let session = committee.session.clone();
     let peers = committee.peers.clone();
     let schemes = committee.schemes.clone();
-    let (frames, store) = (shared.frames.clone(), shared.store.clone());
+    let (frames, stores) = (shared.frames.clone(), shared.stores.clone());
     let (time, kept) = (shared.time.clone(), shared.kept.clone());
     let nullified = shared.nullified.clone();
     runner.start_and_recover(move |ctx| async move {
@@ -502,8 +531,18 @@ fn run(
         let faulty = (plan.fault == Fault::Nullifies).then(|| {
             round_robin_leader(session.generation, SEAL_VIEW, peers.len()).unwrap() as usize
         });
+        let offline = faulty.filter(|_| plan.bodiless > 0);
+        // The seal's leader has the first turn, and those without its body
+        // the last ones of the round.
+        let receives: Vec<_> = (0..peers.len())
+            .map(|node| {
+                let leader = faulty.unwrap_or(0);
+                (node + peers.len() - leader) % peers.len() < peers.len() - plan.bodiless
+            })
+            .collect();
         let (events, mut reported) = mpsc::unbounded_channel();
         for (node, (vote, certificate, resolver)) in channels.into_iter().enumerate() {
+            let store = stores[node].clone();
             let member = Arc::new(Member {
                 node,
                 session: session.clone(),
@@ -567,17 +606,29 @@ fn run(
             )
             .with_leader_timeout_secs(LEADER_TIMEOUT_SECS)
             .with_relaying_transport();
-            build_global_engine(
+            let sink = Watched {
+                proposed: Mutex::new(watched),
+                frames: frames.clone(),
+                sender: peers[node].clone(),
+                stores: stores.iter().cloned().zip(receives.clone()).collect(),
+            };
+            let engine = build_global_engine(
                 ctx.child("validator").with_attribute("node", node),
                 schemes[node].clone(),
                 oracle.control(peers[node].clone()),
                 proposer,
-                Arc::new(Watched(Mutex::new(watched))),
+                Arc::new(sink),
                 member,
-                store.clone(),
+                store,
                 params,
             )
             .start((vote_sender, vote.1), certificate, resolver);
+            if offline == Some(node) {
+                ctx.child("offline").spawn(move |ctx| async move {
+                    ctx.sleep_until(UNIX_EPOCH + OFFLINE_AT).await;
+                    engine.abort();
+                });
+            }
         }
 
         let time_up = events.clone();
@@ -585,7 +636,8 @@ fn run(
             ctx.sleep_until(UNIX_EPOCH + until).await;
             let _ = time_up.send_lossy(Event::TimeUp);
         });
-        while turn.finalized.len() < peers.len() {
+        let online = peers.len() - usize::from(offline.is_some());
+        while turn.finalized.len() < online {
             let event = reported.recv().await.expect("members run");
             let now = ctx.current().duration_since(UNIX_EPOCH).unwrap();
             let Event::Finalized(node, seal) = event else {
@@ -597,7 +649,7 @@ fn run(
                 turn.again.get_or_insert(now);
             }
             turn.finalized.insert(node);
-            if turn.finalized.len() == peers.len() {
+            if turn.finalized.len() == online {
                 turn.closed = Some(now);
             }
         }
@@ -797,6 +849,21 @@ fn a_large_committee_stops_waiting_as_soon_as_a_small_one() {
         turns: 3,
         frozen: size,
         ..Plan::of(size)
+    });
+}
+
+/// Nor does it grow when members that never held the first seal's body are
+/// needed for the quorum: they learn of the notarization as the others do.
+/// Here as few members as can notarize the seal hold it, one of them goes
+/// offline, and the rest have no turn before the cap.
+#[test]
+fn members_without_the_seal_s_body_stop_waiting_with_the_others() {
+    let plan = Plan::of(34);
+    closes_once_capped(Plan {
+        turns: 3,
+        frozen: plan.size,
+        bodiless: plan.size - plan.quorum(),
+        ..plan
     });
 }
 
