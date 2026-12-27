@@ -14,21 +14,22 @@
 
 use core::convert::{TryFrom, TryInto};
 
-use num_bigint::{BigInt, Sign};
+use ed448_goldilocks_plus::{PreHash as MessageHash, SecretKey, SigningKey};
 use rand_core::{CryptoRng, RngCore};
-use sha3::{
-    digest::{ExtendableOutput, Update},
-    Shake256,
-};
 
-use crate::{
-    init_sig, point::Point, shake256, Ed448Error, PreHash, PublicKey, KEY_LENGTH, SIG_LENGTH,
-};
+use crate::{init_sig, Ed448Error, PreHash, KEY_LENGTH, SIG_LENGTH};
 
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) type PrivateKeyRaw = [u8; KEY_LENGTH];
-#[allow(clippy::redundant_pub_crate)]
-pub(crate) type SeedRaw = [u8; KEY_LENGTH];
+
+/// A message already hashed by [`init_sig`], in the form the signer takes.
+struct Hashed<'a>(&'a [u8]);
+
+impl MessageHash for Hashed<'_> {
+    fn fill_bytes(&mut self, out: &mut [u8]) {
+        out.copy_from_slice(self.0);
+    }
+}
 
 /// This represent a private key. **Must be kept secret.**
 ///
@@ -73,25 +74,15 @@ impl PrivateKey {
         &self.0
     }
 
-    pub(crate) fn expand(&self) -> (PrivateKeyRaw, SeedRaw) {
-        // 1.  Hash the 57-byte private key using SHAKE256(x, 114), storing the
-        //     digest in a 114-octet large buffer, denoted h.
-        let h = Shake256::default()
-            .chain(self.as_bytes())
-            .finalize_boxed(114);
-        //     Only the lower 57 bytes are used for generating the public key.
-        let mut s: [u8; KEY_LENGTH] = h[..KEY_LENGTH].try_into().unwrap();
+    /// The key as the fixed-width library takes it, which clamps the scalar
+    /// and derives the public key (RFC 8032, 5.2.5).
+    fn signing_key(&self) -> SigningKey {
+        SigningKey::from(SecretKey::from(self.0))
+    }
 
-        // 2.  Prune the buffer: The two least significant bits of the first
-        //     octet are cleared, all eight bits the last octet are cleared, and
-        //     the highest bit of the second to last octet is set.
-        s[0] &= 0b1111_1100;
-        s[56] = 0;
-        s[55] |= 0b1000_0000;
-
-        let seed: [u8; KEY_LENGTH] = h[KEY_LENGTH..].try_into().unwrap();
-
-        (s, seed)
+    /// The encoded public key.
+    pub(crate) fn public_bytes(&self) -> [u8; KEY_LENGTH] {
+        self.signing_key().verifying_key().to_bytes()
     }
 
     /// Sign with key pair.
@@ -169,28 +160,15 @@ impl PrivateKey {
         pre_hash: PreHash,
     ) -> crate::Result<[u8; SIG_LENGTH]> {
         let (ctx, msg) = init_sig(ctx, pre_hash, msg)?;
-        // Expand key.
-        let (a, seed) = &self.expand();
-        let a = BigInt::from_bytes_le(Sign::Plus, a);
-        // Calculate r and R (R only used in encoded form).
-        let r = shake256(vec![seed, &msg], ctx.as_ref(), pre_hash);
-        let r = BigInt::from_bytes_le(Sign::Plus, r.as_ref()) % Point::l();
-        let R = (Point::default() * &r).encode();
-        // Calculate h.
-        let h = shake256(
-            vec![&R, &PublicKey::from(a.clone()).as_byte(), &msg],
-            ctx.as_ref(),
-            pre_hash,
-        );
-        let h = BigInt::from_bytes_le(Sign::Plus, h.as_ref()) % Point::l();
-        // Calculate s.
-        let S = (r + h * a) % Point::l();
-        // The final signature is a concatenation of R and S.
-        let mut S = S.magnitude().to_bytes_le();
-        S.resize_with(KEY_LENGTH, Default::default);
-        let S: [u8; KEY_LENGTH] = S.try_into().unwrap();
-
-        Ok([R, S].concat().try_into().unwrap())
+        let key = self.signing_key();
+        let signature = match pre_hash {
+            PreHash::False => key.sign_ctx(&ctx, &msg),
+            PreHash::True => key.sign_prehashed(Some(&ctx), Hashed(&msg)),
+        };
+        // Signing refuses nothing but a context that is too long.
+        signature
+            .map(|signature| signature.to_bytes())
+            .map_err(|_| Ed448Error::ContextTooLong)
     }
 }
 

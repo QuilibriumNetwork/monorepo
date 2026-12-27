@@ -2584,6 +2584,7 @@ name = "ed448-rust"
 version = "0.1.2"
 dependencies = [
  "base64 0.13.1",
+ "ed448-goldilocks-plus 0.16.0",
  "hex 0.4.3",
  "lazy_static",
  "num-bigint 0.4.6",

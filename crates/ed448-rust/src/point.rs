@@ -353,15 +353,6 @@ impl Point {
     }
 }
 
-impl Mul<&'_ BigInt> for Point {
-    type Output = Self;
-
-    #[inline]
-    fn mul(self, x: &BigInt) -> Self {
-        self * x.clone()
-    }
-}
-
 impl Mul<BigInt> for Point {
     type Output = Self;
 
