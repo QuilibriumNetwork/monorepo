@@ -197,6 +197,65 @@ fn every_path_to_a_vote_waits_for_an_operation_without_a_verdict() {
     }
 }
 
+/// A vote waits first for its parent's canonical execution, as long as the
+/// view lasts, and then for its operation's verdict, within the vote's
+/// patience; once both ended it is a yes. A second frame at the parent's
+/// number waits for the parent only: its number refuses it, however long its
+/// operation would take to verify.
+#[test]
+fn a_vote_waits_for_its_parent_and_then_for_its_operation() {
+    let (gate, node, operation, coins) = gated(1);
+    write_coins(&node.rig, &coins);
+    let proposed = propose(&node, RANK + 1, &operation, |_| ());
+    let mut repeated = proposed.frame.clone();
+    let header = repeated.header.as_mut().unwrap();
+    header.frame_number = 1;
+    header.output = proposal_output(header);
+    let second = Proposed {
+        parent: proposed.parent.clone(),
+        context: proposed.context,
+        digest: app_frame_digest(&repeated).unwrap(),
+        frame: repeated,
+    };
+    // Finalized, not executed yet, and this executor holds no private
+    // execution of it.
+    commit_canonical_parent(&node.rig, &proposed.parent);
+    let seam = seam_checking(&node, Some(plain(&node.rig)), canonical_check(&node.rig));
+    for frame in [&proposed, &second] {
+        let wait = frame.vote(&seam).expect_err("its parent is executing");
+        println!("measured: {wait:?}");
+        assert!(
+            wait.until_view_end && wait.why.iter().any(|why| why.contains(EXECUTING)),
+            "NOT THE PARENT'S WAIT: {wait:?}"
+        );
+    }
+    execute_empty(&node.rig, &proposed.parent);
+    let vote = second.vote(&seam);
+    assert!(
+        matches!(vote, Ok(false)),
+        "WAITED FOR A REFUSED FRAME: it repeats its parent's number: {vote:?}"
+    );
+    let wait = proposed
+        .vote(&seam)
+        .expect_err("its operation has no verdict");
+    println!("measured: {wait:?}");
+    assert!(
+        !wait.until_view_end && waits(Err(wait)).unwrap().contains("no verdict here yet"),
+        "NOT THE OPERATION'S WAIT"
+    );
+    gate.open();
+    until(|| {
+        node.rig
+            .manager
+            .verified_to_execute(&APPLICATION, &canonical(&operation[0]))
+    });
+    let vote = proposed.vote(&seam);
+    assert!(
+        matches!(vote, Ok(true)),
+        "NO VOTE: both waits ended: {vote:?}"
+    );
+}
+
 /// An operation whose source only the unfinalized parent's private state
 /// holds is judged against that state: the member that can verify it in time
 /// votes for it, as the leader, which judges it by the same state, proposes
