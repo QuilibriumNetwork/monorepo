@@ -1850,7 +1850,9 @@ fn keep(captured: Arc<Captured>) {
 
 /// The snapshot `filter`'s registration for `epoch` was encoded from: kept
 /// since, or taken again from the sources recorded with it
-/// (`ReplicaStore::put_snapshot_sources`), as after a restart.
+/// (`ReplicaStore::put_snapshot_sources`), as after a restart. Looking those
+/// up beside a replica stored whole waits for memory until the seal's window
+/// closes at most (`seal_memory`).
 pub fn captured_for(
     crdt: &Arc<HypergraphCrdt>,
     replicas: &ReplicaStore,
@@ -1864,10 +1866,9 @@ pub fn captured_for(
     {
         return Ok(captured);
     }
-    let lookup = beside_whole_memory(replicas, &|_| {
-        reserve_lookup(epoch, full_leaf_nodes())
-            .ok_or_else(|| unavailable("the snapshot sources' lookup got no memory".into()))
-    })?;
+    // The seal of `epoch` is of the part two epochs before it.
+    let seal_of = epoch.saturating_sub(2);
+    let lookup = beside_whole_memory(replicas, &|bytes| seal_memory(bytes, seal_of))?;
     let plan = replicas.get_snapshot_sources(epoch, filter)?;
     drop(lookup);
     let plan = plan.ok_or_else(|| {
@@ -3467,6 +3468,48 @@ pub(crate) mod tests {
             unreserved.is_empty(),
             "SOURCES-UNRESERVED: taking a snapshot again looked up {unreserved:?}"
         );
+    }
+
+    /// A seal's snapshot taken again beside a replica stored whole stops
+    /// waiting for memory at the first frame GLOBAL refuses the seal, not
+    /// one before: it held the seat's lane until the window of the epoch it
+    /// seals closed, two epochs later.
+    #[test]
+    fn a_seals_snapshot_taken_again_gives_up_memory_as_its_window_closes() {
+        let epoch = 1450;
+        let until = (epoch + 2) * quil_types::consensus::epoch_length_frames();
+        note_global_frame(until - 700);
+        let (_db, replicas) = BesideWhole::open();
+        crate::storage_jobs::set_available_for_test(Some(1 << 20));
+        let held = crate::storage_jobs::reserve(u64::MAX / 4);
+        let taken = std::thread::spawn(move || {
+            captured_for(&test_crdt(), &replicas, &[0x79; 32], epoch + 2)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        let admission = crate::storage_jobs::admission();
+        // The memory's holder and the lookup.
+        assert!(admission.waits_of_for_tests(2), "setup: the lookup waits");
+        let waits = || admission.still_waits_for_tests(&|| taken.is_finished());
+        note_global_frame(until - 1);
+        assert!(
+            waits(),
+            "SOURCES-EARLY: a seal's snapshot lookup does not wait for memory at its window's \
+             last frame"
+        );
+        note_global_frame(until);
+        assert!(
+            !waits(),
+            "SOURCES-KEPT-WAITING: a seal's snapshot lookup still waits for memory after its \
+             window closed"
+        );
+        let error = taken.join().unwrap().expect_err("it had no memory");
+        assert!(
+            crate::storage_epoch_batch::names_window_closed(&error),
+            "{error}"
+        );
+        drop(held);
+        crate::storage_jobs::set_available_for_test(None);
     }
 
     /// The first frame that opens a seat's leaves beside a replica stored
