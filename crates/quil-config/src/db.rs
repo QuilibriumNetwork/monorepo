@@ -20,8 +20,9 @@ pub struct DbConfig {
     pub terminate_percentage: i32,
     /// GiB of free space storage labels leave on their filesystem, in
     /// place of a tenth of it (`storageLabelsFloorGiB`); unset or 0 keeps
-    /// the tenth, and below 8 GiB counts as 8 GiB. Labels are a cache:
-    /// below the floor they are released and labelling ahead waits.
+    /// the tenth, and below 8 GiB counts as 8 GiB. Below the floor labels
+    /// kept as a cache are released and labelling ahead waits; the
+    /// sectors' labels stay.
     #[serde(
         default,
         rename = "storageLabelsFloorGiB",
