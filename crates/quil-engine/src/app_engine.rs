@@ -4480,6 +4480,9 @@ pub struct AppConsensusEngine {
     /// The next batch of a running outgoing-history walk, which this loop runs
     /// between the retry timer's start attempts.
     history_walk: crate::app_history_recovery::WalkPace,
+    /// The stored head could not be read at startup: the first consensus
+    /// start that reads it resumes from it ([`Self::resume_from_head`]).
+    startup_head_unread: bool,
     /// How long consensus has been refused a start, for bounded logging.
     start_block: StartBlock,
     /// cw-finalized frames deferred ahead of the cursor, for bounded logging.
@@ -4850,6 +4853,7 @@ impl AppConsensusEngine {
             historical_committee_source: None,
             predecessor_block: PredecessorBlock::default(),
             history_walk: Default::default(),
+            startup_head_unread: false,
             start_block: StartBlock::default(),
             ahead_deferral: AheadDeferral::default(),
             behind_shard: BehindShard::default(),
@@ -6754,6 +6758,13 @@ impl AppConsensusEngine {
                 generation,
                 dropped,
             } => {
+                // An earlier attempt's rewind moved the cursor and stopped
+                // before the clock head followed.
+                if self.last_materialized_frame > fence {
+                    let cursor = self.load_materialized_cursor()?;
+                    self.set_materialized_frame(cursor);
+                    let _ = self.fee_manager.rewind_to_frame(&self.filter, cursor);
+                }
                 let records = self.forget_unapplied(fence, &fenced, generation, dropped);
                 if dropped > 0 || records > 0 {
                     info!(core_id = self.core_id, filter = hex::encode(&self.filter), generation,
@@ -10171,24 +10182,8 @@ impl AppConsensusEngine {
 
         // Initialize from stored state
         match self.clock_store.get_latest_shard_clock_frame(&self.filter) {
-            Ok(frame) => {
-                if let Some(h) = frame.header.as_ref() {
-                    self.shard_frame_number = h.frame_number;
-                    info!(
-                        core_id = self.core_id,
-                        shard_frame = self.shard_frame_number,
-                        "resuming from stored shard frame"
-                    );
-                    // The stored head is certified: a member whose earlier life
-                    // reached it by sync may hold no relay records for the
-                    // frames its header carries, and a stalled chain sends no
-                    // newer header to adopt them from.
-                    if h.frame_number <= self.last_materialized_frame {
-                        self.adopt_certified_relays(h);
-                    }
-                }
-            }
-            Err(_) => {
+            Ok(frame) => self.resume_from_head(&frame),
+            Err(QuilError::NotFound(_)) => {
                 info!(
                     core_id = self.core_id,
                     "no stored shard frames, starting fresh"
@@ -10208,6 +10203,25 @@ impl AppConsensusEngine {
                 if let Some(kv) = self.kv_db.as_ref() {
                     let _ = kv.delete(&quil_store::encoding::consensus_liveness_key(&self.filter));
                     let _ = kv.delete(&quil_store::encoding::consensus_state_key(&self.filter));
+                }
+            }
+            // Not an empty shard: its records stay, and each consensus start
+            // is refused until one reads the head.
+            Err(error) => {
+                self.startup_head_unread = true;
+                if let Some(attempts) =
+                    bounded_warn::due("stored shard head unreadable", &self.filter, &[])
+                {
+                    warn!(
+                        core_id = self.core_id,
+                        attempts,
+                        filter = %hex::encode(&self.filter),
+                        %error,
+                        scope = "this worker",
+                        action = "none for a one-off: consensus starts once the read succeeds; if it repeats, \
+                                  check this node's disk",
+                        "the stored shard head cannot be read; not starting over from an empty shard"
+                    );
                 }
             }
         }
@@ -12870,6 +12884,26 @@ impl AppConsensusEngine {
         }
     }
 
+    /// Take up `head`, the stored clock head, after a restart.
+    fn resume_from_head(&mut self, head: &quil_types::proto::global::AppShardFrame) {
+        let Some(h) = head.header.as_ref() else {
+            return;
+        };
+        self.shard_frame_number = h.frame_number;
+        info!(
+            core_id = self.core_id,
+            shard_frame = self.shard_frame_number,
+            "resuming from stored shard frame"
+        );
+        // The stored head is certified: a member whose earlier life reached
+        // it by sync may hold no relay records for the frames its header
+        // carries, and a stalled chain sends no newer header to adopt them
+        // from.
+        if h.frame_number <= self.last_materialized_frame {
+            self.adopt_certified_relays(h);
+        }
+    }
+
     /// The shard's clock head, if this worker holds a frame of it.
     fn stored_head(&self) -> Result<Option<quil_types::proto::global::AppShardFrame>> {
         match self.clock_store.get_latest_shard_clock_frame(&self.filter) {
@@ -12899,6 +12933,11 @@ impl AppConsensusEngine {
         // its persisted genesis below. Different members' heads may disagree;
         // common committee-transition checkpoints remain a separate requirement.
         let mut recovered_head = self.stored_head()?;
+        if std::mem::take(&mut self.startup_head_unread) {
+            if let Some(frame) = recovered_head.as_ref() {
+                self.resume_from_head(frame);
+            }
+        }
         if let Some(frame) = recovered_head.as_ref() {
             // Warms the registrations the head's attestation names; the head
             // was validated when it was stored, so a history no archive

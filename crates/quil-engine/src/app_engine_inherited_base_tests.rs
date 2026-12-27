@@ -1388,6 +1388,40 @@ async fn old_frames_above_an_installed_checkpoint_do_not_hold_the_start() {
     }
 }
 
+/// The old shard's frames above an installed checkpoint, whose delete
+/// failed, are dropped by the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_frames_whose_delete_fails_are_dropped_by_the_next_start() {
+    let shard = recreated();
+    let stores = stores();
+    let first = shard.discarded();
+    let second = shard.certified(1, BASE + 2, &identity(&first));
+    stores.hold(&shard, &[first, second.clone()]);
+    install_sealed(&shard, &stores);
+    let own = shard.first_frame_over(&stores).await;
+    shard.executed_through(&own);
+    let (mut engine, _handle, _events) = engine(&shard, &stores);
+    assert!(
+        engine
+            .install_archive_bootstrap(own.clone(), Some(shard.old_frame.clone()))
+            .await
+    );
+    drop(engine);
+    let fault = quil_store::testing::UnreadableValue::new(
+        &stores._db.inner(),
+        &quil_store::encoding::clock_prover_trie_key(&shard.half, 0, BASE + 2),
+    );
+    let stopped = refusal(&shard, &stores).await;
+    assert!(stopped.is_some(), "premise: the start is refused");
+    fault.repair();
+    let refused = refusal(&shard, &stores).await;
+    assert!(
+        refused.is_none() && !stores.holds(&shard, &second),
+        "OLD-FRAMES-UNFINISHED: {refused:?}"
+    );
+    assert_eq!(stores.head(&shard), Some(BASE + 1));
+}
+
 /// Above the session's own state only the old shard's frames go, from the
 /// clock head down to the first that is not shown to be one: a frame of the
 /// session, one that nothing tells, or one that cannot be read.

@@ -759,6 +759,20 @@ pub trait ClockStore: Send + Sync {
         min_frame: u64,
         max_frame: u64,
     ) -> Result<()>;
+    /// Make `head` the latest frame of `filter` and delete its frames
+    /// `from_frame..to_frame` in one write: apart, a stop between the two
+    /// left frames above the head that no later start looks for.
+    fn move_shard_clock_head_back(
+        &self,
+        _filter: &[u8],
+        _head: u64,
+        _from_frame: u64,
+        _to_frame: u64,
+    ) -> Result<()> {
+        Err(crate::error::QuilError::Internal(
+            "this clock store cannot move a shard's head back".into(),
+        ))
+    }
     fn reset_shard_clock_frames(&self, filter: &[u8]) -> Result<()>;
 
     /// Committee-handoff flag day: discard every application-shard frame

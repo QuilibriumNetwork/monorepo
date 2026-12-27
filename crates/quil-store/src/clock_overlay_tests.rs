@@ -782,9 +782,13 @@ fn clock_range_deletion_preserves_neighbor_filters_and_bounds_empty_work() {
             .unwrap()
             .is_some());
     }
+    store.move_shard_clock_head_back(&[1, 0], 0, 1, 2).unwrap();
+    let head = store.get_latest_shard_clock_frame_number(&[1, 0]).unwrap();
+    assert_eq!(head, Some(0));
+    assert!(store.get_shard_clock_frame(&[1, 0], 1, false).is_err());
     store.reset_shard_clock_frames(&[1]).unwrap();
     assert!(store.get_shard_clock_frame(&[1], u64::MAX, false).is_err());
-    for n in [0, 1, u64::MAX] {
+    for n in [0, u64::MAX] {
         assert_eq!(
             store.get_shard_clock_frame(&[1, 0], n, false).unwrap(),
             app(&[1, 0], n)

@@ -1229,7 +1229,10 @@ fn not_retained(error: &QuilError) -> bool {
 /// Rewind `filter`'s shard from its head `cursor` to frame `to`, whose
 /// state has roots `roots`: state, cursor and clock head move back, and the
 /// frames past `to` are deleted. Changes nothing when that state is not
-/// retained here ([`not_retained`]).
+/// retained here ([`not_retained`]). Stopped at any step, the next start
+/// goes on: up to the cursor's move it rewinds again, for which it reads the
+/// frames past `to`, so they go last; past it, the clock head still names
+/// them ([`drop_unapplied_past_fence`]).
 fn rewind_shard(
     shard: &Arc<HypergraphCrdt>,
     clock: &dyn ClockStore,
@@ -1238,21 +1241,18 @@ fn rewind_shard(
     cursor: u64,
     roots: &[[u8; 32]; 4],
 ) -> Result<()> {
+    // Before anything moves: past the cursor's move no later start rewinds
+    // the frames above it.
+    let stored = held_head(clock, filter)?.unwrap_or(cursor);
     shard.rewind_app_shard(filter, roots)?;
+    for frame in to + 1..=cursor {
+        shard.invalidate_domain_shard_commit(frame, &filter[..32])?;
+    }
     shard.checkpoint_frame_cursor(
         to,
         &quil_store::encoding::consensus_materialized_cursor_key(filter),
     )?;
-    for frame in to + 1..=cursor {
-        shard.invalidate_domain_shard_commit(frame, &filter[..32])?;
-    }
-    let stored = clock
-        .get_latest_shard_clock_frame(filter)
-        .ok()
-        .and_then(|frame| frame.header.map(|header| header.frame_number))
-        .unwrap_or(cursor);
-    clock.set_latest_shard_clock_frame_number(filter, to)?;
-    clock.delete_shard_clock_frame_range(filter, to + 1, cursor.max(stored) + 1)
+    clock.move_shard_clock_head_back(filter, to, to + 1, cursor.max(stored) + 1)
 }
 
 /// Whether this member holds `session`'s frame at GLOBAL's executed tip
@@ -2524,7 +2524,7 @@ pub fn drop_old_lineage_past_base(
         delete_frame_records(shard, clock, filter, base.frame + 1, cursor)?;
         shard.checkpoint_frame_cursor(base.frame, &cursor_key)?;
     }
-    drop_unapplied_past_fence(clock, &session, &base).map(Some)
+    drop_unapplied_past_fence(clock, &session, &base, base.digest).map(Some)
 }
 
 /// Whether the state of a member at `cursor`, past `base`, is the old
@@ -2642,8 +2642,7 @@ fn drop_old_frames_above(
     // which the session's own next frame extends.
     let fenced = lowest.parent_selector.as_slice().try_into();
     let fenced = fenced.unwrap_or_default();
-    clock.set_latest_shard_clock_frame_number(&session.filter, head)?;
-    clock.delete_shard_clock_frame_range(&session.filter, lowest.frame_number, stored + 1)?;
+    clock.move_shard_clock_head_back(&session.filter, head, lowest.frame_number, stored + 1)?;
     Ok(Some(FenceRewind::Unapplied {
         fence: head,
         fenced,
@@ -2901,6 +2900,15 @@ fn held_header(
     }
 }
 
+/// The number of `filter`'s latest local frame, `None` when none is held. A
+/// failed read is returned: taken for no frame, it left the frames a fence
+/// discarded in place. The next start reads again.
+fn held_head(clock: &dyn ClockStore, filter: &[u8]) -> Result<Option<u64>> {
+    clock
+        .get_latest_shard_clock_frame_number(filter)
+        .map_err(|error| unreadable(filter, "latest frame number", error))
+}
+
 /// Whether the state of a member at `cursor`, past `checkpoint` and without
 /// a readable frame right after it, is an earlier session's. That frame names
 /// the genesis of the session it belongs to; without it, the certificate
@@ -2934,10 +2942,7 @@ fn earlier_sessions_head(
         }
     }
     // A prune keeps a shard's latest frame, which may lie past the cursor.
-    let latest = clock
-        .get_latest_shard_clock_frame_number(&session.filter)
-        .map_err(|error| unreadable(&session.filter, "latest frame number", error))?
-        .map_or(cursor, |latest| latest.max(cursor));
+    let latest = held_head(clock, &session.filter)?.map_or(cursor, |latest| latest.max(cursor));
     let left = MAX_OWN_CHAIN_FRAMES.saturating_sub(cursor - checkpoint.frame);
     let mut above = None;
     for number in (cursor + 1..=latest).take(left as usize) {
@@ -2981,15 +2986,17 @@ fn earlier_sessions_head(
 /// certified frame above it decides ([`held_past_fence_is_own`]), when every
 /// held frame between links to the one below it
 /// ([`crate::frame_validator::app_frame_links_to_child`]: next number, later
-/// rank, parent selector naming its output).
+/// rank, parent selector naming its output). The first frame dropped extends
+/// `fenced`: the fence frame, or the genesis of a session ended at its base.
 fn drop_unapplied_past_fence(
     clock: &dyn ClockStore,
     session: &Session,
     checkpoint: &Checkpoint,
+    fenced: [u8; 32],
 ) -> Result<FenceRewind> {
     let unapplied = |dropped: u64| FenceRewind::Unapplied {
         fence: checkpoint.frame,
-        fenced: checkpoint.digest,
+        fenced,
         generation: session.generation,
         dropped,
     };
@@ -2999,23 +3006,24 @@ fn drop_unapplied_past_fence(
             .ok()
             .and_then(|frame| frame.header)
     };
-    let Some(stored) = clock
-        .get_latest_shard_clock_frame(&session.filter)
-        .ok()
-        .and_then(|frame| frame.header)
-        .map(|header| header.frame_number)
-        .filter(|&stored| stored > checkpoint.frame)
+    let Some(stored) =
+        held_head(clock, &session.filter)?.filter(|&stored| stored > checkpoint.frame)
     else {
         return Ok(unapplied(0));
     };
-    if held(checkpoint.frame).is_none() {
+    // An index may name a frame that is not stored: nothing to drop.
+    if held(checkpoint.frame).is_none() || held_header(clock, &session.filter, stored)?.is_none() {
         return Ok(unapplied(0));
     }
     if held_past_fence_is_own(session, checkpoint, stored, held) {
         return Ok(unapplied(0));
     }
-    clock.set_latest_shard_clock_frame_number(&session.filter, checkpoint.frame)?;
-    clock.delete_shard_clock_frame_range(&session.filter, checkpoint.frame + 1, stored + 1)?;
+    clock.move_shard_clock_head_back(
+        &session.filter,
+        checkpoint.frame,
+        checkpoint.frame + 1,
+        stored + 1,
+    )?;
     Ok(unapplied(stored - checkpoint.frame))
 }
 
@@ -3110,11 +3118,23 @@ pub fn fence_rewind_held(
                         error: None,
                     });
                 }
+            } else if cursor == checkpoint.frame {
+                // A looked-through session's frames past it were never
+                // applied, or their rewind stopped before it deleted them.
+                let first = clock.get_shard_clock_frame_header(&session.filter, cursor + 1);
+                let ended = first.ok().and_then(|first| {
+                    looked_through
+                        .iter()
+                        .find(|ended| first.parent_selector == ended.genesis)
+                });
+                if let Some(ended) = ended {
+                    return drop_unapplied_past_fence(clock, session, &checkpoint, ended.genesis);
+                }
             }
             continue;
         }
         if cursor <= checkpoint.frame {
-            return drop_unapplied_past_fence(clock, session, &checkpoint);
+            return drop_unapplied_past_fence(clock, session, &checkpoint, checkpoint.digest);
         }
         // Past the fence is this session's own chain once GLOBAL has executed
         // the session's frames past it and the local frame at that tip is the
@@ -3893,11 +3913,7 @@ pub fn rebase_for_reanchor(
     })?;
     let cursor_key = encoding::consensus_materialized_cursor_key(filter);
     let cursor = shard.read_frame_cursor(&cursor_key)?;
-    let stored = clock
-        .get_latest_shard_clock_frame(filter)
-        .ok()
-        .and_then(|frame| frame.header.map(|header| header.frame_number))
-        .unwrap_or(0);
+    let stored = held_head(clock, filter)?.unwrap_or(0);
     let top = cursor.max(stored).max(marker.from_cursor);
     let from = anchor.min(marker.fence.saturating_add(1));
     if from <= top {
@@ -6234,6 +6250,237 @@ pub(crate) mod successor_tests {
         );
         fence_rewind(&past.global, &at_fence, &past.clock, &past.successor).unwrap();
         assert_eq!(head(), 4, "the session's own frame past the fence went");
+    }
+
+    /// `past`'s index of its latest shard frame cannot be read.
+    fn unreadable_head(past: &PastFence) -> quil_store::testing::UnreadableValue {
+        quil_store::testing::UnreadableValue::new(
+            &past._clock_db.inner(),
+            &quil_store::encoding::clock_shard_latest_index(&past.filter),
+        )
+    }
+
+    fn holds(past: &PastFence, number: u64) -> bool {
+        use quil_types::store::ClockStore as _;
+        past.clock
+            .get_shard_clock_frame(&past.filter, number, false)
+            .is_ok()
+    }
+
+    /// Frame 6 of the fenced session, finalized on top of what this member
+    /// applied.
+    fn store_unapplied(past: &PastFence) {
+        store_header(
+            &past.clock,
+            quil_types::proto::global::FrameHeader {
+                address: past.filter.clone(),
+                frame_number: 6,
+                rank: 8,
+                output: vec![0x66; 32],
+                ..Default::default()
+            },
+        );
+    }
+
+    /// A rewind to the fence that cannot read the latest frame's number,
+    /// though its start just did, changes nothing, and the next start
+    /// rewinds: it moved the cursor and left the discarded frames above the
+    /// old one for good.
+    #[test]
+    fn a_rewind_that_cannot_read_the_latest_frame_is_left_to_the_next_start() {
+        use quil_types::store::ClockStore as _;
+        let past = past_fence();
+        // Apart from the shard's state, which the rewind reads too.
+        let clock_db = quil_store::RocksDb::open_in_memory().unwrap();
+        let clock = quil_store::RocksClockStore::new(clock_db.inner());
+        for number in [3, 4, 6] {
+            let frame = header_frame(&past.filter, number, number as u8);
+            store_header(&clock, frame.header.unwrap());
+        }
+        let holds = |number| {
+            clock
+                .get_shard_clock_frame(&past.filter, number, false)
+                .is_ok()
+        };
+        let unreadable = quil_store::testing::UnreadableValue::new(
+            &clock_db.inner(),
+            &quil_store::encoding::clock_shard_latest_index(&past.filter),
+        );
+        let rewind = || {
+            let roots = &past.fenced_roots;
+            rewind_shard(&past.shard, &clock, &past.filter, 3, 4, roots)
+        };
+        let refused = rewind();
+        assert!(
+            refused.is_err() && past.cursor() == 4 && holds(4),
+            "REWOUND-UNREAD: {refused:?}, cursor {}, frame 6 held: {}",
+            past.cursor(),
+            holds(6)
+        );
+        unreadable.repair();
+        rewind().unwrap();
+        assert_eq!(past.cursor(), 3);
+        assert!(holds(3) && !holds(4) && !holds(6));
+    }
+
+    /// A member that never applied a frame past the fence does not start
+    /// over discarded ones because the latest number could not be read.
+    #[test]
+    fn unapplied_frames_past_a_fence_are_not_kept_by_a_failed_read_of_the_latest() {
+        let past = past_fence();
+        let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(&past.filter);
+        let at_fence = crdt();
+        at_fence
+            .commit_with_frame_cursor_and_records(3, &cursor_key, &outflow_records(&past.filter, 3))
+            .unwrap();
+        let unreadable = unreadable_head(&past);
+        let rewind = || fence_rewind(&past.global, &at_fence, &past.clock, &past.successor);
+        let refused = rewind();
+        assert!(refused.is_err(), "KEPT-UNREAD: {refused:?}");
+        unreadable.repair();
+        let outcome = rewind().unwrap();
+        assert!(
+            matches!(outcome, FenceRewind::Unapplied { dropped: 1, .. }),
+            "{outcome:?}"
+        );
+        assert!(holds(&past, 3) && !holds(&past, 4));
+    }
+
+    /// Fail the delete of `filter`'s frame `number`: it reads this key
+    /// first, which nothing else does.
+    fn undeletable(
+        db: &quil_store::RocksDb,
+        filter: &[u8],
+        number: u64,
+    ) -> quil_store::testing::UnreadableValue {
+        quil_store::testing::UnreadableValue::new(
+            &db.inner(),
+            &quil_store::encoding::clock_prover_trie_key(filter, 0, number),
+        )
+    }
+
+    /// A rewind to a fence whose delete of the discarded frames fails is
+    /// finished by the next start: the clock head had moved apart from them,
+    /// so no later start looked for them.
+    #[test]
+    fn a_rewind_whose_delete_fails_is_finished_by_the_next_start() {
+        use quil_types::store::ClockStore as _;
+        let past = past_fence();
+        let rewind = || fence_rewind(&past.global, &past.shard, &past.clock, &past.successor);
+        let fault = undeletable(&past._clock_db, &past.filter, 4);
+        let stopped = rewind();
+        assert!(stopped.is_err(), "premise: {stopped:?}");
+        fault.repair();
+        let finished = rewind();
+        assert!(
+            finished.is_ok() && !holds(&past, 4),
+            "REWIND-UNFINISHED: {finished:?}"
+        );
+        assert_eq!(past.cursor(), 3);
+        let head = past
+            .clock
+            .get_latest_shard_clock_frame_number(&past.filter)
+            .unwrap();
+        assert_eq!(head, Some(3));
+    }
+
+    /// A rewind to a sealed checkpoint, past a session GLOBAL ended there,
+    /// is finished by the next start too.
+    #[test]
+    fn a_rewind_to_a_sealed_checkpoint_whose_delete_fails_is_finished_by_the_next_start() {
+        let ended = ended_at_base(true);
+        ended.ended_frames();
+        let rewind = || fence_rewind(&ended.global, &ended.shard, &ended.clock, &ended.successor);
+        let fault = undeletable(&ended._clock_db, &ended.filter, 4);
+        let stopped = rewind();
+        assert!(stopped.is_err(), "premise: {stopped:?}");
+        fault.repair();
+        use quil_types::store::ClockStore as _;
+        let finished = rewind();
+        assert!(
+            finished.is_ok()
+                && ended
+                    .clock
+                    .get_shard_clock_frame(&ended.filter, 4, false)
+                    .is_err(),
+            "SEALED-UNFINISHED: {finished:?}"
+        );
+        ended.assert_rewound();
+    }
+
+    /// A member at a fence whose drop of the frames past it fails drops them
+    /// at the next start.
+    #[test]
+    fn a_drop_past_a_fence_whose_delete_fails_is_finished_by_the_next_start() {
+        let past = past_fence();
+        let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(&past.filter);
+        let at_fence = crdt();
+        at_fence
+            .commit_with_frame_cursor_and_records(3, &cursor_key, &outflow_records(&past.filter, 3))
+            .unwrap();
+        let rewind = || fence_rewind(&past.global, &at_fence, &past.clock, &past.successor);
+        let fault = undeletable(&past._clock_db, &past.filter, 4);
+        let stopped = rewind();
+        assert!(stopped.is_err(), "premise: {stopped:?}");
+        fault.repair();
+        let finished = rewind();
+        assert!(
+            matches!(finished, Ok(FenceRewind::Unapplied { dropped: 1, .. })) && !holds(&past, 4),
+            "DROP-UNFINISHED: {finished:?}"
+        );
+        assert!(holds(&past, 3));
+    }
+
+    /// A re-anchor's rebase that cannot read the latest frame's number
+    /// stays owed: it committed, and left the discarded frames above the
+    /// cursor for good.
+    #[test]
+    fn a_rebase_that_cannot_read_the_latest_frame_stays_owed() {
+        let past = past_fence();
+        store_unapplied(&past);
+        let marker = ReanchorMarker {
+            generation: past.successor.generation,
+            fence: 3,
+            from_cursor: 4,
+            head: None,
+        };
+        write_reanchor_marker(&past.clock, &past.filter, &marker).unwrap();
+        let unreadable = unreadable_head(&past);
+        let predecessor = quil_types::proto::global::AppShardFrame {
+            header: Some(quil_types::proto::global::FrameHeader {
+                address: past.filter.clone(),
+                frame_number: 2,
+                output: vec![0x22; 32],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rebase = || {
+            rebase_for_reanchor(
+                &past.shard,
+                &past.clock,
+                &past.filter,
+                &marker,
+                3,
+                Some(&predecessor),
+                |_| Ok(()),
+            )
+        };
+        let refused = rebase();
+        assert!(
+            refused.is_err() && past.cursor() == 4 && holds(&past, 4),
+            "REBASED-UNREAD: {refused:?}, cursor {}, frame 6 held: {}",
+            past.cursor(),
+            holds(&past, 6)
+        );
+        assert_eq!(
+            read_reanchor_marker(&past.clock, &past.filter).unwrap(),
+            Some(marker)
+        );
+        unreadable.repair();
+        assert_eq!(rebase().unwrap(), Rebased { from: 3, to: 6 });
+        assert_eq!(past.cursor(), 2);
+        assert!(!holds(&past, 4) && !holds(&past, 6));
     }
 
     /// A header signature whose certificate claims `generation`, unsigned:
