@@ -2,6 +2,7 @@
 //! does not authorize selecting or finalizing a frame by itself.
 use super::*;
 use prost::Message;
+use quil_types::consensus::epoch_length_frames;
 use quil_types::proto::global::GlobalFrame;
 use sha2::{Digest, Sha256};
 
@@ -420,6 +421,9 @@ impl FrameMaterializer {
     /// matches, which no retry or restart then recovers. The caller tries
     /// again after the hold ends. Runs under the frame lock, so no frame
     /// executes meanwhile.
+    ///
+    /// The shard sessions sealed in the frames passed over are recorded
+    /// first, so a crash before the cursor moves adopts and records again.
     pub fn adopt_reconciled_head(&self, head: u64) -> Result<ReconciledHead> {
         let _execution = self
             .frame_execution
@@ -432,9 +436,10 @@ impl FrameMaterializer {
         if let Some(frame) = self.standing_marker()? {
             return Ok(ReconciledHead::Held(frame));
         }
+        let cursor_key = quil_store::encoding::global_materialized_cursor_key();
+        self.index_passed_over_seals(self.hypergraph.read_frame_cursor(&cursor_key)?, head);
         let forest = self.hypergraph.lock_forest_writes();
         let txn = self.hypergraph_store.new_transaction(false)?;
-        let cursor_key = quil_store::encoding::global_materialized_cursor_key();
         let from = match txn.get(&cursor_key)? {
             None => 0,
             Some(bytes) => u64::from_be_bytes(
@@ -464,6 +469,39 @@ impl FrameMaterializer {
             cf.materialize(to);
         }
         Ok(ReconciledHead::Adopted { from, to })
+    }
+
+    /// Index or record the shard sessions sealed in the GLOBAL frames above
+    /// `from` through `to`, which this node adopts the state after instead of
+    /// executing them. Only an epoch of them is read, the latest: older seals
+    /// are left to a lookup's own search, as is a frame not stored here. A
+    /// failure costs that lookup, never the adoption.
+    fn index_passed_over_seals(&self, from: u64, to: u64) {
+        if !self.archive_mode || to <= from {
+            return;
+        }
+        let read_from = (from + 1).max((to + 1).saturating_sub(epoch_length_frames()));
+        let mut absent = 0u64;
+        for number in read_from..=to {
+            let Ok(frame) = self.clock_store.get_global_clock_frame(number) else {
+                absent += 1;
+                continue;
+            };
+            let indexed = self.index_sealed_roots(number, Some(&frame));
+            crate::bounded_warn::note_retry(SEALED_ROOTS, number, indexed.as_ref().err());
+        }
+        let unread = read_from - from - 1;
+        if absent + unread > 0 {
+            warn!(
+                from,
+                to,
+                absent,
+                unread,
+                bound_frames = epoch_length_frames(),
+                "shard sessions sealed in GLOBAL frames this archive passed over unread are not \
+                 indexed; successors that start late may need another archive for their state"
+            );
+        }
     }
 
     /// The stored frame `marked` names, whose body holds the records its

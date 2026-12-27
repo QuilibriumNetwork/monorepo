@@ -3,6 +3,7 @@ pub mod commit_timing;
 pub mod committed_rows;
 pub mod crdt;
 pub mod retention;
+mod sealed_shards;
 mod shared_map;
 pub mod snapshot;
 pub mod trial_limit;
@@ -16,13 +17,14 @@ pub use committed_rows::{thread_row_reads, CommittedRowStats, RowOfKey, ThreadRo
 pub use crdt::{
     commit_lock_wait_on_this_thread, staged_writes_on_this_thread, ApplicationChange,
     ApplicationState, ExecutionCapture, ExecutionFork, ExecutionForkLimits, ExecutionMetadataUsage,
-    ForestConfinement, ForestWriteGuard, HypergraphCrdt, LineageRecord, Mutation,
-    PreparedCrdtAdoption, ShardMetadata, StagedWrites,
+    ForestConfinement, ForestWriteGuard, HypergraphCrdt, IndexedShardRoots, LineageRecord,
+    Mutation, PreparedCrdtAdoption, SettledShards, ShardMetadata, StagedWrites,
 };
 pub use retention::{
     snapshot_pin_limit_from_env, spawn_retention_pruner, RetentionPacing, RetentionPass,
     RetentionPolicy, RetentionStep,
 };
+pub use sealed_shards::SealedShard;
 pub use snapshot::{
     GenerationHandle, SnapshotManager, MAX_GENERATIONS as SNAPSHOT_MAX_GENERATIONS,
 };

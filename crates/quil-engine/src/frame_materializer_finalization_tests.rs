@@ -764,6 +764,48 @@ fn execution_record(fixture: &Fixture, key: Vec<u8>) -> Option<Vec<u8>> {
     fixture.db.inner().get(key).unwrap()
 }
 
+/// An archive that publishes a GLOBAL frame atomically indexes the sealed state
+/// the frame's seal names, also while the seal of another shard cannot be read.
+#[test]
+fn a_sealed_root_is_indexed_through_atomic_publication() {
+    use crate::frame_materializer::sealed_root_tests as sealing;
+    use crate::frame_materializer::CanonicalAttempt;
+    use quil_types::store::HypergraphStore;
+    let fixture = Fixture::new(None);
+    let crdt = fixture.source.hypergraph.clone();
+    let app = [0x42; 32];
+    sealing::write(&crdt, app, 0, 1, 1);
+    let shard = sealing::Split::renewed(&crdt, app);
+    let roots = sealing::shard_roots(&crdt, &shard.origin);
+    let submission = shard.seal(roots);
+    sealing::accept(&crdt, &submission);
+    sealing::applied(&crdt, &shard.origin, sealing::SEALED_AT);
+    let unread = sealing::sealed_half(&crdt, [0x43; 32]);
+    sealing::unreadable_cursor(&fixture.db, &unread);
+    let key = quil_store::encoding::owed_sealed_shards_key();
+    crdt.settle_sealed_shards(&key, 8, std::slice::from_ref(&unread), &[], &[])
+        .unwrap();
+    fixture.advance_checkpoint(sealing::SEAL_FRAME);
+    let root = crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
+    let mut input = frame(sealing::SEAL_FRAME + 1, root);
+    input.requests = sealing::carrying(&submission).requests;
+    store_canonical(&fixture, &input);
+
+    match fixture
+        .source
+        .materialize_canonical_atomically(&input, limits())
+    {
+        CanonicalAttempt::Published(_) => {}
+        other => panic!("not published atomically: {other:?}"),
+    }
+    let entry = fixture
+        .store
+        .get_root_version("vertex", "adds", &shard.origin, &roots[0])
+        .unwrap();
+    assert!(entry.is_some(), "the publication left the root unindexed");
+    assert_eq!(crdt.owed_sealed_shards(&key).unwrap(), Some(vec![unread]));
+}
+
 // A frame stored canonically before execution (sync ahead of the cursor, or
 // the finalization fallback) executes in a branch and publishes state,
 // receipt and cursor together, instead of writing its effects in place.

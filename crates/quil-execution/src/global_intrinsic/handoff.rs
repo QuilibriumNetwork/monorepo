@@ -1888,6 +1888,22 @@ pub fn verify_closing_certificate(
     Ok((request, source))
 }
 
+/// The source session `submission` sealed, once GLOBAL records that seal:
+/// `None` when it was refused, or when only its partial drain applied.
+pub fn recorded_seal_source(
+    state: &impl Records,
+    submission: &CertificateSubmission,
+) -> Result<Option<Session>> {
+    let seal = &submission.seal;
+    let Some(bytes) = read(state, b"seal", &seal_key(&seal.request, &seal.session))? else {
+        return Ok(None);
+    };
+    if CertificateSubmission::from_canonical_bytes(&bytes)?.seal != *seal {
+        return Ok(None);
+    }
+    session(state, &seal.session)
+}
+
 /// Returns true only when all requested old committees have closed and the
 /// successor authorization has been staged. It becomes usable after global
 /// frame commit/sync, and is never a certificate under the NEW committee.

@@ -131,6 +131,11 @@ pub const CONSENSUS_APP_LINEAGE_DROPPED: u8 = 0x09;
 /// batch of its own writes, so a restart between the boundary frame's commit
 /// and its pass can tell which stages are still owed.
 pub const CONSENSUS_GLOBAL_BOUNDARY_PASS: u8 = 0x0A;
+/// `[CONSENSUS, 0x0B]` → an archive's sealed shard states still to index: the
+/// states GLOBAL sealed shard sessions at whose sealed frame this store has
+/// not applied yet, at most one per sealed session
+/// (`HypergraphCrdt::settle_sealed_shards`). Absent when none is.
+pub const CONSENSUS_OWED_SEALED_SHARDS: u8 = 0x0B;
 
 // Worker store sub-prefixes (second byte) — Go parity with
 // `node/store/constants.go:172-173`.
@@ -1129,7 +1134,8 @@ pub fn app_lineage_dropped_key(filter: &[u8]) -> Vec<u8> {
 ///   GLOBAL request candidates `0xF8`);
 /// - consensus: per-filter legacy state and liveness (a GLOBAL row has no
 ///   filter and is kept), application materialized cursors, history
-///   recovery progress, pending re-anchors and dropped-lineage records.
+///   recovery progress, pending re-anchors, dropped-lineage records and the
+///   sealed shard states still to index.
 pub fn app_frame_history_ranges() -> Vec<(Vec<u8>, Vec<u8>)> {
     let clock = |from: u8, to: u8| (vec![CLOCK_FRAME, from], vec![CLOCK_FRAME, to]);
     vec![
@@ -1183,6 +1189,10 @@ pub fn app_frame_history_ranges() -> Vec<(Vec<u8>, Vec<u8>)> {
             vec![CONSENSUS, CONSENSUS_APP_LINEAGE_DROPPED],
             vec![CONSENSUS, CONSENSUS_APP_LINEAGE_DROPPED + 1],
         ),
+        (
+            vec![CONSENSUS, CONSENSUS_OWED_SEALED_SHARDS],
+            vec![CONSENSUS, CONSENSUS_OWED_SEALED_SHARDS + 1],
+        ),
     ]
 }
 
@@ -1196,6 +1206,11 @@ pub fn global_execution_pending_key() -> Vec<u8> {
 
 pub fn global_boundary_pass_key() -> Vec<u8> {
     vec![CONSENSUS, CONSENSUS_GLOBAL_BOUNDARY_PASS]
+}
+
+/// See [`CONSENSUS_OWED_SEALED_SHARDS`].
+pub fn owed_sealed_shards_key() -> Vec<u8> {
+    vec![CONSENSUS, CONSENSUS_OWED_SEALED_SHARDS]
 }
 
 pub fn app_history_recovery_key(filter: &[u8], session: &[u8; 32]) -> Vec<u8> {

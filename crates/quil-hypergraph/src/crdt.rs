@@ -42,6 +42,7 @@ use quil_types::thread_probe::Section;
 
 use crate::addressing::{shard_key_for_location, Location};
 use crate::commit_timing::ProverShardTiming;
+use crate::sealed_shards::SealedShard;
 use crate::shared_map::SharedMap;
 
 pub use crate::snapshot::{GenerationHandle, SnapshotManager};
@@ -102,6 +103,33 @@ struct CommittedViews {
     /// Per shard a reader asked a whole view of
     /// ([`HypergraphCrdt::capture_whole_snapshot`]).
     whole: std::sync::Mutex<Vec<WholeView>>,
+}
+
+/// What [`HypergraphCrdt::settle_sealed_shards`] did for one shard.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct IndexedShardRoots {
+    /// Entries written; a root already indexed adds none.
+    pub added: usize,
+    /// Phases whose root is not retained here.
+    pub missing: Vec<usize>,
+}
+
+/// What [`HypergraphCrdt::settle_sealed_shards`] did.
+#[derive(Debug)]
+pub struct SettledShards {
+    /// For each applied shard what indexing it did, or the read error that
+    /// keeps it recorded.
+    pub indexed: Vec<Result<IndexedShardRoots>>,
+    /// The oldest shards, taken out of the record past its bound.
+    pub dropped: Vec<SealedShard>,
+}
+
+/// The root-index entries to write for one sealed shard, as (phase, root,
+/// version, frame), and the phases whose root is not retained here.
+#[derive(Default)]
+struct ResolvedShardRoots {
+    entries: Vec<(usize, [u8; 32], u64, u64)>,
+    missing: Vec<usize>,
 }
 
 /// The latest committed snapshot that showed a shard whole: no scope of it
@@ -7284,14 +7312,27 @@ impl HypergraphCrdt {
         phase_idx: usize,
         root: [u8; 32],
     ) -> Option<(u64, u64)> {
+        self.resolve_root_checked(shard_id, phase_idx, root)
+            .ok()
+            .flatten()
+    }
+
+    /// [`Self::resolve_root`], where a failed read is an error instead of a
+    /// root this node does not hold.
+    fn resolve_root_checked(
+        &self,
+        shard_id: &[u8],
+        phase_idx: usize,
+        root: [u8; 32],
+    ) -> Result<Option<(u64, u64)>> {
         if phase_idx >= 4 {
-            return None;
+            return Ok(None);
         }
         if let Some(indexed) = self.indexed_root_version(shard_id, phase_idx, &root) {
-            return Some(indexed);
+            return Ok(Some(indexed));
         }
         if !self.unified_tree() || shard_id.len() <= 32 {
-            return None;
+            return Ok(None);
         }
         // Unified shard headers name a SUBTREE of the app tree. The app's
         // root->version index cannot resolve that commitment. Search retained
@@ -7306,13 +7347,17 @@ impl HypergraphCrdt {
         // idle shard's state before its last frame could not be served to a
         // member joining its next session (2026-10-14).
         const SUBTREE_ROOT_LOOKBACK: usize = 720;
-        let bits = self.canonical_bits_for_filter(shard_id)?;
+        let Some(bits) = self.canonical_bits_for_filter(shard_id) else {
+            return Ok(None);
+        };
         let app = &shard_id[..32];
-        let forest = self.forest.read().ok()?;
-        let head = self
-            .resolve_phase_version_checked(&forest, app, phase_idx)
-            .ok()
-            .flatten()?;
+        let forest = self
+            .forest
+            .read()
+            .map_err(|_| QuilError::ExecutionUnavailable("forest lock poisoned".into()))?;
+        let Some(head) = self.resolve_phase_version_checked(&forest, app, phase_idx)? else {
+            return Ok(None);
+        };
         // Version is exact; a subtree lookup has no recorded global frame. Its
         // sync caller uses the certified shard header's frame, never this zero,
         // to advance its materialized cursor.
@@ -7325,7 +7370,8 @@ impl HypergraphCrdt {
                 root,
                 SUBTREE_ROOT_LOOKBACK,
             )
-            .map(|version| (version, 0))
+            .map(|found| found.map(|version| (version, 0)))
+            .map_err(|e| QuilError::ExecutionUnavailable(format!("search a shard root: {e}")))
     }
 
     /// Whether this node retains the GLOBAL prover-shard (vertex-adds) tree at
@@ -7356,7 +7402,17 @@ impl HypergraphCrdt {
             .ok()
             .flatten()?;
         let forest = self.forest.read().ok()?;
-        match forest.shard_phase_root(shard_id, PHASES[phase_idx], version) {
+        let found = if self.unified_tree() && shard_id.len() > 32 {
+            // A shard of a unified tree has no tree of its own: its entries
+            // ([`Self::settle_sealed_shards`]) name versions of its application's.
+            let bits = self.canonical_bits_for_filter(shard_id)?;
+            forest
+                .app_subtree_root(&shard_id[..32], PHASES[phase_idx], version, &bits)
+                .map(Some)
+        } else {
+            forest.shard_phase_root(shard_id, PHASES[phase_idx], version)
+        };
+        match found {
             Ok(Some(found)) if found == *root => Some((version, frame)),
             _ => {
                 tracing::debug!(
@@ -7525,6 +7581,146 @@ impl HypergraphCrdt {
             .put_root_version(txn.as_ref(), set, phase, shard_id, expect_root, ver, frame)?;
         txn.commit()?;
         Ok(())
+    }
+
+    /// The sealed shard states recorded at `record_key` as still to index
+    /// ([`Self::settle_sealed_shards`]). `None` when its bytes do not decode:
+    /// the next settling write removes and reports them.
+    pub fn owed_sealed_shards(&self, record_key: &[u8]) -> Result<Option<Vec<SealedShard>>> {
+        let txn = self.store.new_transaction(true)?;
+        let read = txn.get(record_key);
+        txn.abort()?;
+        Ok(crate::sealed_shards::decode(&read?.unwrap_or_default()))
+    }
+
+    /// Settle sealed shard states in one store batch: index each of `applied`,
+    /// whose sealed frame this node has applied, add `owed` to the record at
+    /// `record_key`, and take `applied` and `ended` out of it. An applied shard
+    /// whose state cannot be read is recorded instead, and the others are
+    /// settled. Past `bound` shards the oldest leave the record, and a record
+    /// that does not decode is removed: either costs lookups, never state.
+    ///
+    /// Indexing records the retained version at which the shard of a unified
+    /// tree had each root, so [`Self::resolve_root`] finds that state however
+    /// often the subtree changes afterwards: its own search looks back over a
+    /// bounded number of changes, and after a split every frame of either half
+    /// changes the parent's subtree. An entry is a hint: a lookup checks the
+    /// tree at that version, so once the version is gone the root is
+    /// unavailable, never another tree. It records frame 0, as a searched root
+    /// does. An empty phase has nothing to serve, and a whole application's
+    /// roots are indexed by its commits.
+    pub fn settle_sealed_shards(
+        &self,
+        record_key: &[u8],
+        bound: usize,
+        owed: &[SealedShard],
+        applied: &[SealedShard],
+        ended: &[SealedShard],
+    ) -> Result<SettledShards> {
+        let _guard = self.commit_lock.lock().map_err(|_| {
+            QuilError::ExecutionUnavailable("shard root index commit lock poisoned".into())
+        })?;
+        let txn = self.store.new_transaction(false)?;
+        let bytes = txn.get(record_key)?.unwrap_or_default();
+        let recorded = crate::sealed_shards::decode(&bytes);
+        let malformed = recorded.is_none();
+        let recorded = recorded.unwrap_or_default();
+        let resolved: Vec<_> = applied
+            .iter()
+            .map(|shard| self.resolve_shard_roots(&shard.filter, &shard.roots))
+            .collect();
+        let (mut done, mut unread) = (Vec::new(), Vec::new());
+        for (shard, resolved) in applied.iter().zip(&resolved) {
+            if resolved.is_ok() {
+                done.push(shard);
+            } else {
+                unread.push(shard);
+            }
+        }
+        let mut left = recorded.clone();
+        left.retain(|shard| {
+            !done.iter().any(|done| done.same_seal(shard))
+                && !ended.iter().any(|ended| ended.same_seal(shard))
+        });
+        for shard in owed.iter().chain(unread) {
+            if !left.iter().any(|known| known.same_seal(shard)) {
+                left.push(shard.clone());
+            }
+        }
+        let over = left.len().saturating_sub(bound);
+        let dropped = left.drain(..over).collect();
+        let mut writing = malformed || left != recorded;
+        if writing && left.is_empty() {
+            txn.delete(record_key)?;
+        } else if writing {
+            txn.set(record_key, &crate::sealed_shards::encode(&left))?;
+        }
+        let mut indexed = Vec::new();
+        for (shard, resolved) in applied.iter().zip(resolved) {
+            let ResolvedShardRoots { entries, missing } = match resolved {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    indexed.push(Err(error));
+                    continue;
+                }
+            };
+            for (phase_idx, root, version, frame) in &entries {
+                let (set, phase) = PHASE_STR[*phase_idx];
+                self.store.put_root_version(
+                    txn.as_ref(),
+                    set,
+                    phase,
+                    &shard.filter,
+                    root,
+                    *version,
+                    *frame,
+                )?;
+            }
+            writing |= !entries.is_empty();
+            indexed.push(Ok(IndexedShardRoots {
+                added: entries.len(),
+                missing,
+            }));
+        }
+        if writing {
+            txn.commit()?;
+        } else {
+            txn.abort()?;
+        }
+        if malformed {
+            tracing::error!(
+                bytes = bytes.len(),
+                "the record of sealed shard states still to index was malformed and is removed; \
+                 their successors may need another archive"
+            );
+        }
+        Ok(SettledShards { indexed, dropped })
+    }
+
+    /// The index entries [`Self::settle_sealed_shards`] writes for shard
+    /// `filter` at `roots`, under the commit lock. A root already indexed has
+    /// none.
+    fn resolve_shard_roots(
+        &self,
+        filter: &[u8],
+        roots: &[[u8; 32]; 4],
+    ) -> Result<ResolvedShardRoots> {
+        let mut resolved = ResolvedShardRoots::default();
+        if !self.unified_tree() || filter.len() <= 32 {
+            return Ok(resolved);
+        }
+        for (phase_idx, root) in roots.iter().enumerate() {
+            if Self::is_empty_phase_root(root)
+                || self.indexed_root_version(filter, phase_idx, root).is_some()
+            {
+                continue;
+            }
+            match self.resolve_root_checked(filter, phase_idx, *root)? {
+                Some((version, frame)) => resolved.entries.push((phase_idx, *root, version, frame)),
+                None => resolved.missing.push(phase_idx),
+            }
+        }
+        Ok(resolved)
     }
 
     /// Sync-by-hash SERVER (split apps): the sub-shard manifest that folds into
@@ -8741,14 +8937,11 @@ impl HypergraphCrdt {
                 .resolve_phase_version_checked(&forest, app, phase)
                 .ok()
                 .flatten()?;
-            versions[phase] = Some(forest.app_subtree_version_of(
-                app,
-                PHASES[phase],
-                head,
-                bits,
-                *root,
-                LOOKBACK,
-            )?);
+            let found = forest
+                .app_subtree_version_of(app, PHASES[phase], head, bits, *root, LOOKBACK)
+                .ok()
+                .flatten()?;
+            versions[phase] = Some(found);
         }
         Some(versions)
     }

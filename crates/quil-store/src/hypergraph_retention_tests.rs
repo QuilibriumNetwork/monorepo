@@ -390,6 +390,55 @@ fn a_wiping_reset_drops_its_index_and_the_rebuilt_tree_can_be_pruned() {
     );
 }
 
+/// Once retention removed the version a shard's index entry names, or when the
+/// entry names a version with other state, the root is unavailable: the lookup
+/// never names another tree.
+#[test]
+fn an_indexed_shard_root_past_retention_is_unavailable_never_another_tree() {
+    let fixture = Fixture::new();
+    let crdt = fixture.crdt();
+    commit_frames(&crdt, 1..=2);
+    let shard = [APP.as_slice(), &[0, 1, 0]].concat();
+    let root: [u8; 32] = crdt
+        .sub_shard_commitment_for_filter("vertex", "adds", &shard)
+        .try_into()
+        .unwrap();
+    let (sealed_at, _) = crdt.serve_forest_head(&APP, 0).unwrap();
+    let sealed = quil_hypergraph::SealedShard {
+        filter: shard.clone(),
+        generation: 1,
+        sealed_frame: 2,
+        recorded_at: 2,
+        roots: [root, [0; 32], [0; 32], [0; 32]],
+    };
+    let mut settled = crdt
+        .settle_sealed_shards(b"test/owed", 1, &[], &[sealed], &[])
+        .unwrap();
+    let indexed = settled.indexed.remove(0).unwrap();
+    assert_eq!((indexed.added, indexed.missing.len()), (1, 0));
+    commit_frames(&crdt, 3..=10);
+    assert_eq!(crdt.resolve_root(&shard, 0, root), Some((sealed_at, 0)));
+
+    crdt.prune_retaining(3, usize::MAX).unwrap();
+    let entry = || {
+        fixture
+            .store
+            .get_root_version("vertex", "adds", &shard, &root)
+            .unwrap()
+    };
+    assert_eq!(entry(), Some((sealed_at, 0)), "the entry outlives its tree");
+    assert_eq!(crdt.resolve_root(&shard, 0, root), None, "pruned");
+
+    let (head, _) = crdt.serve_forest_head(&APP, 0).unwrap();
+    let txn = fixture.store.new_transaction(false).unwrap();
+    fixture
+        .store
+        .put_root_version(txn.as_ref(), "vertex", "adds", &shard, &root, head, 0)
+        .unwrap();
+    txn.commit().unwrap();
+    assert_eq!(crdt.resolve_root(&shard, 0, root), None, "another tree");
+}
+
 /// A tree head below the watermark (a store whose versions ran backwards
 /// without a new index entry) keeps all its nodes.
 #[test]
