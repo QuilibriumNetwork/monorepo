@@ -7843,6 +7843,7 @@ impl AppConsensusEngine {
         );
         let synced_to = anchor - 1;
         self.set_materialized_frame(synced_to);
+        self.restart_prewarm_past_install(synced_to);
         self.shard_frame_number = synced_to;
         self.drop_held_chain_state();
         Ok(owed)
@@ -8143,6 +8144,7 @@ impl AppConsensusEngine {
         );
         self.persist_materialized_cursor(synced_to_frame)?;
         self.set_materialized_frame(synced_to_frame);
+        self.restart_prewarm_past_install(synced_to_frame);
         // Anything at/below the synced height is now covered by the
         // synced tree; drop stale buffers so they can't be re-applied.
         self.received_full_frames
