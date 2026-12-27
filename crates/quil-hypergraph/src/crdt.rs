@@ -2535,10 +2535,15 @@ impl HypergraphCrdt {
     /// The size of one phase of `app`'s unified tree under `bits`, for
     /// consensus. The part under a node the store lost or cannot read is
     /// summed from the leaves this store holds, if they give the node's
-    /// committed hash; otherwise the size is what it was without this, which
-    /// other nodes may not share, and the store counts as damaged. Either is
-    /// logged. Only leaf values that cannot be read are an error (in an
-    /// execution branch, any failed read, which discards the branch).
+    /// committed hash. A missing node they do not prove is left out, and the
+    /// store counts as damaged: every archive may have lost the same one, and
+    /// none may stop for it. Either is logged. What cannot be read (the head,
+    /// a node nothing proves, the record of a lost root, leaf values) is this
+    /// node's own fault and an error: a guess would order split children
+    /// unlike the other nodes. A phase without a head was never committed and
+    /// counts as nothing. A branch is discarded for an error and its frame runs
+    /// in place, where the error stops the node; a restart runs the frame
+    /// again, and goes on once the row reads or the store is restored.
     fn phase_size_recovered(
         &self,
         forest: &Forest,
@@ -2548,29 +2553,44 @@ impl HypergraphCrdt {
     ) -> Result<u128> {
         let fault =
             |e| QuilError::ExecutionUnavailable(format!("size read of the committed state: {e:#}"));
-        let head = match self.resolve_phase_version_checked(forest, app, phase_idx) {
-            Ok(head) => head,
-            Err(error) => {
-                self.note_size_gap(app, bits, phase_idx, tree_gaps::Reason::Unreadable(&error));
+        let head = self
+            .resolve_phase_version_checked(forest, app, phase_idx)
+            .inspect_err(|error| {
+                self.note_size_gap(app, bits, phase_idx, tree_gaps::Reason::Unreadable(error));
                 // A branch may have failed by its own limits.
                 if forest.db().is_some() {
                     forest.note_lost_data();
                 }
-                None
-            }
-        };
+            })?;
         let fallback = self.forest_version.load(Ordering::SeqCst);
         let read = self
             .sizes_recovered(forest, app, phase_idx, (head, fallback), &[bits], false)
             .map_err(fault)?
             .pop()
             .unwrap_or_default();
+        let mut unread = None;
         for node in &read.lost {
             self.tree_gaps
                 .note_lost(self.last_sized_frame(), app, phase_idx, node);
-            if node.found.is_err() {
-                forest.note_lost_data();
+            let Err(why) = &node.found else {
+                continue;
+            };
+            forest.note_lost_data();
+            let record = matches!(why, quil_forest::Unproven::RecordUnread(_));
+            // Without a head no tree is known here: a damaged row next to
+            // where its root would be fails that lookup too.
+            if head.is_some() && (node.unreadable.is_some() || record) {
+                unread.get_or_insert_with(|| {
+                    anyhow::anyhow!(
+                        "the node at {:?} of phase {phase_idx} of application {}: {why}",
+                        node.gap.path,
+                        hex::encode(app),
+                    )
+                });
             }
+        }
+        if let Some(unread) = unread {
+            return Err(fault(unread));
         }
         if let Some(gap) = &read.value_gap {
             self.note_size_gap(app, bits, phase_idx, tree_gaps::Reason::Absent(gap));
@@ -4599,7 +4619,8 @@ impl HypergraphCrdt {
     /// the CRDT's size metadata was never written; the forest still knows.
     /// Consensus orders split children by it, so a node the store lost must
     /// not change it ([`Self::phase_size_recovered`], which also says what is
-    /// an error). [`Self::unified_live_size_checked`] refuses such a tree.
+    /// an error, and how that ends). [`Self::unified_live_size_checked`]
+    /// refuses such a tree.
     pub fn unified_live_size_at_bits(&self, app: &[u8; 32], bits: &[bool]) -> Result<Option<u64>> {
         if !self.unified_tree() {
             return Ok(None);

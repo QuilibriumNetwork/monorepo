@@ -3915,6 +3915,69 @@ fn a_private_proposal_carries_only_what_members_admit() {
     );
 }
 
+/// A leader that cannot read a global bucket's root declines its proposal, and
+/// proposes again once the root reads, or after three declines in a row with
+/// that root empty: a loss every archive shares must not halt GLOBAL.
+#[test]
+fn a_leader_declines_a_bucket_it_cannot_read_and_proposes_again() {
+    use quil_consensus::leader_provider::LeaderProvider as _;
+    let rig = Rig::new();
+    let propose = || {
+        rig.leader
+            .prove_next_state(1, &[], 0, &rig.genesis.as_ref().to_vec())
+            .map(|state| state.state.global_commitments)
+    };
+    let whole = propose().unwrap();
+    let forest = quil_forest::Forest::with_namespace(rig.db.inner(), quil_store::FOREST_NAMESPACE);
+    let (head, _) = forest.global_head_version_put(17, 900).unwrap();
+    let fail = || rig.db.inner().put(&head, b"bad").unwrap();
+    let declines = |times: u32| {
+        for time in 1..=times {
+            let proposed = propose();
+            assert!(
+                matches!(&proposed, Err(QuilError::Consensus(why)) if why.contains("global bucket root")),
+                "BUCKET-EMPTY: proposal {time} went out over an unread bucket: {proposed:?}"
+            );
+        }
+    };
+    fail();
+    declines(2);
+    rig.db.inner().delete(&head).unwrap();
+    assert_eq!(propose().unwrap(), whole, "the bucket reads again");
+
+    // A read that succeeded starts the count anew.
+    fail();
+    declines(3);
+    for _ in 0..2 {
+        let proposed = propose();
+        assert!(
+            matches!(&proposed, Ok(roots) if *roots == whole),
+            "BUCKET-HALT: the leader still declines: {proposed:?}"
+        );
+    }
+}
+
+/// The leaders of private execution branches, one for each proposal, count
+/// their declines together.
+#[test]
+fn private_proposals_count_their_declines_together() {
+    let rig = Rig::new();
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let declines = || {
+        let lease = rig
+            .executor
+            .prepare(rig.context(&parent), 1, &rig.blocks, &rig.verifier, true)
+            .unwrap();
+        let leader = lease.leader.as_ref().unwrap();
+        leader
+            .commitment_declines
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
+    let counts = [declines(), declines()];
+    assert_eq!(counts, [0, 1], "BUCKET-COUNT: each leader counts anew");
+}
+
 /// A leader over the public mempool, which copies nothing, keeps its block
 /// within what members admit too, and a message no block can carry leaves
 /// the mempool for good: kept, every proposal met it again.

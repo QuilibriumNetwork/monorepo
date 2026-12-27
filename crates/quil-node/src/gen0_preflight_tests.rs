@@ -925,6 +925,30 @@ fn the_global_halt_report_names_the_head_candidates_and_committee() {
         Some(64)
     );
     assert!(report["next_frame_binds"]["prover_root"].is_string());
+    assert!(report["next_frame_binds"]["global_commitments_error"].is_null());
+}
+
+/// A bucket the store cannot read is named, not digested as an empty one.
+#[test]
+fn the_global_halt_report_names_a_bucket_it_cannot_read() {
+    let fixture = fixture(1);
+    let master_path = fixture._dirs[0].path().to_path_buf();
+    put_global_head(&fixture, 9);
+    let raw = &fixture.master.raw;
+    let forest = quil_forest::Forest::with_namespace(raw.clone(), quil_store::FOREST_NAMESPACE);
+    let (head, _) = forest.global_head_version_put(17, 1).unwrap();
+    raw.put(head, b"bad").unwrap();
+    let mut out = Vec::new();
+    super::global_halt_report(&master_path, NETWORK, true, &mut out).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let binds = &report["global_halt"]["next_frame_binds"];
+    assert!(
+        binds["global_commitments_sha256"].is_null()
+            && binds["global_commitments_error"]
+                .as_str()
+                .is_some_and(|error| error.contains("read global head")),
+        "REPORT-EMPTY: an unread bucket was digested as an empty one: {binds}"
+    );
 }
 
 /// The prover-record listing ends with a summary a second archive's listing

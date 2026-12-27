@@ -90,7 +90,7 @@ pub struct LostParts<'a> {
     /// sum of it is memoized, and leaves that cannot be read leave the node
     /// out, unread for a while. Otherwise such a sum counts, and such leaves
     /// are an error, which can stop the node: it is never a remembered one,
-    /// the leaves are read again each time.
+    /// the leaves are read again each time, and so is a root's record.
     pub stored: bool,
 }
 
@@ -340,8 +340,8 @@ impl Entries {
 
 /// The lost nodes met so far and what their leaves proved, in memory only. A
 /// proof reads every value under the node, so each is made once; a failed one
-/// is kept too, until the node itself reads again, or, when a leaf failed to
-/// read, for a while and for stored sizes only. A state and its execution
+/// is kept too, until the node itself reads again, or, when a leaf or the
+/// record of a root failed to read, for a while and for stored sizes only. A state and its execution
 /// branches share one: what one frame paid for answers the next.
 pub struct LostNodes {
     entries: Mutex<Entries>,
@@ -384,13 +384,15 @@ impl LostNodes {
     }
 
     /// What the records say of the lost root at `place`. `look` reads all
-    /// that its tree has, so its answer is kept. A failure is kept for the
-    /// rest of its `frame` only, and at most [`RECORD_WAIT`], as a frame that
-    /// waits for the answer does not end; and not at all from an execution
-    /// overlay, where the read may have failed by the overlay's own limits.
+    /// that its tree has, so its answer is kept. A failure answers `stored`
+    /// sizes only ([`LostParts::stored`]), for the rest of its `frame` and at
+    /// most [`RECORD_WAIT`], as a frame that waits for the answer does not
+    /// end; and it is not kept at all from an execution overlay, where the
+    /// read may have failed by the overlay's own limits.
     fn root(
         &self,
         place: Place,
+        stored: bool,
         in_overlay: bool,
         frame: Option<u64>,
         look: impl FnOnce() -> LostRoot,
@@ -398,7 +400,7 @@ impl LostNodes {
         if let Some((root, asked, read)) = self.entries().roots.get(&place) {
             let same_frame = frame.is_some() && *asked == frame;
             if !matches!(root, LostRoot::Unread(_))
-                || (same_frame && read.elapsed() < self.record_wait)
+                || (stored && same_frame && read.elapsed() < self.record_wait)
             {
                 return root.clone();
             }
@@ -522,6 +524,7 @@ impl<'a> Recovery<'a> {
         }
         let root = self.parts.memory.root(
             self.place(key),
+            self.parts.stored,
             self.store.in_overlay(),
             self.parts.frame,
             || (self.parts.root)(unreadable),

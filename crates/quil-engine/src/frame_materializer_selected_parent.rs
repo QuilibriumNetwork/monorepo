@@ -782,7 +782,7 @@ pub(crate) struct ParentStateDifference {
 
 pub(crate) struct PreparedGlobalParent {
     branch: MaterializerBranch,
-    leader: Option<GlobalLeaderProvider>,
+    pub(super) leader: Option<GlobalLeaderProvider>,
     parent: GlobalFrame,
     ancestry: Vec<GlobalFrame>,
     ancestry_bytes: usize,
