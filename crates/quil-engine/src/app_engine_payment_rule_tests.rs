@@ -23,10 +23,9 @@ use quil_types::execution::{FrameExecutionContext, ShardExecutionEngine as _, Sh
 use quil_types::proto::global::{
     AppShardFrame, FrameHeader, GlobalFrame, GlobalFrameHeader, MessageBundle,
 };
-use quil_types::store::ClockStore as _;
 use std::sync::Arc;
 
-const APP: [u8; 32] = [0xAA; 32];
+pub(super) const APP: [u8; 32] = [0xAA; 32];
 const NETWORK: [u8; 32] = [1; 32];
 const RECEIPT: [u8; 32] = [0x5E; 32];
 /// The GLOBAL frame a rule starts at.
@@ -58,16 +57,15 @@ impl quil_consensus::leader_provider::LeaderProvider<super::AppShardState> for N
 }
 
 /// A voter of shard [`APP`] and the GLOBAL frames it holds.
-struct Voter {
-    _db: quil_store::RocksDb,
-    clock: Arc<quil_store::RocksClockStore>,
+pub(super) struct Voter {
+    clock: Arc<dyn quil_types::store::ClockStore>,
     proposer: AppSeamProposer,
     liveness: Arc<Liveness>,
 }
 
 impl Voter {
     /// One that holds the GLOBAL frames `held`.
-    fn holding(held: impl IntoIterator<Item = u64>) -> Self {
+    pub(super) fn holding(held: impl IntoIterator<Item = u64>) -> Self {
         let db = quil_store::RocksDb::open_in_memory().unwrap();
         let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
         let validator = crate::frame_validator::BlsAppFrameValidator::new(
@@ -76,27 +74,34 @@ impl Voter {
             Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
         )
         .with_clock_store(clock.clone());
+        let voter = Self::judging_with(Arc::new(validator), clock);
+        held.into_iter().for_each(|number| voter.reach(number));
+        voter
+    }
+
+    /// One that judges with `validator`, whose clock is `clock`.
+    pub(super) fn judging_with(
+        validator: Arc<crate::frame_validator::BlsAppFrameValidator>,
+        clock: Arc<dyn quil_types::store::ClockStore>,
+    ) -> Self {
         let liveness = Arc::new(Liveness::default());
         let proposer = AppSeamProposer::new(
             Arc::new(NoProposal),
-            Arc::new(validator),
+            validator,
             Arc::new(|_| unreachable!()),
             APP.to_vec(),
             Some(Arc::new(|_| Ok(()))),
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
         )
         .with_liveness(Some(liveness.clone()));
-        let voter = Self {
-            _db: db,
+        Self {
             clock,
             proposer,
             liveness,
-        };
-        held.into_iter().for_each(|number| voter.reach(number));
-        voter
+        }
     }
 
-    fn reach(&self, number: u64) {
+    pub(super) fn reach(&self, number: u64) {
         let frame = GlobalFrame {
             header: Some(GlobalFrameHeader {
                 frame_number: number,
@@ -115,6 +120,21 @@ impl Voter {
     /// Whether it votes for a frame anchored at `anchor` carrying `bundles`.
     /// A refusal must be the payment rules' or the owner key check's.
     fn votes_for(&self, anchor: u64, bundles: &[MessageBundle]) -> bool {
+        match self.verdict(anchor, bundles) {
+            None => true,
+            Some(reason) => {
+                assert!(
+                    [REFUSED, "frame deploys without the owner"].contains(&reason.as_str()),
+                    "harness: refused for another reason: {reason}"
+                );
+                false
+            }
+        }
+    }
+
+    /// The reason it notes for refusing a frame anchored at `anchor` that
+    /// carries `bundles`; `None` when it votes for it.
+    pub(super) fn verdict(&self, anchor: u64, bundles: &[MessageBundle]) -> Option<String> {
         let frame = shard_frame(7, anchor, bundles);
         let voted = self.proposer.verify(
             43,
@@ -122,17 +142,13 @@ impl Voter {
             app_frame_digest(&frame).unwrap(),
             Some(prost::Message::encode_to_vec(&frame)),
         );
-        if !voted {
-            self.liveness.settle(Step::Verify, 43, false);
-            let refused = self.liveness.decisions().refused;
-            assert!(
-                refused.len() == 1
-                    && (refused.contains_key(REFUSED)
-                        || refused.contains_key("frame deploys without the owner")),
-                "harness: refused for another reason: {refused:?}"
-            );
+        if voted {
+            return None;
         }
-        voted
+        self.liveness.settle(Step::Verify, 43, false);
+        let refused = self.liveness.decisions().refused;
+        assert_eq!(refused.len(), 1, "harness: one reason: {refused:?}");
+        refused.keys().next().map(|reason| reason.to_string())
     }
 }
 
@@ -178,7 +194,7 @@ fn shard_frame(number: u64, anchor: u64, bundles: &[MessageBundle]) -> AppShardF
 }
 
 /// `canonical` as a shard frame carries it.
-fn carried(canonical: &[u8]) -> MessageBundle {
+pub(super) fn carried(canonical: &[u8]) -> MessageBundle {
     let carried = crate::consensus_wire::decode_app_message_bundle(canonical).unwrap();
     assert_eq!(
         crate::consensus_wire::app_bundle_to_canonical_bytes(&carried).unwrap(),
@@ -409,7 +425,7 @@ fn a_stale_anchor_does_not_create_an_application_below_the_floor() {
 }
 
 /// The bundles `rig`'s leader proposes in its turn at `rank`.
-fn proposed(rig: &Rig, rank: u64) -> Vec<MessageBundle> {
+pub(super) fn proposed(rig: &Rig, rank: u64) -> Vec<MessageBundle> {
     rig.leader.frame_requests.lock().unwrap().clear();
     turn(&rig.leader, rank);
     let proposals = rig.leader.frame_requests.lock().unwrap();

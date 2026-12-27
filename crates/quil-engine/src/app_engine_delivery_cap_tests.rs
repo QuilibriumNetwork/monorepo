@@ -1,8 +1,10 @@
 //! The coin deliveries one application shard proposal may carry
 //! (`MAX_DELIVERIES_PER_FRAME`, 64): a leader keeps to it over its collected
 //! bundles and the shard's own pending deliveries together, and a voter
-//! refuses more from the delivery cap frame, however they are bundled.
+//! refuses more from the delivery cap frame, however they are bundled. No
+//! test here uses a name the leader's drop adds, so all build without it.
 use super::moved_delivery_tests::delivery;
+use super::payment_rule_tests::Voter;
 use super::proof_backlog_tests::{busy_voter, proposal, BusyVoter};
 use super::proof_units_tests::anchor_at;
 use super::shield_hold_tests::{bundle, rig, turn, Proofs, Rig};
@@ -264,11 +266,12 @@ async fn collected_deliveries_past_the_room_wait_for_a_later_turn() {
     );
 }
 
-/// A bundle past the cap by itself is proposed by no leader, before the cap
-/// frame too: the bundle behind it is, one line says why, and it ages out.
+/// While no cap frame is set, as on mainnet, no leader proposes a bundle past
+/// the cap by itself either: the bundle behind it is, one line says why, and
+/// it ages out.
 #[tokio::test]
 async fn a_leader_never_proposes_an_oversize_delivery_bundle() {
-    cap_from(1_000);
+    cap_from(u64::MAX);
     let logs = crate::outage::test_logs::CapturedLogs::default();
     let _capture = logs.install();
     let rig = leader();
@@ -282,7 +285,11 @@ async fn a_leader_never_proposes_an_oversize_delivery_bundle() {
             "LEADER-OVERSIZE: a bundle of 65 deliveries was proposed (rank {rank})"
         );
     }
-    assert_eq!(rig.collector.total_pending(), 2, "it stays collected");
+    assert_eq!(
+        rig.collector.total_pending(),
+        2,
+        "LEADER-UNSET: it left the pool with no cap frame set"
+    );
     let lines = logs.lines_with("no leader of this build proposes it");
     assert_eq!(lines.len(), 1, "LEADER-LINE: {lines:?}");
     assert!(
@@ -311,4 +318,51 @@ fn a_voter_takes_any_deliveries_while_the_cap_is_unscheduled() {
             "VOTER-INERT: refused while unscheduled"
         );
     }
+}
+
+/// A leader 30 GLOBAL frames behind its voters, which are past the delivery
+/// cap frame while it is not: a bundle past the cap by itself leaves its pool
+/// for good, the others keep to the cap together, and the voters vote for its
+/// proposal.
+#[tokio::test]
+async fn a_leader_far_behind_the_delivery_cap_is_not_refused() {
+    const HEAD: u64 = 103;
+    cap_from(HEAD + 20);
+    let rig = leader();
+    anchor_at(&rig, HEAD);
+    let anchor = rig.leader.committee_anchor_gfn();
+    assert!(anchor <= HEAD, "setup: the leader is behind the frame");
+    let bundles = [deliveries(0..65), deliveries(65..95), deliveries(95..130)];
+    for bundle in &bundles {
+        assert!(rig.collector.add_message(0, bundle.clone()));
+    }
+    assert_eq!(
+        proposed(&rig, 1),
+        [30],
+        "LAG-PROPOSED: deliveries a leader behind the frame proposes"
+    );
+    assert_eq!(
+        rig.collector.total_pending(),
+        2,
+        "OVERSIZE-KEPT: 65 deliveries in one bundle stayed collected once the frame is set"
+    );
+    let proposals = rig.leader.frame_requests.lock().unwrap();
+    let proposal: Vec<MessageBundle> = proposals.values().flatten().cloned().collect();
+    assert_eq!(
+        Voter::holding(anchor..=HEAD + 30).verdict(anchor, &proposal),
+        None,
+        "LEADER-REFUSED: voters 30 GLOBAL frames ahead refused the leader's proposal"
+    );
+}
+
+/// While no cap frame is set a voter votes for any deliveries, however far its
+/// latest GLOBAL frame is past the proposal's anchor.
+#[test]
+fn a_stale_anchor_carries_any_deliveries_while_no_cap_frame_is_set() {
+    cap_from(u64::MAX);
+    assert_eq!(
+        Voter::holding(100..=200).verdict(100, &carried(&[deliveries(0..65)])),
+        None,
+        "VOTER-UNSET: a voter refused a proposal with no cap frame set"
+    );
 }

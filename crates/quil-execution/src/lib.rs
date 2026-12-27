@@ -31,6 +31,7 @@ pub mod hypergraph_state;
 pub mod intrinsics;
 pub mod manager;
 pub mod message_envelope;
+pub mod metadata_vertex;
 pub mod metrics;
 pub mod owner_key;
 pub mod pricing;

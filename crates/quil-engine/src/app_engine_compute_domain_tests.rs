@@ -20,9 +20,9 @@ fn execute(domain: [u8; 32]) -> Vec<u8> {
     .unwrap()
 }
 
-/// Record `app` in the rig's store as deployed with the compute type
-/// domain, so execution routes its messages to the compute engine.
-fn deploy_compute_app(rig: &Rig, app: &[u8; 32]) {
+/// Record `app` in the rig's store as deployed with `type_domain`, so
+/// execution routes its messages to that domain's engine.
+pub(super) fn deploy_app(rig: &Rig, app: &[u8; 32], type_domain: &[u8; 32]) {
     let state = quil_execution::hypergraph_state::HypergraphState::new(
         rig.engine.execution_engine.as_ref().unwrap().crdt(),
     );
@@ -40,7 +40,7 @@ fn deploy_compute_app(rig: &Rig, app: &[u8; 32]) {
             &mut quil_tries::VectorCommitmentTree::new(),
             "schema",
             &mut additional,
-            &quil_execution::domains::COMPUTE,
+            type_domain,
             1,
             &quil_types::crypto::NoopInclusionProver,
         )
@@ -60,7 +60,7 @@ async fn a_leader_drops_a_cross_domain_compute_op_voters_refuse() {
     let crossing = bundle(vec![execute([0x22; 32])]);
 
     let compute = rig(COMPUTE_APP.to_vec(), Proofs::Unconfigured);
-    deploy_compute_app(&compute, &COMPUTE_APP);
+    deploy_app(&compute, &COMPUTE_APP, &quil_execution::domains::COMPUTE);
     assert!(compute.collector.add_message(0, crossing.clone()));
     assert!(compute
         .collector

@@ -1004,10 +1004,14 @@ pub struct BlsAppFrameValidator {
     /// Whether execution here routes a shard's messages to the compute
     /// engine ([`quil_execution::ExecutionEngineManager::routes_to_compute`]).
     compute_route: Option<ComputeRoute>,
+    /// The same for the hypergraph engine
+    /// ([`quil_execution::ExecutionEngineManager::routes_to_hypergraph`]).
+    hypergraph_route: Option<ComputeRoute>,
 }
 
 /// Whether this node's execution routes a message addressed to a shard to
-/// the compute engine.
+/// one engine: compute, or hypergraph
+/// ([`BlsAppFrameValidator::with_hypergraph_route`]).
 pub type ComputeRoute = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 impl BlsAppFrameValidator {
@@ -1028,6 +1032,7 @@ impl BlsAppFrameValidator {
             historical_committee_source: None,
             historical_committees: Default::default(),
             compute_route: None,
+            hypergraph_route: None,
         }
     }
 
@@ -1300,6 +1305,13 @@ impl BlsAppFrameValidator {
         self
     }
 
+    /// Judge vertex ops only on shards `route` sends to the hypergraph
+    /// engine ([`Self::content_rule_escaped_now`]).
+    pub fn with_hypergraph_route(mut self, route: ComputeRoute) -> Self {
+        self.hypergraph_route = Some(route);
+        self
+    }
+
     pub fn with_storage_history_source(
         mut self,
         source: crate::storage_history::GlobalVertexProofSource,
@@ -1464,6 +1476,68 @@ impl BlsAppFrameValidator {
             .filter_map(|bundle| crate::consensus_wire::app_bundle_to_canonical_bytes(bundle).ok())
             .find_map(|bytes| escaped_payment_rule(judged, latest, &bytes))
             .map(|rule| (latest, rule))
+    }
+
+    /// This node's latest GLOBAL frame and the content rule `frame` escapes:
+    /// this node has reached the rule's frame while `frame` is judged by an
+    /// earlier one, its GLOBAL anchor, which its leader picks, and carries
+    /// what the rule refuses. The rules are the proof cap
+    /// ([`crate::frame_bound::MAINNET_PROOF_CAP_FRAME`]), the delivery cap
+    /// ([`crate::frame_bound::MAINNET_DELIVERY_CAP_FRAME`]) and, on a shard
+    /// the hypergraph engine executes ([`Self::with_hypergraph_route`];
+    /// without a route, every shard), a write to the application's metadata
+    /// vertex ([`quil_execution::metadata_vertex`]). Only a vote on a live
+    /// proposal asks this: a certified frame is judged by its anchor alone,
+    /// the same on every node. No bundle is decoded while no rule's frame
+    /// lies between the two. `None` otherwise, and without a clock.
+    ///
+    /// A frame naming no anchor is never held to a cap, each of which
+    /// follows the epoch from which voters refuse such a frame
+    /// ([`Self::unanchored_after_activation`]); execution judges its vertex
+    /// ops by its own number, and so does this.
+    pub fn content_rule_escaped_now(&self, frame: &AppShardFrame) -> Option<(u64, &'static str)> {
+        use crate::frame_bound::{
+            deliveries_past_cap, delivery_cap_binds_at, proof_cap_binds_at, proof_units_past_cap,
+        };
+        use quil_types::consensus::strict_validation_active;
+        let header = frame.header.as_ref()?;
+        if frame.requests.is_empty() {
+            return None;
+        }
+        let anchor = header.global_frame_number;
+        let judged = match anchor {
+            0 => header.frame_number,
+            anchor => anchor,
+        };
+        let latest = latest_global_frame_number(self.clock_store.as_ref()?.as_ref())?;
+        let escapes =
+            |binds_at: fn(u64) -> bool| anchor != 0 && !binds_at(anchor) && binds_at(latest);
+        let proofs = escapes(proof_cap_binds_at);
+        let deliveries = escapes(delivery_cap_binds_at);
+        let strict = !strict_validation_active(judged)
+            && strict_validation_active(latest)
+            && self
+                .hypergraph_route
+                .as_ref()
+                .is_none_or(|routes| routes(&header.address));
+        if !proofs && !deliveries && !strict {
+            return None;
+        }
+        let bundles: Vec<Vec<u8>> = frame
+            .requests
+            .iter()
+            .filter_map(|bundle| crate::consensus_wire::app_bundle_to_canonical_bytes(bundle).ok())
+            .collect();
+        if proofs && proof_units_past_cap(&bundles).is_some() {
+            return Some((latest, "proof cap"));
+        }
+        if deliveries && deliveries_past_cap(&bundles).is_some() {
+            return Some((latest, "delivery cap"));
+        }
+        let writes = |bundle: &Vec<u8>| {
+            quil_execution::metadata_vertex::writes_metadata_vertex(&header.address, bundle)
+        };
+        (strict && bundles.iter().any(writes)).then_some((latest, "metadata vertex"))
     }
 
     /// The block a delivery in `frame` delivers into when that block's orphan
