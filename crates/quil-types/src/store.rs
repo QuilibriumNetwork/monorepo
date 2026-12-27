@@ -189,6 +189,15 @@ pub trait KvDb: Send + Sync {
         let _ = (start, end, min_file_bytes);
         Ok(true)
     }
+    /// Whether a live file of at least `min_file_bytes` starts before
+    /// `lower` and ends at or past `upper`, told without reading any: a
+    /// lookup of an absent key between the two may read the value stored
+    /// before them there, whatever its size. `false` where the store keeps
+    /// no such files.
+    fn holds_file_spanning(&self, lower: &[u8], upper: &[u8], min_file_bytes: u64) -> Result<bool> {
+        let _ = (lower, upper, min_file_bytes);
+        Ok(false)
+    }
     /// Whether `key` may be stored, told without reading any of the store's
     /// files, for a value too large to read by surprise: `false` only where
     /// it is not. `true` where the store cannot tell.
