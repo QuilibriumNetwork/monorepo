@@ -114,15 +114,30 @@ impl Tree {
             .unwrap()
     }
 
-    /// The whole size at version 0 in `frame`, where the record of a lost
-    /// root `says` this. Counts the `looks` for it.
+    /// The whole stored size at version 0 in `frame`, where the record of a
+    /// lost root `says` this. Counts the `looks` for it.
     fn asked(&self, frame: Option<u64>, says: &LostRoot, looks: &Cell<u32>) -> u128 {
+        self.asked_as(true, frame, says, looks)
+    }
+
+    /// [`Self::asked`], for a size that is `stored` or not.
+    fn asked_as(
+        &self,
+        stored: bool,
+        frame: Option<u64>,
+        says: &LostRoot,
+        looks: &Cell<u32>,
+    ) -> u128 {
         let root = |_: bool| {
             looks.set(looks.get() + 1);
             says.clone()
         };
+        let parts = LostParts {
+            stored,
+            ..self.parts(frame, &root)
+        };
         self.forest
-            .app_subtree_size_recovered(&APP, PHASE, 0, &[], &self.parts(frame, &root))
+            .app_subtree_size_recovered(&APP, PHASE, 0, &[], &parts)
             .unwrap()
             .size
     }
@@ -373,6 +388,28 @@ fn a_record_that_could_not_be_read_is_soon_looked_for_again() {
         let size = tree.asked(frame, &LostRoot::Recorded(hash), &looks);
         assert_eq!((size, looks.get()), (820, 1), "{control}");
     }
+}
+
+/// A size that is not stored looks for the record again although a stored one
+/// just failed to read it, and what it finds answers for both.
+#[test]
+fn a_failed_record_answers_stored_sizes_only() {
+    let mut tree = Tree::new(RebuildLimits::default());
+    tree.memory.record_wait = Duration::from_secs(3_600);
+    let (node, hash) = tree.node(0, &[]);
+    tree.lose(&node);
+    let looks = Cell::new(0);
+    let failed = LostRoot::Unread("test".into());
+    let asked = |stored, says| tree.asked_as(stored, Some(1), says, &looks);
+    assert_eq!((asked(true, &failed), asked(true, &failed)), (0, 0));
+    assert_eq!(looks.replace(0), 1);
+    let found = LostRoot::Recorded(hash);
+    let sizes = [asked(false, &found), asked(true, &failed)];
+    assert_eq!(
+        (sizes, looks.get()),
+        ([820; 2], 1),
+        "RECORD-SPLIT: a kept failure answered a size that is not stored"
+    );
 }
 
 /// What a node's leaves did not prove goes once the node reads again; what

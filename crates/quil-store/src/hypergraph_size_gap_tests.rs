@@ -132,6 +132,26 @@ impl Sized {
             .expect("a node that deep")
     }
 
+    /// The value of the record of the vertex adds' root, moved to a frame that no
+    /// other row names, so that damage is of this row.
+    fn lone_record(&self) -> Vec<u8> {
+        let forest = self.forest();
+        let head = forest.read_head_version(&APP, Phase::VertexAdds).unwrap();
+        let head = head.expect("a committed tree");
+        let root = self
+            .store
+            .root_at_version("vertex", "adds", &APP, head)
+            .unwrap()
+            .expect("the root's record");
+        let frame = 0x0102_0304_0506_0708;
+        let txn = self.store.new_transaction(false).unwrap();
+        self.store
+            .put_root_version(txn.as_ref(), "vertex", "adds", &APP, &root, head, frame)
+            .unwrap();
+        txn.commit().unwrap();
+        [head.to_be_bytes(), frame.to_be_bytes()].concat()
+    }
+
     /// Lose the stored value of the leaf at `key`.
     fn lose_value(&self, phase: Phase, key: u8) {
         self.db.delete(self.value_row(phase, key)).unwrap();
@@ -155,7 +175,7 @@ impl Sized {
         warned(|| {
             self.open()
                 .unified_live_size_at_bits(&APP, &[])
-                .expect("only unread leaf values stop a frame")
+                .expect("only what cannot be read stops a frame")
         })
     }
 
@@ -463,38 +483,72 @@ fn a_split_size_over_an_unreadable_node_is_whole() {
 /// it was, the frame goes on, and an error names the store as damaged.
 #[test]
 fn a_split_size_without_proof_is_what_it_was_and_told_as_an_error() {
-    for unreadable in [false, true] {
+    let tree = Sized::new();
+    let phase = Phase::VertexAdds;
+    tree.lose_value(phase, 0x82);
+    tree.lose_upper(phase);
+    let (size, lines) = tree.split();
+    assert_eq!(size, Some(96), "GAP-UNPROVEN: {lines:?}");
+    assert!(
+        lines.len() == 1 && has_all(&lines[0], &unproven("a stored tree node is missing and ")),
+        "GAP-UNPROVEN: {lines:?}"
+    );
+}
+
+/// What an error line says of the upper half without one of its leaves.
+fn unproven(told: &str) -> [&str; 5] {
+    [
+        "ERROR ",
+        told,
+        UNPROVEN,
+        "why=its 1 leaves give another hash ",
+        "path=\"8\" ",
+    ]
+}
+
+/// A row that cannot be read, and that nothing makes up for, gives no split
+/// size, as this node alone would order the children by a guess. The same
+/// node goes on once the row reads.
+#[test]
+fn a_split_size_is_an_error_while_its_tree_cannot_be_read() {
+    let phase = Phase::VertexAdds;
+    for (what, tells) in [
+        ("head", vec!["WARN ", "reason=\"unreadable: "]),
+        (
+            "node",
+            unproven("a stored tree node cannot be read and ").to_vec(),
+        ),
+    ] {
         let tree = Sized::new();
-        let phase = Phase::VertexAdds;
-        tree.lose_value(phase, 0x82);
-        if unreadable {
+        let row = if what == "head" {
+            tree.forest().head_version_put(&APP, phase, 1).unwrap().0
+        } else {
+            tree.lose_value(phase, 0x82);
             tree.forest().clear_size_index(&APP, phase).unwrap();
-            tree.db.put(tree.newest_node(phase, 1), b"bad").unwrap();
-        } else {
-            tree.lose_upper(phase);
-        }
-        let (size, lines) = tree.split();
-        // A node that cannot be read always emptied its whole phase.
-        let (was, told) = if unreadable {
-            (0, "a stored tree node cannot be read and ")
-        } else {
-            (96, "a stored tree node is missing and ")
+            tree.newest_node(phase, 1).to_vec()
         };
-        assert_eq!(size, Some(was), "GAP-UNPROVEN: {lines:?}");
+        let held = tree.db.get(&row).unwrap().unwrap().to_vec();
+        tree.db.put(&row, b"bad").unwrap();
+        let node = tree.open();
+        let size = || node.unified_live_size_at_bits(&APP, &[]);
+        let (size_then, lines) = warned(size);
         assert!(
-            lines.len() == 1
-                && has_all(
-                    &lines[0],
-                    &[
-                        "ERROR ",
-                        told,
-                        UNPROVEN,
-                        "why=its 1 leaves give another hash ",
-                        "path=\"8\" ",
-                    ]
-                ),
-            "GAP-UNPROVEN: {lines:?}"
+            matches!(
+                size_then,
+                Err(quil_types::error::QuilError::ExecutionUnavailable(_))
+            ),
+            "SPLIT-GUESS-{what}: {size_then:?}"
         );
+        assert!(
+            lines.len() == 1 && has_all(&lines[0], &tells),
+            "{what}: {lines:?}"
+        );
+        assert!(size().is_err(), "SPLIT-GUESS-{what}: the second time");
+
+        tree.db.put(&row, held).unwrap();
+        // The lost value of a node that is held counts as nothing.
+        let mended = if what == "head" { 192 } else { 144 };
+        assert_eq!(size().unwrap(), Some(mended), "{what}");
     }
 }
 
@@ -676,11 +730,12 @@ fn a_node_that_reads_again_has_its_real_size_without_a_restart() {
         if damage {
             tree.db.put(&row, b"bad").unwrap();
         }
-        let was = if damage { 0 } else { 96 };
+        // Unread and unproven is an error; missing leaves out the part.
+        let was = if damage { None } else { Some(Some(96)) };
         let size = |node: &HypergraphCrdt| node.unified_live_size_at_bits(&APP, &[]).ok();
         for _ in 0..2 {
-            assert_eq!(size(&node), Some(Some(was)));
-            assert_eq!(size(&branch(&node)), Some(Some(was)));
+            assert_eq!(size(&node), was);
+            assert_eq!(size(&branch(&node)), was);
         }
         assert_eq!(node.lost_node_rebuilds(), 1);
 
@@ -740,39 +795,40 @@ pub(super) fn a_block_a_row() -> rocksdb::Options {
     options
 }
 
-/// The record of a lost root fails to read once and then reads: a size of the
-/// next frame goes by it, on the running node.
+/// The record of a lost root fails to read once and then reads: no split size
+/// is given and no bucket stored without it, and the next split size goes by
+/// it, in the same frame and although the buckets just failed to read it too.
 #[test]
-fn a_record_that_failed_to_read_is_read_again_in_the_next_frame() {
+fn a_record_that_failed_to_read_is_read_again_for_the_next_split_size() {
     let options = a_block_a_row();
     let tree = Sized::filled(tempfile::tempdir().unwrap(), &options);
     let phase = Phase::VertexAdds;
-    let head = tree.forest().read_head_version(&APP, phase).unwrap();
-    let head = head.expect("a committed tree");
-    let root = tree
-        .store
-        .root_at_version("vertex", "adds", &APP, head)
-        .unwrap()
-        .expect("the root's record");
-    // The same record at a frame no other row names.
-    let frame = 0x0102_0304_0506_0708;
-    let txn = tree.store.new_transaction(false).unwrap();
-    tree.store
-        .put_root_version(txn.as_ref(), "vertex", "adds", &APP, &root, head, frame)
-        .unwrap();
-    txn.commit().unwrap();
+    let node = tree.open();
+    node.rebucket_app(&APP).unwrap();
+    assert_eq!(node.total_size(), 192.into());
+    let record = tree.lone_record();
     tree.forest().clear_size_index(&APP, phase).unwrap();
     tree.db.delete(tree.newest_node(phase, 0)).unwrap();
     tree.db.flush().unwrap();
-    let record = [head.to_be_bytes(), frame.to_be_bytes()].concat();
     let flip = || crate::test_damage::flip_in_table(tree.dir.path(), &record);
     flip();
 
-    let node = tree.open();
-    let size = || node.unified_live_size_at_bits(&APP, &[]).unwrap();
+    let size = || node.unified_live_size_at_bits(&APP, &[]).ok();
     node.record_prover_root(10, Vec::new());
-    let (sizes, lines) = warned(|| [size(), size()]);
-    assert_eq!(sizes, [Some(0); 2], "no record to prove the leaves by");
+    let (sizes, lines) = warned(|| {
+        let first = size();
+        let stored = node.rebucket_app(&APP);
+        assert!(
+            stored.is_err() && node.total_size() == 192.into(),
+            "BUCKET-GUESS: stored without the record: {stored:?}, {}",
+            node.total_size()
+        );
+        [first, size()]
+    });
+    assert_eq!(
+        sizes, [None; 2],
+        "RECORD-GUESS: a size without the record to prove the leaves by"
+    );
     assert!(
         lines
             .iter()
@@ -780,12 +836,59 @@ fn a_record_that_failed_to_read_is_read_again_in_the_next_frame() {
         "{lines:?}"
     );
     flip();
-    node.record_prover_root(11, Vec::new());
     assert_eq!(
         size(),
-        Some(192),
-        "RECORD-HELD: a later frame went by the failed read"
+        Some(Some(192)),
+        "RECORD-HELD: a split size went by the failed read"
     );
+    node.rebucket_app(&APP)
+        .expect("BUCKET-STICKS: the record reads");
+    assert_eq!(node.total_size(), 192.into());
+}
+
+/// A tree committed before heads were stored has none, but its root's record
+/// tells of it: a root of it that cannot be read, and that nothing proves, is
+/// an error and not an empty tree.
+#[test]
+fn an_unproven_root_without_a_head_gives_no_split_size() {
+    for why in ["mismatch", "limit", "record"] {
+        let tree = Sized::filled(tempfile::tempdir().unwrap(), &a_block_a_row());
+        let phase = Phase::VertexAdds;
+        let record = tree.lone_record();
+        let head = tree.forest().head_version_put(&APP, phase, 0).unwrap().0;
+        tree.db.delete(&head).unwrap();
+        tree.forest().clear_size_index(&APP, phase).unwrap();
+        let size = |node: &HypergraphCrdt| node.unified_live_size_at_bits(&APP, &[]);
+        assert_eq!(size(&tree.open()).unwrap(), Some(192), "a tree that reads");
+        tree.forest().clear_size_index(&APP, phase).unwrap();
+
+        let root = tree.newest_node(phase, 0);
+        let held = tree.db.get(&root).unwrap().unwrap().to_vec();
+        tree.db.put(&root, b"bad").unwrap();
+        tree.db.flush().unwrap();
+        let mut node = tree.open();
+        match why {
+            "mismatch" => tree.lose_value(phase, 0x82),
+            "limit" => node.set_rebuild_limits(quil_forest::RebuildLimits {
+                leaves: 1,
+                ..Default::default()
+            }),
+            _ => crate::test_damage::flip_in_table(tree.dir.path(), &record),
+        }
+        let unproven = size(&node);
+        assert!(
+            matches!(
+                unproven,
+                Err(quil_types::error::QuilError::ExecutionUnavailable(_))
+            ),
+            "SPLIT-HEADLESS-{why}: {unproven:?}"
+        );
+
+        tree.db.put(&root, held).unwrap();
+        // The lost value of a node that is held counts as nothing.
+        let mended = if why == "mismatch" { 144 } else { 192 };
+        assert_eq!(size(&node).unwrap(), Some(mended), "{why}");
+    }
 }
 
 /// Leaf values that cannot be read give no size at all, over a lost node and

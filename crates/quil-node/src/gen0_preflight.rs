@@ -1195,20 +1195,26 @@ fn request_kind(request: &quil_types::proto::global::message_request::Request) -
 /// as it seeds them at startup from the forest (state through the
 /// materialized cursor): the GLOBAL prover shard's root and a digest of the
 /// 256 global commitments (which carry the subtree sizes). The world size
-/// needs the node's size index, which a read-only open does not load.
+/// needs the node's size index, which a read-only open does not load. A
+/// bucket that cannot be read leaves the digest null and is named: a digest
+/// with it empty would look like another state.
 fn next_frame_binds(crdt: &quil_hypergraph::HypergraphCrdt) -> serde_json::Value {
     let global_shard = quil_types::store::ShardKey {
         l1: [0u8; 3],
         l2: [0xffu8; 32],
     };
-    let mut commitments = Sha256::new();
-    for commitment in crdt.global_commitments() {
-        commitments.update((commitment.len() as u64).to_be_bytes());
-        commitments.update(&commitment);
-    }
+    let commitments = crdt.global_commitments_checked().map(|commitments| {
+        let mut digest = Sha256::new();
+        for commitment in commitments {
+            digest.update((commitment.len() as u64).to_be_bytes());
+            digest.update(&commitment);
+        }
+        hex::encode(digest.finalize())
+    });
     json!({
         "prover_root": hex::encode(crdt.compute_shard_root("vertex", "adds", &global_shard)),
-        "global_commitments_sha256": hex::encode(commitments.finalize()),
+        "global_commitments_sha256": commitments.as_ref().ok(),
+        "global_commitments_error": commitments.as_ref().err().map(ToString::to_string),
     })
 }
 

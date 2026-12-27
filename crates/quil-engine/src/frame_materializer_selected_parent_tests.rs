@@ -3915,6 +3915,53 @@ fn a_private_proposal_carries_only_what_members_admit() {
     );
 }
 
+/// A leader that cannot read a global bucket's root declines its proposal, over
+/// the executed base and over a parent it executes itself, however often, and
+/// its next turn proposes with every root once the bucket reads.
+#[test]
+fn a_leader_declines_a_bucket_it_cannot_read_and_proposes_again() {
+    for executes in [false, true] {
+        let rig = Rig::paying();
+        let expected = rig.expected();
+        let parent = if executes {
+            let child = rig.paid_deploy();
+            rig.put(&child);
+            expected.source.materialize(&child).unwrap();
+            child
+        } else {
+            rig.clock.get_latest_global_clock_frame().unwrap()
+        };
+        let whole = expected.source.hypergraph.global_commitments_checked();
+        let propose = || {
+            let (_, bytes) = rig
+                .seam(&parent)
+                .propose_with_context(rig.context(&parent))?;
+            let frame = crate::consensus_wire::decode_global_frame(&bytes).unwrap();
+            Some(frame.header.unwrap().global_commitments)
+        };
+        // Damaged before the first proposal: the execution kept from one
+        // reads the store as it was then.
+        let forest =
+            quil_forest::Forest::with_namespace(rig.db.inner(), quil_store::FOREST_NAMESPACE);
+        let (head, _) = forest.global_head_version_put(17, 900).unwrap();
+        rig.db.inner().put(&head, b"bad").unwrap();
+        for turn in 1..=4 {
+            let proposed = propose();
+            assert!(
+                proposed.is_none(),
+                "BUCKET-EMPTY: turn {turn} proposed over an unread bucket, parent executed by \
+                 the leader {executes}: {proposed:?}"
+            );
+        }
+        rig.db.inner().delete(&head).unwrap();
+        assert_eq!(
+            propose(),
+            Some(whole.unwrap()),
+            "BUCKET-HALT: the next turn, over a bucket that reads, {executes}"
+        );
+    }
+}
+
 /// A leader over the public mempool, which copies nothing, keeps its block
 /// within what members admit too, and a message no block can carry leaves
 /// the mempool for good: kept, every proposal met it again.

@@ -907,6 +907,24 @@ pub struct GlobalLeaderProvider {
 }
 
 impl GlobalLeaderProvider {
+    /// The 256 global bucket roots of the parent state, for the header of
+    /// `frame_number`. A root that cannot be read declines the proposal (the
+    /// view nullifies), as an empty one would misstate the bucket; the next
+    /// leader turn reads it again. No archive executes a frame over such a
+    /// bucket either, so one that no archive can read stops GLOBAL.
+    fn bucket_commitments(&self, frame_number: u64) -> Result<Vec<Vec<u8>>> {
+        let Some(hg) = self.hypergraph.as_ref() else {
+            return Ok(Vec::new());
+        };
+        hg.global_commitments_checked().map_err(|error| {
+            QuilError::Consensus(format!(
+                "cannot produce frame {frame_number}: a global bucket root cannot be read \
+                 ({error}); the next leader turn reads it again; check the store's disk, and \
+                 restore the store from a healthy archive if it stays"
+            ))
+        })
+    }
+
     /// Prove later proposals with no message but those of `messages`
     /// (canonical bytes), in the order they would ride. The rest are not
     /// refused: they stay pending, in this leader's copy and the public
@@ -2675,11 +2693,7 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
         // The 256 Level-1 global bucket commitments (per first address byte),
         // retrieved live from the CRDT forest. Bound into the VDF challenge and
         // carried on the header via `GlobalState.global_commitments`.
-        let commitments: Vec<Vec<u8>> = self
-            .hypergraph
-            .as_ref()
-            .map(|hg| hg.global_commitments())
-            .unwrap_or_default();
+        let commitments = self.bucket_commitments(frame_number)?;
         clock.mark("global commitments");
         let prover_root: Vec<u8> = self.compute_prover_root(frame_number);
         clock.mark("prover root");
