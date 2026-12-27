@@ -496,6 +496,7 @@ impl FrameMaterializer {
         materializer.tentative_execution = true;
         materializer.execution_role = role;
         materializer.global_maintenance = self.global_maintenance.clone();
+        materializer.seal_notes = self.seal_notes.clone();
         materializer.eviction_grace_frames = self.eviction_grace_frames;
         materializer.evictions_enabled = self.evictions_enabled;
         materializer.eviction_registry = self.eviction_registry.as_ref().map(|_| registry);
