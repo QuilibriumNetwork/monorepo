@@ -82,6 +82,7 @@ pub mod rewards;
 mod seal_follow;
 pub mod seal_report;
 pub(crate) mod sealed_shards;
+pub(crate) mod sector_poll;
 pub mod shard_info;
 pub mod shard_rebalancer;
 pub mod spawn_gate;

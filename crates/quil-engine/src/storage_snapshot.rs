@@ -3239,7 +3239,7 @@ pub(crate) mod tests {
         slot
     }
 
-    pub(super) fn test_crdt() -> Arc<HypergraphCrdt> {
+    pub(crate) fn test_crdt() -> Arc<HypergraphCrdt> {
         let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
         let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
         let crdt = Arc::new(HypergraphCrdt::new(

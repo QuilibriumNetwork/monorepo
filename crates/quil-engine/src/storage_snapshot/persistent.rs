@@ -9054,6 +9054,100 @@ mod tests {
         }
         gates(false);
     }
+    /// A worker that is a process of its own holds its seat's sectors. While
+    /// the seat joins it runs no engine, so the worker polls them itself at
+    /// each GLOBAL frame its master sends, once per frame, and keeps the
+    /// header whose output the certificate needs. Beside an engine, which
+    /// polls them, it polls nothing.
+    #[test]
+    fn a_separate_worker_polls_for_its_joining_seat() {
+        let pool = Pool::new();
+        let f = pool.frame;
+        let filter = vec![0x50; 32];
+        let joining = seated(
+            &pool.member,
+            &filter,
+            quil_types::consensus::ProverStatus::Joining,
+            1498 * quil_types::consensus::epoch_length_frames() + 5,
+        );
+        let worker = crate::worker_node::WorkerOnlyNode::new(
+            crate::worker_node::WorkerNodeConfig {
+                core_id: 1,
+                master_endpoint: String::new(),
+                listen_addr: "127.0.0.1:0".into(),
+                channel_tls_ca_pem: None,
+                channel_tls_leaf_pem: None,
+                channel_tls_key_pem: None,
+                parent_pid: None,
+                data_dir: None,
+                channel_factory: None,
+            },
+            pool.clock.clone(),
+            Arc::new(crate::test_support::TestProverRegistry::with_prover(
+                joining,
+            )),
+            Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+            Arc::new(crate::message_collector::MessageCollector::new()),
+            Arc::new(crate::InMemoryDynamicFeeManager::new(32)),
+            pool.member.to_vec(),
+            vec![7; 897],
+            Arc::new(|| Box::new(TestIdentity)),
+            false,
+            1,
+        )
+        .with_global_state(pool.global.clone());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _in_runtime = runtime.enter();
+        let receive = |frame: u64| {
+            let message = prost::Message::encode_to_vec(&quil_types::proto::global::GlobalFrame {
+                header: Some(quil_types::proto::global::GlobalFrameHeader {
+                    frame_number: frame,
+                    output: vec![9; 516],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            runtime.block_on(worker.receive_from_master(&message, crate::bitmasks::GLOBAL_FRAME));
+            wait_for("the worker's poll never ended", || {
+                worker.sector_polls_idle()
+            });
+        };
+        let polls = || PACING.polls.load(Ordering::Relaxed);
+        receive(f + 1);
+        assert_eq!(
+            (polls(), PACING.precommits_signed.load(Ordering::Relaxed)),
+            (1, 1),
+            "JOINING-SEAT-UNPOLLED: polls and precommits of a separate worker's joining seat"
+        );
+        receive(f + 1);
+        assert_eq!(
+            (pool.poll(f + 1).len(), polls()),
+            (0, 1),
+            "POLLED-TWICE: one frame, taken twice and polled by an engine too"
+        );
+        let sector = Sector::load(pool.path.clone()).unwrap().unwrap();
+        commit_precommit(&pool.global, &pool.member, sector.cert, 1500, f + 2);
+        // The beacon, whose header only the worker can have stored.
+        receive(f + 3);
+        assert!(
+            pool.clock.get_global_clock_frame_header(f + 3).is_ok(),
+            "BEACON-UNSTORED: the worker kept no header of the frame its certificate needs"
+        );
+        receive(f + 4);
+        wait_for("CERTIFICATE-UNSENT: no certificate was made", || {
+            PACING.certificates_sent.load(Ordering::Relaxed) == 1
+        });
+        let polled = polls();
+        let (handle, _engine) = crate::app_engine::AppEngineHandle::for_test(filter);
+        worker.bind_engine(handle);
+        receive(f + 5);
+        assert_eq!(
+            polls(),
+            polled,
+            "POLLED-BESIDE-ENGINE: the worker polled a frame its engine polls"
+        );
+        gates(false);
+    }
     /// The master of an active member polls each GLOBAL frame. It and an engine
     /// poll one frame once between them, whichever comes first, and send its
     /// messages once.

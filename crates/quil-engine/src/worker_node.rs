@@ -23,6 +23,7 @@ use quil_types::error::{QuilError, Result};
 use quil_types::store::ClockStore;
 
 use crate::app_engine::{AppConsensusEngine, AppEngineDeps, AppEngineHandle, AppEngineMessage};
+use crate::bounded_warn::{self, Report};
 use crate::message_collector::MessageCollector;
 
 /// Resolver replies being relayed to a shard's members at once.
@@ -292,6 +293,9 @@ pub struct WorkerOnlyNode {
     /// The master's calls that act as the node: resolver messages it
     /// delivers directly, and GLOBAL submissions it sends on.
     master_relay: Arc<MasterRelay>,
+    /// This process's sector certificate polls while it runs no engine, one
+    /// at a time ([`Self::poll_sectors_without_engine`]).
+    sector_polls: Arc<crate::storage_epoch_check::Checks>,
 }
 
 /// How long a master without the relay is not asked again, and how long its
@@ -875,7 +879,31 @@ impl WorkerOnlyNode {
             sync_cooldown_until: std::sync::atomic::AtomicU64::new(0),
             latest_prover_tree_anchor: std::sync::Mutex::new(Vec::new()),
             master_relay: Arc::new(MasterRelay::new(channel_factory)),
+            sector_polls: crate::sector_poll::polls(),
         }
+    }
+
+    /// Whether no sector certificate poll runs or is asked for.
+    #[cfg(test)]
+    pub(crate) fn sector_polls_idle(&self) -> bool {
+        self.sector_polls.idle()
+    }
+
+    /// This worker on GLOBAL state `global`, without its execution.
+    #[cfg(test)]
+    pub(crate) fn with_global_state(
+        mut self,
+        global: Arc<quil_hypergraph::HypergraphCrdt>,
+    ) -> Self {
+        self.hypergraph = Some(global);
+        self
+    }
+
+    /// Bind this worker to `handle`'s engine.
+    #[cfg(test)]
+    pub(crate) fn bind_engine(&self, handle: AppEngineHandle) {
+        *self.engine_handle.lock().unwrap() = Some(handle);
+        *self.engine_cancel.lock().unwrap() = Some(CancellationToken::new());
     }
 
     /// Have the master deliver a resolver message directly to the committee
@@ -1674,23 +1702,99 @@ impl WorkerOnlyNode {
         }
     }
 
+    /// Take one message of the master's stream. For a GLOBAL frame, the
+    /// prover-tree root is checked first: mismatched, a blocking sync makes
+    /// this worker's CRDT current before its engine materializes, or before
+    /// its sectors are polled where it runs none.
+    pub(crate) async fn receive_from_master(&self, data: &[u8], bitmask: &[u8]) {
+        let global_frame = bitmask == crate::bitmasks::GLOBAL_FRAME;
+        if global_frame {
+            self.maybe_sync_before_global_frame(data).await;
+        }
+        // Master stream carries no sender id; it fans out GLOBAL_* traffic
+        // only, so shard-CW (which needs `from`) never arrives here: an
+        // empty sender is fine.
+        self.route_message(data, bitmask, &[], &[], None);
+        if global_frame {
+            self.poll_sectors_without_engine(data);
+        }
+    }
+
+    /// Do for a joining seat what its engine does once the join is
+    /// confirmed: keep the GLOBAL header, whose output is the beacon of the
+    /// sector certificates, and poll for them. This process holds the
+    /// sector pool and its labels, its master neither. An engine that runs
+    /// does both itself.
+    fn poll_sectors_without_engine(&self, data: &[u8]) {
+        if self.running_engine().is_some() {
+            return;
+        }
+        let Some(header) = decode_master_frame(data).and_then(|frame| frame.header) else {
+            return;
+        };
+        let frame = header.frame_number;
+        if !crate::sector_poll::due(frame) {
+            return;
+        }
+        let Some(global) = self.hypergraph.as_ref() else {
+            return;
+        };
+        let core_id = self.config.core_id;
+        let key = (
+            "worker GLOBAL header store without an engine",
+            Vec::new(),
+            u64::from(core_id),
+            0,
+        );
+        match self.clock_store.put_global_clock_frame_header(&header) {
+            Ok(()) => {
+                if let Some(Report::Recovered { attempts, duration }) =
+                    bounded_warn::succeeded(&key, frame)
+                {
+                    info!(
+                        core_id,
+                        global_frame = frame,
+                        attempts,
+                        duration_secs = duration.as_secs(),
+                        "worker without an engine: GLOBAL headers stored again"
+                    );
+                }
+            }
+            Err(error) => {
+                if let Some(Report::Failing { attempts, duration }) =
+                    bounded_warn::failed(&key, frame)
+                {
+                    warn!(core_id, global_frame = frame, attempts, ongoing_secs = duration.as_secs(),
+                        %error, scope = "this node's worker", action = "check this worker's store",
+                        "worker without an engine: GLOBAL header not stored; a joining seat's sector certificate that needs it waits");
+                }
+            }
+        }
+        let seats = crate::sector_poll::SeatSectors {
+            member: self.local_prover_address.clone(),
+            registry: self.prover_registry.clone(),
+            global: global.clone(),
+            anchors: self.clock_store.clone(),
+            signer: self.bls_signer_factory.clone(),
+            publish: worker_global_submissions(
+                self.master_relay.clone(),
+                self.publish_fn.clone(),
+                core_id,
+                self.local_halted.clone(),
+            ),
+        };
+        crate::sector_poll::request(&self.sector_polls, seats, frame);
+    }
+
     /// Check whether the incoming global frame's
     /// `prover_tree_commitment` matches the worker's local CRDT root.
     /// On mismatch, fires the blocking sync. Called from the master
     /// stream receive loop BEFORE routing the message to the engine.
     async fn maybe_sync_before_global_frame(&self, data: &[u8]) {
         // Minimal decode: just need `prover_tree_commitment` from the
-        // GlobalFrame header. Use proto decode — the master stream
-        // sends proto-encoded frames.
-        let frame: quil_types::proto::global::GlobalFrame = match prost::Message::decode(data) {
-            Ok(f) => f,
-            Err(_) => {
-                // Also try canonical decode in case master sends that format.
-                match crate::consensus_wire::decode_global_frame(data) {
-                    Ok(f) => f,
-                    Err(_) => return, // can't decode → skip check, route anyway
-                }
-            }
+        // GlobalFrame header.
+        let Some(frame) = decode_master_frame(data) else {
+            return; // can't decode → skip check, route anyway
         };
         let Some(header) = frame.header.as_ref() else {
             return;
@@ -3032,6 +3136,14 @@ impl MasterStreamFailures {
     }
 }
 
+/// A GLOBAL frame of the master's stream, which sends them proto-encoded or
+/// canonical; `None` when it is neither.
+fn decode_master_frame(data: &[u8]) -> Option<quil_types::proto::global::GlobalFrame> {
+    prost::Message::decode(data)
+        .ok()
+        .or_else(|| crate::consensus_wire::decode_global_frame(data).ok())
+}
+
 async fn stream_global_messages_from_master(
     master_endpoint: &str,
     channel_factory: MasterChannelFactory,
@@ -3069,19 +3181,7 @@ async fn stream_global_messages_from_master(
                                 msg = stream.message() => {
                                     match msg {
                                         Ok(Some(resp)) => {
-                                            // For GLOBAL_FRAME messages, check the
-                                            // prover-tree root before routing. If
-                                            // mismatched, do a blocking sync so the
-                                            // worker's CRDT is current before the
-                                            // engine materializes.
-                                            if resp.bitmask.as_slice() == crate::bitmasks::GLOBAL_FRAME {
-                                                worker.maybe_sync_before_global_frame(&resp.data).await;
-                                            }
-                                            // Master stream carries no sender id;
-                                            // it fans out GLOBAL_* traffic only, so
-                                            // shard-CW (which needs `from`) never
-                                            // arrives here — an empty sender is fine.
-                                            worker.route_message(&resp.data, &resp.bitmask, &[], &[], None);
+                                            worker.receive_from_master(&resp.data, &resp.bitmask).await;
                                         }
                                         Ok(None) => {
                                             info!("master stream ended");

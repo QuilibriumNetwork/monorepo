@@ -321,49 +321,6 @@ pub struct ThreadWorkerManager {
     sector_polls: Arc<crate::storage_epoch_check::Checks>,
 }
 
-/// Poll GLOBAL for `deps`' member's sector certificates at `frame`, if it
-/// holds a seat there, joining or active. The member's engines poll the same
-/// pool: whichever comes first at a GLOBAL frame polls it, under the pool's
-/// lock, and the others find it polled
-/// ([`crate::storage_snapshot::poll_sector_certificates`]).
-fn poll_seat_sectors(deps: &WorkerConsensusDeps, frame: u64) {
-    use quil_types::consensus::EffectiveStatus;
-    let (Some(global), Some(publish), Ok(member)) = (
-        deps.hypergraph.as_ref(),
-        deps.coverage_publish.as_ref(),
-        <[u8; 32]>::try_from(deps.local_prover_address.as_slice()),
-    ) else {
-        return;
-    };
-    let holds_seat = deps
-        .prover_registry
-        .get_prover_info(&member)
-        .ok()
-        .flatten()
-        .is_some_and(|info| {
-            info.allocations.iter().any(|seat| {
-                !seat.confirmation_filter.is_empty()
-                    && matches!(
-                        seat.effective_status(frame),
-                        EffectiveStatus::Active | EffectiveStatus::Joining
-                    )
-            })
-        });
-    if !holds_seat {
-        return;
-    }
-    if let Err(error) = crate::storage_snapshot::poll_sector_certificates(
-        frame,
-        &member,
-        global,
-        deps.clock_store.clone(),
-        (deps.bls_signer_factory)().as_ref(),
-        publish.clone(),
-    ) {
-        debug!(%error, "persistent sector certification waits");
-    }
-}
-
 /// The shards whose data each worker's store holds, by core, and when a
 /// failed read of each was last warned about.
 #[derive(Default)]
@@ -596,7 +553,7 @@ impl ThreadWorkerManager {
             recovery_gate: Arc::default(),
             worker_store: Mutex::new(None),
             shard_data: Default::default(),
-            sector_polls: Default::default(),
+            sector_polls: crate::sector_poll::polls(),
         }
     }
 
@@ -1475,48 +1432,24 @@ impl WorkerManager for ThreadWorkerManager {
     }
 
     fn poll_sector_certificates(&self, frame: u64) {
-        use crate::storage_epoch_check::{Ask, Asking};
-        use quil_types::consensus as gates;
-        // Before the capacity warmup, or without a label store, no sector
-        // exists: no thread is taken.
-        if !gates::persistent_storage_warmup_at(gates::epoch_for_frame(frame))
-            || crate::storage_labels::installed().is_none()
-        {
+        if !crate::sector_poll::due(frame) {
             return;
         }
         let Some(deps) = self.consensus_deps.lock().unwrap().clone() else {
             return;
         };
-        // A frame asked while a poll runs is polled after it, the newest only.
-        let Asking::Start(running) = self
-            .sector_polls
-            .ask(Ask::Frame(frame), std::time::Instant::now())
-        else {
+        let (Some(global), Some(publish)) = (&deps.hypergraph, &deps.coverage_publish) else {
             return;
         };
-        let persistent = gates::persistent_storage_epoch_thread_override();
-        let stable = gates::stable_replica_key_epoch_thread_override();
-        let profile = gates::storage_seal_profile_thread_override();
-        let minimum = gates::min_sector_nodes_thread_override();
-        let work = move || {
-            gates::set_persistent_storage_epoch_for_thread(persistent);
-            gates::set_stable_replica_key_epoch_for_thread(stable);
-            gates::set_storage_seal_profile_for_thread(profile);
-            gates::set_min_sector_nodes_for_thread(minimum);
-            running.run(&[], |asked| {
-                if let Some(frame) = asked.frame(|| None) {
-                    poll_seat_sectors(&deps, frame);
-                }
-            });
+        let seats = crate::sector_poll::SeatSectors {
+            member: deps.local_prover_address.clone(),
+            registry: deps.prover_registry.clone(),
+            global: global.clone(),
+            anchors: deps.clock_store.clone(),
+            signer: deps.bls_signer_factory.clone(),
+            publish: publish.clone(),
         };
-        // Its own thread: it reads and syncs the sectors' files, and a frame
-        // is seconds apart. Not started, it frees the run it held.
-        if let Err(error) = std::thread::Builder::new()
-            .name("sector-poll".into())
-            .spawn(work)
-        {
-            debug!(%error, "persistent sector certification waits");
-        }
+        crate::sector_poll::request(&self.sector_polls, seats, frame);
     }
 
     fn evict_payload(&self, core_id: u32, keep: Vec<Vec<u8>>) -> Result<()> {
