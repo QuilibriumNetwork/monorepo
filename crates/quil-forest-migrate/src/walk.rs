@@ -661,6 +661,7 @@ pub fn run_conversion(
 ) -> anyhow::Result<ConvertReport> {
     let mut opts = rocksdb::Options::default();
     opts.create_if_missing(true);
+    quil_store::bound_log_files(&mut opts, None);
     let db = quil_forest::CoordinatedDb::new(
         rocksdb::DB::open(&opts, dest_path)
             .map_err(|e| anyhow::anyhow!("open dest forest db {}: {e}", dest_path.display()))?,

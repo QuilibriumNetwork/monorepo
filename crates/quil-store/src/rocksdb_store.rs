@@ -392,6 +392,30 @@ fn keep_large_values_in_blob_files(
     opts.set_blob_gc_force_threshold(BLOB_GC_FORCE_THRESHOLD);
 }
 
+/// The log files RocksDB keeps in a store's directory, the one it writes
+/// included: the same for every store, so that a command which opens a
+/// master's store without its class deletes none the master would keep.
+const LOG_FILES: usize = 32;
+/// The size at which a worker store's log file rolls: 32 MiB per store.
+const WORKER_LOG_FILE_BYTES: usize = 1 << 20;
+/// The size at which any other store's log file rolls: 128 MiB per store.
+const LOG_FILE_BYTES: usize = 4 << 20;
+
+/// Bound RocksDB's own log files (`LOG`, `LOG.old.*`), the only record of
+/// a store's stalls and compactions. By default it starts one per open,
+/// never rolls it and keeps 1000: on a regular node in 2026-12 its 16
+/// stores held 4.4 GiB of them, 12 weeks' worth. There a master's store
+/// logged up to 21 MiB a day and most workers' 5, so with a restart a day
+/// these bounds keep about five days. The oldest go as a store opens and as
+/// its log file rolls; a file an earlier build wrote whole counts as one.
+pub fn bound_log_files(opts: &mut rocksdb::Options, class: Option<crate::write_stats::StoreClass>) {
+    opts.set_keep_log_file_num(LOG_FILES);
+    opts.set_max_log_file_size(match class {
+        Some(crate::write_stats::StoreClass::Workers) => WORKER_LOG_FILE_BYTES,
+        Some(crate::write_stats::StoreClass::Master) | None => LOG_FILE_BYTES,
+    });
+}
+
 /// The column families of the store at `path`; none where it reads none,
 /// as where there is no store yet.
 fn families_at(path: &Path) -> Vec<String> {
@@ -851,6 +875,7 @@ impl RocksDb {
     ) -> (rocksdb::Options, bool) {
         let mut opts = class.map_or_else(rocksdb::Options::default, |class| class.options());
         opts.create_if_missing(true);
+        bound_log_files(&mut opts, class);
 
         opts.set_write_buffer_size(WRITE_BUFFER_BYTES);
 
@@ -1000,6 +1025,7 @@ impl RocksDb {
             .map_err(|e| QuilError::Store(format!("failed to create temp dir: {}", e)))?;
         let mut opts = rocksdb::Options::default();
         opts.create_if_missing(true);
+        bound_log_files(&mut opts, None);
         let db = rocksdb::DB::open(&opts, tmp.path())
             .map_err(|e| QuilError::Store(format!("failed to open rocksdb: {}", e)))?;
         // Leak the TempDir so it's not cleaned up while DB is open.
@@ -2547,3 +2573,7 @@ mod chunk_move_space_tests;
 #[cfg(test)]
 #[path = "master_blob_tests.rs"]
 mod master_blob_tests;
+
+#[cfg(test)]
+#[path = "log_file_tests.rs"]
+mod log_file_tests;
