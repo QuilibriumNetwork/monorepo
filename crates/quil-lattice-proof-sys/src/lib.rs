@@ -154,6 +154,18 @@ pub mod ffi {
             capacity: usize,
             written: *mut usize,
         ) -> c_int;
+        /// As [`quil_fixture_prove_encoded`], without its last step, the
+        /// check of the finished proof (status 3): the verifier may refuse
+        /// these bytes, so the caller must verify them.
+        pub fn quil_fixture_prove_encoded_unverified(
+            ctx: *mut c_void,
+            bytes: *mut u8,
+            capacity: usize,
+            written: *mut usize,
+        ) -> c_int;
+        /// This thread's next completed proof is made invalid before it is
+        /// encoded and checked. Diagnostic only.
+        pub fn quil_fixture_test_corrupt_next_proof();
         pub fn quil_fixture_verify_encoded(
             ctx: *mut c_void,
             bytes: *const u8,
