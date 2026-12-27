@@ -37,27 +37,31 @@ fn shielded_requests(rig: &Rig) -> Vec<MessageBundle> {
 /// An archive holding the predecessor's frames `CURSOR + 1..=SEALED` of the
 /// rig's shard, frame `SHIELDED` carrying `requests` anchored at G - 1.
 fn archive(rig: &mut Rig, requests: Vec<MessageBundle>) {
+    archive_of(rig, requests, CURSOR + 1..=SEALED);
+    rig.engine.last_materialized_frame = CURSOR;
+}
+
+/// [`archive`] holding the frames `held`; the cursor stays.
+fn archive_of(rig: &mut Rig, requests: Vec<MessageBundle>, held: std::ops::RangeInclusive<u64>) {
     let filter = rig.engine.filter.clone();
     let source: DeliveryFrameSource = Arc::new(move |asked: Vec<u8>, number: u64| {
-        let frame =
-            (asked == filter && (CURSOR + 1..=SEALED).contains(&number)).then(|| AppShardFrame {
-                header: Some(FrameHeader {
-                    address: asked.clone(),
-                    frame_number: number,
-                    global_frame_number: G - 1,
-                    ..Default::default()
-                }),
-                requests: if number == SHIELDED {
-                    requests.clone()
-                } else {
-                    Vec::new()
-                },
+        let frame = (asked == filter && held.contains(&number)).then(|| AppShardFrame {
+            header: Some(FrameHeader {
+                address: asked.clone(),
+                frame_number: number,
+                global_frame_number: G - 1,
                 ..Default::default()
-            });
+            }),
+            requests: if number == SHIELDED {
+                requests.clone()
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        });
         Box::pin(async move { frame })
     });
     rig.engine.delivery_frame_source = Some(source);
-    rig.engine.last_materialized_frame = CURSOR;
 }
 
 /// The start refusal of a worker the closing session `generation`'s
@@ -264,6 +268,142 @@ async fn a_seat_prewarm_of_a_worker_replaying_from_genesis_starts_at_frame_one()
         asked.lock().unwrap().first(),
         Some(&1),
         "TAG-GENESIS-HELD: a worker that replays from genesis waits for a checkpoint it never installs"
+    );
+}
+
+/// The checkpoint an install brings, past every frame a spent prewarm read.
+const INSTALLED: u64 = 700;
+
+/// A joiner at `cursor`, its seat showing, whose prewarm waited for no
+/// checkpoint and spent its frame bound on the frames from `cursor + 1`,
+/// one of them carrying a confidential submission still queued. The rig, the
+/// queue, the frames asked for since, and the time of the last fetch.
+async fn spent_prewarm(
+    cursor: u64,
+) -> (
+    Rig,
+    Arc<AdmissionQueue>,
+    Arc<std::sync::Mutex<Vec<u64>>>,
+    std::time::Instant,
+) {
+    let mut rig = rig(half(false), Proofs::Refuting);
+    let requests = shielded_requests(&rig);
+    archive_of(&mut rig, requests, 1..=2 * INSTALLED);
+    let asked = asked(&mut rig);
+    rig.engine.last_materialized_frame = cursor;
+    hold_genesis(&rig);
+    rig.engine
+        .data_ready
+        .store(true, std::sync::atomic::Ordering::Release);
+    let queue = AdmissionQueue::new(256, 64 << 20, false);
+    let mut now = std::time::Instant::now();
+    seat(&mut rig, 2, sealed(true));
+    for fetch in 0..seat_prewarm::MAX_FRAMES / seat_prewarm::BATCH_FRAMES {
+        if fetch > 0 {
+            now += seat_prewarm::RETRY;
+        }
+        rig.engine.step_seat_prewarm(false, &queue, now);
+        rig.engine.seat_prewarm.settle().await;
+    }
+    assert_eq!(
+        *asked.lock().unwrap(),
+        (cursor + 1..=cursor + seat_prewarm::MAX_FRAMES).collect::<Vec<_>>(),
+        "setup: the prewarm spent its frame bound"
+    );
+    assert_eq!(queue.proof_load().2, 1, "setup: the submission is queued");
+    asked.lock().unwrap().clear();
+    (rig, queue, asked, now)
+}
+
+/// The next step after an install at [`INSTALLED`] fetches the frames right
+/// past it, at once, and nothing of the frames below stays queued.
+async fn assert_restarted(
+    mut rig: Rig,
+    queue: Arc<AdmissionQueue>,
+    asked: Arc<std::sync::Mutex<Vec<u64>>>,
+    now: std::time::Instant,
+    what: &str,
+) {
+    assert_eq!(rig.engine.last_materialized_frame, INSTALLED);
+    rig.engine.step_seat_prewarm(false, &queue, now);
+    rig.engine.seat_prewarm.settle().await;
+    assert_eq!(
+        *asked.lock().unwrap(),
+        (INSTALLED + 1..=INSTALLED + seat_prewarm::BATCH_FRAMES).collect::<Vec<_>>(),
+        "TAG-BOUND-SPENT: {what} left the prewarm its bound spent on frames never replayed"
+    );
+    assert_eq!(
+        queue.proof_load().2,
+        0,
+        "TAG-STALE-QUEUED: {what} left a submission of a frame never replayed queued"
+    );
+}
+
+/// An install no gate foresaw, over a lineage the prewarm fetched from: a
+/// worker at cursor 0 whose first replay failed its pre-state check, or one
+/// past it whose frames held for a data import outlasted their bound. The
+/// prewarm had spent its bound on frames the replay never reaches, and
+/// fetched none of those past the checkpoint.
+#[tokio::test]
+async fn a_checkpoint_install_past_a_spent_prewarm_restarts_it_past_the_checkpoint() {
+    for cursor in [0, 5] {
+        let (mut rig, queue, asked, now) = spent_prewarm(cursor).await;
+        rig.engine.reconcile_with_sync(INSTALLED).await.unwrap();
+        assert_restarted(rig, queue, asked, now, "a checkpoint install").await;
+    }
+}
+
+/// A re-anchor's rebase moves the cursor past the fetched frames as a
+/// checkpoint install does.
+#[tokio::test]
+async fn a_reanchor_past_a_spent_prewarm_restarts_it_past_the_anchor() {
+    let (mut rig, queue, asked, now) = spent_prewarm(5).await;
+    let marker = crate::app_handoff::ReanchorMarker {
+        generation: 1,
+        fence: 2,
+        from_cursor: 5,
+        head: None,
+    };
+    let predecessor = AppShardFrame {
+        header: Some(FrameHeader {
+            address: rig.engine.filter.clone(),
+            frame_number: INSTALLED,
+            output: vec![0x20; 32],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    rig.engine
+        .rebase_for_reanchor(&marker, INSTALLED + 1, Some(&predecessor))
+        .unwrap();
+    assert_restarted(rig, queue, asked, now, "a re-anchor").await;
+}
+
+/// The bound holds against everything but an install past the fetched
+/// frames: a replay that passes them used them, and an install below the
+/// last of them leaves frames the replay still reaches.
+#[tokio::test]
+async fn a_spent_prewarm_stays_spent_without_an_install_past_what_it_fetched() {
+    let (mut rig, queue, asked, now) = spent_prewarm(0).await;
+    rig.engine.set_materialized_frame(INSTALLED);
+    rig.engine
+        .step_seat_prewarm(false, &queue, now + seat_prewarm::RETRY);
+    rig.engine.seat_prewarm.settle().await;
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "TAG-REPLAY-RENEWS: a replay past the fetched frames renewed the prewarm's bound"
+    );
+    let (mut rig, queue, asked, now) = spent_prewarm(0).await;
+    rig.engine
+        .reconcile_with_sync(seat_prewarm::MAX_FRAMES - 1)
+        .await
+        .unwrap();
+    rig.engine
+        .step_seat_prewarm(false, &queue, now + seat_prewarm::RETRY);
+    rig.engine.seat_prewarm.settle().await;
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "TAG-SHORT-INSTALL-RENEWS: an install below the last fetched frame renewed the prewarm's bound"
     );
 }
 

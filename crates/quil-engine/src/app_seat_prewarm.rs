@@ -16,7 +16,11 @@
 //! anchor), so the replay finds their verdicts cached. A joiner whose recovery
 //! first installs a checkpoint fetches nothing until then: the frames before it
 //! are never replayed, and would spend the prewarm's bound
-//! (`awaits_checkpoint`).
+//! (`awaits_checkpoint`). An install that wait did not foresee (the shard's
+//! first frame does not apply to the worker's state, frames held for a data
+//! import past their bound) moves the cursor past what was fetched: the
+//! prewarm restarts there, its frame and byte bounds whole
+//! (`restart_prewarm_past_install`).
 //!
 //! A seated member catching up mid-session waits the same way: its archive
 //! recovery replays one frame at a time, each queueing only its own proofs
@@ -32,7 +36,8 @@
 //! on and its vote-time warm-ups and never pushes either out
 //! ([`crate::admission_verify`]). One fetch at a time per worker, at most
 //! [`BATCH_FRAMES`] frames, one every [`RETRY`] while the prewarm runs; at most
-//! [`MAX_FRAMES`] frames and [`MAX_BYTES`] per prewarm. A fetch stops at the
+//! [`MAX_FRAMES`] frames and [`MAX_BYTES`] per prewarm, counted anew from an
+//! install that passes them. A fetch stops at the
 //! first submission the seat lane has no room for, keeping none, and the next
 //! resumes at its frame: a prewarm holds at most the frame it reads, and
 //! what it queued counts against the queue's own bounds. The fetched frames are
@@ -423,6 +428,52 @@ impl AppConsensusEngine {
                     .get_latest_shard_clock_frame_number(&self.filter),
                 Ok(None)
             ) || self.holds_no_shard_state())
+    }
+
+    /// An install moved the cursor to `installed`. When that passes every
+    /// frame the running prewarm fetched, none of them is replayed: drop
+    /// their queued submissions and fetch from past `installed` at the next
+    /// step, with the frame and byte bounds whole. The prewarm keeps its
+    /// start, so its lifetime stays bounded. A replay that passes the
+    /// fetched frames restarts nothing: it used them.
+    pub(super) fn restart_prewarm_past_install(&mut self, installed: u64) {
+        let Some(run) = self.seat_prewarm.run.as_mut() else {
+            return;
+        };
+        let (totals, next) = {
+            let progress = run.progress.lock().unwrap_or_else(|p| p.into_inner());
+            (progress.totals, progress.resume.unwrap_or(run.next))
+        };
+        if run.asked.is_none() || installed.saturating_add(1) < next {
+            return;
+        }
+        if let Some(fetch) = run.fetch.take() {
+            fetch.abort();
+        }
+        let dropped = run.queue.end_seat_prewarm(&run.seat);
+        run.seat = run.queue.begin_seat_prewarm(&self.filter);
+        run.next = installed.saturating_add(1);
+        run.asked = None;
+        // A fetch still ending counts in the progress it was given.
+        run.progress = Arc::default();
+        info!(
+            core_id = self.core_id,
+            filter = %hex::encode(&self.filter),
+            prewarm = run.cause.as_str(),
+            generation = ?run.generation,
+            installed,
+            fetched_before = next,
+            frames = totals.frames,
+            bytes = totals.bytes,
+            submissions = totals.submissions,
+            queued = totals.queued,
+            dropped,
+            scope = "this worker",
+            "proof prewarm restarted past an installed checkpoint: this worker's replay never reaches the \
+             frames it fetched, all below frame fetched_before; it fetches the frames past the checkpoint \
+             next, its frame and byte bounds counted anew; dropped: submissions of the earlier frames \
+             still queued"
+        );
     }
 
     /// After the follower materializer ran: begin a catch-up prewarm of the
