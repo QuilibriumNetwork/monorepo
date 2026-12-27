@@ -1,0 +1,557 @@
+//! The wait of a repeated seal ([`ParentSource::reseal_wait`]) through the
+//! handoff proposer, over GLOBAL's own session, request and tip records and
+//! the shard's stored frames.
+
+use super::successor_tests::{commit, crdt, global_state};
+use super::*;
+use quil_cw_consensus::adapters::{
+    digest_from_identity, BlockStore, Deferral, Digest, GlobalProposer,
+};
+use quil_cw_consensus::handoff::automaton::{AuthorizedParent, HandoffProposer};
+use quil_cw_consensus::handoff::reseal_wait::{RESEAL_WAIT_CAP, RESEAL_WAIT_POLL};
+use quil_execution::global_intrinsic::handoff::DesiredCommittee;
+use quil_execution::hypergraph_state::HypergraphState;
+use quil_execution::token_intrinsic::coin_blocks;
+use quil_store::testing::InMemoryClockStore;
+use quil_types::crypto::Signer as _;
+use quil_types::proto::global::{AppShardFrame, FrameHeader, GlobalFrame, GlobalFrameHeader};
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+
+/// The next case's application: a shard's warning is bounded per filter, so
+/// each case needs its own to be seen.
+static APPLICATIONS: AtomicU64 = AtomicU64::new(1);
+/// The GLOBAL frame the frame with requests is anchored to.
+const ANCHOR: u64 = 10;
+/// GLOBAL frames after a header's anchor from which it can ride no more.
+const WINDOW: u64 = 14;
+
+/// Why the session closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closing {
+    Split,
+    Merge,
+    /// A split below the width of a coin block: neither child owns the block
+    /// the shard owned whole.
+    UnownedBlock,
+    Membership,
+}
+
+impl Closing {
+    /// The shards that close, the session's first, and those that follow.
+    fn shards(self) -> (Vec<Vec<bool>>, Vec<Vec<bool>>) {
+        let halves = |path: Vec<bool>| {
+            [false, true]
+                .map(|bit| [path.clone(), vec![bit]].concat())
+                .to_vec()
+        };
+        match self {
+            Self::Split => (vec![vec![true]], halves(vec![true])),
+            Self::Merge => (halves(vec![true]), vec![vec![true]]),
+            Self::UnownedBlock => {
+                let path = vec![true; usize::from(coin_blocks::INITIAL_BLOCK_BITS)];
+                let whole = (1 << coin_blocks::INITIAL_BLOCK_BITS) - 1;
+                let block = coin_blocks::block_id(coin_blocks::INITIAL_BLOCK_BITS, whole).unwrap();
+                let owns = |shard: &Vec<bool>| coin_blocks::shard_owns_block(shard, block);
+                let children = halves(path.clone());
+                assert!(owns(&path) && !children.iter().any(owns), "setup");
+                (vec![path], children)
+            }
+            Self::Membership => (vec![vec![true]], vec![vec![true]]),
+        }
+    }
+}
+
+struct NoData;
+impl GlobalProposer for NoData {
+    fn propose(&self, _: u64, _: Digest) -> Option<(Digest, Vec<u8>)> {
+        None
+    }
+    fn verify(&self, _: u64, _: Digest, _: Digest, _: Option<Vec<u8>>) -> bool {
+        false
+    }
+}
+
+/// A closing session above a seal of its last frame that did not finalize.
+struct Case {
+    global: Arc<HypergraphCrdt>,
+    state: HypergraphState,
+    session: Session,
+    anchors: Arc<InMemoryClockStore>,
+    source: Arc<ParentSource>,
+    checkpoint: Checkpoint,
+    proposer: HandoffProposer,
+    above: ProposalContext,
+    /// The body of the seal to repeat.
+    first: Vec<u8>,
+    waits: Arc<ResealWaits>,
+    /// The seconds this member's own clock shows.
+    clock: Arc<AtomicU64>,
+    /// GLOBAL's last committed frame.
+    committed: u64,
+}
+
+impl Case {
+    /// The session's frames from 1 on, each with its GLOBAL anchor and its
+    /// number of requests; without any the seal is of the session's base.
+    fn new(closing: Closing, frames: &[(u64, usize)]) -> Self {
+        let mut application = [0x11; 32];
+        let own = APPLICATIONS.fetch_add(1, Ordering::Relaxed);
+        application[..8].copy_from_slice(&own.to_be_bytes());
+        let (global, state) = global_state();
+        let mut members: Vec<Vec<u8>> = (0..3)
+            .map(|_| quil_crypto::FalconSigner::generate().public_key().to_vec())
+            .collect();
+        members.sort();
+        let filters = |shards: Vec<Vec<bool>>| -> Vec<Vec<u8>> {
+            shards
+                .iter()
+                .map(|path| quil_forest::encode_shard_bit_path(&application, path))
+                .collect()
+        };
+        let (sources, targets) = closing.shards();
+        let (sources, targets) = (filters(sources), filters(targets));
+        let sessions: Vec<_> = sources
+            .iter()
+            .map(|filter| Session {
+                chain_id: [7; 32],
+                filter: filter.clone(),
+                generation: 1,
+                genesis: quil_crypto::poseidon::hash_bytes_to_32(&[0; 32]).unwrap(),
+                base_frame: 0,
+                authorization: [0; 32],
+                members: members.clone(),
+            })
+            .collect();
+        commit(&global, &state, 1);
+        for session in &sessions {
+            handoff::initialize(&state, 2, session).unwrap();
+        }
+        commit(&global, &state, 2);
+        let targets = targets
+            .into_iter()
+            .map(|filter| DesiredCommittee {
+                filter,
+                members: members.clone(),
+            })
+            .collect();
+        let request = handoff::schedule(&state, 3, sources, targets).unwrap();
+        commit(&global, &state, 3);
+
+        let session = sessions[0].clone();
+        let shard = Arc::new(InMemoryClockStore::new());
+        let mut checkpoint = Checkpoint {
+            frame: 0,
+            view: 0,
+            digest: session.genesis,
+            state_roots: [[0; 32]; 4],
+            history_root: [0; 32],
+        };
+        for (index, (anchor, requests)) in frames.iter().enumerate() {
+            let number = index as u64 + 1;
+            checkpoint = Checkpoint {
+                frame: number,
+                view: 2 * number,
+                digest: put(&shard, &session.filter, number, *anchor, *requests),
+                ..checkpoint
+            };
+        }
+        let anchors = Arc::new(InMemoryClockStore::new());
+        let source = ParentSource::new(
+            session.clone(),
+            global.clone(),
+            crdt(),
+            shard as Arc<dyn ClockStore>,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        let clock = Arc::new(AtomicU64::new(0));
+        let seconds = clock.clone();
+        let waits = Arc::new(ResealWaits::with_clock(move || {
+            Duration::from_secs(seconds.load(Ordering::Relaxed))
+        }));
+        let wait = ResealWait {
+            waits: waits.clone(),
+            ..source.reseal_wait(anchors.clone(), None)
+        };
+        let tip = AuthorizedParent {
+            checkpoint: checkpoint.clone(),
+            closing_request: Some(request.id().unwrap()),
+        };
+        let reader: ParentReader = Arc::new(move |_| Ok(tip.clone()));
+        let store = BlockStore::new();
+        let proposer = HandoffProposer::new(Arc::new(NoData), session.clone(), reader.clone())
+            .unwrap()
+            .with_seal_parents(store.clone(), reader)
+            .with_reseal_wait(Some(wait));
+        let first = ProposalContext {
+            epoch: session.generation,
+            view: checkpoint.view + 1,
+            parent_view: checkpoint.view,
+            parent: digest_from_identity(checkpoint.digest),
+            leader: None,
+        };
+        let (digest, bytes) = proposer
+            .propose_or_defer(first)
+            .expect("a first seal never waits")
+            .expect("setup: a first seal");
+        assert_eq!(
+            proposer.verify_or_defer(first, digest, Some(bytes.clone())),
+            Ok(true),
+            "a first seal never waits for a vote"
+        );
+        store.seal(digest, bytes.clone());
+        let above = ProposalContext {
+            view: first.view + 1,
+            parent_view: first.view,
+            parent: digest,
+            ..first
+        };
+        Self {
+            global,
+            state,
+            session,
+            anchors,
+            source,
+            checkpoint,
+            proposer,
+            above,
+            first: bytes,
+            waits,
+            clock,
+            committed: 3,
+        }
+    }
+
+    /// Frame 1 with a request, then two without, anchored `later` after it.
+    fn drained(closing: Closing, later: u64) -> Self {
+        let last = ANCHOR + later;
+        Self::new(closing, &[(ANCHOR, 1), (last, 0), (last, 0)])
+    }
+
+    /// Whether the seal is repeated now, by the leader and by the voters.
+    fn repeats(&self) -> bool {
+        let seal = Seal {
+            request: self.request(),
+            session: self.session.id().unwrap(),
+            view: self.above.view,
+            checkpoint: Checkpoint {
+                view: self.above.parent_view,
+                ..self.checkpoint.clone()
+            },
+        };
+        let (digest, bytes) = (digest_from_identity(seal.digest()), seal.encode());
+        let vote = self
+            .proposer
+            .verify_or_defer(self.above, digest, Some(bytes.clone()));
+        match self.proposer.propose_or_defer(self.above) {
+            Ok(proposed) => {
+                assert_eq!(proposed, Some((digest, bytes)));
+                assert_eq!(vote, Ok(true));
+                true
+            }
+            Err(deferral) => {
+                assert_eq!(deferral, Deferral::from(RESEAL_WAIT_POLL));
+                assert_eq!(vote, Err(deferral), "a voter waits as the leader does");
+                false
+            }
+        }
+    }
+
+    fn request(&self) -> [u8; 32] {
+        let view = CommittedView::capture(&self.global).unwrap();
+        schedule::closing_request(&view, &self.session)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The shard's frame `number` is held no more.
+    fn lose(&self, number: u64) {
+        self.source
+            .clock
+            .delete_shard_clock_frame_range(&self.session.filter, number, number)
+            .unwrap();
+    }
+
+    /// GLOBAL commits its frame `frame`, having executed the session's
+    /// `executed`, if any.
+    fn commit(&mut self, frame: u64, executed: Option<u64>) {
+        assert!(frame > self.committed);
+        self.committed = frame;
+        if let Some(executed) = executed {
+            let tip = Checkpoint {
+                frame: executed,
+                ..self.checkpoint.clone()
+            };
+            let id = self.session.id().unwrap();
+            handoff::record_session_tip(&self.state, frame, &id, &tip).unwrap();
+        }
+        commit(&self.global, &self.state, frame);
+    }
+
+    /// This node receives GLOBAL's header `frame`.
+    fn receive(&self, frame: u64) {
+        self.anchors.seed_frame(GlobalFrame {
+            header: Some(GlobalFrameHeader {
+                frame_number: frame,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+}
+
+/// Store the shard's frame `number`; its digest.
+fn put(
+    clock: &InMemoryClockStore,
+    filter: &[u8],
+    number: u64,
+    anchor: u64,
+    requests: usize,
+) -> [u8; 32] {
+    let frame = AppShardFrame {
+        header: Some(FrameHeader {
+            address: filter.to_vec(),
+            frame_number: number,
+            rank: 2 * number,
+            global_frame_number: anchor,
+            output: vec![number as u8; 516],
+            ..Default::default()
+        }),
+        requests: vec![Default::default(); requests],
+        ..Default::default()
+    };
+    let digest =
+        quil_crypto::poseidon::hash_bytes_to_32(&frame.header.as_ref().unwrap().output).unwrap();
+    let txn = clock.new_transaction(false).unwrap();
+    clock
+        .stage_shard_clock_frame(&digest, &frame, txn.as_ref())
+        .unwrap();
+    clock
+        .commit_shard_clock_frame(filter, number, &digest, txn.as_ref(), false)
+        .unwrap();
+    txn.commit().unwrap();
+    digest
+}
+
+const ENDED: &str = "a split or merge seal is repeated before";
+
+/// Leader and voter keep a split's or merge's repeated seal back until GLOBAL
+/// executed the last frame with requests, whether or not a child owns the
+/// coins it delivers; the frames without any above it need not be. That end
+/// is the ordinary one and logs nothing.
+#[test]
+fn a_repeated_seal_waits_until_global_executed_the_last_requests() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    for closing in [Closing::Split, Closing::Merge, Closing::UnownedBlock] {
+        let last = ANCHOR;
+        let frames = [(ANCHOR, 1), (last, 0), (last, 2), (last, 0), (last, 0)];
+        let mut case = Case::new(closing, &frames);
+        assert!(!case.repeats(), "{closing:?}: overtakes frames 1 and 3");
+        case.commit(12, Some(2));
+        assert!(!case.repeats(), "{closing:?}: overtakes frame 3");
+        case.commit(13, Some(3));
+        assert!(case.repeats(), "{closing:?}: nothing is left behind");
+    }
+    assert_eq!(logs.lines_with(ENDED), Vec::<String>::new());
+}
+
+/// A header that never rides: the wait ends when GLOBAL passes the window of
+/// the checkpoint's own header, however much later than the requested frame
+/// it is anchored, with one line.
+#[test]
+fn the_wait_ends_with_the_window_of_the_checkpoint_s_header() {
+    for later in 0..=5 {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logs = logs.install();
+        let case = Case::drained(Closing::Split, later);
+        let end = ANCHOR + later + WINDOW;
+        for received in ANCHOR..end {
+            case.receive(received);
+            assert!(!case.repeats(), "anchored {later} later: at {received}");
+        }
+        assert_eq!(logs.lines_with(ENDED), Vec::<String>::new());
+        case.clock.store(200, Ordering::Relaxed);
+        case.receive(end);
+        for _ in 0..3 {
+            assert!(case.repeats(), "anchored {later} later: at {end}");
+        }
+        let lines = logs.lines_with(ENDED);
+        assert_eq!(lines.len(), 1, "one line per wait: {lines:?}");
+        for field in [
+            format!("filter={}", hex::encode(&case.session.filter)),
+            "checkpoint_frame=3".into(),
+            "requested_frame=1".into(),
+            "executed_frame=0".into(),
+            format!("global_frame={end}"),
+            "waited_s=200".into(),
+            "GLOBAL passed the last frame".into(),
+            " WARN ".into(),
+        ] {
+            assert!(lines[0].contains(&field), "{field} missing: {lines:?}");
+        }
+    }
+}
+
+/// The committed GLOBAL view ends the wait as a received header does.
+#[test]
+fn a_committed_global_frame_ends_the_wait_too() {
+    let mut case = Case::drained(Closing::Merge, 1);
+    case.commit(ANCHOR + 1 + WINDOW - 1, None);
+    assert!(!case.repeats());
+    case.commit(ANCHOR + 1 + WINDOW, None);
+    assert!(case.repeats());
+}
+
+/// A member whose GLOBAL view stands still waits by its own clock, and says
+/// once that it stopped.
+#[test]
+fn a_member_that_sees_no_global_frame_waits_at_most_the_cap() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let case = Case::drained(Closing::Split, 0);
+    let cap = RESEAL_WAIT_CAP.as_secs();
+    for second in [0, 1, cap / 2, cap - 1] {
+        case.clock.store(second, Ordering::Relaxed);
+        assert!(!case.repeats(), "after {second} s");
+    }
+    assert_eq!(logs.lines_with(ENDED), Vec::<String>::new());
+    for second in [cap, cap + 1, 3 * cap] {
+        case.clock.store(second, Ordering::Relaxed);
+        assert!(case.repeats(), "after {second} s");
+    }
+    let lines = logs.lines_with(ENDED);
+    assert_eq!(lines.len(), 1, "one line per wait: {lines:?}");
+    for field in ["global_frame=3", "waited_s=600", "the longest wait passed"] {
+        assert!(lines[0].contains(field), "{field} missing: {lines:?}");
+    }
+}
+
+/// The cap counts from the seal's notarization, which the shard's finalizer
+/// is told of, not from this member's first turn or vote.
+#[test]
+fn the_cap_counts_from_the_seal_s_notarization() {
+    use quil_cw_consensus::adapters::FrameFinalizer as _;
+    let case = Case::drained(Closing::Split, 0);
+    let finalizer = crate::cw_app_seams::AppSeamFinalizer::new(
+        Arc::new(|_| panic!("a seal is no data frame")),
+        Arc::new(|_, _, _, _| true),
+        BlockStore::new(),
+        case.session.filter.clone(),
+    )
+    .with_reseal_waits(case.session.id().unwrap(), case.waits.clone());
+    let cap = RESEAL_WAIT_CAP.as_secs();
+    case.clock.store(7, Ordering::Relaxed);
+    let seal = Some(case.first.clone());
+    finalizer.on_notarized(case.above.parent_view, case.above.parent, seal);
+    case.clock.store(7 + cap - 1, Ordering::Relaxed);
+    assert!(!case.repeats(), "before the cap");
+    case.clock.store(7 + cap, Ordering::Relaxed);
+    assert!(case.repeats(), "the cap counts from the notarization");
+}
+
+const UNREAD_BODY: &str = "cannot read whether a frame GLOBAL has not executed has requests";
+const UNREAD_CHECKPOINT: &str = "cannot read whether a repeated seal leaves";
+
+/// A frame whose body is missing may be the one with requests. With no other
+/// found the seal is repeated, and one line names the frame; a later frame
+/// with requests is waited for as ever, and the missing one is named once
+/// GLOBAL executed that.
+#[test]
+fn a_missing_body_does_not_close_silently() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let case = Case::drained(Closing::Split, 0);
+    case.lose(1);
+    for _ in 0..3 {
+        assert!(case.repeats(), "nothing found to wait for");
+    }
+    let lines = logs.lines_with(UNREAD_BODY);
+    assert_eq!(lines.len(), 1, "one bounded line: {lines:?}");
+    for field in [
+        format!("filter={}", hex::encode(&case.session.filter)),
+        " frame=1 ".into(),
+        "unread_frames=1".into(),
+        "checkpoint_frame=3".into(),
+        "executed_frame=0".into(),
+        "check that this node's shard store holds the frame's body".into(),
+        " WARN ".into(),
+    ] {
+        assert!(lines[0].contains(&field), "{field} missing: {lines:?}");
+    }
+
+    let frames = [(ANCHOR, 1), (ANCHOR, 1), (ANCHOR, 1), (ANCHOR, 0)];
+    let mut case = Case::new(Closing::Merge, &frames);
+    case.lose(3);
+    let lines = || logs.lines_with(UNREAD_BODY).len();
+    assert!(!case.repeats(), "frame 2 is waited for");
+    assert_eq!(lines(), 1);
+    case.commit(12, Some(2));
+    assert!(case.repeats());
+    assert_eq!(lines(), 2, "frame 3 may be left behind");
+    assert_eq!(logs.lines_with(UNREAD_CHECKPOINT), Vec::<String>::new());
+}
+
+/// Nothing waits when a repeated seal leaves nothing behind that a wait could
+/// save: a membership change, whose shard goes on; a seal of the session's
+/// base; frames without requests; a checkpoint without an anchor.
+#[test]
+fn a_seal_with_nothing_to_wait_for_is_repeated_at_once() {
+    let cases = [
+        ("membership", Case::drained(Closing::Membership, 0)),
+        ("base", Case::new(Closing::Split, &[])),
+        (
+            "no requests",
+            Case::new(Closing::Split, &[(ANCHOR, 0), (ANCHOR, 0)]),
+        ),
+        (
+            "no anchor",
+            Case::new(Closing::Split, &[(ANCHOR, 1), (ANCHOR, 0), (0, 0)]),
+        ),
+    ];
+    for (name, case) in cases {
+        assert!(case.repeats(), "{name}");
+    }
+}
+
+/// A checkpoint this node cannot read is not waited for: here its frame is
+/// stored under another digest and nothing executed it privately. One line
+/// says so.
+#[test]
+fn a_checkpoint_that_cannot_be_read_is_not_waited_for() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let case = Case::drained(Closing::Split, 0);
+    let wait = case.source.reseal_wait(case.anchors.clone(), None);
+    assert!((wait.uncarried)(case.above, &case.checkpoint).is_some());
+    let unread = Checkpoint {
+        digest: [0x77; 32],
+        ..case.checkpoint.clone()
+    };
+    assert_eq!(logs.lines_with(UNREAD_CHECKPOINT), Vec::<String>::new());
+    for _ in 0..3 {
+        assert_eq!((wait.uncarried)(case.above, &unread), None);
+    }
+    let lines = logs.lines_with(UNREAD_CHECKPOINT);
+    assert_eq!(lines.len(), 1, "one bounded line: {lines:?}");
+    for field in [
+        format!("filter={}", hex::encode(&case.session.filter)),
+        "checkpoint_frame=3".into(),
+        "another frame is held at its number".into(),
+        "check this node's shard and GLOBAL stores".into(),
+        " WARN ".into(),
+    ] {
+        assert!(lines[0].contains(&field), "{field} missing: {lines:?}");
+    }
+}
+
+/// A session's host builds its proposer anew at each start; the wait's start
+/// is not the proposer's.
+#[test]
+fn a_host_started_again_resumes_its_wait() {
+    let case = Case::drained(Closing::Split, 0);
+    let started = || case.source.reseal_wait(case.anchors.clone(), None).waits;
+    assert!(Arc::ptr_eq(&started(), &started()));
+}

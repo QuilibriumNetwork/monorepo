@@ -15,7 +15,10 @@ use crate::adapters::{
     Step,
 };
 
-use super::{Checkpoint, Seal, Session};
+use super::{
+    reseal_wait::{ResealWait, RESEAL_WAIT_POLL},
+    Checkpoint, Seal, Session,
+};
 
 /// One consistent, authorized view of the selected materialized data parent.
 /// A pending request causes leaders to propose a seal; previously proposed data
@@ -66,6 +69,9 @@ pub struct HandoffProposer {
     /// Asked, when a leader cannot read its parent, whether it is behind
     /// for longer than its waits last ([`Self::with_behind_probe`]).
     behind: Option<BehindProbe>,
+    /// Asked before each repeated seal whether it waits
+    /// ([`Self::with_reseal_wait`]).
+    reseal_wait: Option<ResealWait>,
     /// Votes waiting for the GLOBAL state sync the probe names
     /// ([`Self::with_behind_probe`]).
     sync_waits: std::sync::Mutex<SyncWaits>,
@@ -165,6 +171,10 @@ fn vote_waits(reason: &str) -> bool {
     matches!(reason, PARENT_BUSY | EXECUTION_STOPPED | PARENT_EXECUTING)
 }
 
+/// Why a turn or vote waits before a seal is repeated
+/// ([`HandoffProposer::with_reseal_wait`]).
+pub const FRAMES_NOT_CARRIED: &str = "repeated seal waits for frames GLOBAL has not executed";
+
 /// Why a private execution that failed with `error` is to be waited for;
 /// `None`: the failure is about the parent.
 pub fn execution_wait(error: &QuilError) -> Option<&'static str> {
@@ -226,6 +236,7 @@ impl HandoffProposer {
             checkpoint_votes: None,
             closing_probe: None,
             behind: None,
+            reseal_wait: None,
             sync_waits: Default::default(),
         })
     }
@@ -355,6 +366,38 @@ impl HandoffProposer {
     pub fn with_private_checkpoint_reader(mut self, reader: Option<CheckpointReader>) -> Self {
         self.read_private_checkpoint = reader;
         self
+    }
+
+    /// Keep a repeated seal back, as leader and as voter, while `wait` names a
+    /// frame with requests above GLOBAL's executed tip. A first seal never
+    /// waits. Each turn and vote waits within the adapter's patience, so the
+    /// views go on: a member whose patience ran out nullifies the view, as for
+    /// any proposal it could not check.
+    pub fn with_reseal_wait(mut self, wait: Option<ResealWait>) -> Self {
+        self.reseal_wait = wait;
+        self
+    }
+
+    /// The deferral of `step` while the repeated `seal` waits.
+    fn reseal_deferred(
+        &self,
+        step: Step,
+        context: ProposalContext,
+        seal: &Seal,
+    ) -> Option<Deferral> {
+        let wait = self.reseal_wait.as_ref()?;
+        let left = wait.pending(self.session_id, context, &seal.checkpoint)?;
+        self.note(
+            step,
+            context,
+            FRAMES_NOT_CARRIED,
+            format!(
+                "frame {} with requests, GLOBAL executed through {}, checkpoint frame {}, GLOBAL \
+                 frame {} of {}",
+                left.requested, left.executed, seal.checkpoint.frame, left.global, left.expires,
+            ),
+        );
+        Some(RESEAL_WAIT_POLL.into())
     }
 
     /// Note in `liveness` why this member declines a turn or refuses a vote.
@@ -498,6 +541,9 @@ impl HandoffProposer {
     ) -> std::result::Result<Option<(Digest, Vec<u8>)>, Deferral> {
         match self.reseal(context, parent, false) {
             Ok(seal) => {
+                if let Some(deferral) = self.reseal_deferred(Step::Propose, context, &seal) {
+                    return Err(deferral);
+                }
                 *self.parent_waits.lock().unwrap() = (context.view, 0);
                 Ok(Some((digest_from_identity(seal.digest()), seal.encode())))
             }
@@ -539,13 +585,19 @@ impl HandoffProposer {
             return Checked::Known(false);
         }
         let decoded = Seal::decode(bytes).ok();
+        let valid = decoded.as_ref() == Some(&expected) && expected.digest() == digest.0;
+        // Only a seal this member would accept is worth a wait.
+        if valid {
+            if let Some(deferral) = self.reseal_deferred(Step::Verify, context, &expected) {
+                return Checked::Deferred(deferral);
+            }
+        }
         if let Some(seal) = decoded
             .as_ref()
             .filter(|seal| seal.request == expected.request && seal.session == expected.session)
         {
             self.vote_roots(&seal.checkpoint, &expected.checkpoint);
         }
-        let valid = decoded.is_some_and(|seal| seal == expected) && expected.digest() == digest.0;
         if !valid {
             self.note(
                 Step::Verify,

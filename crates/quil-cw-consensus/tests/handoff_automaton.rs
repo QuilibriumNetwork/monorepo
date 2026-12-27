@@ -34,6 +34,7 @@ use quil_cw_consensus::{
             AuthorizedParent, BehindProbe, ClosingAbsence, ClosingProbe, HandoffProposer,
             ParentReader, CLOSING_REQUEST_WAIT,
         },
+        reseal_wait::{ResealWait, Uncarried, RESEAL_WAIT_POLL},
         verify_seal, Checkpoint, Seal, Session,
     },
 };
@@ -498,6 +499,87 @@ fn closing_keeps_inflight_data_valid_but_read_failure_and_seal_descendants_absta
     assert!(proposer.propose_with_context(ctx).is_none());
     assert!(!proposer.verify_with_context(ctx, data_digest, Some(data_bytes)));
     assert!(!proposer.verify_with_context(ctx, seal_digest, Some(seal_bytes)));
+}
+
+/// A repeated seal waits, as proposal and as vote, while frames with requests
+/// are above GLOBAL's executed tip; the first seal does not, and a seal this
+/// member would refuse anyway is refused at once.
+#[test]
+fn only_a_valid_repeated_seal_waits() {
+    let (session, _) = session();
+    let mut tip = genesis(&session);
+    tip.checkpoint.frame += 3;
+    tip.checkpoint.view = 11;
+    tip.checkpoint.digest = [9; 32];
+    tip.closing_request = Some([8; 32]);
+    let state = Arc::new(Mutex::new(Some(tip.clone())));
+    let store = BlockStore::new();
+    let left = Arc::new(AtomicBool::new(true));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (still, checkpoints) = (left.clone(), asked.clone());
+    let proposer = HandoffProposer::new(
+        Arc::new(DataProposer),
+        session.clone(),
+        reader(state.clone()),
+    )
+    .unwrap()
+    .with_seal_parents(store.clone(), reader(state))
+    .with_reseal_wait(Some(ResealWait {
+        uncarried: Arc::new(move |_, checkpoint: &Checkpoint| {
+            checkpoints.lock().unwrap().push(checkpoint.frame);
+            still.load(Ordering::Relaxed).then_some(Uncarried {
+                requested: 21,
+                executed: 20,
+                global: 5,
+                expires: 6,
+            })
+        }),
+        waits: Arc::default(),
+        report: Arc::new(|ended| panic!("no wait ended: {ended:?}")),
+    }));
+    let first = context(&session, &tip, 13);
+    let (digest, bytes) = proposer.propose_or_defer(first).unwrap().unwrap();
+    assert_eq!(
+        proposer.verify_or_defer(first, digest, Some(bytes.clone())),
+        Ok(true)
+    );
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "a first seal asks nothing"
+    );
+    store.seal(digest, bytes);
+    let above = ProposalContext {
+        view: 20,
+        parent_view: 13,
+        parent: digest,
+        ..first
+    };
+    let waits = Err(Deferral::from(RESEAL_WAIT_POLL));
+    assert_eq!(proposer.propose_or_defer(above), waits, "the leader waits");
+    left.store(false, Ordering::Relaxed);
+    let (digest, bytes) = proposer.propose_or_defer(above).unwrap().unwrap();
+    left.store(true, Ordering::Relaxed);
+    assert_eq!(
+        proposer.verify_or_defer(above, digest, Some(bytes.clone())),
+        Err(Deferral::from(RESEAL_WAIT_POLL)),
+        "the voter waits"
+    );
+    let mut other = Seal::decode(&bytes).unwrap();
+    other.checkpoint.state_roots[1][0] ^= 1;
+    let before = asked.lock().unwrap().len();
+    assert_eq!(
+        proposer.verify_or_defer(above, Digest(other.digest()), Some(other.encode())),
+        Ok(false),
+        "another seal is refused without a wait"
+    );
+    assert_eq!(asked.lock().unwrap().len(), before);
+    left.store(false, Ordering::Relaxed);
+    assert_eq!(
+        proposer.verify_or_defer(above, digest, Some(bytes)),
+        Ok(true)
+    );
+    let base = session.base_frame;
+    assert!(asked.lock().unwrap().iter().all(|frame| *frame == base + 3));
 }
 
 /// A seal notarized without a finalization stays the parent of every later

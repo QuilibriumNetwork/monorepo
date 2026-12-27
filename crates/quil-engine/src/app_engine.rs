@@ -13759,6 +13759,14 @@ impl AppConsensusEngine {
                 Some(crate::cw_app_seams::SessionHost {
                     session: session.clone(),
                     behind: Some(source.behind_probe()),
+                    reseal_wait: Some(source.reseal_wait(
+                        self.global_anchor_store.clone(),
+                        self.private_parents.clone().map(|parents| {
+                            Arc::new(move |checkpoint: &quil_cw_consensus::handoff::Checkpoint| {
+                                parents.prepare_checkpoint(checkpoint)
+                            }) as crate::app_handoff::CheckpointExecutor
+                        }),
+                    )),
                     closing_probe: Some(source.closing_probe(
                         self.global_anchor_store.clone(),
                         crate::global_view_refresh::shared(),

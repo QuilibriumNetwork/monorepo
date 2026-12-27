@@ -1885,6 +1885,92 @@ fn seal_checkpoint_executes_its_data_view_privately_and_keeps_canonical_state() 
     assert!(executor.prepare_checkpoint(&absent).is_err());
 }
 
+/// A repeated seal waits for a checkpoint this member has not materialized
+/// too: its frames and their anchor come from the private execution.
+#[test]
+fn a_repeated_seal_waits_for_a_privately_executed_checkpoint() {
+    use crate::app_handoff::successor_tests::{commit, global_state};
+    use quil_cw_consensus::handoff::{reseal_wait::Uncarried, Checkpoint, Session};
+    use quil_execution::global_intrinsic::handoff::{self, DesiredCommittee};
+    use quil_types::crypto::Signer as _;
+    let rig = rig();
+    let (global, state) = global_state();
+    let mut members: Vec<Vec<u8>> = (0..3)
+        .map(|_| quil_crypto::FalconSigner::generate().public_key().to_vec())
+        .collect();
+    members.sort();
+    let session = Session {
+        chain_id: [7; 32],
+        filter: rig.filter.clone(),
+        generation: 1,
+        genesis: genesis(),
+        base_frame: 0,
+        authorization: [0; 32],
+        members: members.clone(),
+    };
+    commit(&global, &state, 1);
+    handoff::initialize(&state, 2, &session).unwrap();
+    commit(&global, &state, 2);
+    let halves = [false, true].map(|bit| DesiredCommittee {
+        filter: quil_forest::encode_shard_bit_path(&quil_execution::domains::QUIL_TOKEN, &[bit]),
+        members: members.clone(),
+    });
+    handoff::schedule(&state, 3, vec![rig.filter.clone()], halves.to_vec()).unwrap();
+    commit(&global, &state, 3);
+    let source = crate::app_handoff::ParentSource::new(
+        session,
+        global,
+        rig.manager.crdt(),
+        rig.clock.clone(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .unwrap();
+    hold_global_frames(&rig, 4);
+    let executor = Arc::new(executor(
+        &rig,
+        rig.clock.clone(),
+        true,
+        Arc::new(|_: &AppShardFrame| Ok(())),
+    ));
+    let (mut frame, _) = parent(&rig, 3);
+    frame.requests = vec![Default::default()];
+    let digest = offer(&rig, &frame);
+    let checkpoint = Checkpoint {
+        frame: 1,
+        view: RANK + 20,
+        digest: digest.0,
+        state_roots: [[0; 32]; 4],
+        history_root: [0; 32],
+    };
+    let context = quil_cw_consensus::adapters::ProposalContext {
+        epoch: 1,
+        view: RANK + 21,
+        parent_view: RANK + 20,
+        parent: digest,
+        leader: None,
+    };
+    let unread = source.reseal_wait(rig.clock.clone(), None);
+    assert_eq!((unread.uncarried)(context, &checkpoint), None);
+    let prepared = executor.clone();
+    let wait = source.reseal_wait(
+        rig.clock.clone(),
+        Some(Arc::new(move |checkpoint: &Checkpoint| {
+            prepared.prepare_checkpoint(checkpoint)
+        })),
+    );
+    assert_eq!(
+        (wait.uncarried)(context, &checkpoint),
+        Some(Uncarried {
+            requested: 1,
+            executed: 0,
+            global: 4,
+            expires: 3 + 14,
+        }),
+        "a privately executed checkpoint is waited for"
+    );
+}
+
 #[test]
 fn seal_checkpoint_rejects_terminal_and_malformed_bodies_without_execution() {
     use quil_cw_consensus::handoff::{Checkpoint, Seal};

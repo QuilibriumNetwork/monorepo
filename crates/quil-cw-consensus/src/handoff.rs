@@ -25,6 +25,7 @@ use crate::falcon_base::{FalconPublicKey, FalconSignature};
 use crate::falcon_simplex::SimplexFalconScheme;
 
 pub mod automaton;
+pub mod reseal_wait;
 
 pub const MAX_MEMBERS: usize = 4096;
 pub const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
