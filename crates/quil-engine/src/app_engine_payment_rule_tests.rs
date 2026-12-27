@@ -94,6 +94,8 @@ impl Voter {
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
         )
         .with_liveness(Some(liveness.clone()));
+        // The parent [`Voter::verdict`] names, one below its frame.
+        proposer.note_frame(digest_from_identity([7; 32]), 6);
         Self {
             clock,
             proposer,

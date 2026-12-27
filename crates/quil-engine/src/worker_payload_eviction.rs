@@ -560,7 +560,7 @@ pub(crate) fn evict(
 /// Every shard lineage this store keeps: each filter with a materialized
 /// cursor above zero, and that cursor. A worker keeps the frames and cursor
 /// of every shard it served.
-pub(crate) fn lineages(db: &CoordinatedDb) -> Result<Vec<(Vec<u8>, u64)>> {
+pub fn lineages(db: &CoordinatedDb) -> Result<Vec<(Vec<u8>, u64)>> {
     let prefix = [
         quil_store::encoding::CONSENSUS,
         quil_store::encoding::CONSENSUS_MATERIALIZED_CURSOR,

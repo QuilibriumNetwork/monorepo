@@ -87,6 +87,7 @@ fn cause(reason: &str) -> Cause {
         | "anchored GLOBAL frame missing"
         | "anchored GLOBAL frame not here yet" => Cause::GlobalView,
         "not at the parent frame"
+        | quil_cw_consensus::handoff::automaton::PARENT_EXECUTING
         | "covered shard data not staged"
         | "no state to check proposals against" => Cause::Apply,
         _ => Cause::Other,

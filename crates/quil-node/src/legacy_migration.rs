@@ -31,6 +31,7 @@ pub fn run_migrate_legacy(target: &Path, config: &quil_config::Config) -> anyhow
         anyhow::bail!("no database path given and config.db.path is empty");
     }
 
+    crate::forest_migration::ensure_store_exists(Path::new(&path))?;
     println!("=== Migrating legacy verenc coins → transparent entries (in place) ===");
     println!("database (rocksdb): {path}");
 
@@ -63,8 +64,7 @@ pub fn run_migrate_legacy(target: &Path, config: &quil_config::Config) -> anyhow
 pub fn convert_legacy_coins_in_place(
     db: &quil_store::RocksDb,
 ) -> anyhow::Result<Option<LegacyMigrationSummary>> {
-    let inner = db.inner();
-    let store = quil_store::RocksHypergraphStore::new(inner.clone());
+    let store = quil_store::RocksHypergraphStore::new(db.inner());
     let domain = &quil_execution::domains::QUIL_TOKEN[..];
     // The receipt is written only after conversion and a full transparent-set
     // tally. A historical shadow root alone is not a completion marker.
@@ -72,6 +72,51 @@ pub fn convert_legacy_coins_in_place(
         return Ok(None);
     }
 
+    let summary = migrate_coins(&store)?;
+
+    // Include coins converted by an earlier interrupted invocation. Its
+    // originals have already been deleted, so this invocation's counters alone
+    // cannot establish conservation. This is an offline, exclusive-DB pass.
+    let (count, total) = legacy_migration::sum_transparent_coins(&store, domain)?;
+    legacy_migration::write_migration_receipt_raw(&store, domain, count, total)?;
+
+    println!(
+        "coin migration invocation: {} coins, Σ = {}; complete-set receipt: {} coins, Σ = {}",
+        summary.migrated, summary.total_amount, count, total
+    );
+    Ok(Some(summary))
+}
+
+/// Remove the receipt an earlier build's `--migrate-db` wrote into a worker's
+/// store. Only a migration writes the vertex as an unversioned row, so a
+/// versioned one, which the network's own state would hold, stays.
+pub(crate) fn remove_worker_receipt(db: &quil_store::RocksDb) -> anyhow::Result<()> {
+    let domain = &quil_execution::domains::QUIL_TOKEN[..];
+    let key = quil_store::encoding::hypergraph_vertex_data_key(
+        "vertex",
+        "adds",
+        &legacy_migration::coin_domain_shard(domain),
+        &[domain, &legacy_migration::MIGRATION_RECEIPT_ADDRESS].concat(),
+    );
+    db.inner()
+        .delete(key)
+        .map_err(|e| anyhow::anyhow!("remove the worker store's coin receipt: {e}"))
+}
+
+/// [`convert_legacy_coins_in_place`] for a worker's store, without its
+/// receipt. The receipt is a vertex of the QUIL application: in a store that
+/// holds only a worker's shards it would tally a partial set, and give the
+/// worker a QUIL root no other member of its committee has.
+pub(crate) fn convert_worker_legacy_coins_in_place(
+    db: &quil_store::RocksDb,
+) -> anyhow::Result<LegacyMigrationSummary> {
+    migrate_coins(&quil_store::RocksHypergraphStore::new(db.inner()))
+}
+
+fn migrate_coins(
+    store: &quil_store::RocksHypergraphStore,
+) -> anyhow::Result<LegacyMigrationSummary> {
+    let domain = &quil_execution::domains::QUIL_TOKEN[..];
     // STREAMING verenc→transparent conversion: writes go straight to the KV
     // keyspace (no HypergraphState changeset, no per-coin KZG) so peak memory is
     // O(chunk) even at 100+ GB coin sets. The forest is rebuilt afterward. A
@@ -93,20 +138,8 @@ pub fn convert_legacy_coins_in_place(
             );
         }
     };
-    let summary = legacy_migration::migrate_all_legacy_coins(&store, domain, 4096, &mut progress)
-        .map_err(|e| anyhow::anyhow!("legacy coin migration failed: {e}"))?;
-
-    // Include coins converted by an earlier interrupted invocation. Its
-    // originals have already been deleted, so this invocation's counters alone
-    // cannot establish conservation. This is an offline, exclusive-DB pass.
-    let (count, total) = legacy_migration::sum_transparent_coins(&store, domain)?;
-    legacy_migration::write_migration_receipt_raw(&store, domain, count, total)?;
-
-    println!(
-        "coin migration invocation: {} coins, Σ = {}; complete-set receipt: {} coins, Σ = {}",
-        summary.migrated, summary.total_amount, count, total
-    );
-    Ok(Some(summary))
+    legacy_migration::migrate_all_legacy_coins(store, domain, 4096, &mut progress)
+        .map_err(|e| anyhow::anyhow!("legacy coin migration failed: {e}"))
 }
 
 #[cfg(test)]

@@ -1494,8 +1494,8 @@ const PROPOSE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20)
 /// Longest a voter keeps asking to check a proposal it could not check yet.
 pub const VERIFY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// How often a turn or vote waiting for another private execution asks
-/// whether that execution still runs ([`GlobalProposer::still_deferred`]).
+/// How often a turn or vote waiting for an execution on this node asks
+/// whether it would only wait again ([`GlobalProposer::still_deferred`]).
 pub const BUSY_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Proposer calls (builds and checks) one host runs at once, each on a thread
@@ -1519,15 +1519,15 @@ pub struct Deferral {
     /// How long until asking again can succeed.
     pub delay: std::time::Duration,
     /// Wait as long as the view lasts: the wait does not count toward the
-    /// turn's or the vote's patience. Set while another private execution
-    /// runs, which ends by itself and says nothing about the proposal.
+    /// turn's or the vote's patience. Set while this node executes, which
+    /// ends by itself and says nothing about the proposal.
     pub until_view_end: bool,
     /// What the wait is for, for the log line of a view's first such wait.
     pub why: Option<String>,
 }
 
 impl Deferral {
-    /// Wait, as long as the view lasts, for another private execution to end.
+    /// Wait, as long as the view lasts, for an execution on this node to end.
     pub fn busy(why: impl Into<String>) -> Self {
         Self {
             delay: BUSY_POLL,
@@ -1801,7 +1801,7 @@ async fn on_own_thread<E: Spawner, T: Send + 'static, V>(
     }
 }
 
-/// A turn's or vote's wait, in one view, for another private execution: one
+/// A turn's or vote's wait, in one view, for an execution on this node: one
 /// log line when it starts and one when it ends.
 struct BusyWait {
     step: &'static str,
@@ -1836,7 +1836,7 @@ impl BusyWait {
             cause = deferral.why.as_deref().unwrap_or("unrecorded"),
             scope = "local",
             action = "wait",
-            "consensus step waits for a private execution of another parent to end"
+            "consensus step waits for an execution on this node to end"
         );
     }
 
@@ -1851,7 +1851,7 @@ impl BusyWait {
             step = self.step,
             waited_ms = now.duration_since(since).unwrap_or_default().as_millis() as u64,
             view_ended,
-            "consensus step stopped waiting for a private execution of another parent"
+            "consensus step stopped waiting for an execution on this node"
         );
     }
 }

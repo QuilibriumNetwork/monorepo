@@ -8,6 +8,20 @@ use quil_keys::KeyManager as _;
 
 use quil_lifecycle::{ShutdownReason, Supervisor};
 
+/// This worker process's hypergraph over its own store. A process whose
+/// application sizes do not load does not start.
+fn open_hypergraph(
+    db: &Arc<quil_store::RocksDb>,
+    inclusion_prover: Arc<dyn quil_types::crypto::InclusionProver>,
+    mainnet_quil_grid: bool,
+) -> quil_types::error::Result<Arc<quil_hypergraph::HypergraphCrdt>> {
+    use crate::master_node::worker_manager;
+    let crdt = worker_manager::open_worker_hypergraph(db, inclusion_prover, mainnet_quil_grid);
+    worker_manager::initialize_worker_size_accounting(&crdt, "worker")?;
+    worker_manager::start_worker_store_upkeep(&crdt, db);
+    Ok(crdt)
+}
+
 pub(crate) async fn start(
     mut sup: Supervisor<anyhow::Error>,
     config: &quil_config::Config,
@@ -66,42 +80,7 @@ pub(crate) async fn start(
         Arc::new(quil_tries::ShaInclusionProver);
     let key_manager: Arc<dyn quil_types::crypto::KeyManager> =
         Arc::new(quil_crypto::DefaultKeyManager::new());
-    let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
-        hg_store.clone() as Arc<dyn quil_types::store::HypergraphStore>,
-        inclusion_prover.clone(),
-    ));
-    // Commit state into the JMT forest. Install the persistent forest on
-    // a migrated OR brand-new/fresh worker store (a fresh worker builds on the
-    // persistent forest from the start rather than the ephemeral in-memory
-    // default). A store with un-migrated legacy state is skipped (must
-    // `--migrate-db`).
-    let store_is_fresh = clock_store
-        .get_latest_global_clock_frame()
-        .ok()
-        .and_then(|f| f.header.map(|h| h.frame_number))
-        .map(|n| n == 0)
-        .unwrap_or(true);
-    if quil_forest_migrate::install_forest_boot(
-        crdt.as_ref(),
-        hg_store.as_ref(),
-        store_is_fresh,
-        config.p2p.network == 0,
-    ) {
-        tracing::info!("Phase-3 JMT forest installed — committing state to the forest");
-    }
-    crate::master_node::worker_manager::initialize_worker_size_accounting(&crdt, "worker")?;
-    if let (true, Some(policy)) = (
-        crdt.forest_is_persistent(),
-        quil_hypergraph::RetentionPolicy::from_env(false),
-    ) {
-        tracing::info!(
-            ?policy,
-            "retained-version pruning enabled on the worker CRDT"
-        );
-        quil_hypergraph::spawn_retention_pruner(&crdt, policy, "worker".into());
-    }
-    crate::clock_retention::apply_snapshot_pin_limit(&crdt, "worker");
-    crate::clock_retention::spawn_staged_cleanup(&db_arc.inner(), "worker".into());
+    let crdt = open_hypergraph(&db_arc, inclusion_prover.clone(), config.p2p.network == 0)?;
     // Before any thread writes to the store.
     mark_worker_store(&rocks_clock, core_id);
     // Its own shard chain: only frames its engine can no longer read go.
@@ -811,6 +790,7 @@ mod tests {
     use super::{mark_worker_store, worker_tree_syncer};
     use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader, MessageBundle};
     use quil_types::store::ClockStore;
+    use std::sync::Arc;
 
     /// GLOBAL frame `number`'s header, committing to requests.
     fn global_header(number: u64) -> GlobalFrameHeader {
@@ -867,6 +847,90 @@ mod tests {
         }
         let (_db, clock) = open();
         assert_eq!(clock.get_latest_frame_number(), Some(7));
+    }
+
+    const SHARD: [u8; 32] = [0x21; 32];
+
+    /// The hypergraph a worker process opens over `db` when it starts.
+    fn start(db: &Arc<quil_store::RocksDb>) -> Arc<quil_hypergraph::HypergraphCrdt> {
+        super::open_hypergraph(db, Arc::new(quil_tries::ShaInclusionProver), false).unwrap()
+    }
+
+    /// A worker process keeps GLOBAL frames from its first minute, before its
+    /// shard has any state. Restarted then, it must still read its tip: a
+    /// shard voter votes for no frame without it.
+    #[test]
+    fn a_worker_process_restarted_before_its_first_state_reads_its_tip() {
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        start(&db)
+            .capture_committed_shard(&SHARD)
+            .expect("a new worker process reads its tip");
+        let clock = quil_store::RocksClockStore::new(db.inner());
+        let txn = clock.new_transaction(false).unwrap();
+        let frame = quil_types::proto::global::GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number: 5,
+                output: vec![5; 516],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        clock.put_global_clock_frame(&frame, txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+        if let Err(error) = start(&db).capture_committed_shard(&SHARD) {
+            panic!("a restarted worker process cannot read its tip: {error}");
+        }
+    }
+
+    /// State committed without the persistent forest needs `--migrate-db`,
+    /// whether or not the store has a GLOBAL frame: over an empty forest the
+    /// worker would compute roots no other member has.
+    #[test]
+    fn a_worker_process_gets_no_forest_over_legacy_state() {
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let legacy = quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+            Arc::new(quil_tries::ShaInclusionProver),
+        );
+        let vertex = quil_hypergraph::Location {
+            app_address: SHARD,
+            data_address: [1; 32],
+        };
+        legacy.add_vertex(&vertex, &[7; 64]).unwrap();
+        legacy.commit(1).unwrap();
+        assert!(
+            !start(&db).forest_is_persistent(),
+            "an empty forest was installed over legacy state"
+        );
+    }
+
+    /// A worker process that cannot read its stored application sizes stops
+    /// its start: it could execute no selected parent.
+    #[test]
+    fn a_worker_process_without_its_sizes_does_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(quil_store::RocksDb::open(dir.path()).unwrap());
+        let record = quil_crypto::poseidon::hash_bytes_to_32(&[2; 40]).unwrap();
+        db.inner().put(b"hgsz:buckets", record).unwrap();
+        db.inner().flush().unwrap();
+        let mut damaged = 0;
+        for entry in std::fs::read_dir(db.inner().path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "sst") {
+                continue;
+            }
+            let mut bytes = std::fs::read(&path).unwrap();
+            if let Some(at) = bytes.windows(32).position(|window| window == record) {
+                bytes[at] ^= 0xff;
+                std::fs::write(&path, &bytes).unwrap();
+                damaged += 1;
+            }
+        }
+        assert_eq!(damaged, 1, "premise: the record is in one table file");
+        assert!(
+            super::open_hypergraph(&db, Arc::new(quil_tries::ShaInclusionProver), false).is_err(),
+            "a worker process started without its application sizes"
+        );
     }
 
     /// R112-D-2: a cluster worker process dials archives with its own pin

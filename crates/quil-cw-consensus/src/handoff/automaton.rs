@@ -154,6 +154,17 @@ pub const PARENT_BUSY: &str = "private execution of another parent running";
 /// nothing about the parent. Waits as on [`PARENT_BUSY`].
 pub const EXECUTION_STOPPED: &str = "private execution of the parent stopped";
 
+/// Why a vote waits while this member still executes the parent, or a frame
+/// below it, canonically: once that ends the parent is readable. Waits as on
+/// [`PARENT_BUSY`]; a leader's turn keeps its counted wait.
+pub const PARENT_EXECUTING: &str = "parent executing here";
+
+/// Whether a vote whose parent read failed for `reason` waits as long as the
+/// view: the failure says nothing about the parent.
+fn vote_waits(reason: &str) -> bool {
+    matches!(reason, PARENT_BUSY | EXECUTION_STOPPED | PARENT_EXECUTING)
+}
+
 /// Why a private execution that failed with `error` is to be waited for;
 /// `None`: the failure is about the parent.
 pub fn execution_wait(error: &QuilError) -> Option<&'static str> {
@@ -164,9 +175,12 @@ pub fn execution_wait(error: &QuilError) -> Option<&'static str> {
     }
 }
 
-/// The reason a read failed with `error`: an [`execution_wait`], or
-/// `otherwise`.
+/// The reason a read failed with `error`: an [`execution_wait`],
+/// [`PARENT_EXECUTING`], or `otherwise`.
 fn unread(error: &QuilError, otherwise: &'static str) -> &'static str {
+    if error.is_parent_executing() {
+        return PARENT_EXECUTING;
+    }
     execution_wait(error).unwrap_or(otherwise)
 }
 
@@ -507,7 +521,7 @@ impl HandoffProposer {
     ) -> Checked {
         let expected = match self.reseal(context, parent, true) {
             Ok(seal) => seal,
-            Err((reason @ (PARENT_BUSY | EXECUTION_STOPPED), detail)) => {
+            Err((reason, detail)) if vote_waits(reason) => {
                 return Checked::Deferred(self.wait_busy(Step::Verify, context, reason, detail));
             }
             Err((reason, detail)) => {
@@ -922,7 +936,8 @@ impl GlobalProposer for HandoffProposer {
     }
 
     /// [`Self::verify_with_context`], waiting while a GLOBAL state sync
-    /// withholds the parent read ([`Self::with_behind_probe`]).
+    /// withholds the parent read ([`Self::with_behind_probe`]), while this
+    /// member executes, and while the data proposer asks to.
     fn verify_or_defer(
         &self,
         context: ProposalContext,
@@ -976,7 +991,7 @@ impl HandoffProposer {
                 if let Some(sealed) = self.recognised_seal(context) {
                     return self.verify_reseal(context, &sealed, digest, &bytes);
                 }
-                if matches!(reason, PARENT_BUSY | EXECUTION_STOPPED) {
+                if vote_waits(reason) {
                     return Checked::Deferred(self.wait_busy(
                         Step::Verify,
                         context,

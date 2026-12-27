@@ -257,6 +257,11 @@ impl OverlayHypergraphStore {
 /// (which commits to it) must use this exact prefix.
 pub const FOREST_NAMESPACE: &[u8] = &[crate::encoding::FOREST_PREFIX];
 
+/// Present from before the first forest row a `--migrate-db` run writes until
+/// that run is complete: with it, the forest in the store is a part of one.
+const FOREST_CONVERSION: &[u8] = b"quil/local/forest-conversion/v1";
+const _: () = assert!(FOREST_CONVERSION[0] == crate::encoding::NAMED_RECORD);
+
 /// Reverse of `encoding::set_type_byte` — recover the set-type string a
 /// versioned key encodes (0 ⇒ "vertex", 1 ⇒ "hyperedge"). `None` for an
 /// unknown byte, so the pruner skips malformed keys rather than mis-classifying.
@@ -385,12 +390,38 @@ impl RocksHypergraphStore {
 
     // (helper `prefix_range_upper_bound` is a free function below the impl)
 
+    /// Record that a conversion is about to write this store's forest.
+    pub fn begin_forest_conversion(&self) -> Result<()> {
+        self.db
+            .put(FOREST_CONVERSION, b"1")
+            .map_err(|e| QuilError::Store(e.to_string()))
+    }
+
+    /// Record that the conversion is complete, or that its forest is gone.
+    pub fn finish_forest_conversion(&self) -> Result<()> {
+        self.db
+            .delete(FOREST_CONVERSION)
+            .map_err(|e| QuilError::Store(e.to_string()))
+    }
+
+    /// Whether a conversion of this store was stopped before it was complete.
+    pub fn forest_conversion_unfinished(&self) -> Result<bool> {
+        self.db
+            .get(FOREST_CONVERSION)
+            .map(|mark| mark.is_some())
+            .map_err(|e| QuilError::Store(e.to_string()))
+    }
+
     /// Whether this DB already contains JMT forest data (any key under
     /// [`FOREST_NAMESPACE`]). The runtime uses this to gate the forest
     /// commitment path: only a migrated DB — one the `--migrate-db` converter
     /// has populated — reads `true`, so non-migrated nodes keep the KZG path
-    /// and never silently switch to empty forest roots.
+    /// and never silently switch to empty forest roots. A forest whose
+    /// conversion did not finish, or may not have, does not count.
     pub fn has_forest_data(&self) -> bool {
+        if self.forest_conversion_unfinished().unwrap_or(true) {
+            return false;
+        }
         let mut it = self.db.raw_iterator();
         it.seek(FOREST_NAMESPACE);
         it.valid()
@@ -398,6 +429,44 @@ impl RocksHypergraphStore {
                 .key()
                 .map(|k| k.starts_with(FOREST_NAMESPACE))
                 .unwrap_or(false)
+    }
+
+    /// Every shard this store holds a vertex blob or a legacy tree blob of, in
+    /// any phase, in key order. One seek per shard and phase, whatever the
+    /// shard's size. A row that cannot be read is an error, never a shorter
+    /// list.
+    pub fn state_shard_keys(&self) -> Result<Vec<ShardKey>> {
+        // `[tag][set][phase][l1(3)][l2(32)]`, common to the three keyspaces.
+        const SHARD_END: usize = 3 + 3 + 32;
+        let mut found = std::collections::BTreeSet::new();
+        for tag in [
+            crate::encoding::HG_TREE_BLOB_PREFIX,
+            crate::encoding::HG_VERTEX_DATA_PREFIX,
+            crate::encoding::HG_VERTEX_DATA_V2,
+        ] {
+            let mut options = sweep_read_options();
+            options.set_iterate_upper_bound([tag + 1]);
+            let mut rows = self.db.raw_iterator_opt(options);
+            rows.seek([tag]);
+            while let Some(key) = rows.key() {
+                let Some(shard) = key.get(..SHARD_END).map(<[u8]>::to_vec) else {
+                    rows.next();
+                    continue;
+                };
+                let l1: [u8; 3] = shard[3..6].try_into().unwrap();
+                let l2: [u8; 32] = shard[6..].try_into().unwrap();
+                found.insert((l1, l2));
+                let Some(next) = prefix_successor(&shard) else {
+                    break;
+                };
+                rows.seek(next);
+            }
+            rows.status().map_err(|e| QuilError::Store(e.to_string()))?;
+        }
+        Ok(found
+            .into_iter()
+            .map(|(l1, l2)| ShardKey { l1, l2 })
+            .collect())
     }
 
     /// Delete the entire JMT forest (every key under [`FOREST_NAMESPACE`]) so it
@@ -750,6 +819,146 @@ impl RocksHypergraphStore {
             }
         }
         Ok(max)
+    }
+
+    /// Every versioned row of one `(set, phase, shard)`:
+    /// `callback(vertex_key, version, blob)`. Rows of one vertex need not be
+    /// adjacent.
+    pub fn for_each_vertex_v2_row<F>(
+        &self,
+        set_type: &str,
+        phase_type: &str,
+        shard_key: &ShardKey,
+        mut callback: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], u64, &[u8]),
+    {
+        let prefix = crate::encoding::hypergraph_vertex_data_v2_shard_prefix(
+            set_type, phase_type, shard_key,
+        );
+        for entry in self.db.iterator(rocksdb::IteratorMode::From(
+            &prefix,
+            rocksdb::Direction::Forward,
+        )) {
+            let (key, blob) = entry.map_err(|e| QuilError::Store(e.to_string()))?;
+            let Some(row) = key.strip_prefix(&prefix[..]) else {
+                break;
+            };
+            if let Some((vertex, version)) = row.split_last_chunk::<8>() {
+                callback(vertex, u64::from_be_bytes(*version), &blob);
+            }
+        }
+        Ok(())
+    }
+
+    /// The `(frame, version, root)` of each root indexed for the tree of one
+    /// `(set, phase, shard_id)`, oldest frame first. A root the tree returned
+    /// to is there once, as last committed.
+    pub fn root_history(
+        &self,
+        set_type: &str,
+        phase_type: &str,
+        shard_id: &[u8],
+    ) -> Result<Vec<(u64, u64, [u8; 32])>> {
+        let prefix =
+            crate::encoding::hypergraph_root_version_key(set_type, phase_type, shard_id, &[]);
+        let mut history = Vec::new();
+        for entry in self.db.iterator(rocksdb::IteratorMode::From(
+            &prefix,
+            rocksdb::Direction::Forward,
+        )) {
+            let (key, value) = entry.map_err(|e| QuilError::Store(e.to_string()))?;
+            let Some(root) = key.strip_prefix(&prefix[..]) else {
+                break;
+            };
+            // A longer key is of a tree whose id starts with this one's.
+            let (Ok(root), Some((version, frame))) =
+                (<[u8; 32]>::try_from(root), value.split_first_chunk::<8>())
+            else {
+                continue;
+            };
+            let frame = <[u8; 8]>::try_from(frame)
+                .map_err(|_| QuilError::Store("malformed root index row".into()))?;
+            history.push((
+                u64::from_be_bytes(frame),
+                u64::from_be_bytes(*version),
+                root,
+            ));
+        }
+        history.sort_unstable();
+        Ok(history)
+    }
+
+    /// The cursor of the one shard of `app` this store ever served. `None` if
+    /// it served several, or if it cannot tell: each application frame a
+    /// worker commits writes its shard's cursor, which stays when the worker
+    /// leaves the shard, but the flag day that discards the application frames
+    /// discards every cursor and keeps the state.
+    ///
+    /// Two writers leave a root without a cursor: a seed from the GLOBAL state,
+    /// and the process workers of builds before 5f5467598, whose second shard
+    /// is not seen here.
+    pub fn sole_shard_cursor(&self, app: &[u8; 32]) -> Result<Option<u64>> {
+        let discarded = self
+            .db
+            .get(crate::encoding::app_history_discarded_key())
+            .map_err(|e| QuilError::Store(e.to_string()))?;
+        if discarded.is_some() {
+            return Ok(None);
+        }
+        // Every filter of a shard starts with its application's address.
+        let prefix = crate::encoding::consensus_materialized_cursor_key(app);
+        let mut sole = None;
+        for entry in self.db.iterator(rocksdb::IteratorMode::From(
+            &prefix,
+            rocksdb::Direction::Forward,
+        )) {
+            let (key, value) = entry.map_err(|e| QuilError::Store(e.to_string()))?;
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            let Ok(cursor) = <[u8; 8]>::try_from(&value[..]) else {
+                return Ok(None);
+            };
+            if sole.replace(u64::from_be_bytes(cursor)).is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(sole)
+    }
+
+    /// Delete every row of application state, its forest and its indexes, and
+    /// write `records`, at once. Frames, cursors and votes stay.
+    pub fn discard_application_state(&self, records: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        use crate::encoding as keys;
+        let mut batch = rocksdb::WriteBatch::default();
+        for tag in [
+            keys::HYPERGRAPH_SHARD,
+            keys::HG_TREE_BLOB_PREFIX,
+            keys::HG_VERTEX_DATA_PREFIX,
+            keys::HG_VERTEX_DATA_V2,
+            keys::HG_TREE_NODE_BY_KEY,
+            keys::HG_TREE_NODE_BY_PATH,
+            keys::HG_ROOT_VERSION,
+            keys::HG_APP_MANIFEST,
+            keys::LARGE_VERTEX_INDEX,
+            keys::FOREST_PREFIX,
+        ] {
+            batch.delete_range([tag], [tag + 1]);
+        }
+        // `/` + 1 is `0`.
+        batch.delete_range(b"quil/forest-sync/".as_slice(), b"quil/forest-sync0");
+        batch.delete(FOREST_CONVERSION);
+        if self.coin_changes_enabled_backend()? {
+            batch.put(crate::coin_changes::RESET_REQUEST, b"1");
+        }
+        for (key, value) in records {
+            batch.put(key, value);
+        }
+        self.db
+            .write(batch)
+            .map_err(|e| QuilError::Store(e.to_string()))
     }
 
     /// Emit the max-version blob per vertex from the MVCC **v2** keyspace of one
