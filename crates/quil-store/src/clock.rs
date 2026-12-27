@@ -1266,7 +1266,8 @@ impl RocksClockStore {
 
     /// The header of [`Self::get_latest_global_frame`], without reading the
     /// frame's requests. A header kept apart, whose frame this store lacks,
-    /// is not the latest frame's.
+    /// is not the latest frame's. `NotFound` only while no frame is stored: an
+    /// index whose frame has no record is damage, not an empty clock.
     pub fn get_latest_global_frame_header(&self) -> Result<global::GlobalFrameHeader> {
         let frame_number = self.latest_global_number()?;
         if let Some(header) = self.cached_global_header(frame_number) {
@@ -1277,18 +1278,32 @@ impl RocksClockStore {
             .get(encoding::clock_global_frame_key(frame_number))
             .map_err(|e| QuilError::Store(e.to_string()))?
             .ok_or_else(|| {
-                QuilError::NotFound(format!("global frame {} not found", frame_number))
+                QuilError::Store(format!(
+                    "the latest global frame {frame_number} has no record"
+                ))
             })?;
         global::GlobalFrameHeader::decode(header_bytes.as_slice())
             .map_err(|e| QuilError::Serialization(e.to_string()))
     }
 
     /// The latest global frame's number. `NotFound` only while no frame is
-    /// stored: a failed read is its own error, so a caller that takes
-    /// `NotFound` for an empty clock never takes a failing one for it.
+    /// stored: a failed read or a damaged index is its own error, so a caller
+    /// that takes `NotFound` for an empty clock never takes a failing one for
+    /// it. The next canonical write replaces an index of the wrong length; one
+    /// that names a frame without a record stays until a higher frame is stored.
     fn latest_global_number(&self) -> Result<u64> {
-        self.read_u64_index_checked(&encoding::clock_global_latest_index())?
-            .ok_or_else(|| QuilError::NotFound("no global frames stored".into()))
+        let index = self
+            .db
+            .get(encoding::clock_global_latest_index())
+            .map_err(|e| QuilError::Store(e.to_string()))?
+            .ok_or_else(|| QuilError::NotFound("no global frames stored".into()))?;
+        let number = index.as_slice().try_into().map_err(|_| {
+            QuilError::Serialization(format!(
+                "the latest global frame index is {} bytes long, not 8",
+                index.len()
+            ))
+        })?;
+        Ok(u64::from_be_bytes(number))
     }
 
     /// The header of the global frame `frame_number` if the cache holds it.
@@ -2906,32 +2921,54 @@ mod tests {
         );
     }
 
-    /// Where the store holds no latest frame, neither read finds one: with
-    /// nothing stored, or with that height's header kept apart alone.
+    /// Where nothing is stored, neither read finds a latest frame.
     #[test]
-    fn the_latest_global_header_is_not_found_where_the_frame_is_not() {
+    fn the_latest_global_header_is_not_found_where_nothing_is_stored() {
         use store::ClockStore;
         let s = test_db();
-        let missing = |s: &RocksClockStore, case: &str| {
-            let frame = s.get_latest_global_clock_frame().map(|frame| frame.header);
-            assert!(matches!(frame, Err(QuilError::NotFound(_))), "{case}");
+        let frame = s.get_latest_global_clock_frame().map(|frame| frame.header);
+        assert!(matches!(frame, Err(QuilError::NotFound(_))), "{frame:?}");
+        let header = s.get_latest_global_clock_frame_header();
+        assert!(
+            matches!(header, Err(QuilError::NotFound(_))),
+            "HEADER-OF-NO-FRAME: {header:?}"
+        );
+    }
+
+    /// A latest index that is damaged, or whose frame has no record, is no
+    /// empty clock: the header read fails with another error than `NotFound`,
+    /// until the next canonical frame repairs the index.
+    #[test]
+    fn a_latest_index_without_its_frame_is_not_an_empty_clock() {
+        use store::ClockStore;
+        let nine = 9u64.to_be_bytes();
+        let apart = cached_frame(9).header.unwrap();
+        for (case, index, kept_apart) in [
+            ("no record", &nine[..], false),
+            ("a header kept apart", &nine[..], true),
+            ("a short index", &nine[..3], false),
+            ("an empty index", &nine[..0], false),
+        ] {
+            let s = test_db();
+            if kept_apart {
+                s.put_global_header_apart(&apart).unwrap();
+                assert_eq!(s.get_global_clock_frame_header(9).unwrap(), apart);
+            }
+            s.db.put(encoding::clock_global_latest_index(), index)
+                .unwrap();
             let header = s.get_latest_global_clock_frame_header();
             assert!(
-                matches!(header, Err(QuilError::NotFound(_))),
-                "HEADER-OF-NO-FRAME: {case}: {header:?}"
+                matches!(&header, Err(error) if !matches!(error, QuilError::NotFound(_))),
+                "DAMAGE-READ-AS-EMPTY: {case}: {header:?}"
             );
-        };
-        missing(&s, "nothing stored");
-        let apart = cached_frame(9).header.unwrap();
-        s.put_global_header_apart(&apart).unwrap();
-        s.db.put(encoding::clock_global_latest_index(), 9u64.to_be_bytes())
-            .unwrap();
-        assert_eq!(
-            s.get_global_clock_frame_header(9).unwrap(),
-            apart,
-            "premise: the header is kept apart"
-        );
-        missing(&s, "a header kept apart");
+            s.put_global_frame(&cached_frame(10), None).unwrap();
+            let header = s.get_latest_global_clock_frame_header();
+            assert_eq!(
+                header.ok().map(|header| header.frame_number),
+                Some(10),
+                "NOT-REPAIRED: {case}"
+            );
+        }
     }
 
     /// Frame records used by the gap-scan tests: only the frame number

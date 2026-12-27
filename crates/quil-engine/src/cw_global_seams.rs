@@ -507,7 +507,9 @@ impl GlobalSeamProposer {
     /// Not bounded per view: the proposal retries and the vote defers while
     /// the view lasts, and the views after it wait the same way until those
     /// frames publish, which needs nothing from consensus. Logs the wait's
-    /// start, a repeat every [`SEQUENCED_WAIT_LOG_EVERY`] and its end.
+    /// start, a repeat every [`SEQUENCED_WAIT_LOG_EVERY`] and its end. An
+    /// unread clock head holds nothing back and logs nothing here: the next
+    /// read that succeeds tells whether the frames waited for published.
     fn await_sequenced_publication(
         &self,
         executor: &crate::frame_materializer::GlobalParentExecutor,
@@ -515,7 +517,7 @@ impl GlobalSeamProposer {
         number: u64,
     ) -> Option<(u64, u64)> {
         use crate::outage::OutageEvent;
-        let wait = executor.sequenced_publication_wait(number);
+        let wait = executor.sequenced_publication_wait(number).ok()?;
         let Ok(mut state) = self.sequenced_wait.lock() else {
             return wait;
         };

@@ -1879,7 +1879,7 @@ fn a_leader_discards_a_proposal_whose_parent_published_while_it_proved() {
     let first = proposed(seam.propose_with_context(context));
     assert_eq!(rewarded.rig.source.last_materialized_frame(), 1);
     assert_eq!(
-        rewarded.rig.executor.sequenced_publication_wait(1),
+        rewarded.rig.executor.sequenced_publication_wait(1).unwrap(),
         None,
         "nothing waits to publish"
     );
@@ -2511,6 +2511,70 @@ fn a_decision_is_refused_while_the_canonical_head_cannot_be_read() {
     );
 }
 
+/// A latest index that names a frame without a record, or that is no frame
+/// number, hides a canonical frame as well: the clock is damaged, not empty.
+#[test]
+fn a_decision_is_refused_while_the_canonical_index_names_no_frame() {
+    let one = 1u64.to_be_bytes();
+    for (case, index) in [("no record", &one[..]), ("a short index", &one[..3])] {
+        let rewarded = RewardedParent::new();
+        let captured = rewarded.rig.source.hypergraph.application_state().unwrap();
+        rewarded
+            .rig
+            .db
+            .inner()
+            .put(quil_store::encoding::clock_global_latest_index(), index)
+            .unwrap();
+        let (_, changed) = rewarded.settle(&captured);
+        let Some((_, why)) = changed else {
+            panic!("STALE-DAMAGED-HEAD: {case}: the decision stands as over an empty clock");
+        };
+        assert!(
+            why.contains("canonical GLOBAL head could not be read"),
+            "{case}: {why}"
+        );
+    }
+}
+
+/// A head read that fails while proposals and votes wait for a canonical
+/// frame does not show that the frame published: the wait's end is logged
+/// once, when it did.
+#[test]
+fn a_failed_head_read_does_not_end_the_wait_for_publication() {
+    use crate::outage::test_logs::CapturedLogs;
+    use quil_store::encoding;
+    const BEGAN: &str = "votes wait for this archive's finalized frames to publish";
+    const ENDED: &str = "no longer wait: this archive published its finalized frames";
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rewarded = RewardedParent::new();
+    let context = rewarded.rig.context(&rewarded.parent);
+    let seam = rewarded.rig.seam(&rewarded.parent);
+    rewarded.write_canonically()();
+    assert!(seam.propose_with_context(context).is_none(), "it waits");
+    assert_eq!(logs.lines_with(BEGAN).len(), 1, "premise: the wait began");
+
+    // The clock's latest frame, 2, does not decode.
+    let db = rewarded.rig.db.inner();
+    let latest = encoding::clock_global_latest_index();
+    db.put(encoding::clock_global_frame_key(2), [0xff]).unwrap();
+    db.put(&latest, 2u64.to_be_bytes()).unwrap();
+    assert!(seam.propose_with_context(context).is_none());
+    let ended = logs.lines_with(ENDED);
+    assert!(
+        ended.is_empty(),
+        "UNPUBLISHED-WAIT-ENDED: frame 1 is not published: {ended:?}"
+    );
+
+    db.delete(encoding::clock_global_frame_key(2)).unwrap();
+    db.put(&latest, 1u64.to_be_bytes()).unwrap();
+    rewarded.catch_up();
+    assert!(seam.propose_with_context(context).is_some());
+    assert_eq!(logs.lines_with(BEGAN).len(), 1, "one wait");
+    let ended = logs.lines_with(ENDED);
+    assert_eq!(ended.len(), 1, "UNLOGGED-END: {ended:?}");
+}
+
 /// A head read that failed once is made again while the check waits: once it
 /// succeeds, and that frame's ingest completed, the decision stands.
 #[test]
@@ -2726,7 +2790,7 @@ fn a_restarted_archive_waits_for_a_frame_its_durable_descendant_finalized() {
     );
     assert_eq!(pipeline.queued(), 0, "nothing was queued in this process");
     assert_eq!(
-        rig.executor.sequenced_publication_wait(1),
+        rig.executor.sequenced_publication_wait(1).unwrap(),
         Some((0, 2)),
         "IMPLIED-NOT-NOTED: the archive does not know that frame 2 is final"
     );
@@ -2749,7 +2813,7 @@ fn a_restarted_archive_waits_for_a_frame_its_durable_descendant_finalized() {
     assert!(matches!(step, Some(FinalizationStep::Legacy)), "{step:?}");
     rig.source.materialize(&descendant).unwrap();
     assert!(pipeline.finish_legacy(&descendant));
-    assert_eq!(rig.executor.sequenced_publication_wait(3), None);
+    assert_eq!(rig.executor.sequenced_publication_wait(3).unwrap(), None);
     expected.source.materialize(&descendant).unwrap();
     let context = rig.context(&descendant);
     let child = state_frame(&expected.source, 3, context.view, context.parent);
@@ -2774,7 +2838,7 @@ fn a_descendant_whose_chain_is_rejected_holds_nothing() {
             ));
         }
         assert_eq!(
-            rig.executor.sequenced_publication_wait(1),
+            rig.executor.sequenced_publication_wait(1).unwrap(),
             None,
             "REJECTED-HOLDS: proposals and votes wait for a frame that never publishes"
         );
