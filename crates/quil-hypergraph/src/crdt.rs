@@ -5692,8 +5692,26 @@ impl HypergraphCrdt {
         } else {
             forest.shard_phase_reader(shard_id, PHASES[phase_idx])
         };
+        // Regular masters used to replay GLOBAL operations against local shard
+        // metadata that could miss an archive's split/merge freeze. A rejected
+        // join then created local-only prover records and a membership edge,
+        // and a put-only diff could never recover. Under a pinned GLOBAL root,
+        // reconcile those extra adds too. Scope this to GLOBAL add phases: application data and remove
+        // phases retain their existing monotonic-sync contract.
+        let removals = phase_idx.is_multiple_of(2)
+            && shard_id == [0xff; 32]
+            && bit_path.is_empty()
+            && anchor.is_some();
+        // The reverse walk descends through remote nodes the forward walk has
+        // read; hold them for it. With no reverse walk nothing is held.
+        let memo_bytes = if removals {
+            quil_forest::WALK_MEMO_BYTES
+        } else {
+            0
+        };
+        let source = quil_forest::WalkMemo::new(source, memo_bytes);
         let (leaves, target_root) = quil_forest::diff_leaves_under_prefix(
-            source,
+            &source,
             source_version,
             &target,
             base_version.unwrap_or(0),
@@ -5705,18 +5723,12 @@ impl HypergraphCrdt {
             .into_iter()
             .map(|(key, value)| (key.0, Some(value)))
             .collect();
-        // Regular masters used to replay GLOBAL operations against local shard
-        // metadata that could miss an archive's split/merge freeze. A rejected
-        // join then created local-only prover records and a membership edge,
-        // and a put-only diff could never recover. Under a pinned GLOBAL root,
-        // reconcile those extra adds too. Scope this to GLOBAL add phases: application data and remove
-        // phases retain their existing monotonic-sync contract.
-        if phase_idx % 2 == 0 && shard_id == [0xff; 32] && bit_path.is_empty() && anchor.is_some() {
+        if removals {
             let local = forest.shard_phase_reader(shard_id, PHASES[phase_idx]);
             let (local_changes, _) = quil_forest::diff_leaves_under_prefix(
                 &local,
                 base_version.unwrap_or(0),
-                source,
+                &source,
                 source_version,
                 bit_path,
                 None,
@@ -5729,6 +5741,8 @@ impl HypergraphCrdt {
                 updates.entry(key.0).or_insert(None);
             }
         }
+        // The held nodes are not needed for the reconstruction below.
+        drop(source);
         let leaves: Vec<_> = updates.into_iter().collect();
         if leaves.is_empty() {
             let local = forest
@@ -5791,10 +5805,7 @@ impl HypergraphCrdt {
             repair_existing,
             leaves,
             next: 0,
-            removals: phase_idx % 2 == 0
-                && shard_id == [0xff; 32]
-                && bit_path.is_empty()
-                && anchor.is_some(),
+            removals,
             hold: false,
             chunks: 0,
             rebases: 0,

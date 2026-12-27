@@ -51,6 +51,7 @@ mod sync;
 #[doc(hidden)]
 pub mod table_damage;
 mod view_life;
+mod walk_memo;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use commit_gate::CommitGate;
@@ -100,6 +101,7 @@ pub use view_life::{advance_execution_clock, set_execution_free_bytes};
 pub use view_life::{
     execution_clock, ExecutionView, HoldDenied, ViewHold, ViewProgress, MIN_HELD_VIEW_FREE_BYTES,
 };
+pub use walk_memo::{WalkMemo, WALK_MEMO_BYTES};
 
 /// Namespaces a single tree within the shared RocksDB. The `level` (1/2/3)
 /// plus an `id` (app address, shard id, …) uniquely identifies a tree; its
