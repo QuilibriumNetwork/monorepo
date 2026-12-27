@@ -696,3 +696,40 @@ fn a_proof_offered_from_a_dropped_branch_is_verified() {
         "DROPPED BRANCH: the lane judged the proof on a closed state and verified nothing"
     );
 }
+
+/// A verified spend on a root that an unpublished ancestor publishes: members
+/// that have not published that ancestor refuse it, offer no check and
+/// decline. It waits until this node published the root, and rides then.
+#[test]
+fn a_verified_spend_on_an_unpublished_root_waits_for_its_publication() {
+    let shield = raw(shield());
+    let spend = raw(transfer_after(&shield));
+    let node = || {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("release"), b"").unwrap();
+        let signer = Arc::new(quil_crypto::FalconSigner::generate());
+        let fixture = token_fixture(signer.public_key(), held_worker(dir.path()));
+        (dir, Rig::over(signer, fixture))
+    };
+    // The process keeps both verdicts, for the other node too.
+    let (_judged, elsewhere) = node();
+    proposes_once_the_queue_ran(&elsewhere, &[shield.clone(), spend.clone()]);
+    let (dir, rig) = node();
+    let ancestor = ancestor_of(&rig, &[shield]);
+    rig.put(&ancestor);
+    assert!(rig.collector.add_message(1, spend.clone()));
+    let (_, before) = propose(&rig, &ancestor, dir.path());
+    assert_eq!(
+        before.map(|messages| messages.len()),
+        Ok(0),
+        "UNPUBLISHED ROOT SPENT: members at the published height refuse it"
+    );
+    assert!(!dir.path().join("started").exists(), "setup: all verified");
+    assert_eq!(rig.source.materialize(&ancestor).unwrap().processed, 1);
+    let lane = GlobalProofLane::new(1, false);
+    assert_eq!(
+        gate(&rig, &lane, &spend),
+        ConfidentialGate::Proceed,
+        "PUBLISHED ROOT HELD: nothing refuses the spend"
+    );
+}

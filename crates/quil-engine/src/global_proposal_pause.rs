@@ -310,4 +310,39 @@ mod tests {
         assert!(!pauses.paused(&carried(0).operation));
         assert!(pauses.paused(&carried(1).operation));
     }
+
+    /// One frame of [`MAX_PAUSED`] operations evicts at most one other
+    /// leader's pause and none of this node's: its lost view still counts,
+    /// whether the flood comes before or after the turn that tells.
+    #[test]
+    fn a_flood_from_one_frame_keeps_older_pauses() {
+        let flood = |from: u8| -> Vec<_> { (from..).take(MAX_PAUSED).map(carried).collect() };
+        let pauses = ProposalPauses::default();
+        let held = carried(1);
+        pauses.note(1, proposal(1), &[held], true);
+        pauses.note(2, proposal(2), &flood(100), false);
+        pauses.settle(|_| false, |_| true);
+        pauses.note(3, proposal(3), &flood(180), false);
+        pauses.advance(Duration::from_secs(60));
+        pauses.note(4, proposal(4), &[held], true);
+        assert_eq!(
+            pause_left(&pauses, &held.operation),
+            120,
+            "FLOOD RESET A PAUSE: this node lost a view with it"
+        );
+        assert_eq!(pauses.state().paused.len(), MAX_PAUSED);
+
+        let pauses = ProposalPauses::default();
+        let singles = MAX_PAUSED as u8;
+        for id in 0..singles {
+            pauses.note(id.into(), proposal(id.into()), &[carried(id)], false);
+        }
+        pauses.note(100, proposal(100), &flood(100), false);
+        let kept = (0..singles).filter(|id| pauses.paused(&carried(*id).operation));
+        assert_eq!(
+            kept.count(),
+            MAX_PAUSED - 1,
+            "FLOOD EVICTED PAUSES of other proposals"
+        );
+    }
 }

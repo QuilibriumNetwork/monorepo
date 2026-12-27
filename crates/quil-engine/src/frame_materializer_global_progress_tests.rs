@@ -239,6 +239,8 @@ struct Committee {
     silent: Option<usize>,
     /// Member 0 keeps the operation in its pool and may carry it again.
     carries_again: bool,
+    /// Members that publish no finalized frame past the first.
+    late: Vec<usize>,
     /// The views whose proposal carried the operation.
     carried: Vec<u64>,
     /// The last finalized frame: its number, view and digest.
@@ -296,6 +298,7 @@ impl Committee {
             unasking: Vec::new(),
             silent: None,
             carries_again: false,
+            late: Vec::new(),
             carried: Vec::new(),
             tip: (0, 0, genesis),
             waits: Vec::new(),
@@ -500,7 +503,8 @@ impl Committee {
                 continue;
             }
             node.finalized.lock().unwrap().push_back(frame.clone());
-            if self.order == Order::PublicationFirst || view < CARRYING {
+            let publishes = self.order == Order::PublicationFirst && !self.late.contains(&member);
+            if publishes || view < CARRYING {
                 node.rig.executor.note_finalized(number + 1);
                 self.publish(view, member);
             }
@@ -717,4 +721,73 @@ fn a_leader_carries_an_operation_again_once_its_pause_ends() {
         "NOT CARRIED AGAIN: the first pause is 60 s"
     );
     assert_eq!(committee.tip.1, CARRYING + 2 * turn, "and it finalizes");
+}
+
+/// Member 0's frame spends a coin. Member 1, the next leader, verified
+/// another spend of that coin, which no other member has a verdict for. It
+/// proposes without that one, and the view certifies. The `late` members
+/// have not published member 0's frame.
+fn assert_a_refused_spend_is_held(late: &[usize]) {
+    use quil_execution::manager::{ConfidentialStanding, ExecutingFrame};
+    let mut committee = Committee::new(&[], Order::PublicationFirst);
+    committee.late = late.to_vec();
+    committee.carries_again = true;
+    let other = raw(shield_paying(0x70, 0x50));
+    committee.nodes[1].check(&other);
+    let next = &committee.nodes[1].rig;
+    assert!(next.collector.add_message(CARRYING, other.clone()));
+    assert!(committee.view(CARRYING), "setup: {:#?}", committee.waits);
+    // Whoever published refuses the other spend and never checks it.
+    for (n, node) in committee.nodes.iter().enumerate() {
+        if !late.contains(&n) {
+            std::fs::remove_file(node.dir.join("gate")).unwrap();
+        }
+    }
+    let finalized = committee.view(CARRYING + 1);
+    assert_eq!(
+        (committee.carried.as_slice(), finalized),
+        (&[CARRYING][..], true),
+        "REFUSED SPEND CARRIED: the parent's state refuses it, late {late:?}; {:#?}",
+        committee.waits
+    );
+    let pair = [(APPLICATION.to_vec(), other)];
+    for (n, node) in committee.nodes.iter().enumerate() {
+        let manager = &node.rig.source.execution_manager;
+        let judged = manager.vote_operations(ExecutingFrame::Global(CARRYING + 1), &pair);
+        let cached = matches!(judged[0].standing, ConfidentialStanding::Cached);
+        assert_eq!(cached, n == 1, "setup: member {n}'s verdict");
+    }
+}
+
+#[test]
+fn a_leader_holds_a_verified_spend_its_parent_state_refuses() {
+    assert_a_refused_spend_is_held(&[]);
+}
+
+/// The coin's spend stands in an ancestor no member published.
+#[test]
+fn a_leader_holds_a_verified_spend_an_unpublished_ancestor_refuses() {
+    assert_a_refused_spend_is_held(&[0, 1, 2, 3]);
+}
+
+/// The leader published less than the others, or more: it judges by the
+/// frame it builds on either way.
+#[test]
+fn a_leader_at_another_height_holds_a_refused_spend() {
+    assert_a_refused_spend_is_held(&[1]);
+    assert_a_refused_spend_is_held(&[0, 2, 3]);
+}
+
+/// A verified spend that no state refuses rides.
+#[test]
+fn a_leader_carries_a_verified_spend_state_accepts() {
+    let mut committee = Committee::new(&[], Order::PublicationFirst);
+    committee.carries_again = true;
+    let finalized = committee.view(CARRYING);
+    assert_eq!(
+        (committee.carried.as_slice(), finalized),
+        (&[CARRYING][..], true),
+        "VERIFIED SPEND HELD: state accepts it; {:#?}",
+        committee.waits
+    );
 }

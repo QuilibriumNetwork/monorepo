@@ -73,6 +73,12 @@ fn shield() -> Vec<u8> {
 
 /// [`shield`] of the coin [`legacy_coin_of`] `salt`.
 fn shield_of(salt: u8) -> Vec<u8> {
+    shield_paying(salt, 0x40)
+}
+
+/// [`shield_of`] paying the recipients of `seed`: two of one coin differ in
+/// it, and only one of them can take effect.
+fn shield_paying(salt: u8, seed: u8) -> Vec<u8> {
     use quil_lattice_ct::confidential::{
         address::RecipientAddress,
         memo::create_output,
@@ -87,7 +93,7 @@ fn shield_of(salt: u8) -> Vec<u8> {
         .iter()
         .enumerate()
         .map(|(output, amount)| {
-            let recipient = RecipientSecret::from_seed(&context, &[0x40 + output as u8; 32]);
+            let recipient = RecipientSecret::from_seed(&context, &[seed + output as u8; 32]);
             let address = RecipientAddress::new(&context, &recipient, &[7; 1158]).unwrap();
             create_output(&context, &address, *amount).unwrap().output
         })

@@ -171,11 +171,10 @@ fn every_path_to_a_vote_waits_for_an_operation_without_a_verdict() {
     ask("private parent", &node.seam);
     let accepting: AppRequestsRootCheck = Arc::new(|_: &AppShardFrame| Ok(()));
     let unexecutable = executor(&node.rig, node.rig.clock.clone(), false, accepting.clone());
-    let vote = proposed.vote(&seam_checking(
-        &node,
-        Some(Arc::new(unexecutable)),
-        accepting,
-    ));
+    let unexecuted = seam_checking(&node, Some(Arc::new(unexecutable)), accepting);
+    // Its number does not refuse it.
+    unexecuted.note_frame(proposed.context.parent, 1);
+    let vote = proposed.vote(&unexecuted);
     assert!(
         matches!(vote, Ok(false)),
         "VOTED WITHOUT A PARENT: its parent does not execute here: {vote:?}"
