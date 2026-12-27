@@ -10,12 +10,17 @@
 //! or validity rule.
 //!
 //! Its longest, [`RESEAL_WAIT_CAP`], counts from the notarization of the seal
-//! to repeat, which every member learns within a message's delay. The members
-//! that voted for that seal hold its body, so a quorum's caps end together
-//! and the next live leader's seal passes: a committee of any size whose
-//! GLOBAL view stands still closes within the cap and two leader turns. A
-//! member without the body counts from its own first turn or vote.
+//! to repeat, of which an online member learns within a message's delay,
+//! whether or not it holds the seal's body. So the caps of a quorum online at
+//! that notarization end together, and the next live leader's seal passes: such
+//! a committee of any size, its GLOBAL view standing still, closes within the
+//! cap and two leader turns, and one leader timeout more for each offline
+//! leader in a row. A member that was offline then, or whose process has
+//! started again since, counts from when it learns of the notarization, else
+//! from its own first turn or vote; a committee that needs it may wait that
+//! much longer.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +38,11 @@ pub const RESEAL_WAIT_POLL: Duration = Duration::from_secs(1);
 /// Checkpoints whose waits are remembered at once.
 const WAITS: usize = 256;
 
+/// Notarizations without a body remembered at once, in one session and in
+/// all. A session's seals are its last blocks, so its newest ones suffice.
+const BODILESS_OF_SESSION: usize = 4;
+const BODILESS: usize = BODILESS_OF_SESSION * WAITS;
+
 /// What a repeated seal of a checkpoint would leave behind, as this member
 /// sees GLOBAL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +59,26 @@ pub struct Uncarried {
     pub expires: u64,
 }
 
-/// What a repeated seal of the checkpoint would leave behind; `None` when it
+impl Uncarried {
+    /// A split's or merge's checkpoint at `frame` whose frames cannot be read
+    /// for now: they are taken to hold requests, for the wait's cap at most.
+    pub const fn unread(frame: u64) -> Self {
+        Self {
+            requested: frame,
+            executed: 0,
+            global: 0,
+            expires: u64::MAX,
+        }
+    }
+
+    /// Whether this is [`Self::unread`], whose numbers were not read.
+    pub const fn is_unread(&self) -> bool {
+        self.expires == u64::MAX
+    }
+}
+
+/// What a repeated seal of the checkpoint would leave behind, or
+/// [`Uncarried::unread`] while an error that passes hides it; `None` when it
 /// need not wait: nothing is left, the session closes for a membership change,
 /// or the checkpoint's anchor is missing or cannot be read.
 pub type UncarriedProbe =
@@ -85,6 +114,13 @@ struct Wait {
     reported: bool,
 }
 
+/// A block that was notarized while this member held no body of it.
+struct Bodiless {
+    session: [u8; 32],
+    digest: Digest,
+    at: Duration,
+}
+
 /// When the wait for each checkpoint started: at the notarization of a seal
 /// that names it ([`Self::seal_notarized`]), else when this member was first
 /// asked to repeat one. Kept outside the proposer, which every start of a
@@ -92,6 +128,8 @@ struct Wait {
 pub struct ResealWaits {
     now: Box<dyn Fn() -> Duration + Send + Sync>,
     waits: Mutex<Vec<Wait>>,
+    /// Oldest first.
+    bodiless: Mutex<VecDeque<Bodiless>>,
 }
 
 impl Default for ResealWaits {
@@ -107,13 +145,20 @@ impl ResealWaits {
         Self {
             now: Box::new(now),
             waits: Mutex::default(),
+            bodiless: Mutex::default(),
         }
     }
 
-    /// A block with the body `bytes` was notarized under `digest` in
-    /// `session`. If it is a seal of that session, the next leader must repeat
-    /// it unless it finalizes: its wait starts now, unless it already runs.
-    pub fn seal_notarized(&self, session: [u8; 32], digest: &Digest, bytes: &[u8]) {
+    /// A block with the body `bytes`, if this member holds it, was notarized
+    /// under `digest` in `session`. If it is a seal of that session, the next
+    /// leader must repeat it unless it finalizes: its wait starts now, unless
+    /// it already runs. Without the body the time is kept by the digest, until
+    /// this member is asked to repeat that seal ([`Self::judge`]).
+    pub fn seal_notarized(&self, session: [u8; 32], digest: &Digest, bytes: Option<&[u8]>) {
+        let Some(bytes) = bytes else {
+            self.note_bodiless(session, *digest);
+            return;
+        };
         if !Seal::is_encoding(bytes) {
             return;
         }
@@ -126,6 +171,35 @@ impl ResealWaits {
         let now = (self.now)();
         let mut waits = self.waits.lock().unwrap_or_else(|e| e.into_inner());
         Self::started(&mut waits, session, &seal.checkpoint, now);
+    }
+
+    fn note_bodiless(&self, session: [u8; 32], digest: Digest) {
+        let at = (self.now)();
+        let mut noted = self.bodiless.lock().unwrap_or_else(|e| e.into_inner());
+        let own = || noted.iter().filter(|block| block.session == session);
+        if own().any(|block| block.digest == digest) {
+            return;
+        }
+        if own().count() >= BODILESS_OF_SESSION {
+            let oldest = noted.iter().position(|block| block.session == session);
+            noted.remove(oldest.expect("counted"));
+        } else if noted.len() >= BODILESS {
+            noted.pop_front();
+        }
+        noted.push_back(Bodiless {
+            session,
+            digest,
+            at,
+        });
+    }
+
+    /// When the block `digest` was notarized, if without its body here.
+    fn bodiless_at(&self, session: [u8; 32], digest: &Digest) -> Option<Duration> {
+        let noted = self.bodiless.lock().unwrap_or_else(|e| e.into_inner());
+        noted
+            .iter()
+            .find(|block| block.session == session && block.digest == *digest)
+            .map(|block| block.at)
     }
 
     /// The wait for `checkpoint`, started `now` unless it is known.
@@ -160,17 +234,23 @@ impl ResealWaits {
         wait
     }
 
-    /// Whether a repeated seal of `checkpoint` waits: `Ok` while it does, and
-    /// `Err` once it no longer does, with what to report the first time.
+    /// Whether a repetition of `seal`, a notarized seal of `checkpoint`,
+    /// waits: `Ok` while it does, and `Err` once it no longer does, with what
+    /// to report the first time.
     fn judge(
         &self,
         session: [u8; 32],
+        seal: &Digest,
         checkpoint: &Checkpoint,
         uncarried: Uncarried,
     ) -> Result<(), Option<EndedWait>> {
         let now = (self.now)();
+        let notarized = self.bodiless_at(session, seal);
         let mut waits = self.waits.lock().unwrap_or_else(|e| e.into_inner());
         let wait = Self::started(&mut waits, session, checkpoint, now);
+        if let Some(notarized) = notarized {
+            wait.since = wait.since.min(notarized);
+        }
         let waited = now.saturating_sub(wait.since);
         let end = if uncarried.global >= uncarried.expires {
             WaitEnd::Expired
@@ -207,7 +287,10 @@ impl ResealWait {
         checkpoint: &Checkpoint,
     ) -> Option<Uncarried> {
         let uncarried = (self.uncarried)(context, checkpoint)?;
-        match self.waits.judge(session, checkpoint, uncarried) {
+        let judged = self
+            .waits
+            .judge(session, &context.parent, checkpoint, uncarried);
+        match judged {
             Ok(()) => Some(uncarried),
             Err(ended) => {
                 if let Some(ended) = ended {
@@ -242,6 +325,11 @@ mod tests {
         expires: 16,
     };
 
+    /// The seal to repeat, where no notarization of it was noted.
+    fn unnoted() -> Digest {
+        digest_from_identity([0xee; 32])
+    }
+
     /// More checkpoints than are remembered: the one still asked about keeps
     /// its start, and the memory stays bounded.
     #[test]
@@ -250,15 +338,24 @@ mod tests {
         let read = clock.clone();
         let waits =
             ResealWaits::with_clock(move || Duration::from_secs(read.load(Ordering::Relaxed)));
-        assert_eq!(waits.judge([9; 32], &checkpoint(0), LEFT), Ok(()));
+        assert_eq!(
+            waits.judge([9; 32], &unnoted(), &checkpoint(0), LEFT),
+            Ok(())
+        );
         for frame in 1..=2 * WAITS as u64 {
             clock.fetch_add(1, Ordering::Relaxed);
-            assert_eq!(waits.judge([8; 32], &checkpoint(frame), LEFT), Ok(()));
-            assert_eq!(waits.judge([9; 32], &checkpoint(0), LEFT), Ok(()));
+            assert_eq!(
+                waits.judge([8; 32], &unnoted(), &checkpoint(frame), LEFT),
+                Ok(())
+            );
+            assert_eq!(
+                waits.judge([9; 32], &unnoted(), &checkpoint(0), LEFT),
+                Ok(())
+            );
             assert!(waits.waits.lock().unwrap().len() <= WAITS);
         }
         clock.store(RESEAL_WAIT_CAP.as_secs(), Ordering::Relaxed);
-        let ended = waits.judge([9; 32], &checkpoint(0), LEFT);
+        let ended = waits.judge([9; 32], &unnoted(), &checkpoint(0), LEFT);
         assert_eq!(
             ended.unwrap_err().map(|ended| (ended.end, ended.waited)),
             Some((WaitEnd::Capped, RESEAL_WAIT_CAP))
@@ -302,14 +399,74 @@ mod tests {
                 ResealWaits::with_clock(move || Duration::from_secs(read.load(Ordering::Relaxed)));
             for (second, digest, bytes) in reports {
                 clock.store(second, Ordering::Relaxed);
-                waits.seal_notarized([9; 32], digest, bytes);
+                waits.seal_notarized([9; 32], digest, Some(bytes));
             }
             clock.store(cap - 1, Ordering::Relaxed);
-            assert_eq!(waits.judge([9; 32], &checkpoint(3), LEFT), Ok(()), "{name}");
+            assert_eq!(
+                waits.judge([9; 32], &unnoted(), &checkpoint(3), LEFT),
+                Ok(()),
+                "{name}"
+            );
             clock.store(cap, Ordering::Relaxed);
-            let ended = waits.judge([9; 32], &checkpoint(3), LEFT).is_err();
+            let ended = waits
+                .judge([9; 32], &unnoted(), &checkpoint(3), LEFT)
+                .is_err();
             assert_eq!(ended, capped, "{name}");
         }
+    }
+
+    /// A seal notarized without its body here counts from the first report of
+    /// it, once this member is asked to repeat it: by its digest and session.
+    #[test]
+    fn the_cap_counts_from_a_notarization_without_the_body() {
+        let cap = RESEAL_WAIT_CAP.as_secs();
+        let (seal, other) = ([1; 32], [2; 32]);
+        for (name, session, digest, capped) in [
+            ("the seal", [9; 32], seal, true),
+            ("another block", [9; 32], other, false),
+            ("another session's", [8; 32], seal, false),
+        ] {
+            let clock = Arc::new(AtomicU64::new(0));
+            let read = clock.clone();
+            let waits =
+                ResealWaits::with_clock(move || Duration::from_secs(read.load(Ordering::Relaxed)));
+            for second in [0, cap / 2] {
+                clock.store(second, Ordering::Relaxed);
+                waits.seal_notarized(session, &digest_from_identity(digest), None);
+            }
+            let judge = |second: u64| {
+                clock.store(second, Ordering::Relaxed);
+                let seal = digest_from_identity(seal);
+                waits.judge([9; 32], &seal, &checkpoint(3), LEFT)
+            };
+            assert_eq!(judge(cap - 1), Ok(()), "{name}");
+            assert_eq!(judge(cap).is_err(), capped, "{name}");
+        }
+    }
+
+    /// The notarizations noted without a body stay bounded: a session's oldest
+    /// makes room for its own, and no other session's.
+    #[test]
+    fn noted_notarizations_stay_bounded() {
+        let waits = ResealWaits::with_clock(|| Duration::ZERO);
+        let digest = |n: u64| {
+            let mut digest = [0; 32];
+            digest[..8].copy_from_slice(&n.to_be_bytes());
+            digest_from_identity(digest)
+        };
+        let noted = |session: [u8; 32]| waits.bodiless_at(session, &digest(0)).is_some();
+        let count = || waits.bodiless.lock().unwrap().len();
+        waits.seal_notarized([9; 32], &digest(0), None);
+        for block in 0..2 * BODILESS as u64 {
+            waits.seal_notarized([8; 32], &digest(block), None);
+        }
+        assert_eq!(count(), 1 + BODILESS_OF_SESSION, "one session's");
+        assert!(noted([9; 32]) && !noted([8; 32]), "its own made room");
+        for session in 0..2 * BODILESS as u64 {
+            waits.seal_notarized(digest(session).0, &digest(0), None);
+        }
+        assert_eq!(count(), BODILESS, "all sessions'");
+        assert!(!noted([9; 32]) && noted(digest(2 * BODILESS as u64 - 1).0));
     }
 
     /// The first of three ends lets the seal be repeated: nothing left above

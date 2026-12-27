@@ -194,6 +194,7 @@ pub struct InMemoryClockStore {
     fail_transaction_countdown: std::sync::atomic::AtomicUsize,
     fail_commit_countdown: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     fail_next_shard_stage: std::sync::atomic::AtomicBool,
+    fail_header_reads: std::sync::atomic::AtomicBool,
     // Global frames
     global_frames: Mutex<HashMap<u64, gpb::GlobalFrame>>,
     /// Frame candidates indexed by `(frame_number, selector)`.
@@ -247,6 +248,23 @@ impl InMemoryClockStore {
             .store(commit, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Whether each read of the latest GLOBAL header, or of a shard frame's
+    /// header by its number, fails from now on.
+    pub fn fail_header_reads(&self, fails: bool) {
+        self.fail_header_reads
+            .store(fails, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn header_read(&self) -> Result<()> {
+        if self
+            .fail_header_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(QuilError::Store("injected header read failure".into()));
+        }
+        Ok(())
+    }
+
     /// Seed a `GlobalFrame` directly. Useful for genesis bootstrapping
     /// where the genesis frame must already be present before
     /// `activate_consensus` runs `get_latest_global_clock_frame()`.
@@ -284,6 +302,13 @@ impl ClockStore for InMemoryClockStore {
             .max()
             .ok_or_else(|| QuilError::NotFound("no frames stored".into()))?;
         Ok(frames[&highest].clone())
+    }
+
+    fn get_latest_global_clock_frame_header(&self) -> Result<gpb::GlobalFrameHeader> {
+        self.header_read()?;
+        self.get_latest_global_clock_frame()?
+            .header
+            .ok_or_else(|| QuilError::NotFound("latest global frame has no header".into()))
     }
 
     fn get_earliest_global_clock_frame(&self) -> Result<gpb::GlobalFrame> {
@@ -559,6 +584,17 @@ impl ClockStore for InMemoryClockStore {
         }
         frames.remove(&key);
         Ok(true)
+    }
+
+    fn get_shard_clock_frame_header(
+        &self,
+        filter: &[u8],
+        frame_number: u64,
+    ) -> Result<gpb::FrameHeader> {
+        self.header_read()?;
+        self.get_shard_clock_frame(filter, frame_number, true)?
+            .header
+            .ok_or_else(|| QuilError::NotFound("shard frame header".into()))
     }
 
     fn get_shard_clock_frame(

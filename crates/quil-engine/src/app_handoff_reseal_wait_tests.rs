@@ -4,6 +4,7 @@
 
 use super::successor_tests::{commit, crdt, global_state};
 use super::*;
+use crate::test_support::begin_global_sync;
 use quil_cw_consensus::adapters::{
     digest_from_identity, BlockStore, Deferral, Digest, GlobalProposer,
 };
@@ -72,15 +73,22 @@ impl GlobalProposer for NoData {
     }
 }
 
+/// What a [`Case`]'s private execution fails with.
+type Execution = Arc<Mutex<Box<dyn Fn() -> QuilError + Send>>>;
+
 /// A closing session above a seal of its last frame that did not finalize.
 struct Case {
     global: Arc<HypergraphCrdt>,
     state: HypergraphState,
     session: Session,
     anchors: Arc<InMemoryClockStore>,
+    shard: Arc<InMemoryClockStore>,
     source: Arc<ParentSource>,
     checkpoint: Checkpoint,
     proposer: HandoffProposer,
+    /// Asked only while the checkpoint's own frame is not stored.
+    execution: Execution,
+    request: [u8; 32],
     above: ProposalContext,
     /// The body of the seal to repeat.
     first: Vec<u8>,
@@ -161,7 +169,7 @@ impl Case {
             session.clone(),
             global.clone(),
             crdt(),
-            shard as Arc<dyn ClockStore>,
+            shard.clone() as Arc<dyn ClockStore>,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(true)),
         )
@@ -171,13 +179,18 @@ impl Case {
         let waits = Arc::new(ResealWaits::with_clock(move || {
             Duration::from_secs(seconds.load(Ordering::Relaxed))
         }));
+        let execution: Execution =
+            Arc::new(Mutex::new(Box::new(|| unavailable("nothing executed"))));
+        let failure = execution.clone();
+        let execute: CheckpointExecutor = Arc::new(move |_| Err(failure.lock().unwrap()()));
         let wait = ResealWait {
             waits: waits.clone(),
-            ..source.reseal_wait(anchors.clone(), None)
+            ..source.reseal_wait(anchors.clone(), Some(execute))
         };
+        let request = request.id().unwrap();
         let tip = AuthorizedParent {
             checkpoint: checkpoint.clone(),
-            closing_request: Some(request.id().unwrap()),
+            closing_request: Some(request),
         };
         let reader: ParentReader = Arc::new(move |_| Ok(tip.clone()));
         let store = BlockStore::new();
@@ -213,9 +226,12 @@ impl Case {
             state,
             session,
             anchors,
+            shard,
             source,
             checkpoint,
             proposer,
+            execution,
+            request,
             above,
             first: bytes,
             waits,
@@ -233,7 +249,7 @@ impl Case {
     /// Whether the seal is repeated now, by the leader and by the voters.
     fn repeats(&self) -> bool {
         let seal = Seal {
-            request: self.request(),
+            request: self.request,
             session: self.session.id().unwrap(),
             view: self.above.view,
             checkpoint: Checkpoint {
@@ -259,11 +275,10 @@ impl Case {
         }
     }
 
-    fn request(&self) -> [u8; 32] {
-        let view = CommittedView::capture(&self.global).unwrap();
-        schedule::closing_request(&view, &self.session)
-            .unwrap()
-            .unwrap()
+    /// The checkpoint's own frame is not stored, and executing it fails so.
+    fn unexecuted(&self, error: impl Fn() -> QuilError + Send + 'static) {
+        self.lose(self.checkpoint.frame);
+        *self.execution.lock().unwrap() = Box::new(error);
     }
 
     /// The shard's frame `number` is held no more.
@@ -430,9 +445,19 @@ fn a_member_that_sees_no_global_frame_waits_at_most_the_cap() {
 }
 
 /// The cap counts from the seal's notarization, which the shard's finalizer
-/// is told of, not from this member's first turn or vote.
+/// is told of with or without the seal's body, not from this member's first
+/// turn or vote.
 #[test]
 fn the_cap_counts_from_the_seal_s_notarization() {
+    cap_counts_from_the_notarization(true);
+}
+
+#[test]
+fn the_cap_counts_from_the_notarization_of_a_seal_without_its_body() {
+    cap_counts_from_the_notarization(false);
+}
+
+fn cap_counts_from_the_notarization(held: bool) {
     use quil_cw_consensus::adapters::FrameFinalizer as _;
     let case = Case::drained(Closing::Split, 0);
     let finalizer = crate::cw_app_seams::AppSeamFinalizer::new(
@@ -444,7 +469,7 @@ fn the_cap_counts_from_the_seal_s_notarization() {
     .with_reseal_waits(case.session.id().unwrap(), case.waits.clone());
     let cap = RESEAL_WAIT_CAP.as_secs();
     case.clock.store(7, Ordering::Relaxed);
-    let seal = Some(case.first.clone());
+    let seal = held.then(|| case.first.clone());
     finalizer.on_notarized(case.above.parent_view, case.above.parent, seal);
     case.clock.store(7 + cap - 1, Ordering::Relaxed);
     assert!(!case.repeats(), "before the cap");
@@ -454,6 +479,11 @@ fn the_cap_counts_from_the_seal_s_notarization() {
 
 const UNREAD_BODY: &str = "cannot read whether a frame GLOBAL has not executed has requests";
 const UNREAD_CHECKPOINT: &str = "cannot read whether a repeated seal leaves";
+const UNREAD_HEAD: &str = "cannot read the newest GLOBAL frame";
+const NOT_YET: &str = "a repeated seal waits to learn";
+const NEVER_LEARNED: &str = "a split or merge seal is repeated although";
+/// What only a storage error advises.
+const DISK: &str = "disk";
 
 /// A frame whose body is missing may be the one with requests. With no other
 /// found the seal is repeated, and one line names the frame; a later frame
@@ -554,4 +584,186 @@ fn a_host_started_again_resumes_its_wait() {
     let case = Case::drained(Closing::Split, 0);
     let started = || case.source.reseal_wait(case.anchors.clone(), None).waits;
     assert!(Arc::ptr_eq(&started(), &started()));
+}
+
+/// The newest received GLOBAL header cannot be read: the committed view alone
+/// bounds the wait, as before, and one line names the error and what to
+/// check. An empty clock is no error.
+#[test]
+fn an_unreadable_newest_global_header_is_reported() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let mut case = Case::drained(Closing::Split, 0);
+    assert!(!case.repeats());
+    assert_eq!(logs.lines_with(UNREAD_HEAD), Vec::<String>::new(), "empty");
+    case.receive(ANCHOR + WINDOW);
+    case.anchors.fail_header_reads(true);
+    for _ in 0..3 {
+        assert!(!case.repeats(), "the header that ends the wait is unread");
+    }
+    let lines = logs.lines_with(UNREAD_HEAD);
+    assert_eq!(lines.len(), 1, "one bounded line: {lines:?}");
+    for field in [
+        format!("filter={}", hex::encode(&case.session.filter)),
+        "checkpoint_frame=3".into(),
+        "injected header read failure".into(),
+        "check this node's GLOBAL store".into(),
+        " WARN ".into(),
+    ] {
+        assert!(lines[0].contains(&field), "{field} missing: {lines:?}");
+    }
+    case.commit(ANCHOR + WINDOW, None);
+    assert!(case.repeats(), "the committed view ends the wait");
+}
+
+/// An execution that fails only for now says nothing of the checkpoint: the
+/// seal waits, no disk is blamed, and the cap still ends the wait.
+fn waits_for_a_passing_error(error: impl Fn() -> QuilError + Send + 'static) {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let text = error().to_string();
+    let case = Case::drained(Closing::Split, 0);
+    case.unexecuted(error);
+    let cap = RESEAL_WAIT_CAP.as_secs();
+    for second in [0, 1, cap - 1] {
+        case.clock.store(second, Ordering::Relaxed);
+        assert!(!case.repeats(), "{text}: after {second} s");
+    }
+    let lines = logs.lines_with(NOT_YET);
+    assert_eq!(lines.len(), 1, "one bounded line: {lines:?}");
+    assert!(lines[0].contains(&text), "{lines:?}");
+    case.clock.store(cap, Ordering::Relaxed);
+    for _ in 0..3 {
+        assert!(case.repeats(), "{text}: the cap is the end");
+    }
+    let ended = logs.lines_with(NEVER_LEARNED);
+    assert_eq!(ended.len(), 1, "one line per wait: {ended:?}");
+    assert!(ended[0].contains("waited_s=600"), "{ended:?}");
+    assert_eq!(logs.lines_with(UNREAD_CHECKPOINT), Vec::<String>::new());
+    assert_eq!(logs.lines_with(DISK), Vec::<String>::new());
+}
+
+#[test]
+fn a_busy_execution_is_waited_for() {
+    waits_for_a_passing_error(|| QuilError::PrivateExecutionBusy("all are taken".into()));
+}
+
+#[test]
+fn a_stopped_execution_is_waited_for() {
+    waits_for_a_passing_error(|| QuilError::StorageWorkStopped("the turn is over".into()));
+}
+
+#[test]
+fn an_executing_parent_is_waited_for() {
+    waits_for_a_passing_error(|| QuilError::ParentExecuting("the tip moved".into()));
+}
+
+/// The checkpoint commits between the read of its header and its execution,
+/// which then fails: its header is read again.
+#[test]
+fn a_checkpoint_committed_meanwhile_is_waited_for() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let case = Case::drained(Closing::Split, 0);
+    let (clock, filter) = (case.source.clock.clone(), case.session.filter.clone());
+    let last = clock
+        .get_shard_clock_frame(&filter, case.checkpoint.frame, false)
+        .unwrap();
+    let digest = case.checkpoint.digest;
+    case.unexecuted(move || {
+        let txn = clock.new_transaction(false).unwrap();
+        let number = last.header.as_ref().unwrap().frame_number;
+        clock
+            .stage_shard_clock_frame(&digest, &last, txn.as_ref())
+            .unwrap();
+        clock
+            .commit_shard_clock_frame(&filter, number, &digest, txn.as_ref(), false)
+            .unwrap();
+        txn.commit().unwrap();
+        unavailable("the checkpoint is below the materialized tip")
+    });
+    assert!(!case.repeats(), "frame 1 is still to be executed");
+    assert_eq!(logs.lines_with(UNREAD_CHECKPOINT), Vec::<String>::new());
+}
+
+/// While a state sync installs, GLOBAL's records cannot be read: a session
+/// known to close for a split waits, one that closes for a membership change
+/// does not.
+#[test]
+fn an_installing_global_sync_is_waited_for() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let case = Case::drained(Closing::Split, 0);
+    assert!(!case.repeats());
+    begin_global_sync(&case.global);
+    assert!(!case.repeats(), "the sync says nothing of the frames");
+    assert_eq!(logs.lines_with(NOT_YET).len(), 1);
+    case.clock
+        .store(RESEAL_WAIT_CAP.as_secs(), Ordering::Relaxed);
+    assert!(case.repeats(), "the cap is the end");
+
+    // Known from the read of the parent that precedes every repeated seal.
+    let case = Case::drained(Closing::Merge, 0);
+    let _ = (case.source.tip_reader())(case.above);
+    begin_global_sync(&case.global);
+    assert!(!case.repeats(), "the first turn meets the sync");
+    assert_eq!(logs.lines_with(DISK), Vec::<String>::new());
+}
+
+#[test]
+fn a_membership_change_does_not_wait_for_a_global_sync() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let case = Case::drained(Closing::Membership, 0);
+    let _ = (case.source.tip_reader())(case.above);
+    begin_global_sync(&case.global);
+    assert!(case.repeats());
+    assert_eq!(logs.lines_with(DISK), Vec::<String>::new());
+}
+
+/// A storage error does not pass: the seal is repeated at once, and one line
+/// sends the operator to the disk. Any other failure names the stores alone.
+#[test]
+fn a_storage_error_is_not_waited_for() {
+    type Failure = fn() -> QuilError;
+    let failures: [(Failure, bool); 3] = [
+        (|| QuilError::Store("corrupt block".into()), true),
+        (
+            || QuilError::Io(std::io::Error::other("unreadable sector")),
+            true,
+        ),
+        (|| unavailable("the frame does not execute"), false),
+    ];
+    for (error, disk) in failures {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logs = logs.install();
+        let text = error().to_string();
+        let case = Case::drained(Closing::Split, 0);
+        case.unexecuted(error);
+        for _ in 0..3 {
+            assert!(case.repeats(), "{text}: nothing to wait for");
+        }
+        let lines = logs.lines_with(UNREAD_CHECKPOINT);
+        assert_eq!(lines.len(), 1, "one bounded line: {lines:?}");
+        assert!(lines[0].contains(&text), "{lines:?}");
+        assert!(lines[0].contains("check this node's shard and GLOBAL stores"));
+        assert_eq!(lines[0].contains(DISK), disk, "{lines:?}");
+    }
+}
+
+/// Nor does an execution that is busy hide that the checkpoint's own frame
+/// cannot be read.
+#[test]
+fn a_storage_error_is_named_while_the_execution_is_busy() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let case = Case::drained(Closing::Split, 0);
+    case.unexecuted(|| QuilError::PrivateExecutionBusy("all are taken".into()));
+    case.shard.fail_header_reads(true);
+    assert!(case.repeats(), "nothing to wait for");
+    let lines = logs.lines_with(UNREAD_CHECKPOINT);
+    assert_eq!(lines.len(), 1, "one bounded line: {lines:?}");
+    for text in ["injected header read failure", DISK] {
+        assert!(lines[0].contains(text), "{text} missing: {lines:?}");
+    }
 }

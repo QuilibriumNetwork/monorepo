@@ -391,11 +391,18 @@ impl HandoffProposer {
             step,
             context,
             FRAMES_NOT_CARRIED,
-            format!(
-                "frame {} with requests, GLOBAL executed through {}, checkpoint frame {}, GLOBAL \
-                 frame {} of {}",
-                left.requested, left.executed, seal.checkpoint.frame, left.global, left.expires,
-            ),
+            if left.is_unread() {
+                format!(
+                    "the frames up to checkpoint frame {} cannot be read for now",
+                    seal.checkpoint.frame,
+                )
+            } else {
+                format!(
+                    "frame {} with requests, GLOBAL executed through {}, checkpoint frame {}, \
+                     GLOBAL frame {} of {}",
+                    left.requested, left.executed, seal.checkpoint.frame, left.global, left.expires,
+                )
+            },
         );
         Some(RESEAL_WAIT_POLL.into())
     }
