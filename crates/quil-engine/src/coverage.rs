@@ -652,6 +652,17 @@ pub const MERGE_MAX_SIZE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// leave some empty.
 pub const MERGE_MAX_LEAVES: usize = 16;
 
+/// The fewest storage leaves of a merged shard whose halves have these sizes.
+/// A shard over one leaf's size splits in two at least, so no leaf of it spans
+/// both halves, and each half fills its own, an empty one too.
+fn least_merged_leaves(halves: [u64; 2]) -> u64 {
+    const LEAF: u64 = crate::app_shard_metadata::LEAF_MAX_BYTES;
+    if halves[0].saturating_add(halves[1]) <= LEAF {
+        return 1;
+    }
+    halves.iter().map(|size| size.div_ceil(LEAF).max(1)).sum()
+}
+
 impl CoverageMonitor {
     pub fn new(
         prover_registry: Arc<dyn ProverRegistry>,
@@ -1377,8 +1388,11 @@ impl CoverageMonitor {
                 last.insert(parent, frame_number);
                 continue;
             }
-            // LEAF gate: the merged shard's seal must fit a GLOBAL frame.
+            // LEAF gate: the merged shard's seal must fit a GLOBAL frame. The
+            // sizes alone may tell that it cannot, also over a tree this node
+            // cannot count.
             let leaves = match &leaf_counter {
+                _ if least_merged_leaves([e0.size, e1.size]) > MERGE_MAX_LEAVES as u64 => Ok(None),
                 Some(count) => count(&parent, [*e0, *e1], frame_number),
                 None => Err(quil_types::error::QuilError::ExecutionUnavailable(
                     "no storage leaf counter installed".into(),
@@ -2796,6 +2810,42 @@ pub(crate) mod tests {
             merge_events(&dist).is_empty(),
             "16GiB gate must block the merge"
         );
+    }
+
+    /// Halves of 8.5 and 7.5 GiB pass the size gate, but no leaf holds over
+    /// [`crate::app_shard_metadata::LEAF_MAX_BYTES`] or spans both halves:
+    /// the merged shard has at least 9 + 8 leaves, over the 16 whose seal
+    /// fits a GLOBAL frame, whatever this node counts in its trees.
+    #[test]
+    fn a_merge_of_at_least_17_leaves_is_not_proposed() {
+        let parent = vec![0xB4u8; 32];
+        let sizes = [17u64 << 29, 15 << 29];
+        assert_eq!(sizes.iter().sum::<u64>(), MERGE_MAX_SIZE_BYTES);
+        let inv = vec![
+            entry(child(&parent, 0x00), sizes[0], 1),
+            entry(child(&parent, 0x80), sizes[1], 1),
+        ];
+        let (monitor, dist) = build_merge_monitor();
+        monitor.propose_merge_rebalance(100, &inv);
+        assert!(
+            merge_events(&dist).is_empty(),
+            "OVER-BOUND: 17 leaves proposed"
+        );
+    }
+
+    #[test]
+    fn the_fewest_leaves_of_a_merge_follow_from_its_halves() {
+        let leaf = crate::app_shard_metadata::LEAF_MAX_BYTES;
+        for (halves, leaves) in [
+            ([0, leaf], 1),
+            ([1, leaf], 2),
+            ([0, leaf + 1], 3),
+            ([8 * leaf, 8 * leaf], 16),
+            ([8 * leaf + 1, 8 * leaf - 1], 17),
+            ([u64::MAX, u64::MAX], 2 * u64::MAX.div_ceil(leaf)),
+        ] {
+            assert_eq!(least_merged_leaves(halves), leaves, "{halves:?}");
+        }
     }
 
     #[test]

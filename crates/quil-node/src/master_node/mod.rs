@@ -771,11 +771,10 @@ pub(crate) async fn start(
                 // retargeted at the sub-shard.
                 let sub_shard_leaves = crdt_pr
                     .sub_shard_metadata_for_filter(filter)
-                    .map(|m| m.leaf_count)
-                    .unwrap_or(0);
+                    .map(|m| m.leaf_count);
                 tracing::info!(
                     filter = hex::encode(filter),
-                    sub_shard_leaves,
+                    sub_shard_leaves = ?sub_shard_leaves,
                     parent_bits_len = parent_bits.len(),
                     "split-proposer: sub-shard (byte-suffix) leaf count for the over-crowded shard"
                 );

@@ -57,11 +57,13 @@ pub use commit_gate::CommitGate;
 pub use commit_timing::TreeCommitTiming;
 pub use forest::tree_generation;
 pub use forest::{
-    node_size_sum, rollup_phase_roots, subtree_leaf_count, subtree_size, Forest, HeadPoint,
-    MissingPart, Phase, ShardRoots, SplitBifurcation, SubtreeRootMismatch, TreeGap, WrittenHeads,
-    PHASES,
+    node_size_sum, rollup_phase_roots, subtree_leaf_count, subtree_leaf_count_checked,
+    subtree_size, Forest, HeadPoint, MissingPart, Phase, ShardRoots, SplitBifurcation,
+    SubtreeRootMismatch, TreeGap, WrittenHeads, PHASES,
 };
-pub use lost_nodes::{LostNode, LostNodes, LostRoot, Proven, RebuildLimits, RecoveredSize};
+pub use lost_nodes::{
+    LostNode, LostNodes, LostParts, LostRoot, Proven, RebuildLimits, RecoveredSize, Unproven,
+};
 pub use scope::ScopeDeletion;
 pub use storage_health::{DiskThresholds, StoreRole};
 pub use sync::{

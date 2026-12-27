@@ -1566,6 +1566,45 @@ mod tests {
         filters
     }
 
+    /// The store as a restarted node opens it.
+    fn reopen(
+        db: &quil_store::RocksDb,
+        store: &Arc<quil_store::RocksHypergraphStore>,
+    ) -> HypergraphCrdt {
+        let crdt = HypergraphCrdt::new(
+            store.clone(),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        );
+        crdt.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        crdt.set_unified_tree(true);
+        crdt
+    }
+
+    /// Lose the last node one level deep of the app's adds.
+    fn lose_last_node(db: &quil_store::RocksDb) {
+        let mut prefix = quil_store::FOREST_NAMESPACE.to_vec();
+        prefix.extend_from_slice(&[3, 33, quil_forest::Phase::VertexAdds as u8]);
+        prefix.extend_from_slice(&APP);
+        prefix.push(b'n');
+        // Then the node's version and its depth, eight bytes each.
+        let depth = prefix.len() + 8;
+        let node = db
+            .inner()
+            .iterator(rocksdb::IteratorMode::From(
+                &prefix,
+                rocksdb::Direction::Forward,
+            ))
+            .map(|row| row.unwrap().0)
+            .take_while(|key| key.starts_with(&prefix))
+            .filter(|key| key[depth..depth + 8] == 1u64.to_le_bytes())
+            .last()
+            .expect("a node one level deep");
+        db.inner().delete(&node).unwrap();
+    }
+
     /// A subtree the store lost a node of is not an empty one: the
     /// confinement that drops it records its lineage.
     #[test]
@@ -1588,25 +1627,8 @@ mod tests {
         let mut both = vec![served[0].clone(), dropped.clone()];
         both.sort();
         assert_eq!(drop_record_filters(&crdt), both);
-        // The node at the dropped shard's path: the last one level deep.
-        let mut prefix = quil_store::FOREST_NAMESPACE.to_vec();
-        prefix.extend_from_slice(&[3, 33, quil_forest::Phase::VertexAdds as u8]);
-        prefix.extend_from_slice(&APP);
-        prefix.push(b'n');
-        // Then the node's version and its depth, eight bytes each.
-        let depth = prefix.len() + 8;
-        let node = db
-            .inner()
-            .iterator(rocksdb::IteratorMode::From(
-                &prefix,
-                rocksdb::Direction::Forward,
-            ))
-            .map(|row| row.unwrap().0)
-            .take_while(|key| key.starts_with(&prefix))
-            .filter(|key| key[depth..depth + 8] == 1u64.to_le_bytes())
-            .last()
-            .expect("a node one level deep");
-        db.inner().delete(&node).unwrap();
+        // The node at the dropped shard's path.
+        lose_last_node(&db);
         assert_eq!(
             drop_record_filters(&crdt),
             both,
@@ -1664,6 +1686,38 @@ mod tests {
             leaves(&reopened).is_err(),
             "an unreadable half was taken for an empty one"
         );
+    }
+
+    /// A worker whose store lost a tree node still reports what it committed:
+    /// its shard as held data, and the one below the lost node as unknown.
+    #[test]
+    fn a_shard_over_a_lost_node_still_counts_as_held() {
+        let (db, store, crdt, held, quiet) = lineage_store();
+        for key in [2, 129, 130] {
+            crdt.add_vertex(&location(key), &[key; 48]).unwrap();
+        }
+        crdt.commit(2).unwrap();
+        let below = quil_forest::encode_shard_bit_path(&APP, &[true, false, false, false]);
+        let has = |filter: &[u8]| {
+            crate::app_shard_metadata::has_committed_shard_data(&reopen(&db, &store), filter)
+        };
+        assert_eq!(
+            [has(&held), has(&quiet), has(&below)],
+            [Some(true); 3],
+            "read, all are held"
+        );
+        lose_last_node(&db);
+        assert_eq!(has(&held), Some(true), "the half without a loss");
+        assert_eq!(
+            has(&below),
+            None,
+            "LOST-UNREPORTED: an unread shard was reported as empty or read"
+        );
+        let mut kept = held_shards(&reopen(&db, &store)).unwrap().held;
+        kept.sort();
+        let mut both = vec![(held, 4), (quiet, 3)];
+        both.sort();
+        assert_eq!(kept, both, "LOST-UNREPORTED: a shard was let go");
     }
 
     /// A lineage whose subtree holds no leaf gets no dropped-lineage record.

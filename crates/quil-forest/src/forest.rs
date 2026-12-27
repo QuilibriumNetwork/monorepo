@@ -20,10 +20,14 @@ use jmt::{KeyHash, OwnedValue, Sha256Jmt, Version};
 use sha2::{Digest, Sha256};
 
 use crate::commit_timing::{TimedReader, TreeCommitTiming};
-use crate::lost_nodes::{LostNodes, LostRoot, RebuildLimits, RecoveredSize, Recovery};
+use crate::lost_nodes::{LostParts, RebuildLimits, RecoveredSize, Recovery};
 use crate::overlay::KvStore;
 use crate::store::{stored_leaf_size, SizeIndex, Sweep};
 use crate::{commit_pruning, ForestStore, MemTreeStore, RocksTreeStore, TreeId};
+
+#[cfg(any(test, feature = "test-utils"))]
+#[path = "forest_damage.rs"]
+mod damage;
 
 /// A per-tree store the forest opens on demand, over either RocksDB or an
 /// in-memory backing. A concrete enum (not a trait object) so JMT's generic
@@ -98,6 +102,14 @@ impl TreeStore {
         match self {
             TreeStore::Rocks(s) => s.in_overlay(),
             TreeStore::Mem(_) => false,
+        }
+    }
+
+    /// See [`RocksTreeStore::probe_node`].
+    pub(crate) fn probe_node(&self, node_key: &NodeKey) -> Result<()> {
+        match self {
+            TreeStore::Rocks(s) => s.probe_node(node_key),
+            TreeStore::Mem(_) => Ok(()),
         }
     }
 }
@@ -678,7 +690,7 @@ fn descend_checked<R: TreeReader>(
 /// [`subtree_leaf_count`], where a node the tree names and the store does not
 /// hold is an error, not an empty subtree. `None` when the store holds no
 /// root at `version`.
-fn subtree_leaf_count_checked<R: TreeReader>(
+pub fn subtree_leaf_count_checked<R: TreeReader>(
     reader: &R,
     version: u64,
     bit_path: &[bool],
@@ -1762,36 +1774,58 @@ impl Forest {
 
     /// [`Self::app_subtree_size`], where the part under a lost or unreadable
     /// node is summed from the stored leaf values, if those give the hash
-    /// recorded of the node ([`LostNodes`]). A subtree the store holds whole
-    /// is read as [`Self::app_subtree_size`] reads it. `root` tells of a root
-    /// the store does not hold, given whether its read failed.
+    /// recorded of the node ([`crate::LostNodes`]). A subtree the store holds whole
+    /// is read as [`Self::app_subtree_size`] reads it.
     ///
-    /// Only leaf values that cannot be read are an error; in an execution
-    /// overlay any failed read is, as it discards the branch.
+    /// Only leaf values that cannot be read are an error, and for sizes that
+    /// are stored ([`LostParts::stored`]) those of a missing node are not; in
+    /// an execution overlay any failed read is, as it discards the branch.
     pub fn app_subtree_size_recovered(
         &self,
         app_address: &[u8],
         phase: Phase,
         version: u64,
         bit_path: &[bool],
-        memory: &LostNodes,
-        root: &dyn Fn(bool) -> LostRoot,
+        parts: &LostParts,
     ) -> Result<RecoveredSize> {
+        let mut read =
+            self.app_subtree_sizes_recovered(app_address, phase, version, &[bit_path], parts)?;
+        read.pop()
+            .ok_or_else(|| anyhow::anyhow!("no size for the path asked"))
+    }
+
+    /// [`Self::app_subtree_size_recovered`] under each of `bit_paths`, where
+    /// the leaves of a lost node are read once for all of them.
+    pub fn app_subtree_sizes_recovered(
+        &self,
+        app_address: &[u8],
+        phase: Phase,
+        version: u64,
+        bit_paths: &[&[bool]],
+        parts: &LostParts,
+    ) -> Result<Vec<RecoveredSize>> {
         let id = TreeId::shard_phase(app_address, phase);
         let (store, tree) = (self.store(&id), id.prefix());
-        if !memory.knows(&tree) {
-            match subtree_size_with_gap(&store, version, bit_path) {
-                Ok((size, None)) => {
-                    return Ok(RecoveredSize {
-                        size,
-                        ..RecoveredSize::default()
-                    })
+        let mut recovery = Recovery::new(&store, tree.clone(), parts, version);
+        // In the order of their bits, all under one node come together.
+        let mut order: Vec<usize> = (0..bit_paths.len()).collect();
+        order.sort_by_key(|i| bit_paths[*i]);
+        let mut sizes = vec![RecoveredSize::default(); bit_paths.len()];
+        for i in order {
+            let bits = bit_paths[i];
+            if !parts.memory.knows(&tree) {
+                match subtree_size_with_gap(&store, version, bits) {
+                    Ok((size, None)) => {
+                        sizes[i].size = size;
+                        continue;
+                    }
+                    Err(error) if store.in_overlay() => return Err(error),
+                    Ok((_, Some(_))) | Err(_) => {}
                 }
-                Err(error) if store.in_overlay() => return Err(error),
-                Ok((_, Some(_))) | Err(_) => {}
             }
+            sizes[i] = recovery.size(bits)?;
         }
-        Recovery::size(&store, tree, memory, version, bit_path, root)
+        Ok(sizes)
     }
 
     /// Count this forest's database as damaged until a restart: it lost data

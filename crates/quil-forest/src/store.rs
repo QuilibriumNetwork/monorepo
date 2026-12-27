@@ -99,6 +99,7 @@ impl MemTreeStore {
             rows: u64::MAX,
             leaves: max_leaves,
             bytes: max_bytes,
+            ..RebuildLimits::default()
         };
         let sweep = self.sweep_leaves(version, first, last, after, &limits)?;
         Ok((sweep.leaves, sweep.more))
@@ -529,6 +530,7 @@ impl RocksTreeStore {
             rows: u64::MAX,
             leaves: max_leaves,
             bytes: max_bytes,
+            ..RebuildLimits::default()
         };
         let sweep = self.sweep_leaves(version, first, last, after, &limits)?;
         Ok((sweep.leaves, sweep.more))
@@ -627,6 +629,21 @@ impl RocksTreeStore {
     /// discards the branch.
     pub(crate) fn in_overlay(&self) -> bool {
         matches!(self.db, KvStore::Overlay(_))
+    }
+
+    /// Whether the row of a node that failed to read reads now, absent or
+    /// not. In an execution overlay the row is read beside it, so a failure
+    /// does not count against the branch.
+    pub(crate) fn probe_node(&self, node_key: &NodeKey) -> Result<()> {
+        let key = self.node_key_bytes(node_key);
+        let row = match &self.db {
+            KvStore::Rocks(_) => self.db.get(key)?,
+            KvStore::Overlay(overlay) => overlay.probe(&key)?,
+        };
+        if let Some(row) = row {
+            borsh::from_slice::<Node>(&row)?;
+        }
+        Ok(())
     }
 
     /// One-time backfill of the `TAG_SIZE` Merkle-sum index over the whole tree at

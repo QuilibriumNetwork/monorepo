@@ -195,7 +195,9 @@ pub async fn run_query_shards(
             .iter()
             .map(|s| grid_prefix_bits(&s.prefix).1)
             .collect();
-        let forest_by_bits: std::collections::HashMap<Vec<bool>, u64> = match forest_version {
+        // `None` for a shard whose nodes the archive lacks or did not send.
+        let forest_by_bits: std::collections::HashMap<Vec<bool>, Option<u64>> = match forest_version
+        {
             Some(ver) => {
                 let fc = client.clone();
                 let handle = tokio::runtime::Handle::current();
@@ -204,8 +206,12 @@ pub async fn run_query_shards(
                     let reader = quil_rpc::RemoteTreeReader::new(fc, handle, quil_vec, 0);
                     bits_owned
                         .iter()
-                        .map(|b| quil_forest::subtree_leaf_count(&reader, ver, b).unwrap_or(0))
-                        .collect::<Vec<u64>>()
+                        .map(|b| {
+                            quil_forest::subtree_leaf_count_checked(&reader, ver, b)
+                                .ok()
+                                .flatten()
+                        })
+                        .collect::<Vec<Option<u64>>>()
                 })
                 .await
                 .unwrap_or_default();
@@ -215,11 +221,12 @@ pub async fn run_query_shards(
         };
 
         // Decode every row to (bits, size, data_shards, mat, latest, forest_leaves).
-        let mut rows: Vec<(Vec<bool>, u128, u64, u64, u64, u64)> = shards
+        type Row = (Vec<bool>, u128, u64, u64, u64, Option<u64>);
+        let mut rows: Vec<Row> = shards
             .iter()
             .map(|s| {
                 let (_enc, bits) = grid_prefix_bits(&s.prefix);
-                let forest = forest_by_bits.get(&bits).copied().unwrap_or(0);
+                let forest = forest_by_bits.get(&bits).copied().flatten();
                 (
                     bits,
                     be_to_u128(&s.size),
@@ -245,9 +252,13 @@ pub async fn run_query_shards(
             .filter(|p| paths.iter().any(|o| o.len() > p.len() && o.starts_with(p)))
             .count();
         let total_size: u128 = rows.iter().map(|(_, sz, ..)| *sz).sum();
-        let total_forest: u64 = rows.iter().map(|(.., f)| *f).sum();
+        let total_forest: u64 = rows.iter().filter_map(|(.., f)| *f).sum();
+        let forest_unknown = rows.iter().filter(|(.., f)| f.is_none()).count();
         let size_nonzero = rows.iter().filter(|(_, sz, ..)| *sz > 0).count();
-        let forest_nonzero = rows.iter().filter(|(.., f)| *f > 0).count();
+        let forest_nonzero = rows
+            .iter()
+            .filter(|(.., f)| f.is_some_and(|f| f > 0))
+            .count();
         let mat_nonzero = rows.iter().filter(|(_, _, _, m, _, _)| *m > 0).count();
         let latest_nonzero = rows.iter().filter(|(_, _, _, _, l, _)| *l > 0).count();
 
@@ -266,20 +277,23 @@ pub async fn run_query_shards(
             overlaps
         );
         println!(
-            "  FOREST leaves (truth): {} rows>0 of {} | total={}",
+            "  FOREST leaves (truth): {} rows>0 of {} | unknown: {} | total={}",
             forest_nonzero,
             rows.len(),
+            forest_unknown,
             total_forest
         );
         println!(
             "  sub_meta size (index): {} rows>0 | total={} | mat_frame>0: {} | latest_frame>0: {}",
             size_nonzero, total_size, mat_nonzero, latest_nonzero
         );
-        // Any shard with real forest data OR a nonzero size index — the discrepancy
+        // Any shard with real or unknown forest data OR a nonzero size index — the discrepancy
         // between the two columns is the rebucket bug's footprint.
-        for (bits, sz, ds, mat, latest, forest) in
-            rows.iter().filter(|(_, sz, .., f)| *sz > 0 || *f > 0)
+        for (bits, sz, ds, mat, latest, forest) in rows
+            .iter()
+            .filter(|(_, sz, .., f)| *sz > 0 || *f != Some(0))
         {
+            let forest = forest.map_or("?".to_string(), |leaves| leaves.to_string());
             println!(
                 "    {:<12} forest_leaves={forest:<12} sub_meta_size={sz:<14} data_shards={ds} mat={mat} latest={latest}",
                 bits_str(bits)
