@@ -75,9 +75,9 @@ fn unavailable(message: &str) -> QuilError {
 fn write<'a, T>(
     patience: &quil_types::lock_patience::Patience,
     lock: &'a RwLock<T>,
-    name: &str,
+    name: &'static str,
 ) -> Result<RwLockWriteGuard<'a, T>> {
-    patience.write(lock).ok_or_else(|| {
+    patience.write(name, lock).ok_or_else(|| {
         QuilError::ExecutionUnavailable(format!(
             "execution adoption metadata is busy or poisoned: {name}"
         ))
@@ -110,7 +110,7 @@ impl ExecutionCapture<'_> {
             hook();
         }
         Patience::for_duration(FOREST_READER_PATIENCE)
-            .write(&self.source.forest)
+            .write("forest", &self.source.forest)
             .is_some()
     }
 
@@ -235,9 +235,11 @@ impl ExecutionCapture<'_> {
         let bit_paths = write(&patience, &source.app_shard_bit_paths, "shard bit paths")?;
         let shard_metadata = write(&patience, &source.shard_metadata, "shard metadata")?;
         let sizes = write(&patience, &source.sub_meta, "shard sizes")?;
-        let covered = patience.read(&source.covered_prefix).ok_or_else(|| {
-            unavailable("execution adoption metadata is busy or poisoned: covered prefix")
-        })?;
+        let covered = patience
+            .read("covered prefix", &source.covered_prefix)
+            .ok_or_else(|| {
+                unavailable("execution adoption metadata is busy or poisoned: covered prefix")
+            })?;
         if *covered != state.covered {
             return Err(unavailable(
                 "private execution changed node coverage policy",

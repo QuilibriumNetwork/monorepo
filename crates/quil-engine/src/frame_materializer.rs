@@ -4299,7 +4299,7 @@ fn wait_out_busy_proof_worker<T>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// What `act` logs on this thread, at info and above.

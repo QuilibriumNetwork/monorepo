@@ -142,9 +142,10 @@ impl HypergraphCrdt {
     }
 
     pub fn lock_execution_capture(&self) -> Result<ExecutionCapture<'_>> {
-        let forest = self.forest_write_lock.lock().map_err(|_| {
-            QuilError::ExecutionUnavailable("execution capture forest lock poisoned".into())
-        })?;
+        let forest = quil_types::lock_wait::lock("forest writer", &self.forest_write_lock)
+            .map_err(|_| {
+                QuilError::ExecutionUnavailable("execution capture forest lock poisoned".into())
+            })?;
         let commit = self.commit_lock.lock().map_err(|_| {
             QuilError::ExecutionUnavailable("execution capture commit lock poisoned".into())
         })?;

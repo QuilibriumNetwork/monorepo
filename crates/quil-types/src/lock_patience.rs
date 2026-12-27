@@ -9,6 +9,8 @@
 //! a publication takes then, the prover registry's and the GLOBAL frame
 //! cache's, are waited for without a deadline. Their readers only copy from
 //! memory, and take no lock that the publication holds.
+//!
+//! Each names the lock it takes, for [`crate::lock_wait`]'s record of a wait.
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -38,22 +40,48 @@ impl Patience {
 
     /// `None` when poisoned, or still held for writing when the deadline
     /// passes.
-    pub fn read<'a, T>(&self, lock: &'a RwLock<T>) -> Option<RwLockReadGuard<'a, T>> {
-        self.retry(|| lock.try_read())
+    pub fn read<'a, T>(
+        &self,
+        name: &'static str,
+        lock: &'a RwLock<T>,
+    ) -> Option<RwLockReadGuard<'a, T>> {
+        self.retry(name, || None, || lock.try_read())
     }
 
     /// `None` when poisoned, or still held when the deadline passes.
-    pub fn write<'a, T>(&self, lock: &'a RwLock<T>) -> Option<RwLockWriteGuard<'a, T>> {
-        self.retry(|| lock.try_write())
+    pub fn write<'a, T>(
+        &self,
+        name: &'static str,
+        lock: &'a RwLock<T>,
+    ) -> Option<RwLockWriteGuard<'a, T>> {
+        self.retry(name, || None, || lock.try_write())
     }
 
     /// `None` when poisoned, or still held when the deadline passes.
-    pub fn lock<'a, T>(&self, lock: &'a Mutex<T>) -> Option<MutexGuard<'a, T>> {
-        self.retry(|| lock.try_lock())
+    pub fn lock<'a, T>(&self, name: &'static str, lock: &'a Mutex<T>) -> Option<MutexGuard<'a, T>> {
+        self.lock_held_by(name, lock, || None)
     }
 
-    fn retry<G>(&self, mut attempt: impl FnMut() -> Result<G, TryLockError<G>>) -> Option<G> {
+    /// [`Self::lock`], where `holder` can tell who holds it. Asked at most
+    /// once, and only on a thread that collects its waits.
+    pub fn lock_held_by<'a, T>(
+        &self,
+        name: &'static str,
+        lock: &'a Mutex<T>,
+        holder: impl FnOnce() -> Option<String>,
+    ) -> Option<MutexGuard<'a, T>> {
+        self.retry(name, holder, || lock.try_lock())
+    }
+
+    fn retry<G>(
+        &self,
+        name: &'static str,
+        holder: impl FnOnce() -> Option<String>,
+        mut attempt: impl FnMut() -> Result<G, TryLockError<G>>,
+    ) -> Option<G> {
         let mut pause = Duration::from_micros(100);
+        let mut holder = Some(holder);
+        let mut _wait = None;
         loop {
             match attempt() {
                 Ok(guard) => return Some(guard),
@@ -62,6 +90,9 @@ impl Patience {
                     let now = Instant::now();
                     if now >= self.deadline {
                         return None;
+                    }
+                    if let Some(holder) = holder.take() {
+                        _wait = Some(crate::lock_wait::wait(name, holder));
                     }
                     std::thread::sleep(pause.min(self.deadline - now));
                     pause = (pause * 2).min(Duration::from_millis(10));
@@ -94,7 +125,7 @@ mod tests {
         });
         taken_rx.recv().unwrap();
         assert!(
-            Patience::new().write(&lock).is_some(),
+            Patience::new().write("test", &lock).is_some(),
             "a brief reader is waited out"
         );
         reader.join().unwrap();
@@ -102,7 +133,7 @@ mod tests {
         let _guard = lock.read().unwrap();
         let started = Instant::now();
         assert!(Patience::for_duration(Duration::from_millis(30))
-            .write(&lock)
+            .write("test", &lock)
             .is_none());
         assert!(started.elapsed() >= Duration::from_millis(30));
     }
@@ -117,7 +148,7 @@ mod tests {
         })
         .join();
         let started = Instant::now();
-        assert!(Patience::new().lock(&lock).is_none());
+        assert!(Patience::new().lock("test", &lock).is_none());
         assert!(started.elapsed() < LOCK_PATIENCE);
     }
 }

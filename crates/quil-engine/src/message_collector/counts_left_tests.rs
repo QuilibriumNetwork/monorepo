@@ -224,6 +224,7 @@ fn share_full_refusals_left_are_logged_and_an_idle_episode_ends() {
             capacity_sender: None,
             sender: None,
             unverified: (0, 0),
+            unverified_why: UnverifiedWhy::default(),
             unverified_sender: None,
         };
         mc.note_share_full(now, state, || ShareFullDetail {

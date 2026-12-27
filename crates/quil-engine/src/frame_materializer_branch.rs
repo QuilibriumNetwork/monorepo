@@ -438,10 +438,9 @@ impl FrameMaterializer {
         {
             return Err(unavailable("materializer provider store mismatch"));
         }
-        let halt_guard = self
-            .coverage_halt_durations
-            .lock()
-            .map_err(|_| unavailable("materializer coverage metadata poisoned"))?;
+        let halt_guard =
+            quil_types::lock_wait::lock("coverage metadata", &self.coverage_halt_durations)
+                .map_err(|_| unavailable("materializer coverage metadata poisoned"))?;
         let entries = halt_guard
             .len()
             .checked_add(2)

@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use quil_forest::WRITE_BARRIER;
+use quil_types::lock_wait::{Collecting, LockWait};
+
 /// Work that took longer than this is logged with its steps.
 const SLOW: Duration = Duration::from_secs(5);
 
@@ -118,6 +121,116 @@ fn log_summary(due: Option<(u64, Vec<KindSummary>)>) {
     }
 }
 
+/// What one step spent outside its own work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StepSplit {
+    pub(crate) step: &'static str,
+    /// By lock: a lock found free is not among them.
+    pub(crate) locks: Vec<LockWait>,
+    /// In the store's own writes, their sync to the drive included.
+    pub(crate) commit: Duration,
+}
+
+impl StepSplit {
+    pub(crate) fn lock_wait(&self) -> Duration {
+        self.locks.iter().map(|wait| wait.waited).sum()
+    }
+}
+
+/// Divides the steps of work that stays on one thread. Work it hands to
+/// other threads counts as the step's own.
+struct Split {
+    waits: Collecting,
+    /// [`quil_forest::thread_store_write_time`] when the last step closed.
+    written: Duration,
+    /// The steps with a lock wait or a store write, in order.
+    steps: Vec<StepSplit>,
+}
+
+impl Split {
+    fn start() -> Self {
+        Self {
+            waits: quil_types::lock_wait::collect(),
+            written: quil_forest::thread_store_write_time(),
+            steps: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, step: &'static str) {
+        let written = quil_forest::thread_store_write_time();
+        let split = StepSplit {
+            step,
+            locks: self.waits.take(),
+            commit: written.saturating_sub(self.written),
+        };
+        self.written = written;
+        if !split.locks.is_empty() || !split.commit.is_zero() {
+            self.steps.push(split);
+        }
+    }
+
+    fn lock_wait(&self) -> Duration {
+        self.steps.iter().map(StepSplit::lock_wait).sum()
+    }
+
+    fn commit(&self) -> Duration {
+        self.steps.iter().map(|split| split.commit).sum()
+    }
+
+    /// (step, lock, ms, holder), where a wait reached a millisecond.
+    fn lock_waits(&self) -> Vec<(&'static str, &'static str, u64, &str)> {
+        let waits = self.steps.iter().flat_map(|split| {
+            split.locks.iter().map(move |wait| {
+                let holder = wait.holder.as_deref().unwrap_or("holder not known");
+                (split.step, wait.lock, ms(wait.waited), holder)
+            })
+        });
+        waits.filter(|(_, _, ms, _)| *ms > 0).collect()
+    }
+
+    /// (step, ms), where the store's writes reached a millisecond.
+    fn commits(&self) -> Vec<(&'static str, u64)> {
+        let commits = self
+            .steps
+            .iter()
+            .map(|split| (split.step, ms(split.commit)));
+        commits.filter(|(_, ms)| *ms > 0).collect()
+    }
+
+    /// What the operator should look at, by the largest part of `total`.
+    fn check(&self, total: Duration) -> &'static str {
+        let (locks, commit) = (self.lock_wait(), self.commit());
+        let rest = total.saturating_sub(locks + commit);
+        if commit >= locks && commit >= rest {
+            return "the drive this node's store is on: the store's own commit and sync took the \
+                    largest part";
+        }
+        if rest > locks {
+            return "nothing if it stays rare: the largest part was this node's own work, no \
+                    recorded lock and no store commit; if it repeats, this node's load (CPU, \
+                    drive reads)";
+        }
+        let mut by_lock = BTreeMap::<_, Duration>::new();
+        for wait in self.steps.iter().flat_map(|split| &split.locks) {
+            *by_lock.entry(wait.lock).or_default() += wait.waited;
+        }
+        match by_lock.into_iter().max_by_key(|(_, waited)| *waited) {
+            Some((WRITE_BARRIER | "CRDT commit" | "forest writer", _)) => {
+                "nothing if it stays rare: another write to this node's store was in the way; if \
+                 it repeats, the drive the store is on"
+            }
+            _ => {
+                "nothing: this node's other work held a lock the publication needs, and it goes on \
+                 when that work lets go"
+            }
+        }
+    }
+}
+
+fn ms(duration: Duration) -> u64 {
+    duration.as_millis() as u64
+}
+
 pub(crate) struct StageClock {
     what: &'static str,
     frame: u64,
@@ -125,6 +238,7 @@ pub(crate) struct StageClock {
     last: Instant,
     steps: Vec<(&'static str, u128)>,
     slow: Duration,
+    split: Option<Split>,
 }
 
 impl StageClock {
@@ -142,7 +256,17 @@ impl StageClock {
             last: now,
             steps: Vec::new(),
             slow,
+            split: None,
         }
+    }
+
+    /// [`Self::start_after`], for a canonical publication: its line also
+    /// tells lock waits and store commits from the steps' own work. The work
+    /// and the clock stay on the calling thread.
+    pub(crate) fn start_publication(what: &'static str, frame: u64, slow: Duration) -> Self {
+        let mut clock = Self::start_after(what, frame, slow);
+        clock.split = Some(Split::start());
+        clock
     }
 
     /// Close the step that ends now.
@@ -151,12 +275,20 @@ impl StageClock {
         self.steps
             .push((step, now.duration_since(self.last).as_millis()));
         self.last = now;
+        if let Some(split) = &mut self.split {
+            split.mark(step);
+        }
     }
 }
 
 impl Drop for StageClock {
     fn drop(&mut self) {
         let total = self.started.elapsed();
+        if let Some(split) = &mut self.split {
+            split.mark("after last step");
+            #[cfg(test)]
+            tests::LAST_SPLIT.set(split.steps.clone());
+        }
         if total < self.slow {
             let due = with_summary(|summary| summary.take_due(Instant::now(), SUMMARY_INTERVAL));
             log_summary(due);
@@ -165,12 +297,18 @@ impl Drop for StageClock {
         note_slow(self.what, total);
         if total >= WARN_AFTER.max(self.slow) {
             let unfinished = self.last.elapsed().as_millis();
+            let split = self.split.as_ref();
             tracing::warn!(
                 what = self.what,
                 frame = self.frame,
                 total_ms = total.as_millis() as u64,
                 steps = ?self.steps,
                 after_last_step_ms = unfinished as u64,
+                lock_wait_ms = split.map(|split| ms(split.lock_wait())),
+                lock_waits = split.map(|split| tracing::field::debug(split.lock_waits())),
+                store_commit_ms = split.map(|split| ms(split.commit())),
+                store_commits = split.map(|split| tracing::field::debug(split.commits())),
+                check = split.map(|split| split.check(total)),
                 "slow GLOBAL step"
             );
         }
@@ -178,8 +316,104 @@ impl Drop for StageClock {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// The split of the last publication clock dropped on this thread.
+        pub(super) static LAST_SPLIT: std::cell::RefCell<Vec<StepSplit>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Runs `publish` and returns how the publication in it was split.
+    pub(crate) fn split_of(publish: impl FnOnce()) -> Vec<StepSplit> {
+        LAST_SPLIT.set(Vec::new());
+        publish();
+        LAST_SPLIT.take()
+    }
+
+    fn split(step: &'static str, lock: &'static str, waited: u64, commit: u64) -> StepSplit {
+        let holder = (lock == "frame lock").then(|| "execution in place".to_owned());
+        let waited = ms(waited);
+        StepSplit {
+            step,
+            locks: vec![LockWait {
+                lock,
+                holder,
+                waited,
+            }],
+            commit: ms(commit),
+        }
+    }
+
+    /// The line a clock with `steps` logs when it drops after `total_s`.
+    fn line(what: &'static str, total_s: u64, steps: Vec<StepSplit>) -> String {
+        crate::frame_materializer::tests::logged(|| {
+            let mut clock = StageClock::start_publication(what, 7, SLOW_EXECUTION);
+            clock.started -= Duration::from_secs(total_s);
+            clock.split.as_mut().unwrap().steps = steps;
+            drop(clock);
+        })
+    }
+
+    #[test]
+    fn a_slow_publications_line_tells_lock_waits_from_store_commits() {
+        let steps = || {
+            vec![
+                split("execute frame", "frame lock", 1500, 0),
+                split("publish", WRITE_BARRIER, 2500, 9000),
+            ]
+        };
+        let slow = line("split line", 20, steps());
+        for part in [
+            "slow GLOBAL step",
+            "lock_wait_ms=4000",
+            r#"("execute frame", "frame lock", 1500, "execution in place")"#,
+            r#"("publish", "store write barrier", 2500, "holder not known")"#,
+            "store_commit_ms=9000",
+            r#"store_commits=[("publish", 9000)]"#,
+        ] {
+            assert!(slow.contains(part), "SPLIT-LINE: no {part} in {slow}");
+        }
+        let fast = line("fast split line", 5, steps());
+        assert!(
+            !fast.contains("slow GLOBAL step ") && !fast.contains("lock_wait_ms"),
+            "the split logs no earlier than the line did: {fast}"
+        );
+        let plain = crate::frame_materializer::tests::logged(|| {
+            let mut clock = StageClock::start("plain line", 7);
+            clock.started -= Duration::from_secs(20);
+        });
+        assert!(
+            plain.contains("slow GLOBAL step") && !plain.contains("lock_wait_ms"),
+            "work that may change threads claims no split: {plain}"
+        );
+    }
+
+    #[test]
+    fn the_line_names_the_drive_only_for_the_stores_own_time() {
+        let check = |lock, waited, commit| {
+            let mut split_of = Split::start();
+            split_of.steps = vec![split("publish", lock, waited, commit)];
+            split_of.check(ms(10_000))
+        };
+        let commit = check("frame lock", 1000, 8000);
+        assert!(commit.starts_with("the drive"), "CHECK commit: {commit}");
+        for name in [WRITE_BARRIER, "CRDT commit", "forest writer"] {
+            let writer = check(name, 8000, 1000);
+            assert!(
+                writer.starts_with("nothing if it stays rare") && writer.contains("the drive"),
+                "CHECK {name}: {writer}"
+            );
+        }
+        let lock = check("frame lock", 8000, 1000);
+        assert!(
+            lock.starts_with("nothing:") && !lock.contains("drive"),
+            "CHECK lock: {lock}"
+        );
+        let own = check("frame lock", 1000, 1000);
+        assert!(own.contains("own work"), "CHECK own: {own}");
+    }
 
     #[test]
     fn steps_are_recorded_in_order() {

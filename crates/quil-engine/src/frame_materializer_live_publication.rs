@@ -118,7 +118,7 @@ impl FrameMaterializer {
             .frame_number;
         // Holds the frame lock (and, for a finalization, the execution lease):
         // votes and proposals on this node wait for it.
-        let mut timing = crate::stage_clock::StageClock::start_after(
+        let mut timing = crate::stage_clock::StageClock::start_publication(
             if write_clock {
                 "GLOBAL finalization publication"
             } else {
@@ -178,7 +178,11 @@ impl FrameMaterializer {
         // A conflict here discards an executed frame; wait out brief holders.
         let patience = quil_types::lock_patience::Patience::new();
         let frame_guard = patience
-            .lock(&self.frame_execution)
+            .lock_held_by(
+                "frame lock",
+                &self.frame_execution,
+                quil_types::global_execution::frame_lock_holder,
+            )
             .ok_or_else(|| unavailable("canonical materializer is busy or poisoned"))?;
         let named = self.name_frame_lock(
             "atomic publication",
@@ -203,7 +207,7 @@ impl FrameMaterializer {
         // metadata captured before their update. Keep their locks through adoption.
         let patience = quil_types::lock_patience::Patience::new();
         let mut coverage = patience
-            .lock(&self.coverage_halt_durations)
+            .lock("coverage metadata", &self.coverage_halt_durations)
             .ok_or_else(|| unavailable("canonical coverage metadata is busy or poisoned"))?;
         if *coverage
             != *branch
@@ -215,7 +219,7 @@ impl FrameMaterializer {
             return Err(unavailable("canonical coverage changed during capture"));
         }
         let status = patience
-            .lock(&self.prover_status)
+            .lock("prover status", &self.prover_status)
             .ok_or_else(|| unavailable("canonical prover status is busy or poisoned"))?;
         if !authenticate(&branch)? {
             return Ok(None);
@@ -267,7 +271,7 @@ impl FrameMaterializer {
             .prover_root_verified_frame
             .load(Ordering::Relaxed);
         let mut fork_target = quil_types::lock_patience::Patience::new()
-            .write(&self.fork_target)
+            .write("fork diagnostics", &self.fork_target)
             .ok_or_else(|| unavailable("canonical fork diagnostics are busy or poisoned"))?;
         let mut snapshot = self.hypergraph.prepare_snapshot_publication(
             result.prover_root.to_vec(),

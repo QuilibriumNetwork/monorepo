@@ -1004,20 +1004,137 @@ fn a_canonical_attempt_waits_out_a_brief_lock_holder() {
     });
     held_rx.recv().unwrap();
     let started = std::time::Instant::now();
-    let attempt = fixture
-        .source
-        .materialize_canonical_atomically(&input, limits());
-    assert!(
-        matches!(attempt, CanonicalAttempt::Published(_)),
-        "{attempt:?} after {:?}",
-        started.elapsed()
-    );
+    let split = crate::stage_clock::tests::split_of(|| {
+        let attempt = fixture
+            .source
+            .materialize_canonical_atomically(&input, limits());
+        assert!(
+            matches!(attempt, CanonicalAttempt::Published(_)),
+            "{attempt:?} after {:?}",
+            started.elapsed()
+        );
+    });
     assert!(
         started.elapsed() >= std::time::Duration::from_millis(100),
         "the lock was contended"
     );
+    let writer = split
+        .iter()
+        .flat_map(|step| &step.locks)
+        .find(|wait| wait.lock == "GLOBAL frame writer")
+        .unwrap_or_else(|| panic!("LOCK-HOLDER: no wait for the writer in {split:?}"));
+    assert_eq!(
+        writer.holder.as_deref(),
+        Some("execution publication"),
+        "LOCK-HOLDER: who held the writer"
+    );
     holder.join().unwrap();
     assert_eq!(read_cursor(fixture.store.as_ref()).unwrap(), 1);
+}
+
+/// A fixture whose frame 1 is stored and ready to publish.
+fn stored_frame() -> (Fixture, GlobalFrame) {
+    let fixture = Fixture::new(None);
+    let crdt = &fixture.source.hypergraph;
+    let root = crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
+    let input = frame(1, root);
+    store_canonical(&fixture, &input);
+    (fixture, input)
+}
+
+/// Publishes `input` on this thread. Returns how its clock split the
+/// publication, and what its own store writes took.
+fn split_publication(
+    fixture: &Fixture,
+    input: &GlobalFrame,
+) -> (Vec<crate::stage_clock::StepSplit>, std::time::Duration) {
+    use crate::frame_materializer::CanonicalAttempt;
+    let written = quil_forest::thread_store_write_time();
+    let split = crate::stage_clock::tests::split_of(|| {
+        let attempt = fixture
+            .source
+            .materialize_canonical_atomically(input, limits());
+        assert!(
+            matches!(attempt, CanonicalAttempt::Published(_)),
+            "premise: published: {attempt:?}"
+        );
+    });
+    (split, quil_forest::thread_store_write_time() - written)
+}
+
+/// A publication that waits for the store's write barrier reports the wait
+/// as one for that lock, and as no part of its commit.
+#[test]
+fn a_publication_waiting_for_the_write_barrier_reports_lock_time() {
+    // The barrier is taken by another thread just before the publication
+    // needs it. If this thread came for it only after the hold, a longer
+    // one follows.
+    for hold_ms in [200, 800, 3200, 12_800] {
+        let (fixture, input) = stored_frame();
+        let db = fixture.db.inner();
+        let (holder_tx, holder_rx) = std::sync::mpsc::channel();
+        quil_hypergraph::HypergraphCrdt::on_forest_wait_for_test(move || {
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let _held = db.lock_writes().unwrap();
+                held_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+            });
+            held_rx.recv().unwrap();
+            holder_tx.send(holder).unwrap();
+        });
+        let barrier = quil_forest::thread_barrier_wait();
+        let (split, written) = split_publication(&fixture, &input);
+        let barrier = quil_forest::thread_barrier_wait() - barrier;
+        holder_rx.try_recv().unwrap().join().unwrap();
+        // Reached the barrier after the hold: nothing to tell.
+        if barrier < std::time::Duration::from_millis(20) {
+            continue;
+        }
+        let committed: std::time::Duration = split.iter().map(|step| step.commit).sum();
+        assert_eq!(
+            committed, written,
+            "LOCK-NOT-STORE: a wait of {barrier:?} counted as store time: {split:?}"
+        );
+        let publish = split.iter().find(|step| step.step == "publish").unwrap();
+        let waited = publish
+            .locks
+            .iter()
+            .find(|wait| wait.lock == quil_forest::WRITE_BARRIER)
+            .map(|wait| wait.waited)
+            .unwrap_or_default();
+        assert!(
+            waited >= barrier / 2,
+            "LOCK-TIME: waited {barrier:?} for the barrier, reported {waited:?}: {split:?}"
+        );
+        return;
+    }
+    panic!("premise: the publication never waited for the barrier");
+}
+
+/// A publication whose commit is slow reports store time, and no lock.
+#[test]
+fn a_publication_with_a_slow_commit_reports_store_time() {
+    const SLOW: std::time::Duration = std::time::Duration::from_millis(400);
+    let (fixture, input) = stored_frame();
+    let gate = fixture.db.inner().gate_next_execution_commit();
+    let slow = std::thread::spawn(move || {
+        gate.entered();
+        std::thread::sleep(SLOW);
+        gate.release();
+    });
+    let (split, _) = split_publication(&fixture, &input);
+    slow.join().unwrap();
+    let publish = split.iter().find(|step| step.step == "publish");
+    let publish = publish.expect("STORE-TIME: the commit is in no step");
+    assert!(
+        publish.commit >= SLOW,
+        "STORE-TIME: a commit of {SLOW:?} or more reported as {split:?}"
+    );
+    assert!(
+        publish.lock_wait() < SLOW,
+        "STORE-NOT-LOCK: a slow commit reported as a lock wait: {split:?}"
+    );
 }
 
 /// GLOBAL prover-tree state for an epoch boundary pass at the first frame of

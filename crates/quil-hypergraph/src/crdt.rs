@@ -424,6 +424,7 @@ impl CommitLock {
             Ok(guard) => Ok(guard),
             Err(std::sync::TryLockError::Poisoned(_)) => Err(()),
             Err(std::sync::TryLockError::WouldBlock) => {
+                let _wait = quil_types::lock_wait::wait("CRDT commit", || None);
                 let asked = std::time::Instant::now();
                 self.waiters.fetch_add(1, Ordering::SeqCst);
                 let guard = self.inner.lock().map_err(|_| ());
