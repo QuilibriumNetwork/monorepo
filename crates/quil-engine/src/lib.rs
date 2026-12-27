@@ -119,6 +119,9 @@ pub mod test_support;
 #[cfg(test)]
 mod test_alloc;
 
+#[cfg(test)]
+mod test_damage;
+
 /// Reproducers of a private advisory (SCA).
 #[cfg(test)]
 mod sca_repro_tests;

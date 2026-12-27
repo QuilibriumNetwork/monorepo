@@ -112,11 +112,28 @@ impl Sized {
         self.db.delete(self.newest_node(phase, 1)).unwrap();
     }
 
-    /// The row key of the newest node of `phase`, `nibbles` levels deep.
-    pub(super) fn newest_node(&self, phase: Phase, nibbles: u64) -> Box<[u8]> {
+    /// What the row keys of the tree of `phase` start with, before their tag.
+    fn tree_prefix(phase: Phase) -> Vec<u8> {
         let mut prefix = FOREST_NAMESPACE.to_vec();
         prefix.extend_from_slice(&[3, 33, phase as u8]);
         prefix.extend_from_slice(&APP);
+        prefix
+    }
+
+    /// All row keys of the tree of `phase`.
+    fn forest_rows(&self, phase: Phase) -> Vec<Box<[u8]>> {
+        let prefix = Self::tree_prefix(phase);
+        let from = rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward);
+        self.db
+            .iterator(from)
+            .map(|row| row.unwrap().0)
+            .take_while(|key| key.starts_with(&prefix))
+            .collect()
+    }
+
+    /// The row key of the newest node of `phase`, `nibbles` levels deep.
+    pub(super) fn newest_node(&self, phase: Phase, nibbles: u64) -> Box<[u8]> {
+        let mut prefix = Self::tree_prefix(phase);
         prefix.push(b'n');
         // Then the node's version and its depth, eight bytes each.
         let depth = prefix.len() + 8;
@@ -891,6 +908,42 @@ fn an_unproven_root_without_a_head_gives_no_split_size() {
     }
 }
 
+/// Such a tree with no record of its root either is not taken for one that was
+/// never committed: it holds keys. One that holds none counts as nothing.
+#[test]
+fn an_unreadable_root_that_nothing_tells_of_is_no_empty_tree() {
+    let tree = Sized::filled(tempfile::tempdir().unwrap(), &a_block_a_row());
+    let phase = Phase::VertexAdds;
+    let forest = tree.forest();
+    let head = forest.read_head_version(&APP, phase).unwrap().unwrap();
+    let hash = forest.shard_phase_root(&APP, phase, head).unwrap().unwrap();
+    let record = crate::encoding::hypergraph_root_version_key("vertex", "adds", &APP, &hash);
+    assert!(tree.db.get(&record).unwrap().is_some());
+    tree.db.delete(&record).unwrap();
+    let marker = forest.head_version_put(&APP, phase, 0).unwrap().0;
+    tree.db.delete(&marker).unwrap();
+    forest.clear_size_index(&APP, phase).unwrap();
+    let size = |node: &HypergraphCrdt| node.unified_live_size_at_bits(&APP, &[]);
+    // The other three phases were never committed, and count as nothing.
+    assert_eq!(size(&tree.open()).unwrap(), Some(192), "a tree that reads");
+
+    forest.clear_size_index(&APP, phase).unwrap();
+    let root = tree.newest_node(phase, 0);
+    let held = tree.db.get(&root).unwrap().unwrap().to_vec();
+    tree.db.put(&root, b"bad").unwrap();
+    let node = tree.open();
+    let unproven = size(&node);
+    assert!(
+        matches!(
+            unproven,
+            Err(quil_types::error::QuilError::ExecutionUnavailable(_))
+        ),
+        "SPLIT-UNTOLD: {unproven:?}"
+    );
+    tree.db.put(&root, held).unwrap();
+    assert_eq!(size(&node).unwrap(), Some(192), "the row reads again");
+}
+
 /// Leaf values that cannot be read give no size at all, over a lost node and
 /// under a held one: the frame must not apply on a guess.
 #[test]
@@ -927,4 +980,160 @@ fn unreadable_leaf_values_are_an_error() {
             "the other half is read"
         );
     }
+}
+
+/// A tree that lost its head marker, after its first version was pruned, does
+/// not count as nothing: the store of another archive that kept the marker
+/// sizes it, and rewards by it. Phases never committed still count as nothing.
+#[test]
+fn a_tree_without_its_head_marker_is_no_empty_tree() {
+    let (whole, lost) = (Sized::new(), Sized::new());
+    let phase = Phase::VertexAdds;
+    for tree in [&whole, &lost] {
+        let first = tree.newest_node(phase, 0);
+        let node = tree.open();
+        node.add_vertex(&Sized::vertex(0x83), &[0x83; 48]).unwrap();
+        node.commit(2).unwrap();
+        assert_ne!(tree.newest_node(phase, 0), first, "a second version");
+        tree.db.delete(&first).unwrap();
+        tree.forest().clear_size_index(&APP, phase).unwrap();
+    }
+    let size = |tree: &Sized| tree.open().unified_live_size_at_bits(&APP, &[]);
+    assert_eq!(size(&whole).unwrap(), Some(240));
+    assert_eq!(size(&lost).unwrap(), Some(240));
+
+    let forest = lost.forest();
+    let head = forest.read_head_version(&APP, phase).unwrap().unwrap();
+    let marker = forest.head_version_put(&APP, phase, head).unwrap().0;
+    let held = lost.db.get(&marker).unwrap().unwrap().to_vec();
+    lost.db.delete(&marker).unwrap();
+    let unmarked = size(&lost);
+    assert!(
+        matches!(
+            unmarked,
+            Err(quil_types::error::QuilError::ExecutionUnavailable(_))
+        ),
+        "HEADLESS-ZERO: {unmarked:?} where the other archive has 240"
+    );
+    let rebucketed = lost.open().rebucket_app(&APP);
+    assert!(rebucketed.is_err(), "HEADLESS-BUCKET: {rebucketed:?}");
+    lost.db.put(&marker, held).unwrap();
+    assert_eq!(size(&lost).unwrap(), Some(240), "the marker is back");
+}
+
+/// A size read that a reset of its phase overtakes can leave a size row in the
+/// emptied tree, as it holds no lock the reset waits for. The phase was still
+/// reset, and counts as nothing.
+#[test]
+fn a_size_row_a_reset_left_behind_is_no_tree() {
+    let phase = Phase::VertexAdds;
+    let app = Sized::new();
+    let left = || {
+        let mut rows = app.forest_rows(phase);
+        rows.retain(|key| key[Sized::tree_prefix(phase).len()] == b'z');
+        rows
+    };
+    // Until a read loses the race between a node it read and its size row.
+    let stranded = (1u64..10_000).find(|frame| {
+        let node = app.open();
+        if app.forest_rows(phase).is_empty() {
+            for key in 1..=64 {
+                node.add_vertex(&Sized::vertex(key * 3), &[key; 48])
+                    .unwrap();
+            }
+            node.commit(*frame).unwrap();
+        }
+        assert!(!app.forest_rows(phase).is_empty(), "harness: no tree");
+        app.forest().clear_size_index(&APP, phase).unwrap();
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                // Either size, or an error of the moment, may be the answer.
+                let _ = node.unified_live_size_at_bits(&APP, &[]);
+            });
+            while left().is_empty() && !read.is_finished() {
+                std::hint::spin_loop();
+            }
+            node.reset_shard_forest_trees(&APP).unwrap();
+        });
+        !left().is_empty()
+    });
+    assert!(stranded.is_some(), "harness: no read lost the race");
+    let forest = app.forest();
+    assert_eq!(forest.read_head_version(&APP, phase).unwrap(), None);
+    assert_eq!(app.forest_rows(phase), left(), "harness: a tree is left");
+
+    let node = app.open();
+    let size = node.unified_live_size_at_bits(&APP, &[]);
+    assert!(
+        matches!(size, Ok(Some(0))),
+        "SIZE-ROW-TREE: {size:?} for a phase that was reset"
+    );
+    node.rebucket_app(&APP)
+        .expect("SIZE-ROW-BUCKET: the size of a phase that was reset");
+}
+
+/// A leader has its shard's roots wherever nothing is lost: over an
+/// application without data, over a half without data, and over a store that
+/// got only its own half. A lost node above the shard is an error until it is
+/// back.
+#[test]
+fn a_healthy_shard_has_its_roots_and_a_lost_node_ends_with_a_restore() {
+    let halves = [vec![0u32], vec![128]];
+    let filter = |half: u8| [&APP[..], &[half]].concat();
+    let opened = |tree: &Sized| {
+        let node = tree.open();
+        node.set_app_shard_prefixes(APP, halves.to_vec());
+        node
+    };
+    let empty = Sized::opened(tempfile::tempdir().unwrap(), &{
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        options
+    });
+    let none = [vec![0; 32], vec![0; 32], vec![0; 32], vec![0; 32]];
+    for half in [0, 128] {
+        let roots = opened(&empty).proposal_state_roots(&filter(half));
+        assert_eq!(roots.expect("EMPTY-SHARD"), none);
+    }
+    assert_eq!(opened(&empty).proposal_state_roots(&APP).unwrap(), none);
+
+    // Only the upper half's leaves: a split child without data, and what a
+    // store of the upper half alone holds.
+    let whole = Sized::new();
+    let upper = Sized::opened(tempfile::tempdir().unwrap(), &{
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        options
+    });
+    let node = upper.open();
+    for key in [0x81, 0x82] {
+        node.add_vertex(&Sized::vertex(key), &[key; 48]).unwrap();
+    }
+    node.commit(1).unwrap();
+    let child = opened(&upper).proposal_state_roots(&filter(0));
+    // The tree's hash of no leaves, as the split's halves are hashed with.
+    let no_leaves = b"SPARSE_MERKLE_PLACEHOLDER_HASH__".to_vec();
+    let [adds, rest @ ..] = child.expect("EMPTY-CHILD");
+    assert_eq!((adds, &rest[..]), (no_leaves, &none[1..]));
+    let own = opened(&upper).proposal_state_roots(&filter(128));
+    let own = own.expect("SUBTREE-ONLY");
+    assert_ne!(own, none);
+    assert_eq!(
+        own,
+        opened(&whole).proposal_state_roots(&filter(128)).unwrap()
+    );
+
+    // A shard under the node the tree's root names for the upper leaves.
+    let deep = quil_forest::encode_shard_bit_path(&APP, &[true, false, false, false, false]);
+    let own = opened(&upper).proposal_state_roots(&deep);
+    let own = own.expect("SUBTREE-ONLY");
+    assert_ne!(own, none);
+    let row = whole.newest_node(Phase::VertexAdds, 1);
+    let held = whole.db.get(&row).unwrap().unwrap().to_vec();
+    whole.db.delete(&row).unwrap();
+    let node = opened(&whole);
+    let lost = node.proposal_state_roots(&deep);
+    assert!(lost.is_err(), "LOST-NODE: {lost:?}");
+    whole.db.put(&row, held).unwrap();
+    assert_eq!(node.proposal_state_roots(&deep).unwrap(), own);
 }

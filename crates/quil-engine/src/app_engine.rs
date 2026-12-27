@@ -65,6 +65,9 @@ const CLOCK_IMPLIED: &str =
     "write of a shard frame its certified descendant makes final (it waits for catch-up)";
 const COIN_DELIVERIES: &str = "coin delivery collection for a proposal";
 const SHARD_SNAPSHOT: &str = "shard root snapshot for sync clients";
+pub(crate) const SNAPSHOT_BUSY: &str = "shard root snapshot skipped: commit lock held";
+pub(crate) const PARENT_ROOTS: &str =
+    "read of the parent's roots for a shard proposal (this node skips its leader turns)";
 const OWN_STORE_SYNC: &str = "copy of the shard's data into the worker's own store";
 const SELF_SEAL: &str = "storage self-seal (a frame proposed without it earns no storage reward)";
 const CONSENSUS_START: &str = "shard consensus start";
@@ -2201,6 +2204,31 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
             }
         }
 
+        // The parent's roots, read before any message is taken for the
+        // proposal. One that cannot be read declines it, as a zero root would
+        // misstate the shard; the voters read their own.
+        let parent_roots = match self.hypergraph.as_ref() {
+            Some(hg) => {
+                let read = hg.proposal_state_roots(&self.filter).map_err(|error| {
+                    format!(
+                        "a root of the parent cannot be read ({error}); the next leader turn \
+                         reads it again; check the store's disk, and restore the store from a \
+                         healthy archive if it stays"
+                    )
+                });
+                bounded_warn::note_shard_retry(
+                    PARENT_ROOTS,
+                    &self.filter,
+                    frame_number,
+                    read.as_ref().err(),
+                );
+                Some(read.map_err(|why| {
+                    QuilError::NoVote(format!("cannot produce shard frame {frame_number}: {why}"))
+                })?)
+            }
+            None => None,
+        };
+
         // Collect pending messages (raw canonical bytes from the
         // dispatch bitmask), then decode each into a proto MessageBundle.
         // These bundles ARE the frame's `requests`: they get published in
@@ -3275,62 +3303,55 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // by the time this producer computes `state_roots` the CRDT already
         // reflects the cutover — no flip needed here (this is AppLeaderProvider,
         // which shares the worker's CRDT Arc with the engine).
-        let state_roots: Vec<Vec<u8>> = match self.hypergraph.as_ref() {
-            Some(hg) => {
-                let l1 = quil_hypergraph::addressing::get_bloom_filter_indices(
-                    &self.filter[..self.filter.len().min(32)],
-                    256,
-                    3,
-                );
-                let mut l2 = [0u8; 32];
-                let copy_len = self.filter.len().min(32);
-                l2[..copy_len].copy_from_slice(&self.filter[..copy_len]);
-                let shard_key = quil_types::store::ShardKey { l1, l2 };
+        // They were read before the messages were collected.
+        let state_roots: Vec<Vec<u8>> = match (self.hypergraph.as_ref(), parent_roots) {
+            (Some(hg), Some(roots)) => {
                 let zero = vec![0u8; if hg.has_forest() { 32 } else { 64 }];
-                let out: Vec<Vec<u8>> = [
-                    ("vertex", "adds"),
-                    ("vertex", "removes"),
-                    ("hyperedge", "adds"),
-                    ("hyperedge", "removes"),
-                ]
-                .iter()
-                .map(|(s, p)| {
-                    // Sharded unified model: the per-shard `state_root` is the
-                    // covered SUBTREE root (computable from partial, subtree-only
-                    // storage), NOT `compute_shard_root(app)` (the whole-app
-                    // aggregate a subtree-only worker cannot reproduce). Gated on
-                    // the worker CRDT being unified (flipped at the cutover);
-                    // legacy pre-cutover keeps the aggregate so in-flight frames
-                    // don't fork. Unsplit app is a no-op (subtree root == app root).
-                    let r = if hg.unified_tree() {
-                        hg.sub_shard_commitment_for_filter(s, p, &self.filter)
-                    } else {
-                        hg.compute_shard_root(s, p, &shard_key)
-                    };
-                    if r.is_empty() {
-                        zero.clone()
-                    } else {
-                        r
-                    }
-                })
-                .collect();
                 // Publish the shard's vertex-adds root as a snapshot generation
                 // (binding a real point-in-time DB snapshot) so sync clients
-                // pinning this header get root-consistent CRDT data.
-                if out[0].iter().any(|b| *b != 0) {
-                    let published = hg.publish_snapshot_capturing(out[0].clone(), frame_number);
-                    {
-                        bounded_warn::note_shard_retry(
-                            SHARD_SNAPSHOT,
-                            &self.filter,
-                            frame_number,
-                            published.as_ref().err(),
-                        );
+                // pinning this header get root-consistent CRDT data. A shard
+                // that moved on since its roots were read publishes nothing.
+                if roots[0].iter().any(|b| *b != 0) {
+                    let published =
+                        hg.publish_proposal_snapshot(&self.filter, &roots, frame_number);
+                    bounded_warn::note_shard_retry(
+                        SHARD_SNAPSHOT,
+                        &self.filter,
+                        frame_number,
+                        published.as_ref().err(),
+                    );
+                    use quil_hypergraph::ProposalSnapshot;
+                    match published {
+                        Ok(ProposalSnapshot::Moved) => debug!(
+                            filter = hex::encode(&self.filter),
+                            frame = frame_number,
+                            "no shard root snapshot: a commit ran since the roots were read"
+                        ),
+                        Ok(ProposalSnapshot::Busy) => {
+                            if let Some(skipped) =
+                                bounded_warn::due(SNAPSHOT_BUSY, &self.filter, &[])
+                            {
+                                info!(
+                                    skipped,
+                                    filter = %hex::encode(&self.filter),
+                                    frame = frame_number,
+                                    repeat_every_s = bounded_warn::WARN_REPEAT.as_secs(),
+                                    "proposals published no snapshot of their shard root, as a \
+                                     commit held the store (skipped: since the last such line); a \
+                                     sync client gets no snapshot of such a root, and its tree \
+                                     sync finds the root in the stored trees instead"
+                                );
+                            }
+                        }
+                        Ok(ProposalSnapshot::Published) | Err(_) => {}
                     }
                 }
-                out
+                roots
+                    .into_iter()
+                    .map(|root| if root.is_empty() { zero.clone() } else { root })
+                    .collect()
             }
-            None => zero_roots(),
+            _ => zero_roots(),
         };
 
         // Per-frame requests root over the messages included in this

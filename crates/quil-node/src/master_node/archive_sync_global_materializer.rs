@@ -1,0 +1,532 @@
+//! The one task that executes GLOBAL frames on this node, in order.
+use super::*;
+
+/// What the worker executes frames with, and what it tells of them.
+pub(super) struct GlobalMaterializer {
+    pub(super) m: Arc<quil_engine::frame_materializer::FrameMaterializer>,
+    pub(super) cov: Arc<quil_engine::coverage::CoverageMonitor>,
+    pub(super) mc: Arc<quil_engine::message_collector::MessageCollector>,
+    pub(super) cf: Arc<quil_engine::current_frame::CurrentFrame>,
+    /// This node's prover address.
+    pub(super) pa: Vec<u8>,
+    pub(super) cs: Arc<quil_store::RocksClockStore>,
+    // The shard inventory of the leader-gated merge trigger: filters,
+    // committed sizes and active counts.
+    pub(super) crdt: Arc<quil_hypergraph::HypergraphCrdt>,
+    pub(super) shards_store: Arc<dyn quil_types::store::ShardsStore>,
+    pub(super) sizes: Arc<quil_engine::shard_info::CommittedShardSizes>,
+    pub(super) registry: Arc<quil_execution::SharedProverRegistry>,
+    /// Set once GLOBAL consensus activates, if finalization is atomic.
+    pub(super) finalization:
+        Arc<std::sync::OnceLock<Arc<quil_engine::global_finalization::GlobalFinalizationPipeline>>>,
+    pub(super) ingest: Option<quil_engine::global_finalization::SequencedIngest>,
+    pub(super) records: IngestRecords,
+    /// [`RecordWait::floor_frame`].
+    pub(super) record_floor: Option<u64>,
+    pub(super) materializer_probe: Arc<quil_types::thread_probe::ThreadProbe>,
+}
+
+impl GlobalMaterializer {
+    /// Execute what the clock store holds each time `rx` signals a frame, and
+    /// after each wait, until the channel closes or a frame can only be
+    /// executed by a restarted node.
+    pub(super) async fn run(
+        self,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<(quil_types::proto::global::GlobalFrame, u64)>,
+    ) -> anyhow::Result<()> {
+        let Self {
+            m,
+            cov,
+            mc,
+            cf,
+            pa,
+            cs,
+            crdt,
+            shards_store,
+            sizes,
+            registry,
+            finalization,
+            ingest,
+            records,
+            record_floor,
+            materializer_probe,
+        } = self;
+        // Highest signaled target. Atomic finalization
+        // also retries on a timer without a new signal.
+        let mut target = 0u64;
+        let mut retry: Option<std::time::Duration> = None;
+        let catch_up = std::sync::Arc::new(std::sync::Mutex::new(
+            quil_engine::global_catch_up::CatchUp::default(),
+        ));
+        // Each executed frame's path, summarized per interval.
+        let summary = std::sync::Arc::new(std::sync::Mutex::new(
+            quil_engine::global_catch_up::ExecutionSummary::default(),
+        ));
+        let record_wait = std::sync::Arc::new(std::sync::Mutex::new(RecordWait::new(
+            record_floor,
+            cs.clone(),
+            records,
+        )));
+        loop {
+            let signal = match retry.take() {
+                Some(delay) => match tokio::time::timeout(delay, rx.recv()).await {
+                    Ok(None) => break,
+                    Ok(signal) => signal,
+                    Err(_) => None,
+                },
+                None => match rx.recv().await {
+                    None => break,
+                    signal => signal,
+                },
+            };
+            if let Some((_, hint)) = signal {
+                target = target.max(hint);
+            }
+            while let Ok((_, hint)) = rx.try_recv() {
+                target = target.max(hint);
+            }
+            let pipeline = finalization.get().cloned();
+            let ingest = ingest.clone();
+            let m = m.clone();
+            let cov = cov.clone();
+            let mc = mc.clone();
+            let cf = cf.clone();
+            let pa = pa.clone();
+            let cs = cs.clone();
+            let crdt = crdt.clone();
+            let sizes = sizes.clone();
+            let shards_store = shards_store.clone();
+            let registry = registry.clone();
+            let catch_up = catch_up.clone();
+            let summary = summary.clone();
+            let record_wait = record_wait.clone();
+            let pass_probe = materializer_probe.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let _installed = probe::install(pass_probe);
+                probe::beat();
+                /// Ends the pass's watch: the next one waits for a signal.
+                struct PassEnd;
+                impl Drop for PassEnd {
+                    fn drop(&mut self) {
+                        probe::idle();
+                    }
+                }
+                let _pass_end = PassEnd;
+                let mut catch_up = catch_up.lock().unwrap_or_else(|p| p.into_inner());
+                let mut summary = summary.lock().unwrap_or_else(|p| p.into_inner());
+                use quil_engine::global_catch_up::ExecutionPath;
+                let mut record_wait = record_wait.lock().unwrap_or_else(|p| p.into_inner());
+                // The freshest GLOBAL frame this node has evidence of.
+                // An inflated head only starts a catch-up early:
+                // frames then execute in place, as every frame
+                // did before atomic execution; none is skipped.
+                let head = || cf.effective().max(target);
+                // A consensus finalization the pipeline handed to
+                // the legacy path after its own attempts (or with
+                // none allowed): its canonical record executes in
+                // place directly, not after three more attempts.
+                let mut handed_over: Option<u64> = None;
+                // Leader-gated shard-split rebalance trigger:
+                // only the producer of THIS frame proposes,
+                // matching Go's `frameProver` gate (exactly one
+                // proposer per frame, no duplicates). Publishes
+                // ShardSplitEligible events; the shard-
+                // orchestrator loop submits the op to the
+                // mempool. Runs after materialize so the
+                // registry reflects this frame's prover changes.
+                let rebalance = |frame: &quil_types::proto::global::GlobalFrame,
+                                 frame_number: u64| {
+                    let producer = frame
+                        .header
+                        .as_ref()
+                        .map(|h| h.prover.clone())
+                        .unwrap_or_default();
+                    if !producer.is_empty() && producer == pa {
+                        cov.propose_split_rebalance(frame_number);
+                        // Leader-gated MERGE trigger (16GiB-gated).
+                        // Assemble the current shard inventory
+                        // (filters + committed sizes + active counts)
+                        // and propose merges for under-covered
+                        // factor-2 sibling pairs that fit the gate.
+                        let inventory =
+                            quil_engine::coverage::build_shard_inventory(
+                                crdt.clone(),
+                                shards_store.clone(),
+                                registry.as_ref(),
+                                frame_number,
+                                &sizes,
+                            );
+                        cov.propose_merge_rebalance(
+                            frame_number,
+                            &inventory,
+                        );
+                    }
+                };
+                // SINGLE-WRITER, IN-ORDER catch-up. Apply
+                // `[last+1..=target]` strictly in order, reading
+                // each frame from the CLOCK STORE — the source of
+                // truth persisted by the archive poller and, in
+                // legacy mode, the consensus finalize path.
+                // Because we only ever apply `last+1` (the
+                // in-order invariant: never build on roots we
+                // lack), the poller can be a pure fetcher that
+                // persists records + signals here, never a second
+                // state writer racing the committee cache.
+                // `target` is a hint (consensus frame # or poller
+                // head); the loop drains to whatever is durably
+                // stored. A not-yet-stored record just ends this
+                // pass — the next signal retries. Self-healing.
+                //
+                // With atomic finalization, a consensus-finalized
+                // frame is NOT in the canonical clock until it is
+                // published together with its execution state, so
+                // the pipeline is consulted at every missing
+                // height and `target` does not bound the pass.
+                loop {
+                    probe::beat();
+                    // A frame held at its epoch boundary pass
+                    // is retried in place first, at its own
+                    // backoff, and nothing else runs until it
+                    // recovers; a new frame signal never
+                    // brings a retry forward. A recovered
+                    // frame gets the bookkeeping its failed
+                    // execution call skipped.
+                    {
+                        use quil_engine::frame_materializer::HeldBoundary;
+                        match m.retry_held_boundary_pass() {
+                            HeldBoundary::NotHeld => {}
+                            HeldBoundary::Retry(wait) => break Ok(Some(wait)),
+                            HeldBoundary::Restart => {
+                                break Err(quil_types::error::QuilError::ExecutionUnavailable(
+                                    "epoch boundary pass held with its own writes staged; restart to recover".into(),
+                                ))
+                            }
+                            HeldBoundary::Recovered(held) => {
+                                let stored = cs.get_global_frame(held.frame).ok();
+                                mc.learn_published(
+                                    quil_engine::message_collector::Published {
+                                        consumed: &held.finalized_bundles,
+                                        skipped: &held.skipped_bundles,
+                                        seat_parts: &held.seat_parts,
+                                        frame: stored
+                                            .as_ref()
+                                            .and_then(|frame| frame.header.as_ref())
+                                            .map(|h| (h.frame_number, h.rank)),
+                                    },
+                                    cf.rank_epoch(),
+                                );
+                                if let Some(frame) = stored {
+                                    catch_up.record_in_place();
+                                    summary.record(ExecutionPath::InPlace);
+                                    if let Some(pipeline) = pipeline.as_ref() {
+                                        if pipeline.finish_legacy(&frame) {
+                                            pipeline.announce(&frame);
+                                        }
+                                    }
+                                    rebalance(&frame, held.frame);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    // Shard layouts the last frame could not
+                    // load are retried in place the same way,
+                    // before anything runs on its state:
+                    // ingest reads them too. A brief fault
+                    // costs a wait; one that outlasts the
+                    // longest wait stops the node.
+                    {
+                        use quil_engine::frame_materializer::OwedLayouts;
+                        match m.retry_owed_layouts() {
+                            OwedLayouts::Settled => {}
+                            OwedLayouts::Retry(wait) => break Ok(Some(wait)),
+                            OwedLayouts::GaveUp(why) => {
+                                break Err(quil_types::error::QuilError::ExecutionUnavailable(why))
+                            }
+                        }
+                    }
+                    let next = m.last_materialized_frame() + 1;
+                    let _on = probe::detail(format_args!("GLOBAL frame {next}"));
+                    let now = std::time::Instant::now();
+                    catch_up.observe_and_log(now, next - 1, head(), m.execution_counts());
+                    summary.observe_and_log(now, next - 1, head());
+                    if pipeline.is_none() && next > target {
+                        break Ok(None);
+                    }
+                    match record_wait.holds(&m) {
+                        Ok(false) => {}
+                        Ok(true) => break Ok(Some(RECORD_WAIT_POLL)),
+                        Err(e) => break Err(e),
+                    }
+                    if let Some(pipeline) = pipeline.as_ref() {
+                        pipeline.prune_through(next - 1);
+                    }
+                    let frame = match cs.get_global_frame(next) {
+                        Ok(f) => f,
+                        Err(_) => {
+                            // A missing FROZEN-ERA record is a no-op
+                            // and may be un-backfillable (shared
+                            // copied DB) — skip it (advance cursor)
+                            // rather than stall forever. Outside the
+                            // range, a not-yet-stored record just
+                            // ends this pass (do NOT skip → no hole);
+                            // the next signal retries. Self-healing.
+                            use quil_engine::frame_materializer::{
+                                FROZEN_ERA_RECOVERY_CUTOFF,
+                                FROZEN_ERA_RECOVERY_START,
+                            };
+                            if (FROZEN_ERA_RECOVERY_START
+                                ..FROZEN_ERA_RECOVERY_CUTOFF)
+                                .contains(&next)
+                                && m.frozen_era_skip(next).is_ok()
+                            {
+                                continue;
+                            }
+                            let Some(pipeline) = pipeline.as_ref() else {
+                                break Ok(None);
+                            };
+                            // Same coverage input the legacy path
+                            // supplies; the branch captures it.
+                            m.set_coverage_halt_durations(cov.check(next));
+                            use quil_engine::global_finalization::FinalizationStep;
+                            let attempts = catch_up.atomic_attempts();
+                            probe::step(ProbeSection::MaterializerFinalization);
+                            match pipeline.step_within(next, attempts) {
+                                FinalizationStep::Published { frame, result } => {
+                                    // Consumed bundles leave the mempool
+                                    // only after publication.
+                                    mc.learn_published(
+                                        quil_engine::message_collector::Published {
+                                            consumed: &result.consumed_bundles,
+                                            skipped: &result.skipped_bundles,
+                                            seat_parts: &result.seat_parts,
+                                            frame: frame.header.as_ref().map(|h| (h.frame_number, h.rank)),
+                                        },
+                                        cf.rank_epoch(),
+                                    );
+                                    pipeline.announce(&frame);
+                                    summary.record(ExecutionPath::Finalized);
+                                    rebalance(&frame, next);
+                                    continue;
+                                }
+                                // Now canonical; the legacy branch below
+                                // materializes it on the next iteration.
+                                FinalizationStep::Legacy => {
+                                    if attempts == 0 || pipeline.attempted(next) {
+                                        handed_over = Some(next);
+                                    }
+                                    continue;
+                                }
+                                FinalizationStep::Retry(delay) => break Ok(Some(delay)),
+                                FinalizationStep::Idle => break Ok(None),
+                            }
+                        }
+                    };
+                    let frame_number = next;
+                    // Never execute a body its header does not
+                    // commit; retried, and warned, once a minute.
+                    if execution_refuses(&frame) {
+                        break Ok(Some(std::time::Duration::from_secs(60)));
+                    }
+                    // The application frames this frame rewards
+                    // must be ingested first, on every path.
+                    if let Some(ingest) = ingest.as_ref() {
+                        probe::step(ProbeSection::MaterializerIngest);
+                        let ready = ingest(&frame);
+                        catch_up.note_ingest(std::time::Instant::now(), matches!(ready, Ok(true)));
+                        match ready {
+                            Ok(true) => quil_engine::bounded_warn::note_retry(FRAME_INGEST, frame_number, None::<&quil_types::error::QuilError>),
+                            Ok(false) => break Ok(Some(std::time::Duration::from_secs(1))),
+                            Err(error) => {
+                                quil_engine::bounded_warn::note_retry(FRAME_INGEST, frame_number, Some(&error));
+                                break Ok(Some(std::time::Duration::from_secs(5)));
+                            }
+                        }
+                    }
+                    // Refresh halt durations right before
+                    // materialize so the eviction step inside
+                    // skips halted shards correctly.
+                    let halts = cov.check(frame_number);
+                    m.set_coverage_halt_durations(halts);
+                    // Crash-safe first: a crash inside the in-place
+                    // path leaves an unfinished-execution marker
+                    // that refuses every retry.
+                    let mut fell_back = false;
+                    if atomic_global_finalization_enabled() {
+                        use quil_engine::frame_materializer::{
+                            CanonicalAttempt,
+                        };
+                        let attempts = if handed_over == Some(frame_number) {
+                            0
+                        } else {
+                            catch_up.atomic_attempts()
+                        };
+                        probe::step(ProbeSection::MaterializerAtomic);
+                        match canonical_atomic_attempts(&m, &frame, attempts) {
+                            Some(CanonicalAttempt::Published(result)) => {
+                                mc.learn_published(
+                                    quil_engine::message_collector::Published {
+                                        consumed: &result.consumed_bundles,
+                                        skipped: &result.skipped_bundles,
+                                        seat_parts: &result.seat_parts,
+                                        frame: frame.header.as_ref().map(|h| (h.frame_number, h.rank)),
+                                    },
+                                    cf.rank_epoch(),
+                                );
+                                if let Some(pipeline) = pipeline.as_ref() {
+                                    if pipeline.finish_legacy(&frame) {
+                                        pipeline.announce(&frame);
+                                    }
+                                }
+                                // Counted by the execution summary.
+                                summary.record(ExecutionPath::Atomic);
+                                rebalance(&frame, frame_number);
+                                continue;
+                            }
+                            Some(CanonicalAttempt::Replayed) => {
+                                summary.record(ExecutionPath::Replayed);
+                                continue;
+                            }
+                            Some(CanonicalAttempt::Unavailable(error)) => {
+                                match record_wait.holds(&m) {
+                                    Ok(false) => {}
+                                    Ok(true) => break Ok(Some(RECORD_WAIT_POLL)),
+                                    Err(e) => break Err(e),
+                                }
+                                tracing::info!(
+                                    frame = frame_number,
+                                    %error,
+                                    "canonical GLOBAL frame not executable atomically; executing in place"
+                                );
+                                fell_back = true;
+                            }
+                            // Trailing the head: counted by the
+                            // catch-up progress line.
+                            None => {}
+                        }
+                    }
+                    probe::step(ProbeSection::MaterializerExecute);
+                    match m.materialize(&frame) {
+                        Ok(result) => {
+                            // Consume the finalized frame's
+                            // bundles from the mempool so they
+                            // aren't re-proposed.
+                            let in_place = m.last_materialized_frame() >= frame_number;
+                            mc.learn_published(
+                                quil_engine::message_collector::Published {
+                                    consumed: &result.finalized_bundles,
+                                    skipped: &result.skipped_bundles,
+                                    seat_parts: &result.seat_parts,
+                                    frame: frame
+                                        .header
+                                        .as_ref()
+                                        .filter(|_| in_place)
+                                        .map(|h| (h.frame_number, h.rank)),
+                                },
+                                cf.rank_epoch(),
+                            );
+                            if in_place {
+                                catch_up.record_in_place();
+                                summary.record(if fell_back {
+                                    ExecutionPath::Fallback
+                                } else {
+                                    ExecutionPath::InPlace
+                                });
+                                // A consensus finalization that went
+                                // through the legacy path is announced
+                                // once it is materialized.
+                                if let Some(pipeline) = pipeline.as_ref() {
+                                    if pipeline.finish_legacy(&frame) {
+                                        pipeline.announce(&frame);
+                                    }
+                                }
+                            }
+                        }
+                        // A frame held by a local fault, at its epoch
+                        // boundary pass or before it staged anything for
+                        // want of its shard layouts, is retried in place
+                        // at the top of this loop, each retry warned and
+                        // waiting longer; only a frame no retry here can
+                        // recover stops the node (its restart recovers
+                        // it).
+                        Err(e) => {
+                            if m.held_in_place() {
+                                continue;
+                            }
+                            // Any other failure may leave the frame's
+                            // mutations staged, which only a restart
+                            // drops: the node stops, for want of a
+                            // record too, and the restart waits for it
+                            // with nothing staged.
+                            break Err(e);
+                        }
+                    }
+                    rebalance(&frame, frame_number);
+                }
+            })
+            .await;
+            match outcome {
+                Ok(Ok(next_retry)) => retry = next_retry,
+                // A finalized frame that this node
+                // cannot materialize is NOT
+                // skippable: advancing to the next
+                // frame would apply it on top of a
+                // hole at `frame_number`, diverging
+                // this node's CRDT/prover root from
+                // the committee permanently (its
+                // subsequent frames then fail
+                // `verify_prover_root` and peers
+                // reject them). Stop the materializer
+                // loudly instead of silently
+                // corrupting state; a restart
+                // re-materializes cleanly from the
+                // durable cursor. (Atomic
+                // publication failures never reach
+                // here; they retry or use this path.)
+                //
+                // The node exits with it (decided
+                // 2026-10-18): a stopped materializer
+                // left an archive running for over a
+                // day with execution frozen at
+                // 897,477, nullifying every view and
+                // judging submissions by that state,
+                // with one error line at the start.
+                // The error shuts the supervisor
+                // down, and the service manager's
+                // restart re-materializes.
+                Ok(Err(e)) => {
+                    tracing::error!(
+                        error = %e,
+                        target,
+                        "frame materialize failed — stopping \
+                         the node to avoid a permanent state \
+                         hole; a restart re-materializes from the \
+                         durable cursor",
+                    );
+                    return Err(anyhow::anyhow!(
+                        "GLOBAL materializer stopped (target {target}): {e}"
+                    ));
+                }
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        target,
+                        "materializer task panicked — stopping \
+                         the node to avoid a permanent state \
+                         hole; a restart re-materializes from the \
+                         durable cursor",
+                    );
+                    return Err(anyhow::anyhow!(
+                        "GLOBAL materializer panicked (target {target}): {e}"
+                    ));
+                }
+            }
+        }
+        tracing::info!("global materializer worker exited");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "archive_sync_global_materializer_tests.rs"]
+mod tests;

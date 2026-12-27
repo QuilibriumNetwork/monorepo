@@ -1393,7 +1393,7 @@ impl AppSeamProposer {
                     self.paced.store(true, std::sync::atomic::Ordering::Release);
                 }
                 if error.to_string().contains("no vote:") {
-                    tracing::debug!(view, prior_frame_number, %error, "cw app propose: parent not local yet — skipping turn");
+                    tracing::debug!(view, prior_frame_number, %error, "cw app propose: cannot build on the parent yet — skipping turn");
                     self.note(
                         Step::Propose,
                         view,

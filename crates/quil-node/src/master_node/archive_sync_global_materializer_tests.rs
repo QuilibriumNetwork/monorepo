@@ -1,0 +1,149 @@
+//! The worker's loop over a real archive's stores and execution.
+use super::*;
+use crate::master_node::archive_sync::fh_r1_tests::Rig;
+use quil_forest::{Forest, Phase, PHASES};
+use quil_types::proto::global::GlobalFrame;
+use quil_types::store::{ClockStore as _, ShardsStore as _};
+use std::time::Duration;
+
+const APP: [u8; 32] = [0x44; 32];
+/// The duty the materializer follows a refused layout under.
+const LAYOUT_REFRESH: &str = "shard layout refresh after a GLOBAL commit";
+
+/// Register `prefixes` as the shards of the application, and no others.
+fn register(rig: &Rig, prefixes: &[Vec<u32>]) {
+    let shards = quil_store::RocksShardsStore::new(rig.db.inner());
+    let txn = rig.clock.new_transaction(false).unwrap();
+    for row in shards.range_app_shards().unwrap() {
+        shards
+            .delete_app_shard(txn.as_ref(), &row.shard_key, &row.prefix)
+            .unwrap();
+    }
+    for prefix in prefixes {
+        let shard = quil_types::store::ShardInfo {
+            shard_key: [vec![0; 3], APP.to_vec()].concat(),
+            prefix: prefix.clone(),
+            size: vec![],
+            data_shards: 1,
+            commitment: vec![],
+        };
+        shards.put_app_shard(txn.as_ref(), &shard).unwrap();
+    }
+    txn.commit().unwrap();
+}
+
+/// The row of the application's vertex adds root, and what it held before it
+/// was overwritten so that no read decodes it. Its record and the stored sizes,
+/// which could make up for it, are dropped.
+fn damage_root(rig: &Rig) -> (Vec<u8>, Vec<u8>) {
+    let db = rig.db.inner();
+    let phase = Phase::VertexAdds;
+    let forest = Forest::with_namespace(db.clone(), quil_store::FOREST_NAMESPACE);
+    let head = forest.read_head_version(&APP, phase).unwrap().unwrap();
+    let root = forest.shard_phase_root(&APP, phase, head).unwrap().unwrap();
+    let record = quil_store::encoding::hypergraph_root_version_key("vertex", "adds", &APP, &root);
+    db.delete(record).unwrap();
+    for phase in PHASES {
+        forest.clear_size_index(&APP, phase).unwrap();
+    }
+    let mut prefix = quil_store::FOREST_NAMESPACE.to_vec();
+    prefix.extend_from_slice(&[3, 33, phase as u8]);
+    prefix.extend_from_slice(&APP);
+    prefix.push(b'n');
+    // Then the node's version and its depth, eight bytes each.
+    let depth = prefix.len() + 8;
+    let mut rows = db.raw_iterator();
+    rows.seek(&prefix);
+    let mut newest = None;
+    while let Some((key, node)) = rows.item().filter(|(key, _)| key.starts_with(&prefix)) {
+        if key[depth..depth + 8] == [0; 8] {
+            newest = Some((key.to_vec(), node.to_vec()));
+        }
+        rows.next();
+    }
+    rows.status().unwrap();
+    let (row, held) = newest.expect("a root node");
+    db.put(&row, b"bad").unwrap();
+    (row, held)
+}
+
+fn worker(rig: &Rig) -> GlobalMaterializer {
+    let prover_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    GlobalMaterializer {
+        m: rig.source.clone(),
+        cov: Arc::new(quil_engine::coverage::CoverageMonitor::new(
+            rig.registry.clone(),
+            Arc::new(quil_engine::event_distributor::InMemoryEventDistributor::new()),
+            quil_engine::coverage::CoverageThresholds::mainnet(),
+            prover_only,
+        )),
+        mc: Arc::new(quil_engine::message_collector::MessageCollector::new()),
+        cf: quil_engine::current_frame::CurrentFrame::new(),
+        pa: Vec::new(),
+        cs: rig.clock.clone(),
+        crdt: rig.crdt.clone(),
+        shards_store: Arc::new(quil_store::RocksShardsStore::new(rig.db.inner())),
+        sizes: Default::default(),
+        registry: rig.registry.clone(),
+        finalization: Default::default(),
+        ingest: None,
+        records: Default::default(),
+        record_floor: None,
+        materializer_probe: quil_types::thread_probe::ThreadProbe::new(),
+    }
+}
+
+/// A frame that split a shard whose sizes the store refuses stands; the next
+/// one waits, the worker with it, and executes without another signal once the
+/// row reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_worker_waits_for_an_owed_layout_and_goes_on_by_itself() {
+    let rig = Rig::new();
+    for key in [0x01, 0x02, 0x81, 0x82] {
+        let vertex = quil_hypergraph::Location {
+            app_address: APP,
+            data_address: [key; 32],
+        };
+        rig.crdt.add_vertex(&vertex, &[key; 48]).unwrap();
+    }
+    rig.crdt.commit(0).unwrap();
+    register(&rig, &[vec![]]);
+    rig.manager.try_refresh_shard_prefixes().unwrap();
+    let store = |frame: &GlobalFrame| rig.clock.put_global_frame(frame, None).unwrap();
+    let executed = || rig.source.last_materialized_frame();
+    let failures = || quil_engine::bounded_warn::failing_attempts(LAYOUT_REFRESH);
+
+    let (row, held) = damage_root(&rig);
+    register(&rig, &[vec![0], vec![128]]);
+    let first = rig.next_frame(&rig.genesis, Vec::new());
+    store(&first);
+    let (signal, signals) = tokio::sync::mpsc::unbounded_channel();
+    let running = tokio::spawn(worker(&rig).run(signals));
+    signal.send((first.clone(), 1)).unwrap();
+    while executed() < 1 && !running.is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(executed(), 1, "the frame that split the shard stands");
+
+    let second = rig.next_frame(&first, Vec::new());
+    store(&second);
+    // A worker that stopped takes no frame: the check below names that.
+    let _ = signal.send((second, 2));
+    while failures() < Some(3) && !running.is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !running.is_finished(),
+        "LAYOUT-STOPS: the worker stopped over a layout it owes"
+    );
+    assert_eq!(executed(), 1, "a frame executed on the old layout");
+
+    rig.db.inner().put(&row, &held).unwrap();
+    while executed() < 2 && !running.is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(executed(), 2, "LAYOUT-STUCK: the row reads");
+    assert_eq!(failures(), None);
+    drop(signal);
+    running.await.unwrap().unwrap();
+}
