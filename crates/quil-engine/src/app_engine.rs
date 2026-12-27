@@ -6776,13 +6776,11 @@ impl AppConsensusEngine {
         if quil_types::consensus::committee_handoff_policy().is_none() {
             return Ok(false);
         }
-        let global_frame = self
-            .global_anchor_store
-            .get_latest_global_clock_frame()
-            .ok()
-            .and_then(|f| f.header.map(|h| h.frame_number))
-            .unwrap_or(0);
-        let choice = crate::app_handoff::resolve(&global, &self.filter, global_frame)?;
+        let choice = crate::app_handoff::resolve_at_head(
+            &global,
+            &self.filter,
+            self.global_anchor_store.as_ref(),
+        )?;
         // A refusal below names the session it was checked against.
         if let crate::app_handoff::SessionChoice::Session(session) = &choice {
             self.start_context.generation = Some(session.generation);
@@ -6876,7 +6874,7 @@ impl AppConsensusEngine {
     fn forget_unapplied(
         &mut self,
         fence: u64,
-        fenced: &[u8; 32],
+        fenced: &[[u8; 32]],
         generation: u64,
         dropped: u64,
     ) -> usize {
@@ -13024,15 +13022,13 @@ impl AppConsensusEngine {
         // and genesis; the registry-derived committee is the legacy path only.
         let session = match self.global_hypergraph.as_ref() {
             Some(global) => {
-                let global_frame = self
-                    .global_anchor_store
-                    .get_latest_global_clock_frame()
-                    .ok()
-                    .and_then(|f| f.header.map(|h| h.frame_number))
-                    .unwrap_or(0);
                 let choice = {
                     let _probe = probe::section(probe::Section::SessionResolve);
-                    crate::app_handoff::resolve(global, &filter, global_frame)?
+                    crate::app_handoff::resolve_at_head(
+                        global,
+                        &filter,
+                        self.global_anchor_store.as_ref(),
+                    )?
                 };
                 match choice {
                     crate::app_handoff::SessionChoice::Legacy => None,

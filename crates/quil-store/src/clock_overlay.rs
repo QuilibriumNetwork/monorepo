@@ -3,7 +3,7 @@
 //! execution; this adapter neither selects a parent nor finalizes a branch.
 use crate::{
     encoding as e,
-    overlay::{OverlayDb, OverlayDbSnapshot, OverlayTxn},
+    overlay::{OverlayDb, OverlayDbSnapshot, OverlayTxn, RowOrDamage},
 };
 use num_bigint::{BigInt, Sign};
 use prost::Message;
@@ -57,6 +57,41 @@ fn optional<T>(value: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// The index of an end of the stored frames, and the keys of those frames.
+struct FrameEnd {
+    index: Vec<u8>,
+    first: Vec<u8>,
+    last: Vec<u8>,
+    earliest: bool,
+}
+impl FrameEnd {
+    fn global(earliest: bool) -> Self {
+        Self {
+            index: if earliest {
+                e::clock_global_earliest_index()
+            } else {
+                e::clock_global_latest_index()
+            },
+            first: e::clock_global_frame_key(0),
+            last: e::clock_global_frame_key(u64::MAX),
+            earliest,
+        }
+    }
+    fn latest_shard(filter: &[u8]) -> Self {
+        Self {
+            index: e::clock_shard_latest_index(filter),
+            first: e::clock_shard_frame_key(filter, 0),
+            last: e::clock_shard_frame_key(filter, u64::MAX),
+            earliest: false,
+        }
+    }
+    /// The number `row` of the index holds, `None` where it is damaged, as the
+    /// primary store judges it; that store reports the damage.
+    fn sound(row: RowOrDamage) -> Option<Option<u64>> {
+        u64_value(row.ok()?).ok()
+    }
+}
+
 struct Read {
     snapshot: OverlayDbSnapshot,
 }
@@ -106,6 +141,52 @@ impl Read {
     }
     fn index(&self, key: &[u8]) -> Result<u64> {
         u64_value(self.get(key)?)?.ok_or_else(missing)
+    }
+    /// The frame number at `end`. A damaged index is written anew only by the
+    /// next stored frame, which a branch executes first: refused here, it
+    /// refused that one too. The stored frames answer for it, as in the
+    /// primary store.
+    fn frame_end(&self, end: &FrameEnd) -> Result<u64> {
+        let row = self
+            .snapshot
+            .get_unless_damaged(&end.index)
+            .map_err(unavailable)?;
+        match FrameEnd::sound(row) {
+            Some(number) => number,
+            None => self.outermost_frame(end)?,
+        }
+        .ok_or_else(missing)
+    }
+    /// The frame number at `end`, read from the frames.
+    fn outermost_frame(&self, end: &FrameEnd) -> Result<Option<u64>> {
+        // The upper bound is exclusive.
+        let upper = [end.last.as_slice(), &[0]].concat();
+        let mut frames = self.snapshot.raw_iterator_within(end.first.clone(), upper);
+        if end.earliest {
+            frames.seek(&end.first);
+        } else {
+            frames.seek_for_prev(&end.last);
+        }
+        loop {
+            frames.status().map_err(unavailable)?;
+            let Some(key) = frames.key() else {
+                return Ok(None);
+            };
+            match key.len().cmp(&end.first.len()) {
+                std::cmp::Ordering::Equal => {
+                    let number = key[key.len() - 8..].try_into().expect("8 bytes");
+                    return Ok(Some(u64::from_be_bytes(number)));
+                }
+                _ if end.earliest => return Err(malformed("clock frame key length")),
+                // Frames of other filters that sort among this one's, passed
+                // as the primary store passes them.
+                std::cmp::Ordering::Less => frames.prev(),
+                std::cmp::Ordering::Greater => {
+                    let below = key[..end.first.len()].to_vec();
+                    frames.seek_for_prev(below);
+                }
+            }
+        }
     }
     fn message<M: Message + Default>(&self, key: &[u8]) -> Result<M> {
         M::decode(self.get(key)?.ok_or_else(missing)?.as_slice())
@@ -282,6 +363,19 @@ impl OverlayClockStore {
         }
         Ok(())
     }
+    /// Move the index of `end` out to `number`, whose frame is staged. A
+    /// damaged one is written anew, never short of a stored frame.
+    fn frame_index(&self, t: &OverlayTxn, end: &FrameEnd, number: u64) -> Result<()> {
+        let row = t
+            .get_staged_unless_damaged(&end.index)
+            .map_err(unavailable)?;
+        if FrameEnd::sound(row).is_none() {
+            let stored = self.read()?.outermost_frame(end)?.unwrap_or(number);
+            t.set(&end.index, &stored.to_be_bytes())
+                .map_err(unavailable)?;
+        }
+        self.index(t, &end.index, number, end.earliest)
+    }
     fn stage_global(&self, t: &OverlayTxn, frame: &g::GlobalFrame, candidate: bool) -> Result<()> {
         let h = frame
             .header
@@ -328,8 +422,9 @@ impl OverlayClockStore {
             }
         }
         if !candidate {
-            self.index(t, &e::clock_global_latest_index(), h.frame_number, false)?;
-            self.index(t, &e::clock_global_earliest_index(), h.frame_number, true)?;
+            for earliest in [false, true] {
+                self.frame_index(t, &FrameEnd::global(earliest), h.frame_number)?;
+            }
         }
         Ok(())
     }
@@ -347,11 +442,11 @@ impl ClockStore for OverlayClockStore {
     }
     fn get_latest_global_clock_frame(&self) -> Result<g::GlobalFrame> {
         let r = self.read()?;
-        r.global(r.index(&e::clock_global_latest_index())?)
+        r.global(r.frame_end(&FrameEnd::global(false))?)
     }
     fn get_earliest_global_clock_frame(&self) -> Result<g::GlobalFrame> {
         let r = self.read()?;
-        r.global(r.index(&e::clock_global_earliest_index())?)
+        r.global(r.frame_end(&FrameEnd::global(true))?)
     }
     fn get_global_clock_frame(&self, number: u64) -> Result<g::GlobalFrame> {
         self.read()?.global(number)
@@ -577,7 +672,7 @@ impl ClockStore for OverlayClockStore {
     fn get_latest_shard_clock_frame(&self, filter: &[u8]) -> Result<g::AppShardFrame> {
         self.check_size(filter.len(), 10)?;
         let r = self.read()?;
-        r.shard(filter, r.index(&e::clock_shard_latest_index(filter))?)
+        r.shard(filter, r.frame_end(&FrameEnd::latest_shard(filter))?)
     }
     fn get_shard_clock_frame(
         &self,
@@ -622,7 +717,7 @@ impl ClockStore for OverlayClockStore {
                 t.get_staged(&key).map_err(unavailable)?.is_some()
             };
             if !backfill && have_frame {
-                self.index(t, &e::clock_shard_latest_index(filter), number, false)?;
+                self.frame_index(t, &FrameEnd::latest_shard(filter), number)?;
             }
             Ok(())
         })

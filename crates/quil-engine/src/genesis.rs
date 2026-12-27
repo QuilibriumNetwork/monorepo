@@ -16,7 +16,7 @@ use quil_types::proto::global;
 use quil_types::proto::keys;
 use quil_types::store::{ClockStore, ShardKey, ShardsStore};
 use serde::Deserialize;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Embedded mainnet genesis JSON.
 const MAINNET_GENESIS_JSON: &[u8] = include_bytes!("../mainnet_genesis.json");
@@ -268,6 +268,49 @@ pub fn verify_genesis_frame(frame: &global::GlobalFrame) -> Result<bool> {
 // Full genesis initialization
 // =========================================================================
 
+/// The genesis `clock_store` holds at `number` with its latest QC, or None in
+/// a store without one. A genesis that does not read is an error: taken for
+/// none, a second one would be built over the state of the first.
+fn stored_genesis(
+    clock_store: &dyn ClockStore,
+    number: u64,
+) -> Result<Option<(global::GlobalFrame, global::QuorumCertificate)>> {
+    let read = match clock_store.get_global_clock_frame(number) {
+        Ok(frame) if frame.header.is_some() => Ok(frame),
+        Ok(_) => Err(QuilError::Serialization("the frame has no header".into())),
+        Err(QuilError::NotFound(_)) => return Ok(None),
+        Err(e) => Err(e),
+    };
+    match read {
+        Ok(existing) => {
+            info!(
+                frame_number = number,
+                "genesis frame already exists in clock store"
+            );
+            let qc = clock_store
+                .get_latest_quorum_certificate(&[])
+                .unwrap_or_else(|_| make_genesis_qc(&existing));
+            Ok(Some((existing, qc)))
+        }
+        Err(e) => {
+            let next_step = quil_forest::storage_health::damaged_state_next_step(Some(
+                quil_forest::StoreRole::Master,
+            ));
+            error!(
+                error = %e,
+                frame_number = number,
+                scope = "this node",
+                action = %format_args!("restart the node; if this repeats, {next_step}"),
+                "the genesis frame in the master store does not read; not starting, so \
+                 that no second genesis is built"
+            );
+            Err(QuilError::Store(format!(
+                "the stored genesis frame {number} does not read: {e}"
+            )))
+        }
+    }
+}
+
 /// Initialize the full genesis state for mainnet.
 ///
 /// 1. Checks if the genesis frame already exists in `clock_store`. If yes,
@@ -295,18 +338,8 @@ pub fn initialize_genesis_state(
 
     // 1. Check if genesis already exists
     let genesis_data = get_mainnet_genesis_data()?;
-    if let Ok(existing) = clock_store.get_global_clock_frame(genesis_data.frame_number) {
-        if existing.header.is_some() {
-            info!(
-                frame_number = genesis_data.frame_number,
-                "genesis frame already exists in clock store"
-            );
-            // Return existing frame + latest QC
-            let qc = clock_store
-                .get_latest_quorum_certificate(&[])
-                .unwrap_or_else(|_| make_genesis_qc(&existing));
-            return Ok((existing, qc));
-        }
+    if let Some(stored) = stored_genesis(clock_store, genesis_data.frame_number)? {
+        return Ok(stored);
     }
 
     // 2. Build the base genesis frame
@@ -1172,14 +1205,8 @@ pub fn initialize_testnet_genesis_state(
     );
 
     // 1. Check if genesis already exists at frame 0
-    if let Ok(existing) = clock_store.get_global_clock_frame(0) {
-        if existing.header.is_some() {
-            info!("testnet genesis frame already exists in clock store");
-            let qc = clock_store
-                .get_latest_quorum_certificate(&[])
-                .unwrap_or_else(|_| make_genesis_qc(&existing));
-            return Ok((existing, qc));
-        }
+    if let Some(stored) = stored_genesis(clock_store, 0)? {
+        return Ok(stored);
     }
 
     // 2. Determine prover keys
@@ -2498,6 +2525,51 @@ mod tests {
         let val = 10_000u64 * 8_000_000_000u64;
         expected_balance[24..32].copy_from_slice(&val.to_be_bytes());
         assert_eq!(balance_data, expected_balance.to_vec());
+    }
+
+    /// A genesis whose read fails is not a store without one: nothing is
+    /// built over it, on either network.
+    #[test]
+    fn a_failed_genesis_read_builds_no_second_genesis() {
+        let db = quil_store::RocksDb::open_in_memory().unwrap().inner();
+        let clock_store = quil_store::RocksClockStore::new(db.clone());
+        let mainnet = get_mainnet_genesis_data().unwrap().frame_number;
+        for (network, number) in [(0, mainnet), (99, 0)] {
+            let key = quil_store::encoding::clock_global_frame_key(number);
+            let stored = global::GlobalFrame {
+                header: Some(global::GlobalFrameHeader {
+                    frame_number: number,
+                    output: vec![7; 516],
+                    ..Default::default()
+                }),
+                requests: vec![],
+            };
+            clock_store.put_global_frame(&stored, None).unwrap();
+            let crdt = test_crdt();
+            let initialize = || {
+                initialize_genesis(
+                    network,
+                    "",
+                    &[0xEE; 585],
+                    10_000,
+                    &clock_store,
+                    &stub_shards_store(),
+                    &crdt,
+                    &NoopInclusionProver,
+                )
+            };
+            let header = db.get(&key).unwrap().unwrap();
+            db.put(&key, [0xff; 16]).unwrap();
+            let refused = initialize();
+            assert_eq!(
+                db.get(&key).unwrap(),
+                Some(vec![0xff; 16]),
+                "SECOND-GENESIS: network {network}"
+            );
+            assert!(refused.is_err(), "SECOND-GENESIS: network {network}");
+            db.put(&key, header).unwrap();
+            assert_eq!(initialize().unwrap().0, stored);
+        }
     }
 
     #[test]

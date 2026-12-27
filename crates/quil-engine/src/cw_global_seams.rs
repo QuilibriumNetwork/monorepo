@@ -827,10 +827,11 @@ impl GlobalSeamProposer {
         false
     }
 
-    /// Restore the canonical tip and all outstanding candidate bodies before
-    /// journal replay. Bounds apply to the unresolved tail, never to the full
-    /// chain. A tail exceeding the budget refuses activation instead of
-    /// silently dropping a parent the journal may have selected.
+    /// Restore the canonical tip, `head` (`None` for a fresh store), and all
+    /// outstanding candidate bodies before journal replay. Bounds apply to the
+    /// unresolved tail, never to the full chain. A tail exceeding the budget
+    /// refuses activation instead of silently dropping a parent the journal
+    /// may have selected.
     ///
     /// A head held by its header alone, as a regular node stores it, does not
     /// refuse activation, which only a restart retries: its body is fetched
@@ -838,13 +839,12 @@ impl GlobalSeamProposer {
     /// head, as its execution resolves a base only from a whole frame.
     pub fn recover_pending(
         &self,
+        head: Option<GlobalFrame>,
         store: &BlockStore,
     ) -> quil_types::error::Result<Vec<(u64, Digest, Vec<u8>)>> {
         use quil_types::error::QuilError;
-        let head = match self.clock_store.get_latest_global_clock_frame() {
-            Ok(frame) => frame,
-            Err(QuilError::NotFound(_)) => return Ok(Vec::new()),
-            Err(error) => return Err(error),
+        let Some(head) = head else {
+            return Ok(Vec::new());
         };
         let height = head
             .header
@@ -2346,6 +2346,10 @@ pub fn activate_global_consensus_cw(
     leader_provider: Arc<dyn LeaderProvider<GlobalState>>,
     verifier: Arc<GlobalFrameVerifier>,
     clock_store: Arc<dyn ClockStore>,
+    // The stored GLOBAL head, which the caller has read: a failed read here
+    // would end the activation, which only a restart retries. `None` for a
+    // fresh store.
+    recovery_head: Option<GlobalFrame>,
     mat_job_tx: tokio::sync::mpsc::UnboundedSender<(GlobalFrame, u64)>,
     head_hook: HeadHook,
     filter: Vec<u8>,
@@ -2455,7 +2459,7 @@ pub fn activate_global_consensus_cw(
     // frame number (block_meta is otherwise empty → prior_frame_number 0).
     proposer.note_frame(genesis_digest, genesis_frame_number);
     let sink = Arc::new(GlobalSeamSink::new(transport.clone(), peers.clone()));
-    let mut recovered = proposer.recover_pending(&store)?;
+    let mut recovered = proposer.recover_pending(recovery_head, &store)?;
     tracing::info!(
         candidates = recovered.len(),
         "restored GLOBAL consensus bodies before journal replay"

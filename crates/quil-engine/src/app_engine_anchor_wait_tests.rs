@@ -732,3 +732,49 @@ async fn a_frame_held_before_the_legacy_history_discard_is_dropped() {
         "anchor_wait_buffer_kept_past_discard"
     );
 }
+
+/// A GLOBAL head that does not read is no frame before the activation, at
+/// which a shard without a session would run its legacy committee.
+#[tokio::test]
+async fn an_unread_global_head_makes_no_governed_shard_legacy() {
+    use crate::app_handoff::{resolve_at_head, SessionChoice};
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Discard);
+    let mut policy = quil_types::consensus::committee_handoff_policy().unwrap();
+    policy.activation_frame = 5;
+    quil_types::consensus::set_committee_handoff_policy(Some(policy));
+    let past = crate::app_handoff::successor_tests::past_fence();
+    let db = past._clock_db.inner();
+    let clock = Arc::new(quil_store::RocksClockStore::new(db.clone()));
+    let head = quil_types::proto::global::GlobalFrame {
+        header: Some(quil_types::proto::global::GlobalFrameHeader {
+            frame_number: 10,
+            output: vec![7; 516],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    clock.put_global_frame(&head, None).unwrap();
+    let filter = vec![0x99; 32];
+    let (mut engine, _base) = engine_on(
+        clock.clone(),
+        filter.clone(),
+        Some(past.global.clone()),
+        Some(past.shard.clone()),
+        5,
+    );
+    let governed = || {
+        matches!(
+            resolve_at_head(&past.global, &filter, clock.as_ref()),
+            Ok(SessionChoice::Pending(_))
+        )
+    };
+    assert!(governed(), "premise: past the activation");
+    let latest = quil_store::encoding::clock_global_latest_index();
+    db.fail_reads_of(Some(&latest));
+    let unread = resolve_at_head(&past.global, &filter, clock.as_ref());
+    let rewind = engine.rewind_past_fence();
+    db.fail_reads_of(None);
+    assert!(unread.is_err(), "LEGACY-UNREAD-HEAD");
+    assert!(rewind.is_err(), "LEGACY-UNREAD-HEAD");
+    assert!(governed());
+}

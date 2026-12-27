@@ -621,7 +621,7 @@ impl FinalizedRecords {
     }
 
     /// Drop the records above `fence` of a fenced session, which a member at
-    /// or below the fence never applied: each that extends the frame
+    /// or below the fence never applied: each that extends what one of
     /// `fenced` names, or a dropped one, and each whose certificate claims a
     /// generation other than `generation`, the session authorized from the
     /// fence. Its own records stay: its first frame names its genesis.
@@ -629,14 +629,14 @@ impl FinalizedRecords {
     pub(crate) fn discard_unapplied_above(
         &self,
         fence: u64,
-        fenced: &[u8; 32],
+        fenced: &[[u8; 32]],
         generation: u64,
     ) -> usize {
         let Ok(records) = self.load_files_above(fence) else {
             return 0;
         };
         let mut discarded: std::collections::HashSet<Vec<u8>> =
-            std::collections::HashSet::from([fenced.to_vec()]);
+            fenced.iter().map(|digest| digest.to_vec()).collect();
         let mut dropped = 0;
         for (path, (_, bytes, cert, _)) in records {
             let Some(header) = decode_app_frame(&bytes).and_then(|frame| frame.header) else {
@@ -5039,7 +5039,7 @@ mod tests {
         records.persist(9, &certificate(1), true, &below).unwrap();
         assert_eq!(records.load_above(10).unwrap().len(), 5, "SETUP");
 
-        let dropped = records.discard_unapplied_above(10, &digest(&fenced), 2);
+        let dropped = records.discard_unapplied_above(10, &[digest(&fenced)], 2);
         let left: Vec<(u64, Vec<u8>)> = records
             .load_above(0)
             .unwrap()
@@ -5057,7 +5057,7 @@ mod tests {
         );
         assert_eq!(dropped, 3);
         assert_eq!(
-            records.discard_unapplied_above(10, &digest(&fenced), 2),
+            records.discard_unapplied_above(10, &[digest(&fenced)], 2),
             0,
             "once"
         );

@@ -384,7 +384,7 @@ pub(crate) fn bootstrap_genesis(
             }
         }
     }
-    if network != 0 && clock_store_dyn.get_global_clock_frame(0).is_err() {
+    if network != 0 {
         info!(
             network = network,
             "bootstrapping testnet/devnet genesis frame"
@@ -402,7 +402,7 @@ pub(crate) fn bootstrap_genesis(
         ) {
             Ok((frame, _qc)) => {
                 let fn_ = frame.header.as_ref().map(|h| h.frame_number).unwrap_or(0);
-                info!(frame_number = fn_, "testnet genesis established");
+                info!(frame_number = fn_, "testnet genesis ready");
             }
             Err(e) => {
                 return Err(anyhow::anyhow!(
