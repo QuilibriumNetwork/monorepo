@@ -45,6 +45,9 @@ pub(crate) enum DrainSeat {
     /// The halt-risk shield holds it: its shard has `active` active provers,
     /// and our leave would leave it at the halt-risk count or below.
     Shielded { active: u64 },
+    /// The planner chose its leave, which has waited for the seat's renewal
+    /// since frame `since` (`super::leave_waits`).
+    AwaitsRenewal { since: u64 },
     /// The surplus leave chose it; it publishes when its cooldown ends.
     Selected,
     /// No surplus leave names it: no Active seat is surplus, or draining
@@ -60,6 +63,7 @@ pub(crate) enum DrainSeat {
 impl DrainSeat {
     /// Where the seat of a draining worker bound to `filter` (empty when
     /// idle) with `pending_join` stands at `frame`.
+    #[allow(clippy::too_many_arguments)] // each is one reading of the seat
     pub(crate) fn of(
         filter: &[u8],
         pending_join: bool,
@@ -68,6 +72,7 @@ impl DrainSeat {
         proposed: Option<u64>,
         shield_active: Option<u64>,
         selected: bool,
+        waits_since: Option<u64>,
     ) -> Self {
         if filter.is_empty() {
             return if pending_join {
@@ -94,11 +99,12 @@ impl DrainSeat {
                 departs_epoch: epoch_for_frame(allocation.leave_frame_number) + 2,
             },
             EffectiveStatus::ExpiredEpoch => DrainSeat::Lapsed,
-            EffectiveStatus::Active => match (proposed, shield_active) {
-                (Some(since), _) => DrainSeat::Proposed { since },
-                (None, Some(active)) => DrainSeat::Shielded { active },
-                (None, None) if selected => DrainSeat::Selected,
-                (None, None) => DrainSeat::Kept,
+            EffectiveStatus::Active => match (proposed, waits_since, shield_active) {
+                (Some(since), ..) => DrainSeat::Proposed { since },
+                (None, Some(since), _) => DrainSeat::AwaitsRenewal { since },
+                (None, None, Some(active)) => DrainSeat::Shielded { active },
+                (None, None, None) if selected => DrainSeat::Selected,
+                (None, None, None) => DrainSeat::Kept,
             },
             _ => DrainSeat::Other,
         }
@@ -118,6 +124,9 @@ impl DrainSeat {
                 format!("leave proposed at frame {since}, not in the registry yet")
             }
             DrainSeat::Shielded { active } => format!("shielded ({active} active provers)"),
+            DrainSeat::AwaitsRenewal { since } => {
+                format!("leave waits for the seat's renewal since frame {since}")
+            }
             DrainSeat::Selected => "selected for the surplus leave".into(),
             DrainSeat::Kept => "kept, not surplus".into(),
             DrainSeat::Lapsed => "lapsed renewal".into(),
@@ -214,8 +223,9 @@ impl DrainSummary {
              Expected waits: a leave departs at its \
              epoch once confirmed; a shielded seat is held until its shard has more than 4 active provers, even \
              while kept workers idle; a seat whose storage renewal is under way is spared until it lands or its \
-             grace frame passes; a kept seat is not surplus (lower-reward draining seats make up the surplus, or \
-             none is) and stays until it departs; a joining seat drains once its join is confirmed or expires"
+             grace frame passes; a leave chosen before its seat renewed waits until the renewal lands or the seat \
+             lapses at its epoch's end; a kept seat is not surplus (lower-reward draining seats make up the \
+             surplus, or none is) and stays until it departs; a joining seat drains once its join is confirmed or expires"
         );
         let stalled: Vec<String> = self
             .seats

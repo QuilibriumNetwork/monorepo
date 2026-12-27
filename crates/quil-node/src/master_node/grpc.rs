@@ -3647,10 +3647,12 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                         .iter()
                         .find(|a| a.confirmation_filter == detail.filter)
                     {
-                        detail.allocation_reason = self
-                            .lifecycle
-                            .allocation_reasons
-                            .reason_or_inferred(a, &own.allocations, result.3, capacity);
+                        detail.allocation_reason = self.lifecycle.allocation_reason(
+                            a,
+                            &own.allocations,
+                            result.3,
+                            capacity,
+                        );
                     }
                 }
             }
