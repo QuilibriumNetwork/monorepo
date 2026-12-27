@@ -18,6 +18,11 @@
 //!   blob files only once dead ones take a quarter of the blob bytes. A
 //!   worker's first pass waits an extra minute per core (repeating after an
 //!   hour of cores).
+//!   A regular master stores no request bodies to begin with
+//!   ([`stores_global_headers_only`]; `QUIL_STORE_GLOBAL_REQUESTS=1` keeps
+//!   them). There the first pass deletes and compacts every body stored
+//!   before, and later passes find nothing; `0` leaves those bodies in place
+//!   and does not make the node store new ones.
 //! - `QUIL_PRUNE_UNSERVED_SHARD_FRAMES`: on a regular master, every
 //!   `QUIL_PRUNE_INTERVAL_SECS` (first after an hour), delete the stored
 //!   frames of shards no worker or engine of the node serves whose latest
@@ -68,8 +73,10 @@ const STAGED_START_DELAY: Duration = Duration::from_secs(60);
 const CANDIDATE_STEP: usize = 5_000;
 /// Never closer to the head than this, whatever is configured.
 const MIN_CANDIDATE_MARGIN: u64 = 64;
-/// Request bodies a regular node keeps: its gap backfill window
-/// (two days of frames), which also covers the frame cache and gossip drain.
+/// Request bodies a node that stores them keeps: its gap backfill window,
+/// two days of frames. The frame cache and the gossip drain do not need them:
+/// the cache holds the newest frames whole in memory, and the drain works
+/// from headers where the bodies are gone.
 const MIN_REQUEST_KEEP: u64 = 2 * 1440;
 /// Workers' first request prunes start this far apart, by core id: the first
 /// pass of a store that kept every body deletes and compacts gigabytes, and a
@@ -162,11 +169,40 @@ fn first_request_prune(interval: Duration, core_id: u32) -> Duration {
     interval + WORKER_FIRST_PRUNE_STEP * (core_id % WORKER_FIRST_PRUNE_SLOTS)
 }
 
+/// Whether a master stores GLOBAL frames as headers alone: a regular node,
+/// which reads the request bundles of a frame only as it receives it. An
+/// archive executes the bundles and serves them, network 99 executes them on
+/// every node, and `setting`, the value of `QUIL_STORE_GLOBAL_REQUESTS`, keeps
+/// them at `1`.
+pub(crate) fn stores_global_headers_only(
+    archive_mode: bool,
+    network: u8,
+    setting: Option<&str>,
+) -> bool {
+    !archive_mode && network != 99 && setting.map(str::trim) != Some("1")
+}
+
+/// Say once how `clock`, which strips request bundles, stores GLOBAL frames
+/// and what it still holds of older bodies; `clears` is whether a prune pass
+/// will delete those.
+fn report_headers_only(clock: &quil_store::RocksClockStore, clears: bool, label: &str) {
+    let backlog = clock.stripped_request_backlog();
+    let error = backlog.as_ref().err().map(|error| error.to_string());
+    info!(store = %label, headers_from_before = clock.global_requests_retained_from(),
+        backlog_mib = backlog.ok().map(|bytes| bytes >> 20),
+        backlog_error = error.as_deref(),
+        backlog = if clears { "cleared by the first prune pass" }
+            else { "kept: QUIL_PRUNE_GLOBAL_REQUESTS=0" },
+        "storing GLOBAL frames as headers alone, without their request bundles; \
+         QUIL_STORE_GLOBAL_REQUESTS=1 stores them whole");
+}
+
 /// `QUIL_PRUNE_GLOBAL_REQUESTS` (default on): on a node that neither executes
 /// GLOBAL frames nor serves their history, prune old request bodies every
 /// interval until the store is dropped. The caller decides that role.
 pub(crate) fn spawn_request_pruner(clock: &Arc<quil_store::RocksClockStore>, label: String) {
-    if !enabled("QUIL_PRUNE_GLOBAL_REQUESTS") {
+    let clears = enabled("QUIL_PRUNE_GLOBAL_REQUESTS");
+    if !clears && !clock.strips_global_requests() {
         return;
     }
     let clock: Weak<quil_store::RocksClockStore> = Arc::downgrade(clock);
@@ -178,9 +214,18 @@ pub(crate) fn spawn_request_pruner(clock: &Arc<quil_store::RocksClockStore>, lab
     let spawned = std::thread::Builder::new()
         .name(format!("request-prune-{label}"))
         .spawn(move || {
+            if let Some(store) = clock.upgrade() {
+                if store.strips_global_requests() {
+                    report_headers_only(&store, clears, &label);
+                }
+            }
+            if !clears {
+                return;
+            }
             info!(store = %label, keep, first_pass_secs = first.as_secs(),
             "GLOBAL request body pruning enabled");
             let mut wait = first;
+            let mut cleared = false;
             let mut damage = DamageWatch::new("GLOBAL request prune");
             loop {
                 std::thread::sleep(wait);
@@ -191,6 +236,9 @@ pub(crate) fn spawn_request_pruner(clock: &Arc<quil_store::RocksClockStore>, lab
                 };
                 let started = std::time::Instant::now();
                 let outcome = store.prune_global_frame_requests(keep);
+                if let Ok(pass) = &outcome {
+                    report_backlog_gone(pass, &label, &mut cleared);
+                }
                 report_request_prune(&store, outcome, started, &label, &mut damage);
             }
         });
@@ -206,6 +254,15 @@ fn report_withheld(label: &str, pass: &str, bytes: u64) {
     info!(store = %label, mib = bytes >> 20,
         "disk space not reclaimed: the {pass} deleted records but does not compact a damaged or failed store, \
          since reading a damaged block there would stop its writes; follow the `store block damaged` line");
+}
+
+/// Log once, in `cleared`, that a store of headers alone holds no request
+/// body any more.
+fn report_backlog_gone(pass: &quil_store::RequestPrune, label: &str, cleared: &mut bool) {
+    if pass.backlog_left == Some(0) && !std::mem::replace(cleared, true) {
+        info!(store = %label, headers_from_before = pass.retained_from,
+            "no GLOBAL request body is left in the store; later prune passes have nothing to do");
+    }
 }
 
 /// Log what a request prune started at `started` did.
@@ -2505,6 +2562,52 @@ mod unserved_tests {
         tracing::subscriber::with_default(subscriber, emit);
         let bytes = capture.0.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    /// Only a regular node of a network that does not execute GLOBAL frames
+    /// on every node stores headers alone, and only until it is told not to.
+    #[test]
+    fn only_a_regular_master_stores_global_headers_alone() {
+        assert!(stores_global_headers_only(false, 0, None));
+        assert!(stores_global_headers_only(false, 1, Some("0")));
+        assert!(!stores_global_headers_only(true, 0, None), "MODE-ARCHIVE");
+        assert!(!stores_global_headers_only(false, 99, None), "MODE-99");
+        assert!(
+            !stores_global_headers_only(false, 0, Some(" 1\n")),
+            "MODE-SETTING"
+        );
+    }
+
+    /// The start line says how much is held of the bodies stored before and
+    /// whether a pass will clear it; the line that none is left comes once.
+    #[test]
+    fn a_store_of_headers_alone_says_what_it_does_with_older_bodies() {
+        let _policy = HandoffPolicy::active();
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, s) = open(dir.path());
+        s.strip_global_requests();
+        let kept = captured(|| report_headers_only(&s, false, "master"));
+        assert!(
+            kept.contains("kept: QUIL_PRUNE_GLOBAL_REQUESTS=0"),
+            "SKIPPED-PASS-UNSAID: {kept}"
+        );
+        let cleared = captured(|| report_headers_only(&s, true, "master"));
+        assert!(
+            cleared.contains("cleared by the first prune pass")
+                && cleared.contains("backlog_mib=0"),
+            "{cleared}"
+        );
+        let mut said = false;
+        let mut left = |bytes| {
+            let pass = quil_store::RequestPrune {
+                backlog_left: bytes,
+                ..Default::default()
+            };
+            captured(|| report_backlog_gone(&pass, "master", &mut said))
+        };
+        assert_eq!(left(None) + &left(Some(5)), "");
+        assert!(left(Some(0)).contains("no GLOBAL request body is left"));
+        assert_eq!(left(Some(0)), "", "GONE-REPEATED");
     }
 
     /// A local network may keep a served shard's frames for minutes, so a

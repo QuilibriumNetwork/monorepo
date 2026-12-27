@@ -829,6 +829,11 @@ impl GlobalSeamProposer {
     /// journal replay. Bounds apply to the unresolved tail, never to the full
     /// chain. A tail exceeding the budget refuses activation instead of
     /// silently dropping a parent the journal may have selected.
+    ///
+    /// A head held by its header alone, as a regular node stores it, does not
+    /// refuse activation, which only a restart retries: its body is fetched
+    /// while this member runs. Until then it neither votes nor proposes on the
+    /// head, as its execution resolves a base only from a whole frame.
     pub fn recover_pending(
         &self,
         store: &BlockStore,
@@ -879,6 +884,7 @@ impl GlobalSeamProposer {
                 .ok_or_else(|| QuilError::Store("GLOBAL head has no header".into()))?,
         )
         .ok_or_else(|| QuilError::Store("GLOBAL head has no identity".into()))?;
+        let header_alone = height > 0 && quil_store::lacks_its_requests(&head);
         if height > 0 {
             match self.verifier.validate(&head) {
                 Ok(true) => {}
@@ -894,18 +900,30 @@ impl GlobalSeamProposer {
                     )))
                 }
             }
-            if !self
-                .verifier
-                .verify_global_requests_root(head.header.as_ref().unwrap(), &head.requests)
+            if !header_alone
+                && !self
+                    .verifier
+                    .verify_global_requests_root(head.header.as_ref().unwrap(), &head.requests)
             {
                 return Err(QuilError::Store(
                     "invalid canonical GLOBAL head: its request body does not match its requests root".into()));
             }
         }
-        let head_bytes = encode_global_frame(&head)?;
-        let mut bytes_used = head_bytes.len();
         self.note_frame(head_digest, height);
-        store.put(head_digest, head_bytes);
+        let mut bytes_used = 0usize;
+        if header_alone {
+            tracing::warn!(
+                frame = height,
+                scope = "this node",
+                action = "none: it votes and proposes again once execution has fetched and \
+                          executed the whole frame, whose own warnings say when to act",
+                "GLOBAL consensus starts on a head held by its header alone; this node abstains"
+            );
+        } else {
+            let head_bytes = encode_global_frame(&head)?;
+            bytes_used = head_bytes.len();
+            store.put(head_digest, head_bytes);
+        }
         let mut recovered = Vec::new();
         for frame in frames {
             let Some(header) = frame.header.as_ref() else {

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::panic::Location;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -263,6 +263,8 @@ pub(crate) struct DatabaseInner {
     writes: Mutex<WriteLedger>,
     /// Set once during projection registration; capability reads need no write barrier.
     projection_namespace: OnceLock<&'static [u8]>,
+    /// [`CoordinatedDb::strip_global_requests`].
+    strip_global_requests: AtomicBool,
     /// The failed-write latch and the store's role in the operator log.
     state: Arc<StoreState>,
     /// Process-unique, never reused: a scan of one instance never matches a
@@ -1142,6 +1144,7 @@ impl CoordinatedDb {
                 tree_heads: BTreeMap::new(),
             }),
             projection_namespace: OnceLock::new(),
+            strip_global_requests: AtomicBool::new(false),
             state,
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             watched,
@@ -1155,6 +1158,19 @@ impl CoordinatedDb {
         open.push(Arc::downgrade(&inner));
         drop(open);
         Self(inner)
+    }
+
+    /// Have every clock store over this database, an execution branch's
+    /// too, write GLOBAL frames without their request bundles. Held here, not
+    /// on a store, so that no second handle writes what the first leaves out.
+    /// Never recorded: a database opened again starts with it off.
+    pub fn strip_global_requests(&self) {
+        self.0.strip_global_requests.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Self::strip_global_requests`] was called.
+    pub fn strips_global_requests(&self) -> bool {
+        self.0.strip_global_requests.load(Ordering::Acquire)
     }
 
     pub fn instance(&self) -> u64 {

@@ -987,3 +987,52 @@ fn clock_candidates_support_legacy_records_and_vote_scans_keep_filters_separate(
         .is_err());
     overlay.close();
 }
+
+/// A branch over a store that strips GLOBAL request bundles writes a
+/// canonical frame as that store does, its header alone below the moved
+/// boundary; a candidate, no record yet, keeps its bundles.
+#[test]
+fn a_branch_of_a_store_that_strips_requests_writes_headers_alone() {
+    use quil_types::consensus::{
+        set_committee_handoff_policy, CommitteeHandoffPolicy, LegacyHistory,
+    };
+    set_committee_handoff_policy(Some(CommitteeHandoffPolicy {
+        activation_frame: 0,
+        chain_id: [7; 32],
+        legacy_history: LegacyHistory::Discard,
+        membership_boundary_frame: u64::MAX,
+        first_session_boundary_frame: u64::MAX,
+    }));
+    let (_dir, db) = database();
+    db.strip_global_requests();
+    let (overlay, store) = branch(db);
+    for n in [10, 8] {
+        put(&store, &frame(n));
+        assert!(
+            overlay
+                .get(&e::clock_global_frame_request_key(n, 0))
+                .unwrap()
+                .is_none(),
+            "BRANCH-BODY-STORED: of frame {n}"
+        );
+        assert_eq!(
+            overlay
+                .get(&e::clock_global_requests_retained_index())
+                .unwrap(),
+            Some(11u64.to_be_bytes().to_vec()),
+            "after frame {n}"
+        );
+        assert_eq!(
+            store.get_global_clock_frame(n).unwrap().header,
+            frame(n).header
+        );
+    }
+    let t = store.new_transaction(false).unwrap();
+    store
+        .put_global_clock_frame_candidate(&frame(11), t.as_ref())
+        .unwrap();
+    t.commit().unwrap();
+    let held = store.get_global_clock_frame_candidate(11, &identity(&frame(11)));
+    assert_eq!(held.unwrap(), frame(11));
+    overlay.close();
+}

@@ -26,6 +26,10 @@ pub(crate) const MAX_SHARD_PREFIX_LEVELS: usize = 1 + 256;
 /// `make(chan *...StreamGlobalMessagesResponse, 256)`.
 pub const GLOBAL_MESSAGE_BROADCAST_CAPACITY: usize = 256;
 
+/// What a [`FrameLookup`] says of a frame it holds only as a header: its
+/// error text contains this, and callers tell the refusal by it.
+pub const REQUESTS_NOT_RETAINED: &str = "requests are not retained";
+
 /// Frame lookup trait — abstracts over the concrete clock store.
 pub trait FrameLookup: Send + Sync {
     fn get_latest_frame(&self) -> Result<global::GlobalFrame, String>;
@@ -229,10 +233,7 @@ impl<F: FrameLookup> FrameLookup for CachingFrameLookup<F> {
         const PROPOSAL_SETTLE_MARGIN: u64 = 4;
         // Proposal-only catchup must refresh the head itself; it cannot rely
         // on another RPC having populated (and kept refreshing) latest.
-        let head = self
-            .latest_shared()
-            .ok()
-            .and_then(|f| f.header.as_ref().map(|h| h.frame_number));
+        let head = self.get_frame_header(0).ok().map(|h| h.frame_number);
         if frame_number == 0
             || head.is_some_and(|h| h.saturating_sub(frame_number) >= PROPOSAL_SETTLE_MARGIN)
         {
@@ -249,14 +250,20 @@ impl<F: FrameLookup> FrameLookup for CachingFrameLookup<F> {
 
     /// Uncached: the inner lookup reads a header cheaply, and a header must
     /// never stand in for a frame in the by-number cache. The head's header
-    /// is read from the shared head, without copying its bundles.
+    /// is read from the shared head, without copying its bundles; a head
+    /// refused for want of its bundles still has a header to give.
     fn get_frame_header(&self, frame_number: u64) -> Result<global::GlobalFrameHeader, String> {
         if frame_number == 0 {
-            return self
-                .latest_shared()?
-                .header
-                .clone()
-                .ok_or_else(|| "the latest frame has no header".to_string());
+            match self.latest_shared() {
+                Ok(frame) => {
+                    return frame
+                        .header
+                        .clone()
+                        .ok_or_else(|| "the latest frame has no header".to_string())
+                }
+                Err(e) if !e.contains(REQUESTS_NOT_RETAINED) => return Err(e),
+                Err(_) => {}
+            }
         }
         self.inner.get_frame_header(frame_number)
     }
@@ -1681,7 +1688,9 @@ impl GlobalService for GlobalRpcServer {
         // (see `FrameLookup::get_global_proposal`). Mirrors Go
         // `GlobalConsensusEngine.GetGlobalProposal`; on any lookup miss Go
         // returns an empty response rather than an error (qclient shows
-        // "no proposal at frame N"), so we do the same.
+        // "no proposal at frame N"), so we do the same. A frame held only as
+        // a header is refused instead: an empty answer would say that there
+        // is no such proposal.
         //
         // Offloaded to the blocking pool for the same reason as
         // `get_global_frame`: multiple synchronous store reads (frame,
@@ -1703,6 +1712,7 @@ impl GlobalService for GlobalRpcServer {
             Ok(proposal) => Ok(Response::new(global::GlobalProposalResponse {
                 proposal: Some(proposal),
             })),
+            Err(e) if e.contains(REQUESTS_NOT_RETAINED) => Err(Status::not_found(e)),
             Err(e) => {
                 debug!(frame_number = req.frame_number, error = %e, "get_global_proposal: returning empty");
                 Ok(Response::new(global::GlobalProposalResponse {
@@ -2994,6 +3004,57 @@ mod caching_lookup_tests {
                 vote: None,
             })
         }
+    }
+
+    /// A node that stores headers alone, its head no longer whole in memory.
+    struct HeadersAlone;
+
+    impl FrameLookup for HeadersAlone {
+        fn get_latest_frame(&self) -> Result<global::GlobalFrame, String> {
+            self.get_frame(9)
+        }
+        fn get_frame(&self, n: u64) -> Result<global::GlobalFrame, String> {
+            Err(format!("frame {n} {REQUESTS_NOT_RETAINED}"))
+        }
+        fn get_frame_header(&self, n: u64) -> Result<global::GlobalFrameHeader, String> {
+            Ok(frame(if n == 0 { 9 } else { n }).header.unwrap())
+        }
+        fn get_global_proposal(&self, n: u64) -> Result<global::GlobalProposal, String> {
+            match n {
+                0..=9 => Err(format!("frame {n} {REQUESTS_NOT_RETAINED}")),
+                _ => Err(format!("frame {n} not found")),
+            }
+        }
+    }
+
+    /// Its head is refused to whoever asks for the frame, each time, and
+    /// given to whoever asks for the header. A proposal it holds only as a
+    /// header is refused by name; one it never had stays an empty answer.
+    #[tokio::test]
+    async fn a_head_held_as_its_header_is_refused_whole_and_served_as_header() {
+        let cache = CachingFrameLookup::new(HeadersAlone, 16, std::time::Duration::from_secs(1));
+        for _ in 0..2 {
+            let refused = cache.get_latest_frame().expect_err("HEAD-BARE-SERVED");
+            assert!(refused.contains(REQUESTS_NOT_RETAINED), "{refused}");
+            let header = cache.get_frame_header(0).expect("HEAD-HEADER-REFUSED");
+            assert_eq!(header.frame_number, 9);
+        }
+        let me = quil_p2p::PeerId::random();
+        let server = GlobalRpcServer::new(Arc::new(cache)).with_self_peer_id(me.to_bytes());
+        let ask = |frame_number| {
+            let mut request = Request::new(global::GetGlobalProposalRequest { frame_number });
+            request
+                .extensions_mut()
+                .insert(crate::peer_auth_middleware::AuthenticatedPeer {
+                    peer_id: me,
+                    falcon_public_key: Vec::new(),
+                });
+            server.get_global_proposal(request)
+        };
+        let refused = ask(5).await.expect_err("PROPOSAL-REFUSAL-EMPTY");
+        assert_eq!(refused.code(), tonic::Code::NotFound);
+        assert!(refused.message().contains(REQUESTS_NOT_RETAINED));
+        assert!(ask(12).await.unwrap().into_inner().proposal.is_none());
     }
 
     #[test]

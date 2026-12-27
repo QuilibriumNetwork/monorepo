@@ -185,6 +185,13 @@ pub async fn handle_frames(
         Err(e) => return store_error(&e),
     };
     let fnum = frame.header.as_ref().map(|h| h.frame_number).unwrap_or(0);
+    // Its empty list would read as a frame without requests.
+    if quil_store::lacks_its_requests(&frame) {
+        return error(
+            StatusCode::NOT_FOUND,
+            &format!("frame {fnum} is stored without its requests"),
+        );
+    }
     let outcomes = state
         .clock_store
         .get_global_clock_frame_outcomes(fnum)
@@ -5016,6 +5023,39 @@ mod tests {
         );
         let without = frame_body(&frame, &[], true).unwrap();
         assert!(without.windows(20).any(|w| w == b"\"requestOutcomes\":[]"));
+    }
+
+    /// A frame held by its header alone is not served as one without requests,
+    /// nor cached as such; one that commits to none is served.
+    #[tokio::test]
+    async fn a_frame_held_by_its_header_alone_is_not_served_as_empty() {
+        let state = empty_state();
+        for (number, root) in [(100, vec![0; 64]), (101, vec![7; 64])] {
+            let header = quil_types::proto::global::GlobalFrameHeader {
+                frame_number: number,
+                output: vec![number as u8; 516],
+                requests_root: root,
+                ..Default::default()
+            };
+            state
+                .clock_store
+                .put_global_clock_frame_header(&header)
+                .unwrap();
+        }
+        for (id, status) in [
+            ("100", StatusCode::OK),
+            ("101", StatusCode::NOT_FOUND),
+            ("latest", StatusCode::NOT_FOUND),
+        ] {
+            let path = Path(id.to_string());
+            let resp = handle_frames(Method::GET, State(state.clone()), path).await;
+            assert_eq!(resp.status(), status, "HEADER-ALONE-SERVED: {id}");
+            assert_eq!(
+                resp.headers().get("Cache-Control").is_some(),
+                status == StatusCode::OK,
+                "HEADER-ALONE-CACHED: {id}"
+            );
+        }
     }
 
     /// While an archive's execution trails by more than the finalization

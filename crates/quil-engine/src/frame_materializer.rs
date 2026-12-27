@@ -1014,6 +1014,14 @@ impl FrameMaterializer {
             });
         }
 
+        // Whatever calls this: held by its header alone, the frame would
+        // execute as one without requests. Refused before anything is staged.
+        if quil_store::lacks_its_requests(frame) {
+            return Err(QuilError::ExecutionUnavailable(format!(
+                "GLOBAL frame {frame_number} is held without the requests its header commits to"
+            )));
+        }
+
         // From the exact state-size epoch every node counts sizes from its
         // committed leaves; the epoch's first frame rebuilds them before it
         // executes (a no-op otherwise).

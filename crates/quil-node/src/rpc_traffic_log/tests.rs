@@ -313,3 +313,25 @@ fn the_busiest_forest_reader_has_one_line() {
         );
     }
 }
+
+/// Peers' calls for whole GLOBAL frames are counted in a line of their own
+/// however few bytes they were sent: a refusal sends none.
+#[test]
+fn whole_frame_calls_of_peers_always_have_a_line() {
+    let frames = method("GlobalService/GetGlobalFrame", 900, 0);
+    let idle = MethodTraffic {
+        calls: 0,
+        ..method("GlobalService/GetGlobalProposal", 0, 0)
+    };
+    let report = Report::new(&[frames, idle], &[method("Peer/Served", 5, 5)], &[]);
+    let lines: Vec<_> = report
+        .lines
+        .iter()
+        .map(|line| (line.method, line.direction, line.calls, line.callers))
+        .collect();
+    assert_eq!(
+        lines,
+        [("GlobalService/GetGlobalFrame", "sent", 4, Some(2))],
+        "FRAME-CALLS-UNCOUNTED"
+    );
+}

@@ -728,6 +728,37 @@ fn an_executed_header_waits_for_an_anchor_a_state_jump_skipped() {
     assert_eq!(rig.height(), 3, "jump: and the headers move the shard");
 }
 
+/// The executed frame itself may be held by its header alone, its state taken
+/// from a peer. Its list then reads as empty: the shard must wait for the
+/// whole record, not stay behind every other archive's.
+#[test]
+fn an_executed_frame_held_by_its_header_alone_is_waited_for() {
+    let _follow = FollowTip::from(0);
+    let archive = with_two_executed_headers();
+    let rig = &archive.rig;
+    let next = archive.next(&[]);
+    let executed = archive.parent.header.as_ref().unwrap();
+    let number = executed.frame_number;
+    rig.clock.delete_global_frame_range(number, number).unwrap();
+    rig.db
+        .inner()
+        .put(
+            quil_store::encoding::clock_global_frame_key(number),
+            prost::Message::encode_to_vec(executed),
+        )
+        .unwrap();
+    let ready = (rig.hook)(&next);
+    assert!(
+        matches!(ready, Ok(false)),
+        "BARE-EXECUTED-READ-AS-EMPTY: {ready:?}"
+    );
+    assert_eq!(rig.wanted.lock().unwrap().needed, [number]);
+    archive.store(&archive.parent);
+    let ready = (rig.hook)(&next);
+    assert!(matches!(ready, Ok(true)), "the wait ends: {ready:?}");
+    assert_eq!(rig.height(), 3, "and the headers move the shard");
+}
+
 /// A header whose address is shorter than any shard's, which GLOBAL execution
 /// skips, in the frame that executes another shard's headers. Reading its
 /// certificate fails the same way on every retry, so it must cost only

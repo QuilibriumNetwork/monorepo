@@ -289,6 +289,14 @@ pub(crate) async fn start(
     });
     let db_arc = storage.db_arc.clone();
     let clock_store = storage.clock_store.clone();
+    // Before anything writes a frame.
+    if crate::clock_retention::stores_global_headers_only(
+        archive_mode,
+        network,
+        std::env::var("QUIL_STORE_GLOBAL_REQUESTS").ok().as_deref(),
+    ) {
+        clock_store.strip_global_requests();
+    }
     let key_store = storage.key_store.clone();
     let shards_store = storage.shards_store.clone();
     let hg_store = storage.hg_store.clone();

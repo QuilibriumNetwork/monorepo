@@ -776,6 +776,77 @@ fn readable_record_above(clock: &quil_store::RocksClockStore, record: u64) -> Op
     }
 }
 
+/// Whether `clock` holds `number`'s record without the requests its header
+/// commits to: written while this node was a regular one, which stores GLOBAL
+/// headers alone. Execution refuses such a frame.
+fn held_without_requests(clock: &quil_store::RocksClockStore, number: u64) -> bool {
+    clock
+        .get_global_frame(number)
+        .is_ok_and(|frame| quil_store::lacks_its_requests(&frame))
+}
+
+/// Whether execution must not run the stored `frame`; says so, bounded. Its
+/// body has to be the one its header commits to, which only the check from
+/// the GLOBAL sync authentication frame on compares. A header held alone is
+/// refused at every height: its empty list would execute as a frame without
+/// requests and leave another state than every other archive's. The gap
+/// backfill fetches that frame whole ([`records_to_fill`]).
+fn execution_refuses(frame: &quil_types::proto::global::GlobalFrame) -> bool {
+    let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+    if quil_store::lacks_its_requests(frame) {
+        let reason = "GLOBAL execution waits: this store holds the next frame by its header alone";
+        if let Some(attempts) = quil_engine::bounded_warn::due(reason, &[], &[]) {
+            warn!(
+                attempts,
+                frame = number,
+                awaited = "the frame's requests, from another archive",
+                scope = "this node",
+                action = "none yet: the whole frame is asked for within a minute, then ever less \
+                          often, at least every 15 minutes; 'no known archive served' warns if \
+                          none has it and says what to do",
+                "{reason}"
+            );
+        }
+        return true;
+    }
+    if quil_engine::frame_validator::archive_global_body_authenticated(frame) {
+        return false;
+    }
+    let reason = "GLOBAL execution waits: the stored record's requests do not match its \
+                  requests_root";
+    if let Some(attempts) = quil_engine::bounded_warn::due(reason, &[], &[]) {
+        warn!(
+            attempts,
+            frame = number,
+            scope = "this node",
+            action = "restore this store from an archive that executed past this frame, and \
+                      report it: a record held with other requests is not fetched again",
+            "{reason}"
+        );
+    }
+    true
+}
+
+/// Whether the backfill has nothing to bring for `number`: its record reads,
+/// and whole unless this store keeps headers alone.
+fn record_filled(clock: &quil_store::RocksClockStore, number: u64) -> bool {
+    clock.get_global_frame(number).is_ok_and(|frame| {
+        clock.strips_global_requests() || !quil_store::lacks_its_requests(&frame)
+    })
+}
+
+/// The last of the records from `record` up to fetch whole in one pass, where
+/// `record` and those next to it are held without their requests. The header
+/// each is held by says which frame to fetch ([`canonical_hole_frame`]).
+fn last_without_requests(clock: &quil_store::RocksClockStore, record: u64) -> u64 {
+    let bound = record.saturating_add(EXECUTION_GAP_PASS - 1);
+    let mut last = record;
+    while last < bound && held_without_requests(clock, last + 1) {
+        last += 1;
+    }
+    last
+}
+
 /// The records the pending GLOBAL frame waits for before it executes, as
 /// [`sequenced_ingest_hook`] last found them.
 #[derive(Default)]
@@ -788,29 +859,41 @@ struct IngestWait {
 
 type IngestRecords = Arc<std::sync::Mutex<IngestWait>>;
 
-/// The records below the canonical head that GLOBAL execution waits for and no
+/// The records up to the canonical head that GLOBAL execution waits for and no
 /// gap scan looks for, in the order to fetch them: the one a frame failed for,
-/// the next frame's if it is stored but does not decode, and `ingest`'s.
+/// the next frame's if it is stored but does not decode or lacks its requests,
+/// the last executed one's if it lacks them, and `ingest`'s. The last executed
+/// frame's requests say which shards move before the next, and a vote on it as
+/// the head's needs them; a state taken from a peer comes without them.
 fn records_to_fill(
     clock: &quil_store::RocksClockStore,
     materializer: &quil_engine::frame_materializer::FrameMaterializer,
     ingest: &IngestRecords,
 ) -> Vec<u64> {
-    let next = materializer.last_materialized_frame() + 1;
-    let undecodable = match clock.get_global_frame(next) {
-        Ok(_) | Err(quil_types::error::QuilError::NotFound(_)) => None,
-        Err(_) => Some(next),
-    };
+    let executed = materializer.last_materialized_frame();
+    let next = executed + 1;
+    let bare = held_without_requests(clock, executed).then_some(executed);
+    let unusable = match clock.get_global_frame(next) {
+        Ok(frame) => quil_store::lacks_its_requests(&frame),
+        Err(quil_types::error::QuilError::NotFound(_)) => false,
+        Err(_) => true,
+    }
+    .then_some(next);
     let ingest = ingest.lock().unwrap_or_else(|p| p.into_inner());
     let mut records = Vec::new();
     for record in materializer
         .awaited_record()
         .map(|(_, record)| record)
         .into_iter()
-        .chain(undecodable)
+        .chain(bare)
+        .chain(unusable)
         .chain(ingest.needed.iter().chain(&ingest.parked).copied())
     {
-        if !records.contains(&record) && clock.get_global_frame(record).is_err() {
+        if !records.contains(&record)
+            && (Some(record) == unusable
+                || Some(record) == bare
+                || clock.get_global_frame(record).is_err())
+        {
             records.push(record);
         }
     }
@@ -1028,6 +1111,9 @@ fn grid_change_between(
         let Ok(frame) = clock.get_global_frame(number) else {
             return Some(format!("frame {number} is not stored"));
         };
+        if quil_store::lacks_its_requests(&frame) {
+            return Some(format!("frame {number} is stored without its requests"));
+        }
         if frame
             .requests
             .iter()
@@ -1658,7 +1744,12 @@ async fn run_record_only_backfill(
                 );
                 break;
             }
-            if parent_num <= hi && clock_store.get_global_frame(parent_num).is_err() {
+            // The record it can fall back to may lack its requests: a peer
+            // has those.
+            if parent_num <= hi
+                && !record_filled(&clock_store, parent_num)
+                && !quil_store::lacks_its_requests(&parent)
+            {
                 if !frame_validate(&parent) {
                     warn!(
                         frame = parent_num,
@@ -1688,7 +1779,7 @@ async fn run_record_only_backfill(
     // frame is the link for the one below.
     let mut remaining: Vec<u64> = (lo..=hi)
         .rev()
-        .filter(|&n| clock_store.get_global_frame(n).is_err())
+        .filter(|&n| !record_filled(&clock_store, n))
         .collect();
     if remaining.is_empty() {
         info!(lo, hi, "record-only backfill: no holes, nothing to do");
@@ -1739,9 +1830,13 @@ async fn run_record_only_backfill(
         };
         let mut still: Vec<u64> = Vec::new();
         for n in std::mem::take(&mut remaining) {
-            // Without the record above it, nothing yet says which frame is
-            // canonical here; a later round retries once that record is in.
-            if cancel.is_cancelled() || clock_store.get_global_frame(n + 1).is_err() {
+            // Without the record above it or its own header, nothing yet says
+            // which frame is canonical here; a later round retries once that
+            // record is in.
+            if cancel.is_cancelled()
+                || (clock_store.get_global_frame(n + 1).is_err()
+                    && !held_without_requests(&clock_store, n))
+            {
                 still.push(n);
                 continue;
             }
@@ -1819,7 +1914,10 @@ async fn run_record_only_backfill(
 /// signatures, the check the gossip handler runs) does not decide it: a frame
 /// proposed in a view that was then nullified is valid too. Its identity must
 /// also be the parent selector of the canonical record at `n + 1`, the link
-/// the finalized chain carries down from above the hole.
+/// the finalized chain carries down from above the hole. At the head, which
+/// has no record above it, the header held alone at `n` names it instead. The
+/// body that completes such a header must be the one it commits to, at every
+/// height.
 fn canonical_hole_frame(
     clock_store: &quil_store::RocksClockStore,
     n: u64,
@@ -1830,12 +1928,29 @@ fn canonical_hole_frame(
     if header.frame_number != n {
         return Err("frame is for another height");
     }
-    let above = clock_store
-        .get_global_frame(n + 1)
-        .map_err(|_| "no canonical record above it")?;
-    let expected = above.header.map(|h| h.parent_selector).unwrap_or_default();
-    if !matches_parent_selector(header, &expected) {
-        return Err("not the parent of the canonical record above it");
+    let held = clock_store
+        .get_global_frame(n)
+        .ok()
+        .filter(quil_store::lacks_its_requests);
+    if let Ok(above) = clock_store.get_global_frame(n + 1) {
+        let expected = above.header.map(|h| h.parent_selector).unwrap_or_default();
+        if !matches_parent_selector(header, &expected) {
+            return Err("not the parent of the canonical record above it");
+        }
+    } else {
+        let held = held.as_ref().and_then(|frame| frame.header.as_ref());
+        let held = held.ok_or("no canonical record above it")?;
+        if held.output != header.output || held.requests_root != header.requests_root {
+            return Err("not the frame whose header is held");
+        }
+    }
+    if held.is_some()
+        && !quil_engine::frame_validator::global_frame_body_matches_requests_root(
+            header,
+            &frame.requests,
+        )
+    {
+        return Err("its requests are not those its header commits to");
     }
     if !frame_validate(frame) {
         return Err("frame failed validation");
@@ -1998,14 +2113,16 @@ async fn backfill_execution_gaps(
     unserved: &mut Option<UnservedRecord>,
 ) {
     if unserved.as_ref().is_some_and(|record| {
-        tokio::time::Instant::now() < record.retry_at
-            && clock_store.get_global_frame(record.frame).is_err()
+        tokio::time::Instant::now() < record.retry_at && !record_filled(clock_store, record.frame)
     }) {
         return;
     }
     let scan = clock_store.clone();
     let gaps = match tokio::task::spawn_blocking(move || match awaited {
-        Some(record) if record < floor_frame || scan.get_global_frame(record).is_ok() => Vec::new(),
+        Some(record) if record < floor_frame || record_filled(&scan, record) => Vec::new(),
+        Some(record) if held_without_requests(&scan, record) => {
+            vec![(record, last_without_requests(&scan, record))]
+        }
         // With no record above to link it, the pass only reports it.
         Some(record) => {
             let above = readable_record_above(&scan, record);
@@ -2050,13 +2167,12 @@ async fn backfill_execution_gaps(
         }
         // Key-only, on a blocking thread: the range holds up to a pass of
         // full frames. The record above `hi` bounds the highest hole left. An
-        // awaited range may hold records that do not decode: those are read.
+        // awaited range may hold records that do not decode, or lack their
+        // requests: those are read.
         let scan = clock_store.clone();
         let left = tokio::task::spawn_blocking(move || {
             if awaited.is_some() {
-                return (from..=hi)
-                    .rev()
-                    .find(|&n| scan.get_global_frame(n).is_err());
+                return (from..=hi).rev().find(|&n| !record_filled(&scan, n));
             }
             scan.find_global_frame_record_gaps_within(from, hi + 1, u64::MAX)
                 .last()
@@ -2132,6 +2248,57 @@ async fn backfill_awaited_records(
             unserved.insert(record, state);
         }
     }
+    serve_refetched_frames(clock_store, cancel).await;
+}
+
+/// Frames one step of [`serve_refetched_frames`] looks at.
+const REFETCHED_FRAMES_STEP: u64 = 10_000;
+
+/// Let peers have the frames this archive holds whole again below its
+/// request-retention boundary: it held them by their headers while it was a
+/// regular node, and refuses every frame below the boundary.
+async fn serve_refetched_frames(
+    clock_store: &Arc<quil_store::RocksClockStore>,
+    cancel: &tokio_util::sync::CancellationToken,
+) {
+    let was = clock_store.global_requests_retained_from();
+    let mut serves_from = None;
+    let failed = loop {
+        if cancel.is_cancelled() {
+            break None;
+        }
+        let clock = clock_store.clone();
+        let step = tokio::task::spawn_blocking(move || {
+            clock.lower_requests_boundary(REFETCHED_FRAMES_STEP)
+        });
+        match step.await {
+            Ok(Ok(Some(from))) => serves_from = Some(from),
+            Ok(Ok(None)) => break None,
+            Ok(Err(e)) => break Some(e.to_string()),
+            Err(e) => break Some(e.to_string()),
+        }
+    };
+    if let Some(from) = serves_from {
+        info!(
+            serves_from = from,
+            before = was,
+            "GLOBAL frames fetched whole again are served to peers from here on"
+        );
+    }
+    let reason = "GLOBAL frames fetched whole again stay refused to peers";
+    if let Some(error) = failed {
+        if let Some(attempts) = quil_engine::bounded_warn::due(reason, &[], &[]) {
+            warn!(
+                attempts,
+                error,
+                refused_below = clock_store.global_requests_retained_from(),
+                scope = "this node",
+                action = "none yet: tried again with the next backfill; if it repeats, check \
+                          the store's disk",
+                "{reason}"
+            );
+        }
+    }
 }
 
 /// Run one startup pass in tests without a background task.
@@ -2176,6 +2343,8 @@ async fn gap_backfill_pass(
     cancel: tokio_util::sync::CancellationToken,
     unserved: &mut Option<UnservedRecord>,
 ) {
+    // A node stopped between a fetch and this has it left to do.
+    serve_refetched_frames(&clock_store, &cancel).await;
     backfill_execution_gaps(
         &pool,
         &clock_store,
@@ -2966,6 +3135,11 @@ fn sequenced_ingest_hook(
                 quil_engine::archive_ingest::lock_ingest(ingest).materialized_height(address)
             };
             match clock.get_global_clock_frame(previous) {
+                // Held by its header alone, its list would read as empty and
+                // move no shard.
+                Ok(executed) if quil_store::lacks_its_requests(&executed) => {
+                    unheld_anchors.insert(previous);
+                }
                 Ok(executed) => {
                     let followed =
                         executed_shard_headers(&executed, clock.as_ref(), &state, height)?;
@@ -5397,13 +5571,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     };
                                     // A stored record whose body is not the one its
                                     // header commits is never executed.
-                                    if !quil_engine::frame_validator::archive_global_body_authenticated(&frame) {
-                                        warn!(
-                                            frame = n,
-                                            scope = "this node",
-                                            action = "report it with this line: the stored GLOBAL record must be replaced from an archive",
-                                            "startup re-materialize: stored GLOBAL record's requests do not match its requests_root — stopping"
-                                        );
+                                    if execution_refuses(&frame) {
                                         break;
                                     }
                                     // Its application frames first, as in the live
@@ -6113,16 +6281,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                         let frame_number = next;
                                         // Never execute a body its header does not
                                         // commit; retried, and warned, once a minute.
-                                        if !quil_engine::frame_validator::archive_global_body_authenticated(&frame) {
-                                            if let Some(attempts) = quil_engine::bounded_warn::due("GLOBAL execution waits: the stored record's", &[], &[]) {
-                                                warn!(
-                                                    attempts,
-                                                    frame = frame_number,
-                                                    scope = "this node",
-                                                    action = "report it with this line: the stored GLOBAL record must be replaced from an archive",
-                                                    "GLOBAL execution waits: the stored record's requests do not match its requests_root"
-                                                );
-                                            }
+                                        if execution_refuses(&frame) {
                                             break Ok(Some(std::time::Duration::from_secs(60)));
                                         }
                                         // The application frames this frame rewards
@@ -8207,6 +8366,21 @@ mod validation_tests {
         assert_eq!(
             grid_change_between(&clock, &shards, 2 * length - 2, 2 * length),
             None
+        );
+        let mut bare = frame(14, false);
+        bare.requests.clear();
+        bare.header.as_mut().unwrap().requests_root = vec![7; 64];
+        let txn = clock.new_transaction(false).unwrap();
+        txn.set(
+            &quil_store::encoding::clock_global_frame_key(14),
+            &prost::Message::encode_to_vec(&bare.header.unwrap()),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        assert!(
+            grid_change_between(&clock, &shards, 12, 14)
+                .is_some_and(|why| why.contains("frame 14 is stored without its requests")),
+            "GRID-CHANGE-UNSEEN"
         );
 
         let txn = clock.new_transaction(false).unwrap();

@@ -44,7 +44,8 @@ pub use frame_sync::{
     run_archive_poller, ArchiveEndpointPool, ArchivePollerConfig, GossipFreshness,
 };
 pub use global_service::{
-    retry_after, FrameLookup, GlobalRpcServer, SubmitHandler, SubmitRefusal, RETRY_AFTER_KEY,
+    retry_after, FrameLookup, GlobalRpcServer, SubmitHandler, SubmitRefusal, REQUESTS_NOT_RETAINED,
+    RETRY_AFTER_KEY,
 };
 pub use node_service::{
     NodeRpcServer, SendHandler, TraversalProofGenerator, WorkerControl, WorkerEntry,

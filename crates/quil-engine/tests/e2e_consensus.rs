@@ -288,6 +288,44 @@ mod consensus_parent {
         );
     }
 
+    // A regular node restarted as an archive holds its head by the header.
+    // Refusing activation would keep it out of consensus until a restart.
+    #[test]
+    fn global_restart_on_a_head_held_by_its_header_activates_without_its_body() {
+        use quil_cw_consensus::adapters::BlockStore;
+        let restart = |requests: Vec<gpb::MessageBundle>| {
+            let clock = Arc::new(InMemoryClockStore::new());
+            let head = gpb::GlobalFrame {
+                header: Some(gpb::GlobalFrameHeader {
+                    frame_number: 18,
+                    output: vec![4; 516],
+                    requests_root: vec![7; 64],
+                    ..Default::default()
+                }),
+                requests,
+            };
+            clock.seed_frame(head);
+            let store = BlockStore::new();
+            let recovered = seam(Arc::new(RecordingLeader::default()), clock)
+                .recover_pending(&store)
+                .map(|recovered| recovered.len());
+            let digest =
+                digest_from_identity(quil_crypto::poseidon::hash_bytes_to_32(&[4; 516]).unwrap());
+            (recovered, store.get(&digest))
+        };
+        let (recovered, body) = restart(Vec::new());
+        assert_eq!(recovered.expect("HEADER-ALONE-HEAD-REFUSED"), 0);
+        assert!(
+            body.is_none(),
+            "an empty body must not be served as its own"
+        );
+        let (recovered, _) = restart(vec![gpb::MessageBundle::default()]);
+        assert!(
+            recovered.is_err(),
+            "another body than its header's still is"
+        );
+    }
+
     #[test]
     fn global_restart_bounds_an_oversized_unresolved_tail() {
         use quil_cw_consensus::adapters::BlockStore;

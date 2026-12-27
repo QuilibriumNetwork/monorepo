@@ -320,6 +320,30 @@ mod tests {
         );
     }
 
+    /// A frame read again from a store that keeps headers alone has no
+    /// bundles: it neither resolves nor forgets an operation, nor the leave
+    /// its whole copy included.
+    #[test]
+    fn a_frame_seen_again_without_its_requests_changes_nothing() {
+        use quil_types::proto::global::{message_request::Request, MessageBundle, MessageRequest};
+        let ops = OwnProverOps::default();
+        let filter = vec![7u8; 32];
+        ops.submitted(b"join", 100);
+        ops.note_leave_included(std::slice::from_ref(&filter), 101);
+        let bundle = MessageBundle {
+            requests: vec![MessageRequest {
+                request: Some(Request::CommitteeHandoff(vec![1])),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        ops.observe_frame(101, &[bundle]);
+        ops.observe_frame(101, &[]);
+        ops.observe_frame(102, &[]);
+        assert_eq!(ops.tracked(), 1, "OWN-OPERATION-FORGOTTEN");
+        assert_eq!(ops.leave_included(&filter), Some(101));
+    }
+
     /// Gossip and the archive poller can both deliver a frame; it counts
     /// once towards the frames received, in either order.
     #[test]
