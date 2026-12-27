@@ -1301,6 +1301,9 @@ pub(crate) fn init(
             frame_prover: frame_prover.clone(),
             message_collector: message_collector.clone(),
             clock_store: clock_store.clone() as Arc<dyn quil_types::store::ClockStore>,
+            global_anchor_source: Some(super::historical_committees::global_anchor_source(
+                historical_committees.clone(),
+            )),
             fee_manager: fee_manager.clone(),
             local_prover_address: prover_address.to_vec(),
             local_bls_pubkey: bls_pubkey.clone(),

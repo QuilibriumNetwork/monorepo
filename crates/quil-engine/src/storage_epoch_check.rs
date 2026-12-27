@@ -61,9 +61,11 @@ impl Asked {
     }
 }
 
-/// One engine's checks: at most one runs at a time.
-#[derive(Default)]
+/// One engine's checks, or another job's of the same shape: at most one runs
+/// at a time.
 pub struct Checks {
+    /// The job, as its log lines name it.
+    job: &'static str,
     state: Mutex<State>,
     /// The newest GLOBAL frame checked ([`Self::advance`]).
     newest: AtomicU64,
@@ -106,7 +108,23 @@ pub struct Running {
     id: u64,
 }
 
+impl Default for Checks {
+    /// An engine's storage epoch proof checks.
+    fn default() -> Self {
+        Self::named("storage epoch proof check")
+    }
+}
+
 impl Checks {
+    /// The runs of `job`, which their log lines name.
+    pub(crate) fn named(job: &'static str) -> Self {
+        Self {
+            job,
+            state: Mutex::default(),
+            newest: AtomicU64::new(0),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -169,7 +187,7 @@ impl Checks {
         let overran = (run.checking && (run.reported.is_some() || ran >= OVERRUN)).then_some(ran);
         if let Some(ran) = overran {
             info!(filter = %hex::encode(filter), seconds = ran.as_secs_f64(), asked_since = run.asks,
-                "storage epoch proof check ended after running long; the frames asked meanwhile are checked now");
+                "{} ended after running long; the frames asked meanwhile are checked now", self.job);
         }
         match state.asked.take() {
             Some(asked) => {
@@ -216,7 +234,7 @@ impl Running {
             let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(asked)));
             if checked.is_err() {
                 warn!(filter = %hex::encode(filter), scope = "this node", action = "report this line with the panic above it",
-                    "storage epoch proof check panicked; the next GLOBAL frame checks again");
+                    "{} panicked; the next GLOBAL frame checks again", self.checks.job);
             }
         }
     }
@@ -402,5 +420,32 @@ mod tests {
         assert_eq!(checks.next(running.id, end, b"s"), (None, None));
         drop(running);
         drop(started(checks.ask(Ask::Frame(3), end)));
+    }
+
+    /// An engine's lines on a check that ran long or panicked read word for
+    /// word as they always did: digests match them.
+    #[test]
+    fn an_engines_lines_read_as_before() {
+        let logs = crate::storage_snapshot::tests::capture_logs();
+        let checks = Arc::new(Checks::default());
+        let running = started(checks.ask(Ask::Frame(1), Instant::now()));
+        let mut ran = false;
+        running.run(b"s", |_| {
+            if !std::mem::replace(&mut ran, true) {
+                let late = Instant::now() + OVERRUN;
+                assert!(queued(checks.ask(Ask::Frame(2), late)).is_some());
+                panic!("a check that panics");
+            }
+        });
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        for line in [
+            "storage epoch proof check ended after running long; the frames asked meanwhile are checked now filter=73 seconds=",
+            "storage epoch proof check panicked; the next GLOBAL frame checks again filter=73 scope=\"this node\" action=\"report this line with the panic above it\"",
+        ] {
+            assert!(
+                logs.contains(line),
+                "ENGINE-LINE-CHANGED: no {line:?} in {logs}"
+            );
+        }
     }
 }

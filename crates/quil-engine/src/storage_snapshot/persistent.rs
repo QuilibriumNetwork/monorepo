@@ -2455,6 +2455,9 @@ fn seat_waits_report(root: &Path, frame: u64, stages: Vec<(PathBuf, CertStage)>)
 /// Poll committed GLOBAL records, never execution's speculative overlay.
 /// Proof generation has a separate lane and durable retry files; a restart
 /// neither relabels certified capacity nor changes an accepted precommit.
+/// Returns the GLOBAL frames whose headers its certificates need and
+/// `anchors` lacks: the caller fetches them ([`crate::sector_poll::Anchors`])
+/// and a later poll goes on.
 pub(crate) fn poll_sector_certificates(
     frame: u64,
     member: &[u8; 32],
@@ -2462,23 +2465,23 @@ pub(crate) fn poll_sector_certificates(
     anchors: Arc<dyn ClockStore>,
     signer: &dyn quil_types::crypto::Signer,
     publish: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
-) -> Result<()> {
+) -> Result<Vec<u64>> {
     use quil_execution::global_intrinsic::persistent_storage as protocol;
     let first = quil_types::consensus::persistent_storage_epoch();
     let current = quil_types::consensus::epoch_for_frame(frame);
     if !quil_types::consensus::persistent_storage_warmup_at(current) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let Some(store) = crate::storage_labels::installed() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let root = home(store, member);
     if !root.is_dir() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let lock = File::open(&root).map_err(io)?;
     if lock.try_lock().is_err() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // All application engines share this pool. Poll it once per GLOBAL
     // frame, and never from a frame older than one polled: a materialized
@@ -2491,10 +2494,11 @@ pub(crate) fn poll_sector_certificates(
         .and_then(|latest| latest.header)
         .map_or(0, |header| header.frame_number);
     if !poll_due(&poll, frame, head)? {
-        return Ok(());
+        return Ok(Vec::new());
     }
     poll_summary(frame);
     let snapshot = global.capture_committed_snapshot()?;
+    let missing = std::cell::RefCell::new(std::collections::BTreeSet::new());
     // One sector at a time: a sector that cannot be read, or that differs
     // from GLOBAL, is skipped and never holds back the others.
     let poll_one = |entry: fs::DirEntry| -> Result<CertStage> {
@@ -2621,7 +2625,14 @@ pub(crate) fn poll_sector_certificates(
         if frame <= beacon_frame {
             return Ok(CertStage::Beacon);
         }
-        let header = anchors.get_global_clock_frame_header(beacon_frame)?;
+        let header = match anchors.get_global_clock_frame_header(beacon_frame) {
+            Ok(header) => header,
+            Err(QuilError::NotFound(_)) => {
+                missing.borrow_mut().insert(beacon_frame);
+                return Ok(CertStage::Beacon);
+            }
+            Err(error) => return Err(error),
+        };
         let beacon = quil_crypto::porep::derive_storage_beacon(beacon_frame, &header.output);
         let proving = OpenOptions::new()
             .create(true)
@@ -2951,7 +2962,7 @@ pub(crate) fn poll_sector_certificates(
     }
     slot_waits_ended(&root, frame, current);
     seat_waits_report(&root, frame, stages);
-    Ok(())
+    Ok(missing.into_inner().into_iter().collect())
 }
 
 #[cfg(test)]
@@ -8877,6 +8888,7 @@ mod tests {
         registry: Arc<crate::test_support::TestProverRegistry>,
         global: &Arc<HypergraphCrdt>,
         clock: &Arc<quil_store::testing::InMemoryClockStore>,
+        source: Option<crate::global_anchor::GlobalAnchorSource>,
         publish: &Publish,
     ) -> (
         Arc<crate::thread_worker::ThreadWorkerManager>,
@@ -8888,6 +8900,7 @@ mod tests {
             frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
             message_collector: Arc::new(crate::message_collector::MessageCollector::new()),
             clock_store: clock.clone(),
+            global_anchor_source: source,
             fee_manager: Arc::new(crate::InMemoryDynamicFeeManager::new(32)),
             local_prover_address: member.to_vec(),
             local_bls_pubkey: Vec::new(),
@@ -9003,7 +9016,7 @@ mod tests {
         let registry = Arc::new(crate::test_support::TestProverRegistry::with_prover(
             joining,
         ));
-        let (_manager, allocator) = master(&member, registry, &global, &clock, &publish);
+        let (_manager, allocator) = master(&member, registry, &global, &clock, None, &publish);
         let sent = |what: &str| {
             recv.recv_timeout(std::time::Duration::from_secs(120))
                 .unwrap_or_else(|_| panic!("JOINING-SEAT-UNCERTIFIED: no {what} was sent"))
@@ -9054,6 +9067,353 @@ mod tests {
         }
         gates(false);
     }
+    /// GLOBAL frame `number`, its header alone.
+    fn global_frame(number: u64) -> quil_types::proto::global::GlobalFrame {
+        quil_types::proto::global::GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number: number,
+                output: vec![9; 516],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+    /// A worker that is a process of its own, whose only seat joins.
+    struct JoiningWorker {
+        worker: crate::worker_node::WorkerOnlyNode,
+        filter: Vec<u8>,
+        /// Its tasks run only while a test drives them, in [`Self::receive`].
+        runtime: tokio::runtime::Runtime,
+    }
+    impl JoiningWorker {
+        /// On the pool, clock and publish of `pool`, asking `source` for the
+        /// GLOBAL frames it lacks.
+        fn new(pool: &Pool, source: Option<crate::global_anchor::GlobalAnchorSource>) -> Self {
+            let filter = vec![0x50; 32];
+            let joining = seated(
+                &pool.member,
+                &filter,
+                quil_types::consensus::ProverStatus::Joining,
+                1498 * quil_types::consensus::epoch_length_frames() + 5,
+            );
+            let runtime = paused_runtime();
+            let in_runtime = runtime.enter();
+            let mut worker = crate::worker_node::WorkerOnlyNode::new(
+                crate::worker_node::WorkerNodeConfig {
+                    core_id: 1,
+                    master_endpoint: String::new(),
+                    listen_addr: "127.0.0.1:0".into(),
+                    channel_tls_ca_pem: None,
+                    channel_tls_leaf_pem: None,
+                    channel_tls_key_pem: None,
+                    parent_pid: None,
+                    data_dir: None,
+                    channel_factory: None,
+                },
+                pool.clock.clone(),
+                Arc::new(crate::test_support::TestProverRegistry::with_prover(
+                    joining,
+                )),
+                Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+                Arc::new(crate::message_collector::MessageCollector::new()),
+                Arc::new(crate::InMemoryDynamicFeeManager::new(32)),
+                pool.member.to_vec(),
+                vec![7; 897],
+                Arc::new(|| Box::new(TestIdentity)),
+                false,
+                1,
+            )
+            .with_global_state(pool.global.clone());
+            if let Some(source) = source {
+                worker = worker.with_global_anchor_source(source);
+            }
+            drop(in_runtime);
+            Self {
+                worker,
+                filter,
+                runtime,
+            }
+        }
+        /// Take GLOBAL frame `number` as its master sends it, wait for the
+        /// poll it asks for, and run the tasks started as far as they go.
+        fn receive(&self, number: u64) {
+            let message =
+                crate::consensus_wire::encode_global_frame(&global_frame(number)).unwrap();
+            self.runtime.block_on(
+                self.worker
+                    .receive_from_master(&message, crate::bitmasks::GLOBAL_FRAME),
+            );
+            wait_for("the worker's poll never ended", || {
+                self.worker.sector_polls_idle()
+            });
+            run_tasks(&self.runtime);
+        }
+    }
+    /// A runtime whose tasks run only while a test drives them, and whose
+    /// time stands still, so a loaded host times no fetch out.
+    fn paused_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    }
+    /// Run the tasks of `runtime`, a [`paused_runtime`], until each ends or
+    /// waits for the test.
+    fn run_tasks(runtime: &tokio::runtime::Runtime) {
+        runtime.block_on(async {
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+        });
+    }
+    /// A worker that is a process of its own holds its seat's sectors. While
+    /// the seat joins it runs no engine, so the worker polls them itself at
+    /// each GLOBAL frame its master sends, once per frame, and keeps the
+    /// header whose output the certificate needs. Beside an engine, which
+    /// polls them, it polls nothing.
+    #[test]
+    fn a_separate_worker_polls_for_its_joining_seat() {
+        let pool = Pool::new();
+        let f = pool.frame;
+        let joining = JoiningWorker::new(&pool, None);
+        let receive = |frame: u64| joining.receive(frame);
+        let polls = || PACING.polls.load(Ordering::Relaxed);
+        receive(f + 1);
+        assert_eq!(
+            (polls(), PACING.precommits_signed.load(Ordering::Relaxed)),
+            (1, 1),
+            "JOINING-SEAT-UNPOLLED: polls and precommits of a separate worker's joining seat"
+        );
+        receive(f + 1);
+        assert_eq!(
+            (pool.poll(f + 1).len(), polls()),
+            (0, 1),
+            "POLLED-TWICE: one frame, taken twice and polled by an engine too"
+        );
+        let sector = Sector::load(pool.path.clone()).unwrap().unwrap();
+        commit_precommit(&pool.global, &pool.member, sector.cert, 1500, f + 2);
+        // The beacon, whose header only the worker can have stored.
+        receive(f + 3);
+        assert!(
+            pool.clock.get_global_clock_frame_header(f + 3).is_ok(),
+            "BEACON-UNSTORED: the worker kept no header of the frame its certificate needs"
+        );
+        receive(f + 4);
+        wait_for("CERTIFICATE-UNSENT: no certificate was made", || {
+            PACING.certificates_sent.load(Ordering::Relaxed) == 1
+        });
+        let polled = polls();
+        let (handle, _engine) =
+            crate::app_engine::AppEngineHandle::for_test(joining.filter.clone());
+        joining.worker.bind_engine(handle);
+        receive(f + 5);
+        assert_eq!(
+            polls(),
+            polled,
+            "POLLED-BESIDE-ENGINE: the worker polled a frame its engine polls"
+        );
+        gates(false);
+    }
+    /// The GLOBAL frame after a joining seat's precommit, whose output its
+    /// certificate needs, may never reach a worker that is a process of its
+    /// own, as while its master's stream was down. The worker fetches it
+    /// from its master, and a later poll sends the certificate.
+    #[test]
+    fn a_beacon_header_a_worker_never_received_is_fetched_for_its_certificate() {
+        let pool = Pool::new();
+        let f = pool.frame;
+        let joining = JoiningWorker::new(
+            &pool,
+            Some(Arc::new(|number| {
+                Box::pin(async move { Ok(global_frame(number)) })
+            })),
+        );
+        joining.receive(f + 1);
+        let sector = Sector::load(pool.path.clone()).unwrap().unwrap();
+        commit_precommit(&pool.global, &pool.member, sector.cert, 1500, f + 2);
+        joining.receive(f + 4);
+        assert!(
+            pool.clock.get_global_clock_frame_header(f + 3).is_ok(),
+            "BEACON-UNFETCHED: the worker did not fetch the header its certificate needs"
+        );
+        joining.receive(f + 5);
+        wait_for("CERTIFICATE-UNSENT: no certificate was made", || {
+            PACING.certificates_sent.load(Ordering::Relaxed) == 1
+        });
+        gates(false);
+    }
+    /// A header a poll lacks is asked for once at a time: the polls of the
+    /// frames that come while its fetch runs start no other.
+    #[test]
+    fn a_missing_beacon_header_is_fetched_once_at_a_time() {
+        let pool = Pool::new();
+        let f = pool.frame;
+        let asked = Arc::new(AtomicU64::new(0));
+        let answer = Arc::new(tokio::sync::Semaphore::new(0));
+        let (asks, answered) = (asked.clone(), answer.clone());
+        let joining = JoiningWorker::new(
+            &pool,
+            Some(Arc::new(move |number| {
+                asks.fetch_add(1, Ordering::Relaxed);
+                let answered = answered.clone();
+                Box::pin(async move {
+                    let _answered = answered.acquire().await;
+                    Ok(global_frame(number))
+                })
+            })),
+        );
+        joining.receive(f + 1);
+        let sector = Sector::load(pool.path.clone()).unwrap().unwrap();
+        commit_precommit(&pool.global, &pool.member, sector.cert, 1500, f + 2);
+        for frame in f + 4..f + 7 {
+            joining.receive(frame);
+        }
+        assert_eq!(
+            asked.load(Ordering::Relaxed),
+            1,
+            "FETCHED-TWICE: fetches of one header started while the first ran"
+        );
+        answer.add_permits(1);
+        run_tasks(&joining.runtime);
+        assert!(pool.clock.get_global_clock_frame_header(f + 3).is_ok());
+        gates(false);
+    }
+    /// A header no source serves is asked for again at each poll and warned
+    /// of once, with what fetches it and what ends the wait. Once a source
+    /// serves it, the wait's end is logged and the certificate is sent.
+    #[test]
+    fn a_beacon_header_no_source_has_warns_once_and_is_asked_for_again() {
+        let logs = super::super::tests::capture_logs();
+        let lines = |text: &str| -> Vec<String> {
+            String::from_utf8_lossy(&logs.lock().unwrap())
+                .lines()
+                .filter(|line| line.contains(text))
+                .map(str::to_owned)
+                .collect()
+        };
+        let pool = Pool::new();
+        let f = pool.frame;
+        let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let serves = served.clone();
+        let joining = JoiningWorker::new(
+            &pool,
+            Some(Arc::new(move |number| {
+                let serves = serves.load(Ordering::Relaxed);
+                Box::pin(async move {
+                    if serves {
+                        Ok(global_frame(number))
+                    } else {
+                        Err(unavailable("no archive has it".into()))
+                    }
+                })
+            })),
+        );
+        joining.receive(f + 1);
+        let sector = Sector::load(pool.path.clone()).unwrap().unwrap();
+        commit_precommit(&pool.global, &pool.member, sector.cert, 1500, f + 2);
+        for frame in f + 4..f + 7 {
+            joining.receive(frame);
+        }
+        let warned = lines("waits for a GLOBAL header this process lacks");
+        assert_eq!(
+            warned.len(),
+            1,
+            "BEACON-WAIT-UNBOUNDED: warnings of one header over three polls: {warned:?}"
+        );
+        let beacon = format!("beacon_frame={}", f + 3);
+        for part in [
+            "WARN",
+            &beacon,
+            "no archive has it",
+            "fetched_by=",
+            "until=",
+        ] {
+            assert!(warned[0].contains(part), "no {part} in {}", warned[0]);
+        }
+        served.store(true, Ordering::Relaxed);
+        joining.receive(f + 7);
+        let ended = lines("fetched after failures");
+        assert!(
+            ended.len() == 1 && ended[0].contains(&beacon) && ended[0].contains("attempts=3"),
+            "BEACON-WAIT-END-SILENT: the end of the wait: {ended:?}"
+        );
+        joining.receive(f + 8);
+        wait_for("CERTIFICATE-UNSENT: no certificate was made", || {
+            PACING.certificates_sent.load(Ordering::Relaxed) == 1
+        });
+        gates(false);
+    }
+    /// The master and an app engine fetch a header their poll lacks too: the
+    /// master's own store may have a gap, and an engine's worker may have
+    /// started after the frame.
+    #[test]
+    fn the_master_and_an_engine_fetch_a_missing_beacon_header() {
+        let pool = Pool::new();
+        let f = pool.frame;
+        let source: crate::global_anchor::GlobalAnchorSource =
+            Arc::new(|number| Box::pin(async move { Ok(global_frame(number)) }));
+        let mut active = seated(
+            &pool.member,
+            &[0x4E; 32],
+            quil_types::consensus::ProverStatus::Active,
+            1,
+        );
+        active.allocations[0].epoch = quil_types::consensus::epoch_for_frame(f);
+        // Each polls from a store of its own, so neither finds the header
+        // the other fetched.
+        let clock = |head: u64| {
+            let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+            clock
+                .put_global_clock_frame_header(global_frame(head).header.as_ref().unwrap())
+                .unwrap();
+            clock
+        };
+        pool.poll(f + 1);
+        let sector = Sector::load(pool.path.clone()).unwrap().unwrap();
+        commit_precommit(&pool.global, &pool.member, sector.cert, 1500, f + 2);
+        let runtime = paused_runtime();
+        let in_runtime = runtime.enter();
+
+        let masters = clock(f + 4);
+        let (manager, allocator) = master(
+            &pool.member,
+            Arc::new(crate::test_support::TestProverRegistry::with_prover(active)),
+            &pool.global,
+            &masters,
+            Some(source.clone()),
+            &pool.publish,
+        );
+        allocator.on_new_frame(f + 4).unwrap();
+        wait_for("the master's poll never ended", || {
+            manager.sector_polls_idle()
+        });
+        drop(in_runtime);
+        run_tasks(&runtime);
+        assert!(
+            masters.get_global_clock_frame_header(f + 3).is_ok(),
+            "MASTER-BEACON-UNFETCHED: the master's poll did not fetch the header it lacked"
+        );
+
+        let engines = clock(f + 5);
+        let in_runtime = runtime.enter();
+        crate::app_engine::check_storage_epoch(
+            f + 5,
+            &pool.member,
+            engines.clone(),
+            source,
+            &pool.global,
+            &pool.publish,
+            Arc::new(TestIdentity),
+        );
+        drop(in_runtime);
+        run_tasks(&runtime);
+        assert!(
+            engines.get_global_clock_frame_header(f + 3).is_ok(),
+            "ENGINE-BEACON-UNFETCHED: an engine's poll did not fetch the header it lacked"
+        );
+        gates(false);
+    }
     /// The master of an active member polls each GLOBAL frame. It and an engine
     /// poll one frame once between them, whichever comes first, and send its
     /// messages once.
@@ -9076,6 +9436,7 @@ mod tests {
             Arc::new(registry),
             &pool.global,
             &pool.clock,
+            None,
             &pool.publish,
         );
         let by_master = |frame: u64| {
@@ -9133,6 +9494,7 @@ mod tests {
             registry.clone(),
             &pool.global,
             &pool.clock,
+            None,
             &pool.publish,
         );
         let filter = [0x4F; 32];
