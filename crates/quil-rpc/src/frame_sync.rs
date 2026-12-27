@@ -1242,6 +1242,36 @@ pub async fn run_archive_poller(
     .await
 }
 
+/// The highest stored GLOBAL frame, 0 for a fresh store: what a poller goes on
+/// from. A failed read is read again, a warning with it at most once a minute:
+/// taken for a fresh store, every frame would be fetched from the first.
+/// `None` once cancelled.
+async fn stored_head(clock_store: &RocksClockStore, cancel: &CancellationToken) -> Option<u64> {
+    const RETRY: Duration = Duration::from_secs(1);
+    let mut attempts = 0u64;
+    loop {
+        let error = match clock_store.latest_frame_number() {
+            Ok(head) => return Some(head.unwrap_or(0)),
+            Err(error) => error,
+        };
+        if attempts.is_multiple_of(60) {
+            warn!(
+                %error,
+                attempts = attempts + 1,
+                scope = "this node",
+                action = "none: it is read again every second; if it repeats, check this node's disk",
+                "archive poller: this node's latest GLOBAL frame number could not be read; no \
+                 frame is fetched until it is"
+            );
+        }
+        attempts += 1;
+        tokio::select! {
+            _ = cancel.cancelled() => return None,
+            _ = tokio::time::sleep(RETRY) => {}
+        }
+    }
+}
+
 /// Generic core of [`run_archive_poller`]: identical loop, with the remote
 /// source injectable via `connect` (production passes a closure over
 /// `ArchiveClient::connect_archive`; tests pass an in-process fake). Kept
@@ -1283,7 +1313,9 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
     let mut connection = ConnectionTraffic::new();
     // Use the local store's latest as our starting "last seen", so a
     // restart doesn't re-fetch frames we already have.
-    let mut last_frame: u64 = clock_store.get_latest_frame_number().unwrap_or(0);
+    let Some(mut last_frame) = stored_head(&clock_store, &cancel).await else {
+        return;
+    };
     let has_genesis = clock_store.get_global_frame(0).is_ok();
     // Consecutive ticks where the current endpoint was not ahead of us. The
     // pool can contain endpoints that are behind, at our height, or even THIS
@@ -3585,6 +3617,46 @@ mod forward_fill_tests {
                 "the newer head is stored whole"
             );
         }
+    }
+
+    /// A poller that cannot read its stored head waits for it: taken for a
+    /// fresh store, it fetched every frame from the first again.
+    #[tokio::test]
+    async fn a_failed_read_of_the_stored_head_does_not_restart_the_poller_from_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = quil_store::RocksDb::open(tmp.path()).unwrap();
+        let store = Arc::new(RocksClockStore::new(db.inner()));
+        for n in 0..=4 {
+            store.put_global_frame(&mk_frame(n), None).unwrap();
+        }
+        let index = quil_store::encoding::clock_global_latest_index();
+        let unreadable = quil_store::testing::UnreadableValue::new(&db.inner(), &index);
+        let cancel = CancellationToken::new();
+        let read = tokio::spawn({
+            let (store, cancel) = (store.clone(), cancel.clone());
+            async move { stored_head(&store, &cancel).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        unreadable.repair();
+        assert_eq!(read.await.unwrap(), Some(4), "POLLER-FROM-ONE");
+
+        // Shutdown ends the wait.
+        let unreadable = quil_store::testing::UnreadableValue::new(&db.inner(), &index);
+        cancel.cancel();
+        assert_eq!(stored_head(&store, &cancel).await, None);
+        unreadable.repair();
+    }
+
+    /// A poller over a store without frames starts at 0 at once.
+    #[tokio::test]
+    async fn a_poller_over_a_fresh_store_starts_at_zero() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = quil_store::RocksDb::open(tmp.path()).unwrap();
+        let store = RocksClockStore::new(db.inner());
+        assert_eq!(
+            stored_head(&store, &CancellationToken::new()).await,
+            Some(0)
+        );
     }
 
     #[tokio::test]

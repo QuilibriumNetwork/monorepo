@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use tracing::{info, warn};
 
 use super::storage::StorageHandles;
@@ -41,11 +42,13 @@ pub(crate) fn init_engines(
     // the ephemeral in-memory default). A store with un-migrated legacy state
     // (committed frames, no forest) is skipped — it must run `--migrate-db`.
     crate::forest_migration::ensure_conversion_finished(&storage.hg_store)?;
-    let store_is_fresh = storage
+    // A failed read stops this start, for the next to read again: taken for a
+    // fresh store, a legacy one would get an empty forest over its state.
+    let latest_frame = storage
         .clock_store
-        .get_latest_frame_number()
-        .map(|n| n == 0)
-        .unwrap_or(true);
+        .latest_frame_number()
+        .context("the latest GLOBAL frame number could not be read: restart the node; if it repeats, check its disk")?;
+    let store_is_fresh = latest_frame.is_none_or(|n| n == 0);
     // Mainnet (network 0) uses the fixed 64-way QUIL grid (migration/state-root
     // legacy); testnet/devnet treats QUIL like every other app — a single shard
     // that splits dynamically.
@@ -80,8 +83,7 @@ pub(crate) fn init_engines(
     // Regular nodes keep their existing retention policy; frames are separate.
     let retention = if archive_mode
         && (network != 0
-            || storage.clock_store.get_latest_frame_number().unwrap_or(0)
-                < quil_types::consensus::MAINNET_COMMITTEE_HANDOFF_FRAME)
+            || latest_frame.unwrap_or(0) < quil_types::consensus::MAINNET_COMMITTEE_HANDOFF_FRAME)
     {
         // This rollout is for post-cutover mainnet archives. Earlier history
         // and other networks can still need the legacy GLOBAL committee view.

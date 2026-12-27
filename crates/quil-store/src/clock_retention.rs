@@ -420,7 +420,15 @@ impl RocksClockStore {
         // Read under the lock: a frame writer may move the boundary too, and
         // this write must never lower it.
         let writes = self.global_memory.writes.lock().unwrap();
-        let recorded = self.global_requests_retained_from();
+        let recorded = match self
+            .db
+            .get(encoding::clock_global_requests_retained_index())
+        {
+            Ok(value) => Self::decode_u64_index(value),
+            // No later pass would read it: this one writes it anew.
+            Err(error) if self.db.read_damage(error.as_ref()) => None,
+            Err(error) => return Err(store(error)),
+        };
         let previous = recorded.unwrap_or(0);
         if limit <= previous {
             return Ok(RequestPrune {

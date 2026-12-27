@@ -476,6 +476,23 @@ impl store::ExecutionPublicationObserver for ClockPublication<'_> {
     }
 }
 
+/// An end of the stored GLOBAL frames.
+#[derive(Clone, Copy, Debug)]
+enum GlobalEnd {
+    Latest,
+    Earliest,
+}
+
+impl GlobalEnd {
+    /// The key of the frame number at this end.
+    fn index(self) -> Vec<u8> {
+        match self {
+            Self::Latest => encoding::clock_global_latest_index(),
+            Self::Earliest => encoding::clock_global_earliest_index(),
+        }
+    }
+}
+
 impl RocksClockStore {
     pub fn new(db: quil_forest::CoordinatedDb) -> Self {
         Self {
@@ -778,25 +795,24 @@ impl RocksClockStore {
         }
         let header_bytes = header.encode_to_vec();
         let Some(t) = txn else {
-            self.put_standalone_global_frame(frame, frame_number, &header_bytes)?;
-            return Ok(());
+            let stored = self.put_standalone_global_frame(frame, frame_number, &header_bytes);
+            return match stored {
+                Err(QuilError::Store(error)) if self.is_new_beside_damage(frame_number, &error) => {
+                    Ok(self.replace_global_frame(frame)?)
+                }
+                stored => Ok(stored?),
+            };
         };
         let header_key = encoding::clock_global_frame_key(frame_number);
 
         // Pre-compute all writes.
-        let latest_key = encoding::clock_global_latest_index();
-        let earliest_key = encoding::clock_global_earliest_index();
-        let current_latest = self.read_u64_index_checked(&latest_key)?;
-        let current_earliest = self.read_u64_index_checked(&earliest_key)?;
-        // Mirror the earliest check: if no frames are stored yet, this
-        // IS the latest; otherwise compare. The previous form
-        // `frame_number > unwrap_or(0)` collapsed "no frames" to "latest
-        // is 0" and silently dropped the index update for the very
-        // first stored frame at frame 0 (which is exactly the testnet
-        // genesis case).
-        let update_latest = current_latest.is_none() || frame_number > current_latest.unwrap();
-        let update_earliest =
-            current_earliest.is_none() || frame_number < current_earliest.unwrap();
+        let mut ends = Vec::with_capacity(2);
+        for end in [GlobalEnd::Latest, GlobalEnd::Earliest] {
+            let key = end.index();
+            if let Some(number) = self.global_end_after(end, self.db.get(&key), frame_number)? {
+                ends.push((key, number.to_be_bytes()));
+            }
+        }
 
         // If the caller provided a RocksClockTxn, stage into it so the
         // whole frame + any sibling writes (QC, certified state, etc.)
@@ -826,11 +842,8 @@ impl RocksClockStore {
                     batch.put(&req_key, request.encode_to_vec());
                 }
             }
-            if update_latest {
-                batch.put(&latest_key, frame_number.to_be_bytes());
-            }
-            if update_earliest {
-                batch.put(&earliest_key, frame_number.to_be_bytes());
+            for (key, number) in &ends {
+                batch.put(key, number);
             }
             rt.global_frames
                 .lock()
@@ -862,11 +875,8 @@ impl RocksClockStore {
                 t.set(&req_key, &request.encode_to_vec())?;
             }
         }
-        if update_latest {
-            t.set(&latest_key, &frame_number.to_be_bytes())?;
-        }
-        if update_earliest {
-            t.set(&earliest_key, &frame_number.to_be_bytes())?;
+        for (key, number) in &ends {
+            t.set(key, number)?;
         }
         Ok(())
     }
@@ -971,16 +981,10 @@ impl RocksClockStore {
         );
         batch.delete(encoding::clock_global_frame_header_only_key(height));
         // An index that does not read stays as it is.
-        let latest = encoding::clock_global_latest_index();
-        if let Ok(stored) = self.db.get(&latest) {
-            if Self::decode_u64_index(stored).is_none_or(|n| height > n) {
-                batch.put(latest, height.to_be_bytes());
-            }
-        }
-        let earliest = encoding::clock_global_earliest_index();
-        if let Ok(stored) = self.db.get(&earliest) {
-            if Self::decode_u64_index(stored).is_none_or(|n| height < n) {
-                batch.put(earliest, height.to_be_bytes());
+        for end in [GlobalEnd::Latest, GlobalEnd::Earliest] {
+            let key = end.index();
+            if let Ok(Some(number)) = self.global_end_after(end, self.db.get(&key), height) {
+                batch.put(key, number.to_be_bytes());
             }
         }
         self.db
@@ -989,6 +993,29 @@ impl RocksClockStore {
             .map_err(|e| QuilError::Store(e.to_string()))?;
         self.global_memory.write_cache().invalidate_height(height);
         Ok(())
+    }
+
+    /// Whether `error`, of storing the frame at `height`, is damage on disk
+    /// next to a frame that has no record yet. The scan for its request rows
+    /// then met the block of another key, an index of the frames say, and
+    /// would at every attempt; there is no row of its own to keep.
+    fn is_new_beside_damage(&self, height: u64, error: &str) -> bool {
+        let record = || self.db.get(encoding::clock_global_frame_key(height));
+        let new = self.db.read_damage(error) && matches!(record(), Ok(None));
+        static SAID: std::sync::Once = std::sync::Once::new();
+        if new {
+            SAID.call_once(|| {
+                tracing::warn!(
+                    height,
+                    error,
+                    scope = "this node",
+                    action = "none: the frame is stored without reading that block; if it repeats after a restart, \
+                              check this node's disk",
+                    "a table block next to a new GLOBAL frame's records is damaged (said once)"
+                );
+            });
+        }
+        new
     }
 
     /// The request-retention boundary to record with the header alone of the
@@ -1086,7 +1113,8 @@ impl RocksClockStore {
         if self.global_requests_retained_from() == Some(u64::MAX) {
             return Ok(());
         }
-        if let Some(cursor) = self.get_global_materialized_cursor() {
+        // A cursor that does not read is no mark's leave to delete bodies.
+        if let Some(cursor) = self.global_materialized_cursor()? {
             return Err(QuilError::InvalidArgument(format!(
                 "this store executes GLOBAL frames (materialized to {cursor})"
             )));
@@ -1142,7 +1170,11 @@ impl RocksClockStore {
         let _writes = self.global_memory.lock_writes("GLOBAL frame store");
         let requests = (!self.strips_at(height)).then_some(frame.requests.as_slice());
         let changes = |snapshot: &rocksdb::Snapshot<'_>| {
-            Self::canonical_frame_changes(snapshot, height, header, requests)
+            let latest = snapshot.get(GlobalEnd::Latest.index());
+            let earliest = snapshot.get(GlobalEnd::Earliest.index());
+            let latest = self.global_end_after(GlobalEnd::Latest, latest, height)?;
+            let earliest = self.global_end_after(GlobalEnd::Earliest, earliest, height)?;
+            Self::canonical_frame_changes(snapshot, height, [latest, earliest], header, requests)
                 .map_err(|e| QuilError::Store(e.to_string()))
         };
         // Read large request bodies outside the database-wide write barrier.
@@ -1186,8 +1218,9 @@ impl RocksClockStore {
         Ok(())
     }
 
-    /// Diff the indices, header (including its certificate), and supplied request
-    /// rows at one sequence. Omitted rows survive an upsert. Report any such rows
+    /// Diff the header (including its certificate) and supplied request rows
+    /// at one sequence, with `ends`, what the latest and the earliest index
+    /// change to. Omitted rows survive an upsert. Report any such rows
     /// so a partial input cannot replace a full frame in the read cache.
     ///
     /// `None` stores the header alone: any request rows of the height go, and
@@ -1195,17 +1228,18 @@ impl RocksClockStore {
     fn canonical_frame_changes(
         snapshot: &rocksdb::Snapshot<'_>,
         height: u64,
+        ends: [Option<u64>; 2],
         header: &[u8],
         requests: Option<&[global::MessageBundle]>,
     ) -> std::result::Result<(rocksdb::WriteBatch, bool), rocksdb::Error> {
         let mut batch = rocksdb::WriteBatch::default();
-        let latest = encoding::clock_global_latest_index();
-        if Self::decode_u64_index(snapshot.get(&latest)?).is_none_or(|n| height > n) {
-            batch.put(latest, height.to_be_bytes());
-        }
-        let earliest = encoding::clock_global_earliest_index();
-        if Self::decode_u64_index(snapshot.get(&earliest)?).is_none_or(|n| height < n) {
-            batch.put(earliest, height.to_be_bytes());
+        for (end, number) in [GlobalEnd::Latest, GlobalEnd::Earliest]
+            .into_iter()
+            .zip(ends)
+        {
+            if let Some(number) = number {
+                batch.put(end.index(), number.to_be_bytes());
+            }
         }
         let header_key = encoding::clock_global_frame_key(height);
         if snapshot.get_pinned(&header_key)?.as_deref() != Some(header) {
@@ -1287,23 +1321,20 @@ impl RocksClockStore {
     }
 
     /// The latest global frame's number. `NotFound` only while no frame is
-    /// stored: a failed read or a damaged index is its own error, so a caller
+    /// stored: a failed read is its own error, and so is a damaged index where
+    /// no stored frame answers for it ([`Self::read_global_end`]), so a caller
     /// that takes `NotFound` for an empty clock never takes a failing one for
-    /// it. The next canonical write replaces an index of the wrong length; one
-    /// that names a frame without a record stays until a higher frame is stored.
+    /// it. The next canonical write replaces a damaged index; one that names a
+    /// frame without a record stays until a higher frame is stored.
     fn latest_global_number(&self) -> Result<u64> {
-        let index = self
-            .db
-            .get(encoding::clock_global_latest_index())
-            .map_err(|e| QuilError::Store(e.to_string()))?
-            .ok_or_else(|| QuilError::NotFound("no global frames stored".into()))?;
-        let number = index.as_slice().try_into().map_err(|_| {
-            QuilError::Serialization(format!(
-                "the latest global frame index is {} bytes long, not 8",
-                index.len()
-            ))
-        })?;
-        Ok(u64::from_be_bytes(number))
+        let key = GlobalEnd::Latest.index();
+        match self.read_global_end(GlobalEnd::Latest, self.db.get(key))? {
+            (Some(number), _) => Ok(number),
+            (None, true) => Err(QuilError::NotFound("no global frames stored".into())),
+            (None, false) => Err(QuilError::Store(
+                "the latest global frame index is damaged and no frame is stored".into(),
+            )),
+        }
     }
 
     /// The header of the global frame `frame_number` if the cache holds it.
@@ -1317,10 +1348,11 @@ impl RocksClockStore {
 
     /// Get the earliest global frame.
     pub fn get_earliest_global_frame(&self) -> Result<global::GlobalFrame> {
-        let frame_number = self
-            .get_earliest_frame_number()
-            .ok_or_else(|| QuilError::NotFound("no global frames stored".into()))?;
-        self.get_global_frame(frame_number)
+        let key = GlobalEnd::Earliest.index();
+        let (earliest, _) = self.read_global_end(GlobalEnd::Earliest, self.db.get(key))?;
+        let earliest =
+            earliest.ok_or_else(|| QuilError::NotFound("no global frames stored".into()))?;
+        self.get_global_frame(earliest)
     }
 
     /// Delete global frames in a range.
@@ -1419,15 +1451,114 @@ impl RocksClockStore {
     // ---------------------------------------------------------------
 
     /// Highest stored global frame number, or `None` if the store is empty.
-    pub fn get_latest_frame_number(&self) -> Option<u64> {
-        let key = encoding::clock_global_latest_index();
-        self.read_u64_index(&key)
+    /// A failed read is an error, which the next attempt may not meet; a
+    /// damaged index is answered from the stored frames
+    /// ([`Self::read_global_end`]).
+    pub fn latest_frame_number(&self) -> Result<Option<u64>> {
+        let key = GlobalEnd::Latest.index();
+        self.read_global_end(GlobalEnd::Latest, self.db.get(key))
+            .map(|(latest, _)| latest)
     }
 
-    /// Lowest stored global frame number, or `None` if the store is empty.
+    /// [`Self::latest_frame_number`], with a failed read as `None`: for a
+    /// display or a pass that repeats, never to decide where to start.
+    pub fn get_latest_frame_number(&self) -> Option<u64> {
+        self.latest_frame_number().ok().flatten()
+    }
+
+    /// Lowest stored global frame number, or `None` if the store is empty or
+    /// the read fails.
     pub fn get_earliest_frame_number(&self) -> Option<u64> {
-        let key = encoding::clock_global_earliest_index();
-        self.read_u64_index(&key)
+        let key = GlobalEnd::Earliest.index();
+        let read = self.read_global_end(GlobalEnd::Earliest, self.db.get(key));
+        read.ok().and_then(|(earliest, _)| earliest)
+    }
+
+    /// The frame number at `end` of the stored GLOBAL frames, `None` where
+    /// none is stored, and whether `read`, the read of its index, gave it. A
+    /// failed read is an error, which the next attempt may not meet. An index
+    /// in a damaged block, or one that is no number, would refuse every frame
+    /// for good, as only a stored frame writes it: the stored frames answer
+    /// instead, until the next one rewrites the index
+    /// ([`Self::global_end_after`]).
+    fn read_global_end(
+        &self,
+        end: GlobalEnd,
+        read: std::result::Result<Option<Vec<u8>>, rocksdb::Error>,
+    ) -> Result<(Option<u64>, bool)> {
+        let damage = match read {
+            Ok(None) => return Ok((None, true)),
+            Ok(Some(value)) => {
+                let bytes = value.len();
+                if let Some(number) = Self::decode_u64_index(Some(value)) {
+                    return Ok((Some(number), true));
+                }
+                format!("its value has {bytes} bytes, not 8")
+            }
+            Err(error) => {
+                let error = error.to_string();
+                if !self.db.read_damage(&error) {
+                    return Err(QuilError::Store(error));
+                }
+                error
+            }
+        };
+        let stored = self.outermost_global_frame_record(end)?;
+        static SAID: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
+        SAID[end as usize].call_once(|| {
+            tracing::warn!(
+                index = ?end,
+                ?stored,
+                damage,
+                scope = "this node",
+                action = "none: the next stored GLOBAL frame rewrites it; if it repeats after a restart, check this \
+                          node's disk",
+                "an index of the stored GLOBAL frames is damaged; the frames themselves are used (said once)"
+            );
+        });
+        Ok((stored, false))
+    }
+
+    /// The number the index of `end` takes once frame `height` is stored,
+    /// `None` where it stays; `read` is the read of that index. It only moves
+    /// outward; a damaged one is rewritten by whichever frame comes next.
+    fn global_end_after(
+        &self,
+        end: GlobalEnd,
+        read: std::result::Result<Option<Vec<u8>>, rocksdb::Error>,
+        height: u64,
+    ) -> Result<Option<u64>> {
+        let (stored, sound) = self.read_global_end(end, read)?;
+        let next = stored.map_or(height, |stored| match end {
+            GlobalEnd::Latest => stored.max(height),
+            GlobalEnd::Earliest => stored.min(height),
+        });
+        Ok((!sound || stored != Some(next)).then_some(next))
+    }
+
+    /// The GLOBAL frame number at `end`, read from the frame records.
+    fn outermost_global_frame_record(&self, end: GlobalEnd) -> Result<Option<u64>> {
+        let last = encoding::clock_global_frame_key(u64::MAX);
+        // Bounded on both sides: the damaged index may be what sorts next.
+        let mut options = rocksdb::ReadOptions::default();
+        options.set_iterate_lower_bound(encoding::clock_global_frame_key(0));
+        // The upper bound is exclusive.
+        options.set_iterate_upper_bound([last.as_slice(), &[0]].concat());
+        let mut frames = self.db.raw_iterator_opt(options);
+        match end {
+            GlobalEnd::Latest => frames.seek_for_prev(&last),
+            GlobalEnd::Earliest => frames.seek_to_first(),
+        }
+        let Some(key) = frames.key() else {
+            return frames
+                .status()
+                .map(|()| None)
+                .map_err(|e| QuilError::Store(e.to_string()));
+        };
+        let height = key[2..]
+            .try_into()
+            .map_err(|_| QuilError::Store("malformed GLOBAL frame record key".into()))?;
+        Ok(Some(u64::from_be_bytes(height)))
     }
 
     /// Missing global frame-record ranges, including below the first record
@@ -1504,9 +1635,68 @@ impl RocksClockStore {
     /// (clock + hypergraph) shares one RocksDB, so the write staged by the
     /// hypergraph txn is visible here. Read at startup to seed the
     /// materializer and drive the crash-gap re-materialize `[cursor+1..=head]`.
+    ///
+    /// A cursor that does not read, or is no number, is an error: nothing
+    /// else in the store tells which frame the state is at, and one taken for
+    /// absent would have frames replayed or skipped.
+    pub fn global_materialized_cursor(&self) -> Result<Option<u64>> {
+        let stored = self
+            .db
+            .get(encoding::global_materialized_cursor_key())
+            .map_err(|e| QuilError::Store(e.to_string()))?;
+        let Some(value) = stored else {
+            return Ok(None);
+        };
+        let bytes = value.len();
+        Self::decode_u64_index(Some(value))
+            .map(Some)
+            .ok_or_else(|| {
+                QuilError::Store(format!(
+                    "the GLOBAL materialization cursor has {bytes} bytes, not 8"
+                ))
+            })
+    }
+
+    /// [`Self::global_materialized_cursor`], with one that does not read as
+    /// `None`: for a caller that repeats and takes `None` for "not yet".
     pub fn get_global_materialized_cursor(&self) -> Option<u64> {
-        let key = encoding::global_materialized_cursor_key();
-        self.read_u64_index(&key)
+        self.global_materialized_cursor().ok().flatten()
+    }
+
+    /// Whether the cursor moves to `frame_number`, whose state the caller has
+    /// just put in place whole. A failed read is an error, which the next
+    /// attempt may not meet. A damaged cursor is overwritten: the state in
+    /// place is `frame_number`'s, whatever it named.
+    fn cursor_moves_to(&self, frame_number: u64) -> Result<bool> {
+        let damage = match self.db.get(encoding::global_materialized_cursor_key()) {
+            Ok(None) => return Ok(true),
+            Ok(Some(value)) => {
+                let bytes = value.len();
+                if let Some(existing) = Self::decode_u64_index(Some(value)) {
+                    return Ok(existing < frame_number);
+                }
+                format!("its value has {bytes} bytes, not 8")
+            }
+            Err(error) => {
+                let error = error.to_string();
+                if !self.db.read_damage(&error) {
+                    return Err(QuilError::Store(error));
+                }
+                error
+            }
+        };
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                frame_number,
+                damage,
+                scope = "this node",
+                action = "none: it is rewritten with the frame of the state just put in place; if it repeats after \
+                          a restart, check this node's disk",
+                "the GLOBAL materialization cursor is damaged and is replaced (said once)"
+            );
+        });
+        Ok(true)
     }
 
     /// Advance the durable global materialized cursor to `frame_number`.
@@ -1517,10 +1707,8 @@ impl RocksClockStore {
     /// Monotonic: never regresses the cursor (a stale/lower value is ignored),
     /// mirroring the `update_latest` guard on the frame index.
     pub fn put_global_materialized_cursor(&self, frame_number: u64) -> Result<()> {
-        if let Some(existing) = self.get_global_materialized_cursor() {
-            if existing >= frame_number {
-                return Ok(());
-            }
+        if !self.cursor_moves_to(frame_number)? {
+            return Ok(());
         }
         let key = encoding::global_materialized_cursor_key();
         self.db
@@ -1538,10 +1726,7 @@ impl RocksClockStore {
     /// [`Self::put_global_materialized_cursor`]; a jump that moves nothing
     /// leaves the marker too.
     pub fn put_state_jump_cursor(&self, frame_number: u64) -> Result<()> {
-        if self
-            .get_global_materialized_cursor()
-            .is_some_and(|existing| existing >= frame_number)
-        {
+        if !self.cursor_moves_to(frame_number)? {
             return Ok(());
         }
         let mut batch = rocksdb::WriteBatch::default();
@@ -5090,3 +5275,7 @@ mod global_block_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "clock_global_index_tests.rs"]
+mod global_index_tests;
