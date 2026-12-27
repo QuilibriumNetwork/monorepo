@@ -451,7 +451,8 @@ fn layouts_not_loaded(error: quil_types::error::QuilError) -> anyhow::Error {
     anyhow::anyhow!("load application shard layouts: {error}")
 }
 
-fn damaged_master_next_step() -> String {
+/// What to do about a master store that no restart reads.
+pub(crate) fn damaged_master_next_step() -> String {
     quil_forest::storage_health::damaged_state_next_step(Some(quil_forest::StoreRole::Master))
 }
 

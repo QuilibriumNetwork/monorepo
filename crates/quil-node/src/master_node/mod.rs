@@ -1623,9 +1623,11 @@ pub(crate) async fn start(
         }))
     };
 
+    let inline_frames = inline_frames::SharedInlineFrames::default();
     archive_sync::spawn_all(
         &mut sup,
         archive_sync::ArchiveSyncArgs {
+            inline_frames: inline_frames.clone(),
             historical_committees: historical_committees.clone(),
             inclusion_prover: inclusion_prover.clone(),
             committed_shard_sizes: committed_shard_sizes.clone(),
@@ -2059,6 +2061,7 @@ pub(crate) async fn start(
     message_loop::spawn(
         &mut sup,
         message_loop::MessageLoopArgs {
+            inline_frames,
             remote_workers: remote_worker_manager_for_halt.clone(),
             local_cw_tag: quil_engine::bitmasks::shard_cw_addressee_tag(&bls_pubkey),
             clock_store: clock_store.clone(),

@@ -2525,6 +2525,7 @@ const STATE_JUMP_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_
 ///
 /// Returns the synced frame on success. Best-effort: on any failure it returns
 /// `None` and the node falls back to the normal poller.
+#[allow(clippy::too_many_arguments)] // Each is a handle its callers hold apart.
 async fn run_state_jump(
     pool: Arc<quil_rpc::ArchiveEndpointPool>,
     seed: Vec<u8>,
@@ -2534,6 +2535,7 @@ async fn run_state_jump(
     frame_validate: quil_rpc::frame_sync::FrameValidator,
     prover_registry: Arc<quil_execution::SharedProverRegistry>,
     crdt: Arc<quil_hypergraph::HypergraphCrdt>,
+    inline_frames: super::inline_frames::SharedInlineFrames,
     // Archives pull EVERY app-shard so they can serve full state. A regular
     // (non-archive) passes `false`: it pulls only the global prover tree +
     // advances the cursor — enough to STOP replaying ancient pre-migration
@@ -2722,6 +2724,9 @@ async fn run_state_jump(
                     continue;
                 }
             };
+
+            // From here on, even if a later step fails, the state is the target's.
+            inline_frames.state_jumped(target);
 
             // Every app's forest tree. Post-cutover (UNIFIED mode) an app is ONE tree
             // keyed by the BARE app address (`l2`); its sub-shards are subtrees of that
@@ -2973,6 +2978,8 @@ pub(crate) struct ArchiveSyncArgs {
     /// the at-cutover prover-tree reset on regular nodes to re-seed the genesis
     /// committee locally (deterministic, so no dependence on syncing the wipe).
     pub genesis_seed: String,
+    /// Shared with gossip, which leaves frames to the poller here.
+    pub(super) inline_frames: super::inline_frames::SharedInlineFrames,
     pub archive_mode: bool,
     pub archive_pool: Arc<quil_rpc::ArchiveEndpointPool>,
     pub clock_store: Arc<quil_store::RocksClockStore>,
@@ -4481,7 +4488,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
         committed_shard_sizes,
         mtls_seed,
         network,
-        genesis_seed: _genesis_seed,
+        genesis_seed,
+        inline_frames,
         archive_mode,
         archive_pool,
         clock_store,
@@ -4659,6 +4667,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             let sj_crdt = crdt.clone();
             let sj_all_shards = archive_mode;
             let sj_mainnet_quil_grid = network == 0;
+            let sj_frames = inline_frames.clone();
             // DETACH (fire-and-forget) — NOT `sup.spawn`. The state-jump is a
             // one-shot task that RETURNS when done (jump complete or no-op); a
             // supervised task that exits is treated as a fatal
@@ -4676,6 +4685,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                         sj_fv,
                         sj_pr,
                         sj_crdt,
+                        sj_frames,
                         sj_all_shards,
                         sj_mainnet_quil_grid,
                         // Boot: hold the barrier and retry until the jump completes (or
@@ -4714,7 +4724,6 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
         let hg_for_poller = hg_store.clone();
         let crdt_for_poller = crdt.clone();
         let clock_for_poller = clock_store.clone();
-        let inline_frames = std::sync::Mutex::new(super::inline_frames::InlineFrames::default());
         let gmtx_for_poller = global_msg_tx.clone();
         let fm_for_poller = frame_materializer.clone();
         let shards_store_for_poller: Arc<dyn quil_types::store::ShardsStore> =
@@ -4760,6 +4769,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             let fb_pr = prover_registry.clone();
             let fb_crdt = crdt.clone();
             let fb_mainnet = network == 0;
+            let fb_frames = inline_frames.clone();
             Some(Arc::new(
                 move |_head: u64, cancel: tokio_util::sync::CancellationToken| {
                     let pool = fb_pool.clone();
@@ -4770,10 +4780,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     let fv = fb_fv.clone();
                     let pr = fb_pr.clone();
                     let crdt = fb_crdt.clone();
+                    let frames = fb_frames.clone();
                     Box::pin(async move {
                         let jumped = run_state_jump(
-                            pool, seed, cs, hg, ss, fv, pr, crdt, /*sync_all_shards*/ false,
-                            fb_mainnet, /*retry*/ false,
+                            pool, seed, cs, hg, ss, fv, pr, crdt, frames,
+                            /*sync_all_shards*/ false, fb_mainnet, /*retry*/ false,
                             // The poller's cancel — so `run_state_jump`'s internal
                             // `wait_nonempty` is interrupted on node shutdown rather
                             // than hanging this supervised task.
@@ -4941,7 +4952,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                             // (The at-cutover prover-tree reset for regulars runs in
                                             // the gossip apply path — `message_loop.rs` — where they
                                             // apply frames FIRST/in-order; here `applied` is already 0
-                                            // so this poller path never carries the cutover frame.)
+                                            // so this poller path carries the cutover frame only when
+                                            // gossip left it here, and then resets first.)
                                             // Apply any epoch-aligned shard split/merge due at this
                                             // frame BEFORE committing, so the reassignment writes ride
                                             // the same commit and the shards store reflects the new
@@ -5011,10 +5023,19 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     }
                                 }
                             };
-                        caught_up = inline_frames.lock().unwrap_or_else(|e| e.into_inner()).run(
+                        caught_up = inline_frames.run(
                             frame_num,
                             frame,
                             &super::inline_frames::InlineSteps {
+                                reset: &|frame_num| {
+                                    crate::unified_consolidation::reset_prover_tree_due_at(
+                                        &crdt_for_poller,
+                                        &hg_for_poller,
+                                        network,
+                                        &genesis_seed,
+                                        frame_num,
+                                    )
+                                },
                                 prepare: &|frame_num| {
                                     exec_mgr_for_poller.prepare_exact_state_sizes(frame_num)
                                 },

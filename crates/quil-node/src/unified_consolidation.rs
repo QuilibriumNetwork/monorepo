@@ -174,6 +174,57 @@ pub fn mark_prover_reset_v5_applied(hg: &quil_store::RocksHypergraphStore) {
     }
 }
 
+/// The prover-tree reset due at `frame` on a node that executes GLOBAL frames
+/// itself, before it executes that frame, as the archive materializer resets
+/// before it materializes it. The reset is a deterministic pure function of
+/// (reset frame, genesis committee), so every node rebuilds the identical
+/// prover tree from empty: the forest JMT is put-only, so a wipe can't
+/// propagate through incremental sync. Running it here converges the node
+/// immediately instead of via the slow mismatch-recovery full re-pull. The
+/// marker makes it run once.
+pub(crate) fn reset_prover_tree_due_at(
+    crdt: &Arc<HypergraphCrdt>,
+    hg: &Arc<quil_store::RocksHypergraphStore>,
+    network: u8,
+    genesis_seed: &str,
+    frame: u64,
+) {
+    use quil_execution::global_intrinsic::materialize as at;
+    let v1 = frame == at::unified_tree_cutover_frame() && !boot_reset_applied(hg);
+    let v2 = frame == at::quil_grid_reset_v2_frame() && !grid_reset_v2_applied(hg);
+    let v3 = frame == at::quil_prover_reset_v3_frame() && !prover_reset_v3_applied(hg);
+    let v4 = frame == at::quil_prover_reset_v4_frame() && !prover_reset_v4_applied(hg);
+    let v5 = frame == at::quil_prover_reset_v5_frame() && !prover_reset_v5_applied(hg);
+    if !(v1 || v2 || v3 || v4 || v5) {
+        return;
+    }
+    match quil_engine::genesis::reset_prover_tree_to_genesis(
+        crdt,
+        hg,
+        frame,
+        network,
+        genesis_seed,
+        &[],
+    ) {
+        Ok(n) => {
+            info!(
+                seeded = n,
+                frame, v2, v3, v4, v5, "regular at-reset prover-tree reset complete"
+            );
+            if v5 {
+                mark_prover_reset_v5_applied(hg);
+            } else if v4 {
+                mark_prover_reset_v4_applied(hg);
+            } else if v3 {
+                mark_prover_reset_v3_applied(hg);
+            } else if v2 {
+                mark_grid_reset_v2_applied(hg);
+            }
+        }
+        Err(e) => warn!(error = %e, frame, "regular at-reset prover-tree reset FAILED"),
+    }
+}
+
 /// Whether a boot step's marker is set. An error is not "unset": the step
 /// would run a second time over state that has moved on since.
 fn marker_set(hg: &quil_store::RocksHypergraphStore, key: &[u8]) -> anyhow::Result<bool> {
@@ -222,9 +273,10 @@ pub fn retry_boot_step<T>(
             Err(error) => error,
         };
         let Some(wait) = quil_engine::frame_materializer::layout_retry_wait(tries) else {
+            let next_step = crate::master_node::engines::damaged_master_next_step();
             tracing::error!(
                 step = name, tries, %error, scope = "this node",
-                action = "check the disk, its free space and earlier store errors, then start the node again: the step runs again from its beginning",
+                action = %format!("check the disk, its free space and earlier store errors, then start the node again: the step runs again from its beginning. If it fails here again, the store is damaged: {next_step}"),
                 "boot step failed at every try; the node does not start"
             );
             return Err(error.context(format!("boot step \"{name}\" failed {tries} times")));

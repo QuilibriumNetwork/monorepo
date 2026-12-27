@@ -89,6 +89,8 @@ pub(crate) struct MessageLoopArgs {
     /// every node rebuilds the identical prover tree from the genesis committee.
     pub crdt: Arc<quil_hypergraph::HypergraphCrdt>,
     pub genesis_seed: String,
+    /// Shared with the poller, which executes the frames gossip leaves.
+    pub(super) inline_frames: super::inline_frames::SharedInlineFrames,
     pub archive_mode: bool,
     pub prover_lifecycle: Arc<quil_engine::provers::lifecycle::ProverLifecycle>,
     pub prover_registry: Arc<quil_execution::SharedProverRegistry>,
@@ -2033,6 +2035,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
         network: network_for_recv,
         crdt: crdt_for_recv,
         genesis_seed: genesis_seed_for_recv,
+        inline_frames,
         archive_mode: archive_mode_recv,
         config_brief,
         prover_lifecycle: pl_for_recv,
@@ -3674,58 +3677,17 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                                 };
 
                                                 for (exec_num, exec_frame) in frames_to_execute {
-                                                    // At-cutover prover-tree reset on regular nodes — run
-                                                    // LOCALLY, BEFORE processing the cutover frame, exactly as
-                                                    // the archive materializer does (which resets before it
-                                                    // materializes the frame). The reset is a deterministic pure
-                                                    // function of (cutover frame, genesis committee), so every
-                                                    // node rebuilds the identical prover tree from empty — the
-                                                    // forest JMT is put-only, so a wipe can't propagate through
-                                                    // incremental sync. Running it here converges regulars
-                                                    // immediately instead of via the slow mismatch-recovery
-                                                    // full re-pull. `== cutover` fires exactly once (in-order
-                                                    // gossip application), matching the archive's reset frame.
-                                                    let v1_reset = exec_num
-                                                        == quil_execution::global_intrinsic::materialize::unified_tree_cutover_frame()
-                                                        && !crate::unified_consolidation::boot_reset_applied(&hg_store_for_recv);
-                                                    let v2_reset = exec_num
-                                                        == quil_execution::global_intrinsic::materialize::quil_grid_reset_v2_frame()
-                                                        && !crate::unified_consolidation::grid_reset_v2_applied(&hg_store_for_recv);
-                                                    let v3_reset = exec_num
-                                                        == quil_execution::global_intrinsic::materialize::quil_prover_reset_v3_frame()
-                                                        && !crate::unified_consolidation::prover_reset_v3_applied(&hg_store_for_recv);
-                                                    let v4_reset = exec_num
-                                                        == quil_execution::global_intrinsic::materialize::quil_prover_reset_v4_frame()
-                                                        && !crate::unified_consolidation::prover_reset_v4_applied(&hg_store_for_recv);
-                                                    let v5_reset = exec_num
-                                                        == quil_execution::global_intrinsic::materialize::quil_prover_reset_v5_frame()
-                                                        && !crate::unified_consolidation::prover_reset_v5_applied(&hg_store_for_recv);
-                                                    if !archive_mode_recv && (v1_reset || v2_reset || v3_reset || v4_reset || v5_reset) {
-                                                        match quil_engine::genesis::reset_prover_tree_to_genesis(
+                                                    // While the shard layouts are owed, the poller
+                                                    // executes this frame, and every step below, later.
+                                                    let Some(executed) = inline_frames.run_gossiped(exec_num, || {
+                                                        let _execute = probe::section(ProbeSection::GlobalFrameExecution);
+                                                        crate::unified_consolidation::reset_prover_tree_due_at(
                                                             &crdt_for_recv,
                                                             &hg_store_for_recv,
-                                                            exec_num,
                                                             network_for_recv,
                                                             &genesis_seed_for_recv,
-                                                            &[],
-                                                        ) {
-                                                            Ok(n) => {
-                                                                info!(seeded = n, frame = exec_num, v2 = v2_reset, v3 = v3_reset, v4 = v4_reset, v5 = v5_reset, "regular at-reset prover-tree reset complete");
-                                                                if v5_reset {
-                                                                    crate::unified_consolidation::mark_prover_reset_v5_applied(&hg_store_for_recv);
-                                                                } else if v4_reset {
-                                                                    crate::unified_consolidation::mark_prover_reset_v4_applied(&hg_store_for_recv);
-                                                                } else if v3_reset {
-                                                                    crate::unified_consolidation::mark_prover_reset_v3_applied(&hg_store_for_recv);
-                                                                } else if v2_reset {
-                                                                    crate::unified_consolidation::mark_grid_reset_v2_applied(&hg_store_for_recv);
-                                                                }
-                                                            }
-                                                            Err(e) => warn!(error = %e, frame = exec_num, "regular at-reset prover-tree reset FAILED"),
-                                                        }
-                                                    }
-                                                    let executed = {
-                                                        let _execute = probe::section(ProbeSection::GlobalFrameExecution);
+                                                            exec_num,
+                                                        );
                                                         quil_engine::frame_processor::process_global_frame_with_rewards(
                                                             &exec_mgr_for_recv,
                                                             &exec_frame,
@@ -3733,6 +3695,8 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                                             Some(reward_issuer.as_ref() as &dyn quil_types::consensus::RewardIssuance),
                                                             Some(pr_for_recv.as_ref() as &dyn quil_types::consensus::ProverRegistry),
                                                         )
+                                                    }) else {
+                                                        continue;
                                                     };
                                                     match executed {
                                                         Ok((applied, skipped)) => {

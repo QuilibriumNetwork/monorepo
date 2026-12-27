@@ -11,7 +11,7 @@ use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
 use quil_types::store::{ClockStore, ShardInfo, ShardKey, ShardsStore};
 
 use super::engines::refresh_crdt_shard_prefixes;
-use super::inline_frames::{InlineFrames, InlineSteps};
+use super::inline_frames::{InlineSteps, SharedInlineFrames};
 use crate::unified_consolidation::tests::FaultyShards;
 
 const APP: [u8; 32] = [0x3c; 32];
@@ -36,12 +36,14 @@ struct Node {
     clock: quil_store::RocksClockStore,
     shards: FaultyShards,
     crdt: HypergraphCrdt,
-    frames: InlineFrames,
+    frames: SharedInlineFrames,
     committed: RefCell<Roots>,
     refreshed: RefCell<Vec<u64>>,
     /// The stored frames that do not read, and whether they are gone.
     unread: RefCell<HashMap<u64, bool>>,
     unprepared: Cell<usize>,
+    /// The frames whose reset ran, each with the frames committed before it.
+    resets: RefCell<Vec<(u64, Vec<u64>)>>,
 }
 
 impl Node {
@@ -58,11 +60,12 @@ impl Node {
             clock: quil_store::RocksClockStore::new(db.inner()),
             shards: FaultyShards::new(db.inner()),
             crdt,
-            frames: InlineFrames::default(),
+            frames: SharedInlineFrames::default(),
             committed: RefCell::default(),
             refreshed: RefCell::default(),
             unread: RefCell::default(),
             unprepared: Cell::new(0),
+            resets: RefCell::default(),
         }
     }
 
@@ -104,13 +107,16 @@ impl Node {
     }
 
     /// The poller stores frame `number` and runs it.
-    fn poll(&mut self, number: u64) -> bool {
-        let mut frames = std::mem::take(&mut self.frames);
-        let node = &*self;
-        let reached = frames.run(
+    fn poll(&self, number: u64) -> bool {
+        let node = self;
+        node.frames.run(
             number,
             &frame(number),
             &InlineSteps {
+                reset: &|number| {
+                    let before = node.numbers();
+                    node.resets.borrow_mut().push((number, before));
+                },
                 prepare: &|_| match node.unprepared.get() {
                     0 => Ok(()),
                     left => {
@@ -135,9 +141,14 @@ impl Node {
                     }
                 },
             },
-        );
-        self.frames = frames;
-        reached
+        )
+    }
+
+    /// Gossip brings frame `number`: whether it executed at once.
+    fn gossip(&self, number: u64) -> bool {
+        self.frames
+            .run_gossiped(number, || self.execute(number))
+            .is_some()
     }
 
     fn numbers(&self) -> Vec<u64> {
@@ -147,7 +158,7 @@ impl Node {
 
 /// The roots of frames 1 to 6 without a fault.
 fn unfaulted() -> Roots {
-    let mut node = Node::new();
+    let node = Node::new();
     for number in 1..=6 {
         assert!(node.poll(number));
     }
@@ -163,7 +174,7 @@ fn unfaulted() -> Roots {
 /// The failed read after frame 1 is made up before frame 2 executes.
 #[test]
 fn a_frame_after_one_failed_layout_read_executes_on_the_new_layout() {
-    let mut node = Node::new();
+    let node = Node::new();
     node.shards.fail_reads(0, 1);
     for number in 1..=6 {
         assert!(node.poll(number), "frame {number}");
@@ -176,7 +187,7 @@ fn a_frame_after_one_failed_layout_read_executes_on_the_new_layout() {
 
 #[test]
 fn frames_wait_for_the_layouts_and_then_execute_in_order() {
-    let mut node = Node::new();
+    let node = Node::new();
     // After frame 1 and before frames 2 and 3.
     node.shards.fail_reads(0, 3);
     assert_eq!([1, 2, 3].map(|n| node.poll(n)), [true, false, false]);
@@ -189,7 +200,7 @@ fn frames_wait_for_the_layouts_and_then_execute_in_order() {
 
 #[test]
 fn nothing_executes_while_the_layouts_never_load() {
-    let mut node = Node::new();
+    let node = Node::new();
     node.shards.fail_reads(0, usize::MAX);
     assert!(node.poll(1));
     for number in 2..=6 {
@@ -202,7 +213,7 @@ fn nothing_executes_while_the_layouts_never_load() {
 /// The layouts fail again after a frame that had waited.
 #[test]
 fn a_second_failure_while_frames_wait_keeps_their_order() {
-    let mut node = Node::new();
+    let node = Node::new();
     node.shards.fail_reads(0, 2);
     assert!(node.poll(1) && !node.poll(2));
     // Before frame 2 the read succeeds; after it, it fails.
@@ -215,7 +226,7 @@ fn a_second_failure_while_frames_wait_keeps_their_order() {
 
 #[test]
 fn a_waiting_frame_that_does_not_read_is_tried_again() {
-    let mut node = Node::new();
+    let node = Node::new();
     node.shards.fail_reads(0, 2);
     assert!(node.poll(1) && !node.poll(2));
     node.unread.borrow_mut().insert(2, false);
@@ -234,7 +245,7 @@ fn a_waiting_frame_that_does_not_read_is_tried_again() {
 /// One that is gone does not hold the ones after it for ever.
 #[test]
 fn a_waiting_frame_no_longer_stored_is_passed_over() {
-    let mut node = Node::new();
+    let node = Node::new();
     node.shards.fail_reads(0, 2);
     assert!(node.poll(1) && !node.poll(2));
     node.unread.borrow_mut().insert(2, true);
@@ -244,11 +255,73 @@ fn a_waiting_frame_no_longer_stored_is_passed_over() {
 
 #[test]
 fn a_frame_whose_sizes_do_not_load_waits_too() {
-    let mut node = Node::new();
+    let node = Node::new();
     assert!(node.poll(1));
     node.unprepared.set(2);
     assert!(!node.poll(2) && !node.poll(3));
     assert_eq!(node.numbers(), [1]);
     assert!(node.poll(4) && node.poll(5) && node.poll(6));
     assert!(*node.committed.borrow() == unfaulted());
+}
+
+/// Gossip that ran frames 2 and 3 on the layout frame 1 replaced would commit
+/// other roots.
+#[test]
+fn a_frame_from_gossip_waits_for_the_layouts_too() {
+    let node = Node::new();
+    // After frame 1 and before frames 2 and 3.
+    node.shards.fail_reads(0, 3);
+    assert!(node.poll(1));
+    let early = [2, 3].map(|number| (node.gossip(number), node.poll(number)));
+    assert_eq!(node.numbers(), [1], "a frame executed on the old layout");
+    assert_eq!(early, [(false, false); 2]);
+    // The layouts load before frame 4.
+    assert!(!node.gossip(4), "gossip passed the frames that wait");
+    assert!(node.poll(4));
+    assert_eq!(node.numbers(), [1, 2, 3]);
+    assert_eq!(
+        *node.resets.borrow(),
+        [(2, vec![1]), (3, vec![1, 2]), (4, vec![1, 2, 3])],
+        "a reset gossip left runs right before its frame"
+    );
+    // Nothing waits: gossip executes again.
+    assert!(node.gossip(5) && node.poll(6));
+    assert_eq!(node.resets.borrow().len(), 3);
+    assert!(*node.committed.borrow() == unfaulted());
+}
+
+/// Frames also wait for their sizes, with no layout owed.
+#[test]
+fn a_frame_from_gossip_does_not_pass_the_frames_that_wait() {
+    let node = Node::new();
+    assert!(node.poll(1));
+    node.unprepared.set(1);
+    assert!(!node.poll(2));
+    assert!(!node.gossip(3), "gossip passed the frames that wait");
+    assert!((3..=6).all(|number| node.poll(number)));
+    assert!(*node.committed.borrow() == unfaulted());
+}
+
+/// The state jumped to holds frames 2 to 4; run on it, they would change it.
+#[test]
+fn a_state_jump_drops_the_waiting_frames_it_covers() {
+    let node = Node::new();
+    node.shards.fail_reads(0, 5);
+    assert!(node.poll(1));
+    for number in 2..=5 {
+        assert!(!node.gossip(number) && !node.poll(number));
+    }
+    node.frames.state_jumped(4);
+    assert!(node.poll(6));
+    assert_eq!(
+        node.numbers(),
+        [1, 5, 6],
+        "a frame executed on a state newer than it"
+    );
+    assert_eq!(*node.resets.borrow(), [(5, vec![1])]);
+    assert_eq!(
+        node.refreshed.borrow().first(),
+        Some(&6),
+        "the layouts stay owed over the jump"
+    );
 }

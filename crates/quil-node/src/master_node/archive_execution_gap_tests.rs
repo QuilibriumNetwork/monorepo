@@ -1546,13 +1546,14 @@ async fn state_jump(
     cancel: tokio_util::sync::CancellationToken,
 ) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
     let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
-    state_jump_on(db, pool, retry, cancel).await
+    state_jump_on(db, pool, Default::default(), retry, cancel).await
 }
 
 /// The same on the store `db`.
 async fn state_jump_on(
     db: Arc<quil_store::RocksDb>,
     pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    inline_frames: crate::master_node::inline_frames::SharedInlineFrames,
     retry: bool,
     cancel: tokio_util::sync::CancellationToken,
 ) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
@@ -1566,6 +1567,7 @@ async fn state_jump_on(
         Arc::new(|_: &GlobalFrame| true),
         Arc::new(quil_execution::SharedProverRegistry::new()),
         open_crdt(&db),
+        inline_frames,
         false,
         false,
         retry,
@@ -1599,7 +1601,14 @@ async fn a_state_jump_clears_the_marker_of_an_unfinished_execution() {
     let pending = quil_store::encoding::global_execution_pending_key();
     db.inner().put(&pending, b"execution of frame 1").unwrap();
     let (pool, _) = shaped_pool(&[committed]).await;
-    let (clock, jumped) = state_jump_on(db.clone(), pool, false, Default::default()).await;
+    let (clock, jumped) = state_jump_on(
+        db.clone(),
+        pool,
+        Default::default(),
+        false,
+        Default::default(),
+    )
+    .await;
     assert_eq!(jumped, Some(SHAPED_HEAD), "SETUP: jumped");
     assert!(
         clock.get_global_materialized_cursor().is_some(),
@@ -1610,6 +1619,50 @@ async fn a_state_jump_clears_the_marker_of_an_unfinished_execution() {
         None,
         "STALE_MARKER: the jump replaced the state of an unfinished execution and left its marker"
     );
+}
+
+// The frames that wait for their shard layouts up to the head are part of the
+// state the jump installs, also when it then fails to store that head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_jump_leaves_no_covered_frame_to_execute() {
+    use crate::master_node::inline_frames::{InlineSteps, SharedInlineFrames};
+    use quil_types::error::QuilError;
+    for (shape, landed) in [(committed as fn(u64) -> GlobalFrame, true), (bare, false)] {
+        let frames = SharedInlineFrames::default();
+        let executed = std::cell::RefCell::new(Vec::new());
+        let run = |number: u64, ready: bool| {
+            frames.run(
+                number,
+                &committed(number),
+                &InlineSteps {
+                    reset: &|_| {},
+                    prepare: &|_| match ready {
+                        true => Ok(()),
+                        false => Err(QuilError::Store("injected size fault".into())),
+                    },
+                    execute: &|number, _| {
+                        executed.borrow_mut().push(number);
+                        false
+                    },
+                    refresh_layouts: &|_| Ok(()),
+                    stored: &|number| Ok(committed(number)),
+                },
+            )
+        };
+        for number in SHAPED_HEAD - 1..=SHAPED_HEAD + 1 {
+            assert!(!run(number, false), "SETUP: the frame waits");
+        }
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let (pool, _) = shaped_pool(&[shape]).await;
+        let (_, jumped) = state_jump_on(db, pool, frames.clone(), false, Default::default()).await;
+        assert_eq!(jumped.is_some(), landed, "SETUP: jumped");
+        assert!(run(SHAPED_HEAD + 2, true));
+        assert_eq!(
+            *executed.borrow(),
+            [SHAPED_HEAD + 1, SHAPED_HEAD + 2],
+            "a frame executed on a state newer than it"
+        );
+    }
 }
 
 // With no other peer the jump does not complete: the cursor stays, one line

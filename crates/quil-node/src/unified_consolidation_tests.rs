@@ -345,3 +345,21 @@ fn a_head_that_does_not_read_is_not_an_empty_store() {
     node.db.inner().put(&key, &stored).unwrap();
     assert!(node.v5().unwrap());
 }
+
+/// A fault that every start meets needs more than another start.
+#[test]
+fn a_step_that_keeps_failing_names_the_recovery() {
+    let log = crate::util::log_capture::Capture::default();
+    let _installed = log.install();
+    let ended = retry_boot_step("test", &|_| {}, || -> anyhow::Result<()> {
+        anyhow::bail!("vertex blob does not decode")
+    });
+    assert!(ended.is_err());
+    let lines = log.lines_with("boot step failed at every try");
+    assert_eq!(lines.len(), 1, "one line says the start failed: {lines:?}");
+    assert!(
+        lines[0].contains("move the master store's directory aside"),
+        "the line names the recovery step: {}",
+        lines[0]
+    );
+}
