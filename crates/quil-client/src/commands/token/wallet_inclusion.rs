@@ -29,6 +29,7 @@ macro_rules! say_err {
 
 use quil_execution::token_intrinsic::global_commit::{self, Decision};
 use quil_lattice_ct::confidential::transfer::Output;
+use quil_types::consensus::{ALERT_HALTED_SHARDS, HALTED_SUBMISSION_HOURS};
 
 type Client =
     quil_types::proto::node::node_service_client::NodeServiceClient<tonic::transport::Channel>;
@@ -213,14 +214,18 @@ pub(super) fn submitted_lines(what: &str, s: &Submitted, head: Option<u64>) -> V
 pub(super) fn pending_message(
     what: &str,
     waited_secs: u64,
-    head: Option<u64>,
+    node: NodeStatus,
     check: &str,
 ) -> String {
     format!(
         "the {what} is not committed after {waited_secs} s{}: a shard has not executed it yet, \
-         or refused it (a refused operation leaves no record and spends nothing). Check again \
+         or refused it (a refused operation leaves no record and spends nothing). {}Check again \
          with: {check}",
-        head.map(|head| format!(" (GLOBAL head {head})"))
+        node.head
+            .map(|head| format!(" (GLOBAL head {head})"))
+            .unwrap_or_default(),
+        node.halt_note(what)
+            .map(|note| format!("{note} "))
             .unwrap_or_default()
     )
 }
@@ -265,14 +270,67 @@ pub(super) async fn read_decision(
 /// Prefix of a decision record that will not decode on a retry either.
 const UNDECODABLE: &str = "malformed decision record";
 
-/// The node's GLOBAL head, when it answers.
-async fn head(tc: &TokenCtx) -> Option<u64> {
-    let mut client = tc.connect().await.ok()?;
-    client
-        .get_node_info(quil_types::proto::node::GetNodeInfoRequest::default())
-        .await
-        .ok()
-        .map(|info| info.into_inner().last_global_head_frame)
+/// What the node says of itself, each part `None` when it does not answer.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct NodeStatus {
+    /// Its GLOBAL head.
+    pub(super) head: Option<u64>,
+    /// How many shards it sees halted for too few provers, or
+    /// [`ALERT_HALTED_SHARDS`] after a GLOBAL alert; `None` from an older
+    /// node too.
+    pub(super) halted: Option<u32>,
+}
+
+impl NodeStatus {
+    /// Ask the node behind `client`, for at most [`STATUS_WAIT`].
+    pub(super) async fn read(client: &Client) -> Self {
+        let mut client = client.clone();
+        let request = quil_types::proto::node::GetNodeInfoRequest::default();
+        match tokio::time::timeout(STATUS_WAIT, client.get_node_info(request)).await {
+            Ok(Ok(info)) => {
+                let info = info.into_inner();
+                Self {
+                    head: Some(info.last_global_head_frame),
+                    halted: info.halted_shards,
+                }
+            }
+            _ => Self::default(),
+        }
+    }
+
+    /// While shards are halted: what that means for the submitted `what`, and
+    /// when nodes drop or forget it.
+    pub(super) fn halt_note(self, what: &str) -> Option<String> {
+        let halted = self.halted.filter(|halted| *halted > 0)?;
+        if halted == ALERT_HALTED_SHARDS {
+            return Some(format!(
+                "A GLOBAL alert stopped this node's shards, and none of them executes anything \
+                 until the node is restarted. A restarted node forgets the {what}; it may still \
+                 execute if another node holds it."
+            ));
+        }
+        let shards = if halted == 1 {
+            "1 shard".to_string()
+        } else {
+            format!("{halted} shards")
+        };
+        Some(format!(
+            "The node sees {shards} halted for too few provers, and none of its shards executes \
+             anything until they recover; the {what} may still execute after that. If the halt \
+             lasts more than {HALTED_SUBMISSION_HOURS} hours, nodes drop the {what}; a node \
+             restarted meanwhile forgets it."
+        ))
+    }
+}
+
+/// How long a wait or its error is held up for the node's status.
+const STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn node_status(tc: &TokenCtx) -> NodeStatus {
+    match tc.connect().await {
+        Ok(client) => NodeStatus::read(&client).await,
+        Err(_) => NodeStatus::default(),
+    }
 }
 
 /// Poll the decision on `operation` (`what`) until it exists or `deadline`
@@ -378,7 +436,7 @@ pub(in crate::commands::token) async fn announce(
     submitted: &Submitted,
     waits: bool,
 ) {
-    for line in submitted_lines(what, submitted, head(tc).await) {
+    for line in submitted_lines(what, submitted, node_status(tc).await.head) {
         say!("{line}");
     }
     if !waits {
@@ -409,6 +467,9 @@ pub(in crate::commands::token) async fn settle(
         "Waiting up to {} s for the global commit to decide it...",
         follow.wait.as_secs()
     );
+    if let Some(note) = node_status(tc).await.halt_note(what) {
+        say!("{note}");
+    }
     let mut failures = Vec::new();
     let mut committed = Vec::new();
     for s in submitted {
@@ -431,8 +492,8 @@ pub(in crate::commands::token) async fn settle(
             },
             None => {
                 let check = check_command(&program(), &tc.read_flags, &s.application, &s.operation);
-                let mut message =
-                    pending_message(what, follow.wait.as_secs(), head(tc).await, &check);
+                let node = node_status(tc).await;
+                let mut message = pending_message(what, follow.wait.as_secs(), node, &check);
                 if let Some(failure) = failure {
                     message.push_str(&format!("; the last read failed: {failure}"));
                 }
@@ -550,7 +611,7 @@ pub(in crate::commands::token) async fn run_inclusion(
     let message = pending_message(
         "operation",
         wait.as_secs(),
-        head(tc).await,
+        node_status(tc).await,
         &check_command(&program(), &tc.read_flags, &application, &operation),
     );
     anyhow::ensure!(wait.is_zero(), "{message}");
@@ -922,12 +983,71 @@ mod tests {
             "the merge was rejected by the global commit in GLOBAL frame 43: already consumed; \
              it spent and created nothing"
         );
-        let pending = pending_message("split", 30, Some(7), "qclient token inclusion 0x01");
+        let node = NodeStatus {
+            head: Some(7),
+            halted: None,
+        };
+        let pending = pending_message("split", 30, node, "qclient token inclusion 0x01");
         assert!(
             pending.starts_with("the split is not committed after 30 s (GLOBAL head 7): "),
             "{pending}"
         );
         assert!(pending.ends_with("Check again with: qclient token inclusion 0x01"));
+    }
+
+    /// A node that reports no halted shard, or is too old to say, leaves the
+    /// text as it was; one that reports some has it say what that means, and
+    /// where to look. No text asks for the operation to be sent again.
+    #[test]
+    fn a_halt_the_node_reports_is_named_in_the_wait_and_its_error() {
+        let check = "qclient token inclusion 0x01";
+        let node = |halted| NodeStatus {
+            head: Some(7),
+            halted,
+        };
+        let before = "the split is not committed after 30 s (GLOBAL head 7): a shard has not \
+                      executed it yet, or refused it (a refused operation leaves no record and \
+                      spends nothing). Check again with: qclient token inclusion 0x01";
+        for unhalted in [None, Some(0)] {
+            let note = node(unhalted).halt_note("split");
+            assert_eq!(note, None, "NO HALT, YET NAMED: {unhalted:?}");
+            assert_eq!(pending_message("split", 30, node(unhalted), check), before);
+        }
+        let dropped = format!(
+            "If the halt lasts more than {HALTED_SUBMISSION_HOURS} hours, nodes drop the split; a \
+             node restarted meanwhile forgets it."
+        );
+        let count = |shards: &str| [format!("{shards} for too few provers"), dropped.clone()];
+        let alert = [
+            "A GLOBAL alert stopped this node's shards".to_string(),
+            "A restarted node forgets the split".to_string(),
+        ];
+        for (halted, says) in [
+            (1, count("1 shard halted")),
+            (3, count("3 shards halted")),
+            (ALERT_HALTED_SHARDS, alert),
+        ] {
+            let note = node(Some(halted)).halt_note("split").expect("HALT UNNAMED");
+            assert!(note.contains("may still execute"), "HALT TEXT: {note}");
+            for says in says {
+                assert!(note.contains(&says), "HALT TEXT WITHOUT {says:?}: {note}");
+            }
+            let pending = pending_message("split", 30, node(Some(halted)), check);
+            assert!(
+                pending.contains(&note) && pending.ends_with(&format!("Check again with: {check}")),
+                "HALT TEXT: {pending}"
+            );
+            let lower = pending.to_lowercase();
+            for advice in [
+                "resend",
+                "resubmit",
+                "send it again",
+                "submit it again",
+                "retry",
+            ] {
+                assert!(!lower.contains(advice), "RESEND ADVICE: {pending}");
+            }
+        }
     }
 
     /// A node whose status reads answer `script` in turn, each after its

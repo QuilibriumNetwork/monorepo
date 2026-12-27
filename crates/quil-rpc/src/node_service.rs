@@ -698,6 +698,9 @@ pub struct NodeRpcServer {
     pub peer_score_provider: Option<PeerScoreProvider>,
     /// The configured worker count, refreshed with `workers`; 0 unknown.
     pub worker_capacity: Arc<std::sync::atomic::AtomicU32>,
+    /// How many shards the node sees halted for too few provers, for
+    /// `GetNodeInfo`; unreported when unset.
+    pub halted_shards: Option<Arc<dyn Fn() -> u32 + Send + Sync>>,
     pub workers: Arc<std::sync::RwLock<Vec<WorkerEntry>>>,
     /// This process's gossip traffic counters, reported by `GetNodeInfo`.
     pub gossip_traffic: Option<Arc<quil_p2p::GossipTraffic>>,
@@ -802,6 +805,7 @@ impl NodeRpcServer {
             send_handler_fn: None,
             peer_score_provider: None,
             worker_capacity: Arc::default(),
+            halted_shards: None,
             workers: Arc::new(std::sync::RwLock::new(Vec::new())),
             gossip_traffic: None,
         }
@@ -1045,6 +1049,11 @@ impl NodeRpcServer {
         self.worker_capacity = capacity;
         self
     }
+    /// The count of shards halted for too few provers `GetNodeInfo` reports.
+    pub fn with_halted_shards(mut self, halted: Arc<dyn Fn() -> u32 + Send + Sync>) -> Self {
+        self.halted_shards = Some(halted);
+        self
+    }
 }
 
 impl Default for NodeRpcServer {
@@ -1183,6 +1192,7 @@ impl NodeService for NodeRpcServer {
             // epoch matches the one the allocations were evaluated against.
             current_epoch: epoch_for_frame(self.current_frame.effective()),
             worker_capacity: self.worker_capacity.load(Ordering::Relaxed),
+            halted_shards: self.halted_shards.as_ref().map(|count| count()),
             epoch_length_frames: epoch_length_frames(),
             gossip_traffic: self
                 .gossip_traffic
@@ -4343,6 +4353,26 @@ mod frame_cadence_rpc_tests {
             .unwrap()
             .into_inner();
         assert!(legacy.frame_cadence.is_none());
+    }
+
+    /// The count of halted shards is read at each call, and absent, not
+    /// zero, from a server without it.
+    #[tokio::test]
+    async fn node_info_reports_the_halted_shards_it_is_given() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        async fn reported(server: &NodeRpcServer) -> Option<u32> {
+            let request = Request::new(node::GetNodeInfoRequest {});
+            let info = server.get_node_info(request).await.unwrap();
+            info.into_inner().halted_shards
+        }
+        let halted = Arc::new(AtomicU32::new(0));
+        let source = halted.clone();
+        let server = NodeRpcServer::new()
+            .with_halted_shards(Arc::new(move || source.load(Ordering::Relaxed)));
+        assert_eq!(reported(&server).await, Some(0), "SHARDS UNREPORTED");
+        halted.store(3, Ordering::Relaxed);
+        assert_eq!(reported(&server).await, Some(3));
+        assert_eq!(reported(&NodeRpcServer::new()).await, None);
     }
 }
 

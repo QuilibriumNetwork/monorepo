@@ -244,6 +244,14 @@ pub fn epoch_length_frames() -> u64 {
 /// this far past its production instant and paces the next proposal to it.
 pub const IDEAL_FRAME_TIME_MS: u64 = 10_000;
 
+/// Hours a node keeps a submission it took while its shards were halted, from
+/// its arrival; then it drops it. In memory only: a restart forgets it.
+pub const HALTED_SUBMISSION_HOURS: u64 = 6;
+
+/// What a node reports as its count of halted shards while a GLOBAL alert
+/// stops all of them until it is restarted (`NodeInfoResponse.halted_shards`).
+pub const ALERT_HALTED_SHARDS: u32 = u32::MAX;
+
 /// Local-network schedule of GLOBAL frame intervals: `(first frame,
 /// interval ms)` entries in ascending frame order, the first from frame 0.
 /// Empty = the `IDEAL_FRAME_TIME_MS` mainnet default throughout. The node

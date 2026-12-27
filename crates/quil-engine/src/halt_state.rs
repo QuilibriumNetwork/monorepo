@@ -13,7 +13,12 @@ use std::sync::RwLock;
 
 use tokio::sync::watch;
 
-use quil_types::consensus::{ControlEvent, ControlEventData, ControlEventType};
+use quil_types::consensus::{
+    ControlEvent, ControlEventData, ControlEventType, ALERT_HALTED_SHARDS,
+};
+
+/// The entry a [`HaltState::hard_halt`] adds beside the halted shards.
+const HARD_HALT: &[u8] = b"__GLOBAL_ALERT_HARD_HALT__";
 
 /// Tracks which shard filters are currently in a `CoverageHalt` window.
 /// Shared across the subscriber task (writer) and the lifecycle /
@@ -96,6 +101,25 @@ impl HaltState {
         self.halted_shards.read().unwrap().len()
     }
 
+    /// How many shards are halted for too few provers; a
+    /// [`Self::hard_halt`] is not one.
+    pub fn shards_short_of_provers(&self) -> usize {
+        let halted = self.halted_shards.read().unwrap();
+        halted.iter().filter(|shard| *shard != HARD_HALT).count()
+    }
+
+    /// What the node reports as its halted shards: how many are short of
+    /// provers, or [`ALERT_HALTED_SHARDS`] after a [`Self::hard_halt`], which
+    /// stops the others with them.
+    pub fn reported_halted_shards(&self) -> u32 {
+        if self.is_halted(HARD_HALT) {
+            return ALERT_HALTED_SHARDS;
+        }
+        u32::try_from(self.shards_short_of_provers())
+            .unwrap_or(u32::MAX)
+            .min(ALERT_HALTED_SHARDS - 1)
+    }
+
     /// Hard halt — triggered by a verified `GlobalAlert`. Inserts a
     /// sentinel entry that `any_halted()` will always see as true,
     /// and fires the watch channel so every shard engine's
@@ -104,9 +128,8 @@ impl HaltState {
     /// no "resume" path for a global alert. The operator must restart
     /// the node after the alert is resolved.
     pub fn hard_halt(&self) {
-        let sentinel = b"__GLOBAL_ALERT_HARD_HALT__".to_vec();
         let mut guard = self.halted_shards.write().unwrap();
-        guard.insert(sentinel);
+        guard.insert(HARD_HALT.to_vec());
         let _ = self.any_halted_tx.send(true);
     }
 
@@ -191,6 +214,39 @@ mod tests {
         assert_eq!(s.halted_count(), 1);
         assert!(!s.is_halted(&[0x01]));
         assert!(s.is_halted(&[0x02]));
+    }
+
+    /// A GLOBAL alert stops every shard, and is no shard short of provers.
+    #[test]
+    fn a_hard_halt_is_no_shard_short_of_provers() {
+        let s = HaltState::new();
+        s.hard_halt();
+        assert!(s.any_halted());
+        assert_eq!(s.shards_short_of_provers(), 0, "ALERT COUNTED");
+        s.apply(&halt_event(vec![0x01]));
+        assert_eq!(s.shards_short_of_provers(), 1);
+    }
+
+    /// The node reports its count of shards short of provers, and an alert as
+    /// itself, whatever else is halted.
+    #[test]
+    fn a_global_alert_is_reported_apart_from_a_count() {
+        let s = HaltState::new();
+        assert_eq!(s.reported_halted_shards(), 0);
+        s.apply(&halt_event(vec![0x01]));
+        assert_eq!(s.reported_halted_shards(), 1);
+        s.hard_halt();
+        assert_eq!(
+            s.reported_halted_shards(),
+            ALERT_HALTED_SHARDS,
+            "ALERT UNREPORTED"
+        );
+        s.apply(&resume_event(vec![0x01]));
+        assert_eq!(
+            s.reported_halted_shards(),
+            ALERT_HALTED_SHARDS,
+            "ALERT UNREPORTED"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

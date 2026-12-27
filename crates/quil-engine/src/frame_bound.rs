@@ -25,15 +25,21 @@
 //! [`MAX_DELIVERIES_PER_FRAME`]: a leader keeps to it
 //! ([`DeliveryBudget`]), and from the delivery cap frame members refuse a
 //! proposal past it, however its deliveries are bundled.
+//!
+//! None of these bounds a proposal's bytes, and the gossip refuses a message
+//! past 16 MiB. A leader keeps its frame's encoding within
+//! [`MAX_PROPOSAL_BYTES`] ([`ProposalByteBudget`]) and defers the rest;
+//! members judge no proposal by it.
 
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use quil_cw_consensus::handoff::MAX_MEMBERS;
 use quil_execution::token_intrinsic::constants::MAX_DELIVERIES_PER_FRAME;
+use quil_p2p::protocol::MAX_MESSAGE_SIZE;
 use quil_types::consensus::STORAGE_QUERIES_PER_LEAF;
 use quil_types::decode_cost::{CostRefusal, DecodeCost};
-use quil_types::proto::global::AppShardFrame;
+use quil_types::proto::global::{AppShardFrame, MessageBundle};
 use tracing::warn;
 
 mod fetched_global;
@@ -927,6 +933,108 @@ impl DeliveryBudget {
     }
 }
 
+/// Bytes of an encoded frame a leader proposes at most: the gossip's
+/// [`MAX_MESSAGE_SIZE`], which bounds a message and the frame of the
+/// protocol that carries it, less room for that framing, the header's
+/// fields of a fixed size and the storage attestation, one root since the
+/// hash storage proof.
+pub const MAX_PROPOSAL_BYTES: usize = MAX_MESSAGE_SIZE - (64 << 10);
+/// Bytes left for the certificate the header gains once the frame is
+/// finalized, before the full frame is published.
+const CERTIFICATE_RESERVE: usize = quil_cw_consensus::handoff::MAX_RECORD_BYTES;
+/// Bytes left for the coin deliveries added after the collected bundles, so a
+/// backlog of submissions does not keep the shard from delivering: about
+/// [`MAX_DELIVERIES_PER_FRAME`] of 16 KiB.
+const DELIVERY_RESERVE: usize = 1 << 20;
+
+/// A proposal's running count of the bytes its bundles take in the frame's
+/// encoding, which keeps the frame within [`MAX_PROPOSAL_BYTES`]. Collected
+/// bundles leave room for the certificate and the coin deliveries; one that
+/// fits only without that room is taken when no other is, so it is not held
+/// for good.
+#[derive(Debug)]
+pub struct ProposalByteBudget {
+    bytes: usize,
+    room: usize,
+}
+
+impl ProposalByteBudget {
+    /// The budget of a frame whose header relays `relayed` bytes.
+    pub fn beside(relayed: usize) -> Self {
+        Self {
+            bytes: 0,
+            room: MAX_PROPOSAL_BYTES.saturating_sub(relayed),
+        }
+    }
+
+    /// Whether a collected bundle of `bytes` fits this frame by itself.
+    pub fn fits_alone(&self, bytes: usize) -> bool {
+        bytes <= self.room
+    }
+
+    /// Bytes the collected bundles take at most, but for one taken alone.
+    pub fn collected_limit(&self) -> usize {
+        self.room
+            .saturating_sub(CERTIFICATE_RESERVE + DELIVERY_RESERVE)
+    }
+
+    /// Takes room for a collected bundle of `bytes`, if the proposal has it.
+    pub fn take(&mut self, bytes: usize) -> bool {
+        let next = self.bytes.saturating_add(bytes);
+        let alone = self.bytes == 0 && self.fits_alone(bytes);
+        if next > self.collected_limit() && !alone {
+            return false;
+        }
+        self.bytes = next;
+        true
+    }
+
+    /// Which of collected bundles of `bytes` each, in order, the proposal
+    /// takes: each while it has room for it.
+    pub fn fit(&mut self, bytes: impl IntoIterator<Item = usize>) -> Vec<bool> {
+        bytes.into_iter().map(|bytes| self.take(bytes)).collect()
+    }
+
+    /// Takes room for a coin delivery's bundle of `bytes`, if the frame has
+    /// it.
+    pub fn take_delivery(&mut self, bytes: usize) -> bool {
+        let next = self.bytes.saturating_add(bytes);
+        if next > self.room {
+            return false;
+        }
+        self.bytes = next;
+        true
+    }
+}
+
+/// The bytes `bundle` takes in an [`AppShardFrame`]'s encoding: its own, their
+/// length and the field's key.
+pub fn bundle_frame_bytes(bundle: &MessageBundle) -> usize {
+    use prost::Message as _;
+    let len = bundle.encoded_len();
+    1 + prost::length_delimiter_len(len) + len
+}
+
+/// Logs that no leader of this build proposes `bundle` of the shard
+/// `filter`, whose `bytes` fit no frame: once, then at most once per ten
+/// minutes while it is pooled ([`crate::bounded_warn::due`]).
+pub(crate) fn note_unproposable_bytes(filter: &[u8], bundle: &[u8], bytes: usize) {
+    let hash: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(bundle).into();
+    let Some(attempts) = crate::bounded_warn::due("bundle bytes past a frame's", filter, &hash)
+    else {
+        return;
+    };
+    warn!(
+        filter = %hex::encode(filter),
+        bundle = %hex::encode(hash),
+        bytes,
+        limit = MAX_PROPOSAL_BYTES,
+        proposals_since_last_line = attempts,
+        "bundle takes more bytes than a frame the network carries; no leader of this build \
+         proposes it; it ages out"
+    );
+}
+
 /// Logs that no leader of this build proposes `bundle` of the shard
 /// `filter`, which carries `deliveries`, past [`MAX_DELIVERIES_PER_FRAME`] by
 /// itself: once, then at most once per ten minutes while it is pooled
@@ -1142,6 +1250,40 @@ impl<'a> WireReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Collected bundles leave room for the certificate and the deliveries,
+    /// one alone may take that room too, and nothing passes the frame's.
+    #[test]
+    fn a_proposals_bytes_stay_within_a_message_the_gossip_carries() {
+        const RELAYED: usize = 1000;
+        let budget = || ProposalByteBudget::beside(RELAYED);
+        let room = MAX_PROPOSAL_BYTES - RELAYED;
+        let limit = room - CERTIFICATE_RESERVE - DELIVERY_RESERVE;
+        assert_eq!(
+            budget().fit([limit - 10, 11, 10, 1]),
+            [true, false, true, false],
+            "BYTES UNBOUNDED"
+        );
+        assert_eq!(budget().fit([room + 1, room, 1]), [false, true, false]);
+        assert!(budget().fits_alone(room) && !budget().fits_alone(room + 1));
+        let mut taken = budget();
+        assert!(taken.take(limit) && taken.take_delivery(room - limit));
+        assert!(!taken.take_delivery(1), "DELIVERIES UNBOUNDED");
+    }
+
+    /// The bytes counted for each bundle are those it adds to the frame.
+    #[test]
+    fn a_bundles_counted_bytes_are_those_of_the_frames_encoding() {
+        use prost::Message as _;
+        for items in [2, 20, 200, 20_000] {
+            let frame = AppShardFrame {
+                requests: bundles_of(items),
+                ..Default::default()
+            };
+            let counted: usize = frame.requests.iter().map(bundle_frame_bytes).sum();
+            assert_eq!(counted, frame.encoded_len());
+        }
+    }
     use crate::test_alloc::peak_by;
     use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
     use quil_types::proto::application::{Path, TraversalProof, TraversalSubProof};

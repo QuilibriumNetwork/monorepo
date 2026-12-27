@@ -6871,6 +6871,7 @@ pub(super) async fn run_pay(
             .map_err(|e| anyhow::anyhow!("settlement decode: {e:?}"))?
             .statement,
     )?;
+    let submitted = Submitted::of(&network, application, &bytes);
     let settlement = RootChecked::check(&wallet, &client, bytes, RootLimit::Retained).await?;
     if let Some(before_submit) = before_submit {
         before_submit(&receipt)?;
@@ -6887,6 +6888,17 @@ pub(super) async fn run_pay(
         hex::encode(destination)
     );
     println!("Receipt: {}", hex::encode(receipt));
+    if let Some(submitted) = submitted {
+        println!(
+            "Whether it committed: {}",
+            inclusion::check_command(
+                &inclusion::program(),
+                &tc.read_flags,
+                &submitted.application,
+                &submitted.operation
+            )
+        );
+    }
     Ok(receipt)
 }
 
@@ -7843,6 +7855,7 @@ pub(super) async fn settlement_claim(
     // A settlement another operation's spend of its inputs beat is refused
     // on arrival and never certified; the wait reads its inputs each poll.
     let mut inputs = pending::InputWatch::settlement(tc, &receipt);
+    let mut told = false;
     loop {
         // The settlement is paid and the wait has its own deadline, so a
         // failed connection is as transient here as an unavailable node.
@@ -7914,13 +7927,30 @@ pub(super) async fn settlement_claim(
         if let Ok(client) = &connected {
             inputs.poll(client, deadline, WITNESS_POLL).await?;
         }
+        let expired = std::time::Instant::now() >= deadline;
+        let mut halt = None;
+        // Asked as the wait begins, for the operator, and for its error.
+        if let Some(client) = connected.as_ref().ok().filter(|_| expired || !told) {
+            halt = inclusion::NodeStatus::read(client)
+                .await
+                .halt_note("settlement");
+            if let Some(note) = halt.as_ref().filter(|_| !expired) {
+                eprintln!("{note}");
+            }
+            told = true;
+        }
         anyhow::ensure!(
-            std::time::Instant::now() < deadline,
+            !expired,
             "settlement {} not yet certified in a retained global root after {} s; the node's \
              GetMintAuthorizationStatus RPC for this receipt says what is missing, and its log \
-             line \"mint claim: no citable authorization yet\" names the frame it searched",
+             line \"mint claim: no citable authorization yet\" names the frame it searched{}",
             hex::encode(receipt),
-            wait.as_secs()
+            wait.as_secs(),
+            halt.map(|note| format!(
+                ". {note} The `token inclusion` command printed as it was submitted shows whether \
+                 it committed"
+            ))
+            .unwrap_or_default()
         );
         tokio::time::sleep(WITNESS_POLL).await;
     }

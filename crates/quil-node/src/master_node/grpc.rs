@@ -3579,7 +3579,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     }
     node_rpc_builder = node_rpc_builder
         .with_workers_view(workers_view.clone())
-        .with_worker_capacity(worker_capacity.clone());
+        .with_worker_capacity(worker_capacity.clone())
+        .with_halted_shards({
+            let halt = halt_state.clone();
+            Arc::new(move || halt.reported_halted_shards())
+        });
 
     struct LocalShardInfoProvider {
         lifecycle: Arc<quil_engine::provers::lifecycle::ProverLifecycle>,

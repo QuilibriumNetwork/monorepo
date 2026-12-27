@@ -235,7 +235,7 @@ fn network() -> [u8; 32] {
 /// A batch shield with only a valid carrier header: type, version, network,
 /// application, an arbitrary owner, `source` first. No proof, no signature, no
 /// fee, no such coin; `pad` arbitrary bytes.
-fn junk_shield(n: u64, source: [u8; 32], pad: usize) -> Vec<u8> {
+pub(super) fn junk_shield(n: u64, source: [u8; 32], pad: usize) -> Vec<u8> {
     let tp = quil_execution::token_engine::TYPE_LATTICE_SHIELD;
     let mut inner = tp.to_be_bytes().to_vec();
     inner.extend_from_slice(b"QCT3SH\0\x03");
@@ -1300,8 +1300,11 @@ async fn a_transfer_of_another_shard_is_held_only_until_its_routing_fallback() {
             seen.get_mut(hash).unwrap().arrived = earlier;
         }
     }
-    turn(&rig.leader, 2000);
-    turn(&rig.leader, 3000);
+    // A proposal has the bytes for at least one of them, and the turn after it
+    // lets go of what it proposed.
+    for i in 2..=taken.len() as u64 + 2 {
+        turn(&rig.leader, i * 1000);
+    }
     assert_eq!(
         rig.collector.total_pending(),
         0,
