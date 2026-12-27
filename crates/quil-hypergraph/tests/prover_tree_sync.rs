@@ -403,6 +403,198 @@ fn anchored_global_sync_reconciles_local_only_records() {
     }
 }
 
+/// A sync's source that records each node key asked of it.
+struct Asked {
+    inner: InProcTreeReader,
+    nodes: std::cell::RefCell<Vec<NodeKey>>,
+}
+
+impl TreeReader for Asked {
+    fn get_node_option(&self, key: &NodeKey) -> anyhow::Result<Option<Node>> {
+        self.nodes.borrow_mut().push(key.clone());
+        self.inner.get_node_option(key)
+    }
+    fn get_value_option(
+        &self,
+        max_version: Version,
+        key: KeyHash,
+    ) -> anyhow::Result<Option<OwnedValue>> {
+        self.inner.get_value_option(max_version, key)
+    }
+    fn get_rightmost_leaf(&self) -> anyhow::Result<Option<(NodeKey, LeafNode)>> {
+        self.inner.get_rightmost_leaf()
+    }
+}
+
+impl quil_forest::BatchTreeReader for Asked {}
+
+/// A follower that synced its GLOBAL tree from an archive, after which the
+/// archive changed 60 of its 300 records and added 25, and the follower
+/// created 15 of its own.
+struct Diverged {
+    source: InProcTreeReader,
+    source_version: u64,
+    source_root: [u8; 32],
+    target: Arc<HypergraphCrdt>,
+    local_only: std::collections::BTreeSet<[u8; 32]>,
+}
+
+fn diverged(seed: u64, phase: usize) -> Diverged {
+    use sha3::Digest;
+    let add = if phase == 0 {
+        HypergraphCrdt::add_vertex
+    } else {
+        HypergraphCrdt::add_hyperedge
+    };
+    let read = if phase == 0 {
+        HypergraphCrdt::get_vertex_data_checked
+    } else {
+        HypergraphCrdt::get_hyperedge_data_checked
+    };
+    // A third of the keys share their first byte, so branches are uneven.
+    let key = |i: u64| -> [u8; 32] {
+        let mut key: [u8; 32] =
+            sha3::Sha3_256::digest([seed.to_be_bytes(), i.to_be_bytes()].concat()).into();
+        if key[31].is_multiple_of(3) {
+            key[0] = seed as u8;
+        }
+        key
+    };
+    let location = |data_address| Location {
+        app_address: GLOBAL_APP,
+        data_address,
+    };
+    let source = fresh_crdt();
+    for i in 0..300 {
+        add(&source, &location(key(i)), &[1; 48]).unwrap();
+    }
+    source.commit(1).unwrap();
+    let (version, root) = source.serve_forest_head(&GLOBAL_APP, phase).unwrap();
+    let reader = InProcTreeReader {
+        source: source.clone(),
+        shard_id: GLOBAL_APP.to_vec(),
+        phase,
+    };
+    let target = fresh_crdt();
+    let anchor = Some(quil_forest::SubtreeSyncAnchor::AppRoot(root));
+    let mut plan = target
+        .prepare_phase_sync(&reader, version, &GLOBAL_APP, phase, &[], anchor)
+        .unwrap();
+    let blobs: Vec<Vec<u8>> = plan
+        .remaining()
+        .iter()
+        .map(|(key, _)| read(&source, &location(*key)).unwrap().unwrap())
+        .collect();
+    target.apply_sync_chunk(&mut plan, &blobs).unwrap();
+    assert_eq!(target.finish_phase_sync(&plan).unwrap(), root);
+
+    for i in (0..300).step_by(5).chain(300..325) {
+        add(&source, &location(key(i)), &[2; 48]).unwrap();
+    }
+    source.commit(2).unwrap();
+    let local_only: std::collections::BTreeSet<_> = (1000..1015).map(key).collect();
+    for key in &local_only {
+        add(&target, &location(*key), &[3; 48]).unwrap();
+    }
+    target.commit(2).unwrap();
+    let (source_version, source_root) = source.serve_forest_head(&GLOBAL_APP, phase).unwrap();
+    Diverged {
+        source: reader,
+        source_version,
+        source_root,
+        target,
+        local_only,
+    }
+}
+
+/// The forward and the reverse walk of a GLOBAL sync ask the archive for a
+/// node once between them.
+#[test]
+fn a_global_sync_asks_for_no_remote_node_twice() {
+    for phase in [0, 2] {
+        let pair = diverged(1, phase);
+        let source = Asked {
+            inner: pair.source,
+            nodes: Default::default(),
+        };
+        let anchor = quil_forest::SubtreeSyncAnchor::AppRoot(pair.source_root);
+        let plan = pair
+            .target
+            .prepare_phase_sync(
+                &source,
+                pair.source_version,
+                &GLOBAL_APP,
+                phase,
+                &[],
+                Some(anchor),
+            )
+            .unwrap();
+        let planned = plan.remaining().len();
+        assert!(
+            (100..300).contains(&planned),
+            "premise: 60 changed, 25 added and 15 local-only keys, not a whole tree: {planned}"
+        );
+        let asked = source.nodes.into_inner();
+        let distinct: std::collections::HashSet<_> = asked.iter().collect();
+        assert_eq!(
+            asked.len(),
+            distinct.len(),
+            "asked_once: a remote node was asked for twice"
+        );
+    }
+}
+
+/// A GLOBAL sync plans what two separate walks of the remote tree find: the
+/// source's value at each key it holds differently, and a removal of each key
+/// only the follower has.
+#[test]
+fn a_global_sync_plans_what_two_plain_walks_find() {
+    use quil_forest::diff_leaves_under_prefix;
+    for phase in [0, 2] {
+        for seed in 0..8 {
+            let pair = diverged(seed, phase);
+            let local = InProcTreeReader {
+                source: pair.target.clone(),
+                shard_id: GLOBAL_APP.to_vec(),
+                phase,
+            };
+            let (local_version, _) = pair.target.serve_forest_head(&GLOBAL_APP, phase).unwrap();
+            let (source, version) = (&pair.source, pair.source_version);
+            let (forward, _) =
+                diff_leaves_under_prefix(source, version, &local, local_version, &[], None)
+                    .unwrap();
+            let (reverse, _) =
+                diff_leaves_under_prefix(&local, local_version, source, version, &[], None)
+                    .unwrap();
+            let mut expected: std::collections::BTreeMap<[u8; 32], Option<Vec<u8>>> = forward
+                .into_iter()
+                .map(|(key, value)| (key.0, Some(value)))
+                .collect();
+            for (key, _) in reverse {
+                expected.entry(key.0).or_insert(None);
+            }
+
+            let anchor = quil_forest::SubtreeSyncAnchor::AppRoot(pair.source_root);
+            let plan = pair
+                .target
+                .prepare_phase_sync(source, version, &GLOBAL_APP, phase, &[], Some(anchor))
+                .unwrap_or_else(|e| panic!("same_plan: phase {phase} seed {seed}: {e}"));
+            assert_eq!(
+                plan.remaining(),
+                expected.into_iter().collect::<Vec<_>>(),
+                "same_plan: phase {phase} seed {seed}"
+            );
+            let removed: std::collections::BTreeSet<_> = plan
+                .remaining()
+                .iter()
+                .filter(|(_, value)| value.is_none())
+                .map(|(key, _)| *key)
+                .collect();
+            assert_eq!(removed, pair.local_only, "phase {phase} seed {seed}");
+        }
+    }
+}
+
 #[test]
 fn global_reconciliation_requires_a_valid_anchor_and_never_prunes_application_data() {
     use quil_forest::SubtreeSyncAnchor;
