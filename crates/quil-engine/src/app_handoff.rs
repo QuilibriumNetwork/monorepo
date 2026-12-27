@@ -12,6 +12,9 @@ use quil_cw_consensus::adapters::ProposalContext;
 use quil_cw_consensus::handoff::automaton::{
     AuthorizedParent, BehindProbe, ClosingAbsence, ClosingProbe, ParentReader,
 };
+use quil_cw_consensus::handoff::reseal_wait::{
+    EndedWait, ResealWait, ResealWaits, Uncarried, WaitEnd,
+};
 use quil_cw_consensus::handoff::{Checkpoint, Seal, Session};
 use quil_execution::global_intrinsic::handoff::{
     self, schedule, CertificateSubmission, CommittedView, Status,
@@ -284,6 +287,35 @@ struct HistoryTip {
     root: [u8; 32],
 }
 
+/// When the waits of this process's members to repeat a seal started: a host
+/// started again resumes its wait.
+static RESEAL_WAITS: std::sync::LazyLock<Arc<ResealWaits>> = std::sync::LazyLock::new(Arc::default);
+
+/// Executes a checkpoint above the local materialized tip privately
+/// (`AppParentExecutor::prepare_checkpoint`).
+pub(crate) type CheckpointExecutor =
+    Arc<dyn Fn(&Checkpoint) -> Result<Arc<crate::app_engine::PrivateAppParent>> + Send + Sync>;
+
+/// What a repeated seal of one checkpoint would leave behind while GLOBAL has
+/// not executed it. The checkpoint's digest fixes both.
+#[derive(Clone, Copy)]
+struct CheckpointFrames {
+    digest: [u8; 32],
+    /// The checkpoint frame's GLOBAL anchor; 0 names none.
+    anchor: u64,
+    /// The highest frame with requests above GLOBAL's executed tip when it
+    /// was read; 0 for none.
+    requested: u64,
+}
+
+/// Frames up to a checkpoint whose requests could not be read.
+struct UnreadBodies {
+    highest: u64,
+    count: u64,
+    /// Why the highest one could not.
+    error: QuilError,
+}
+
 /// Reads the authorized, durably materialized parent for the handoff proposer.
 pub struct ParentSource {
     session: Session,
@@ -294,6 +326,8 @@ pub struct ParentSource {
     /// Shared with the leader: request-free frames while the session closes.
     closing: Arc<AtomicBool>,
     history: Mutex<Option<HistoryTip>>,
+    /// The last checkpoint a repeated seal named ([`Self::uncarried`]).
+    checkpoint_frames: Mutex<Option<CheckpointFrames>>,
     /// Unix seconds of the last operator-visible "parent unavailable" line.
     last_reported: std::sync::atomic::AtomicU64,
     /// The engine's staged-data flag: no parent, and so no seal, while false.
@@ -325,6 +359,7 @@ impl ParentSource {
             clock,
             closing,
             history: Mutex::new(None),
+            checkpoint_frames: Mutex::new(None),
             last_reported: std::sync::atomic::AtomicU64::new(0),
             data_ready: staged,
         }))
@@ -483,6 +518,169 @@ impl ParentSource {
             }
             Err(error) => absent(format!("closing request unreadable at committed GLOBAL frame {at}: {error}")),
         }
+    }
+
+    /// How this member waits before it repeats a seal of its session
+    /// (`HandoffProposer::with_reseal_wait`). `anchors` holds the GLOBAL
+    /// headers this node received: they pass a header's window while the
+    /// committed GLOBAL view of a regular node waits for its next refresh.
+    pub(crate) fn reseal_wait(
+        self: &Arc<Self>,
+        anchors: Arc<dyn ClockStore>,
+        private: Option<CheckpointExecutor>,
+    ) -> ResealWait {
+        let source = self.clone();
+        let session = self.session.clone();
+        ResealWait {
+            uncarried: Arc::new(move |_, checkpoint| {
+                source
+                    .uncarried(checkpoint, anchors.as_ref(), private.as_ref())
+                    .unwrap_or_else(|error| {
+                        report_unread_checkpoint(&source.session, checkpoint.frame, &error);
+                        None
+                    })
+            }),
+            waits: RESEAL_WAITS.clone(),
+            report: Arc::new(move |ended| report_ended_wait(&session, ended)),
+        }
+    }
+
+    /// The frames with requests a repeated seal of `checkpoint` would leave
+    /// behind: only a split's or merge's, since a membership change's shard
+    /// goes on, and none for a checkpoint at the session's base or one whose
+    /// anchor is missing.
+    fn uncarried(
+        &self,
+        checkpoint: &Checkpoint,
+        anchors: &dyn ClockStore,
+        private: Option<&CheckpointExecutor>,
+    ) -> Result<Option<Uncarried>> {
+        if checkpoint.frame <= self.session.base_frame {
+            return Ok(None);
+        }
+        let view = CommittedView::capture(&self.global)?;
+        if handoff::split_or_merge_of(&view, &self.session)?.is_none() {
+            return Ok(None);
+        }
+        let executed = handoff::session_tip(&view, &self.session_id)?
+            .map_or(self.session.base_frame, |tip| tip.frame);
+        if executed >= checkpoint.frame {
+            return Ok(None);
+        }
+        let (frames, unread) = self.checkpoint_frames(checkpoint, executed, private)?;
+        if frames.requested <= executed {
+            if let Some(unread) = unread {
+                report_unread_body(&self.session, checkpoint.frame, executed, &unread);
+            }
+            return Ok(None);
+        }
+        if frames.anchor == 0 {
+            return Ok(None);
+        }
+        let head = anchors
+            .get_latest_global_clock_frame_header()
+            .map_or(0, |header| header.frame_number);
+        Ok(Some(Uncarried {
+            requested: frames.requested,
+            executed,
+            global: view.frame().max(head),
+            // A frame's window reaches back from the frame below it.
+            expires: frames.anchor
+                + 2
+                + quil_execution::global_intrinsic::frame_header::STORAGE_ANCHOR_LOCKSTEP_WINDOW,
+        }))
+    }
+
+    /// The [`CheckpointFrames`] of `checkpoint`, from the stored frames, or
+    /// from the private execution while it is not materialized here; and the
+    /// frames whose requests could not be read, if any.
+    fn checkpoint_frames(
+        &self,
+        checkpoint: &Checkpoint,
+        executed: u64,
+        private: Option<&CheckpointExecutor>,
+    ) -> Result<(CheckpointFrames, Option<UnreadBodies>)> {
+        let known = *self
+            .checkpoint_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = known.filter(|known| known.digest == checkpoint.digest) {
+            return Ok((known, None));
+        }
+        let stored = self
+            .clock
+            .get_shard_clock_frame_header(&self.session.filter, checkpoint.frame)
+            .and_then(|header| {
+                let digest = quil_crypto::poseidon::hash_bytes_to_32(&header.output)?;
+                if digest != checkpoint.digest {
+                    return Err(unavailable("another frame is held at its number"));
+                }
+                Ok(header)
+            });
+        let (anchor, bodies) = match (stored, private) {
+            (Ok(header), _) => (header.global_frame_number, Vec::new()),
+            (Err(_), Some(execute)) => {
+                let parent = execute(checkpoint)?;
+                let bodies = parent.chain_bodies.iter().map(|(_, _, bytes)| {
+                    crate::cw_app_seams::decode_app_frame(bytes)
+                        .ok_or_else(|| unavailable("a frame below the checkpoint does not decode"))
+                });
+                let header = parent.frame.header.as_ref();
+                (
+                    header.map_or(0, |header| header.global_frame_number),
+                    bodies.collect::<Result<Vec<_>>>()?,
+                )
+            }
+            (Err(error), None) => return Err(error),
+        };
+        let has_requests = |number: u64| -> Result<bool> {
+            let body = bodies.iter().find(|frame| {
+                frame
+                    .header
+                    .as_ref()
+                    .is_some_and(|header| header.frame_number == number)
+            });
+            match body {
+                Some(frame) => Ok(!frame.requests.is_empty()),
+                None => Ok(!self
+                    .clock
+                    .get_shard_clock_frame(&self.session.filter, number, false)?
+                    .requests
+                    .is_empty()),
+            }
+        };
+        // Not kept past an unreadable frame, so it is read again.
+        let (mut requested, mut unread) = (0, None::<UnreadBodies>);
+        for number in (executed + 1..=checkpoint.frame).rev() {
+            match has_requests(number) {
+                Ok(true) => {
+                    requested = number;
+                    break;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    unread
+                        .get_or_insert(UnreadBodies {
+                            highest: number,
+                            count: 0,
+                            error,
+                        })
+                        .count += 1;
+                }
+            }
+        }
+        let frames = CheckpointFrames {
+            digest: checkpoint.digest,
+            anchor,
+            requested,
+        };
+        if unread.is_none() {
+            *self
+                .checkpoint_frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(frames);
+        }
+        Ok((frames, unread))
     }
 
     /// The authorized checkpoint at the local materialized tip; when
@@ -651,6 +849,75 @@ impl ParentSource {
             closing_request: request.filter(|_| drained),
         })
     }
+}
+
+/// One line for a split or merge seal repeated at once because what it leaves
+/// behind could not be read.
+fn report_unread_checkpoint(session: &Session, checkpoint: u64, error: &QuilError) {
+    const REASON: &str = "repeated seal's checkpoint unread";
+    let Some(occurrences) = crate::bounded_warn::due(REASON, &session.filter, &[]) else {
+        return;
+    };
+    tracing::warn!(
+        filter = %hex::encode(&session.filter),
+        generation = session.generation,
+        checkpoint_frame = checkpoint,
+        %error,
+        occurrences,
+        scope = "this node",
+        action = "if it repeats, check this node's shard and GLOBAL stores and its disk",
+        "cannot read whether a repeated seal leaves this shard's last frames with requests \
+         behind: it does not wait, and archives may lack those frames"
+    );
+}
+
+/// One line for a split or merge seal repeated at once although the requests
+/// of some frames above GLOBAL's executed tip could not be read.
+fn report_unread_body(session: &Session, checkpoint: u64, executed: u64, unread: &UnreadBodies) {
+    const REASON: &str = "repeated seal's frame body unread";
+    let Some(occurrences) = crate::bounded_warn::due(REASON, &session.filter, &[]) else {
+        return;
+    };
+    tracing::warn!(
+        filter = %hex::encode(&session.filter),
+        generation = session.generation,
+        frame = unread.highest,
+        unread_frames = unread.count,
+        checkpoint_frame = checkpoint,
+        executed_frame = executed,
+        error = %unread.error,
+        occurrences,
+        scope = "this node",
+        action = "if it repeats, check that this node's shard store holds the frame's body",
+        "cannot read whether a frame GLOBAL has not executed has requests, and found none in the \
+         others: a repeated seal does not wait for it, and archives may lack it"
+    );
+}
+
+/// One line for a repeated seal that no longer waits although GLOBAL, as this
+/// node sees it, has not executed the shard's last frames with requests.
+fn report_ended_wait(session: &Session, ended: &EndedWait) {
+    const REASON: &str = "repeated seal no longer waits";
+    let Some(occurrences) = crate::bounded_warn::due(REASON, &session.filter, &[]) else {
+        return;
+    };
+    tracing::warn!(
+        filter = %hex::encode(&session.filter),
+        generation = session.generation,
+        checkpoint_frame = ended.checkpoint,
+        requested_frame = ended.uncarried.requested,
+        executed_frame = ended.uncarried.executed,
+        global_frame = ended.uncarried.global,
+        waited_s = ended.waited.as_secs(),
+        ended_by = match ended.end {
+            WaitEnd::Expired => "GLOBAL passed the last frame the checkpoint's header could ride",
+            WaitEnd::Capped => "the longest wait passed; this node's GLOBAL view may lag",
+        },
+        occurrences,
+        scope = "this shard",
+        "a split or merge seal is repeated before this node saw GLOBAL execute the shard's last \
+         frames with requests; archives may lack those frames"
+    );
 }
 
 /// Canonical `CommitteeHandoff` request for a finalized seal, ready for the
@@ -3919,6 +4186,10 @@ pub fn rebase_for_reanchor(
     clear_dropped_lineage(clock, filter)?;
     Ok(Rebased { from, to: top })
 }
+
+#[cfg(test)]
+#[path = "app_handoff_reseal_wait_tests.rs"]
+mod reseal_wait_tests;
 
 #[cfg(test)]
 pub(crate) mod successor_tests {

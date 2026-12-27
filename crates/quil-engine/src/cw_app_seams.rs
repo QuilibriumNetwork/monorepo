@@ -32,6 +32,7 @@ use quil_cw_consensus::handoff::automaton::{
     execution_wait, HandoffProposer, ParentReader, PARENT_EXECUTING, PARENT_NOT_HELD,
     PARENT_NOT_USABLE,
 };
+use quil_cw_consensus::handoff::reseal_wait::{ResealWait, ResealWaits};
 use quil_cw_consensus::handoff::{Seal, Session};
 
 use quil_consensus::leader_provider::LeaderProvider;
@@ -120,6 +121,9 @@ pub struct SessionHost {
     /// Says why this member is behind for longer than a leader's parent
     /// waits (`HandoffProposer::with_behind_probe`).
     pub behind: Option<quil_cw_consensus::handoff::automaton::BehindProbe>,
+    /// Keeps a repeated split or merge seal back until GLOBAL executed the
+    /// shard's last frames with requests (`HandoffProposer::with_reseal_wait`).
+    pub reseal_wait: Option<ResealWait>,
 }
 
 /// Build the full `AppShardFrame` from a produced consensus state + the leader's
@@ -2526,6 +2530,8 @@ pub struct AppSeamFinalizer {
     committee: Option<(u64, usize)>,
     /// Pending finalizations seen without a body, counted once each.
     missing_bodies: Mutex<HashSet<Digest>>,
+    /// The session, and the waits its notarized seals start.
+    reseal_waits: Option<([u8; 32], Arc<ResealWaits>)>,
 }
 
 impl AppSeamFinalizer {
@@ -2556,7 +2562,15 @@ impl AppSeamFinalizer {
             delivery: Default::default(),
             committee: None,
             missing_bodies: Default::default(),
+            reseal_waits: None,
         }
+    }
+
+    /// Start the wait of a repeated seal in `waits` when a seal of `session`
+    /// is notarized ([`ResealWaits::seal_notarized`]).
+    pub(crate) fn with_reseal_waits(mut self, session: [u8; 32], waits: Arc<ResealWaits>) -> Self {
+        self.reseal_waits = Some((session, waits));
+        self
     }
 
     /// Count body delivery into `delivery`, naming leaders of the host's
@@ -3254,8 +3268,11 @@ impl AppSeamFinalizer {
 }
 
 impl FrameFinalizer for AppSeamFinalizer {
-    fn on_notarized(&self, _view: u64, _digest: Digest, bytes: Option<Vec<u8>>) {
+    fn on_notarized(&self, _view: u64, digest: Digest, bytes: Option<Vec<u8>>) {
         let Some(bytes) = bytes else { return };
+        if let Some((session, waits)) = self.reseal_waits.as_ref() {
+            waits.seal_notarized(*session, &digest, &bytes);
+        }
         let Some(frame) = decode_app_frame(&bytes) else {
             return;
         };
@@ -3661,6 +3678,9 @@ pub fn activate_app_consensus_cw(
     );
     if let Some(host) = session.as_ref() {
         finalizer = finalizer.with_sealed_sink(host.on_sealed.clone());
+        if let Some(wait) = host.reseal_wait.as_ref() {
+            finalizer = finalizer.with_reseal_waits(host.session.id()?, wait.waits.clone());
+        }
         if let Some(directory) = storage_directory.as_ref() {
             finalizer = finalizer.with_closing_certificate(Arc::new(
                 crate::closing_certificate::ClosingCertificate::new(
@@ -3817,6 +3837,7 @@ pub fn activate_app_consensus_cw(
                 .with_checkpoint_votes(host.checkpoint_votes)
                 .with_closing_probe(host.closing_probe)
                 .with_behind_probe(host.behind)
+                .with_reseal_wait(host.reseal_wait)
                 .with_liveness(Some(host.liveness)),
                 bodies: sealed_bodies.clone(),
             }),
