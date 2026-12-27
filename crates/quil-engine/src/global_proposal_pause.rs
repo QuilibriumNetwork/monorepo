@@ -20,7 +20,7 @@ const FIRST_PAUSE: Duration = Duration::from_secs(60);
 /// The pause after two or more lost views of this node's own.
 const LAST_PAUSE: Duration = Duration::from_secs(240);
 
-/// Operations remembered; the oldest leaves first.
+/// Operations remembered; see [`State::make_room`] for which leaves first.
 const MAX_PAUSED: usize = 64;
 
 /// Proposals of one operation remembered, to tell whether it finalized.
@@ -44,6 +44,8 @@ struct Paused {
     tries: u32,
     /// Views this node lost with it.
     lost: u32,
+    /// Whether a proposal of this node's carried it.
+    own: bool,
     until: Instant,
     /// The latest proposals that carried it.
     carriers: VecDeque<Proposal>,
@@ -58,6 +60,39 @@ struct State {
     own: Option<(Proposal, Vec<[u8; 32]>)>,
     /// The last view whose proposal was noted.
     view: Option<u64>,
+}
+
+impl State {
+    /// The entries of others that `proposal` was the latest to carry.
+    fn share(&self, proposal: &Proposal) -> usize {
+        let theirs = self.paused.iter().filter(|paused| !paused.own);
+        theirs
+            .filter(|paused| paused.carriers.back() == Some(proposal))
+            .count()
+    }
+
+    /// Room for one more operation of `proposal`, or `false`. An operation
+    /// this node proposed never leaves for it: its pause and what doubles it
+    /// would start over. Else the oldest entry of the proposal with the most
+    /// leaves, unless this one, another leader's, has as many: one frame
+    /// cannot fill the table at the others' cost.
+    fn make_room(&mut self, proposal: &Proposal, own: bool) -> bool {
+        if self.paused.len() < MAX_PAUSED {
+            return true;
+        }
+        let mut most = if own { 0 } else { self.share(proposal) };
+        let mut leaves = None;
+        for (index, paused) in self.paused.iter().enumerate() {
+            let share = match paused.carriers.back() {
+                Some(carrier) if !paused.own => self.share(carrier),
+                _ => 0,
+            };
+            if share > most {
+                (most, leaves) = (share, Some(index));
+            }
+        }
+        leaves.is_some_and(|index| self.paused.remove(index).is_some())
+    }
 }
 
 /// An operation that left this node's pool unfinalized after lost views.
@@ -125,19 +160,21 @@ impl ProposalPauses {
                 .paused
                 .iter()
                 .position(|paused| paused.carried.operation == carried.operation);
-            let index = known.unwrap_or_else(|| {
-                if state.paused.len() == MAX_PAUSED {
-                    state.paused.pop_front();
+            let index = match known {
+                Some(index) => index,
+                None if state.make_room(&proposal, own) => {
+                    state.paused.push_back(Paused {
+                        carried: *carried,
+                        tries: 0,
+                        lost: 0,
+                        own,
+                        until: now,
+                        carriers: VecDeque::new(),
+                    });
+                    state.paused.len() - 1
                 }
-                state.paused.push_back(Paused {
-                    carried: *carried,
-                    tries: 0,
-                    lost: 0,
-                    until: now,
-                    carriers: VecDeque::new(),
-                });
-                state.paused.len() - 1
-            });
+                None => continue,
+            };
             let paused = &mut state.paused[index];
             let pause = if own {
                 (FIRST_PAUSE * (1u32 << paused.lost.min(2))).min(LAST_PAUSE)
@@ -146,6 +183,7 @@ impl ProposalPauses {
             };
             paused.carried = *carried;
             paused.tries += 1;
+            paused.own |= own;
             paused.until = paused.until.max(now + pause);
             if paused.carriers.len() == MAX_CARRIERS {
                 paused.carriers.pop_front();

@@ -319,6 +319,31 @@ impl ExecutionEngineManager {
         }
     }
 
+    /// Whether this state refuses a confidential operation of `bundles`,
+    /// executed by `frame`, whatever its verdict: a verdict judges the proof
+    /// alone, and execution skips what state refuses. What an earlier
+    /// operation of `frame` would lift is refused too. `false` without a
+    /// proof worker.
+    pub fn state_refuses(&self, frame: ExecutingFrame, bundles: &[(Vec<u8>, Vec<u8>)]) -> bool {
+        #[cfg(feature = "native-proof")]
+        {
+            let Some((policy, _)) = self.token_verifier() else {
+                return false;
+            };
+            self.token_operations(bundles, |address| address.len() >= 32)
+                .iter()
+                .any(|(address, bytes, tp)| {
+                    self.select_engine(address).is_err()
+                        || self.proof_refused(&policy.network, address, bytes, *tp, frame)
+                })
+        }
+        #[cfg(not(feature = "native-proof"))]
+        {
+            let _ = (frame, bundles);
+            false
+        }
+    }
+
     /// Record the uncached proofs of `bundles`, which `frame` executes on
     /// this state next, when this thread records its misses.
     #[cfg(feature = "native-proof")]
