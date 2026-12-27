@@ -491,3 +491,85 @@ async fn a_shard_clock_write_that_keeps_failing_is_one_line() {
     let warned = logs.lines_with("WARN");
     assert_eq!(warned.len(), 1, "UNBOUNDED-WARN clock write: {warned:?}");
 }
+
+/// An engine that cannot read its stored head at startup is no empty shard:
+/// it clears nothing, starts no consensus from the genesis, and takes the
+/// head up, with the relays it certifies, at the first start that reads it.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_engine_that_cannot_read_its_stored_head_waits_for_it() {
+    const HEAD: u64 = 5;
+    let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+    let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+    let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+    clock
+        .store_shard_clock_frame_for_serving(
+            &[],
+            &quil_types::proto::global::AppShardFrame {
+                header: Some(quil_types::proto::global::FrameHeader {
+                    address: filter.clone(),
+                    frame_number: HEAD,
+                    output: vec![5; 32],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    db.set(
+        &quil_store::encoding::consensus_materialized_cursor_key(&filter),
+        &HEAD.to_be_bytes(),
+    )
+    .unwrap();
+    let liveness = quil_store::encoding::consensus_liveness_key(&filter);
+    db.set(&liveness, b"kept").unwrap();
+    let unreadable = quil_store::testing::UnreadableValue::new(
+        &db.inner(),
+        &quil_store::encoding::clock_shard_latest_index(&filter),
+    );
+
+    let (mut engine, handle) = shard_engine_with(&db, clock.clone(), None);
+    engine.kv_db = Some(db.clone());
+    engine.storage_epoch_check_inline = true;
+    handle.set_cw_transport_ready();
+    assert!(engine.stored_head().is_err(), "HEAD-UNREAD-IS-NONE");
+    let attempts = Attempts::default();
+    let factory = {
+        let attempts = attempts.clone();
+        move || -> Box<dyn quil_types::crypto::Signer> {
+            attempts.lock().unwrap().push(tokio::time::Instant::now());
+            let private = [7; 57];
+            let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+            Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap())
+        }
+    };
+    let adopted = || {
+        clock
+            .get_shard_frame_fee_total(&filter, HEAD - 1)
+            .unwrap()
+            .is_some()
+    };
+    let check = async {
+        let within = 2 * START_WAIT_RETRY;
+        attempt(&attempts, 2, within)
+            .await
+            .expect("a refused start is retried");
+        assert!(
+            db.get(&liveness).unwrap().is_some(),
+            "CLEARED-UNREAD: the shard's records were cleared as an empty one's"
+        );
+        assert!(!adopted(), "premise: the head was not read");
+        unreadable.repair();
+        let made = attempts.lock().unwrap().len();
+        attempt(&attempts, made + 2, within)
+            .await
+            .expect("a start after the read passes");
+        assert!(
+            adopted(),
+            "HEAD-NOT-TAKEN-UP: the start that read the head left its relays"
+        );
+    };
+    tokio::select! {
+        () = engine.run(Arc::new(factory)) => panic!("the engine stopped"),
+        () = check => {}
+    }
+}

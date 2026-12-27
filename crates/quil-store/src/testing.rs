@@ -39,6 +39,67 @@ pub(crate) fn injected_range_read() -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// A key of a store whose every read by key fails, as a disk that answers
+/// with an I/O error, until [`Self::repair`]. The key need not be stored;
+/// other keys read as before.
+#[cfg(any(test, feature = "test-utils"))]
+pub struct UnreadableValue(quil_forest::CoordinatedDb);
+
+#[cfg(any(test, feature = "test-utils"))]
+impl UnreadableValue {
+    pub fn new(db: &quil_forest::CoordinatedDb, key: &[u8]) -> Self {
+        db.fail_reads_of(Some(key));
+        let error = db.get(key).expect_err("the value cannot be read");
+        assert!(!db.read_damage(error.as_ref()), "{error}");
+        Self(db.clone())
+    }
+
+    /// The value reads again.
+    pub fn repair(self) {
+        self.0.fail_reads_of(None);
+    }
+}
+
+/// Damage the block that holds `key`'s value on disk: every later read of it
+/// fails its checksum, and no retry gets past it. Other keys, and a value
+/// written over it, read as before. `key` must sort before or after every
+/// other key stored so far.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn damage_value(db: &quil_forest::CoordinatedDb, key: &[u8]) {
+    use std::os::unix::fs::FileExt as _;
+    let value = db.get(key).unwrap().expect("a stored value");
+    db.delete(key).unwrap();
+    db.flush().unwrap();
+    // Rewrite the tables: moved as they are, one may still span the key, and
+    // the key's own is answered from the block cache.
+    let mut rewrite = rocksdb::CompactOptions::default();
+    rewrite.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+    db.compact_range_opt(None::<&[u8]>, None::<&[u8]>, &rewrite)
+        .unwrap();
+    db.put(key, &value).unwrap();
+    db.flush().unwrap();
+    // Out of level 0, whose every table a scan opens, whatever it looks for.
+    db.compact_range_opt(Some(key), Some(key), &rewrite)
+        .unwrap();
+    let files = db.live_files().unwrap();
+    let own = files
+        .iter()
+        .find(|file| file.start_key.as_deref() == Some(key) && file.end_key.as_deref() == Some(key))
+        .expect("the value's own table file");
+    assert!(own.level > 0, "the value left level 0");
+    // In place: the store holds the file open.
+    let table = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(db.path().join(own.name.trim_start_matches('/')))
+        .unwrap();
+    let mut byte = [0];
+    table.read_exact_at(&mut byte, 4).unwrap();
+    table.write_all_at(&[byte[0] ^ 0xff], 4).unwrap();
+    let error = db.get(key).expect_err("the value cannot be read");
+    assert!(db.read_damage(error.as_ref()), "{error}");
+}
+
 /// Trivial in-memory `Transaction`. Mutations apply directly to the
 /// store (no actual two-phase commit) since tests don't need atomicity
 /// across multi-statement writes.
@@ -604,6 +665,20 @@ impl ClockStore for InMemoryClockStore {
             .unwrap()
             .retain(|(f, n), _| f != filter || *n < min_frame || *n > max_frame);
         Ok(())
+    }
+
+    fn move_shard_clock_head_back(
+        &self,
+        filter: &[u8],
+        head: u64,
+        from_frame: u64,
+        to_frame: u64,
+    ) -> Result<()> {
+        self.shard_frames
+            .lock()
+            .unwrap()
+            .retain(|(f, n), _| f != filter || !(from_frame..to_frame).contains(n));
+        self.set_latest_shard_clock_frame_number(filter, head)
     }
 
     fn discard_app_frame_history(&self, global_frame: u64) -> Result<()> {

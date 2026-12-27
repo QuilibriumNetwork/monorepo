@@ -424,6 +424,10 @@ pub(crate) struct StoreState {
     /// Where the next execution commit waits, for tests of what reads on.
     #[cfg(any(test, feature = "test-utils"))]
     gate: Mutex<Option<crate::commit_gate::GatedCommit>>,
+    /// The key whose reads fail and their error, for tests of what a failed
+    /// read refuses.
+    #[cfg(any(test, feature = "test-utils"))]
+    read_fault: Mutex<Option<(Vec<u8>, rocksdb::Error)>>,
 }
 
 #[cfg(test)]
@@ -442,7 +446,34 @@ impl StoreState {
             on_flag: Mutex::new(None),
             #[cfg(any(test, feature = "test-utils"))]
             gate: Mutex::new(None),
+            #[cfg(any(test, feature = "test-utils"))]
+            read_fault: Mutex::new(None),
         }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn fail_reads_of(&self, key: Option<&[u8]>) {
+        // RocksDB's own error: its binding makes none from a text.
+        let error = || {
+            let missing = self.path.join("unreadable");
+            rocksdb::DB::open_for_read_only(&rocksdb::Options::default(), missing, false)
+                .expect_err("no database there")
+        };
+        *self
+            .read_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = key.map(|key| (key.to_vec(), error()));
+    }
+
+    /// The error a read of `key` fails with, if a test made it fail.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn read_fault(&self, key: &[u8]) -> Option<rocksdb::Error> {
+        self.read_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|(failing, _)| failing == key)
+            .map(|(_, error)| error.clone())
     }
 
     #[cfg(any(test, feature = "test-utils"))]

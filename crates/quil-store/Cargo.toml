@@ -10,7 +10,7 @@ archive-reclaim = ["dep:librocksdb-sys"]
 # Exposes non-transactional store helpers (e.g. the direct
 # `save_vertex_underlying`) for use as test fixtures. Off in production
 # builds; enable from a consuming crate's `[dev-dependencies]`.
-test-utils = []
+test-utils = ["quil-forest/test-utils"]
 
 [dependencies]
 librocksdb-sys = { version = "=0.16.0", default-features = false, optional = true }
@@ -38,7 +38,7 @@ tokio = { version = "1", features = ["sync", "time", "rt"] }
 tokio-util = "0.7"
 
 [dev-dependencies]
-quil-forest = { path = "../quil-forest" }
+quil-forest = { path = "../quil-forest", features = ["test-utils"] }
 quil-hypergraph = { path = "../quil-hypergraph", features = ["test-utils"] }
 quil-execution = { path = "../quil-execution" }
 sha3 = "0.10"

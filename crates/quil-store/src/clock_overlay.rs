@@ -70,6 +70,26 @@ impl Read {
         }
         Ok(())
     }
+    fn delete_shard_frames(&self, t: &OverlayTxn, filter: &[u8], min: u64, max: u64) -> Result<()> {
+        for n in min..max {
+            // Staging is entry/byte bounded, including empty frame ranges.
+            let parent = e::clock_shard_parent_index_key(filter, n, &[]);
+            let prefix = &parent[..parent.len() - 32];
+            self.delete_exact(t, prefix, parent.len())?;
+            t.delete(&e::clock_shard_frame_key(filter, n))?;
+            for ring in 0..=u16::MAX {
+                let key = e::clock_prover_trie_key(filter, ring, n);
+                if t.get_staged(&key)?.is_none() {
+                    break;
+                }
+                t.delete(&key)?;
+            }
+            let distance = e::clock_data_total_distance_key(filter, n, &[]);
+            let prefix = &distance[..distance.len() - 32];
+            self.delete_exact(t, prefix, distance.len())?;
+        }
+        Ok(())
+    }
     fn shard(&self, filter: &[u8], number: u64) -> Result<g::AppShardFrame> {
         let frame: g::AppShardFrame = self.message(&e::clock_shard_frame_key(filter, number))?;
         if !frame
@@ -205,6 +225,14 @@ impl OverlayClockStore {
         let snapshot = self.db.snapshot();
         snapshot.check().map_err(unavailable)?;
         Ok(Read { snapshot })
+    }
+    /// The store read for a delete of `filter`'s frames `min..max`.
+    fn shard_range_read(&self, filter: &[u8], min: u64, max: u64) -> Result<Read> {
+        self.check_size(filter.len(), 42)?;
+        if min > max {
+            return Err(malformed("reversed shard frame range"));
+        }
+        self.read()
     }
     fn check_size(&self, key: usize, value: usize) -> Result<()> {
         let limits = self.db.0.limits();
@@ -645,30 +673,21 @@ impl ClockStore for OverlayClockStore {
             .map_err(unavailable)
     }
     fn delete_shard_clock_frame_range(&self, filter: &[u8], min: u64, max: u64) -> Result<()> {
-        self.check_size(filter.len(), 42)?;
-        if min > max {
-            return Err(malformed("reversed shard frame range"));
-        }
-        let r = self.read()?;
+        let r = self.shard_range_read(filter, min, max)?;
+        self.atomic(|t| r.delete_shard_frames(t, filter, min, max))
+            .map_err(unavailable)
+    }
+    fn move_shard_clock_head_back(
+        &self,
+        filter: &[u8],
+        head: u64,
+        min: u64,
+        max: u64,
+    ) -> Result<()> {
+        let r = self.shard_range_read(filter, min, max)?;
         self.atomic(|t| {
-            for n in min..max {
-                // Staging is entry/byte bounded, including empty frame ranges.
-                let parent = e::clock_shard_parent_index_key(filter, n, &[]);
-                let prefix = &parent[..parent.len() - 32];
-                r.delete_exact(t, prefix, parent.len())?;
-                t.delete(&e::clock_shard_frame_key(filter, n))?;
-                for ring in 0..=u16::MAX {
-                    let key = e::clock_prover_trie_key(filter, ring, n);
-                    if t.get_staged(&key)?.is_none() {
-                        break;
-                    }
-                    t.delete(&key)?;
-                }
-                let distance = e::clock_data_total_distance_key(filter, n, &[]);
-                let prefix = &distance[..distance.len() - 32];
-                r.delete_exact(t, prefix, distance.len())?;
-            }
-            Ok(())
+            t.set(&e::clock_shard_latest_index(filter), &head.to_be_bytes())?;
+            r.delete_shard_frames(t, filter, min, max)
         })
         .map_err(unavailable)
     }

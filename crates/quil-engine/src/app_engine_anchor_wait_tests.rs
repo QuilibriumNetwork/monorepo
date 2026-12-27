@@ -530,6 +530,35 @@ async fn a_frame_held_before_a_fence_rewind_is_dropped_with_the_chain_past_it() 
     );
 }
 
+/// A rewind to a fence that stopped once the cursor moved is finished by the
+/// next attempt of the same engine, whose own cursor goes back with it: it
+/// stayed past the fence, so the engine refused the session's next frames.
+#[tokio::test]
+async fn an_engine_finishes_a_fence_rewind_that_stopped_after_its_cursor_moved() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = crate::app_handoff::successor_tests::past_fence();
+    past.execute_successor(0x55);
+    let (mut engine, _base) = fence_engine(&past, past.shard.clone(), 5);
+    engine.last_materialized_frame = 4;
+    engine.shard_frame_number = 4;
+    let fault = quil_store::testing::UnreadableValue::new(
+        &past._clock_db.inner(),
+        &quil_store::encoding::clock_prover_trie_key(&past.filter, 0, 4),
+    );
+    assert!(engine.rewind_past_fence().is_err(), "premise: it stopped");
+    fault.repair();
+    engine.rewind_past_fence().unwrap();
+    assert_eq!(
+        (engine.last_materialized_frame, engine.shard_frame_number),
+        (3, 3),
+        "REWIND-CURSOR-KEPT"
+    );
+    assert!(past
+        .clock
+        .get_shard_clock_frame(&past.filter, 4, false)
+        .is_err());
+}
+
 /// A seated member whose head is a frame of a session GLOBAL ended at its
 /// base, the frame after the checkpoint no longer held: its consensus start
 /// records a re-anchor and waits for it.

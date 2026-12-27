@@ -1579,6 +1579,146 @@ impl RocksClockStore {
         Some(u64::from_be_bytes(value?.as_slice().try_into().ok()?))
     }
 
+    /// The number of `filter`'s latest shard frame, `None` where none is
+    /// stored ([`Self::read_latest_shard_frame_number`]).
+    fn latest_shard_frame_number(&self, filter: &[u8]) -> Result<Option<u64>> {
+        self.read_latest_shard_frame_number(filter)
+            .map(|(latest, _)| latest)
+    }
+
+    /// The number of `filter`'s latest shard frame, `None` where none is
+    /// stored, and whether its index gave it. A failed read is an error,
+    /// which the next attempt may not meet. An index in a damaged block, or
+    /// one that is no number, would refuse every start of the shard's worker
+    /// for good, as only a running one writes it: the highest stored frame
+    /// answers instead, until the next commit rewrites the index
+    /// ([`Self::latest_index_after`]).
+    fn read_latest_shard_frame_number(&self, filter: &[u8]) -> Result<(Option<u64>, bool)> {
+        let damage = match self.db.get(encoding::clock_shard_latest_index(filter)) {
+            Ok(None) => return Ok((None, true)),
+            Ok(Some(value)) => {
+                let bytes = value.len();
+                if let Some(number) = Self::decode_u64_index(Some(value)) {
+                    return Ok((Some(number), true));
+                }
+                format!("its value has {bytes} bytes, not 8")
+            }
+            Err(error) => {
+                let error = error.to_string();
+                if !self.db.read_damage(&error) {
+                    return Err(QuilError::Store(error));
+                }
+                error
+            }
+        };
+        let highest = self.highest_shard_frame_number(filter)?;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                filter = hex::encode(filter),
+                ?highest,
+                damage,
+                scope = "this node",
+                action = "none: the shard's next frame rewrites it; if it repeats after a restart, check this \
+                          node's disk",
+                "a shard's latest-frame index is damaged; its highest stored frame is used (said once)"
+            );
+        });
+        Ok((highest, false))
+    }
+
+    /// The number `filter`'s latest-frame index takes once frame `number` is
+    /// stored, `None` where it stays. It only advances; a damaged one is
+    /// rewritten by whichever frame comes next, a lower one included.
+    fn latest_index_after(&self, filter: &[u8], number: u64) -> Result<Option<u64>> {
+        let (latest, sound) = self.read_latest_shard_frame_number(filter)?;
+        let next = latest.map_or(number, |latest| latest.max(number));
+        Ok((!sound || latest != Some(next)).then_some(next))
+    }
+
+    /// The highest frame number stored for `filter`, read from the frames.
+    fn highest_shard_frame_number(&self, filter: &[u8]) -> Result<Option<u64>> {
+        let first = encoding::clock_shard_frame_key(filter, 0);
+        let last = encoding::clock_shard_frame_key(filter, u64::MAX);
+        let mut options = rocksdb::ReadOptions::default();
+        options.set_iterate_lower_bound(first.clone());
+        // The upper bound is exclusive.
+        options.set_iterate_upper_bound([last.as_slice(), &[0]].concat());
+        let mut frames = self.db.raw_iterator_opt(options);
+        frames.seek_for_prev(&last);
+        loop {
+            let Some(key) = frames.key() else {
+                return frames
+                    .status()
+                    .map(|()| None)
+                    .map_err(|e| QuilError::Store(e.to_string()));
+            };
+            match key.len().cmp(&first.len()) {
+                std::cmp::Ordering::Equal => {
+                    let number = key[key.len() - 8..].try_into().expect("8 bytes");
+                    return Ok(Some(u64::from_be_bytes(number)));
+                }
+                // A frame of a shorter filter that this one starts with.
+                std::cmp::Ordering::Less => frames.prev(),
+                // A frame of a longer filter that starts with this one: go on
+                // from the highest key of this filter that sorts below it.
+                std::cmp::Ordering::Greater => {
+                    let below = key[..first.len()].to_vec();
+                    frames.seek_for_prev(below);
+                }
+            }
+        }
+    }
+
+    /// The deletes of `filter`'s frames `from..to` and what is kept by frame
+    /// with them, for the caller to write.
+    fn shard_frame_range_deletes(
+        &self,
+        filter: &[u8],
+        from: u64,
+        to: u64,
+    ) -> Result<rocksdb::WriteBatch> {
+        let zeros = [0u8; 32];
+        let ones = [0xffu8; 32];
+        let mut batch = rocksdb::WriteBatch::default();
+        for i in from..to {
+            // Shard parent index entries — delete the entire selector
+            // range for this frame.
+            let parent_lo = encoding::clock_shard_parent_index_key(filter, i, &zeros);
+            let parent_hi = encoding::clock_shard_parent_index_key(filter, i, &ones);
+            batch.delete_range(&parent_lo, &parent_hi);
+
+            // The shard frame itself.
+            batch.delete(encoding::clock_shard_frame_key(filter, i));
+
+            // Prover-trie keys are not contiguous in `frame_number`
+            // order — scan the per-ring entries and delete each.
+            for ring in 0..=u16::MAX {
+                let trie_key = encoding::clock_prover_trie_key(filter, ring, i);
+                match self.db.get(&trie_key) {
+                    Ok(Some(_)) => batch.delete(&trie_key),
+                    Ok(None) => break,
+                    Err(e) => {
+                        let error = e.to_string();
+                        if !self.db.read_damage(&error) {
+                            return Err(QuilError::Store(error));
+                        }
+                        // No later read would pass: the delete goes on
+                        // without it.
+                        batch.delete(&trie_key);
+                        break;
+                    }
+                }
+            }
+
+            // Total-distance entries — same selector-range form.
+            let td_lo = encoding::clock_data_total_distance_key(filter, i, &zeros);
+            let td_hi = encoding::clock_data_total_distance_key(filter, i, &ones);
+            batch.delete_range(&td_lo, &td_hi);
+        }
+        Ok(batch)
+    }
+
     fn request_read_options(height: u64) -> rocksdb::ReadOptions {
         let mut options = rocksdb::ReadOptions::default();
         options.set_iterate_lower_bound(encoding::clock_global_frame_request_key(height, 0));
@@ -1848,6 +1988,229 @@ mod tests {
         // Leak to keep temp dir alive
         std::mem::forget(tmp);
         RocksClockStore::new(quil_forest::CoordinatedDb::new(db))
+    }
+
+    /// Serve frame `number` of `filter`.
+    fn serve_shard_frame(s: &RocksClockStore, filter: &[u8], number: u64) {
+        use store::ClockStore;
+        let frame = global::AppShardFrame {
+            header: Some(global::FrameHeader {
+                address: filter.to_vec(),
+                frame_number: number,
+                output: vec![number as u8; 516],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        s.store_shard_clock_frame_for_serving(&[], &frame).unwrap();
+    }
+
+    fn latest_shard_frame(s: &RocksClockStore, filter: &[u8]) -> Result<u64> {
+        use store::ClockStore;
+        let frame = s.get_latest_shard_clock_frame(filter)?;
+        Ok(frame.header.unwrap().frame_number)
+    }
+
+    /// A failed read of the latest-frame index is no shard without frames:
+    /// taken for one, its worker started over from the genesis, or put an
+    /// archive's checkpoint in place of its own frames.
+    #[test]
+    fn a_failed_read_of_a_shards_latest_frame_is_not_an_empty_shard() {
+        let s = test_db();
+        let filter = [3; 32];
+        serve_shard_frame(&s, &filter, 9);
+        let index = encoding::clock_shard_latest_index(&filter);
+        let unreadable = crate::testing::UnreadableValue::new(&s.db, &index);
+        let read = latest_shard_frame(&s, &filter);
+        assert!(
+            matches!(read, Err(QuilError::Store(_))),
+            "FAILED-READ-AS-EMPTY: {read:?}"
+        );
+        unreadable.repair();
+        assert_eq!(latest_shard_frame(&s, &filter).unwrap(), 9);
+    }
+
+    /// A commit that cannot read the latest-frame index leaves it: a frame
+    /// below the head took its place.
+    #[test]
+    fn a_failed_read_of_a_shards_latest_frame_does_not_lower_it() {
+        use store::ClockStore;
+        let s = test_db();
+        let filter = [3; 32];
+        for number in [4, 9] {
+            serve_shard_frame(&s, &filter, number);
+        }
+        let index = encoding::clock_shard_latest_index(&filter);
+        let unreadable = crate::testing::UnreadableValue::new(&s.db, &index);
+        let commit = || {
+            let txn = s.new_transaction(false).unwrap();
+            let committed = s.commit_shard_clock_frame(&filter, 4, &[4; 32], txn.as_ref(), false);
+            txn.commit().unwrap();
+            committed
+        };
+        let committed = commit();
+        unreadable.repair();
+        assert_eq!(
+            latest_shard_frame(&s, &filter).unwrap(),
+            9,
+            "LOWERED-HEAD: a commit of frame 4 returned {committed:?}"
+        );
+        assert!(committed.is_err());
+        commit().expect("the read passes again");
+        assert_eq!(latest_shard_frame(&s, &filter).unwrap(), 9);
+    }
+
+    /// Where the latest-frame index is no number, the highest stored frame
+    /// of exactly that shard is its latest, and its next commit rewrites the
+    /// index: an error would have refused every start of its worker.
+    #[test]
+    fn a_damaged_latest_shard_frame_index_gives_the_highest_stored_frame() {
+        use store::ClockStore;
+        let s = test_db();
+        let filter = [3u8; 32];
+        for number in [4, 9] {
+            serve_shard_frame(&s, &filter, number);
+        }
+        // Longer filters that start with this one sort among its frames.
+        for (tail, number) in [
+            (&[0u8][..], 70),
+            (&[0; 8][..], 71),
+            (&[0, 0, 0, 0, 0, 0, 0, 5, 1][..], 72),
+            (&[0xff][..], 73),
+        ] {
+            serve_shard_frame(&s, &[&filter[..], tail].concat(), number);
+        }
+        let index = encoding::clock_shard_latest_index(&filter);
+        s.db.put(&index, [0; 7]).unwrap();
+        let read = latest_shard_frame(&s, &filter);
+        assert!(matches!(read, Ok(9)), "DAMAGED-INDEX: {read:?}");
+        assert_eq!(
+            s.get_latest_shard_clock_frame_number(&filter).unwrap(),
+            Some(9)
+        );
+        assert!(
+            !s.forget_served_shard_frame(&filter, 9, &[9; 516]).unwrap(),
+            "the latest frame stays"
+        );
+
+        for (number, latest) in [(5, 9u64), (10, 10)] {
+            serve_shard_frame(&s, &filter, number);
+            assert_eq!(
+                s.db.get(&index).unwrap().as_deref(),
+                Some(&latest.to_be_bytes()[..]),
+                "UNHEALED-INDEX: frame {number} rewrites it"
+            );
+        }
+    }
+
+    /// The latest-frame index in a damaged block, which no retry reads, is
+    /// answered as one that is no number: every read gives the highest
+    /// stored frame, and the next commit, of a lower frame here, writes the
+    /// index anew. A refusal ended only with the store.
+    #[test]
+    fn a_damaged_block_of_a_shards_latest_frame_index_is_healed_by_the_next_commit() {
+        use store::ClockStore;
+        let s = test_db();
+        let filter = [3u8; 32];
+        for number in [4, 9] {
+            serve_shard_frame(&s, &filter, number);
+        }
+        // Another shard's, after this one's in their table.
+        let other = encoding::clock_shard_frame_key(&[4; 32], 1);
+        s.db.put(other, b"frame").unwrap();
+        let index = encoding::clock_shard_latest_index(&filter);
+        crate::testing::damage_value(&s.db, &index);
+        for read in [
+            latest_shard_frame(&s, &filter).map(Some),
+            s.get_latest_shard_clock_frame_number(&filter),
+        ] {
+            assert!(matches!(read, Ok(Some(9))), "DAMAGED-BLOCK: {read:?}");
+        }
+        assert!(
+            !s.forget_served_shard_frame(&filter, 9, &[9; 516]).unwrap(),
+            "the latest frame stays"
+        );
+
+        let txn = s.new_transaction(false).unwrap();
+        s.commit_shard_clock_frame(&filter, 4, &[4; 32], txn.as_ref(), false)
+            .unwrap();
+        txn.commit().unwrap();
+        let healed = s.db.get(&index);
+        assert!(
+            matches!(&healed, Ok(Some(value)) if value == &9u64.to_be_bytes()),
+            "UNHEALED-BLOCK: {healed:?}"
+        );
+        assert_eq!(latest_shard_frame(&s, &filter).unwrap(), 9);
+    }
+
+    /// Frames of a filter this one starts with sort among its own: the scan
+    /// for its highest frame steps past their shorter keys.
+    #[test]
+    fn a_shards_highest_stored_frame_is_found_among_a_shorter_filters() {
+        use store::ClockStore;
+        let s = test_db();
+        let shorter = [3u8; 32];
+        let filter = [&shorter[..], &[0]].concat();
+        for number in [4, 9] {
+            serve_shard_frame(&s, &shorter, number);
+        }
+        let index = encoding::clock_shard_latest_index(&filter);
+        s.db.put(&index, [0; 7]).unwrap();
+        let read = s.get_latest_shard_clock_frame_number(&filter);
+        assert!(matches!(read, Ok(None)), "SHORTER-KEY: {read:?}");
+        for number in [5, 7] {
+            serve_shard_frame(&s, &filter, number);
+        }
+        s.db.put(&index, [0; 7]).unwrap();
+        let read = s.get_latest_shard_clock_frame_number(&filter);
+        assert!(matches!(read, Ok(Some(7))), "SHORTER-KEY: {read:?}");
+    }
+
+    /// A delete of a shard's frames goes on over a damaged block of the
+    /// prover-trie keys it looks for: it refused the start that asked for it
+    /// for good.
+    #[test]
+    fn a_damaged_prover_trie_block_does_not_keep_a_shards_frames() {
+        use store::ClockStore;
+        let s = test_db();
+        let filter = [3u8; 32];
+        let trie = encoding::clock_prover_trie_key(&filter, 0, 5);
+        s.db.put(&trie, b"trie").unwrap();
+        crate::testing::damage_value(&s.db, &trie);
+        for number in [4, 5] {
+            serve_shard_frame(&s, &filter, number);
+        }
+        let deleted = s.delete_shard_clock_frame_range(&filter, 5, 6);
+        assert!(deleted.is_ok(), "TRIE-REFUSED: {deleted:?}");
+        assert!(s.get_shard_clock_frame(&filter, 4, false).is_ok());
+        assert!(matches!(
+            s.get_shard_clock_frame(&filter, 5, false),
+            Err(QuilError::NotFound(_))
+        ));
+        assert_eq!(s.db.get(&trie).unwrap(), None);
+    }
+
+    /// A shard with no stored frame is still empty, its index damaged or
+    /// not, whatever a longer filter that starts with it holds.
+    #[test]
+    fn a_shard_without_a_stored_frame_is_empty() {
+        use store::ClockStore;
+        let s = test_db();
+        let filter = [3u8; 32];
+        serve_shard_frame(&s, &[&filter[..], &[0; 8]].concat(), 70);
+        let empty = || {
+            let read = latest_shard_frame(&s, &filter);
+            assert!(
+                matches!(read, Err(QuilError::NotFound(_))),
+                "EMPTY-SHARD: {read:?}"
+            );
+            let number = s.get_latest_shard_clock_frame_number(&filter).unwrap();
+            assert_eq!(number, None);
+        };
+        empty();
+        let index = encoding::clock_shard_latest_index(&filter);
+        s.db.put(&index, [0; 7]).unwrap();
+        empty();
     }
 
     /// A shard frame's header is read without decoding its requests: one
@@ -3975,12 +4338,13 @@ impl store::ClockStore for RocksClockStore {
         // The index only advances to a frame whose body is stored (see
         // `commit_shard_clock_frame`), and retention keeps each shard's latest
         // body, so it names the frame `get_latest_shard_clock_frame` reads.
-        self.read_u64_index_checked(&encoding::clock_shard_latest_index(filter))
+        self.latest_shard_frame_number(filter)
     }
     fn get_latest_shard_clock_frame(&self, filter: &[u8]) -> Result<proto::global::AppShardFrame> {
-        let idx_key = encoding::clock_shard_latest_index(filter);
+        // `NotFound` only where none is stored: read as "no frame", a failed
+        // read restarted the shard from its genesis.
         let fn_ = self
-            .read_u64_index(&idx_key)
+            .latest_shard_frame_number(filter)?
             .ok_or_else(|| QuilError::NotFound("no shard frame".into()))?;
         self.get_shard_clock_frame(filter, fn_, false)
     }
@@ -4095,11 +4459,10 @@ impl store::ClockStore for RocksClockStore {
         // index to a frame_number for which a frame actually exists.
         if !backfill && have_frame {
             let idx_key = encoding::clock_shard_latest_index(filter);
-            let current = self.read_u64_index(&idx_key);
-            if current.is_none() || frame_number > current.unwrap() {
-                if !with_clock_batch(t, |b| b.put(&idx_key, frame_number.to_be_bytes())) {
+            if let Some(latest) = self.latest_index_after(filter, frame_number)? {
+                if !with_clock_batch(t, |b| b.put(&idx_key, latest.to_be_bytes())) {
                     self.db
-                        .put(&idx_key, frame_number.to_be_bytes())
+                        .put(&idx_key, latest.to_be_bytes())
                         .map_err(|e| QuilError::Store(e.to_string()))?;
                 }
             }
@@ -4138,9 +4501,7 @@ impl store::ClockStore for RocksClockStore {
             .ok_or_else(|| QuilError::InvalidArgument("shard frame has no header".into()))?;
         let canonical_key = encoding::clock_shard_frame_key(&header.address, header.frame_number);
         let index_key = encoding::clock_shard_latest_index(&header.address);
-        let advance = self
-            .read_u64_index_checked(&index_key)?
-            .is_none_or(|current| header.frame_number > current);
+        let latest = self.latest_index_after(&header.address, header.frame_number)?;
         // The state `commit_shard_clock_frame` leaves after staging, in one
         // batch confined to the frames and their index: a concurrent atomic
         // GLOBAL execution conflicts at commit only if it touched them. Stored
@@ -4151,10 +4512,8 @@ impl store::ClockStore for RocksClockStore {
         batch
             .put(&canonical_key, frame.encode_to_vec())
             .map_err(store)?;
-        if advance {
-            batch
-                .put(&index_key, header.frame_number.to_be_bytes())
-                .map_err(store)?;
+        if let Some(latest) = latest {
+            batch.put(&index_key, latest.to_be_bytes()).map_err(store)?;
         }
         self.db
             .write_disjoint(batch, &rocksdb::WriteOptions::default())
@@ -4178,8 +4537,7 @@ impl store::ClockStore for RocksClockStore {
         if header.output != output {
             return Ok(false);
         }
-        let latest = self.read_u64_index_checked(&encoding::clock_shard_latest_index(filter))?;
-        if latest == Some(frame_number) {
+        if self.latest_shard_frame_number(filter)? == Some(frame_number) {
             return Ok(false);
         }
         #[cfg(test)]
@@ -4225,41 +4583,22 @@ impl store::ClockStore for RocksClockStore {
         from_frame: u64,
         to_frame: u64,
     ) -> Result<()> {
-        let zeros = [0u8; 32];
-        let ones = [0xffu8; 32];
-        let mut batch = rocksdb::WriteBatch::default();
-        for i in from_frame..to_frame {
-            // Shard parent index entries — delete the entire selector
-            // range for this frame.
-            let parent_lo = encoding::clock_shard_parent_index_key(filter, i, &zeros);
-            let parent_hi = encoding::clock_shard_parent_index_key(filter, i, &ones);
-            batch.delete_range(&parent_lo, &parent_hi);
-
-            // The shard frame itself.
-            let shard_key = encoding::clock_shard_frame_key(filter, i);
-            batch.delete(&shard_key);
-
-            // Prover-trie keys are not contiguous in `frame_number`
-            // order — scan the per-ring entries and delete each.
-            let mut ring: u16 = 0;
-            loop {
-                let trie_key = encoding::clock_prover_trie_key(filter, ring, i);
-                match self.db.get(&trie_key) {
-                    Ok(Some(_)) => batch.delete(&trie_key),
-                    Ok(None) => break,
-                    Err(e) => return Err(QuilError::Store(e.to_string())),
-                }
-                ring = match ring.checked_add(1) {
-                    Some(n) => n,
-                    None => break,
-                };
-            }
-
-            // Total-distance entries — same selector-range form.
-            let td_lo = encoding::clock_data_total_distance_key(filter, i, &zeros);
-            let td_hi = encoding::clock_data_total_distance_key(filter, i, &ones);
-            batch.delete_range(&td_lo, &td_hi);
-        }
+        self.db
+            .write(self.shard_frame_range_deletes(filter, from_frame, to_frame)?)
+            .map_err(|e| QuilError::Store(e.to_string()))
+    }
+    fn move_shard_clock_head_back(
+        &self,
+        filter: &[u8],
+        head: u64,
+        from_frame: u64,
+        to_frame: u64,
+    ) -> Result<()> {
+        let mut batch = self.shard_frame_range_deletes(filter, from_frame, to_frame)?;
+        batch.put(
+            encoding::clock_shard_latest_index(filter),
+            head.to_be_bytes(),
+        );
         self.db
             .write(batch)
             .map_err(|e| QuilError::Store(e.to_string()))
