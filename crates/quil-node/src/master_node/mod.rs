@@ -471,7 +471,16 @@ pub(crate) async fn start(
     // non-archives converge via hypersync of the corrected/seeded tree. See
     // `quil_engine::genesis::restore_global_prover_seniority`.
     if network == 0 && archive_mode {
-        let head = storage.clock_store.get_latest_frame_number().unwrap_or(0);
+        let head = storage
+            .clock_store
+            .latest_frame_number()
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "the latest GLOBAL frame number could not be read: restart the node; if it \
+                     repeats, check its disk: {error}"
+                )
+            })?
+            .unwrap_or(0);
         match quil_engine::genesis::restore_global_prover_seniority(&crdt, head) {
             Ok(n) => {
                 if n > 0 {

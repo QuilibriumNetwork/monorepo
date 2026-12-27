@@ -524,3 +524,38 @@ async fn a_healthy_start_changes_nothing() {
     assert_eq!(state(&engines), before, "sizes, record and roots stay");
     assert_eq!(db.get(SIZE_RECORD).unwrap().unwrap().len(), bytes);
 }
+
+/// A store with GLOBAL frames and no forest keeps its un-migrated state out
+/// of a new, empty forest. One whose latest frame number does not read does
+/// not start: it was taken for a fresh store, which gets that forest.
+#[tokio::test]
+async fn a_failed_read_of_the_latest_frame_does_not_start_a_store_as_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(dir.path());
+    let frame = GlobalFrame {
+        header: Some(GlobalFrameHeader {
+            frame_number: 9,
+            output: vec![7; 516],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    storage.clock_store.put_global_frame(&frame, None).unwrap();
+    let db = storage.db_arc.inner();
+    let index = quil_store::encoding::clock_global_latest_index();
+    db.fail_reads_of(Some(&index));
+    let started = start(&storage).map(|engines| engines.crdt.forest_is_persistent());
+    assert!(started.is_err(), "LEGACY-AS-FRESH: {started:?}");
+
+    db.fail_reads_of(None);
+    let engines = start(&storage).unwrap();
+    assert!(!engines.crdt.forest_is_persistent());
+}
+
+/// A store without a GLOBAL frame is fresh and gets the persistent forest.
+#[tokio::test]
+async fn a_fresh_store_starts_with_the_persistent_forest() {
+    let dir = tempfile::tempdir().unwrap();
+    let engines = start(&storage(dir.path())).unwrap();
+    assert!(engines.crdt.forest_is_persistent());
+}

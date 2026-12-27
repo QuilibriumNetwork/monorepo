@@ -2511,14 +2511,31 @@ fn a_decision_is_refused_while_the_canonical_head_cannot_be_read() {
     );
 }
 
-/// A latest index that names a frame without a record, or that is no frame
-/// number, hides a canonical frame as well: the clock is damaged, not empty.
+/// A latest index that names a frame without a record hides a canonical frame
+/// as well: the clock is damaged, not empty. One that is no frame number hides
+/// none: the stored frames tell the head, whose ingest has not started.
 #[test]
 fn a_decision_is_refused_while_the_canonical_index_names_no_frame() {
     let one = 1u64.to_be_bytes();
-    for (case, index) in [("no record", &one[..]), ("a short index", &one[..3])] {
+    for (case, stored, index, refusal) in [
+        (
+            "no record",
+            false,
+            &one[..],
+            "canonical GLOBAL head could not be read",
+        ),
+        (
+            "a short index",
+            true,
+            &one[..3],
+            "application frames of finalized frame 1 are not all ingested",
+        ),
+    ] {
         let rewarded = RewardedParent::new();
         let captured = rewarded.rig.source.hypergraph.application_state().unwrap();
+        if stored {
+            rewarded.write_canonically()();
+        }
         rewarded
             .rig
             .db
@@ -2529,10 +2546,7 @@ fn a_decision_is_refused_while_the_canonical_index_names_no_frame() {
         let Some((_, why)) = changed else {
             panic!("STALE-DAMAGED-HEAD: {case}: the decision stands as over an empty clock");
         };
-        assert!(
-            why.contains("canonical GLOBAL head could not be read"),
-            "{case}: {why}"
-        );
+        assert!(why.contains(refusal), "UNSEEN-HEAD: {case}: {why}");
     }
 }
 

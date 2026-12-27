@@ -554,6 +554,173 @@ fn holds_global_allocation(
     }
 }
 
+/// How long startup work waits before it repeats a store access that failed.
+const STORE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The result of `access`, repeated until the store answers it; `None` once
+/// cancelled. `duty` names the access and what waits for it in the log.
+async fn store_until_ok<T>(
+    duty: &'static str,
+    cancel: &tokio_util::sync::CancellationToken,
+    mut access: impl FnMut() -> quil_types::error::Result<T>,
+) -> Option<T> {
+    loop {
+        let result = access();
+        quil_engine::bounded_warn::note_retry(duty, 0, result.as_ref().err());
+        if let Ok(value) = result {
+            return Some(value);
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return None,
+            _ = tokio::time::sleep(STORE_RETRY_INTERVAL) => {}
+        }
+    }
+}
+
+/// The highest stored GLOBAL frame number, `Some(None)` for a fresh store;
+/// `None` once cancelled. A failed read is read again: taken for a fresh
+/// store, this node would start from the genesis.
+async fn committed_global_head(
+    clock_store: &quil_store::RocksClockStore,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<Option<u64>> {
+    store_until_ok(
+        "reading the latest GLOBAL frame number (startup waits for it)",
+        cancel,
+        || clock_store.latest_frame_number(),
+    )
+    .await
+}
+
+/// The GLOBAL frame this archive's state is at, 0 for a fresh store; `None`
+/// once cancelled. Nothing else in the store tells it, so while it does not
+/// read this archive executes no GLOBAL frame and joins no GLOBAL consensus,
+/// rather than replay or skip frames. That ends when the read passes, or for
+/// a damaged cursor with a store synced anew.
+async fn durable_global_cursor(
+    clock_store: &quil_store::RocksClockStore,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<u64> {
+    store_until_ok(
+        "reading the GLOBAL materialization cursor (this archive executes no GLOBAL frame until \
+         it reads; if it is damaged, replace this node's store with a synced one)",
+        cancel,
+        || clock_store.global_materialized_cursor(),
+    )
+    .await
+    .map(|cursor| cursor.unwrap_or(0))
+}
+
+/// Where this archive resumes GLOBAL execution: the frame its state is at and
+/// the highest stored frame; `None` once cancelled. `migrated_mainnet`: its
+/// state is a mainnet one, in the forest.
+async fn startup_execution_range(
+    clock_store: &quil_store::RocksClockStore,
+    migrated_mainnet: bool,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<(u64, u64)> {
+    let durable_cursor = durable_global_cursor(clock_store, cancel).await?;
+    let canonical_head = committed_global_head(clock_store, cancel)
+        .await?
+        .unwrap_or(0);
+    // ── 2.1.0.25 frozen-era recovery: un-wedge migrated
+    // archives whose cursor was never seeded (a fresh
+    // --migrate-db leaves it at 0). If the cursor sits
+    // below the fork, the node has fork-era records, AND
+    // the cursor's successor record is missing (migrated
+    // archives drop pre-fork history), the in-order
+    // materializer would ask for frame 1 (absent) and
+    // stall forever. Seed to the fork frame — the state
+    // the migration forest is actually at — so
+    // re-materialize resumes at the first frame the node
+    // holds. Gated below the fork + on a missing successor
+    // so localnet/testnet and full-history nodes are
+    // untouched. Persisted so a re-restart is a no-op.
+    const RECOVERY_FORK_FRAME: u64 = 669_975;
+    // A MIGRATED node's forest is at the fork (669975), so
+    // re-materializing anything below 669976 is wrong
+    // regardless of which records are present. Key on
+    // "migrated forest present + cursor below the fork" —
+    // robust whether or not the successor record exists.
+    if migrated_mainnet
+        && durable_cursor < RECOVERY_FORK_FRAME
+        && canonical_head >= RECOVERY_FORK_FRAME
+    {
+        info!(
+            old_cursor = durable_cursor,
+            seeded = RECOVERY_FORK_FRAME,
+            canonical_head,
+            "startup: migrated forest present but materialized cursor \
+             below the 2.1 fork — seeding to the fork frame \
+             (frozen-era recovery)"
+        );
+        let _ = clock_store.put_global_materialized_cursor(RECOVERY_FORK_FRAME);
+        return Some((RECOVERY_FORK_FRAME, canonical_head));
+    }
+    Some((durable_cursor, canonical_head))
+}
+
+/// The committed frame GLOBAL consensus is anchored on: the stored frame at
+/// `head`, or the embedded mainnet genesis for a store without frames. A
+/// frame that does not read is an error, never the genesis.
+fn committed_consensus_anchor(
+    clock_store: &quil_store::RocksClockStore,
+    head: Option<u64>,
+) -> quil_types::error::Result<quil_types::proto::global::GlobalFrame> {
+    match head {
+        Some(head) => clock_store.get_global_frame(head),
+        None => {
+            info!("no global frame in store, loading embedded mainnet genesis");
+            quil_engine::genesis::load_mainnet_genesis()
+        }
+    }
+}
+
+/// This node's own head for a state jump to compare peers with; `None` where
+/// the jump ends instead: cancelled, or for the one pass of a jump without
+/// `retry`, a failed read. Taken for 0, the head would have a peer's state put
+/// over a store that is not behind.
+async fn state_jump_local_head(
+    clock_store: &quil_store::RocksClockStore,
+    retry: bool,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<u64> {
+    if retry {
+        let head = committed_global_head(clock_store, cancel).await?;
+        return Some(head.unwrap_or(0));
+    }
+    match clock_store.latest_frame_number() {
+        Ok(head) => Some(head.unwrap_or(0)),
+        Err(error) => {
+            if let Some(attempts) = quil_engine::bounded_warn::due(
+                "state-jump: latest GLOBAL frame number not read",
+                &[],
+                &[],
+            ) {
+                warn!(attempts, %error, scope = "this node", action = "none: frames are fetched one by one, and a later jump reads it again; if it repeats, check this node's disk", "state-jump: this node's latest GLOBAL frame number could not be read — no jump");
+            }
+            None
+        }
+    }
+}
+
+/// Record `frame` as the one the state just synced by a jump is at, repeated
+/// until it is stored: left at the old cursor, the frames up to `frame` would
+/// be executed over a state that has them. `false` once cancelled.
+async fn record_state_jump_cursor(
+    clock_store: &quil_store::RocksClockStore,
+    frame: u64,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> bool {
+    store_until_ok(
+        "recording the GLOBAL materialization cursor of a synced state (the state jump waits for it)",
+        cancel,
+        || clock_store.put_state_jump_cursor(frame),
+    )
+    .await
+    .is_some()
+}
+
 /// How long startup work waits for the prover registry's first load before
 /// warning, and how often it warns again while it waits.
 const REGISTRY_LOAD_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -2568,7 +2735,7 @@ async fn run_state_jump(
         if cancel.is_cancelled() {
             return None;
         }
-        let local_head = clock_store.get_latest_frame_number().unwrap_or(0);
+        let local_head = state_jump_local_head(&clock_store, retry, &cancel).await?;
         // Archive ceiling (see STATE_JUMP_MAX_FRAME): once an archive is current-era
         // it must verify, not blind-trust a peer. Non-archives have no ceiling —
         // whether they jump is decided per-peer purely by the gap to that peer's
@@ -2891,12 +3058,8 @@ async fn run_state_jump(
                 }
             }
             let cursor_frame = prover_pinned_frame.min(target);
-            if let Err(e) = clock_store.put_state_jump_cursor(cursor_frame) {
-                if let Some(attempts) =
-                    quil_engine::bounded_warn::due("state-jump: cursor advance failed", &[], &[])
-                {
-                    warn!(attempts, error = %e, "state-jump: cursor advance failed");
-                }
+            if !record_state_jump_cursor(&clock_store, cursor_frame, &cancel).await {
+                return None;
             }
             // Refresh the prover registry from the freshly-synced prover tree.
             let pr = prover_registry.clone();
@@ -5506,6 +5669,13 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                         let records = sync_ingest_records.clone();
                         // MAINNET-ONLY frozen-era recovery gate (see below).
                         let seed_is_mainnet = network == 0;
+                        let cancel = sync_token.clone();
+                        let stores = tokio::runtime::Handle::current();
+                        // The recovery below reads the cursor once, and refuses
+                        // GLOBAL execution for good where that fails.
+                        if durable_global_cursor(&cs, &cancel).await.is_none() {
+                            return Ok(());
+                        }
                         let _ = tokio::task::spawn_blocking(move || {
                             // A process stopped inside the in-place path left a
                             // marker refusing every GLOBAL execution; resolve it
@@ -5528,48 +5698,15 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     Ok(_) => break,
                                 }
                             }
-                            let mut durable_cursor =
-                                cs.get_global_materialized_cursor().unwrap_or(0);
-                            let canonical_head = cs
-                                .get_latest_global_frame()
-                                .ok()
-                                .and_then(|f| f.header.map(|h| h.frame_number))
-                                .unwrap_or(0);
-                            // ── 2.1.0.25 frozen-era recovery: un-wedge migrated
-                            // archives whose cursor was never seeded (a fresh
-                            // --migrate-db leaves it at 0). If the cursor sits
-                            // below the fork, the node has fork-era records, AND
-                            // the cursor's successor record is missing (migrated
-                            // archives drop pre-fork history), the in-order
-                            // materializer would ask for frame 1 (absent) and
-                            // stall forever. Seed to the fork frame — the state
-                            // the migration forest is actually at — so
-                            // re-materialize resumes at the first frame the node
-                            // holds. Gated below the fork + on a missing successor
-                            // so localnet/testnet and full-history nodes are
-                            // untouched. Persisted so a re-restart is a no-op.
-                            const RECOVERY_FORK_FRAME: u64 = 669_975;
-                            // A MIGRATED node's forest is at the fork (669975), so
-                            // re-materializing anything below 669976 is wrong
-                            // regardless of which records are present. Key on
-                            // "migrated forest present + cursor below the fork" —
-                            // robust whether or not the successor record exists.
-                            if seed_is_mainnet
-                                && hg.has_forest_data()
-                                && durable_cursor < RECOVERY_FORK_FRAME
-                                && canonical_head >= RECOVERY_FORK_FRAME
-                            {
-                                info!(
-                                    old_cursor = durable_cursor,
-                                    seeded = RECOVERY_FORK_FRAME,
-                                    canonical_head,
-                                    "startup: migrated forest present but materialized cursor \
-                                     below the 2.1 fork — seeding to the fork frame \
-                                     (frozen-era recovery)"
-                                );
-                                let _ = cs.put_global_materialized_cursor(RECOVERY_FORK_FRAME);
-                                durable_cursor = RECOVERY_FORK_FRAME;
-                            }
+                            let Some((durable_cursor, canonical_head)) =
+                                stores.block_on(startup_execution_range(
+                                    &cs,
+                                    seed_is_mainnet && hg.has_forest_data(),
+                                    &cancel,
+                                ))
+                            else {
+                                return;
+                            };
                             m.seed_cursor(durable_cursor);
                             // An atomic attempt starts from this root; without it
                             // the first frame always executed in place.
@@ -5731,6 +5868,12 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     }
                 }
 
+                    let Some(committed_head) =
+                        committed_global_head(&sync_cs, &sync_token).await
+                    else {
+                        return Ok(());
+                    };
+
                     // Check if we're an active prover and build genesis QC.
                     // Try the latest QC's candidate frame first (an
                     // unfinalized rank-N candidate that the network
@@ -5746,11 +5889,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                         // Canonical committed head — the frame all honest nodes
                         // share (their fork-ladders match). The forks forest must
                         // anchor here, not above it.
-                        let committed_head_fn = cs_trait
-                            .get_latest_global_clock_frame()
-                            .ok()
-                            .and_then(|f| f.header.as_ref().map(|h| h.frame_number))
-                            .unwrap_or(0);
+                        let committed_head_fn = committed_head.unwrap_or(0);
                         let latest_qc = cs_trait.get_latest_quorum_certificate(&[]);
                         match &latest_qc {
                             Ok(qc) => info!(
@@ -5890,11 +6029,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 );
                                 Ok(frame)
                             }
-                            None => sync_cs.get_latest_global_frame()
-                                .or_else(|_| {
-                                    info!("no global frame in store, loading embedded mainnet genesis");
-                                    quil_engine::genesis::load_mainnet_genesis()
-                                }),
+                            None => committed_consensus_anchor(&sync_cs, committed_head),
                         }
                     };
 
@@ -5919,11 +6054,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     // backfill (fetch frame, store record, skip on_frame),
                     // tracked separately.
                     {
-                        let canonical_head = sync_cs
-                            .get_latest_global_frame()
-                            .ok()
-                            .and_then(|f| f.header.map(|h| h.frame_number))
-                            .unwrap_or(0);
+                        let canonical_head = committed_head.unwrap_or(0);
                         if let Ok(gf) = genesis_frame_result.as_ref() {
                             let reseed_frame =
                                 gf.header.as_ref().map(|h| h.frame_number).unwrap_or(0);
@@ -6710,6 +6841,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     } else if let Err(error) = &genesis_frame_result {
                         warn!(
                             %error,
+                            scope = "this node",
+                            action = "restart the node; if it repeats, check its disk",
                             "this node holds a GLOBAL allocation but has no GLOBAL frame to anchor \
                              consensus on — GLOBAL consensus is not activated",
                         );
@@ -7857,6 +7990,9 @@ mod follow_tip_tests;
 #[cfg(test)]
 #[path = "archive_sync_reconcile_hold_tests.rs"]
 mod reconcile_hold_tests;
+#[cfg(test)]
+#[path = "archive_sync_store_read_tests.rs"]
+mod store_read_tests;
 
 #[cfg(test)]
 mod bootstrap_sync_tests {
