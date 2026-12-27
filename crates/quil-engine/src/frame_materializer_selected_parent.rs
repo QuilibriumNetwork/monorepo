@@ -547,6 +547,20 @@ pub enum GlobalFinalizationAttempt {
     Unavailable { error: QuilError, retryable: bool },
 }
 
+/// A GLOBAL frame's bundles as its execution routes them, each with its
+/// application.
+pub(crate) type RoutedBundles = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// The confidential operation of an unfinalized ancestor that stopped a
+/// private execution, as this node had no verdict on it.
+pub(crate) struct MissedOperation {
+    /// The ancestor's number and bundles.
+    pub(crate) frame: u64,
+    pub(crate) routed: RoutedBundles,
+    /// The operation's identity.
+    pub(crate) operation: [u8; 32],
+}
+
 /// One active preparation/proposal per GLOBAL host. The lease owns the private
 /// branch; rejecting, returning, or unwinding releases it and its pinned view.
 pub struct GlobalParentExecutor {
@@ -574,6 +588,9 @@ pub struct GlobalParentExecutor {
     /// GLOBAL frame sequences before executing it
     /// ([`Self::sequence_with_ingest`]).
     ingest: std::sync::OnceLock<Arc<IngestMarks>>,
+    /// The ancestor's operation the last execution stopped at for want of a
+    /// verdict here ([`Self::take_missed`]).
+    missed: std::sync::Mutex<Option<MissedOperation>>,
     /// Seat parts a test has the execution of the ancestor of each one's
     /// frame report besides its own ([`Self::plant_seat_parts`]).
     #[cfg(test)]
@@ -582,6 +599,9 @@ pub struct GlobalParentExecutor {
     /// ([`Self::while_settling`]).
     #[cfg(test)]
     settling: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// How often a proposal or a vote took the execution slot.
+    #[cfg(test)]
+    taken: std::sync::atomic::AtomicU64,
 }
 
 /// Ancestors an earlier preparation executed above the published base,
@@ -1634,11 +1654,193 @@ impl GlobalParentExecutor {
             },
             finalized: std::sync::atomic::AtomicU64::new(0),
             ingest: Default::default(),
+            missed: Default::default(),
             #[cfg(test)]
             planted: Default::default(),
             #[cfg(test)]
             settling: Default::default(),
+            #[cfg(test)]
+            taken: Default::default(),
         }
+    }
+
+    /// How often a proposal or a vote took the execution slot.
+    #[cfg(test)]
+    pub(crate) fn times_taken(&self) -> u64 {
+        self.taken.load(Ordering::SeqCst)
+    }
+
+    /// `frame`'s bundles as its execution routes them, each with its
+    /// application, for [`Self::vote_operations`].
+    pub(crate) fn routed_bundles(&self, frame: &GlobalFrame) -> Result<RoutedBundles> {
+        self.source.routed_global_bundles(frame)
+    }
+
+    /// Where each confidential operation of frame `number`'s `routed` bundles
+    /// stands against this node's published state.
+    pub(crate) fn vote_operations(
+        &self,
+        number: u64,
+        routed: &[(Vec<u8>, Vec<u8>)],
+    ) -> Vec<quil_execution::manager::VoteOperation> {
+        self.source.execution_manager.vote_operations(
+            quil_execution::manager::ExecutingFrame::Global(number),
+            routed,
+        )
+    }
+
+    /// What keeps the check of an operation of frame `number` queued: this
+    /// node's pool while it holds the operation's `bundle`, else the frame
+    /// until this node publishes its height.
+    fn held_by(&self, number: u64, bundle: Option<&[u8]>) -> crate::admission_verify::HeldBy {
+        use crate::admission_verify::Hold;
+        let source = Arc::downgrade(&self.source);
+        let pool = Arc::downgrade(self.leader.pool());
+        let key = bundle.map(crate::message_collector::message_key);
+        Arc::new(move || {
+            let pooled = key.is_some_and(|key| {
+                pool.upgrade().is_some_and(
+                    |pool: Arc<crate::message_collector::MessageCollector>| pool.holds_key(&key),
+                )
+            });
+            if pooled {
+                return Hold::Pool;
+            }
+            match source.upgrade() {
+                Some(source) if source.last_materialized_frame() < number => Hold::Frame,
+                _ => Hold::Nothing,
+            }
+        })
+    }
+
+    /// Queue the checks a vote on frame `number`, whose bundles are `routed`,
+    /// waits for, off the execution slot. How many are queued or running.
+    pub(crate) fn check_for_vote(
+        &self,
+        number: u64,
+        routed: &[(Vec<u8>, Vec<u8>)],
+        asked: Vec<quil_execution::manager::VoteOperation>,
+    ) -> usize {
+        let missed = asked
+            .into_iter()
+            .filter_map(|operation| {
+                let bundle = routed.get(operation.bundle).map(|(_, raw)| raw.as_slice());
+                Some((
+                    quil_execution::manager::MissedProof {
+                        digest: operation.digest,
+                        bytes: operation.bytes,
+                        proofs: operation.proofs?,
+                    },
+                    self.held_by(number, bundle),
+                ))
+            })
+            .collect();
+        crate::admission_verify::offer_missed_proofs(self.checks(), missed, false)
+    }
+
+    /// What the execution that just failed missed, once.
+    pub(crate) fn take_missed(&self) -> Option<MissedOperation> {
+        self.missed.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    /// Note `view`'s proposed `frame`, whose bundles are `routed`: the
+    /// confidential operations it carries that this node's pool holds pause
+    /// ([`crate::global_proposal_pause`]). `own`: this node proposed it.
+    pub(crate) fn note_proposal(
+        &self,
+        view: u64,
+        frame: (u64, Digest),
+        routed: &[(Vec<u8>, Vec<u8>)],
+        own: bool,
+    ) {
+        let pool = self.leader.pool();
+        let carried: Vec<_> = self
+            .vote_operations(frame.0, routed)
+            .into_iter()
+            .filter_map(|operation| {
+                let (_, raw) = routed.get(operation.bundle)?;
+                let message = crate::message_collector::message_key(raw);
+                pool.holds_key(&message)
+                    .then_some(crate::global_proposal_pause::Carried {
+                        operation: operation.digest,
+                        message,
+                    })
+            })
+            .collect();
+        self.leader.pauses().note(view, frame, &carried, own);
+    }
+
+    /// At this node's turn over `prepared`: whether its last proposal is in
+    /// the chain, and one line per operation its pool gave up on.
+    pub(crate) fn settle_proposals(&self, prepared: &PreparedGlobalParent) {
+        if self.leader.pauses().is_empty() {
+            return;
+        }
+        let names = |header: &GlobalFrameHeader, digest: &Digest| {
+            identity(header).is_ok_and(|own| own == *digest)
+        };
+        let in_chain = |(number, digest): &(u64, Digest)| {
+            prepared
+                .ancestors()
+                .iter()
+                .filter_map(|frame| frame.header.as_ref())
+                .any(|header| names(header, digest))
+                || self
+                    .source
+                    .clock_store
+                    .get_global_clock_frame_header(*number)
+                    .is_ok_and(|header| names(&header, digest))
+        };
+        let pool = self.leader.pool();
+        let released = self
+            .leader
+            .pauses()
+            .settle(in_chain, |message| pool.holds_key(message));
+        for released in released {
+            tracing::warn!(
+                operation = %hex::encode(&released.operation[..8]),
+                tries = released.tries,
+                views_lost = released.lost,
+                scope = "network",
+                action = "check",
+                check = "peers have no verdict on this operation's proof: archives log what their votes declined; its sender may submit it again once they verify it",
+                "GLOBAL leader released a confidential operation that never finalized",
+            );
+        }
+    }
+
+    /// The queue that runs this executor's confidential checks.
+    pub(crate) fn checks(&self) -> &Arc<crate::admission_verify::AdmissionQueue> {
+        crate::admission_verify::global()
+    }
+
+    /// Each of the proofs ancestor `number`, whose bundles are `routed`,
+    /// `missed`, with what holds it.
+    fn held_misses(
+        &self,
+        number: u64,
+        routed: &[(Vec<u8>, Vec<u8>)],
+        missed: Vec<quil_execution::manager::MissedProof>,
+    ) -> Vec<(
+        quil_execution::manager::MissedProof,
+        crate::admission_verify::HeldBy,
+    )> {
+        let bundles: std::collections::HashMap<[u8; 32], usize> = self
+            .vote_operations(number, routed)
+            .into_iter()
+            .map(|operation| (operation.digest, operation.bundle))
+            .collect();
+        missed
+            .into_iter()
+            .map(|proof| {
+                let bundle = bundles
+                    .get(&proof.digest)
+                    .and_then(|bundle| routed.get(*bundle))
+                    .map(|(_, raw)| raw.as_slice());
+                let held = self.held_by(number, bundle);
+                (proof, held)
+            })
+            .collect()
     }
 
     /// Run `round` in each round the wait for an unfinished ingest
@@ -1982,6 +2184,8 @@ impl GlobalParentExecutor {
         self.active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| quil_execution::busy_unavailable("selected GLOBAL execution"))?;
+        #[cfg(test)]
+        self.taken.fetch_add(1, Ordering::SeqCst);
         let admission = Admission::new(
             self.active.clone(),
             if for_proposal {
@@ -2146,22 +2350,29 @@ impl GlobalParentExecutor {
             let txn = clock.new_transaction(false)?;
             clock.put_global_clock_frame(frame, txn.as_ref())?;
             txn.commit()?;
-            // A proposal executes its ancestors with cached verdicts only,
-            // this one call: a proof any sender chooses never verifies
-            // under the lease. Votes verify as every member does.
-            let cached_only = for_proposal;
-            let recorded = cached_only.then(quil_execution::manager::recorded_misses_scope);
+            // A proposal and a vote execute their ancestors with cached
+            // verdicts only, this one call: a proof any sender chooses never
+            // verifies under the lease.
+            let recorded = quil_execution::manager::recorded_misses_scope();
             let result = branch.materialize(frame);
-            let missed = recorded.map_or_else(Vec::new, |scope| scope.missed());
+            let missed = recorded.missed();
             let result = match result {
-                Err(error)
-                    if cached_only && quil_execution::manager::is_not_verified_here_yet(&error) =>
-                {
+                Err(error) if quil_execution::manager::is_not_verified_here_yet(&error) => {
                     let count = missed.len();
+                    // Without its bundles the frame alone holds its proofs.
+                    let routed = self.routed_bundles(frame).unwrap_or_default();
+                    let first = missed.first().map(|proof| proof.digest);
                     let offered = crate::admission_verify::offer_missed_proofs(
-                        crate::admission_verify::global(),
-                        missed,
+                        self.checks(),
+                        self.held_misses(header.frame_number, &routed, missed),
+                        for_proposal,
                     );
+                    *self.missed.lock().unwrap_or_else(|p| p.into_inner()) =
+                        first.map(|operation| MissedOperation {
+                            frame: header.frame_number,
+                            routed,
+                            operation,
+                        });
                     ANCESTRY_MISSES.fetch_add(1, Ordering::Relaxed);
                     tracing::info!(
                         frame = header.frame_number,
@@ -2169,8 +2380,9 @@ impl GlobalParentExecutor {
                         missed = count,
                         offered,
                         misses = ANCESTRY_MISSES.load(Ordering::Relaxed),
-                        check = "no action while offered is above 0: the queue verifies the proof this attempt stopped at first, and a later attempt gets past it, the lease free meanwhile; at 0 this node has no proof worker or its verification keeps failing",
-                        "GLOBAL proposal ancestor carries a confidential proof not verified here yet; lease released, proofs queued",
+                        purpose = if for_proposal { "proposal" } else { "vote" },
+                        check = "no action while offered is above 0: the queue verifies the missing proofs, a proposal's first one before the rest, and a later attempt gets past them, the lease free meanwhile; at 0 this node has no proof worker, or its verification keeps failing and is tried again at most every 10 min",
+                        "GLOBAL ancestor carries a confidential proof not verified here yet; lease released, proofs queued",
                     );
                     stopped = Some(error);
                     break;

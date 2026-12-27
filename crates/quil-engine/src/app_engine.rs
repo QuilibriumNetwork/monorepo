@@ -4789,6 +4789,7 @@ impl AppConsensusEngine {
 
         let cw_storage_base = cw_app_storage_base(&deps.db_config, core_id);
         let global_sync_installs = GlobalSyncInstalls::new(deps.global_hypergraph.as_ref());
+        crate::admission_verify::global().watch(&deps.message_collector);
         let engine = Self {
             core_id,
             cw_storage_base,
@@ -31860,8 +31861,7 @@ mod tests {
                 vec![expected]
             );
         }
-        // With the last one, after its release.
-        assert_eq!(runs, MAX_FAILURES as usize + 1);
+        assert_eq!(runs, MAX_FAILURES as usize);
     }
 
     /// A bundle with an operation of a size class this node has not

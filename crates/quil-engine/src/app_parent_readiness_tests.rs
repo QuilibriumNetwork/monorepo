@@ -444,9 +444,9 @@ fn a_member_whose_worker_keeps_failing_declines_and_votes_for_the_next_frame() {
     assert!(matches!(vote, Ok(true)), "THE NEXT FRAME TOO: {vote:?}");
 }
 
-/// After its last failed attempt a submission is verified once more the way a
-/// frame verifies it. The verdict it gives counts as any other: the member
-/// votes.
+/// After its last failed attempt a submission this node still holds is
+/// verified again once its pause ends. The verdict that gives counts as any
+/// other: the member votes.
 #[test]
 fn a_member_votes_once_the_last_verification_gave_a_verdict() {
     let (rig, operation, coins, dir) = shield_requests(1, &[1, 1, 1, 80]);
@@ -454,12 +454,15 @@ fn a_member_votes_once_the_last_verification_gave_a_verdict() {
     let proposed = propose(&node, RANK + 1, &operation, |_| ());
     let queue = crate::admission_verify::global();
     let digest = key(&operation[0]);
-    let ended = || {
-        let vote = proposed.vote(&node.seam);
-        (runs(dir.path()) >= 3 && !queue.pending(&digest), vote)
-    };
-    until(|| ended().0);
-    let (_, vote) = ended();
+    until(|| {
+        let _ = proposed.vote(&node.seam);
+        queue.released(&digest) && !queue.pending(&digest)
+    });
+    assert_eq!(runs(dir.path()), 3, "setup: every attempt failed");
+    queue.hold_here(digest);
+    queue.end_pauses();
+    until(|| runs(dir.path()) >= 4 && !queue.pending(&digest));
+    let vote = proposed.vote(&node.seam);
     println!("measured: {} worker runs: {vote:?}", runs(dir.path()));
     assert!(
         matches!(vote, Ok(true)),

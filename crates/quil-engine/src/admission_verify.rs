@@ -12,11 +12,13 @@
 //!
 //! Five lanes, verified in this order. Submissions a finalized frame waits
 //! on ([`AdmissionQueue::offer`] with `front`), in the order frames asked for
-//! them. Then the proofs a proposal's execution of an unfinalized ancestor
-//! missed ([`AdmissionQueue::offer_ancestor`]): the leader proposes once it
-//! gets past them. Then vote-time warm-ups of a proposal's long operations
-//! ([`AdmissionQueue::offer_warmup`]): speculative, since the proposal may
-//! never finalize. Then a joining worker's seat prewarm
+//! them. Then the proofs GLOBAL consensus lacks: those a proposal's or a
+//! vote's execution of an unfinalized ancestor missed, and those of the frame
+//! a vote is on ([`AdmissionQueue::offer_ancestor`]): the leader proposes, and
+//! the member votes, once it gets past them. Then vote-time warm-ups of a
+//! shard proposal's long operations ([`AdmissionQueue::offer_warmup`]):
+//! speculative, since the proposal may never finalize. Then a joining
+//! worker's seat prewarm
 //! ([`AdmissionQueue::offer_seat`]): the submissions of the frames its
 //! replay of its predecessor session must materialize before its own session
 //! starts. Then the rest, oldest first. Every member receives a
@@ -62,23 +64,31 @@
 //! bounds (frames waiting are bounded by the frames this node holds: only
 //! finalized frames wait, besides one bundle per shard that its proposals
 //! held past their hold bound) and is retried while the worker is busy, at
-//! the front: a worker slot frees within one verification's wall timeout. An
-//! unfinalized ancestor's proofs never join that lane: its leader chose them,
-//! so past the one a proposal stopped at they are held to
-//! [`MAX_ANCESTOR_PROOFS`] and [`MAX_ANCESTOR_BYTES`], the next attempt's
-//! replace them, and frames waiting go before all of them. A submission
-//! whose verification failed in the worker (crash, timeout, resource cap,
-//! panic) is retried until it failed [`MAX_FAILURES`] times, after which this
-//! node's proposals leave it out and it ages out of the pool unless another
-//! member's proposal carries it; a frame carrying it then verifies it inline.
+//! the front: a worker slot frees within one verification's wall timeout. The
+//! proofs GLOBAL consensus lacks never join that lane: a leader chose them, so
+//! past the one a proposal stopped at each frame's are held to
+//! [`MAX_ANCESTOR_PROOFS`] and [`MAX_ANCESTOR_BYTES`], all of them to
+//! [`MAX_HELD_PROOFS`] and [`MAX_HELD_BYTES`], and frames waiting go before
+//! them. Each is kept by its operation, not by the view that asked, while
+//! this node's pool or a frame it holds carries it ([`Hold`]). A submission
+//! or proof whose verification failed in the worker (crash, timeout, resource
+//! cap, panic) is retried until it failed [`MAX_FAILURES`] times. Then this
+//! node's proposals leave it out, its shard votes wait for no verdict on it (a
+//! GLOBAL vote waits its patience out), and it is verified again
+//! [`FIRST_RETRY`] later, then after twice as long each time, up to
+//! [`LAST_RETRY`], while this node still holds it. Only a finalized frame's
+//! verification takes the slot kept for finalized frames, however often one
+//! failed.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use quil_execution::manager::{FrameCheck, PreverifyCounts};
 use tracing::{info, warn};
+
+use crate::message_collector::MessageCollector;
 
 /// Verifies one submission's confidential proofs, filling the verdict cache.
 pub type AdmissionJob = Arc<dyn Fn() -> PreverifyCounts + Send + Sync>;
@@ -88,12 +98,18 @@ pub type AdmissionJob = Arc<dyn Fn() -> PreverifyCounts + Send + Sync>;
 /// proposal or frame needs them, as before.
 pub const MAX_BUNDLES: usize = 256;
 pub const MAX_BYTES: usize = 64 << 20;
-/// Proofs of a proposal's unfinalized ancestor queued at once, and bytes of
-/// them ([`AdmissionQueue::offer_ancestor`]). The proof an attempt stopped at
-/// is queued whatever these say, so they bound the time spent on what the
-/// ancestor's leader put beside it, not whether proposals get past it.
+/// Proofs one GLOBAL frame carries queued at once, and bytes of them
+/// ([`AdmissionQueue::offer_ancestor`]). The first is queued whatever these
+/// say, so they bound the time spent on what the frame's leader put beside it,
+/// not whether proposals and votes get past it.
 pub const MAX_ANCESTOR_PROOFS: usize = 16;
 pub const MAX_ANCESTOR_BYTES: usize = 8 << 20;
+/// Proofs GLOBAL consensus lacks queued at once, whatever frames carry them,
+/// and bytes of them. Past either the oldest this node's pool does not hold
+/// goes, and without one the new proof is refused: the next vote or proposal
+/// asks again. A proof a proposal stopped at is queued whatever these say.
+pub const MAX_HELD_PROOFS: usize = 4 * MAX_ANCESTOR_PROOFS;
+pub const MAX_HELD_BYTES: usize = 4 * MAX_ANCESTOR_BYTES;
 /// Vote-time warm-ups queued at once. A member trailing its leader is the
 /// only one a warm-up helps (a leader carries a long operation only once it
 /// verified it), and the frame that finalizes asks for its own operations
@@ -112,8 +128,18 @@ pub const SEAT_PREWARM_TTL: Duration = Duration::from_secs(900);
 /// worker slot.
 const MAX_ATTEMPTS: u8 = 3;
 /// Verifications of one submission that may fail in the worker before this
-/// node's proposals leave it out.
+/// node's proposals leave it out and [`FIRST_RETRY`] sets in.
 pub const MAX_FAILURES: u8 = 3;
+/// How long after its last failure a submission that failed [`MAX_FAILURES`]
+/// times is verified again while this node still holds it, doubling with each
+/// further failure up to [`LAST_RETRY`].
+pub const FIRST_RETRY: Duration = Duration::from_secs(60);
+pub const LAST_RETRY: Duration = Duration::from_secs(600);
+/// Submissions waiting for that retry, and bytes of them. Past either the
+/// oldest this node's pool did not hold when it was offered goes, else the
+/// oldest: it is taken up again when offered next.
+const MAX_SET_ASIDE: usize = 64;
+const MAX_SET_ASIDE_BYTES: usize = 32 << 20;
 /// Submissions whose failures are remembered; past it the oldest is
 /// forgotten (and may be verified again).
 const FAILURE_ENTRIES: usize = 1024;
@@ -154,13 +180,43 @@ thread_local! {
     static FOR_FRAME: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether the admission job running on this thread verifies a submission as
-/// a finalized frame does: one waits on it, or it is a submission's last
-/// verification ([`MAX_FAILURES`]). Jobs pass it to the proof worker: the others
-/// are background verifications, which leave the first node-wide worker slot
-/// to frames and inline verifications in every node process.
+/// Whether a finalized frame waits on the submission the admission job running
+/// on this thread verifies. Jobs pass it to the proof worker: the others are
+/// background verifications, which leave the first node-wide worker slot to
+/// frames and inline verifications in every node process.
 pub fn verifying_for_frame() -> bool {
     FOR_FRAME.with(Cell::get)
+}
+
+/// What keeps an operation's verification worth its worker time here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// This node's own pool holds it.
+    Pool,
+    /// Only a frame this node holds and has not published past carries it:
+    /// another leader chose it.
+    Frame,
+    /// Neither.
+    Nothing,
+}
+
+/// Asks what holds an operation now. Called without the queue's lock.
+pub type HeldBy = Arc<dyn Fn() -> Hold + Send + Sync>;
+
+/// How the queue finds out what holds an item.
+#[derive(Clone)]
+enum Holder {
+    /// A pool it watches ([`AdmissionQueue::watch`]), by this pool key.
+    Pools([u8; 32]),
+    By(HeldBy),
+}
+
+/// The failures of one submission, and when it is verified again once they
+/// reached [`MAX_FAILURES`].
+struct Failures {
+    count: u8,
+    pause: Duration,
+    due: Instant,
 }
 
 /// The proposal a warm-up was queued for, or the predecessor frame a seat
@@ -193,9 +249,6 @@ struct Item {
     digest: [u8; 32],
     /// When it was queued here, or first arrived ([`Warm::held`]).
     arrived: Instant,
-    /// Its worker verifications failed [`MAX_FAILURES`] times: verified once
-    /// more as a finalized frame verifies it, then left for good.
-    last: bool,
     bytes: usize,
     attempts: u8,
     operations: usize,
@@ -207,8 +260,11 @@ struct Item {
     /// An arrival on a shard not designated to propose it, queued behind
     /// the designated ones ([`Lane::Undesignated`]).
     undesignated: bool,
-    /// A proof a proposal's ancestor lacked ([`Lane::Ancestor`]).
+    /// A proof GLOBAL consensus lacks ([`Lane::Ancestor`]).
     ancestor: bool,
+    /// Among those, one this node's pool holds or a proposal stopped at:
+    /// ahead of what only another leader's frame carries.
+    ahead: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -218,8 +274,10 @@ pub struct AdmissionStats {
     pub dropped: usize,
     /// Submissions that reached [`MAX_FAILURES`].
     pub released: usize,
-    /// Proofs of a proposal's ancestor queued, and those dropped (the newer
-    /// attempt no longer lacks them).
+    /// Submissions verified again after that ([`FIRST_RETRY`]).
+    pub retried: usize,
+    /// Proofs GLOBAL consensus lacked queued, and those dropped (nothing
+    /// here holds them any longer, or the bounds).
     pub ancestors: usize,
     pub ancestors_dropped: usize,
     /// Warm-ups queued, and those dropped (bound, age, frame materialized).
@@ -254,11 +312,14 @@ pub struct AdmissionStats {
 #[derive(Default)]
 struct State {
     /// Submissions frames wait on first, in the order frames asked for
-    /// them, then an ancestor's proofs, then warm-ups, then the rest.
+    /// them, then the proofs GLOBAL consensus lacks, then warm-ups, then the
+    /// rest.
     queue: VecDeque<Item>,
-    /// What the newest attempt over an unfinalized ancestor lacked
-    /// ([`AdmissionQueue::offer_ancestor`]).
-    ancestry: HashSet<[u8; 32]>,
+    /// Submissions that failed [`MAX_FAILURES`] times, oldest first, each
+    /// until its next verification is due.
+    aside: VecDeque<Item>,
+    /// Digest → what holds it, of those queued, verifying or set aside.
+    holders: HashMap<[u8; 32], Holder>,
     /// Digests queued or verifying.
     pending: HashSet<[u8; 32]>,
     /// Digests queued or verifying that a frame waits on.
@@ -274,7 +335,7 @@ struct State {
     arrival_credit: f64,
     arrival_refilled: Option<Instant>,
     /// Digest → verifications of it that failed in the worker, oldest first.
-    failures: HashMap<[u8; 32], u8>,
+    failures: HashMap<[u8; 32], Failures>,
     failure_order: VecDeque<[u8; 32]>,
     /// Digest → how long its verifications here took, oldest first.
     took: HashMap<[u8; 32], Duration>,
@@ -295,11 +356,12 @@ struct State {
 
 impl State {
     fn failed(&self, digest: &[u8; 32]) -> u8 {
-        self.failures.get(digest).copied().unwrap_or(0)
+        self.failures.get(digest).map_or(0, |failed| failed.count)
     }
 
-    /// Count a failed verification of `digest`; its new count.
-    fn note_failure(&mut self, digest: [u8; 32], capacity: usize) -> u8 {
+    /// Count a verification of `digest` that failed at `now`; its new count.
+    /// From [`MAX_FAILURES`] on it is due again after its pause.
+    fn note_failure(&mut self, digest: [u8; 32], now: Instant, capacity: usize) -> u8 {
         if !self.failures.contains_key(&digest) {
             while self.failure_order.len() >= capacity.max(1) {
                 if let Some(oldest) = self.failure_order.pop_front() {
@@ -308,9 +370,47 @@ impl State {
             }
             self.failure_order.push_back(digest);
         }
-        let count = self.failures.entry(digest).or_insert(0);
-        *count = count.saturating_add(1);
-        *count
+        let failed = self.failures.entry(digest).or_insert(Failures {
+            count: 0,
+            pause: Duration::ZERO,
+            due: now,
+        });
+        failed.count = failed.count.saturating_add(1);
+        if failed.count >= MAX_FAILURES {
+            failed.pause = (failed.pause * 2).clamp(FIRST_RETRY, LAST_RETRY);
+            failed.due = now + failed.pause;
+        }
+        failed.count
+    }
+
+    /// Keep `item`, which failed [`MAX_FAILURES`] times, until its next
+    /// verification is due ([`AdmissionQueue::readmit_due`]).
+    fn set_aside(&mut self, item: Item) {
+        if self.aside.iter().any(|other| other.digest == item.digest) {
+            return;
+        }
+        let over = |aside: &VecDeque<Item>| {
+            let bytes: usize = aside.iter().map(|other| other.bytes).sum();
+            aside.len() >= MAX_SET_ASIDE || bytes + item.bytes > MAX_SET_ASIDE_BYTES
+        };
+        while !self.aside.is_empty() && over(&self.aside) {
+            let foreign = |other: &Item| other.ancestor && !other.ahead;
+            let index = self.aside.iter().position(foreign).unwrap_or(0);
+            if let Some(dropped) = self.aside.remove(index) {
+                self.holders.remove(&dropped.digest);
+            }
+        }
+        self.aside.push_back(Item {
+            attempts: 0,
+            warm: None,
+            seat: false,
+            ..item
+        });
+    }
+
+    /// When `digest`, set aside, is verified again.
+    fn due(&self, digest: &[u8; 32]) -> Option<Instant> {
+        self.failures.get(digest).map(|failed| failed.due)
     }
 
     /// Add `elapsed` to what verifying `digest` took here, remembering the
@@ -341,7 +441,7 @@ impl State {
             .count()
     }
 
-    /// Queued proofs of a proposal's ancestor: right behind the submissions
+    /// Queued proofs GLOBAL consensus lacks: right behind the submissions
     /// frames wait on.
     fn ancestors_queued(&self) -> usize {
         self.queue
@@ -351,7 +451,7 @@ impl State {
             .count()
     }
 
-    /// Queued warm-ups: right behind an ancestor's proofs.
+    /// Queued warm-ups: right behind the proofs GLOBAL consensus lacks.
     fn warm_queued(&self) -> usize {
         self.queue
             .iter()
@@ -389,11 +489,21 @@ impl State {
         self.queue.insert(at, item);
     }
 
-    /// Queue an ancestor's proof `item` right behind the submissions frames
-    /// wait on when `first`, else behind the ancestor's others.
+    /// Queue `item`, a proof GLOBAL consensus lacks: right behind the
+    /// submissions frames wait on when `first`, else behind the others, those
+    /// it goes [`Item::ahead`] of excepted.
     fn queue_ancestor(&mut self, item: Item, first: bool) {
-        let others = if first { 0 } else { self.ancestors_queued() };
-        self.queue.insert(self.wanted_queued() + others, item);
+        let start = self.wanted_queued();
+        let queued = self.ancestors_queued();
+        let others = if first {
+            0
+        } else if item.ahead {
+            let lane = self.queue.iter().skip(start).take(queued);
+            lane.take_while(|other| other.ahead).count()
+        } else {
+            queued
+        };
+        self.queue.insert(start + others, item);
     }
 
     /// Queue warm-up `item` behind the others, ahead of seat prewarms.
@@ -557,7 +667,6 @@ impl State {
                 .as_ref()
                 .and_then(|warm| warm.held)
                 .unwrap_or_else(Instant::now),
-            last: self.failed(&digest) >= MAX_FAILURES,
             bytes,
             attempts: 0,
             operations,
@@ -566,6 +675,7 @@ impl State {
             seat: lane == Lane::Seat,
             undesignated: lane == Lane::Undesignated,
             ancestor: lane == Lane::Ancestor,
+            ahead: false,
         };
         match lane {
             Lane::Frame => {
@@ -600,6 +710,7 @@ impl State {
         let item = self.queue.remove(index)?;
         self.bytes -= item.bytes;
         self.pending.remove(&item.digest);
+        self.holders.remove(&item.digest);
         Some(item)
     }
 
@@ -641,9 +752,42 @@ impl State {
         }
     }
 
+    /// Drop `digest` from the proofs GLOBAL consensus lacks, if queued there.
+    fn drop_ancestor(&mut self, digest: &[u8; 32]) {
+        let queued = |item: &Item| item.ancestor && &item.digest == digest;
+        if let Some(index) = self.queue.iter().position(queued) {
+            self.drop_at(index);
+        }
+    }
+
+    /// Whether `bytes` more fit [`MAX_HELD_PROOFS`] and [`MAX_HELD_BYTES`],
+    /// after dropping of `foreign` as many as that takes.
+    fn held_room(&mut self, bytes: usize, foreign: &mut impl Iterator<Item = [u8; 32]>) -> bool {
+        loop {
+            let lane = self.queue.iter().filter(|item| item.ancestor);
+            let (count, held) = lane.fold((0, 0), |(n, sum), item| (n + 1, sum + item.bytes));
+            if count < MAX_HELD_PROOFS && held + bytes <= MAX_HELD_BYTES {
+                return true;
+            }
+            let Some(oldest) = foreign.next() else {
+                return false;
+            };
+            self.drop_ancestor(&oldest);
+        }
+    }
+
     fn finish(&mut self, digest: &[u8; 32]) {
         self.pending.remove(digest);
         self.wanted.remove(digest);
+        self.holders.remove(digest);
+    }
+
+    /// `item` failed [`MAX_FAILURES`] times: nothing waits on it any longer,
+    /// and it is verified again once due.
+    fn retry_later(&mut self, item: Item) {
+        self.pending.remove(&item.digest);
+        self.wanted.remove(&item.digest);
+        self.set_aside(item);
     }
 }
 
@@ -652,7 +796,7 @@ impl State {
 enum Lane {
     /// A finalized frame waits on it.
     Frame,
-    /// A proposal's unfinalized ancestor lacked it
+    /// A GLOBAL proposal or vote lacked it
     /// ([`AdmissionQueue::offer_ancestor`]).
     Ancestor,
     /// A vote-time warm-up.
@@ -666,17 +810,19 @@ enum Lane {
     Undesignated,
 }
 
-/// One proof a proposal's execution of an unfinalized ancestor missed
-/// ([`AdmissionQueue::offer_ancestor`]).
+/// One proof a GLOBAL proposal or vote lacks: of the frame voted on, or missed
+/// by executing an unfinalized ancestor ([`AdmissionQueue::offer_ancestor`]).
 pub struct AncestorProof {
     /// The operation's own identity, never a submission's digest.
     pub digest: [u8; 32],
     pub bytes: usize,
     pub job: AdmissionJob,
+    /// It is verified while something here holds it.
+    pub held: HeldBy,
 }
 
 /// One bounded queue of submissions whose proofs background threads verify:
-/// those frames wait on first, then an ancestor's, then warm-ups, then the
+/// those frames wait on first, then GLOBAL consensus's, then warm-ups, then the
 /// rest oldest first.
 pub struct AdmissionQueue {
     state: Mutex<State>,
@@ -686,6 +832,8 @@ pub struct AdmissionQueue {
     max_warmups: usize,
     warmup_ttl: Duration,
     failure_entries: usize,
+    /// The pools whose submissions stay worth verifying ([`Self::watch`]).
+    pools: Mutex<Vec<Weak<MessageCollector>>>,
     /// Whether offers start the background threads (tests drive it by hand).
     spawn: bool,
 }
@@ -721,8 +869,53 @@ impl AdmissionQueue {
             max_warmups: max_warmups.max(1),
             warmup_ttl,
             failure_entries,
+            pools: Mutex::default(),
             spawn,
         })
+    }
+
+    /// Verify the submissions `pool` holds again after [`MAX_FAILURES`]
+    /// ([`FIRST_RETRY`]), as long as it holds them.
+    pub fn watch(&self, pool: &Arc<MessageCollector>) {
+        let mut pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+        pools.retain(|pool| pool.strong_count() > 0);
+        pools.push(Arc::downgrade(pool));
+    }
+
+    /// The canonical submission `digest`, queued, verifying or set aside
+    /// here, is worth verifying while a watched pool holds it.
+    fn keep_while_pooled(&self, digest: [u8; 32], canonical: &[u8]) {
+        let known = |state: &State| {
+            state.holders.contains_key(&digest)
+                || !(state.pending.contains(&digest)
+                    || state.aside.iter().any(|item| item.digest == digest))
+        };
+        if known(&self.state.lock().unwrap_or_else(|p| p.into_inner())) {
+            return;
+        }
+        let key = crate::message_collector::message_key(canonical);
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !known(&state) {
+            state.holders.insert(digest, Holder::Pools(key));
+        }
+    }
+
+    /// What `holder` says holds its item now. Never under the queue's lock:
+    /// it takes a pool's.
+    fn hold(&self, holder: Option<&Holder>) -> Hold {
+        match holder {
+            None => Hold::Nothing,
+            Some(Holder::By(held)) => held(),
+            Some(Holder::Pools(key)) => {
+                let pools = self.pools.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let holds = |pool: Arc<MessageCollector>| pool.holds_key(key);
+                if pools.iter().filter_map(Weak::upgrade).any(holds) {
+                    Hold::Pool
+                } else {
+                    Hold::Nothing
+                }
+            }
+        }
     }
 
     /// Admit an arrival estimated at `cost_secs` worker-seconds under the
@@ -810,11 +1003,10 @@ impl AdmissionQueue {
             .target_threads = threads.clamp(1, MAX_THREADS);
     }
 
-    /// Whether `digest`'s verification failed in the worker
-    /// [`MAX_FAILURES`] times: proposals leave it out. It is verified once
-    /// more, as a finalized frame verifies it, and this lasts unless that
-    /// gives a verdict: a vote must not wait for one this node never sought
-    /// the way execution does.
+    /// Whether `digest`'s verification failed in the worker [`MAX_FAILURES`]
+    /// times: proposals leave it out, and a vote must not wait for it the way
+    /// execution does. It lasts until a later verification
+    /// ([`FIRST_RETRY`]) gives a verdict.
     pub fn released(&self, digest: &[u8; 32]) -> bool {
         self.state
             .lock()
@@ -1071,25 +1263,33 @@ impl AdmissionQueue {
         bytes: usize,
         operations: usize,
         job: AdmissionJob,
-        mut lane: Lane,
-        mut warm: Option<Warm>,
+        lane: Lane,
+        warm: Option<Warm>,
     ) -> bool {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let failed = state.failed(&digest);
-        if failed > MAX_FAILURES {
-            return false;
-        }
-        if failed == MAX_FAILURES && !state.pending.contains(&digest) {
-            // Its last verification was dropped before it ran: it waits for
-            // it among the arrivals. A finalized frame verifies it itself.
-            if lane == Lane::Frame {
-                return false;
-            }
-            (lane, warm) = (Lane::Arrival, None);
-        }
         if bytes > self.max_bytes {
             state.window.dropped += 1;
+            return false;
+        }
+        if failed >= MAX_FAILURES && !state.pending.contains(&digest) {
+            // Verified again once due. A finalized frame verifies it itself.
+            if lane != Lane::Frame {
+                state.set_aside(Item {
+                    digest,
+                    arrived: now,
+                    bytes,
+                    attempts: 0,
+                    operations,
+                    job,
+                    warm: None,
+                    seat: false,
+                    undesignated: lane == Lane::Undesignated,
+                    ancestor: false,
+                    ahead: false,
+                });
+            }
             return false;
         }
         state.prune_warm(now);
@@ -1120,66 +1320,212 @@ impl AdmissionQueue {
         self.wake_threads(state, false)
     }
 
-    /// Queue the proofs a proposal's execution of an unfinalized ancestor
-    /// missed, the one it stopped at first: behind the submissions finalized
-    /// frames wait on, ahead of the rest. The set replaces what an earlier
-    /// attempt left queued. The ancestor's leader chose the others, so at
-    /// most [`MAX_ANCESTOR_PROOFS`] and [`MAX_ANCESTOR_BYTES`] of a set are
-    /// queued, and none past the queue's bounds; the first always is. So
-    /// every attempt clears the proof that stopped it, however many the
-    /// ancestor carries, and a finalized frame waits for the verifications
-    /// already running, never for the set. How many are queued or verifying:
-    /// 0 when the first keeps failing to verify, as none of the others gets
-    /// the proposal past it.
-    pub fn offer_ancestor(self: &Arc<Self>, proofs: Vec<AncestorProof>) -> usize {
+    /// Queue the proofs a GLOBAL proposal or vote lacks: behind the
+    /// submissions finalized frames wait on, ahead of the rest, those this
+    /// node's pool holds before the others and, for a proposal (`stopped`),
+    /// the first, which its attempt stopped at, before all. Each stays queued
+    /// while something here holds it, whichever view asks next, and a proof
+    /// that keeps failing leaves the others queued. A leader chose them, so at
+    /// most [`MAX_ANCESTOR_PROOFS`] and [`MAX_ANCESTOR_BYTES`] of one offer
+    /// are queued at once, at most [`MAX_HELD_PROOFS`] and [`MAX_HELD_BYTES`]
+    /// in all, and none past the queue's bounds; the one a proposal stopped at
+    /// always is. So every attempt clears the proof that stopped it, however
+    /// many the ancestor carries, and a finalized frame waits for the
+    /// verifications already running, never for these. How many of `proofs`
+    /// are queued or verifying.
+    pub fn offer_ancestor(self: &Arc<Self>, proofs: Vec<AncestorProof>, stopped: bool) -> usize {
+        self.drop_unheld();
+        let proofs: Vec<(AncestorProof, Hold)> = proofs
+            .into_iter()
+            .map(|proof| {
+                let hold = (proof.held)();
+                (proof, hold)
+            })
+            .collect();
+        let asked: HashSet<[u8; 32]> = proofs.iter().map(|(proof, _)| proof.digest).collect();
+        let foreign = self.foreign_queued(&asked);
+        let mut foreign = foreign.into_iter();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.prune_warm(Instant::now());
-        state.ancestry = proofs.iter().map(|proof| proof.digest).collect();
-        let at = state.wanted_queued();
-        for _ in 0..state.ancestors_queued() {
-            // One offered again below takes its new place, not dropped.
-            if state.ancestry.contains(&state.queue[at].digest) {
-                state.unqueue(at);
-            } else {
-                state.drop_at(at);
-            }
-        }
-        if proofs
-            .first()
-            .is_none_or(|first| state.failed(&first.digest) >= MAX_FAILURES)
-        {
-            return 0;
-        }
         let (mut taken, mut taken_bytes) = (0, 0);
-        for (index, proof) in proofs.into_iter().enumerate() {
-            taken_bytes += proof.bytes;
-            if index > 0 && (taken >= MAX_ANCESTOR_PROOFS || taken_bytes > MAX_ANCESTOR_BYTES) {
-                break;
-            }
-            if state.failed(&proof.digest) >= MAX_FAILURES {
+        for (index, (proof, hold)) in proofs.into_iter().enumerate() {
+            let first = stopped && index == 0;
+            let ahead = first || hold == Hold::Pool;
+            let digest = proof.digest;
+            if state.pending.contains(&digest) {
+                // Queued or verifying since an earlier attempt or view, which
+                // may have asked for another frame.
+                state.holders.insert(digest, Holder::By(proof.held));
+                if first && !state.wanted.contains(&digest) {
+                    let index = state.queue.iter().position(|item| item.digest == digest);
+                    if let Some(item) = index.and_then(|index| state.queue.remove(index)) {
+                        state.queue_ancestor(
+                            Item {
+                                warm: None,
+                                seat: false,
+                                undesignated: false,
+                                ancestor: true,
+                                ahead,
+                                ..item
+                            },
+                            true,
+                        );
+                    }
+                }
+                taken += 1;
+                taken_bytes += proof.bytes;
                 continue;
             }
-            // Verifying since an earlier attempt otherwise.
-            if !state.pending.contains(&proof.digest) {
-                if !self.make_room(&mut state, proof.bytes, Lane::Ancestor) && index > 0 {
-                    break;
-                }
-                state.enqueue(
-                    proof.digest,
-                    proof.bytes,
-                    1,
-                    proof.job,
-                    Lane::Ancestor,
-                    None,
-                );
+            let item = Item {
+                digest,
+                arrived: Instant::now(),
+                bytes: proof.bytes,
+                attempts: 0,
+                operations: 1,
+                job: proof.job,
+                warm: None,
+                seat: false,
+                undesignated: false,
+                ancestor: true,
+                ahead,
+            };
+            if state.failed(&digest) >= MAX_FAILURES {
+                // Verified again once due; the others do not wait for it.
+                state.holders.insert(digest, Holder::By(proof.held));
+                state.set_aside(item);
+                continue;
             }
+            if taken > 0
+                && (taken >= MAX_ANCESTOR_PROOFS || taken_bytes + proof.bytes > MAX_ANCESTOR_BYTES)
+            {
+                break;
+            }
+            let room = state.held_room(proof.bytes, &mut foreign)
+                && self.make_room(&mut state, proof.bytes, Lane::Ancestor);
+            if !room && !first {
+                break;
+            }
+            state.queue_ancestor(item, first);
+            state.holders.insert(digest, Holder::By(proof.held));
+            state.pending.insert(digest);
+            state.bytes += proof.bytes;
+            state.window.ancestors += 1;
+            state.window.queued += 1;
             taken += 1;
+            taken_bytes += proof.bytes;
         }
         if self.wake_threads(state, true) {
             taken
         } else {
             0
         }
+    }
+
+    /// Queued proofs GLOBAL consensus lacks, each with what holds it now.
+    fn ancestor_holds(&self) -> Vec<([u8; 32], Hold)> {
+        let queued: Vec<_> = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let lane = state.queue.iter().filter(|item| item.ancestor);
+            lane.map(|item| (item.digest, state.holders.get(&item.digest).cloned()))
+                .collect()
+        };
+        queued
+            .into_iter()
+            .map(|(digest, holder)| (digest, self.hold(holder.as_ref())))
+            .collect()
+    }
+
+    /// Drop the queued proofs GLOBAL consensus lacked that nothing here holds
+    /// any longer.
+    fn drop_unheld(&self) {
+        for (digest, hold) in self.ancestor_holds() {
+            if hold != Hold::Nothing {
+                continue;
+            }
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.drop_ancestor(&digest);
+        }
+    }
+
+    /// The queued proofs only another leader's frame carries, oldest first,
+    /// but for those `asked` for now.
+    fn foreign_queued(&self, asked: &HashSet<[u8; 32]>) -> Vec<[u8; 32]> {
+        let holds = self.ancestor_holds().into_iter();
+        holds
+            .filter(|(digest, hold)| *hold == Hold::Frame && !asked.contains(digest))
+            .map(|(digest, _)| digest)
+            .collect()
+    }
+
+    /// Take the submissions due for another verification after
+    /// [`MAX_FAILURES`] back into the queue, at the back of their lane; one
+    /// nothing here holds any longer is forgotten.
+    fn readmit_due(&self) {
+        let now = Instant::now();
+        let due: Vec<_> = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let due = |item: &&Item| state.due(&item.digest).is_none_or(|due| due <= now);
+            let aside = state.aside.iter().filter(due);
+            aside
+                .map(|item| (item.digest, state.holders.get(&item.digest).cloned()))
+                .collect()
+        };
+        for (digest, holder) in due {
+            let hold = self.hold(holder.as_ref());
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(index) = state.aside.iter().position(|item| item.digest == digest) else {
+                continue;
+            };
+            let Some(item) = state.aside.remove(index) else {
+                continue;
+            };
+            if state.pending.contains(&digest) {
+                // Offered again meanwhile.
+                continue;
+            }
+            if hold == Hold::Nothing {
+                state.holders.remove(&digest);
+                continue;
+            }
+            state.pending.insert(digest);
+            state.bytes += item.bytes;
+            state.window.retried += 1;
+            if item.ancestor {
+                state.queue_ancestor(item, false);
+            } else {
+                state.queue_arrival(item);
+            }
+        }
+    }
+
+    /// Have this node hold `digest` for as long as the queue lives.
+    #[cfg(test)]
+    pub(crate) fn hold_here(&self, digest: [u8; 32]) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .holders
+            .insert(digest, Holder::By(Arc::new(|| Hold::Pool)));
+    }
+
+    /// Make every submission set aside due now, as if its pause had passed.
+    #[cfg(test)]
+    pub(crate) fn end_pauses(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        state
+            .failures
+            .values_mut()
+            .for_each(|failed| failed.due = now);
+        drop(state);
+        self.wake.notify_all();
+    }
+
+    /// The pause before `digest`'s next verification, if it is set aside.
+    #[cfg(test)]
+    pub(crate) fn pause_of(&self, digest: &[u8; 32]) -> Option<Duration> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let aside = state.aside.iter().any(|item| &item.digest == digest);
+        aside.then(|| state.failures.get(digest).map(|failed| failed.pause))?
     }
 
     /// Drop what `lane` may push out until `bytes` more fit the queue's
@@ -1213,12 +1559,12 @@ impl AdmissionQueue {
             } else if lane == Lane::Frame {
                 // Only submissions finalized frames wait on, bounded by the
                 // finalized frames this node holds, and the bounded proofs
-                // of one ancestor are queued: admit this one too.
+                // GLOBAL consensus lacks are queued: admit this one too.
                 break;
             } else {
-                // A seat prewarm is offered again once there is room, an
-                // ancestor's proof by the next attempt: a refusal, not a
-                // drop.
+                // A seat prewarm is offered again once there is room, a
+                // proof GLOBAL consensus lacks by the next attempt or vote: a
+                // refusal, not a drop.
                 if !matches!(lane, Lane::Seat | Lane::Ancestor) {
                     state.window.dropped += 1;
                 }
@@ -1258,6 +1604,8 @@ impl AdmissionQueue {
                 state.queue.clear();
                 state.pending.clear();
                 state.wanted.clear();
+                state.aside.clear();
+                state.holders.clear();
                 state.bytes = 0;
                 return false;
             }
@@ -1336,6 +1684,14 @@ impl AdmissionQueue {
         }
     }
 
+    /// How many verifications of `digest` failed here.
+    pub(crate) fn failures(&self, digest: &[u8; 32]) -> u8 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .failed(digest)
+    }
+
     /// Whether `digest` is queued or verifying.
     pub fn pending(&self, digest: &[u8; 32]) -> bool {
         self.state
@@ -1388,13 +1744,30 @@ impl AdmissionQueue {
 
     /// [`Self::run_one`], with what the verification found.
     fn run_next(&self) -> Option<PreverifyCounts> {
-        let (mut item, for_frame) = {
+        self.readmit_due();
+        let (mut item, for_frame) = loop {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.prune_warm(Instant::now());
             let item = state.queue.pop_front()?;
             state.bytes -= item.bytes;
-            let for_frame = item.last || state.wanted.contains(&item.digest);
-            (item, for_frame)
+            if state.wanted.contains(&item.digest) {
+                break (item, true);
+            }
+            if !item.ancestor {
+                break (item, false);
+            }
+            let holder = state.holders.get(&item.digest).cloned();
+            drop(state);
+            if self.hold(holder.as_ref()) != Hold::Nothing {
+                break (item, false);
+            }
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.wanted.contains(&item.digest) {
+                break (item, true);
+            }
+            state.finish(&item.digest);
+            state.window.dropped += 1;
+            state.window.ancestors_dropped += 1;
         };
         // A panicking verification counts as one failed in the worker, so
         // the thread keeps verifying the queue frames wait on.
@@ -1427,13 +1800,10 @@ impl AdmissionQueue {
         }
         let wanted = state.wanted.contains(&item.digest);
         // A warm-up or seat prewarm no frame waits on goes back only while
-        // worth verifying, and within its lane's bound; an ancestor's proof
-        // only while the newest attempt lacks it.
+        // worth verifying, and within its lane's bound. A proof GLOBAL
+        // consensus lacks does while something here holds it, which its next
+        // turn asks.
         let mut goes_back = match item.warm.as_ref() {
-            _ if item.ancestor => {
-                state.ancestry.contains(&item.digest)
-                    && state.ancestors_queued() < MAX_ANCESTOR_PROOFS
-            }
             Some(warm) if !wanted => {
                 state.warm_live(warm, now)
                     && if item.seat {
@@ -1450,68 +1820,55 @@ impl AdmissionQueue {
             goes_back = true;
         }
         let failures = if counts.unavailable > 0 {
-            state.note_failure(item.digest, self.failure_entries)
+            state.note_failure(item.digest, now, self.failure_entries)
         } else {
             if counts.busy == 0 {
                 state.forget_failures(&item.digest);
             }
             0
         };
-        if failures > MAX_FAILURES {
-            state.finish(&item.digest);
-            warn!(
-                scope = "this process's proof worker",
-                submission = %hex::encode(&item.digest[..8]),
-                operations = item.operations,
-                failures,
-                action = "this node declines the proposals carrying it, and materializes no frame that carries it, \
-                          until its verdict is known here; check this process's proof worker (proofWorker \
-                          settings, memory, CPU) and restart the node",
-                "confidential proofs of a submission failed to verify here once more, the way a finalized frame \
-                 verifies them"
-            );
-        } else if failures == MAX_FAILURES {
-            if item.ancestor {
-                state.finish(&item.digest);
+        if failures >= MAX_FAILURES {
+            let retry_secs = state
+                .due(&item.digest)
+                .map_or(0, |due| due.saturating_duration_since(now).as_secs());
+            if failures == MAX_FAILURES {
+                state.window.released += 1;
+                warn!(
+                    scope = "this process's proof worker",
+                    submission = %hex::encode(&item.digest[..8]),
+                    operations = item.operations,
+                    failures,
+                    retry_secs,
+                    action = if item.ancestor {
+                        "this node declines the GLOBAL frames carrying it, and proposes over one only once it \
+                         finalizes; it is verified again after retry_secs while this node holds it, then after \
+                         twice as long each time, up to 600 s; check this process's proof worker (proofWorker \
+                         settings, memory, CPU)"
+                    } else {
+                        "this node's proposals leave the submission out and it declines the proposals carrying it; \
+                         it is verified again after retry_secs while this node holds it, then after twice as long \
+                         each time, up to 600 s; check this process's proof worker (proofWorker settings, memory, \
+                         CPU)"
+                    },
+                    "confidential proofs of a submission failed to verify in this process's proof worker"
+                );
+            } else {
+                info!(
+                    scope = "this process's proof worker",
+                    submission = %hex::encode(&item.digest[..8]),
+                    operations = item.operations,
+                    failures,
+                    retry_secs,
+                    check = "this process's proof worker (proofWorker settings, memory, CPU)",
+                    "confidential proofs of a submission failed to verify here again"
+                );
             }
-            state.window.released += 1;
-            warn!(
-                scope = "this process's proof worker",
-                submission = %hex::encode(&item.digest[..8]),
-                operations = item.operations,
-                failures,
-                action = if item.ancestor {
-                    "this node proposes over the unfinalized frame carrying it only once that frame finalizes; \
-                     check this process's proof worker (proofWorker settings, memory, CPU)"
-                } else {
-                    "this node's proposals leave the submission out; it is verified once more here, the way a \
-                     finalized frame verifies it; if that fails too, check this process's \
-                     proof worker (proofWorker settings, memory, CPU)"
-                },
-                "confidential proofs of a submission failed to verify in this process's proof worker"
-            );
-            if !item.ancestor {
-                state.bytes += item.bytes;
-                let item = Item {
-                    last: true,
-                    warm: None,
-                    seat: false,
-                    undesignated: false,
-                    ..item
-                };
-                if wanted {
-                    state.queue_wanted(item);
-                } else {
-                    state.queue_arrival(item);
-                }
-            }
+            state.retry_later(item);
         } else if (failures > 0 || counts.busy > 0) && !goes_back {
             // A warm-up whose proposal's time passed: left to the frame that
-            // needs it, if one does. An ancestor's: to a later attempt.
+            // needs it, if one does.
             state.finish(&item.digest);
-            if item.ancestor {
-                state.window.ancestors_dropped += 1;
-            } else if item.seat {
+            if item.seat {
                 state.window.seat_prewarms_dropped += 1;
             } else {
                 state.window.warmups_dropped += 1;
@@ -1543,7 +1900,7 @@ impl AdmissionQueue {
                 ancestor: false,
                 ..item
             });
-        } else if counts.busy > 0 && (item.last || item.attempts + 1 < MAX_ATTEMPTS) {
+        } else if counts.busy > 0 && (item.ancestor || item.attempts + 1 < MAX_ATTEMPTS) {
             // Found no worker slot: try again after the rest of its lane.
             state.window.requeued += 1;
             state.bytes += item.bytes;
@@ -1552,8 +1909,9 @@ impl AdmissionQueue {
                 ..item
             };
             if item.ancestor {
-                // The proof a proposal stopped at stays ahead of the others.
-                state.queue_ancestor(item, true);
+                // The one a proposal stopped at stays ahead of the others.
+                let first = item.ahead;
+                state.queue_ancestor(item, first);
             } else if item.seat {
                 state.queue_seat(item);
             } else if item.warm.is_some() {
@@ -1561,6 +1919,12 @@ impl AdmissionQueue {
             } else {
                 state.queue_arrival(item);
             }
+        } else if counts.busy > 0 && state.failed(&item.digest) >= MAX_FAILURES {
+            // Its retry found no worker slot: after another pause.
+            if let Some(failed) = state.failures.get_mut(&item.digest) {
+                failed.due = now + failed.pause;
+            }
+            state.retry_later(item);
         } else {
             state.finish(&item.digest);
         }
@@ -1573,9 +1937,20 @@ impl AdmissionQueue {
             {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 while state.queue.is_empty() {
+                    let now = Instant::now();
+                    let due = state
+                        .aside
+                        .iter()
+                        .filter_map(|item| state.due(&item.digest));
+                    let wait = due.min().map_or(SUMMARY_INTERVAL, |due| {
+                        due.saturating_duration_since(now).min(SUMMARY_INTERVAL)
+                    });
+                    if wait.is_zero() {
+                        break;
+                    }
                     state = self
                         .wake
-                        .wait_timeout(state, SUMMARY_INTERVAL)
+                        .wait_timeout(state, wait)
                         .unwrap_or_else(|p| p.into_inner())
                         .0;
                     Self::summarize(&mut state);
@@ -1618,6 +1993,8 @@ impl AdmissionQueue {
             requeued = window.requeued,
             dropped = window.dropped,
             released = window.released,
+            retried = window.retried,
+            awaiting_retry = state.aside.len(),
             ancestors = window.ancestors,
             ancestors_dropped = window.ancestors_dropped,
             warmups = window.warmups,
@@ -1643,8 +2020,8 @@ impl AdmissionQueue {
             unneeded_after_secs = UNNEEDED_AFTER.as_secs(),
             interval_secs = SUMMARY_INTERVAL.as_secs(),
             "confidential proof admission summary: proofs of arriving submissions verified before a frame \
-             carries them, those finalized frames wait on first, then the proofs a proposal's unfinalized \
-             ancestor lacked (bounded, dropped when a newer attempt lacks others), then vote-time warm-ups (bounded, dropped \
+             carries them, those finalized frames wait on first, then the proofs GLOBAL proposals and \
+             votes lack (bounded, dropped when nothing here holds them), then vote-time warm-ups (bounded, dropped \
              when their proposal's time passed), then a joining worker's seat prewarm of its predecessor \
              session's frames (bounded, dropped when its session starts or its seat goes), then arrivals on \
              their designated shard, then arrivals on \
@@ -1901,7 +2278,9 @@ pub fn offer_submission(
     else {
         return false;
     };
-    queue.offer(digest, canonical.len(), operations, job, front) || queue.pending(&digest)
+    let queued = queue.offer(digest, canonical.len(), operations, job, front);
+    queue.keep_while_pooled(digest, canonical);
+    queued || queue.pending(&digest)
 }
 
 /// [`offer_submission`] for a finalized app-shard frame anchored at GLOBAL
@@ -1921,31 +2300,28 @@ pub fn offer_frame_submission(
     else {
         return false;
     };
-    queue.offer_for_frame(digest, canonical.len(), operations, job) || queue.pending(&digest)
+    let queued = queue.offer_for_frame(digest, canonical.len(), operations, job);
+    queue.keep_while_pooled(digest, canonical);
+    queued || queue.pending(&digest)
 }
 
-/// Queue what a proposal's execution of an unfinalized ancestor missed, the
-/// proof it stopped at first ([`AdmissionQueue::offer_ancestor`]). They run
-/// as recorded: nothing here routes or judges them again. How many are
-/// queued or verifying now.
+/// Queue the proofs a GLOBAL proposal or vote lacks, each with what holds it
+/// ([`AdmissionQueue::offer_ancestor`]; `stopped`: a proposal's attempt
+/// stopped at the first). They run as recorded: nothing here routes or judges
+/// them again. No finalized frame waits on them, so none takes the slot or
+/// the turn kept for one. How many are queued or verifying now.
 pub fn offer_missed_proofs(
     queue: &Arc<AdmissionQueue>,
-    missed: Vec<quil_execution::manager::MissedProof>,
+    missed: Vec<(quil_execution::manager::MissedProof, HeldBy)>,
+    stopped: bool,
 ) -> usize {
-    let proofs = missed.into_iter().enumerate().map(|(index, missed)| {
+    let proofs = missed.into_iter().map(|(missed, held)| {
         let proofs = missed.proofs;
         let job: AdmissionJob = Arc::new(move || {
             proofs.verify(&quil_execution::manager::PreverifyPacing {
                 parallelism: Some(1),
-                // No finalized frame waits on it: that slot stays free.
                 background: true,
-                // The one the attempt stopped at may run alone on the host:
-                // where memory admits no other, the leader still gets past.
-                frame: if index == 0 {
-                    FrameCheck::Queued
-                } else {
-                    FrameCheck::No
-                },
+                frame: FrameCheck::No,
                 ..Default::default()
             })
         });
@@ -1953,9 +2329,10 @@ pub fn offer_missed_proofs(
             digest: missed.digest,
             bytes: missed.bytes,
             job,
+            held,
         }
     });
-    queue.offer_ancestor(proofs.collect())
+    queue.offer_ancestor(proofs.collect(), stopped)
 }
 
 /// A running seat prewarm of a shard ([`AdmissionQueue::begin_seat_prewarm`]).
@@ -1995,6 +2372,7 @@ pub fn offer_seat_submission(
     let executing = quil_execution::manager::ExecutingFrame::App(anchor);
     let (operations, digest, job) = submission_job(exec, application, canonical, executing)?;
     let offer = queue.offer_seat(digest, canonical.len(), operations, job, run, frame);
+    queue.keep_while_pooled(digest, canonical);
     Some((offer, operations))
 }
 
@@ -2196,9 +2574,9 @@ pub fn offer_arrival(
         let later = quil_execution::manager::ExecutingFrame::Later;
         if let Some((operations, digest, job)) = submission_job(exec, application, canonical, later)
         {
-            if queue.offer_undesignated(digest, canonical.len(), operations, job, cost)
-                || queue.pending(&digest)
-            {
+            let queued = queue.offer_undesignated(digest, canonical.len(), operations, job, cost);
+            queue.keep_while_pooled(digest, canonical);
+            if queued || queue.pending(&digest) {
                 return ArrivalVerdict::Queued;
             }
         }
@@ -2226,8 +2604,9 @@ pub fn offer_warmup_submission(
         .held
         .then(|| arrival(&digest).map_or_else(Instant::now, |(at, _)| at));
     let of = (proposal.shard, proposal.frame);
-    queue.offer_warmup_held(digest, canonical.len(), operations, job, of, held)
-        || queue.pending(&digest)
+    let queued = queue.offer_warmup_held(digest, canonical.len(), operations, job, of, held);
+    queue.keep_while_pooled(digest, canonical);
+    queued || queue.pending(&digest)
 }
 
 #[cfg(test)]
@@ -2369,8 +2748,7 @@ mod tests {
         assert!(queue.offer([2; 32], 10, 1, job(&runs, verified()), false));
         while queue.run_one() {}
         assert!(queue.released(&[1; 32]) && !queue.pending(&[1; 32]));
-        // With the last one, the way a frame verifies it.
-        assert_eq!(queue.stats().counts.unavailable, MAX_FAILURES as usize + 1);
+        assert_eq!(queue.stats().counts.unavailable, MAX_FAILURES as usize);
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         let queue = AdmissionQueue::new(8, 1 << 20, true);
         assert!(queue.offer([3; 32], 10, 1, panicking, false));
@@ -2456,8 +2834,8 @@ mod tests {
         assert!(queue.run_one());
         assert!(queue.pending(&[8; 32]) && !queue.released(&[8; 32]));
         while queue.run_one() {}
-        // With the last one, and the other submission's.
-        assert_eq!(runs.load(Ordering::SeqCst), MAX_FAILURES as usize + 2);
+        // And the other submission's.
+        assert_eq!(runs.load(Ordering::SeqCst), MAX_FAILURES as usize + 1);
         assert!(queue.released(&[8; 32]));
         assert!(!queue.pending(&[8; 32]));
         assert_eq!(queue.stats().released, 1);
@@ -2692,107 +3070,159 @@ mod tests {
             .collect()
     }
 
-    /// Ancestor proofs of `bytes` each, named by `digests`, in that order.
-    fn ancestry(
+    /// Proofs of `bytes` each, named by `digests`, in that order, that `hold`
+    /// says something here holds.
+    fn proofs(
         digests: std::ops::Range<u8>,
         bytes: usize,
         job: &AdmissionJob,
+        hold: Hold,
     ) -> Vec<AncestorProof> {
         digests
             .map(|n| AncestorProof {
                 digest: [n; 32],
                 bytes,
                 job: job.clone(),
+                held: Arc::new(move || hold),
             })
             .collect()
     }
 
-    /// Whatever its leader put in an ancestor, the proof an attempt stopped
+    /// Whatever its leader put in an ancestor, the proof a proposal stopped
     /// at is queued first, the others within a bound, all behind frames'
-    /// jobs, which are never refused or pushed out for them; a newer
-    /// attempt's set replaces the last one's.
+    /// jobs, which are never refused or pushed out for them.
     #[test]
     fn an_ancestors_proofs_are_bounded_behind_frames_and_the_missed_one_first() {
         let runs = Arc::new(AtomicUsize::new(0));
         let job = job(&runs, verified());
+        let foreign = |digests, bytes| proofs(digests, bytes, &job, Hold::Frame);
         let queue = AdmissionQueue::new(MAX_BUNDLES, MAX_BYTES, false);
         assert!(queue.offer([200; 32], 1, 1, job.clone(), false));
         assert_eq!(
-            queue.offer_ancestor(ancestry(0..60, 1, &job)),
+            queue.offer_ancestor(foreign(0..60, 1), true),
             MAX_ANCESTOR_PROOFS,
             "ANCESTOR PROOFS UNBOUNDED"
         );
         assert!(queue.offer_for_frame([201; 32], 1, 1, job.clone()));
-        let expected = |set: std::ops::Range<u8>| -> Vec<[u8; 32]> {
-            let set = set.map(|n| [n; 32]);
-            [[201; 32]]
-                .into_iter()
-                .chain(set)
-                .chain([[200; 32]])
-                .collect()
-        };
-        assert_eq!(order(&queue), expected(0..16), "frame, ancestor, arrival");
-        assert_eq!(queue.offer_ancestor(ancestry(10..12, 1, &job)), 2);
-        assert_eq!(order(&queue), expected(10..12), "the newest attempt's set");
-        assert_eq!(queue.stats().ancestors_dropped, 14);
-        assert!(!queue.pending(&[0; 32]), "a dropped one is not pending");
+        let expected: Vec<[u8; 32]> = [201]
+            .into_iter()
+            .chain(0..16)
+            .chain([200])
+            .map(|n| [n; 32])
+            .collect();
+        assert_eq!(order(&queue), expected, "frame, ancestor, arrival");
 
         // Bytes: the first whatever its size, the others within the bound.
         let half = MAX_ANCESTOR_BYTES / 2;
-        assert_eq!(queue.offer_ancestor(ancestry(20..30, half, &job)), 2);
+        let bytes = AdmissionQueue::new(MAX_BUNDLES, MAX_BYTES, false);
+        assert_eq!(bytes.offer_ancestor(foreign(20..30, half), true), 2);
         let over = MAX_ANCESTOR_BYTES + 1;
-        assert_eq!(queue.offer_ancestor(ancestry(30..40, over, &job)), 1);
+        assert_eq!(bytes.offer_ancestor(foreign(30..40, over), true), 1);
 
         // A queue full of frames' jobs: the first is still queued, and no
-        // job of theirs makes room for it.
+        // job of theirs makes room for it; a vote's takes no such place.
         let full = AdmissionQueue::new(2, MAX_BYTES, false);
         for n in 201..203 {
             assert!(full.offer_for_frame([n; 32], 1, 1, job.clone()));
         }
-        assert_eq!(full.offer_ancestor(ancestry(0..5, 1, &job)), 1);
+        assert_eq!(full.offer_ancestor(foreign(0..5, 1), false), 0);
+        assert_eq!(full.offer_ancestor(foreign(0..5, 1), true), 1);
         assert_eq!(order(&full), [[201; 32], [202; 32], [0; 32]]);
-        assert!(full.offer_for_frame([203; 32], 1, 1, job));
+        assert!(full.offer_for_frame([203; 32], 1, 1, job.clone()));
         assert_eq!(full.queued_ahead(&[203; 32]), Some(2));
     }
 
-    /// An ancestor's proof that found no worker slot keeps its place while
-    /// the newest attempt lacks it, and gives up after its attempts; one
-    /// that keeps failing in the worker ends what the queue does for the
-    /// ancestor.
+    /// The next view's vote keeps the checks the last one queued: each stays
+    /// while something here holds it. Only when the bound on them all is
+    /// reached do those no pool of this node holds leave, the oldest first.
     #[test]
-    fn an_ancestors_proof_is_retried_in_place_within_its_attempts() {
+    fn the_next_views_vote_keeps_the_last_ones_checks() {
         let runs = Arc::new(AtomicUsize::new(0));
+        let job = job(&runs, verified());
         let queue = AdmissionQueue::new(MAX_BUNDLES, MAX_BYTES, false);
         assert_eq!(
-            queue.offer_ancestor(ancestry(0..2, 1, &job(&runs, busy()))),
+            queue.offer_ancestor(proofs(0..2, 1, &job, Hold::Frame), false),
             2
         );
-        for _ in 1..MAX_ATTEMPTS {
-            assert!(queue.run_one());
-            assert_eq!(order(&queue), [[0; 32], [1; 32]]);
-        }
-        assert!(queue.run_one());
-        assert_eq!(order(&queue), [[1; 32]], "its attempts are spent");
-        assert!(!queue.pending(&[0; 32]));
-
-        let failing = PreverifyCounts {
-            operations: 1,
-            unavailable: 1,
-            ..Default::default()
-        };
         assert_eq!(
-            queue.offer_ancestor(ancestry(5..6, 1, &job(&runs, failing))),
+            queue.offer_ancestor(proofs(10..12, 1, &job, Hold::Frame), false),
+            2
+        );
+        assert_eq!(
+            order(&queue),
+            [[0; 32], [1; 32], [10; 32], [11; 32]],
+            "LAST VIEW'S CHECK DROPPED: another view's vote replaced it"
+        );
+        // This node's own go ahead of them.
+        assert_eq!(
+            queue.offer_ancestor(proofs(20..21, 1, &job, Hold::Pool), false),
             1
         );
+        assert_eq!(order(&queue)[0], [20; 32]);
+        for start in (30..94).step_by(MAX_ANCESTOR_PROOFS) {
+            let end = start + MAX_ANCESTOR_PROOFS as u8;
+            let more = proofs(start..end, 1, &job, Hold::Pool);
+            queue.offer_ancestor(more, false);
+        }
+        assert_eq!(order(&queue).len(), MAX_HELD_PROOFS, "the bound on all");
+        for foreign in [0, 1, 10, 11] {
+            assert!(!queue.pending(&[foreign; 32]), "foreign ones leave first");
+        }
+        assert!(queue.pending(&[20; 32]), "one this node's pool holds left");
+    }
+
+    /// A check nothing here holds any longer is not run.
+    #[test]
+    fn a_check_nothing_holds_is_dropped() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(Mutex::new(Hold::Frame));
+        let queue = AdmissionQueue::new(MAX_BUNDLES, MAX_BYTES, false);
+        let mut offered = proofs(0..1, 1, &job(&runs, verified()), Hold::Frame);
+        offered[0].held = {
+            let held = held.clone();
+            Arc::new(move || *held.lock().unwrap())
+        };
+        assert_eq!(queue.offer_ancestor(offered, false), 1);
+        *held.lock().unwrap() = Hold::Nothing;
+        assert!(!queue.run_one());
+        assert!(!queue.pending(&[0; 32]));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(queue.stats().ancestors_dropped, 1);
+    }
+
+    /// A proof a proposal stopped at that found no worker slot keeps its
+    /// place. One that keeps failing leaves the others queued, and is
+    /// verified again only after its pause.
+    #[test]
+    fn a_spent_proof_leaves_the_others_queued() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let queue = AdmissionQueue::new(MAX_BUNDLES, MAX_BYTES, false);
+        let none_free = proofs(0..2, 1, &job(&runs, busy()), Hold::Frame);
+        assert_eq!(queue.offer_ancestor(none_free, true), 2);
+        for _ in 0..2 * MAX_ATTEMPTS {
+            assert!(queue.run_one());
+            assert_eq!(order(&queue).len(), 2, "a busy check left the queue");
+        }
+
+        let queue = AdmissionQueue::new(MAX_BUNDLES, MAX_BYTES, false);
+        let failing = proofs(5..6, 1, &job(&runs, failed()), Hold::Frame);
+        assert_eq!(queue.offer_ancestor(failing, true), 1);
         for _ in 0..MAX_FAILURES {
             assert!(queue.run_one());
         }
-        assert!(order(&queue).is_empty(), "released");
+        assert!(order(&queue).is_empty(), "spent");
+        let all = proofs(5..9, 1, &job(&runs, verified()), Hold::Frame);
         assert_eq!(
-            queue.offer_ancestor(ancestry(5..9, 1, &job(&runs, verified()))),
-            0,
-            "none of the others gets the proposal past it"
+            queue.offer_ancestor(all, false),
+            3,
+            "SPENT PROOF BLOCKS THE REST"
         );
+        assert_eq!(order(&queue), [[6; 32], [7; 32], [8; 32]]);
+        assert_eq!(queue.pause_of(&[5; 32]), Some(FIRST_RETRY));
+        while queue.run_one() {}
+        queue.end_pauses();
+        while queue.run_one() {}
+        assert_eq!(queue.pause_of(&[5; 32]), Some(FIRST_RETRY * 2));
     }
 
     fn warm_queue(max_bundles: usize, max_bytes: usize, max_warmups: usize) -> Arc<AdmissionQueue> {
@@ -2982,35 +3412,59 @@ mod tests {
         assert!(queue.pending(&[0xaa; 32]) && !queue.pending(&[0x77; 32]));
     }
 
-    /// Past its last failed attempt a submission is verified once more, as a
-    /// finalized frame verifies it, however busy the worker is: what it finds
-    /// decides it.
+    /// Past its last failed attempt a submission this node holds is verified
+    /// again after 60 s, then after twice as long each time up to 600 s, and
+    /// never as a finalized frame verifies it: no frame waits on it. One
+    /// nothing here holds any longer is forgotten.
     #[test]
-    fn a_failed_submission_is_verified_once_more_as_a_frame_verifies_it() {
-        for ends in [verified(), failed()] {
-            let queue = AdmissionQueue::new(8, 1 << 20, false);
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let log = seen.clone();
-            let verdict = ends.unavailable == 0;
-            let job: AdmissionJob = Arc::new(move || {
-                let mut seen = log.lock().unwrap();
-                seen.push(verifying_for_frame());
-                match seen.len() {
-                    1..=3 => failed(),
-                    4..=8 => busy(),
-                    _ => ends,
-                }
-            });
-            assert!(queue.offer([7; 32], 10, 1, job.clone(), false));
-            while queue.run_one() {}
+    fn a_failed_submission_this_node_holds_is_verified_again_later() {
+        let queue = AdmissionQueue::new(8, 1 << 20, false);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let job: AdmissionJob = Arc::new(move || {
+            let mut seen = log.lock().unwrap();
+            seen.push(verifying_for_frame());
+            if seen.len() < 9 {
+                failed()
+            } else {
+                verified()
+            }
+        });
+        assert!(queue.offer([7; 32], 10, 1, job.clone(), false));
+        queue.hold_here([7; 32]);
+        while queue.run_one() {}
+        assert_eq!(seen.lock().unwrap().len(), MAX_FAILURES as usize);
+        for pause in [60, 120, 240, 480, 600] {
+            assert!(queue.released(&[7; 32]));
+            assert!(!queue.pending(&[7; 32]), "nothing waits on it");
             assert_eq!(
-                *seen.lock().unwrap(),
-                [vec![false; 3], vec![true; 6]].concat(),
-                "NO LAST VERIFICATION: how each attempt was verified"
+                queue.pause_of(&[7; 32]),
+                Some(Duration::from_secs(pause)),
+                "NO TIMED RETRY: the pause after a failure"
             );
-            assert_eq!(queue.released(&[7; 32]), !verdict);
-            assert_eq!(queue.offer([7; 32], 10, 1, job, false), verdict);
+            assert!(!queue.offer([7; 32], 10, 1, job.clone(), false));
+            assert!(!queue.run_one(), "verified before its pause ended");
+            queue.end_pauses();
+            assert!(queue.run_one(), "NO TIMED RETRY: not verified when due");
         }
+        queue.end_pauses();
+        assert!(queue.run_one());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [false; 9],
+            "RUN AS A FRAME: no frame waited on it"
+        );
+        assert!(!queue.released(&[7; 32]), "a success ends it");
+        assert_eq!(queue.stats().retried, 6);
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let spent = self::job(&runs, failed());
+        assert!(queue.offer([8; 32], 10, 1, spent, false));
+        while queue.run_one() {}
+        queue.end_pauses();
+        assert!(!queue.run_one(), "nothing here holds it");
+        assert_eq!(queue.pause_of(&[8; 32]), None);
+        assert_eq!(runs.load(Ordering::SeqCst), MAX_FAILURES as usize);
     }
 
     /// A joiner's seat prewarm queues behind the submissions frames wait on

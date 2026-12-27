@@ -47,6 +47,7 @@ pub mod global_catch_up;
 pub mod global_finalization;
 mod global_frame_size;
 pub mod global_proof_lane;
+mod global_proposal_pause;
 pub mod global_stall;
 pub mod global_view_refresh;
 mod gossip_frames;

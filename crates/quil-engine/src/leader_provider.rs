@@ -228,6 +228,10 @@ pub(crate) const RELEASED_HERE: &str = "confidential proof released here";
 /// until then it is held as long as the mempool keeps any message.
 pub(crate) const REFUSED_HERE: &str =
     "confidential operation refused by current state before its proof";
+/// Held-message bucket: a recent GLOBAL proposal carried the message's
+/// confidential operation and did not finalize yet
+/// ([`crate::global_proposal_pause`]).
+pub(crate) const PAUSED_HERE: &str = "confidential operation paused after a proposal carried it";
 
 /// What a leader does with a GLOBAL message's confidential proofs
 /// ([`GlobalLeaderProvider::confidential_gate`]).
@@ -889,6 +893,9 @@ pub struct GlobalLeaderProvider {
     /// leader holds back ([`crate::global_proof_lane`]). `None`: they are
     /// held and offered nowhere.
     proof_lane: Option<Arc<crate::global_proof_lane::GlobalProofLane>>,
+    /// The confidential operations recent proposals carried, which this
+    /// leader's next proposals leave out for a while.
+    pauses: Arc<crate::global_proposal_pause::ProposalPauses>,
     /// What the public mempool held when this execution-branch leader's
     /// proposal copied it ([`MessageCollector::take_proposal_pool`]), for
     /// the proposal line.
@@ -1112,6 +1119,7 @@ impl GlobalLeaderProvider {
         leader.body_fetch = self.body_fetch.clone();
         leader.proof_settlement = self.proof_settlement.clone();
         leader.proof_lane = self.proof_lane.clone();
+        leader.pauses = self.pauses.clone();
         leader.pool = self.message_collector.take_proposal_pool();
         leader.mempool = Some((self.message_collector.clone(), ancestors.base));
         Ok(leader)
@@ -1158,6 +1166,7 @@ impl GlobalLeaderProvider {
             body_fetch: None,
             proof_settlement: None,
             proof_lane: None,
+            pauses: Default::default(),
             pool: None,
             mempool: None,
             carried_only: std::sync::Mutex::new(None),
@@ -1253,6 +1262,16 @@ impl GlobalLeaderProvider {
         self
     }
 
+    /// The pauses of the confidential operations proposals carried.
+    pub(crate) fn pauses(&self) -> &crate::global_proposal_pause::ProposalPauses {
+        &self.pauses
+    }
+
+    /// The mempool this leader proposes from.
+    pub(crate) fn pool(&self) -> &Arc<MessageCollector> {
+        &self.message_collector
+    }
+
     /// Offer the confidential proofs this leader holds back to `lane`.
     pub fn with_proof_lane(
         mut self,
@@ -1323,6 +1342,14 @@ impl GlobalLeaderProvider {
                         == Settlement::Unsettled =>
                 {
                     ConfidentialGate::Hold(quil_execution::manager::NOT_VERIFIED_HERE_YET)
+                }
+                _ if !self.pauses.is_empty()
+                    && validator
+                        .vote_operations(ExecutingFrame::Global(frame_number), &pair)
+                        .iter()
+                        .any(|operation| self.pauses.paused(&operation.digest)) =>
+                {
+                    ConfidentialGate::Hold(PAUSED_HERE)
                 }
                 _ => ConfidentialGate::Proceed,
             },

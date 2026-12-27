@@ -578,8 +578,9 @@ fn a_proposal_past_a_missed_proof_starts_from_the_ancestors_below_it() {
     assert!(matches!(after, Ok(2)), "{after:?}");
 }
 
-/// A vote that stops at an ancestor because its proof worker failed, which
-/// says nothing about the ancestor, leaves the ones below it executed too.
+/// A vote that stops at an ancestor whose check the proof worker failed,
+/// which says nothing about the ancestor, leaves the ones below it executed
+/// too.
 #[test]
 fn a_vote_past_a_failed_worker_starts_from_the_ancestors_below_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -595,7 +596,10 @@ fn a_vote_past_a_failed_worker_starts_from_the_ancestors_below_it() {
             .is_err_and(|error| error.is_execution_unavailable()),
         "PREFIX-SETUP: {failed:?}"
     );
+    queue_ran();
     std::fs::write(&script, works).unwrap();
+    crate::admission_verify::global().end_pauses();
+    queue_ran();
     let next = prepared(&rig, &executor, &second, false);
     assert!(
         matches!(next, Ok(1)),

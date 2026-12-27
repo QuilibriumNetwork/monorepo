@@ -94,6 +94,21 @@ pub struct MissedProof {
     pub proofs: ResolvedProofs,
 }
 
+/// One confidential operation of a GLOBAL frame as a vote on it asks
+/// ([`ExecutionEngineManager::vote_operations`]).
+pub struct VoteOperation {
+    /// Its identity, as [`MissedProof::digest`].
+    pub digest: [u8; 32],
+    /// Its bytes.
+    pub bytes: usize,
+    /// Which of the asked bundles carries it.
+    pub bundle: usize,
+    /// Where it stands here, alone: never [`ConfidentialStanding::Clear`].
+    pub standing: ConfidentialStanding,
+    /// It alone, ready to verify, when it is uncached.
+    pub proofs: Option<ResolvedProofs>,
+}
+
 /// What a cached-only execution on this thread missed so far.
 #[cfg(feature = "native-proof")]
 #[derive(Default)]
@@ -236,6 +251,71 @@ impl ExecutionEngineManager {
         {
             let _ = (frame, bundles);
             None
+        }
+    }
+
+    /// Where each confidential operation of `bundles`, executed by `frame`,
+    /// stands on this node, in execution order. Judged one by one, so that a
+    /// rejected operation hides no unchecked one, as it does in
+    /// [`Self::confidential_standing_for`]. An application without an engine
+    /// here refuses its operations, though an earlier one of the frame may
+    /// deploy it.
+    pub fn vote_operations(
+        &self,
+        frame: ExecutingFrame,
+        bundles: &[(Vec<u8>, Vec<u8>)],
+    ) -> Vec<VoteOperation> {
+        #[cfg(feature = "native-proof")]
+        {
+            let verifier = self.token_verifier();
+            let mut asked = Vec::new();
+            for (bundle, pair) in bundles.iter().enumerate() {
+                let deployed = self.select_engine(&pair.0).is_ok();
+                for operation in
+                    self.token_operations(std::slice::from_ref(pair), |address| address.len() >= 32)
+                {
+                    let digest = operation_digest(&operation);
+                    let bytes = operation.1.len();
+                    let mut proofs = None;
+                    let standing = match &verifier {
+                        None => ConfidentialStanding::NoVerifier,
+                        Some((policy, worker)) => {
+                            let (address, body, tp) = &operation;
+                            if policy.verdict_rejected(address, body, *tp) {
+                                ConfidentialStanding::Rejected
+                            } else if policy.verdict_cached(address, body, *tp) {
+                                ConfidentialStanding::Cached
+                            } else if !deployed
+                                || self.proof_refused(&policy.network, address, body, *tp, frame)
+                            {
+                                ConfidentialStanding::Refused
+                            } else {
+                                proofs
+                                    .insert(ResolvedProofs {
+                                        policy: *policy,
+                                        worker: worker.clone(),
+                                        operations: vec![operation],
+                                        left_out: false,
+                                    })
+                                    .standing()
+                            }
+                        }
+                    };
+                    asked.push(VoteOperation {
+                        digest,
+                        bytes,
+                        bundle,
+                        standing,
+                        proofs,
+                    });
+                }
+            }
+            asked
+        }
+        #[cfg(not(feature = "native-proof"))]
+        {
+            let _ = (frame, bundles);
+            Vec::new()
         }
     }
 

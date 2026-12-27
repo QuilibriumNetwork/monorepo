@@ -2,8 +2,8 @@
 //! shut. A committee of mainnet's size since its succession, each member with
 //! its own store, its real proposer, voter and finalization, and its own proof
 //! worker, goes view by view; a member's worker ends only once the test opens
-//! that member's gate. A member counts as waiting once its check runs behind
-//! the shut gate or its vote is put off, never after a time.
+//! that member's gate. A member counts as waiting once its vote is put off for
+//! a check behind the shut gate, never after a time.
 use super::*;
 use quil_execution::token_intrinsic::dispatch::TokenPolicy;
 use std::collections::VecDeque;
@@ -111,6 +111,7 @@ impl Node {
         index: usize,
         signer: &Arc<quil_crypto::FalconSigner>,
         prover: Arc<dyn FrameProver>,
+        verifies: bool,
     ) -> Arc<Self> {
         std::fs::create_dir(&dir).unwrap();
         // The process keeps verdicts by what the policy verifies under: a
@@ -121,7 +122,7 @@ impl Node {
         let fixture = token_fixture_under(
             policy,
             signer.public_key(),
-            Some(gated_worker(&dir)),
+            verifies.then(|| gated_worker(&dir)),
             stubs.key_manager,
             |crdt| {
                 legacy_coin(Some(crdt));
@@ -145,9 +146,16 @@ impl Node {
         self.dir.join("gate").exists()
     }
 
-    /// Whether its GLOBAL execution is held by a check behind its shut gate.
+    /// Whether its publication of a finalized frame, which verifies what that
+    /// carries, waits behind its shut gate.
     fn is_held(&self) -> bool {
-        !self.is_open() && self.dir.join("run").exists() && self.rig.executor.busy()
+        self.is_behind() && self.dir.join("run").exists() && self.rig.executor.busy()
+    }
+
+    /// Whether it cannot publish a finalized frame until its gate opens.
+    fn is_behind(&self) -> bool {
+        let finalized = self.finalized.lock().unwrap();
+        !self.is_open() && finalized.iter().any(|frame| !frame.requests.is_empty())
     }
 
     /// Verify `message` as this node's queue does, ahead of any frame.
@@ -223,6 +231,16 @@ struct Committee {
     order: Order,
     /// Open every gate once a member waits, instead of reporting the wait.
     opens_after_a_wait: bool,
+    /// Members without a proof worker: they execute no confidential frame.
+    without_worker: Vec<usize>,
+    /// Members that vote without asking for a verdict.
+    unasking: Vec<usize>,
+    /// A member that neither proposes nor votes.
+    silent: Option<usize>,
+    /// Member 0 keeps the operation in its pool and may carry it again.
+    carries_again: bool,
+    /// The views whose proposal carried the operation.
+    carried: Vec<u64>,
     /// The last finalized frame: its number, view and digest.
     tip: (u64, u64, Digest),
     waits: Vec<String>,
@@ -240,13 +258,21 @@ impl Committee {
     /// A committee in which every member but `unchecked` has verified the
     /// operation that member 0 holds, after one empty finalized frame.
     fn new(unchecked: &[usize], order: Order) -> Self {
+        Self::with(unchecked, order, &[])
+    }
+
+    /// [`Self::new`], the members `without_worker` having no proof worker.
+    fn with(unchecked: &[usize], order: Order, without_worker: &[usize]) -> Self {
+        static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let apart = BUILT.fetch_add(MEMBERS, std::sync::atomic::Ordering::Relaxed);
         let dir = tempfile::tempdir().unwrap();
         let signer = Arc::new(quil_crypto::FalconSigner::generate());
         let prover = Arc::new(NamingProver(Default::default()));
         let nodes: Vec<_> = (0..MEMBERS)
             .map(|n| {
                 let home = dir.path().join(format!("member-{n}"));
-                Node::new(home, n, &signer, prover.clone())
+                let verifies = !without_worker.contains(&n);
+                Node::new(home, apart + n, &signer, prover.clone(), verifies)
             })
             .collect();
         let genesis = nodes[0].rig.genesis;
@@ -256,7 +282,7 @@ impl Committee {
         );
         let operation = raw(shield());
         for (n, node) in nodes.iter().enumerate() {
-            if !unchecked.contains(&n) {
+            if !unchecked.contains(&n) && !without_worker.contains(&n) {
                 node.check(&operation);
             }
         }
@@ -266,6 +292,11 @@ impl Committee {
             operation,
             order,
             opens_after_a_wait: false,
+            without_worker: without_worker.to_vec(),
+            unasking: Vec::new(),
+            silent: None,
+            carries_again: false,
+            carried: Vec::new(),
             tip: (0, 0, genesis),
             waits: Vec::new(),
             publishing: (0..MEMBERS).map(|_| None).collect(),
@@ -289,6 +320,12 @@ impl Committee {
         }
     }
 
+    /// Have `member` vote as before the rule.
+    fn vote_unchecked(&mut self, member: usize) {
+        self.nodes[member].seam.vote_unchecked();
+        self.unasking.push(member);
+    }
+
     /// `member` waits for its check: note it, or open the gates.
     fn waited(&mut self, view: u64, member: usize, what: &str) {
         self.waits
@@ -301,11 +338,12 @@ impl Committee {
     /// `member`'s turn as `context`'s leader.
     fn propose(&mut self, member: usize, context: ProposalContext) -> Option<(Digest, Vec<u8>)> {
         let node = self.nodes[member].clone();
-        for _ in 0..50 {
+        let begun = Instant::now();
+        while begun.elapsed() < PROGRESS_LIMIT {
             if let Some(proposed) = node.seam.propose_with_context(context) {
                 return Some(proposed);
             }
-            if !node.is_open() && self.tip.1 >= CARRYING {
+            if node.is_behind() {
                 break;
             }
             std::thread::sleep(POLL);
@@ -335,6 +373,11 @@ impl Committee {
         bytes: &[u8],
     ) -> bool {
         let node = self.nodes[member].clone();
+        let carries = !crate::consensus_wire::decode_global_frame(bytes)
+            .unwrap()
+            .requests
+            .is_empty();
+        let asks = carries && !self.unasking.contains(&member);
         let begun = Instant::now();
         loop {
             let (send, answers) = mpsc::channel();
@@ -356,22 +399,17 @@ impl Committee {
                         return vote;
                     }
                     Ok(Err(deferral)) => break deferral,
-                    Err(mpsc::RecvTimeoutError::Timeout) if node.is_held() => {
-                        self.waited(context.view, member, "its vote runs the check itself");
-                        if !self.opens_after_a_wait {
-                            return false;
-                        }
-                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => panic!("a member's vote panicked"),
                 }
             };
-            if !node.is_open() {
-                let held = node.is_held();
+            // Any other deferral, as for an execution in use, passes by itself.
+            let behind = node.is_behind();
+            if behind || (asks && !node.is_open()) {
                 self.waited(
                     context.view,
                     member,
-                    &format!("its vote is put off (a check holds its execution: {held})"),
+                    &format!("its vote is put off (a finalized frame waits: {behind})"),
                 );
                 if !self.opens_after_a_wait {
                     return false;
@@ -417,6 +455,9 @@ impl Committee {
     fn view(&mut self, view: u64) -> bool {
         // Member 0 leads the carrying view.
         let leader = (view + MEMBERS as u64 - CARRYING) as usize % MEMBERS;
+        if self.silent == Some(leader) {
+            return false;
+        }
         let (number, parent_view, parent) = self.tip;
         let context = ProposalContext {
             epoch: 0,
@@ -429,17 +470,20 @@ impl Committee {
             return false;
         };
         let mut frame = crate::consensus_wire::decode_global_frame(&bytes).unwrap();
-        assert_eq!(
-            frame.requests.len(),
-            usize::from(view == CARRYING),
+        if !frame.requests.is_empty() {
+            self.carried.push(view);
+        }
+        assert!(
+            self.carries_again || frame.requests.len() == usize::from(view == CARRYING),
             "setup: only member 0's first proposal carries the operation"
         );
-        if view == CARRYING {
+        if view == CARRYING && !self.carries_again {
             let leads = &self.nodes[leader].rig.leader;
             leads.refuse_for(&self.operation, "proposed once");
         }
         let mut votes = usize::from(!self.opens_after_a_wait);
-        for member in (0..MEMBERS).filter(|n| *n != leader) {
+        let silent = self.silent;
+        for member in (0..MEMBERS).filter(|n| *n != leader && Some(*n) != silent) {
             votes += usize::from(self.vote(member, context, digest, &bytes));
         }
         if votes < QUORUM {
@@ -451,6 +495,10 @@ impl Committee {
             let node = self.nodes[member].clone();
             node.rig.blocks.put(digest, bytes.clone());
             node.seam.note_frame(digest, number + 1);
+            // Nothing here executes such a frame, nor any later one.
+            if self.without_worker.contains(&member) && !self.carried.is_empty() {
+                continue;
+            }
             node.finalized.lock().unwrap().push_back(frame.clone());
             if self.order == Order::PublicationFirst || view < CARRYING {
                 node.rig.executor.note_finalized(number + 1);
@@ -557,4 +605,116 @@ fn every_view_finalizes_while_the_checks_run() {
         !committee.waits.is_empty(),
         "NOT CHECKED: no member waited for its check"
     );
+}
+
+/// A committee whose members `old` still vote unchecked and whose others vote
+/// only on what they checked: whether one leader's operation finalizes, and
+/// whether every later view does, while the checks of all others are shut.
+fn assert_mixed(old: &[usize], carries: bool, goes_on: bool) {
+    let mut committee = Committee::new(&[1, 2, 3], Order::PublicationFirst);
+    for member in old {
+        committee.vote_unchecked(*member);
+    }
+    let (carried, later) = committee.run();
+    assert_eq!(
+        (carried, later == LATER),
+        (carries, goes_on),
+        "MIXED COMMITTEE: with members {old:?} voting unchecked the carrying frame finalized: \
+         {carried}, and {later} of {LATER} later views; {:#?}",
+        committee.waits
+    );
+}
+
+#[test]
+fn four_unchecked_votes_stop_global() {
+    assert_mixed(&[0, 1, 2, 3], true, false);
+}
+
+#[test]
+fn a_quorum_of_unchecked_votes_stops_global() {
+    assert_mixed(&[0, 1, 2], true, false);
+}
+
+/// One unchecked vote fewer than a quorum: GLOBAL goes on.
+#[test]
+fn two_unchecked_votes_do_not_stop_global() {
+    assert_mixed(&[0, 1], false, true);
+}
+
+#[test]
+fn an_unchecked_vote_of_the_leader_does_not_stop_global() {
+    assert_mixed(&[0], false, true);
+}
+
+#[test]
+fn an_unchecked_vote_of_another_member_does_not_stop_global() {
+    assert_mixed(&[1], false, true);
+}
+
+/// With two members of each kind, one verdict among the two that ask for one
+/// is enough for a certificate that a quorum cannot execute.
+#[test]
+fn one_verdict_among_two_new_members_certifies_with_two_old_ones() {
+    let mut committee = Committee::new(&[1, 3], Order::PublicationFirst);
+    for member in [0, 1] {
+        committee.vote_unchecked(member);
+    }
+    let (carried, later) = committee.run();
+    assert!(carried, "members 0, 1 and 2 vote yes");
+    assert!(later < LATER, "the members with a verdict are no quorum");
+}
+
+/// Archives without a proof worker decline what carries a confidential
+/// operation. One leaves a quorum; with two such operations never finalize,
+/// and GLOBAL goes on without them.
+#[test]
+fn archives_without_a_worker_cost_confidential_operations_not_global() {
+    let mut one = Committee::with(&[], Order::PublicationFirst, &[3]);
+    assert!(
+        one.view(CARRYING),
+        "ONE WITHOUT WORKER: three verdicts are a quorum; {:#?}",
+        one.waits
+    );
+    let mut two = Committee::with(&[], Order::PublicationFirst, &[2, 3]);
+    let (carried, later) = two.run();
+    assert_eq!(
+        (carried, later),
+        (false, LATER),
+        "TWO WITHOUT WORKER: {:#?}",
+        two.waits
+    );
+}
+
+/// One member is silent and one has no verdict: the honest leader's frame is
+/// lost. It leaves the operation out of its next turns, whose frames
+/// finalize, and carries it again once the pause ends and the check too.
+#[test]
+fn a_leader_carries_an_operation_again_once_its_pause_ends() {
+    let turn = MEMBERS as u64;
+    let mut committee = Committee::new(&[2], Order::PublicationFirst);
+    committee.silent = Some(3);
+    committee.carries_again = true;
+    assert!(!committee.view(CARRYING), "two verdicts are no quorum");
+    for view in CARRYING + 1..=CARRYING + turn {
+        let silent = view == CARRYING + 3;
+        assert_eq!(
+            committee.view(view),
+            !silent,
+            "TURN LOST AGAIN: view {view}; {:#?}",
+            committee.waits
+        );
+    }
+    assert_eq!(committee.carried, [CARRYING], "the operation is paused");
+    committee.open();
+    let pauses = committee.nodes[0].rig.leader.pauses();
+    pauses.advance(Duration::from_secs(60));
+    for view in CARRYING + turn + 1..=CARRYING + 2 * turn {
+        committee.view(view);
+    }
+    assert_eq!(
+        committee.carried,
+        [CARRYING, CARRYING + 2 * turn],
+        "NOT CARRIED AGAIN: the first pause is 60 s"
+    );
+    assert_eq!(committee.tip.1, CARRYING + 2 * turn, "and it finalizes");
 }

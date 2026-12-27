@@ -297,3 +297,6 @@ fn executed(rig: &Rig, frame: &GlobalFrame) -> Fixture {
     assert_eq!(outcome.processed, frame.requests.len(), "setup: it runs");
     fixture
 }
+
+#[path = "frame_materializer_vote_checks_tests.rs"]
+mod vote_checks_tests;

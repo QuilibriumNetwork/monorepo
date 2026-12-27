@@ -627,8 +627,8 @@ fn a_finalized_frames_verification_takes_the_slot_background_work_leaves_free() 
     while queue.run_one() {}
     let counts = queue.stats().counts;
     assert!(
-        // The frame's, with its last verification.
-        counts.busy > 0 && counts.unavailable == usize::from(MAX_FAILURES) + 1,
+        // The frame's.
+        counts.busy > 0 && counts.unavailable == usize::from(MAX_FAILURES),
         "background work took the node-wide slot left for frames: {counts:?}"
     );
 }
@@ -838,9 +838,9 @@ fn the_queue_tells_the_memory_admission_which_check_a_frame_waits_on() {
 }
 
 /// What a submission's failed verifications mean for a frame that carries it:
-/// a worker that keeps failing on it gives no verdict to the last
-/// verification either, and the frame does not execute here; one that
-/// recovers gives it there, and the frame executes without the worker.
+/// a worker that keeps failing on it gives no verdict to the timed retry
+/// either, and the frame does not execute here; one that recovers gives it
+/// there, and the frame executes without the worker.
 #[test]
 fn a_frame_executes_only_once_a_submission_the_worker_failed_on_has_a_verdict() {
     for (exits, verdict) in [("1", false), ("1 1 1 81", true)] {
@@ -876,8 +876,13 @@ fn a_frame_executes_only_once_a_submission_the_worker_failed_on_has_a_verdict() 
                 false,
             )
         };
+        let digest = crate::admission_verify::digest(&canonical(&bundle));
         assert!(offer());
+        queue.hold_here(digest);
         while queue.run_one() {}
+        assert_eq!(runs(), 3, "setup: worker exits {exits}: spent");
+        queue.end_pauses();
+        assert!(queue.run_one(), "NO TIMED RETRY: worker exits {exits}");
         let queued = runs();
         let started = std::time::Instant::now();
         let executed = materialize_app_shard_requests(
@@ -897,10 +902,10 @@ fn a_frame_executes_only_once_a_submission_the_worker_failed_on_has_a_verdict() 
             started.elapsed(),
             runs() - queued
         );
-        assert_eq!(queued, 4, "NO LAST VERIFICATION: worker exits {exits}");
+        assert_eq!(queued, 4, "NO TIMED RETRY: worker exits {exits}");
         assert_eq!(refusal.is_none(), verdict, "worker exits {exits}");
         assert_eq!(
-            queue.released(&crate::admission_verify::digest(&canonical(&bundle))),
+            queue.released(&digest),
             !verdict,
             "worker exits {exits}: released unless it has a verdict"
         );
