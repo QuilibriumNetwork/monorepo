@@ -378,15 +378,17 @@ impl HandoffProposer {
         self
     }
 
-    /// The deferral of `step` while the repeated `seal` waits.
+    /// The deferral of `step` while `seal`, which repeats `parent`, waits.
     fn reseal_deferred(
         &self,
         step: Step,
         context: ProposalContext,
+        parent: &Seal,
         seal: &Seal,
     ) -> Option<Deferral> {
         let wait = self.reseal_wait.as_ref()?;
-        let left = wait.pending(self.session_id, context, &seal.checkpoint)?;
+        let named = parent.checkpoint.view;
+        let left = wait.pending(self.session_id, context, named, &seal.checkpoint)?;
         self.note(
             step,
             context,
@@ -548,7 +550,8 @@ impl HandoffProposer {
     ) -> std::result::Result<Option<(Digest, Vec<u8>)>, Deferral> {
         match self.reseal(context, parent, false) {
             Ok(seal) => {
-                if let Some(deferral) = self.reseal_deferred(Step::Propose, context, &seal) {
+                if let Some(deferral) = self.reseal_deferred(Step::Propose, context, parent, &seal)
+                {
                     return Err(deferral);
                 }
                 *self.parent_waits.lock().unwrap() = (context.view, 0);
@@ -595,7 +598,7 @@ impl HandoffProposer {
         let valid = decoded.as_ref() == Some(&expected) && expected.digest() == digest.0;
         // Only a seal this member would accept is worth a wait.
         if valid {
-            if let Some(deferral) = self.reseal_deferred(Step::Verify, context, &expected) {
+            if let Some(deferral) = self.reseal_deferred(Step::Verify, context, parent, &expected) {
                 return Checked::Deferred(deferral);
             }
         }

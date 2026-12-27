@@ -291,10 +291,10 @@ impl Member {
 }
 
 impl FrameFinalizer for Member {
-    fn on_notarized(&self, _: u64, digest: Digest, bytes: Option<Vec<u8>>) {
+    fn on_notarized(&self, view: u64, digest: Digest, bytes: Option<Vec<u8>>) {
         let session = self.session.id().unwrap();
         self.waits
-            .seal_notarized(session, &digest, bytes.as_deref());
+            .seal_notarized(session, view, &digest, bytes.as_deref());
     }
 
     fn on_finalized(

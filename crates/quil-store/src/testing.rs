@@ -194,7 +194,7 @@ pub struct InMemoryClockStore {
     fail_transaction_countdown: std::sync::atomic::AtomicUsize,
     fail_commit_countdown: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     fail_next_shard_stage: std::sync::atomic::AtomicBool,
-    fail_header_reads: std::sync::atomic::AtomicBool,
+    header_read_failure: Mutex<Option<fn() -> QuilError>>,
     // Global frames
     global_frames: Mutex<HashMap<u64, gpb::GlobalFrame>>,
     /// Frame candidates indexed by `(frame_number, selector)`.
@@ -251,18 +251,19 @@ impl InMemoryClockStore {
     /// Whether each read of the latest GLOBAL header, or of a shard frame's
     /// header by its number, fails from now on.
     pub fn fail_header_reads(&self, fails: bool) {
-        self.fail_header_reads
-            .store(fails, std::sync::atomic::Ordering::SeqCst);
+        let failure: fn() -> QuilError = || QuilError::Store("injected header read failure".into());
+        *self.header_read_failure.lock().unwrap() = fails.then_some(failure);
+    }
+
+    /// Each of these reads finds a record that does not decode from now on.
+    pub fn garble_headers(&self) {
+        *self.header_read_failure.lock().unwrap() =
+            Some(|| QuilError::Serialization("injected undecodable header".into()));
     }
 
     fn header_read(&self) -> Result<()> {
-        if self
-            .fail_header_reads
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(QuilError::Store("injected header read failure".into()));
-        }
-        Ok(())
+        let failure = *self.header_read_failure.lock().unwrap();
+        failure.map_or(Ok(()), |error| Err(error()))
     }
 
     /// Seed a `GlobalFrame` directly. Useful for genesis bootstrapping
