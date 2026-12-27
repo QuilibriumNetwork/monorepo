@@ -1136,7 +1136,9 @@ fn start_repair(store: &LabelStore, member: &[u8], epoch: u64, sector: &Sector) 
 /// cap that cannot be read fails every seal before one is made. The layer,
 /// up to 2 GiB, is read once an epoch at most, under a reservation of its
 /// size, and never for a sector given up: each failing leaf would read it
-/// again.
+/// again. The reservation waits until the window of the seal of `epoch`
+/// closes at most; the layer, not read then, is not known to be damaged, so
+/// no repair starts.
 fn cap_or_repair(
     store: &LabelStore,
     member: &[u8],
@@ -1151,7 +1153,14 @@ fn cap_or_repair(
         return Err(error);
     }
     let whole = {
-        let _memory = crate::storage_jobs::reserve(sector.cert.n.saturating_mul(32));
+        // The seal of `epoch` is of the part two epochs before it.
+        let Some(_memory) = super::seal_memory_in(
+            crate::storage_jobs::admission(),
+            sector.cert.n.saturating_mul(32),
+            epoch.saturating_sub(2),
+        ) else {
+            return Err(error);
+        };
         sector
             .last()
             .ok()
@@ -1648,7 +1657,7 @@ pub(super) fn prepare(
                 "sector certificate acknowledgment is pending".into(),
             ));
         }
-        let _memory = crate::storage_jobs::reserve(64 << 20);
+        let _memory = super::seal_memory(64 << 20, epoch)?;
         let root = sector::Registration::parse(&source.stored.registration_root).unwrap();
         let leaf_claim = captured.claim(prefix, &leaf, member, &beacon, root.data, n)?;
         let binding = captured
@@ -2718,10 +2727,23 @@ pub(crate) fn poll_sector_certificates(
                             turn.end(&Ok(()), |_| true);
                             return Ok(());
                         }
-                        let _memory = crate::storage_jobs::reserve(
+                        // GLOBAL takes the proof from the frame after its
+                        // beacon's until its target is too long past
+                        // (`protocol::CapacityMessage::refused_from`).
+                        let refused_from = quil_types::consensus::epoch_start_frame(
+                            target.saturating_add(protocol::CERTIFICATE_LATE_EPOCHS + 1),
+                        );
+                        let Some(_memory) = crate::storage_jobs::admission().reserve_in_window(
                             proof::labelling_peak_bytes(sector.cert.n, &sector.cert.params())
                                 .saturating_add(400 << 20),
-                        );
+                            target,
+                            beacon_frame.saturating_add(1)..refused_from,
+                        ) else {
+                            // Nothing was read or made: the sector's next
+                            // target is due at once.
+                            turn.end(&Ok(()), |_| true);
+                            return Ok(());
+                        };
                         let message = protocol::CapacityMessage {
                             member,
                             epoch: target,
@@ -7439,6 +7461,173 @@ mod tests {
             rewritten.is_ok() && fs::read(path.join("cap")).unwrap() == cap,
             "a whole last layer rewrites a damaged cap"
         );
+        gates(false);
+    }
+    /// Hold the node's storage memory, none of it available, so that work
+    /// due now waits for it.
+    fn hold_memory() -> crate::storage_jobs::Reservation {
+        crate::storage_jobs::set_available_for_test(Some(1 << 20));
+        crate::storage_jobs::reserve(u64::MAX / 4)
+    }
+    /// The first frame of epoch `epoch`.
+    fn starts(epoch: u64) -> u64 {
+        epoch * quil_types::consensus::epoch_length_frames()
+    }
+    /// The leaves of a seal's part, waiting for memory side by side, stop at
+    /// the first frame GLOBAL refuses the seal, not one before, and warn
+    /// once for their job: they held the seat's lane until memory was free.
+    #[test]
+    fn a_seals_leaves_give_up_memory_as_its_window_closes() {
+        gates(true);
+        crate::storage_jobs::set_job_slots_for_test(4);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            dir.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let store = crate::storage_labels::installed().unwrap();
+        let (member, app) = ([91; 32], [93; 32]);
+        let (snap, mut slot, replicas, _, _) = registered_leaf(store, &member, app);
+        // Two leaves.
+        slot.leaves.push(slot.leaves[0].clone());
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        logs.install_for_process();
+        crate::storage_snapshot::note_global_frame(starts(1501) + 20);
+        let held = hold_memory();
+        let (send, prepared) = std::sync::mpsc::channel();
+        let lane = b"seal leaves lane";
+        crate::storage_jobs::spawn(lane, "epoch proof part", move || {
+            let part = prepare(&replicas, &member, &app, 1500, &slot, &[9u8; 516], &snap);
+            let _ = send.send(part.map(|_| ()).map_err(|error| error.to_string()));
+            Ok(())
+        });
+        let admission = crate::storage_jobs::admission();
+        // The memory's holder and both leaves.
+        assert!(admission.waits_of_for_tests(3), "setup: the leaves wait");
+        let waits =
+            || admission.still_waits_for_tests(&|| crate::storage_jobs::lane_state(lane).is_none());
+        crate::storage_snapshot::note_global_frame(starts(1502) - 1);
+        assert!(
+            waits(),
+            "SEAL-LEAF-EARLY: a seal's leaves do not wait for memory at its window's last frame"
+        );
+        crate::storage_snapshot::note_global_frame(starts(1502));
+        assert!(
+            !waits(),
+            "SEAL-LEAF-KEPT: a seal's leaf still waits for memory after its window closed"
+        );
+        let error = prepared.recv().unwrap().expect_err("it had no memory");
+        assert!(
+            crate::storage_epoch_batch::names_window_closed(&error),
+            "{error}"
+        );
+        let lines = logs.lines_with(super::super::tests::WAIT_ENDED);
+        assert!(
+            lines.len() == 1
+                && lines[0].contains(&format!(" lane=\"{}\"", hex::encode(lane)))
+                && lines[0].contains(" label=\"epoch proof part\""),
+            "SEAL-LEAF-WARNED: two leaves of one job, a line each, or no job named: {lines:?}"
+        );
+        drop(held);
+        gates(false);
+    }
+    /// Reading a damaged cap's last layer stops waiting for memory at the
+    /// first frame GLOBAL refuses the seal, not one before, and starts no
+    /// repair: the layer was not read, so it is not known to be damaged.
+    #[test]
+    fn a_damaged_cap_gives_up_memory_as_its_seals_window_closes_and_starts_no_repair() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            dir.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let store = crate::storage_labels::installed().unwrap();
+        let (member, app) = ([95; 32], [97; 32]);
+        let (_, _, _, path, _) = registered_leaf(store, &member, app);
+        fs::write(path.join("cap"), b"torn").unwrap();
+        let sector = Sector::load(path.clone()).unwrap().unwrap();
+        crate::storage_snapshot::note_global_frame(starts(1501) + 20);
+        let held = hold_memory();
+        let cap = std::thread::spawn(move || {
+            gates(true);
+            cap_or_repair(store, &member, 1502, &sector).is_ok()
+        });
+        let waits =
+            || crate::storage_jobs::admission().still_waits_for_tests(&|| cap.is_finished());
+        crate::storage_snapshot::note_global_frame(starts(1502) - 1);
+        assert!(
+            waits(),
+            "CAP-EARLY: a cap's rebuild does not wait for memory at its seal's last frame"
+        );
+        crate::storage_snapshot::note_global_frame(starts(1502));
+        assert!(
+            !waits(),
+            "CAP-KEPT: a cap's rebuild still waits for memory after its seal's window closed"
+        );
+        assert!(!cap.join().unwrap(), "the damaged cap is an error");
+        assert!(
+            !path.join("repair-1502").exists(),
+            "CAP-REPAIR: a rebuild that gave up waiting for memory started a repair of its sector"
+        );
+        drop(held);
+        gates(false);
+    }
+    /// A sector's certificate proof stops waiting for memory at the first
+    /// frame GLOBAL refuses it, not one before, and leaves its lane, its
+    /// `proving` lock and the sector's turn free: held, no later poll could
+    /// prove the sector for its next target.
+    #[test]
+    fn a_certificate_proof_gives_up_memory_as_global_refuses_it() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(dir.path().to_owned(), full_disk());
+        let mut pending = unkept_pending(b"certificate without memory", |_| {});
+        let at = pending.sector.dir.clone();
+        let lane = sector_lane(&pending.member, &pending.sector.cert.sector);
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        logs.install_for_process();
+        crate::storage_snapshot::note_global_frame(pending.at);
+        let held = hold_memory();
+        pending.poll_only();
+        let waits = || {
+            crate::storage_jobs::admission()
+                .still_waits_for_tests(&|| crate::storage_jobs::lane_state(&lane).is_none())
+        };
+        assert!(waits(), "setup: the proof waits for memory");
+        let proving = || File::open(at.join("proving")).unwrap().try_lock().is_ok();
+        assert!(!proving(), "setup: the waiting proof holds its lock");
+        // Its target is epoch 1500, taken until two epochs past it end.
+        crate::storage_snapshot::note_global_frame(starts(1503) - 1);
+        assert!(
+            waits(),
+            "CERTIFICATE-EARLY: a certificate proof does not wait for memory at the last frame \
+             GLOBAL takes it"
+        );
+        crate::storage_snapshot::note_global_frame(starts(1503));
+        assert!(
+            !waits(),
+            "CERTIFICATE-KEPT: a certificate proof still waits for memory after GLOBAL refuses it"
+        );
+        assert!(
+            proving(),
+            "a proof that gave up waiting for memory left its lock held"
+        );
+        let store = crate::storage_labels::installed().unwrap();
+        let prove = SetupFor::Prove(&pending.sector);
+        assert!(
+            setup_turn(store, &at, prove, 1499).unwrap().is_some(),
+            "CERTIFICATE-TURN: a proof that gave up waiting for memory spent its sector's turn"
+        );
+        assert!(pending.sent.try_recv().is_err(), "nothing was proven");
+        let lines = logs.lines_with(super::super::tests::WAIT_ENDED);
+        assert!(
+            lines.len() == 1
+                && lines[0].contains(&format!(" epoch=1500 window_end={} ", starts(1503)))
+                && lines[0].contains(" label=\"sector certificate\""),
+            "{lines:?}"
+        );
+        drop(held);
         gates(false);
     }
     /// An uncertified sector whose certificate on disk differs from the one

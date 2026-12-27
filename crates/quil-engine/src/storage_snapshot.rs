@@ -1770,7 +1770,37 @@ fn settlement_near_end(epoch: u64) -> bool {
 /// end ([`settlement_near_end`]).
 pub(crate) fn settlement_near_from(epoch: u64) -> u64 {
     let (from, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+    near_end_from(from, until)
+}
+
+/// The GLOBAL frame from which a window of the frames `from` until `until`
+/// is near its end: its last [`NEAR_GRACE_SHARE`]th begins.
+pub(crate) fn near_end_from(from: u64, until: u64) -> u64 {
     until.saturating_sub((until.saturating_sub(from) / NEAR_GRACE_SHARE).max(1))
+}
+
+/// Reserve `bytes` for a seal, or a proof with one, of the part of `epoch`
+/// under `admission`; `None` once the part's window, which the seal shares
+/// with its settlement, closed first (`epoch_window_closed`), or the node is
+/// stopping (`crate::storage_jobs::Admission::reserve_in_window`).
+pub(crate) fn seal_memory_in(
+    admission: &'static crate::storage_jobs::Admission,
+    bytes: u64,
+    epoch: u64,
+) -> Option<crate::storage_jobs::Reservation> {
+    let (from, until) = quil_execution::global_intrinsic::storage_seat::settlement_window(epoch);
+    admission.reserve_in_window(bytes, epoch, from..until)
+}
+
+/// [`seal_memory_in`] the node's admission, or why there is none.
+fn seal_memory(bytes: u64, epoch: u64) -> Result<crate::storage_jobs::Reservation> {
+    seal_memory_in(crate::storage_jobs::admission(), bytes, epoch).ok_or_else(|| {
+        if crate::storage_jobs::stopping() {
+            unavailable("the node is stopping".into())
+        } else {
+            unavailable(crate::storage_epoch_batch::memory_gave_up_error(epoch))
+        }
+    })
 }
 
 /// Reserve `bytes` for the settlement of `epoch`
@@ -2822,7 +2852,7 @@ pub fn prepare_member_seat(
     }
     if let Some((slot, _, _)) = seal {
         convert_whole(replicas, filter, epoch + 2, &slot.leaves, &|bytes| {
-            Ok(crate::storage_jobs::reserve(bytes))
+            seal_memory(bytes, epoch)
         })?;
     }
     if let Some((slot, _)) = settle.filter(|(slot, _)| slot.sealed_at.is_some()) {
@@ -2845,12 +2875,12 @@ pub fn prepare_member_seat(
     // A settlement alone loads its held replicas for seconds, and never
     // waits behind seals relabelling: GLOBAL withholds the member's storage
     // share (before epoch 1342: kicks it) when its roots go unproven by the
-    // window's end.
+    // window's end. GLOBAL refuses a seal from that end too.
     let memory = |bytes| {
         if seal.is_none() {
             settlement_memory(bytes, epoch)
         } else {
-            Ok(crate::storage_jobs::reserve(bytes))
+            seal_memory(bytes, epoch)
         }
     };
     let lookups = beside_whole_memory(replicas, &memory)?;
@@ -3836,6 +3866,118 @@ pub(crate) mod tests {
         assert!(
             crate::storage_epoch_batch::names_window_closed(&error),
             "{error}"
+        );
+        drop(held);
+        crate::storage_jobs::set_available_for_test(None);
+    }
+
+    /// The snapshot of `app`'s one vertex for `epoch`, kept as its
+    /// registration's, and the shard store it was taken from.
+    pub(crate) fn kept_snapshot(
+        app: &[u8; 32],
+        epoch: u64,
+    ) -> (Arc<HypergraphCrdt>, Arc<Captured>) {
+        let crdt = test_crdt();
+        let location = quil_hypergraph::Location {
+            app_address: *app,
+            data_address: [1; 32],
+        };
+        crdt.add_vertex(&location, b"sealed payload").unwrap();
+        crdt.commit(1).unwrap();
+        let source = current_source(&crdt, app, epoch);
+        let captured = Arc::new(capture_at(&crdt, app, epoch, &[source]).unwrap());
+        keep(captured.clone());
+        (crdt, captured)
+    }
+
+    /// The line warned where a wait for storage memory ended with its
+    /// window; a seal line's check quotes only its first words.
+    pub(crate) const WAIT_ENDED: &str =
+        "the wait for storage memory ended because its window closed";
+
+    /// Preparing a part that seals, before persistent storage, stops
+    /// waiting for memory at the first frame GLOBAL refuses the seal, not
+    /// one before: it held its seat's lane until memory was free.
+    #[test]
+    fn a_seal_part_gives_up_memory_as_its_window_closes() {
+        seal_part_gives_up_as_its_window_closes("prepare", false);
+    }
+
+    /// So does converting a leaf it seals that an earlier build stored
+    /// whole, before it.
+    #[test]
+    fn converting_a_seals_leaf_gives_up_memory_as_its_window_closes() {
+        seal_part_gives_up_as_its_window_closes("convert a leaf", true);
+    }
+
+    /// A part that seals, of a leaf stored `whole` or nowhere, waits for
+    /// memory (to do `what`) through its window's last frame, then gives up,
+    /// warned once.
+    fn seal_part_gives_up_as_its_window_closes(what: &str, whole: bool) {
+        let epoch = 1450;
+        let until = (epoch + 2) * quil_types::consensus::epoch_length_frames();
+        note_global_frame(until - 700);
+        crate::storage_jobs::set_available_for_test(Some(1 << 20));
+        let held = crate::storage_jobs::reserve(u64::MAX / 4);
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        logs.install_for_process();
+        let part = std::thread::spawn(move || {
+            quil_types::consensus::set_persistent_storage_epoch_for_thread(Some(1500));
+            let app = [0x6E; 32];
+            let (_crdt, captured) = kept_snapshot(&app, epoch + 2);
+            let slot = quil_types::consensus::StorageSeatSlot {
+                epoch: epoch + 2,
+                leaves: captured.prefixes.clone(),
+                registered_at: 1,
+                sealed_at: None,
+                frames: 0,
+                accumulator: [0; 32],
+                chained: Vec::new(),
+                open: true,
+            };
+            let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+            for prefix in slot.leaves.iter().filter(|_| whole) {
+                // Its key is all that is looked at before the memory is held.
+                let leaf_id = quil_execution::global_intrinsic::leaf_id_bytes(&app, prefix);
+                let key = [
+                    &[quil_store::encoding::STORAGE_REPLICA][..],
+                    &slot.epoch.to_be_bytes(),
+                    &leaf_id,
+                ]
+                .concat();
+                quil_types::store::KvDb::set(&*db, &key, &[1]).unwrap();
+            }
+            let replicas = ReplicaStore::new(db);
+            let seal = Some((&slot, &[9u8; 516][..], &*captured));
+            prepare_member_seat(&replicas, &[0x5D; 32], &app, epoch, seal, None)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        let waits =
+            || crate::storage_jobs::admission().still_waits_for_tests(&|| part.is_finished());
+        note_global_frame(until - 1);
+        assert!(
+            waits(),
+            "SEAL-PART-EARLY: a seal part does not wait for memory to {what} at its window's last \
+             frame"
+        );
+        note_global_frame(until);
+        assert!(
+            !waits(),
+            "SEAL-PART-KEPT: a seal part still waits for memory to {what} after its window closed"
+        );
+        let error = part.join().unwrap().expect_err("it had no memory");
+        assert!(
+            crate::storage_epoch_batch::names_window_closed(&error),
+            "{error}"
+        );
+        let lines = logs.lines_with(WAIT_ENDED);
+        assert!(
+            lines.len() == 1
+                && lines[0].contains("WARN")
+                && lines[0].contains(&format!(" epoch={epoch} window_end={until} bytes="))
+                && lines[0].contains(" waited_seconds="),
+            "{lines:?}"
         );
         drop(held);
         crate::storage_jobs::set_available_for_test(None);
