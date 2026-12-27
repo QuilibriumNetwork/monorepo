@@ -154,8 +154,11 @@ impl Split {
         };
         split.materialize(1).unwrap();
         assert_eq!(split.source().last_materialized_frame(), 1);
-        assert_eq!(split.shards.failures.load(Ordering::SeqCst), failures - 1);
-        assert_eq!(halves(&split.source().hypergraph), [None, None]);
+        let left = split.shards.failures.load(Ordering::SeqCst);
+        assert_eq!(left, failures.saturating_sub(1));
+        if failures > 0 {
+            assert_eq!(halves(&split.source().hypergraph), [None, None]);
+        }
         split
     }
 
@@ -169,6 +172,43 @@ impl Split {
             .hypergraph
             .current_forest_phase_root(&[0xff; 32], 0)?;
         self.source().materialize(&frame(number, root))
+    }
+
+    /// Bring this node to frame 2 as the materializer worker does, passing over
+    /// its waits. Returns the seconds of each, and why the node stopped if it
+    /// did.
+    fn work(&self) -> (Vec<u64>, Result<()>) {
+        let mut waits = Vec::new();
+        loop {
+            match self.source().retry_owed_layouts() {
+                OwedLayouts::Settled => {}
+                OwedLayouts::Retry(wait) => {
+                    // Rounded up: a wait begun by an earlier try has run on.
+                    waits.push(wait.as_secs_f64().ceil() as u64);
+                    let mut hold = self.source().layout_hold.lock().unwrap();
+                    assert!(hold.next_try.take().is_some());
+                    continue;
+                }
+                OwedLayouts::GaveUp(why) => {
+                    return (waits, Err(QuilError::ExecutionUnavailable(why)))
+                }
+            }
+            match self.materialize(2) {
+                Ok(_) => return (waits, Ok(())),
+                Err(_) if self.source().held_in_place() => {
+                    assert!(!self.source().hypergraph.has_staged_mutations());
+                }
+                Err(error) => return (waits, Err(error)),
+            }
+        }
+    }
+
+    /// The prover and application roots.
+    fn roots(&self) -> [[u8; 32]; 2] {
+        [[0xff; 32], APP].map(|app| {
+            let hypergraph = &self.source().hypergraph;
+            hypergraph.current_forest_phase_root(&app, 0).unwrap()
+        })
     }
 }
 
@@ -241,4 +281,102 @@ fn nothing_executes_until_the_layouts_are_read() {
     let ended = logs.lines_with(ENDED);
     assert_eq!(ended.len(), 1, "{ended:?}");
     assert!(ended[0].contains("attempts=6"), "{ended:?}");
+}
+
+/// A fault of one read costs no wait, one of two a single wait, and the frame
+/// then has the roots and the layout of a node without the fault.
+#[test]
+fn a_brief_layout_fault_costs_the_worker_a_wait() {
+    let clean = Split::new(0);
+    assert_eq!(clean.work().0, [0u64; 0]);
+    for (failures, expected) in [(1, vec![]), (2, vec![1]), (4, vec![1, 2, 4])] {
+        let split = Split::new(failures);
+        let (waits, ended) = split.work();
+        ended.expect("a brief read fault stopped the node");
+        assert_eq!(waits, expected);
+        assert_eq!(split.source().last_materialized_frame(), 2);
+        assert_eq!(split.roots(), clean.roots());
+        assert_eq!(
+            split.executed_on.lock().unwrap()[1],
+            clean.executed_on.lock().unwrap()[1]
+        );
+    }
+}
+
+/// The schedule ends after its longest wait, with the step that helps; rows
+/// that read again by its last try let the node go on.
+#[test]
+fn a_lasting_layout_fault_stops_the_node_after_the_longest_wait() {
+    let split = Split::new(usize::MAX);
+    let (waits, ended) = split.work();
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60]);
+    let why = ended.unwrap_err().to_string();
+    for part in [
+        "after GLOBAL frame 1",
+        "8 tries",
+        "nothing is staged",
+        "injected shard row failure",
+        "check this node's disk",
+    ] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    assert_eq!(split.source().last_materialized_frame(), 1);
+    assert!(!split.source().hypergraph.has_staged_mutations());
+    let left = split.shards.failures.load(Ordering::SeqCst);
+    assert!(matches!(
+        split.source().retry_owed_layouts(),
+        OwedLayouts::GaveUp(_)
+    ));
+    assert_eq!(split.shards.failures.load(Ordering::SeqCst), left);
+
+    let split = Split::new(8);
+    let (waits, ended) = split.work();
+    ended.expect("the last try succeeds");
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60]);
+}
+
+/// However often a new frame asks, the rows are not read before the wait ends.
+#[test]
+fn a_layout_wait_is_kept_however_often_the_worker_asks() {
+    let split = Split::new(100);
+    let retry = || split.source().retry_owed_layouts();
+    assert!(matches!(retry(), OwedLayouts::Retry(_)));
+    let left = split.shards.failures.load(Ordering::SeqCst);
+    // No real wait can end meanwhile.
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+    split.source().layout_hold.lock().unwrap().next_try = Some(later);
+    for _ in 0..3 {
+        assert!(matches!(retry(), OwedLayouts::Retry(wait) if wait.as_secs() > 1800));
+    }
+    assert_eq!(split.shards.failures.load(Ordering::SeqCst), left);
+}
+
+/// The first frame of the exact state-size epoch reads the shard rows too.
+#[test]
+fn a_frame_whose_exact_sizes_do_not_load_waits_in_place() {
+    for failures in [1, 2, 3] {
+        let split = Split::new(0);
+        quil_types::consensus::set_exact_state_size_epoch_for_thread(Some(0));
+        split.shards.failures.store(failures, Ordering::SeqCst);
+        let (waits, ended) = split.work();
+        let exact = split.source().hypergraph.exact_sizes();
+        quil_types::consensus::set_exact_state_size_epoch_for_thread(None);
+        ended.expect("a brief read fault stopped the node");
+        // The refused frame's fault, then those of the tries in place.
+        assert_eq!(waits, [1, 2][..failures - 1]);
+        assert!(exact);
+        assert_eq!(split.source().last_materialized_frame(), 2);
+    }
+}
+
+/// Only the frame refused for its layouts waits: one that fails for another
+/// reason after it stops the node, as before.
+#[test]
+fn a_frame_refused_for_another_reason_does_not_wait_in_place() {
+    let split = Split::new(3);
+    assert!(split.materialize(2).is_err());
+    assert!(split.source().held_in_place());
+    let headless = quil_types::proto::global::GlobalFrame::default();
+    assert!(split.source().materialize(&headless).is_err());
+    assert!(!split.source().held_in_place());
 }

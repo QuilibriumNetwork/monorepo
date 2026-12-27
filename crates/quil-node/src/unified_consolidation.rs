@@ -15,10 +15,12 @@
 //!     boot from the current head, and flipped per frame by [`gate_unified_at_frame`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use quil_execution::global_intrinsic::materialize::unified_tree_cutover_frame;
 use quil_hypergraph::HypergraphCrdt;
-use quil_types::store::{ClockStore, ShardsStore};
+use quil_types::error::QuilError;
+use quil_types::store::{ClockStore, PendingShardChange, ShardInfo, ShardsStore};
 use tracing::{info, warn};
 
 /// Marker key in the hypergraph RocksDB recording that the one-time
@@ -172,6 +174,141 @@ pub fn mark_prover_reset_v5_applied(hg: &quil_store::RocksHypergraphStore) {
     }
 }
 
+/// Whether a boot step's marker is set. An error is not "unset": the step
+/// would run a second time over state that has moved on since.
+fn marker_set(hg: &quil_store::RocksHypergraphStore, key: &[u8]) -> anyhow::Result<bool> {
+    let marker = hg
+        .raw_db()
+        .get(key)
+        .map_err(|e| anyhow::anyhow!("read a boot step's marker: {e}"))?;
+    Ok(marker.is_some())
+}
+
+/// The stored head, 0 while no frame is stored. An error is not 0: the node
+/// would boot as one that has not reached the cutover.
+fn head_frame(clock_store: &dyn ClockStore) -> anyhow::Result<u64> {
+    match clock_store.get_latest_global_clock_frame() {
+        Ok(frame) => Ok(frame.header.map_or(0, |header| header.frame_number)),
+        Err(QuilError::NotFound(_)) => Ok(0),
+        Err(e) => anyhow::bail!("read the stored head: {e}"),
+    }
+}
+
+/// Run `step` of the boot until it succeeds, waiting between tries as GLOBAL
+/// execution does for its shard layouts
+/// ([`quil_engine::frame_materializer::layout_retry_wait`]). A brief store
+/// fault costs a wait; the last error of a lasting one refuses the start.
+/// Every step leaves its work undone when it fails, so a retry, now or at the
+/// next start, does all of it.
+pub fn retry_boot_step<T>(
+    name: &str,
+    sleep: &dyn Fn(Duration),
+    mut step: impl FnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let started = std::time::Instant::now();
+    for tries in 1.. {
+        let error = match step() {
+            Ok(done) => {
+                if tries > 1 {
+                    info!(
+                        step = name,
+                        tries,
+                        waited_s = started.elapsed().as_secs(),
+                        "boot step succeeded after failures; the start goes on"
+                    );
+                }
+                return Ok(done);
+            }
+            Err(error) => error,
+        };
+        let Some(wait) = quil_engine::frame_materializer::layout_retry_wait(tries) else {
+            tracing::error!(
+                step = name, tries, %error, scope = "this node",
+                action = "check the disk, its free space and earlier store errors, then start the node again: the step runs again from its beginning",
+                "boot step failed at every try; the node does not start"
+            );
+            return Err(error.context(format!("boot step \"{name}\" failed {tries} times")));
+        };
+        warn!(
+            step = name, tries, wait_s = wait.as_secs(), %error, scope = "this node",
+            action = "none while it recovers",
+            "boot step failed; the start waits and tries it again"
+        );
+        sleep(wait);
+    }
+    unreachable!("the schedule of tries ends")
+}
+
+/// The reset of the QUIL shard grid to the network's genesis one. All reads
+/// come first and all writes are one batch, so a failure leaves the grid as it
+/// was, never a mix of both.
+struct QuilGridReset {
+    old_rows: Vec<ShardInfo>,
+    pending: Vec<PendingShardChange>,
+    grid_key: Vec<u8>,
+    /// Canonical SENTINEL prefixes (never the legacy byte-suffix `[i]`): a
+    /// fresh boot must seed the same format the split-reset commits, or a node
+    /// that boots past the reset frame (and never re-materializes it) would
+    /// re-seed a byte-suffix grid and re-open the encoding divergence.
+    genesis_prefixes: Vec<Vec<u32>>,
+}
+
+impl QuilGridReset {
+    fn read(shards_store: &dyn ShardsStore, network: u8) -> anyhow::Result<Self> {
+        let quil = quil_execution::domains::QUIL_TOKEN;
+        let l1 = quil_hypergraph::addressing::get_bloom_filter_indices(&quil, 256, 3);
+        let grid_key = [l1.as_slice(), quil.as_slice()].concat();
+        let mut old_rows = shards_store
+            .range_app_shards()
+            .map_err(|e| anyhow::anyhow!("read the shard rows: {e}"))?;
+        old_rows.retain(|row| row.shard_key == grid_key);
+        let mut pending = shards_store
+            .all_pending_shard_changes()
+            .map_err(|e| anyhow::anyhow!("read the pending shard changes: {e}"))?;
+        pending.retain(|change| change.parent.starts_with(&quil));
+        Ok(Self {
+            old_rows,
+            pending,
+            grid_key,
+            genesis_prefixes: quil_forest::genesis_grid_prefixes(network),
+        })
+    }
+
+    fn write(
+        &self,
+        shards_store: &dyn ShardsStore,
+        shards_db: &dyn quil_types::store::KvDb,
+    ) -> anyhow::Result<()> {
+        let written = || -> quil_types::error::Result<()> {
+            let txn = shards_db.new_batch(false)?;
+            for row in &self.old_rows {
+                shards_store.delete_app_shard(txn.as_ref(), &row.shard_key, &row.prefix)?;
+            }
+            for prefix in &self.genesis_prefixes {
+                shards_store.put_app_shard(
+                    txn.as_ref(),
+                    &ShardInfo {
+                        shard_key: self.grid_key.clone(),
+                        prefix: prefix.clone(),
+                        size: Vec::new(),
+                        data_shards: 0,
+                        commitment: Vec::new(),
+                    },
+                )?;
+            }
+            for change in &self.pending {
+                shards_store.delete_pending_shard_change(
+                    txn.as_ref(),
+                    &change.parent,
+                    change.effective_epoch,
+                )?;
+            }
+            txn.commit()
+        };
+        written().map_err(|e| anyhow::anyhow!("write the genesis shard grid: {e}"))
+    }
+}
+
 /// Reseed the LOCAL QUIL grid to the sentinel genesis ON BOOT if this node is
 /// past the v5 frame but never ran v5 (state-jumped / synced past 759_000). The
 /// prover tree is consensus state and arrives via sync (so it's the wiped
@@ -181,82 +318,39 @@ pub fn mark_prover_reset_v5_applied(hg: &quil_store::RocksHypergraphStore) {
 /// (the observed post-v5 "no joins land" — the 64-way grid is present on
 /// materializing archives but the fleet never refills it). Grid-only + marker-
 /// idempotent: after this runs once the frame-gated v5 path also no-ops.
+/// Returns whether it ran. An error leaves the old grid and no marker, unless
+/// only the marker failed; the next try writes the same grid either way.
 pub fn boot_apply_v5_grid_reset(
     hg: &quil_store::RocksHypergraphStore,
     shards_store: &dyn ShardsStore,
     shards_db: &dyn quil_types::store::KvDb,
     clock_store: &dyn ClockStore,
     network: u8,
-) -> bool {
-    if prover_reset_v5_applied(hg) {
-        return false;
+) -> anyhow::Result<bool> {
+    if marker_set(hg, PROVER_RESET_V5_MARKER_KEY)? {
+        return Ok(false);
     }
-    let head = clock_store
-        .get_latest_global_clock_frame()
-        .ok()
-        .and_then(|f| f.header.as_ref().map(|h| h.frame_number))
-        .unwrap_or(0);
+    let head = head_frame(clock_store)?;
     let v5 = quil_execution::global_intrinsic::materialize::quil_prover_reset_v5_frame();
     if head < v5 {
         // Not yet past v5 — the frame-gated reset (materialize/recv path) owns it.
-        return false;
+        return Ok(false);
     }
     info!(
         head, v5, network,
         "BOOT v5 grid reset: past v5 without the marker (state-jumped) — reseeding local grid to sentinel genesis"
     );
-    let quil = quil_execution::domains::QUIL_TOKEN;
-    let l1 = quil_hypergraph::addressing::get_bloom_filter_indices(&quil, 256, 3);
-    let mut grid_key = Vec::with_capacity(3 + 32);
-    grid_key.extend_from_slice(&l1);
-    grid_key.extend_from_slice(&quil);
-    let genesis_prefixes = quil_forest::genesis_grid_prefixes(network);
-    match shards_db.new_batch(false) {
-        Ok(txn) => {
-            let mut removed_rows = 0usize;
-            if let Ok(rows) = shards_store.range_app_shards() {
-                for s in rows.into_iter().filter(|s| s.shard_key == grid_key) {
-                    let _ = shards_store.delete_app_shard(txn.as_ref(), &s.shard_key, &s.prefix);
-                    removed_rows += 1;
-                }
-            }
-            for p in &genesis_prefixes {
-                let _ = shards_store.put_app_shard(
-                    txn.as_ref(),
-                    &quil_types::store::ShardInfo {
-                        shard_key: grid_key.clone(),
-                        prefix: p.clone(),
-                        size: Vec::new(),
-                        data_shards: 0,
-                        commitment: Vec::new(),
-                    },
-                );
-            }
-            if let Ok(pending) = shards_store.all_pending_shard_changes() {
-                for pc in pending {
-                    if pc.parent.len() >= 32 && pc.parent[..32] == quil {
-                        let _ = shards_store.delete_pending_shard_change(
-                            txn.as_ref(),
-                            &pc.parent,
-                            pc.effective_epoch,
-                        );
-                    }
-                }
-            }
-            let _ = txn.commit();
-            info!(
-                removed_rows,
-                genesis_shards = genesis_prefixes.len(),
-                "BOOT v5 grid reset: QUIL grid reseeded to sentinel genesis"
-            );
-        }
-        Err(e) => {
-            warn!(error = %e, "BOOT v5 grid reset: shards txn open failed — grid NOT reset");
-            return false;
-        }
-    }
-    mark_prover_reset_v5_applied(hg);
-    true
+    let grid = QuilGridReset::read(shards_store, network)?;
+    grid.write(shards_store, shards_db)?;
+    hg.raw_db()
+        .put(PROVER_RESET_V5_MARKER_KEY, [1u8])
+        .map_err(|e| anyhow::anyhow!("write the v5 grid reset marker: {e}"))?;
+    info!(
+        removed_rows = grid.old_rows.len(),
+        genesis_shards = grid.genesis_prefixes.len(),
+        "BOOT v5 grid reset: QUIL grid reseeded to sentinel genesis"
+    );
+    Ok(true)
 }
 
 /// Apply the ENTIRE unified-tree cutover ONCE, ON BOOT — not gated on reaching a
@@ -272,6 +366,11 @@ pub fn boot_apply_v5_grid_reset(
 ///     single testnet), dropping cascade rows + pending QUIL changes;
 ///  3. wipe + rebuild the global prover tree from the genesis committee;
 ///  4. flip the CRDT to unified-tree commitments.
+///
+/// Returns whether it ran. An error comes before step 3: the grid and the
+/// prover tree are the old ones and the marker is unset. The app trees step 1
+/// may have built are the ones the next try builds, so its result is that of a
+/// run without the fault.
 pub fn boot_apply_cutover_reset(
     hg: &Arc<quil_store::RocksHypergraphStore>,
     crdt: &Arc<HypergraphCrdt>,
@@ -280,16 +379,13 @@ pub fn boot_apply_cutover_reset(
     clock_store: &dyn ClockStore,
     network: u8,
     genesis_seed: &str,
-) -> bool {
-    if boot_reset_applied(hg) {
+) -> anyhow::Result<bool> {
+    if marker_set(hg, BOOT_RESET_MARKER_KEY)? {
         crdt.set_unified_tree(true);
-        return false;
+        return Ok(false);
     }
-    let head = clock_store
-        .get_latest_global_clock_frame()
-        .ok()
-        .and_then(|f| f.header.as_ref().map(|h| h.frame_number))
-        .unwrap_or(0);
+    let head = head_frame(clock_store)?;
+    let grid = QuilGridReset::read(shards_store, network)?;
     // Deterministic reseed/commit frame — the cutover constant, identical on
     // every node (NOT the local head, which varies).
     let reset_frame = unified_tree_cutover_frame();
@@ -300,70 +396,22 @@ pub fn boot_apply_cutover_reset(
         "BOOT cutover reset: applying the full flag-day reset now (not frame-gated)…"
     );
 
-    // 1. Consolidate (idempotent). Best-effort — a failure here still lets the
-    //    grid/prover reset proceed (they rebuild from committed vertices).
-    match quil_forest_migrate::run_unified_consolidation_in_place(
+    // 1. Consolidate (idempotent).
+    let apps = quil_forest_migrate::run_unified_consolidation_in_place(
         hg.as_ref(),
         shards_store,
         0,
         head,
-    ) {
-        Ok(n) => info!(apps = n, "boot cutover reset: consolidation complete"),
-        Err(e) => warn!(error = %e, "boot cutover reset: consolidation FAILED (continuing)"),
-    }
+    )?;
+    info!(apps, "boot cutover reset: consolidation complete");
 
     // 2. QUIL grid → network genesis topology.
-    let quil = quil_execution::domains::QUIL_TOKEN;
-    let l1 = quil_hypergraph::addressing::get_bloom_filter_indices(&quil, 256, 3);
-    let mut grid_key = Vec::with_capacity(3 + 32);
-    grid_key.extend_from_slice(&l1);
-    grid_key.extend_from_slice(&quil);
-    // Canonical SENTINEL genesis (never the legacy byte-suffix `[i]`) — a fresh
-    // boot must seed the same format the split-reset commits, or a node that
-    // boots past the reset frame (and never re-materializes it) would re-seed a
-    // byte-suffix grid and re-open the encoding divergence.
-    let genesis_prefixes: Vec<Vec<u32>> = quil_forest::genesis_grid_prefixes(network);
-    match shards_db.new_batch(false) {
-        Ok(txn) => {
-            let mut removed_rows = 0usize;
-            if let Ok(rows) = shards_store.range_app_shards() {
-                for s in rows.into_iter().filter(|s| s.shard_key == grid_key) {
-                    let _ = shards_store.delete_app_shard(txn.as_ref(), &s.shard_key, &s.prefix);
-                    removed_rows += 1;
-                }
-            }
-            for p in &genesis_prefixes {
-                let _ = shards_store.put_app_shard(
-                    txn.as_ref(),
-                    &quil_types::store::ShardInfo {
-                        shard_key: grid_key.clone(),
-                        prefix: p.clone(),
-                        size: Vec::new(),
-                        data_shards: 0,
-                        commitment: Vec::new(),
-                    },
-                );
-            }
-            if let Ok(pending) = shards_store.all_pending_shard_changes() {
-                for pc in pending {
-                    if pc.parent.len() >= 32 && pc.parent[..32] == quil {
-                        let _ = shards_store.delete_pending_shard_change(
-                            txn.as_ref(),
-                            &pc.parent,
-                            pc.effective_epoch,
-                        );
-                    }
-                }
-            }
-            let _ = txn.commit();
-            info!(
-                removed_rows,
-                genesis_shards = genesis_prefixes.len(),
-                "boot cutover reset: QUIL grid rebuilt to genesis"
-            );
-        }
-        Err(e) => warn!(error = %e, "boot cutover reset: shards txn open failed — grid NOT reset"),
-    }
+    grid.write(shards_store, shards_db)?;
+    info!(
+        removed_rows = grid.old_rows.len(),
+        genesis_shards = grid.genesis_prefixes.len(),
+        "boot cutover reset: QUIL grid rebuilt to genesis"
+    );
 
     // 3. Prover tree: wipe + rebuild from the genesis committee.
     match quil_engine::genesis::reset_prover_tree_to_genesis(
@@ -387,7 +435,7 @@ pub fn boot_apply_cutover_reset(
         warn!(error = %e, "boot cutover reset: marker write FAILED — will re-run next boot");
     }
     info!("BOOT cutover reset: complete — node is now in unified/genesis-reset state");
-    true
+    Ok(true)
 }
 
 /// Set the unified-tree flag at boot WITHOUT running consolidation — safe to call
@@ -430,19 +478,19 @@ pub fn pre_gate_unified_if_consolidated(
 /// marker), then set the CRDT's unified-tree flag from the current head frame.
 /// Returns whether unified mode is active after this call. Call once at boot,
 /// after the forest is installed and the CRDT's shard-prefix sets are populated.
+///
+/// A consolidation that fails before the cutover leaves the node legacy, as it
+/// must be there. At or past it that is an error, with neither the marker nor
+/// the gate changed: legacy commitments are roots no peer computes.
 pub fn boot_consolidate_and_gate(
     hg: &Arc<quil_store::RocksHypergraphStore>,
     shards_store: &dyn ShardsStore,
     clock_store: &dyn ClockStore,
     crdt: &HypergraphCrdt,
-) -> bool {
-    let head = clock_store
-        .get_latest_global_clock_frame()
-        .ok()
-        .and_then(|f| f.header.as_ref().map(|h| h.frame_number))
-        .unwrap_or(0);
+) -> anyhow::Result<bool> {
+    let head = head_frame(clock_store)?;
 
-    if !is_consolidated(hg) {
+    if !marker_set(hg, MARKER_KEY)? {
         info!(
             head,
             cutover = unified_tree_cutover_frame(),
@@ -464,10 +512,13 @@ pub fn boot_consolidate_and_gate(
                     "unified consolidation done but marker write FAILED — will re-run next boot"
                 ),
             },
+            Err(e) if head >= unified_tree_cutover_frame() => {
+                return Err(e.context("unified consolidation past the cutover"));
+            }
             Err(e) => {
                 warn!(error = %e, "unified consolidation FAILED — staying legacy this boot");
                 crdt.set_unified_tree(false);
-                return false;
+                return Ok(false);
             }
         }
     }
@@ -480,7 +531,7 @@ pub fn boot_consolidate_and_gate(
         active,
         "unified-tree gate set at boot"
     );
-    active
+    Ok(active)
 }
 
 /// Per-frame flip: once the chain reaches [`unified_tree_cutover_frame`], activate
@@ -521,3 +572,7 @@ pub fn gate_unified_at_frame(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "unified_consolidation_tests.rs"]
+pub(crate) mod tests;

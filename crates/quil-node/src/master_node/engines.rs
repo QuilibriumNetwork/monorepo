@@ -224,12 +224,18 @@ pub(crate) fn init_engines(
     // A/B a fully-inert baseline — pair with a high cutover so the per-frame flip
     // never fires either).
     if std::env::var("QUIL_DISABLE_UNIFIED").is_err() {
-        crate::unified_consolidation::boot_consolidate_and_gate(
-            &storage.hg_store,
-            storage.shards_store.as_ref(),
-            storage.clock_store.as_ref(),
-            crdt.as_ref(),
-        );
+        crate::unified_consolidation::retry_boot_step(
+            "application tree consolidation",
+            &std::thread::sleep,
+            || {
+                crate::unified_consolidation::boot_consolidate_and_gate(
+                    &storage.hg_store,
+                    storage.shards_store.as_ref(),
+                    storage.clock_store.as_ref(),
+                    crdt.as_ref(),
+                )
+            },
+        )?;
     }
     // Seed the per-sub-shard live-size buckets from the committed baseline ONCE,
     // before any frame is processed — the world-size denominator + per-sub-shard

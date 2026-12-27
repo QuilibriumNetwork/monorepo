@@ -748,33 +748,39 @@ pub fn run_conversion_in_place(
 /// set (grouped from `range_app_shards` by app address = `shard_key[3..35]`),
 /// falling back to [`quil_shards_for_app`] for an app with no rows. Use this to
 /// migrate state that may have ALREADY dynamically split (non-uniform), where the
-/// hardcoded default would mis-shard the vertices.
+/// hardcoded default would mis-shard the vertices. Rows that do not read are an
+/// error for the same reason.
 pub fn shards_for_app_from_store(
     shards_store: &dyn quil_types::store::ShardsStore,
-) -> impl Fn(&[u8; 32]) -> Vec<Vec<u32>> {
+) -> anyhow::Result<impl Fn(&[u8; 32]) -> Vec<Vec<u32>>> {
     let mut by_app: std::collections::HashMap<[u8; 32], Vec<Vec<u32>>> =
         std::collections::HashMap::new();
-    if let Ok(rows) = shards_store.range_app_shards() {
-        for row in rows {
-            if row.shard_key.len() >= 35 {
-                let mut l2 = [0u8; 32];
-                l2.copy_from_slice(&row.shard_key[3..35]);
-                by_app.entry(l2).or_default().push(row.prefix);
-            }
+    let rows = shards_store.range_app_shards().map_err(|error| {
+        anyhow::anyhow!(
+            "application shard rows not read, nothing of the forest is written: {error}. \
+             Check the disk and run the conversion again"
+        )
+    })?;
+    for row in rows {
+        if row.shard_key.len() >= 35 {
+            let mut l2 = [0u8; 32];
+            l2.copy_from_slice(&row.shard_key[3..35]);
+            by_app.entry(l2).or_default().push(row.prefix);
         }
     }
-    move |app: &[u8; 32]| {
+    Ok(move |app: &[u8; 32]| {
         by_app
             .get(app)
             .cloned()
             .unwrap_or_else(|| quil_shards_for_app(app))
-    }
+    })
 }
 
 /// Like [`run_conversion_in_place`] but sources each app's shard set from the
 /// SHARDS STORE (via [`shards_for_app_from_store`]) instead of the uniform
 /// default — so a DB whose apps have already split non-uniformly migrates onto
-/// the correct (canonical bit-path) sub-shard structure.
+/// the correct (canonical bit-path) sub-shard structure. When the rows do not
+/// read it fails before it writes; run again, it builds what it would have.
 pub fn run_conversion_in_place_with_shards(
     hg: &RocksHypergraphStore,
     shards_store: &dyn quil_types::store::ShardsStore,
@@ -787,7 +793,7 @@ pub fn run_conversion_in_place_with_shards(
         &forest,
         version,
         head_frame,
-        shards_for_app_from_store(shards_store),
+        shards_for_app_from_store(shards_store)?,
     )
 }
 
@@ -936,6 +942,106 @@ mod tests {
             t.insert(k, v, &[], &BigInt::from(v.len() as u64)).unwrap();
         }
         serialize_go_tree(t.root.as_ref()).unwrap()
+    }
+
+    /// The two halves of the QUIL token as shard rows, unread for that many
+    /// reads.
+    struct Halves(std::sync::atomic::AtomicUsize);
+
+    impl quil_types::store::ShardsStore for Halves {
+        fn range_app_shards(&self) -> quil_types::error::Result<Vec<quil_types::store::ShardInfo>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let fail = self
+                .0
+                .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1));
+            if fail.is_ok() {
+                return Err(quil_types::error::QuilError::Store("unread rows".into()));
+            }
+            let row = |bit| quil_types::store::ShardInfo {
+                shard_key: [vec![0; 3], quil_execution::domains::QUIL_TOKEN.to_vec()].concat(),
+                prefix: quil_forest::bit_path_to_prefix(&[bit]),
+                size: Vec::new(),
+                data_shards: 0,
+                commitment: Vec::new(),
+            };
+            Ok([false, true].map(row).to_vec())
+        }
+        fn get_app_shards(
+            &self,
+            _: &[u8],
+            _: &[u32],
+        ) -> quil_types::error::Result<Vec<quil_types::store::ShardInfo>> {
+            self.range_app_shards()
+        }
+        fn put_app_shard(
+            &self,
+            _: &dyn quil_types::store::Transaction,
+            _: &quil_types::store::ShardInfo,
+        ) -> quil_types::error::Result<()> {
+            Ok(())
+        }
+        fn delete_app_shard(
+            &self,
+            _: &dyn quil_types::store::Transaction,
+            _: &[u8],
+            _: &[u32],
+        ) -> quil_types::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A conversion that cannot read the shard rows writes nothing, however
+    /// often it runs; once they read, it has the roots of one without the
+    /// fault.
+    #[test]
+    fn a_conversion_that_cannot_read_the_shard_rows_writes_nothing() {
+        use quil_execution::domains::QUIL_TOKEN;
+
+        let convert = |failures: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open_db(dir.path());
+            let hg = RocksHypergraphStore::new(db.clone());
+            let shard_key = ShardKey {
+                l1: get_bloom_filter_indices(&QUIL_TOKEN, 256, 3),
+                l2: QUIL_TOKEN,
+            };
+            for first in [0x00u8, 0x04, 0xfc] {
+                let vertex = [QUIL_TOKEN, [first; 32]].concat();
+                let blob = vertex_blob(&[(&[0xff; 32], b"token:Coin")]);
+                hg.save_vertex_underlying("vertex", "adds", &shard_key, &vertex, &blob)
+                    .unwrap();
+            }
+            let txn = HypergraphStore::new_transaction(&hg, false).unwrap();
+            HypergraphStore::set_shard_commit(
+                &hg,
+                txn.as_ref(),
+                5,
+                "adds",
+                "vertex",
+                &QUIL_TOKEN,
+                &[1; 32],
+            )
+            .unwrap();
+            txn.commit().unwrap();
+
+            let rows = Halves(failures.into());
+            for _ in 0..failures {
+                let refused = run_conversion_in_place_with_shards(&hg, &rows, 0, 5)
+                    .expect_err("a conversion ran on shard rows it did not read")
+                    .to_string();
+                assert!(refused.contains("unread rows"), "{refused}");
+                assert!(refused.contains("run the conversion again"), "{refused}");
+                assert!(!hg.has_forest_data(), "a refused conversion wrote");
+            }
+            let report = run_conversion_in_place_with_shards(&hg, &rows, 0, 5).unwrap();
+            assert!(hg.has_forest_data());
+            (report.shards, report.apps, report.global_roots)
+        };
+        let clean = convert(0);
+        assert_eq!((clean.0, clean.1), (2, 1), "one tree per stored shard");
+        for failures in [1, 2, 20] {
+            assert_eq!(convert(failures), clean);
+        }
     }
 
     /// A commit the JMT stops names its cause, not only the context it adds.
