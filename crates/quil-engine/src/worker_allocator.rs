@@ -2650,6 +2650,7 @@ impl WorkerAllocator {
 
     /// [`Self::on_new_frame`] for `caller`, named in the pass's slow line.
     pub fn on_new_frame_by(&self, caller: &'static str, frame_number: u64) -> Result<()> {
+        self.worker_manager.poll_sector_certificates(frame_number);
         let started = std::time::Instant::now();
         let mut times = ReconcileTimes::default();
         let result = self.reconcile(frame_number, &mut times);

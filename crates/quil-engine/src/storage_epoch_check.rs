@@ -189,6 +189,12 @@ impl Checks {
         }
     }
 
+    /// Whether no check runs or is asked for: a test waits on it.
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> bool {
+        self.lock().run.is_none()
+    }
+
     /// Free run `id` if it still holds the engine's run.
     fn release(&self, id: u64) {
         let mut state = self.lock();

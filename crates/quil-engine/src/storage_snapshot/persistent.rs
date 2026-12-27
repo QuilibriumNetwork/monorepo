@@ -7542,17 +7542,15 @@ mod tests {
         );
         gates(false);
     }
-    /// A GLOBAL where this member is registered at `frame`, in epoch 1499,
-    /// and a sector of the installed store set up for epoch 1500 that has
-    /// not precommitted: the GLOBAL, the member, the sector and `frame`.
-    fn unprecommitted_sector(label: &[u8]) -> (Arc<HypergraphCrdt>, [u8; 32], Sector, u64) {
+    /// A GLOBAL where this member is registered at a frame in epoch 1499:
+    /// the GLOBAL, the member and the frame.
+    fn registered_member() -> (Arc<HypergraphCrdt>, [u8; 32], u64) {
         use quil_execution::global_intrinsic::materialize;
         use quil_execution::{
             global_schema::GLOBAL_INTRINSIC_ADDRESS,
             hypergraph_state::{vertex_adds_discriminator, HypergraphState},
         };
         use quil_types::crypto::Signer;
-        let store = crate::storage_labels::installed().unwrap();
         let member = member_address();
         let global = super::super::tests::test_crdt();
         let frame = 1499 * quil_types::consensus::epoch_length_frames() + 20;
@@ -7569,6 +7567,14 @@ mod tests {
             .unwrap();
         state.commit().unwrap();
         global.commit(frame).unwrap();
+        (global, member, frame)
+    }
+    /// A GLOBAL where this member is registered at `frame`, in epoch 1499,
+    /// and a sector of the installed store set up for epoch 1500 that has
+    /// not precommitted: the GLOBAL, the member, the sector and `frame`.
+    fn unprecommitted_sector(label: &[u8]) -> (Arc<HypergraphCrdt>, [u8; 32], Sector, u64) {
+        let store = crate::storage_labels::installed().unwrap();
+        let (global, member, frame) = registered_member();
         let (path, id, n) = reserve(store, &member, label, 1500, 100).unwrap();
         let sector = initialize(store, &member, 1500, path, id, n, &|| false).unwrap();
         (global, member, sector, frame)
@@ -8674,6 +8680,310 @@ mod tests {
             bytes,
         )
         .unwrap()
+    }
+    /// The master's worker manager of `member`, on the GLOBAL, clock and
+    /// publish given, and the allocator that hands it GLOBAL frames.
+    fn master(
+        member: &[u8; 32],
+        registry: Arc<crate::test_support::TestProverRegistry>,
+        global: &Arc<HypergraphCrdt>,
+        clock: &Arc<quil_store::testing::InMemoryClockStore>,
+        publish: &Publish,
+    ) -> (
+        Arc<crate::thread_worker::ThreadWorkerManager>,
+        crate::worker_allocator::WorkerAllocator,
+    ) {
+        let manager = Arc::new(crate::thread_worker::ThreadWorkerManager::new_with_count(1));
+        manager.set_consensus_deps(crate::thread_worker::WorkerConsensusDeps {
+            prover_registry: registry.clone(),
+            frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+            message_collector: Arc::new(crate::message_collector::MessageCollector::new()),
+            clock_store: clock.clone(),
+            fee_manager: Arc::new(crate::InMemoryDynamicFeeManager::new(32)),
+            local_prover_address: member.to_vec(),
+            local_bls_pubkey: Vec::new(),
+            bls_signer_factory: Arc::new(|| Box::new(TestIdentity)),
+            reward_greedy: false,
+            min_active_provers_for_propose: 1,
+            db_config: quil_config::DbConfig::default(),
+            coverage_publish: Some(publish.clone()),
+            hypergraph: Some(global.clone()),
+            topology: None,
+            execution_engine: None,
+            inclusion_prover: None,
+            worker_init: None,
+            worker_state_builder: None,
+            kv_db: None,
+        });
+        let allocator = crate::worker_allocator::WorkerAllocator::new(
+            manager.clone(),
+            registry,
+            member.to_vec(),
+        );
+        (manager, allocator)
+    }
+    /// `member` with one seat on `filter` of `status`, proposed at `join`.
+    fn seated(
+        member: &[u8; 32],
+        filter: &[u8],
+        status: quil_types::consensus::ProverStatus,
+        join: u64,
+    ) -> quil_types::consensus::ProverInfo {
+        use quil_types::crypto::Signer;
+        quil_types::consensus::ProverInfo {
+            public_key: TestIdentity.public_key().to_vec(),
+            address: member.to_vec(),
+            status: quil_types::consensus::ProverStatus::Active,
+            kick_frame_number: 0,
+            allocations: vec![quil_types::consensus::ProverAllocationInfo {
+                status,
+                confirmation_filter: filter.to_vec(),
+                rejection_filter: vec![],
+                join_frame_number: join,
+                leave_frame_number: 0,
+                pause_frame_number: 0,
+                resume_frame_number: 0,
+                kick_frame_number: 0,
+                join_confirm_frame_number: 0,
+                join_reject_frame_number: 0,
+                leave_confirm_frame_number: 0,
+                leave_reject_frame_number: 0,
+                last_active_frame_number: 0,
+                last_signed_frame_number: 0,
+                epoch: 0,
+                ring: 0,
+                vertex_address: vec![],
+            }],
+            available_storage: 0,
+            seniority: 100,
+            delegate_address: vec![],
+        }
+    }
+    /// Wait until `done`, at most as long as a stalled job is given: nothing
+    /// that works comes near it.
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(120),
+                "{what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    /// A member whose only seat is still joining runs no engine. GLOBAL
+    /// certifies its seat's sector from the GLOBAL frames its master takes,
+    /// and the seat encodes for the epoch it joins.
+    #[test]
+    fn a_member_with_only_a_joining_seat_encodes_once_certified() {
+        use quil_execution::global_intrinsic::persistent_storage as protocol;
+        use quil_execution::hypergraph_state::HypergraphState;
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install_with_space(
+            dir.path().to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let store = crate::storage_labels::installed().unwrap();
+        let (global, member, frame) = registered_member();
+        let app = [0x4D; 32];
+        let crdt = super::super::tests::shard_of_leaves(app);
+        let snap = capture_at(&crdt, &app, 1500, &[current_source(&crdt, &app, 1500)]).unwrap();
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let encode =
+            || super::super::encode_member_until(&snap, &member, &replicas, Some(store), &|| false);
+        let waits = |encoded: Result<()>| matches!(encoded, Err(QuilError::StorageWaiting(what)) if what == UNCERTIFIED);
+        assert!(waits(encode()), "the seat's encode waits for its sector");
+        let sectors = || {
+            fs::read_dir(home(store, &member))
+                .unwrap()
+                .flatten()
+                .filter(|entry| sector_directory(&entry.path()))
+                .filter_map(|entry| Sector::load(entry.path()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let (publish, recv) = published();
+        let joined = 1498 * quil_types::consensus::epoch_length_frames() + 5;
+        let joining = seated(
+            &member,
+            &app,
+            quil_types::consensus::ProverStatus::Joining,
+            joined,
+        );
+        let registry = Arc::new(crate::test_support::TestProverRegistry::with_prover(
+            joining,
+        ));
+        let (_manager, allocator) = master(&member, registry, &global, &clock, &publish);
+        let sent = |what: &str| {
+            recv.recv_timeout(std::time::Duration::from_secs(120))
+                .unwrap_or_else(|_| panic!("JOINING-SEAT-UNCERTIFIED: no {what} was sent"))
+        };
+        let output = vec![9; 516];
+        let take = |at: u64, bytes: &[u8]| {
+            let state = HypergraphState::new(global.clone());
+            let records =
+                protocol::check_capacity(at, &decoded(bytes), &state, &TestIdentity, &|_| {
+                    Ok(output.clone())
+                })
+                .unwrap();
+            protocol::apply(&state, at, &records).unwrap();
+            state.commit().unwrap();
+            global.commit(at).unwrap();
+        };
+        allocator.on_new_frame(frame + 1).unwrap();
+        wait_for(
+            "JOINING-SEAT-UNCERTIFIED: the seat's sector was never set up",
+            || !sectors().is_empty(),
+        );
+        allocator.on_new_frame(frame + 2).unwrap();
+        take(frame + 3, &sent("precommit"));
+        let txn = clock.new_transaction(false).unwrap();
+        let beacon = quil_types::proto::global::GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number: frame + 4,
+                output: output.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        clock.put_global_clock_frame(&beacon, txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+        allocator.on_new_frame(frame + 5).unwrap();
+        take(frame + 6, &sent("certificate"));
+        assert!(
+            waits(encode()),
+            "GLOBAL holds the certificate, the node has not read it yet"
+        );
+        allocator.on_new_frame(frame + 7).unwrap();
+        wait_for(
+            "JOINING-SEAT-UNCERTIFIED: the seat's sector was never marked certified",
+            || sectors().iter().any(|sector| sector.certified),
+        );
+        if let Err(error) = encode() {
+            panic!("JOINING-SEAT-UNENCODED: its sector is certified, yet the seat failed: {error}");
+        }
+        gates(false);
+    }
+    /// The master of an active member polls each GLOBAL frame. It and an engine
+    /// poll one frame once between them, whichever comes first, and send its
+    /// messages once.
+    #[test]
+    fn the_master_and_an_engine_poll_a_frame_once() {
+        let pool = Pool::new();
+        let f = pool.frame;
+        let mut active = seated(
+            &pool.member,
+            &[0x4E; 32],
+            quil_types::consensus::ProverStatus::Active,
+            1,
+        );
+        // Renewed for the epoch polled in: a lapsed seat is polled for by no
+        // master.
+        active.allocations[0].epoch = quil_types::consensus::epoch_for_frame(f);
+        let registry = crate::test_support::TestProverRegistry::with_prover(active);
+        let (manager, allocator) = master(
+            &pool.member,
+            Arc::new(registry),
+            &pool.global,
+            &pool.clock,
+            &pool.publish,
+        );
+        let by_master = |frame: u64| {
+            allocator.on_new_frame(frame).unwrap();
+            wait_for("the master's poll never ended", || {
+                manager.sector_polls_idle()
+            });
+            pool.recv.try_iter().count()
+        };
+        let polls = || PACING.polls.load(Ordering::Relaxed);
+        let sent = by_master(f + 1);
+        assert_eq!(
+            (polls(), sent),
+            (1, 1),
+            "MASTER-UNPOLLED: polls and precommits sent by the master alone at the first frame"
+        );
+        let sent = sent + pool.poll(f + 1).len();
+        assert!(
+            polls() == 1 && sent == 1,
+            "POLLED-TWICE: one frame, the master's first, was polled {} times, {sent} \
+             precommits sent",
+            polls()
+        );
+        let sent = pool.poll(f + 4).len();
+        assert_eq!(
+            (polls(), sent),
+            (2, 1),
+            "polls and precommits sent once an engine alone polled the second frame"
+        );
+        let sent = sent + by_master(f + 4);
+        assert!(
+            polls() == 2 && sent == 1,
+            "POLLED-TWICE: two frames, the second an engine's first, were polled {} times, \
+             {sent} precommits sent at the second",
+            polls()
+        );
+        // The master still polls: at the second frame it found it polled.
+        by_master(f + 5);
+        assert_eq!(
+            polls(),
+            3,
+            "MASTER-UNPOLLED: polls once the master alone took a third frame"
+        );
+        gates(false);
+    }
+    /// A member holding no seat, whatever sectors an earlier one left it,
+    /// polls nothing from its master and sends nothing.
+    #[test]
+    fn a_member_without_seats_polls_no_sector() {
+        use quil_types::consensus::ProverStatus;
+        let pool = Pool::new();
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        let (manager, allocator) = master(
+            &pool.member,
+            registry.clone(),
+            &pool.global,
+            &pool.clock,
+            &pool.publish,
+        );
+        let filter = [0x4F; 32];
+        // No longer a prover, refused, and a join that ran out unconfirmed.
+        let expired = 1490 * quil_types::consensus::epoch_length_frames();
+        let seatless = [
+            None,
+            Some(seated(&pool.member, &filter, ProverStatus::Rejected, 1)),
+            Some(seated(
+                &pool.member,
+                &filter,
+                ProverStatus::Joining,
+                expired,
+            )),
+        ];
+        let mut frame = pool.frame;
+        let mut poll = |info: Option<quil_types::consensus::ProverInfo>| {
+            registry.set_provers(info.into_iter().collect());
+            frame += 1;
+            allocator.on_new_frame(frame).unwrap();
+            wait_for("the master's poll never ended", || {
+                manager.sector_polls_idle()
+            });
+            (
+                PACING.polls.load(Ordering::Relaxed),
+                pool.recv.try_iter().count(),
+            )
+        };
+        for info in seatless {
+            let status = info.as_ref().map(|info| info.allocations[0].status);
+            let polled = poll(info);
+            assert_eq!(
+                polled,
+                (0, 0),
+                "SEATLESS-POLLED: a member without a seat ({status:?}) polled or sent"
+            );
+        }
+        let joining = seated(&pool.member, &filter, ProverStatus::Joining, 0);
+        assert_eq!(poll(Some(joining)), (1, 1), "the same member, joining");
+        gates(false);
     }
     #[test]
     fn engines_at_different_frames_poll_the_sector_pool_once_per_new_frame() {

@@ -24,6 +24,12 @@ pub trait WorkerManager: Send + Sync {
     /// workers recover elsewhere ignore it.
     fn set_recovery_gate(&self, _gate: crate::worker_allocator::RecoveryGate) {}
 
+    /// Poll GLOBAL for the certificates of this member's storage sectors at
+    /// GLOBAL frame `frame`, off the calling thread: a seat still joining
+    /// runs no engine to poll for it. Managers of workers in separate
+    /// processes, which keep their sectors there, ignore it.
+    fn poll_sector_certificates(&self, _frame: u64) {}
+
     /// Bind `core_id` to `filter` and (re)start the consensus engine.
     /// Equivalent to `set_worker_filter(core_id, filter, true)`.
     /// Kept as the default for callers that always want full
