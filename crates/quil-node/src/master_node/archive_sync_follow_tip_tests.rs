@@ -28,6 +28,9 @@ use super::{
     fh_r2_tests::{executed_tip, malformed_report, named, report, reporting, FollowTip},
 };
 
+#[path = "archive_sync_seal_overtakes_tests.rs"]
+mod seal_overtakes;
+
 /// What the body of [`Claim`] adds to the world, and the vertex root it leaves
 /// its shard with, on release base `d4c570418`.
 const GROWTH: u64 = 170;
@@ -49,7 +52,6 @@ fn claim() -> Claim {
             settlement_record::{create_record, SettlementEntry},
         },
     };
-    use sha3::{Digest as _, Sha3_256};
     const NETWORK: [u8; 32] = [1; 32];
     const RECEIPT: [u8; 32] = [0x5e; 32];
     let application = hypergraph_base_domain();
@@ -112,7 +114,17 @@ fn claim() -> Claim {
     }
     .to_bytes();
     paid.requests[0] = Some(CanonicalMessageRequest::wrap(claim.encode().unwrap()).unwrap());
-    let canonical = paid.to_canonical_bytes().unwrap();
+    carried(&paid, claim.global_root.to_vec())
+}
+
+/// The body of a frame that carried `bundle` alone, and what its header and
+/// the GLOBAL frame it cites, whose root is `global_root`, commit to.
+fn carried(
+    bundle: &quil_execution::message_envelope::CanonicalMessageBundle,
+    global_root: Vec<u8>,
+) -> Claim {
+    use sha3::{Digest as _, Sha3_256};
+    let canonical = bundle.to_canonical_bytes().unwrap();
     let key = Sha3_256::new()
         .chain_update(0u64.to_be_bytes())
         .chain_update(&canonical)
@@ -127,7 +139,7 @@ fn claim() -> Claim {
     Claim {
         body: quil_engine::consensus_wire::decode_app_message_bundle(&canonical).unwrap(),
         requests_root: requests_root.0.to_vec(),
-        global_root: claim.global_root.to_vec(),
+        global_root,
     }
 }
 
@@ -182,12 +194,10 @@ impl Archive {
     fn execute(&mut self, frame: &GlobalFrame) {
         let number = frame.header.as_ref().unwrap().frame_number;
         assert!(self.pipeline.offer(frame.clone()));
+        let step = self.pipeline.step(number);
         assert!(
-            matches!(
-                self.pipeline.step(number),
-                FinalizationStep::Published { .. }
-            ),
-            "GLOBAL frame {number} must publish"
+            matches!(step, FinalizationStep::Published { .. }),
+            "GLOBAL frame {number} must publish: {step:?}"
         );
         self.parent = frame.clone();
     }

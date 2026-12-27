@@ -281,7 +281,18 @@ fn open_source(
             Some(Arc::new(quil_store::RocksShardsStore::new(db.inner()))),
             Some(db.clone()),
         )
-        .with_pricing_network(1),
+        .with_pricing_network(1)
+        // Construction spawns no worker; a coin delivery verifies no proof.
+        .with_token_worker(
+            quil_execution::token_intrinsic::dispatch::TokenPolicy::for_network(1),
+            quil_lattice_ct::confidential::relation::backend::worker_client::WorkerVerifier::new(
+                std::path::PathBuf::from("/unused/archive-rig-worker"),
+                10,
+                Duration::from_secs(10),
+            )
+            .unwrap(),
+        )
+        .unwrap(),
     );
     let registry = Arc::new(SharedProverRegistry::new());
     registry.refresh_from_store(store.as_ref()).unwrap();
@@ -319,7 +330,7 @@ pub(super) struct Rig {
     pub(super) clock: Arc<quil_store::RocksClockStore>,
     pub(super) crdt: Arc<quil_hypergraph::HypergraphCrdt>,
     pub(super) registry: Arc<SharedProverRegistry>,
-    signer: Arc<quil_crypto::FalconSigner>,
+    pub(super) signer: Arc<quil_crypto::FalconSigner>,
     pub(super) keys: Vec<FalconPrivateKey>,
     resolver: Arc<dyn HypergraphConfigResolver>,
     pub(super) manager: Arc<quil_execution::ExecutionEngineManager>,
