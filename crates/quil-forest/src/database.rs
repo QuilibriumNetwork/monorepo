@@ -1585,6 +1585,20 @@ impl CoordinatedDb {
     ) -> Result<Option<rocksdb::DBPinnableSlice<'_>>, rocksdb::Error> {
         self.0.db.get_pinned(key)
     }
+    /// Whether `key` of `family` (`None`: the default one) may be stored: a
+    /// lookup of that key alone, in the memtables and, of the files whose key
+    /// range holds it, in what is cached. Reads no file; a key it cannot
+    /// tell of without one may be stored.
+    pub fn key_may_exist(
+        &self,
+        family: Option<&rocksdb::ColumnFamily>,
+        key: impl AsRef<[u8]>,
+    ) -> bool {
+        match family {
+            Some(family) => self.0.db.key_may_exist_cf(family, key),
+            None => self.0.db.key_may_exist(key),
+        }
+    }
     pub fn raw_iterator(&self) -> DBRawIterator<'_> {
         self.0.db.raw_iterator()
     }

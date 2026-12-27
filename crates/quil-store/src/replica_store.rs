@@ -1355,6 +1355,12 @@ impl StoreIdentity {
         self.id
     }
 
+    /// A handle of the store, while another is open: for work that waits,
+    /// which takes one only for as long as it reads.
+    pub fn store(&self) -> Option<ReplicaStore> {
+        self.open.upgrade().map(ReplicaStore::new)
+    }
+
     /// Whether a handle of the store is still open.
     pub fn is_open(&self) -> bool {
         self.open.strong_count() > 0
@@ -1454,7 +1460,7 @@ impl ReplicaStore {
     pub fn put(&self, epoch: u64, leaf_id: &[u8], replica: &[u8]) -> Result<()> {
         self.db.set(&replica_key(epoch, leaf_id), replica)?;
         WRITTEN_BYTES.fetch_add(replica.len() as u64, Ordering::Relaxed);
-        self.changed();
+        self.leaf_stored(epoch, leaf_id);
         Ok(())
     }
 
@@ -1659,7 +1665,7 @@ impl ReplicaStore {
         let txn = self.db.new_batch(false)?;
         self.put_record(&*txn, epoch, leaf_id, &record, &runs)?;
         let committed = txn.commit();
-        self.changed();
+        self.leaf_stored(epoch, leaf_id);
         committed
     }
 
@@ -1839,8 +1845,7 @@ impl ReplicaStore {
         txn.set(&meta_key(DATA_CAP, epoch, leaf_id), &cap)?;
         txn.delete(&meta_key(HASH_LEAF_SOURCE, epoch, leaf_id))?;
         txn.commit()?;
-        forget_leaves(|e, id| e == epoch && id == leaf_id);
-        self.changed();
+        self.leaf_stored(epoch, leaf_id);
         Ok(true)
     }
 
@@ -1997,7 +2002,8 @@ impl ReplicaStore {
     /// beside it, reads whole. Looking for the chunked record can still read
     /// one: where the leaf has none and no key separates the record's from a
     /// whole replica in a file spanning it
-    /// ([`Self::records_beside_whole`]). A leaf not stored at all may count.
+    /// ([`Self::records_beside_whole`]). A leaf not stored at all counts only
+    /// where a file's key range spans that key.
     pub fn may_be_stored_whole(&self, epoch: u64, leaf_id: &[u8]) -> Result<bool> {
         if self.leaf_value(epoch, leaf_id)?.is_some() {
             return Ok(false);
@@ -2025,8 +2031,8 @@ impl ReplicaStore {
     /// converted when an earlier build stored it whole, on a thread of its
     /// own, and is [`QuilError::ExecutionUnavailable`] until that is done.
     /// That thread first takes the memory from `reserve` and holds it
-    /// meanwhile; `None` leaves the leaf as it is, and the next call asks
-    /// again.
+    /// meanwhile, but does not keep the store open while it waits for it;
+    /// `None` leaves the leaf as it is, and the next call asks again.
     pub fn try_get_hash_leaf<M>(
         &self,
         epoch: u64,
@@ -2077,6 +2083,15 @@ impl ReplicaStore {
             .entry(self.identity())
             .or_insert_with(|| (Arc::downgrade(&self.db), 0))
             .1 += 1;
+    }
+
+    /// Note that `leaf_id` was stored at `epoch`, once it can be read: a
+    /// lookup that missed it either sees the change noted first and keeps no
+    /// absence ([`Self::look_up_in_background`]), or its absence is
+    /// forgotten here.
+    fn leaf_stored(&self, epoch: u64, leaf_id: &[u8]) {
+        self.changed();
+        forget_leaves(|e, id| e == epoch && id == leaf_id);
     }
 
     /// The changes to this store's leaf records, partitions and evictions
@@ -2214,7 +2229,7 @@ impl ReplicaStore {
             (Arc::downgrade(&self.db), LegacyLookup::Pending),
         );
         drop(lookups);
-        let store = self.clone();
+        let open = self.store_identity();
         let job = key.clone();
         let running = Background::start();
         let spawned = std::thread::Builder::new()
@@ -2223,16 +2238,14 @@ impl ReplicaStore {
                 let _running = running;
                 let key = job;
                 let (_, epoch, leaf_id) = &key;
-                let generation = store.generation();
-                let outcome = store.look_up_whole(*epoch, leaf_id, reserve);
+                let generation = open.store().map(|store| store.generation());
+                let outcome = Self::look_up_whole(&open, *epoch, leaf_id, reserve);
+                let store = open.store();
                 let mut lookups = legacy_lookups();
                 match outcome {
                     // A leaf written meanwhile is looked up again.
-                    Ok(false) if store.generation() == generation => {
-                        lookups.insert(
-                            key.clone(),
-                            (Arc::downgrade(&store.db), LegacyLookup::Absent),
-                        );
+                    Ok(false) if store.as_ref().map(Self::generation) == generation => {
+                        lookups.insert(key.clone(), (open.open.clone(), LegacyLookup::Absent));
                     }
                     Ok(_) => {
                         lookups.remove(&key);
@@ -2257,28 +2270,36 @@ impl ReplicaStore {
         Err(busy())
     }
 
-    /// Look `leaf_id` up at `epoch`, converting it when stored whole, within
-    /// the memory `reserve` gives where that may read a whole replica:
-    /// `false` when no leaf is stored, `true` when it is, or may be and the
-    /// memory was refused.
+    /// Look `leaf_id` up at `epoch` in the store `open` names, converting it
+    /// when stored whole, within the memory `reserve` gives where that may
+    /// read a whole replica: `false` when no leaf is stored, `true` when it
+    /// is, or may be and the memory was refused or the store closed. Holds
+    /// the store only while it reads, not while `reserve` waits.
     fn look_up_whole<M>(
-        &self,
+        open: &StoreIdentity,
         epoch: u64,
         leaf_id: &[u8],
         reserve: impl FnOnce() -> Option<M>,
     ) -> Result<bool> {
-        if !self.records_beside_whole()? {
-            if self.leaf_value(epoch, leaf_id)?.is_some() {
+        let Some(store) = open.store() else {
+            return Ok(true);
+        };
+        if !store.records_beside_whole()? {
+            if store.leaf_value(epoch, leaf_id)?.is_some() {
                 return Ok(true);
             }
-            if !self.db.may_hold_key(&replica_key(epoch, leaf_id))? {
+            if !store.db.may_hold_key(&replica_key(epoch, leaf_id))? {
                 return Ok(false);
             }
         }
+        drop(store);
         let Some(_memory) = reserve() else {
             return Ok(true);
         };
-        Ok(self.get_hash_leaf(epoch, leaf_id)?.is_some())
+        let Some(store) = open.store() else {
+            return Ok(true);
+        };
+        Ok(store.get_hash_leaf(epoch, leaf_id)?.is_some())
     }
 
     /// Convert the leaf an earlier build stored whole under its replica key,
@@ -3203,19 +3224,51 @@ mod tests {
     /// A store that says its records lie beside a replica stored whole, and
     /// counts the lookups made while a value is shown
     /// ([`KvDb::get_with`]). It can hold one range read at its end
-    /// ([`Self::hold_next_scan`]).
+    /// ([`Self::hold_next_scan`]), and one batch before it is begun.
     struct BesideWhole {
         inner: crate::RocksDb,
         showing: std::sync::atomic::AtomicBool,
         beside_shown: AtomicU64,
         next_scan: Mutex<Option<ScanHold>>,
+        next_batch: Mutex<Option<ScanHold>>,
     }
 
-    /// Tells that a range read has read all it will, then holds it until
-    /// told to go on or the other end is gone.
+    /// Tells that a range read has read all it will, or that another step
+    /// is reached, then holds it until told to go on or the other end is
+    /// gone.
     struct ScanHold {
         read: std::sync::mpsc::Sender<()>,
         go_on: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl ScanHold {
+        /// A hold, what tells that it is reached, and what ends it.
+        fn new() -> (
+            Self,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (read, reached) = std::sync::mpsc::channel();
+            let (release, go_on) = std::sync::mpsc::channel();
+            (Self { read, go_on }, reached, release)
+        }
+
+        fn wait(self) {
+            let _ = self.read.send(());
+            let _ = self.go_on.recv();
+        }
+    }
+
+    /// A lookup's memory that holds the lookup as it frees it: it has read
+    /// the store and not answered yet.
+    struct HeldMemory(Option<ScanHold>);
+
+    impl Drop for HeldMemory {
+        fn drop(&mut self) {
+            if let Some(hold) = self.0.take() {
+                hold.wait();
+            }
+        }
     }
 
     /// A range read held as it closes.
@@ -3246,8 +3299,7 @@ mod tests {
         fn close(&mut self) -> Result<()> {
             self.inner.close()?;
             if let Some(hold) = self.hold.take() {
-                let _ = hold.read.send(());
-                let _ = hold.go_on.recv();
+                hold.wait();
             }
             Ok(())
         }
@@ -3269,6 +3321,7 @@ mod tests {
                 showing: Default::default(),
                 beside_shown: AtomicU64::new(0),
                 next_scan: Mutex::new(None),
+                next_batch: Mutex::new(None),
             });
             (db.clone(), ReplicaStore::new(db))
         }
@@ -3276,9 +3329,8 @@ mod tests {
         /// Hold the next range read at its end: what tells that it is
         /// there, and what lets it go on.
         fn hold_next_scan(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
-            let (read, at_end) = std::sync::mpsc::channel();
-            let (release, go_on) = std::sync::mpsc::channel();
-            *self.next_scan.lock().unwrap() = Some(ScanHold { read, go_on });
+            let (hold, at_end, release) = ScanHold::new();
+            *self.next_scan.lock().unwrap() = Some(hold);
             (at_end, release)
         }
 
@@ -3308,6 +3360,10 @@ mod tests {
             self.inner.delete(key)
         }
         fn new_batch(&self, indexed: bool) -> Result<Box<dyn quil_types::store::Transaction>> {
+            let hold = self.next_batch.lock().unwrap().take();
+            if let Some(hold) = hold {
+                hold.wait();
+            }
             self.inner.new_batch(indexed)
         }
         fn new_iter(
@@ -3376,6 +3432,39 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// A lookup that found no leaf, answering while the leaf is written,
+    /// leaves no absence behind: the leaf is found once it is written.
+    #[test]
+    fn a_leaf_written_while_its_lookup_answers_is_found() {
+        let limit = std::time::Duration::from_secs(120);
+        let (db, s) = BesideWhole::open();
+        let (hold, read, answer) = ScanHold::new();
+        let looked = s.try_get_hash_leaf(4, b"leaf", move || Some(HeldMemory(Some(hold))));
+        assert!(
+            matches!(looked, Err(QuilError::ExecutionUnavailable(_))),
+            "{looked:?}"
+        );
+        read.recv_timeout(limit)
+            .expect("the lookup reads the store");
+        let (hold, writing, write) = ScanHold::new();
+        *db.next_batch.lock().unwrap() = Some(hold);
+        let writer = {
+            let s = s.clone();
+            let (replica, cap) = hash_leaf(9, 1);
+            std::thread::spawn(move || s.put_hash(4, b"leaf", &replica, &cap, &[7u8; 96]))
+        };
+        writing.recv_timeout(limit).expect("the write begins");
+        answer.send(()).unwrap();
+        assert_eq!(wait_for_background_work(limit), 0);
+        write.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        let found = until_looked_up(|| s.try_get_hash_leaf(4, b"leaf", || Some(())));
+        assert!(
+            found.is_some(),
+            "LEAF-STALE: a stored leaf is answered absent, as a lookup during its write found it"
+        );
     }
 
     /// Beside a replica stored whole, snapshot sources are looked up in the
@@ -3862,7 +3951,8 @@ mod tests {
 
     /// Checking a leaf stored nowhere does not read the whole replica that
     /// the next table file starts with: a seek of the leaf's key opens that
-    /// file, though it does not span the key.
+    /// file, though it does not span the key. Nor does the leaf count as
+    /// stored whole for it, which would reserve a whole replica's memory.
     #[test]
     fn checking_an_absent_leaf_reads_no_whole_replica_after_it() {
         use rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel};
@@ -3870,6 +3960,11 @@ mod tests {
         let db = Arc::new(crate::RocksDb::open(dir.path()).unwrap());
         // What opening wrote, in a file of its own.
         db.inner().flush().unwrap();
+        // More files than a store asks without looking at their key ranges.
+        for i in 0..4u8 {
+            db.inner().put([0x0C, 0x07, i], [i; 64]).unwrap();
+            db.inner().flush().unwrap();
+        }
         let s = ReplicaStore::new(db.clone());
         // Random, as a replica is: a table file holds it uncompressed.
         let mut x = 0x2545_F491u32;
@@ -3904,6 +3999,10 @@ mod tests {
         assert!(
             read < replica.len() as u64 / 2,
             "WHOLE-NEXT: checking a leaf stored nowhere read {read} bytes of blocks"
+        );
+        assert!(
+            !s.may_be_stored_whole(4, b"absent").unwrap(),
+            "WHOLE-BESIDE: a leaf stored nowhere counts for the whole replica after it"
         );
         let sought = block_bytes(&|| {
             assert_eq!(s.db.first_key_in(&absent, &end).unwrap(), None);

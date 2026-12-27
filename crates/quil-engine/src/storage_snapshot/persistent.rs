@@ -1656,7 +1656,7 @@ pub(super) fn prepare(
     let prepared = crate::storage_jobs::for_each_parallel(&slot.leaves, |prefix| {
         let leaf = quil_execution::global_intrinsic::leaf_id_bytes(filter, prefix);
         let lookups =
-            super::beside_whole_memory(replicas, &|bytes| Ok(crate::storage_jobs::reserve(bytes)))?;
+            super::beside_whole_memory(replicas, &|bytes| super::seal_memory(bytes, epoch))?;
         let source = Source::new(store, replicas, member, target, leaf.clone())?;
         drop(lookups);
         let n = source.stored.n;
@@ -8412,6 +8412,59 @@ mod tests {
             unreserved.is_empty(),
             "SEAL-UNRESERVED: a seal looked up {unreserved:?}"
         );
+    }
+
+    /// A seal's lookup beside a replica stored whole stops waiting for
+    /// memory at the first frame GLOBAL refuses the seal, not one before: it
+    /// held the seat's lane until memory was free.
+    #[test]
+    fn a_seals_lookup_gives_up_memory_as_its_window_closes() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install(dir.path().join("labels"));
+        let (app, epoch) = ([0x78; 32], 1500);
+        let captured = super::super::tests::small_snapshot(&app, epoch + 2);
+        let (_db, replicas) = super::super::tests::BesideWhole::open();
+        let slot = quil_types::consensus::StorageSeatSlot {
+            epoch: epoch + 2,
+            leaves: captured.prefixes.clone(),
+            registered_at: 1,
+            sealed_at: None,
+            frames: 0,
+            accumulator: [0; 32],
+            chained: Vec::new(),
+            open: true,
+        };
+        crate::storage_snapshot::note_global_frame(starts(epoch + 1) + 20);
+        let held = hold_memory();
+        let seal = std::thread::spawn(move || {
+            gates(true);
+            let output = [0x77; 516];
+            prepare(&replicas, &[20; 32], &app, epoch, &slot, &output, &captured)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        let admission = crate::storage_jobs::admission();
+        // The memory's holder and the leaf's lookup.
+        assert!(admission.waits_of_for_tests(2), "setup: the lookup waits");
+        let waits = || admission.still_waits_for_tests(&|| seal.is_finished());
+        crate::storage_snapshot::note_global_frame(starts(epoch + 2) - 1);
+        assert!(
+            waits(),
+            "SEAL-LOOKUP-EARLY: a seal's lookup does not wait for memory at its window's last frame"
+        );
+        crate::storage_snapshot::note_global_frame(starts(epoch + 2));
+        assert!(
+            !waits(),
+            "SEAL-LOOKUP-KEPT: a seal's lookup still waits for memory after its window closed"
+        );
+        let error = seal.join().unwrap().expect_err("it had no memory");
+        assert!(
+            crate::storage_epoch_batch::names_window_closed(&error),
+            "{error}"
+        );
+        drop(held);
+        gates(false);
     }
 
     #[test]

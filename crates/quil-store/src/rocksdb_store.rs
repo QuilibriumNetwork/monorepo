@@ -1158,21 +1158,13 @@ impl RocksDb {
         Ok(())
     }
 
-    /// Whether `key` is in the memtable, or may be in a table file: a seek
-    /// that reads the memtable and the block cache, never a file. A seek
-    /// opens the file after `key` too, so a key stored nowhere counts where
-    /// the block it needs of that file is not cached.
-    fn may_find_in_memory(&self, key: &[u8]) -> Result<bool> {
-        let mut options = rocksdb::ReadOptions::default();
-        options.set_iterate_upper_bound([key, &[0]].concat());
-        options.set_read_tier(rocksdb::ReadTier::BlockCache);
-        let mut iter = raw_iterator(&self.db, family_of(&self.db, key), options);
-        iter.seek(key);
-        match iter.status() {
-            Ok(()) => Ok(iter.valid()),
-            Err(e) if e.kind() == rocksdb::ErrorKind::Incomplete => Ok(true),
-            Err(e) => Err(QuilError::Store(e.to_string())),
-        }
+    /// Whether `key` is in the memtable, or may be in a table file whose key
+    /// range holds it: a lookup of that key alone, which reads no file. Unlike
+    /// a seek it never needs the file after `key`, so a key stored nowhere
+    /// does not count for what that file starts with, except in a store of a
+    /// few files, all new, whose key ranges `RocksDB` does not look at.
+    fn may_find_in_memory(&self, key: &[u8]) -> bool {
+        self.db.key_may_exist(family_of(&self.db, key), key)
     }
 
     /// Create an owned iterator over a key range.
@@ -1730,9 +1722,9 @@ impl store::KvDb for RocksDb {
     }
 
     /// The files' key ranges first, then the memtable: a key flushed in
-    /// between is in a file the seek meets, and counts.
+    /// between is in a file whose range the lookup meets, and counts.
     fn may_hold_key(&self, key: &[u8]) -> Result<bool> {
-        Ok(self.holds_file_of(key, &[key, &[0]].concat(), 0)? || self.may_find_in_memory(key)?)
+        Ok(self.holds_file_of(key, &[key, &[0]].concat(), 0)? || self.may_find_in_memory(key))
     }
 
     fn live_file_bytes(&self, range: Option<(&[u8], &[u8])>) -> Result<u64> {
@@ -2565,7 +2557,7 @@ mod first_key_tests {
         assert!(!db.may_hold_key(b"b\0").unwrap(), "just past it");
         rocks.inner().flush().unwrap();
         assert!(
-            rocks.may_find_in_memory(b"b").unwrap(),
+            rocks.may_find_in_memory(b"b"),
             "HELD-FLUSHED: a key flushed after the files were checked is missed"
         );
         assert!(db.may_hold_key(b"b").unwrap(), "in a table file");
