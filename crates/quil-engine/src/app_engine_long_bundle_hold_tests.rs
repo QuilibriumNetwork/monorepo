@@ -278,6 +278,28 @@ async fn a_leader_without_a_worker_carries_a_long_bundle_at_the_bound() {
     assert_eq!(carried_at(&rig, 4), vec![key(&data)], "never carried");
 }
 
+/// A long bundle's hold counts from its arrival during a halt, when members
+/// verify it as at any other time: the first proposal after recovery carries
+/// one held long enough, not one that arrived just before.
+#[tokio::test]
+async fn a_long_bundle_held_through_a_halt_is_carried_at_recovery() {
+    use super::halted_intake_tests::halt;
+    let mut rig = rig(half(false), Proofs::Unconfigured);
+    committee(&rig, 19);
+    halt(&rig, true);
+    let [old, new] = [long_transfer(1), long_transfer(2)];
+    submit(&mut rig, &old);
+    submit(&mut rig, &new);
+    aged(&rig, &old, BOUND + 1);
+    aged(&rig, &new, 12);
+    halt(&rig, false);
+    assert_eq!(
+        carried_at(&rig, 1),
+        vec![key(&old)],
+        "HELD AGAIN AT RECOVERY: a long bundle that waited out its hold during a halt"
+    );
+}
+
 /// Three verified long bundles that arrived together are not carried by one
 /// frame, which would wait for all three in turn on every member: one more
 /// each minute, all of them by the bound.

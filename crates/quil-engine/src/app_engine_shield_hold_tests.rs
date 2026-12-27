@@ -1300,8 +1300,11 @@ async fn a_transfer_of_another_shard_is_held_only_until_its_routing_fallback() {
             seen.get_mut(hash).unwrap().arrived = earlier;
         }
     }
-    turn(&rig.leader, 2000);
-    turn(&rig.leader, 3000);
+    // A proposal has the bytes for at least one of them, and the turn after it
+    // lets go of what it proposed.
+    for i in 2..=taken.len() as u64 + 2 {
+        turn(&rig.leader, i * 1000);
+    }
     assert_eq!(
         rig.collector.total_pending(),
         0,

@@ -9296,6 +9296,65 @@ impl MessageCollector {
         self.carry_forward_proven(rank, raw_msgs, &[]);
     }
 
+    /// Keep `raw_msgs`, which the proposal at `rank` had no room for, for a
+    /// later one: each held at an older rank, or just aged out by this rank's
+    /// collection, moves with its record to the rank before `rank`, ahead of
+    /// what is there. Unlike [`Self::carry_forward`] it holds no relay to a
+    /// carried share, only the rank to its caps, so a full rank's messages
+    /// all wait their turn, and `rank` keeps its room for arrivals. Whether
+    /// each is still held: one the rank before has no room for stays where it
+    /// is, if it did not age out.
+    pub(crate) fn keep_deferred(&self, rank: u64, raw_msgs: &[Vec<u8>]) -> Vec<bool> {
+        self.note_rank(rank);
+        let keys: Vec<[u8; 32]> = raw_msgs.iter().map(|raw| message_key(raw)).collect();
+        let consumed: Vec<bool> = {
+            let finalized = self.finalized.read().unwrap();
+            keys.iter().map(|key| finalized.contains(key)).collect()
+        };
+        let into = rank.saturating_sub(1);
+        let mut buffers = self.buffers.write().unwrap();
+        let mut aged = self.aged.lock().unwrap();
+        let there = buffers.remove(&into).unwrap_or_else(RankBuffer::new);
+        let mut target = RankBuffer::new();
+        for (key, consumed) in keys.iter().zip(consumed) {
+            let stays = consumed
+                || there.contains(key)
+                || target.contains(key)
+                || buffers
+                    .iter()
+                    .any(|(r, buf)| *r > into && buf.contains(key));
+            let len = buffers
+                .values()
+                .find_map(|buf| buf.held_len(key))
+                .or_else(|| aged.get(key).map(|m| m.data.len()));
+            let Some(len) = len.filter(|_| !stays) else {
+                continue;
+            };
+            if target.len() + there.len() >= MAX_MESSAGES_PER_RANK
+                || target.bytes + there.bytes + len > MAX_BYTES_PER_RANK
+            {
+                continue;
+            }
+            let copies = buffers.values_mut().filter_map(|buf| buf.take(key));
+            let moved = copies.chain(aged.remove(key)).reduce(|mut held, copy| {
+                held.deferred |= copy.deferred;
+                held.halted_at = earliest(held.halted_at, copy.halted_at);
+                held
+            });
+            if let Some(message) = moved {
+                target.add(message);
+            }
+        }
+        for message in there.into_messages() {
+            target.add(message);
+        }
+        buffers.insert(into, target);
+        buffers.retain(|_, buf| !buf.is_empty());
+        keys.iter()
+            .map(|key| buffers.values().any(|buf| buf.contains(key)))
+            .collect()
+    }
+
     /// [`Self::carry_forward`] of messages whose proofs `proofs` gives in the
     /// same order: the digest of each operation when a worker accepted every
     /// one's proof here, else none. A message keeps what an earlier carry
@@ -11064,6 +11123,45 @@ mod tests {
             flooded < ranks_mib as usize && other == SubmitOutcome::Accepted,
             "ONE PEER FILLED THE RANK by bytes: it held {flooded} MiB of {ranks_mib}, another peer's MiB got {other:?}"
         );
+    }
+
+    /// What a proposal had no room for is kept past its relay's carried share
+    /// and its own collection's ageing, ahead of later arrivals, but not once
+    /// finalized, nor past a rank's cap.
+    #[test]
+    fn deferred_bundles_are_kept_whole_up_to_a_ranks_cap() {
+        const HELD: u32 = CARRIED_MESSAGES_PER_RELAY as u32 + 100;
+        let mc = MessageCollector::new();
+        let held: Vec<Vec<u8>> = (0..HELD)
+            .map(|n| (0x8000_0000 | n).to_be_bytes().to_vec())
+            .collect();
+        for data in &held {
+            let outcome =
+                mc.add_message_outcome_by(1, data.clone(), Provenance::Prover, b"one relay");
+            assert_eq!(outcome, SubmitOutcome::Accepted, "KEEP SETUP");
+        }
+        let (_, aged) = mc.collect_and_age(45);
+        assert_eq!(aged.len(), held.len(), "KEEP SETUP: aged out");
+        mc.mark_finalized(&held[..1]);
+        assert!(mc.add_message(45, b"arrival".to_vec()));
+        let kept = mc.keep_deferred(45, &held);
+        assert!(
+            !kept[0] && kept[1..].iter().all(|kept| *kept),
+            "DEFERRED LOST: {} of {HELD} kept",
+            kept.iter().filter(|kept| **kept).count()
+        );
+        let mut order = held[1..].to_vec();
+        order.push(b"arrival".to_vec());
+        assert!(mc.collect_for_rank(46) == order, "DEFERRED OUT OF ORDER");
+
+        let mc = MessageCollector::new();
+        let large = |n: u8| vec![n; MAX_BYTES_PER_RANK / 2];
+        for (rank, n) in [(1, 0x81), (1, 0x82), (2, 0x83)] {
+            assert!(mc.add_message(rank, large(n)), "KEEP SETUP");
+        }
+        mc.collect_and_age(45);
+        let kept = mc.keep_deferred(45, &[large(0x81), large(0x82), large(0x83)]);
+        assert_eq!(kept, [true, true, false], "CAP PASSED");
     }
 
     /// Bundles a proposal holds back stay charged to the peer that sent

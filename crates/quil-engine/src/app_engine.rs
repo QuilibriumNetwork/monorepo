@@ -1134,7 +1134,8 @@ fn stamp_arrival(
 /// proposes while halted, so a wait counted from arrival would be over on
 /// every shard of the application at once, and each would propose the bundle
 /// ahead of its designated shard. The mempool bounds how long such a bundle
-/// is kept, from its arrival ([`drop_halted_arrivals`]).
+/// is kept, from its arrival ([`drop_halted_arrivals`]), and a long bundle's
+/// hold counts from its arrival too ([`LongHolds`]).
 fn restart_halted_stamps(
     seen: &mut HashMap<[u8; 32], RoutingSeen>,
     hashes: &[[u8; 32]],
@@ -2420,7 +2421,9 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
             // Before `routing_waits`, which stamps the missing ones now.
             {
                 let mut seen = self.routing_seen.lock().unwrap_or_else(|e| e.into_inner());
-                restart_halted_stamps(&mut seen, &hashes, now);
+                // Read before the stamps restart: a long bundle's hold gives
+                // the committee time to verify it, which members do from its
+                // arrival, halted or not. Only the routing wait restarts.
                 for ((hash, ops), source) in hashes.iter().zip(&operations).zip(&sources) {
                     if *ops > 0 {
                         let turn = if source.is_some() || shards.is_empty() {
@@ -2437,6 +2440,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                         );
                     }
                 }
+                restart_halted_stamps(&mut seen, &hashes, now);
             }
             // A private parent's collector is a copy, which may lack what the
             // engine's holds: it expires no stamp.
@@ -2742,6 +2746,9 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 }
             }
         }
+        // What a frame's bounds below leave out, by its place in
+        // `raw_messages`: kept for a later frame (`keep_deferred`).
+        let mut deferred_bundles: Vec<usize> = Vec::new();
         // Members, followers and archives refuse a frame past the bundles
         // and requests a frame may carry (`frame_bound`). Of the bundles
         // every hold above left, the frame takes each, in collection order,
@@ -2761,7 +2768,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 action = "an expected wait: a later frame proposes them",
                 "deferring bundles past the bundles and requests a frame may carry"
             );
-            held_back.extend(left_out(&fits, &origins));
+            deferred_bundles.extend(left_out(&fits, &origins));
             retain_kept(
                 &fits,
                 &mut request_bundles,
@@ -2788,7 +2795,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 action = "an expected wait: a later frame proposes them",
                 "deferring bundles past the proofs a proposal may carry"
             );
-            held_back.extend(left_out(&fits, &origins));
+            deferred_bundles.extend(left_out(&fits, &origins));
             retain_kept(
                 &fits,
                 &mut request_bundles,
@@ -2830,13 +2837,104 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                     action = "an expected wait: a later frame proposes them",
                     "deferring bundles past the coin deliveries a proposal may carry"
                 );
-                held_back.extend(left_out(&later, &origins));
+                deferred_bundles.extend(left_out(&later, &origins));
             }
             retain_kept(
                 &fits,
                 &mut request_bundles,
                 &mut canonical_requests,
                 &mut origins,
+            );
+        }
+        // Settlement relay window (frames N-32 ..= N-1). Unknown entries for any
+        // window frame propose an empty relay, which holders nullify (one view).
+        let settlements: Vec<u8> = settlement_relay(
+            &self.frame_outflows,
+            self.clock_store.as_ref(),
+            &self.filter,
+            frame_number,
+        )
+        .unwrap_or_default();
+        // This shard's accumulator report for the canonical application root:
+        // frame N-1's, when it changed or on the heartbeat. Unknown records
+        // propose empty, which members holding them decline (one view).
+        let accumulator: Vec<u8> = accumulator_field(
+            &self.frame_outflows,
+            self.clock_store.as_ref(),
+            &self.filter,
+            frame_number,
+        )
+        .unwrap_or_default();
+        // Spend relay for the global commit (frames N-8 ..= N-1). Unknown
+        // records propose empty, which members holding them decline.
+        let spends: Vec<u8> = spend_relay(
+            &self.frame_outflows,
+            self.clock_store.as_ref(),
+            &self.filter,
+            frame_number,
+        )
+        .unwrap_or_default();
+        // The gossip refuses a proposal past `MAX_PROPOSAL_BYTES`, and a
+        // mempool filled while the shard proposed nothing holds several
+        // times that: the frame takes each bundle, in collection order, while
+        // it has room beside what its header relays. One that fits no frame
+        // by itself is not kept and ages out.
+        let bytes: Vec<usize> = request_bundles
+            .iter()
+            .map(crate::frame_bound::bundle_frame_bytes)
+            .collect();
+        let mut byte_budget = crate::frame_bound::ProposalByteBudget::beside(
+            settlements.len() + accumulator.len() + spends.len(),
+        );
+        let fits = byte_budget.fit(bytes.iter().copied());
+        if fits.contains(&false) {
+            for (bundle, bytes) in canonical_requests.iter().zip(&bytes) {
+                if !byte_budget.fits_alone(*bytes) {
+                    crate::frame_bound::note_unproposable_bytes(&self.filter, bundle, *bytes);
+                }
+            }
+            let later: Vec<bool> = fits
+                .iter()
+                .zip(&bytes)
+                .map(|(fits, bytes)| *fits || !byte_budget.fits_alone(*bytes))
+                .collect();
+            let deferred = later.iter().filter(|kept| !**kept).count();
+            if deferred > 0 {
+                info!(
+                    filter = %hex::encode(&self.filter),
+                    frame = frame_number,
+                    rank,
+                    deferred,
+                    limit = byte_budget.collected_limit(),
+                    action = "an expected wait: a later frame proposes them",
+                    "deferring bundles past the bytes a proposal may carry"
+                );
+                deferred_bundles.extend(left_out(&later, &origins));
+            }
+            retain_kept(
+                &fits,
+                &mut request_bundles,
+                &mut canonical_requests,
+                &mut origins,
+            );
+        }
+        // Kept whole, up to a rank's caps: the carried limits below are a
+        // quarter of a full mempool for one relay and half for all, and what
+        // they evict no frame had room for yet. What a rank has no room for
+        // is carried as the holds' are.
+        if !deferred_bundles.is_empty() {
+            deferred_bundles.sort_unstable();
+            let deferred: Vec<Vec<u8>> = deferred_bundles
+                .iter()
+                .map(|index| raw_messages[*index].clone())
+                .collect();
+            let kept = self.mempool.keep_deferred(rank, &deferred);
+            held_back.extend(
+                deferred_bundles
+                    .into_iter()
+                    .zip(kept)
+                    .filter(|(_, kept)| !kept)
+                    .map(|(index, _)| index),
             );
         }
         // One call, in collection order: each call puts its messages ahead of
@@ -2927,7 +3025,8 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 &operation,
             ) {
                 Ok(deliveries) if !deliveries.is_empty() => {
-                    let count = deliveries.len();
+                    let pending = deliveries.len();
+                    let before = request_bundles.len();
                     for bytes in deliveries {
                         let bundle = quil_types::proto::global::MessageBundle {
                             requests: vec![quil_types::proto::global::MessageRequest {
@@ -2940,6 +3039,12 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                         };
                         match crate::consensus_wire::app_bundle_to_canonical_bytes(&bundle) {
                             Ok(canon) => {
+                                // Past the frame's bytes: a later frame's.
+                                if !byte_budget
+                                    .take_delivery(crate::frame_bound::bundle_frame_bytes(&bundle))
+                                {
+                                    break;
+                                }
                                 canonical_requests.push(canon);
                                 request_bundles.push(bundle);
                             }
@@ -2962,7 +3067,8 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                     );
                     info!(
                         frame = frame_number,
-                        deliveries = count,
+                        deliveries = request_bundles.len() - before,
+                        pending,
                         "proposing coin deliveries"
                     );
                 }
@@ -3157,34 +3263,6 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
             )
             .unwrap_or(0)
         };
-        // Settlement relay window (frames N-32 ..= N-1). Unknown entries for any
-        // window frame propose an empty relay, which holders nullify (one view).
-        let settlements: Vec<u8> = settlement_relay(
-            &self.frame_outflows,
-            self.clock_store.as_ref(),
-            &self.filter,
-            frame_number,
-        )
-        .unwrap_or_default();
-        // This shard's accumulator report for the canonical application root:
-        // frame N-1's, when it changed or on the heartbeat. Unknown records
-        // propose empty, which members holding them decline (one view).
-        let accumulator: Vec<u8> = accumulator_field(
-            &self.frame_outflows,
-            self.clock_store.as_ref(),
-            &self.filter,
-            frame_number,
-        )
-        .unwrap_or_default();
-        // Spend relay for the global commit (frames N-8 ..= N-1). Unknown
-        // records propose empty, which members holding them decline.
-        let spends: Vec<u8> = spend_relay(
-            &self.frame_outflows,
-            self.clock_store.as_ref(),
-            &self.filter,
-            frame_number,
-        )
-        .unwrap_or_default();
         // Anchor the deterministic app output to the global storage beacon.
         // `anchor_gfn` /
         // `anchor_output` were resolved ONCE up top (`resolve_global_anchor`, =
@@ -19084,8 +19162,10 @@ fn drop_halted_arrivals(filter: &[u8], mempool: &MessageCollector, collector: &M
 const STALL_CARRY_FRAMES: u64 = 10;
 /// How long after its arrival a verified bundle is carried at most. With no
 /// frame at all, so nothing else ends it, this frees a full buffer. Above the
-/// longest shard stall seen (3.6 h on mainnet, 2026-10-31).
-const STALL_CARRY_MAX: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// longest shard stall seen (3.6 h on mainnet, 2026-10-31). The client tells
+/// its user the same hours.
+const STALL_CARRY_MAX: std::time::Duration =
+    std::time::Duration::from_secs(quil_types::consensus::HALTED_SUBMISSION_HOURS * 3600);
 /// Carried this long, a bundle is reported.
 const STALL_CARRY_NOTE: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -39236,6 +39316,10 @@ mod halted_intake_tests;
 #[cfg(test)]
 #[path = "app_engine_halted_age_tests.rs"]
 mod halted_age_tests;
+
+#[cfg(test)]
+#[path = "app_engine_halted_backlog_tests.rs"]
+mod halted_backlog_tests;
 
 #[cfg(test)]
 #[path = "app_engine_proof_backlog_tests.rs"]

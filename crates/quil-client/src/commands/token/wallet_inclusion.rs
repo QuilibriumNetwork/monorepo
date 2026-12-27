@@ -29,6 +29,7 @@ macro_rules! say_err {
 
 use quil_execution::token_intrinsic::global_commit::{self, Decision};
 use quil_lattice_ct::confidential::transfer::Output;
+use quil_types::consensus::{ALERT_HALTED_SHARDS, HALTED_SUBMISSION_HOURS};
 
 type Client =
     quil_types::proto::node::node_service_client::NodeServiceClient<tonic::transport::Channel>;
@@ -274,8 +275,9 @@ const UNDECODABLE: &str = "malformed decision record";
 pub(super) struct NodeStatus {
     /// Its GLOBAL head.
     pub(super) head: Option<u64>,
-    /// How many shards it sees halted for too few provers; `None` from an
-    /// older node too.
+    /// How many shards it sees halted for too few provers, or
+    /// [`ALERT_HALTED_SHARDS`] after a GLOBAL alert; `None` from an older
+    /// node too.
     pub(super) halted: Option<u32>,
 }
 
@@ -296,9 +298,17 @@ impl NodeStatus {
         }
     }
 
-    /// While shards are halted: what that means for the submitted `what`.
+    /// While shards are halted: what that means for the submitted `what`, and
+    /// when nodes drop or forget it.
     pub(super) fn halt_note(self, what: &str) -> Option<String> {
         let halted = self.halted.filter(|halted| *halted > 0)?;
+        if halted == ALERT_HALTED_SHARDS {
+            return Some(format!(
+                "A GLOBAL alert stopped this node's shards, and none of them executes anything \
+                 until the node is restarted. A restarted node forgets the {what}; it may still \
+                 execute if another node holds it."
+            ));
+        }
         let shards = if halted == 1 {
             "1 shard".to_string()
         } else {
@@ -306,7 +316,9 @@ impl NodeStatus {
         };
         Some(format!(
             "The node sees {shards} halted for too few provers, and none of its shards executes \
-             anything until they recover; the {what} may still execute after that."
+             anything until they recover; the {what} may still execute after that. If the halt \
+             lasts more than {HALTED_SUBMISSION_HOURS} hours, nodes drop the {what}; a node \
+             restarted meanwhile forgets it."
         ))
     }
 }
@@ -1001,13 +1013,25 @@ mod tests {
             assert_eq!(note, None, "NO HALT, YET NAMED: {unhalted:?}");
             assert_eq!(pending_message("split", 30, node(unhalted), check), before);
         }
-        for (halted, shards) in [(1, "1 shard halted"), (3, "3 shards halted")] {
+        let dropped = format!(
+            "If the halt lasts more than {HALTED_SUBMISSION_HOURS} hours, nodes drop the split; a \
+             node restarted meanwhile forgets it."
+        );
+        let count = |shards: &str| [format!("{shards} for too few provers"), dropped.clone()];
+        let alert = [
+            "A GLOBAL alert stopped this node's shards".to_string(),
+            "A restarted node forgets the split".to_string(),
+        ];
+        for (halted, says) in [
+            (1, count("1 shard halted")),
+            (3, count("3 shards halted")),
+            (ALERT_HALTED_SHARDS, alert),
+        ] {
             let note = node(Some(halted)).halt_note("split").expect("HALT UNNAMED");
-            assert!(
-                note.contains(&format!("{shards} for too few provers"))
-                    && note.contains("the split may still execute"),
-                "HALT TEXT: {note}"
-            );
+            assert!(note.contains("may still execute"), "HALT TEXT: {note}");
+            for says in says {
+                assert!(note.contains(&says), "HALT TEXT WITHOUT {says:?}: {note}");
+            }
             let pending = pending_message("split", 30, node(Some(halted)), check);
             assert!(
                 pending.contains(&note) && pending.ends_with(&format!("Check again with: {check}")),

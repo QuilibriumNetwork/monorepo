@@ -80,7 +80,8 @@ async fn a_submission_during_a_halt_is_proposed_once_after_it() {
     assert!(proposed(&rig, 3).is_empty(), "proposed again");
 }
 
-/// A halt fills the rank's 65,536 messages and no more.
+/// A halt fills the rank's 65,536 messages and no more, and the operator is
+/// told while it lasts that the rank is full.
 #[tokio::test]
 async fn the_message_cap_holds_during_a_halt() {
     const MESSAGE_CAP: u32 = 65_536;
@@ -92,11 +93,18 @@ async fn the_message_cap_holds_during_a_halt() {
         rig.engine.handle_prover_message(&message(n));
     }
     assert_eq!(rig.collector.total_pending(), MESSAGE_CAP as usize);
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _guard = logs.install();
     rig.engine.handle_prover_message(&message(MESSAGE_CAP));
     let held = rig.collector.total_pending();
     assert_eq!(
         held, MESSAGE_CAP as usize,
         "CAP PASSED: {held} messages held during a halt"
+    );
+    let full = logs.lines_with("refusing submits, rank buffer full");
+    assert!(
+        full.len() == 1 && full[0].contains("WARN"),
+        "FULL RANK UNNAMED during a halt: {full:?}"
     );
 }
 

@@ -108,7 +108,8 @@ message NodeInfoResponse {
   quilibrium.node.diagnostics.pb.StoreIoHealth store_io = 17;
   // How many shards this node sees halted for too few provers. While there is
   // one, it proposes on none of its shards; submissions wait in its memory.
-  // Absent from older nodes, which drop them.
+  // Absent from older nodes, which drop them. 4294967295 is no count: a GLOBAL
+  // alert stopped all of its shards until it is restarted.
   optional uint32 halted_shards = 19;
 }
 
