@@ -1186,15 +1186,25 @@ pub(crate) fn write_session_tip(
     filter: &[u8],
     tip: Option<u64>,
 ) {
+    write_session_tip_digest(global, filter, tip.map(|frame| (frame, [0; 32])));
+}
+
+/// [`write_session_tip`] with the digest of the frame at the tip.
+#[cfg(test)]
+pub(crate) fn write_session_tip_digest(
+    global: &std::sync::Arc<quil_hypergraph::HypergraphCrdt>,
+    filter: &[u8],
+    tip: Option<(u64, [u8; 32])>,
+) {
     use quil_execution::global_intrinsic::handoff;
     let view = handoff::CommittedView::capture(global).unwrap();
     let session = handoff::head(&view, filter).unwrap().unwrap();
     let mut bytes = Vec::new();
     match tip {
-        Some(frame) => quil_cw_consensus::handoff::Checkpoint {
+        Some((frame, digest)) => quil_cw_consensus::handoff::Checkpoint {
             frame,
             view: frame,
-            digest: [0; 32],
+            digest,
             state_roots: [[0; 32]; 4],
             history_root: [0; 32],
         }

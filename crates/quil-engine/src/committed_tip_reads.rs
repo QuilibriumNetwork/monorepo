@@ -16,7 +16,7 @@ use quil_hypergraph::HypergraphCrdt;
 use quil_types::error::{QuilError, Result};
 use tracing::{debug, info, warn};
 
-use crate::app_handoff::committed_tip_in;
+use crate::app_handoff::{committed_tip_record_in, CommittedTip};
 use crate::outage::{Outage, OutageEvent, OUTAGE_LOG_EVERY};
 
 /// How long after its last failed read a shard nothing reads any more keeps
@@ -67,8 +67,18 @@ impl TipReadLog {
         filters: &[Vec<u8>],
         now: Instant,
     ) -> Option<Vec<(Vec<u8>, u64)>> {
+        self.read_tips(global, filters, now).map(frames)
+    }
+
+    /// [`Self::read`] at `now`, with each tip's session and digest.
+    pub(crate) fn read_tips(
+        &self,
+        global: &Arc<HypergraphCrdt>,
+        filters: &[Vec<u8>],
+        now: Instant,
+    ) -> Option<Vec<(Vec<u8>, CommittedTip)>> {
         match CommittedView::capture(global) {
-            Ok(view) => Some(self.read_in(&view, filters, now)),
+            Ok(view) => Some(self.read_tips_in(&view, filters, now)),
             Err(error) if global_state_not_ready(&error) => {
                 debug!(reader = self.reader, %error, "committed GLOBAL tips of shards not available yet");
                 None
@@ -87,11 +97,20 @@ impl TipReadLog {
         filters: &[Vec<u8>],
         now: Instant,
     ) -> Vec<(Vec<u8>, u64)> {
+        frames(self.read_tips_in(view, filters, now))
+    }
+
+    fn read_tips_in(
+        &self,
+        view: &CommittedView,
+        filters: &[Vec<u8>],
+        now: Instant,
+    ) -> Vec<(Vec<u8>, CommittedTip)> {
         let mut tips = Vec::new();
         let mut unread = Vec::new();
         let mut first = None;
         for filter in filters {
-            let tip: Result<Option<u64>> = committed_tip_in(view, filter);
+            let tip: Result<Option<CommittedTip>> = committed_tip_record_in(view, filter);
             match tip {
                 Ok(tip) => tips.extend(tip.map(|tip| (filter.clone(), tip))),
                 Err(error) => {
@@ -154,6 +173,13 @@ impl TipReadLog {
             }
         }
     }
+}
+
+/// The frame number of each tip.
+fn frames(tips: Vec<(Vec<u8>, CommittedTip)>) -> Vec<(Vec<u8>, u64)> {
+    tips.into_iter()
+        .map(|(filter, tip)| (filter, tip.frame))
+        .collect()
 }
 
 #[cfg(test)]

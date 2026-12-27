@@ -2416,12 +2416,34 @@ pub fn committed_tip(global: &Arc<HypergraphCrdt>, filter: &[u8]) -> Result<Opti
 
 /// [`committed_tip`] read from a captured `view`.
 pub fn committed_tip_in(view: &CommittedView, filter: &[u8]) -> Result<Option<u64>> {
-    let Some(session) = handoff::head(view, filter)? else {
+    Ok(committed_tip_record_in(view, filter)?.map(|tip| tip.frame))
+}
+
+/// A shard's [`committed_tip`] and the session it is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommittedTip {
+    pub session: [u8; 32],
+    pub frame: u64,
+    /// The identity of the frame executed there; `None` at the session's
+    /// base, where [`committed_or_sealed_digest_in`] finds it.
+    pub digest: Option<[u8; 32]>,
+}
+
+/// [`committed_tip_in`] with its session and digest.
+pub fn committed_tip_record_in(
+    view: &CommittedView,
+    filter: &[u8],
+) -> Result<Option<CommittedTip>> {
+    let Some(head) = handoff::head(view, filter)? else {
         return Ok(None);
     };
-    Ok(Some(
-        handoff::session_tip(view, &session.id()?)?.map_or(session.base_frame, |tip| tip.frame),
-    ))
+    let session = head.id()?;
+    let executed = handoff::session_tip(view, &session)?;
+    Ok(Some(CommittedTip {
+        session,
+        frame: executed.as_ref().map_or(head.base_frame, |tip| tip.frame),
+        digest: executed.map(|tip| tip.digest),
+    }))
 }
 
 /// The lowest of its own shard frames a member running `session` may still
