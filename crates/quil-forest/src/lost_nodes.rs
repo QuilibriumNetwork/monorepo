@@ -87,8 +87,8 @@ pub struct LostParts<'a> {
     /// The sizes are stored and paid by, so where nothing proves a missing
     /// node they must be those of a plain read ([`crate::Forest::app_subtree_size`]):
     /// the size of a subtree whose own node is missing is nothing, also when a
-    /// sum of it is memoized, and leaves that cannot be read leave the node
-    /// out, unread for a while. Otherwise such a sum counts, and such leaves
+    /// sum of it is memoized, and leaves that cannot be read are not read again
+    /// for a while: the caller must not store the size without them. Otherwise such a sum counts, and such leaves
     /// are an error, which can stop the node: it is never a remembered one,
     /// the leaves are read again each time, and so is a root's record.
     pub stored: bool,

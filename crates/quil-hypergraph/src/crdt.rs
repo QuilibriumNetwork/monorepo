@@ -2540,10 +2540,11 @@ impl HypergraphCrdt {
     /// none may stop for it. Either is logged. What cannot be read (the head,
     /// a node nothing proves, the record of a lost root, leaf values) is this
     /// node's own fault and an error: a guess would order split children
-    /// unlike the other nodes. A phase without a head was never committed and
-    /// counts as nothing. A branch is discarded for an error and its frame runs
-    /// in place, where the error stops the node; a restart runs the frame
-    /// again, and goes on once the row reads or the store is restored.
+    /// unlike the other nodes. A phase with neither a head nor a record of its
+    /// root was never committed and counts as nothing. A branch is discarded
+    /// for an error and its frame runs in place, where the error stops the
+    /// node; a restart runs the frame again, and goes on once the row reads or
+    /// the store is restored.
     fn phase_size_recovered(
         &self,
         forest: &Forest,
@@ -2576,10 +2577,11 @@ impl HypergraphCrdt {
                 continue;
             };
             forest.note_lost_data();
+            // Nothing tells of a tree here: a damaged row next to where its
+            // root would be fails that lookup too.
+            let never_committed = head.is_none() && matches!(why, quil_forest::Unproven::NoRecord);
             let record = matches!(why, quil_forest::Unproven::RecordUnread(_));
-            // Without a head no tree is known here: a damaged row next to
-            // where its root would be fails that lookup too.
-            if head.is_some() && (node.unreadable.is_some() || record) {
+            if (node.unreadable.is_some() && !never_committed) || record {
                 unread.get_or_insert_with(|| {
                     anyhow::anyhow!(
                         "the node at {:?} of phase {phase_idx} of application {}: {why}",
@@ -2635,11 +2637,12 @@ impl HypergraphCrdt {
     /// The leaves and the size of one phase of `app`'s unified tree under each
     /// of `paths`, for its size buckets, which are stored and paid by. The
     /// part under a lost node is summed from its own leaves, if they give the
-    /// node's committed hash. A missing node they do not prove is left out, for
-    /// whatever reason, and told of as an error: many archives may have lost
-    /// the same one, and none may stop for it. Only an unreadable row that
-    /// nothing proves leaves no buckets: the caller keeps those it has and
-    /// asks again.
+    /// node's committed hash. A missing node that the leaves or the records, as
+    /// read, do not prove is left out and told of as an error: many archives
+    /// may have lost the same one, and none may stop for it. What cannot be
+    /// read (a node nothing proves, its leaves, the record of a lost root) is
+    /// an error, as buckets are stored: the caller keeps those it has and asks
+    /// again.
     fn phase_layouts_recovered(
         &self,
         forest: &Forest,
@@ -2669,9 +2672,13 @@ impl HypergraphCrdt {
                 continue;
             };
             forest.note_lost_data();
-            if node.unreadable.is_some() && refused.is_none() {
+            let unread = matches!(
+                why,
+                quil_forest::Unproven::RecordUnread(_) | quil_forest::Unproven::LeavesUnread(_)
+            );
+            if (node.unreadable.is_some() || unread) && refused.is_none() {
                 refused = Some(format!(
-                    "the store cannot read the node at {:?} of phase {phase_idx} of application \
+                    "the store does not give the node at {:?} of phase {phase_idx} of application \
                      {}, and its leaves do not make up for it: {why}",
                     node.gap.path,
                     hex::encode(app),

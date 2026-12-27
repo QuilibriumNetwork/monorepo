@@ -904,56 +904,25 @@ pub struct GlobalLeaderProvider {
     /// The only messages that may ride the proposal, by hash
     /// ([`Self::carry_only`]); `None` for no restriction.
     carried_only: std::sync::Mutex<Option<std::collections::HashSet<[u8; 32]>>>,
-    /// Proposals declined in a row over a bucket root that cannot be read
-    /// ([`Self::bucket_commitments`]), shared with the execution-branch
-    /// leaders.
-    pub(crate) commitment_declines: Arc<std::sync::atomic::AtomicU32>,
 }
-
-/// The most proposals a leader declines in a row over a global bucket root it
-/// cannot read.
-const MAX_COMMITMENT_DECLINES: u32 = 3;
 
 impl GlobalLeaderProvider {
     /// The 256 global bucket roots of the parent state, for the header of
     /// `frame_number`. A root that cannot be read declines the proposal (the
     /// view nullifies), as an empty one would misstate the bucket; the next
-    /// leader turn reads it again. After [`MAX_COMMITMENT_DECLINES`] in a row
-    /// the leader proposes with that root empty, until a read succeeds:
-    /// members do not check these roots, and a loss all archives share must
-    /// not halt GLOBAL.
+    /// leader turn reads it again. No archive executes a frame over such a
+    /// bucket either, so one that no archive can read stops GLOBAL.
     fn bucket_commitments(&self, frame_number: u64) -> Result<Vec<Vec<u8>>> {
-        use std::sync::atomic::Ordering;
         let Some(hg) = self.hypergraph.as_ref() else {
             return Ok(Vec::new());
         };
-        let error = match hg.global_commitments_checked() {
-            Ok(commitments) => {
-                self.commitment_declines.store(0, Ordering::Relaxed);
-                return Ok(commitments);
-            }
-            Err(error) => error,
-        };
-        let declined = self.commitment_declines.load(Ordering::Relaxed);
-        if declined < MAX_COMMITMENT_DECLINES {
-            self.commitment_declines
-                .store(declined + 1, Ordering::Relaxed);
-            return Err(QuilError::Consensus(format!(
+        hg.global_commitments_checked().map_err(|error| {
+            QuilError::Consensus(format!(
                 "cannot produce frame {frame_number}: a global bucket root cannot be read \
-                 ({error}); declined {} of at most {MAX_COMMITMENT_DECLINES} in a row, the next \
-                 leader turn reads it again; check the store's disk",
-                declined + 1,
-            )));
-        }
-        tracing::error!(
-            frame = frame_number,
-            declined,
-            %error,
-            "a global bucket root still cannot be read: this leader proposes with it empty, so \
-             that GLOBAL goes on; check the store's disk, and restore the store from a healthy \
-             archive if it stays"
-        );
-        Ok(hg.global_commitments())
+                 ({error}); the next leader turn reads it again; check the store's disk, and \
+                 restore the store from a healthy archive if it stays"
+            ))
+        })
     }
 
     /// Prove later proposals with no message but those of `messages`
@@ -1157,7 +1126,6 @@ impl GlobalLeaderProvider {
             Some(branch.manager().crdt()),
         );
         leader.rejected = self.rejected.clone();
-        leader.commitment_declines = self.commitment_declines.clone();
         leader.body_availability = self.body_availability.clone();
         leader.body_fetch = self.body_fetch.clone();
         leader.proof_settlement = self.proof_settlement.clone();
@@ -1211,7 +1179,6 @@ impl GlobalLeaderProvider {
             pool: None,
             mempool: None,
             carried_only: std::sync::Mutex::new(None),
-            commitment_declines: Default::default(),
         }
     }
 
