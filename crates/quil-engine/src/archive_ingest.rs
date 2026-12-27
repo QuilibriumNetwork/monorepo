@@ -366,6 +366,7 @@ const RANGE_SUMMARY_INTERVAL: Duration = Duration::from_secs(600);
 /// and when it was last asked for and warned about.
 struct MissingTip {
     tip: u64,
+    /// The highest frame stored: past `tip`, an ended session's.
     served: u64,
     since: Instant,
     asked: Option<Instant>,
@@ -1982,11 +1983,18 @@ impl ArchiveAppShardIngest {
     /// Gossiped once, that frame was lost to every archive that restarted
     /// since, and nothing asked for it again (…091f80, frame 4693,
     /// 2026-10-20). A fetched frame is admitted as any fetched frame is, and
-    /// served only under the digest GLOBAL committed. Each shard is asked at
-    /// most every [`COMMITTED_TIP_ASK`]; a frame still missing after
-    /// [`COMMITTED_TIP_WARN`] is warned about once per that interval. The
-    /// frames between each shard's cursor and its committed tip are then
-    /// looked into ([`Self::request_committed_ranges`]).
+    /// served only under the digest GLOBAL committed.
+    ///
+    /// A tip at or below the highest frame stored is served only if the frame
+    /// stored there is the one GLOBAL committed, where its digest is known: a
+    /// session can end below frames this archive stored, and the next one
+    /// makes their numbers again. Such a tip at or below the cursor is owed
+    /// instead ([`Self::owe_committed_tip`]).
+    ///
+    /// Each shard is asked at most every [`COMMITTED_TIP_ASK`]; a frame still
+    /// missing after [`COMMITTED_TIP_WARN`] is warned about once per that
+    /// interval. The frames between each shard's cursor and its committed tip
+    /// are then looked into ([`Self::request_committed_ranges`]).
     fn request_committed_tips(&mut self) {
         let Some(sender) = self.gap_requests.clone() else {
             return;
@@ -2019,6 +2027,7 @@ impl ArchiveAppShardIngest {
             return;
         };
         let ranges = tips.clone();
+        let committed = self.committed_once();
         let mut missing = HashMap::new();
         for (filter, tip) in tips {
             let tracked = self.missing_tips.remove(&filter);
@@ -2028,7 +2037,19 @@ impl ArchiveAppShardIngest {
                 .ok()
                 .flatten()
                 .unwrap_or(0);
-            if tip == 0 || served >= tip {
+            let unserved = (tip > 0 && served >= tip)
+                .then(|| self.unserved_committed(&filter, tip, &committed))
+                .flatten();
+            if let Some(digest) = unserved {
+                if self
+                    .materialized_height(&filter)
+                    .is_ok_and(|cursor| tip <= cursor)
+                {
+                    self.owe_committed_tip(&filter, tip, digest);
+                    continue;
+                }
+            }
+            if tip == 0 || (served >= tip && unserved.is_none()) {
                 if let Some(found) = tracked.filter(|found| found.asks > 0) {
                     info!(filter = %hex::encode(&filter), committed_tip = found.tip, asks = found.asks,
                         missing_secs = found.since.elapsed().as_secs(),
@@ -2067,6 +2088,8 @@ impl ArchiveAppShardIngest {
                     .is_none_or(|at| at.elapsed() >= COMMITTED_TIP_WARN)
             {
                 entry.warned = Some(now);
+                // At or above the committed tip, `served_tip` is an ended
+                // session's frame.
                 warn!(filter = %hex::encode(&filter), committed_tip = tip, served_tip = entry.served, asks = entry.asks,
                     missing_secs = entry.since.elapsed().as_secs(),
                     "archive cannot find the frame at a shard's committed GLOBAL tip: the shard's members and up to \
@@ -2077,6 +2100,40 @@ impl ArchiveAppShardIngest {
         }
         self.missing_tips = missing;
         self.request_committed_ranges(Instant::now(), ranges);
+    }
+
+    /// The digest GLOBAL committed for frame `tip` of `address`, when this
+    /// archive stores another frame there or none. `None` too while no digest
+    /// is known: the number alone then tells whether the tip is served.
+    fn unserved_committed(
+        &self,
+        address: &[u8],
+        tip: u64,
+        committed: &CommittedOnce,
+    ) -> Option<[u8; 32]> {
+        let digest = committed
+            .read(|view| crate::app_handoff::committed_or_sealed_digest_in(view, address, tip))?
+            .ok()
+            .flatten()?;
+        (self.stored_identity(address, tip) != Some(digest)).then_some(digest)
+    }
+
+    /// Owe the frame GLOBAL committed at `tip` of `address`, `digest`, at or
+    /// below the cursor, where a fetched frame is stored only if owed
+    /// ([`Self::store_owed_body`]).
+    fn owe_committed_tip(&mut self, address: &[u8], tip: u64, digest: [u8; 32]) {
+        let owed = self
+            .owed_bodies
+            .get(address)
+            .and_then(|owed| owed.get(&tip));
+        if owed.is_some_and(|owed| owed.selector == digest) {
+            return;
+        }
+        if self.owe_sequenced(address, tip, digest) {
+            info!(filter = %hex::encode(address), frame = tip, committed = %hex::encode(&digest[..4]),
+                "archive stores another frame, or none, where GLOBAL committed one at a shard's tip; asking the \
+                 shard's members and archives for the committed one, which nodes replaying the shard need");
+        }
     }
 
     /// Ask for every frame between each shard's cursor and its committed
@@ -2219,7 +2276,7 @@ impl ArchiveAppShardIngest {
 
     /// The last frame of `address`'s committed range under committed tip
     /// `tip`: the tip, unless [`Self::request_committed_tips`] asks for the
-    /// frame there because this archive serves nothing that high.
+    /// frame there because this archive does not serve it.
     fn committed_range_end(&self, address: &[u8], tip: u64) -> u64 {
         if self
             .missing_tips
@@ -7312,6 +7369,188 @@ pub(crate) mod tests {
         ingest.retry_pending();
         assert!(rx.try_recv().is_err());
         assert!(ingest.missing_tips.is_empty());
+    }
+
+    /// An archive restarted over a store in which `filter`'s first session
+    /// left frames 4 to 8 although GLOBAL sealed it at frame 3, with its
+    /// cursor at `cursor`; GLOBAL has executed the next session through its
+    /// frame 5. Frame 5 is stored as `at_tip` picks from the discarded and
+    /// the committed copy.
+    struct OldHead {
+        filter: Vec<u8>,
+        clock: Arc<quil_store::testing::InMemoryClockStore>,
+        ingest: ArchiveAppShardIngest,
+        gaps: Requests,
+        prefetches: Requests,
+        discarded: AppShardFrame,
+        committed: AppShardFrame,
+    }
+
+    impl OldHead {
+        fn new(
+            cursor: u64,
+            at_tip: impl FnOnce(&AppShardFrame, &AppShardFrame) -> Option<AppShardFrame>,
+        ) -> Self {
+            use quil_types::store::ClockStore as _;
+            let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+            let frames = chain(&filter, 5);
+            let committed = frames[4].clone();
+            let mut old = chain(&filter, 8);
+            for frame in &mut old[3..] {
+                let header = frame.header.as_mut().unwrap();
+                header.output = vec![0xd0 + header.frame_number as u8; 32];
+            }
+            let discarded = old[4].clone();
+            let global = sealed_global(&filter, 3, identity_of(&frames[2]));
+            crate::test_support::write_session_tip_digest(
+                &global,
+                &filter,
+                Some((5, identity_of(&committed))),
+            );
+            let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+            let tip = at_tip(&discarded, &committed);
+            let others = old.iter().filter(|frame| **frame != discarded);
+            for frame in others.chain(&tip) {
+                let selector = identity_of(frame);
+                clock
+                    .store_shard_clock_frame_for_serving(&selector, frame)
+                    .unwrap();
+            }
+            let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+            registry.set_summaries(vec![quil_types::consensus::ProverShardSummary {
+                filter: filter.clone(),
+                status_counts: HashMap::new(),
+                total_size: 1,
+            }]);
+            let (gap, gaps) = tokio::sync::mpsc::channel(8);
+            let (prefetch, prefetches) = tokio::sync::mpsc::channel(8);
+            let ingest = fixture_with_registry(global, Some(clock.clone()), registry)
+                .with_gap_fetch(gap)
+                .with_prefetch(prefetch)
+                .sequenced()
+                .rebuilding_at_once_from(&filter, cursor);
+            Self {
+                filter,
+                clock,
+                ingest,
+                gaps,
+                prefetches,
+                discarded,
+                committed,
+            }
+        }
+
+        /// The frames one tip scan and the pass after it ask for, on the gap
+        /// queue and on the prefetch queue.
+        fn scan(&mut self) -> (Vec<u64>, Vec<u64>) {
+            self.ingest.last_tip_scan = None;
+            self.ingest.retry_pending();
+            self.ingest.retry_pending();
+            let numbers = |requests: &mut Requests| {
+                let taken = take_requests(requests);
+                taken.into_iter().map(|(_, number)| number).collect()
+            };
+            (numbers(&mut self.gaps), numbers(&mut self.prefetches))
+        }
+
+        /// The copy of the tip this archive serves.
+        fn serves(&self) -> Option<AppShardFrame> {
+            use quil_types::store::ClockStore as _;
+            self.clock
+                .get_shard_clock_frame(&self.filter, 5, false)
+                .ok()
+        }
+    }
+
+    /// An archive that kept an ended session's frames above the next
+    /// session's tip counted as serving that tip, by number, and never asked
+    /// for the frame GLOBAL committed there. It asks, spaced as for any
+    /// missing tip, until it stores that frame.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_tip_below_an_old_sessions_head_is_asked_for() {
+        let mut archive = OldHead::new(3, |discarded, _| Some(discarded.clone()));
+        assert_eq!(archive.serves(), Some(archive.discarded.clone()));
+        assert_eq!(
+            archive.scan().0,
+            vec![5],
+            "OLD-HEAD: the stored frame 5 is not the one GLOBAL committed"
+        );
+        assert!(archive.scan().0.is_empty(), "asked once per interval");
+        let missing = archive.ingest.missing_tips.get_mut(&archive.filter);
+        let missing = missing.expect("tracked until it is served");
+        assert_eq!((missing.tip, missing.served, missing.asks), (5, 8, 1));
+        missing.asked = Instant::now().checked_sub(COMMITTED_TIP_ASK);
+        assert_eq!(archive.scan().0, vec![5], "asked again an interval later");
+
+        let (filter, committed) = (archive.filter.clone(), archive.committed.clone());
+        archive.ingest.admit(&filter, committed.clone(), true);
+        assert_eq!(archive.serves(), Some(committed));
+        assert!(archive.scan().0.is_empty(), "served: no longer asked for");
+        assert!(archive.ingest.missing_tips.is_empty());
+    }
+
+    /// As above, with no copy at the tip at all below the old head.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_tip_absent_below_an_old_sessions_head_is_asked_for() {
+        let mut archive = OldHead::new(3, |_, _| None);
+        assert_eq!(
+            archive.scan().0,
+            vec![5],
+            "ABSENT: the store holds no frame 5, only frames above it"
+        );
+    }
+
+    /// An archive storing the frame GLOBAL committed at the tip asks for
+    /// nothing there, whatever lies above it, before or at its cursor.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_served_committed_tip_is_not_asked_for() {
+        for cursor in [3, 5] {
+            let mut archive = OldHead::new(cursor, |_, committed| Some(committed.clone()));
+            for _ in 0..3 {
+                assert_eq!(
+                    archive.scan(),
+                    (vec![], vec![]),
+                    "SERVED: frame 5 is the committed one, cursor {cursor}"
+                );
+            }
+            assert!(archive.ingest.missing_tips.is_empty());
+            assert!(!archive.ingest.owes_body(&archive.filter, 5));
+        }
+    }
+
+    /// Without a digest known for the tip, its number decides, as it did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tip_of_unknown_digest_is_judged_by_its_number() {
+        let mut archive = OldHead::new(3, |discarded, _| Some(discarded.clone()));
+        archive.ingest.links.view_error = Some(ViewError::Unavailable("test".into()));
+        assert_eq!(
+            archive.scan(),
+            (vec![], vec![]),
+            "UNKNOWN: no digest tells the stored frame 5 is another"
+        );
+        assert!(archive.ingest.missing_tips.is_empty());
+    }
+
+    /// At or below the cursor a fetched frame is stored only if owed: the
+    /// committed one is owed there, and takes the place of a discarded copy
+    /// or of none. The frame below it is then owed too, as its child names
+    /// another than the one stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_tip_at_the_cursor_is_owed_below_an_old_sessions_head() {
+        for stored in [true, false] {
+            let mut archive = OldHead::new(5, |discarded, _| stored.then(|| discarded.clone()));
+            assert_eq!(
+                archive.scan(),
+                (vec![], vec![5]),
+                "OWED: frame 5 at the cursor, a discarded copy stored: {stored}"
+            );
+            assert_eq!(archive.scan(), (vec![], vec![]), "asked once per interval");
+            let committed = archive.committed.clone();
+            archive.ingest.admit_verified(committed.clone(), true);
+            assert_eq!(archive.serves(), Some(committed));
+            assert_eq!(archive.scan(), (vec![], vec![4]));
+            assert!(!archive.ingest.owes_body(&archive.filter, 5));
+        }
     }
 
     /// A shard whose committed GLOBAL tip cannot be read was left out of the
