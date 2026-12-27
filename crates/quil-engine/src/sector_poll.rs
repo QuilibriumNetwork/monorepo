@@ -8,15 +8,20 @@
 //! comes first at a GLOBAL frame polls it, under the pool's lock, and the
 //! others find it polled ([`crate::storage_snapshot::poll_sector_certificates`]).
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use quil_types::consensus::{self as gates, EffectiveStatus, ProverRegistry};
 use quil_types::crypto::Signer;
+use quil_types::error::{QuilError, Result};
 use quil_types::store::ClockStore;
+use quil_types::thread_probe as probe;
 
+use crate::bounded_warn::{self, Report};
+use crate::global_anchor::{ensure_global_anchor, GlobalAnchorSource};
 use crate::storage_epoch_check::{Ask, Asked, Asking, Checks};
 
 /// The polls of one process, one at a time, named as such in their log lines.
@@ -24,13 +29,125 @@ pub(crate) fn polls() -> Arc<Checks> {
     Arc::new(Checks::named("sector certificate poll"))
 }
 
+/// The GLOBAL headers a poll reads, and what fetches one the store lacks.
+pub(crate) struct Anchors {
+    store: Arc<dyn ClockStore>,
+    source: Option<GlobalAnchorSource>,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+/// The fetches running, by store and frame: one per frame at a time, whoever
+/// polls.
+static FETCHING: Mutex<BTreeSet<(usize, u64)>> = Mutex::new(BTreeSet::new());
+
+/// The one fetch of a frame, until dropped.
+struct Fetch {
+    store: usize,
+    frame: u64,
+}
+
+impl Fetch {
+    fn claim(store: &Arc<dyn ClockStore>, frame: u64) -> Option<Self> {
+        let store = Arc::as_ptr(store).cast::<()>() as usize;
+        let mut fetching = FETCHING.lock().unwrap_or_else(|e| e.into_inner());
+        // Made only when claimed: dropped, it takes this lock.
+        fetching
+            .insert((store, frame))
+            .then(|| Self { store, frame })
+    }
+}
+
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        let mut fetching = FETCHING.lock().unwrap_or_else(|e| e.into_inner());
+        fetching.remove(&(self.store, self.frame));
+    }
+}
+
+impl Anchors {
+    /// The headers of `store`; one it lacks comes from `source`, on the
+    /// runtime this is called in.
+    pub(crate) fn new(store: Arc<dyn ClockStore>, source: Option<GlobalAnchorSource>) -> Self {
+        Self {
+            store,
+            source,
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    pub(crate) fn store(&self) -> Arc<dyn ClockStore> {
+        self.store.clone()
+    }
+
+    /// Fetch the headers of `frames`, which a poll lacked, in the background
+    /// and past the poll's lock: a later poll reads them, or asks again.
+    pub(crate) fn fetch(&self, frames: Vec<u64>) {
+        let fetches: Vec<Fetch> = frames
+            .into_iter()
+            .filter_map(|frame| Fetch::claim(&self.store, frame))
+            .collect();
+        if fetches.is_empty() {
+            return;
+        }
+        let (Some(source), Some(runtime)) = (self.source.clone(), &self.runtime) else {
+            for fetch in fetches {
+                let none = "this process has no source of GLOBAL frames";
+                fetched(
+                    fetch.frame,
+                    Err(QuilError::ExecutionUnavailable(none.into())),
+                );
+            }
+            return;
+        };
+        let store = self.store.clone();
+        runtime.spawn(probe::probed(
+            probe::Section::GlobalAnchorRecovery,
+            async move {
+                for fetch in fetches {
+                    let outcome = ensure_global_anchor(store.as_ref(), &source, fetch.frame).await;
+                    fetched(fetch.frame, outcome);
+                }
+            },
+        ));
+    }
+}
+
+/// Report the outcome of a fetch of GLOBAL frame `frame`'s header: the first
+/// failure, bounded repeats, and the end.
+fn fetched(frame: u64, outcome: Result<()>) {
+    let key = ("sector certificate beacon header", Vec::new(), frame, 0);
+    match outcome {
+        Ok(()) => {
+            if let Some(Report::Recovered { attempts, duration }) = bounded_warn::succeeded(&key, 0)
+            {
+                info!(
+                    beacon_frame = frame,
+                    attempts,
+                    duration_secs = duration.as_secs(),
+                    "GLOBAL header for a sector certificate fetched after failures"
+                );
+            }
+        }
+        Err(error) => {
+            if let Some(Report::Failing { attempts, duration }) = bounded_warn::failed(&key, 0) {
+                warn!(beacon_frame = frame, attempts, ongoing_secs = duration.as_secs(), %error,
+                    scope = "this node",
+                    action = "check that this node's master runs and reaches an archive",
+                    fetched_by = "each later poll asks this node's master, which asks an archive for a frame it lacks",
+                    until = "the header arrives; or the precommit expires, and the sector precommits for a new epoch",
+                    "a sector certificate waits for a GLOBAL header this process lacks and could not fetch");
+            }
+        }
+    }
+}
+
 /// What a poll reads, and where it sends.
 pub(crate) struct SeatSectors {
     pub(crate) member: Vec<u8>,
     pub(crate) registry: Arc<dyn ProverRegistry>,
     pub(crate) global: Arc<quil_hypergraph::HypergraphCrdt>,
-    /// The GLOBAL headers held: a certificate's beacon is one of them.
-    pub(crate) anchors: Arc<dyn ClockStore>,
+    /// The GLOBAL headers: a certificate's beacon is one of them.
+    pub(crate) anchors: Anchors,
     pub(crate) signer: Arc<dyn Fn() -> Box<dyn Signer> + Send + Sync>,
     pub(crate) publish: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
 }
@@ -59,15 +176,16 @@ impl SeatSectors {
         if !holds_seat {
             return;
         }
-        if let Err(error) = crate::storage_snapshot::poll_sector_certificates(
+        match crate::storage_snapshot::poll_sector_certificates(
             frame,
             &member,
             &self.global,
-            self.anchors.clone(),
+            self.anchors.store(),
             (self.signer)().as_ref(),
             self.publish.clone(),
         ) {
-            debug!(%error, "persistent sector certification waits");
+            Ok(missing) => self.anchors.fetch(missing),
+            Err(error) => debug!(%error, "persistent sector certification waits"),
         }
     }
 }
@@ -167,7 +285,10 @@ mod tests {
                 joining,
             )),
             global: test_crdt(),
-            anchors: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+            anchors: Anchors::new(
+                Arc::new(quil_store::testing::InMemoryClockStore::new()),
+                None,
+            ),
             signer: Arc::new(|| panic!("a signer that panics")),
             publish: Arc::new(|_| {}),
         }

@@ -1774,7 +1774,10 @@ impl WorkerOnlyNode {
             member: self.local_prover_address.clone(),
             registry: self.prover_registry.clone(),
             global: global.clone(),
-            anchors: self.clock_store.clone(),
+            anchors: crate::sector_poll::Anchors::new(
+                self.clock_store.clone(),
+                self.global_anchor_source.clone(),
+            ),
             signer: self.bls_signer_factory.clone(),
             publish: worker_global_submissions(
                 self.master_relay.clone(),

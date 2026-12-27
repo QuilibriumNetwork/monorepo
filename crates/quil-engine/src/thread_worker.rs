@@ -162,6 +162,9 @@ pub struct WorkerConsensusDeps {
     pub frame_prover: Arc<dyn quil_types::crypto::FrameProver>,
     pub message_collector: Arc<crate::message_collector::MessageCollector>,
     pub clock_store: Arc<dyn quil_types::store::ClockStore>,
+    /// Fetches a GLOBAL frame `clock_store` lacks, for the master's own
+    /// sector certificate poll.
+    pub global_anchor_source: Option<crate::global_anchor::GlobalAnchorSource>,
     pub fee_manager: Arc<dyn quil_types::consensus::DynamicFeeManager>,
     pub local_prover_address: Vec<u8>,
     pub local_bls_pubkey: Vec<u8>,
@@ -1445,7 +1448,10 @@ impl WorkerManager for ThreadWorkerManager {
             member: deps.local_prover_address.clone(),
             registry: deps.prover_registry.clone(),
             global: global.clone(),
-            anchors: deps.clock_store.clone(),
+            anchors: crate::sector_poll::Anchors::new(
+                deps.clock_store.clone(),
+                deps.global_anchor_source.clone(),
+            ),
             signer: deps.bls_signer_factory.clone(),
             publish: publish.clone(),
         };
@@ -2175,6 +2181,7 @@ mod tests {
             frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
             message_collector: Arc::new(crate::message_collector::MessageCollector::new()),
             clock_store: Arc::new(quil_store::RocksClockStore::new(master.inner())),
+            global_anchor_source: None,
             fee_manager: Arc::new(crate::InMemoryDynamicFeeManager::new(32)),
             local_prover_address: vec![1; 32],
             local_bls_pubkey: Vec::new(),

@@ -5119,6 +5119,34 @@ struct StorageEpochCheck {
     checks: Arc<crate::storage_epoch_check::Checks>,
 }
 
+/// The storage epoch proof check at GLOBAL frame `frame` of an engine of
+/// `member`, which holds no seat, on the GLOBAL state and headers given.
+#[cfg(test)]
+pub(crate) fn check_storage_epoch(
+    frame: u64,
+    member: &[u8; 32],
+    headers: Arc<dyn ClockStore>,
+    source: crate::global_anchor::GlobalAnchorSource,
+    global: &Arc<quil_hypergraph::HypergraphCrdt>,
+    publish: &Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+    signer: Arc<dyn quil_types::crypto::Signer>,
+) {
+    StorageEpochCheck {
+        filter: vec![0x4E; 32],
+        local_prover_address: member.to_vec(),
+        global_anchor_store: headers,
+        global_anchor_source: Some(source),
+        global_hypergraph: Some(global.clone()),
+        coverage_publish: Some(publish.clone()),
+        sector_signer: signer,
+        prover_registry: Arc::new(crate::test_support::TestProverRegistry::new()),
+        kv_db: None,
+        hypergraph: None,
+        checks: Default::default(),
+    }
+    .prove_storage_epoch_if_due(frame);
+}
+
 impl StorageEpochCheck {
     /// The newest GLOBAL frame stored, noted as read: one above the first
     /// read is live (`crate::seal_report::note_head`).
@@ -5274,15 +5302,20 @@ impl StorageEpochCheck {
             self.coverage_publish.as_ref(),
             <[u8; 32]>::try_from(self.local_prover_address.as_slice()),
         ) {
-            if let Err(error) = crate::storage_snapshot::poll_sector_certificates(
+            let anchors = crate::sector_poll::Anchors::new(
+                self.global_anchor_store.clone(),
+                self.global_anchor_source.clone(),
+            );
+            match crate::storage_snapshot::poll_sector_certificates(
                 global_frame_number,
                 &member,
                 global,
-                self.global_anchor_store.clone(),
+                anchors.store(),
                 self.sector_signer.as_ref(),
                 publish.clone(),
             ) {
-                debug!(%error, "persistent sector certification waits");
+                Ok(missing) => anchors.fetch(missing),
+                Err(error) => debug!(%error, "persistent sector certification waits"),
             }
         }
         self.label_storage_ahead(global_frame_number);
