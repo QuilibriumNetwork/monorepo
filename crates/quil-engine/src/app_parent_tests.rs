@@ -454,7 +454,13 @@ fn seam(
         rig.filter.clone(),
         Some(canonical_check(rig)),
         Arc::new(AtomicBool::new(true)),
-    );
+    )
+    .with_readiness(Some(crate::app_engine::build_readiness_check(
+        rig.manager.clone(),
+        rig.filter.clone(),
+        rig.filter.clone(),
+        None,
+    )));
     crate::cw_app_seams::bind_private_parents(proposer, Some(parents), &rig.blocks, sent, false)
 }
 

@@ -8,7 +8,9 @@
 //! lets the leader build and voters check its child against that branch. It
 //! never publishes: finalization still executes the parent canonically.
 use super::*;
-use crate::cw_app_seams::{app_frame_digest, decode_app_frame, AppRequestsRootCheck};
+use crate::cw_app_seams::{
+    app_frame_digest, decode_app_frame, AppReadinessCheck, AppRequestsRootCheck,
+};
 use quil_cw_consensus::adapters::{digest_from_identity, BlockStore, Digest};
 use quil_types::proto::global::AppShardFrame;
 
@@ -200,6 +202,9 @@ pub struct PrivateAppParent {
     pub(crate) outflows: Arc<FrameOutflows>,
     /// Voter checks of a child against the parent's post-state.
     pub(crate) check: AppRequestsRootCheck,
+    /// Whether this member can execute a child of this parent, against its
+    /// post-state: asked by a vote on the child only.
+    pub(crate) readiness: AppReadinessCheck,
     _branch: quil_execution::ExecutionBranch,
     /// The view `_branch` reads, for whoever decides how long it is kept.
     held_view: ExecutionView,
@@ -333,6 +338,9 @@ pub struct AppParentExecutor {
     /// The worker this executor serves, for its log lines: they run outside
     /// the worker's span.
     core_id: u32,
+    /// This shard's pool, whose bundles a proposal may pause
+    /// ([`LongHolds::pause`]).
+    pool: Option<Arc<MessageCollector>>,
     /// This node's own master, which serves the GLOBAL frames a chain's
     /// reward citations name when this member lacks them, and the runtime
     /// that fetches them in the background ([`Self::with_cited_frame_source`]).
@@ -436,6 +444,7 @@ impl AppParentExecutor {
             #[cfg(test)]
             after_tip_read: std::sync::Mutex::new(None),
             core_id: 0,
+            pool: None,
             cited_source: None,
             cited_fetch: Arc::new(std::sync::Mutex::new(CitedParentFetch::default())),
         }
@@ -444,6 +453,12 @@ impl AppParentExecutor {
     /// Name the worker in this executor's lines ([`Self::core_id`]).
     pub(super) fn for_core(mut self, core_id: u32) -> Self {
         self.core_id = core_id;
+        self
+    }
+
+    /// Votes on a child pause the bundles of it `pool` holds.
+    pub(super) fn with_pool(mut self, pool: Arc<MessageCollector>) -> Self {
+        self.pool = Some(pool);
         self
     }
 
@@ -1234,6 +1249,12 @@ impl AppParentExecutor {
             self.leader.shard_drain.clone(),
             None,
         );
+        let readiness = build_readiness_check(
+            manager.clone(),
+            self.app_address.clone(),
+            self.filter.clone(),
+            self.pool.clone(),
+        );
         info!(
             core_id = self.core_id,
             filter = %hex::encode(&self.filter),
@@ -1277,6 +1298,7 @@ impl AppParentExecutor {
             manager,
             outflows,
             check,
+            readiness,
             _branch: branch,
             held_view,
             host_slot: std::sync::Mutex::new(slot),

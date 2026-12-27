@@ -228,6 +228,27 @@ pub type AppRequestsRootCheck = Arc<
     dyn Fn(&quil_types::proto::global::AppShardFrame) -> Result<(), CheckRefusal> + Send + Sync,
 >;
 
+/// What this member's vote on a frame that passed every check waits for: the
+/// first bundle it could not execute without a long verification.
+#[derive(Clone, Debug)]
+pub struct NotReady {
+    pub reason: &'static str,
+    /// The bundle's digest in the admission queue.
+    pub bundle: [u8; 32],
+    /// Since the bundle reached this node, if it did on its own.
+    pub age: Option<std::time::Duration>,
+    /// Where its verification stands here.
+    pub check: &'static str,
+    /// How many wait ahead of it, while it is queued.
+    pub queued_ahead: Option<usize>,
+}
+
+/// Whether this member can execute a frame it is about to vote for. Unlike
+/// [`AppRequestsRootCheck`], only a vote asks: a frame a quorum certified is
+/// executed whatever this member has verified.
+pub type AppReadinessCheck =
+    Arc<dyn Fn(&quil_types::proto::global::AppShardFrame) -> Result<(), NotReady> + Send + Sync>;
+
 /// The duty of recording a finalized shard frame before its delivery, which
 /// goes ahead without the record.
 const FINALIZED_RECORD: &str = "finalized shard frame record (the frame is delivered without it)";
@@ -795,6 +816,11 @@ pub struct AppSeamProposer {
     block_meta: Arc<Mutex<HashMap<Digest, u64>>>,
     /// Body-root cross-check; see [`AppRequestsRootCheck`].
     requests_root_check: Option<AppRequestsRootCheck>,
+    /// Whether this member can execute a frame it votes for, against the
+    /// canonical state; a private parent brings its own.
+    readiness: Option<AppReadinessCheck>,
+    /// The body whose vote waits on that.
+    passed: Mutex<Option<PassedVote>>,
     /// Whether this member has staged the covered sub-shard's committed data into
     /// its own CRDT. A member covers its shard's DATA before it can honestly
     /// produce/attest: without the leaves, `build_vote_openings` yields no storage
@@ -829,6 +855,27 @@ pub struct AppSeamProposer {
     resent: Mutex<crate::bounded_warn::WarnLimiter<()>>,
 }
 
+/// What a vote checks against the selected parent.
+#[derive(Clone, Copy)]
+struct VoteChecks<'a> {
+    /// The parent's number; `None` when unknown, which refuses.
+    parent_number: Option<u64>,
+    body: Option<&'a AppRequestsRootCheck>,
+    ready: Option<&'a AppReadinessCheck>,
+}
+
+/// A proposal that passed every check in `view` and waits for this member's
+/// proof verifications, by the hash of its bytes.
+struct PassedVote {
+    view: u64,
+    body: [u8; 32],
+    /// What it waited for when last asked.
+    waits: NotReady,
+}
+
+/// Wait between two looks at the verifications a vote waits for.
+const READINESS_DEFER: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How far ahead of this node's latest GLOBAL frame a proposal's anchor may
 /// be and still be waited for rather than refused.
 const ANCHOR_DEFER_AHEAD: u64 = 2;
@@ -857,6 +904,8 @@ impl AppSeamProposer {
             filter,
             block_meta: Arc::new(Mutex::new(HashMap::new())),
             requests_root_check,
+            readiness: None,
+            passed: Mutex::new(None),
             data_ready,
             sealed_bodies: None,
             paced: std::sync::atomic::AtomicBool::new(false),
@@ -879,6 +928,12 @@ impl AppSeamProposer {
         if let Some(liveness) = self.liveness.as_ref() {
             liveness.note(step, view, reason, detail);
         }
+    }
+
+    /// Vote only for frames `readiness` says this member can execute.
+    pub(crate) fn with_readiness(mut self, readiness: Option<AppReadinessCheck>) -> Self {
+        self.readiness = readiness;
+        self
     }
 
     pub(crate) fn with_private_parents(
@@ -1129,16 +1184,51 @@ impl GlobalProposer for AppSeamProposer {
     }
 
     fn verify(&self, view: u64, parent: Digest, digest: Digest, bytes: Option<Vec<u8>>) -> bool {
-        self.verify_with(
-            self.requests_root_check.as_ref(),
-            self.noted_number(&parent),
-            None,
-            view,
-            parent,
-            digest,
-            bytes,
-        )
-        .unwrap_or(false)
+        let checks = self.canonical_checks(self.noted_number(&parent));
+        self.verify_with(checks, None, view, parent, digest, bytes)
+            .unwrap_or(false)
+    }
+
+    /// One bounded line for a view this member declines because a
+    /// verification did not end in time.
+    fn verify_patience_ran_out(&self, context: ProposalContext, waited: std::time::Duration) {
+        let waits = self
+            .passed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|passed| passed.view == context.view)
+            .map(|passed| passed.waits.clone());
+        let Some(waits) = waits else {
+            return;
+        };
+        let leader = context.leader;
+        if let Some(declined) = crate::bounded_warn::due(
+            "shard proposal: not verified here in time",
+            &self.filter,
+            leader.as_ref().map_or(&[][..], |leader| &leader[..]),
+        ) {
+            tracing::info!(
+                filter = %hex::encode(&self.filter),
+                view = context.view,
+                leader = %leader.map(hex::encode).unwrap_or_default(),
+                declined,
+                waited_secs = waited.as_secs(),
+                bundle = %hex::encode(&waits.bundle[..4]),
+                age_secs = waits.age.map(|age| age.as_secs()),
+                not_checked = waits.reason,
+                check = waits.check,
+                queued_ahead = waits.queued_ahead,
+                frames_waited = crate::app_engine::FRAMES_WAITED
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                scope = "this worker",
+                action = "an expected wait: the verification goes on, and a later proposal carries the \
+                          operation again; if one leader's proposals repeat it, report this line \
+                          with its shard to the maintainer",
+                "declined a shard proposal: an operation it carries was not verified here in time \
+                 (frames_waited: finalized frames whose execution waited for a verification all the same)"
+            );
+        }
     }
 
     /// Waits while the proposal's anchored GLOBAL frame is just ahead of this
@@ -1208,6 +1298,16 @@ impl AppSeamProposer {
         let detail = error.to_string();
         self.note(step, view, reason, detail.clone());
         Deferral::busy(detail)
+    }
+
+    /// The vote's checks against the canonical state, at frame
+    /// `parent_number`.
+    fn canonical_checks(&self, parent_number: Option<u64>) -> VoteChecks<'_> {
+        VoteChecks {
+            parent_number,
+            body: self.requests_root_check.as_ref(),
+            ready: self.readiness.as_ref(),
+        }
     }
 
     /// Build on `parent_digest` at `height`: the materialized tip's or the
@@ -1394,17 +1494,18 @@ impl AppSeamProposer {
     /// state is then another frame's, the parent's pre-state among them, and
     /// a second frame at the parent's number passes against it. `Err` waits as
     /// long as the view: while the parent is executing here, while another
-    /// parent's private execution runs, and when this one's was stopped.
+    /// parent's private execution runs, and when this one's was stopped. The
+    /// last wait, for this member's proof verifications, is bounded
+    /// ([`Self::verify_with`]).
     fn check_proposal(
         &self,
         context: ProposalContext,
         digest: Digest,
         bytes: Option<Vec<u8>>,
     ) -> std::result::Result<bool, Deferral> {
-        let check = |requests_root_check: Option<&AppRequestsRootCheck>, parent_number, bytes| {
+        let check = |checks: VoteChecks<'_>, bytes| {
             self.verify_with(
-                requests_root_check,
-                parent_number,
+                checks,
                 context.leader,
                 context.view,
                 context.parent,
@@ -1412,18 +1513,18 @@ impl AppSeamProposer {
                 bytes,
             )
         };
-        let canonical = self.requests_root_check.as_ref();
         let Some(parents) = self.private_parents.as_ref() else {
-            return check(canonical, self.noted_number(&context.parent), bytes);
+            let number = self.noted_number(&context.parent);
+            return check(self.canonical_checks(number), bytes);
         };
         if !self.data_ready.load(std::sync::atomic::Ordering::Acquire) {
             // Refused whatever the parent is.
-            return check(canonical, None, bytes);
+            return check(self.canonical_checks(None), bytes);
         }
         let tip = parents.materialized_height(context.parent);
         self.note_tip_read(context.view, tip.as_ref().err());
         match tip {
-            Ok(Some(height)) => return check(canonical, Some(height), bytes),
+            Ok(Some(height)) => return check(self.canonical_checks(Some(height)), bytes),
             Ok(None) => {}
             Err(error) => {
                 self.note(
@@ -1436,7 +1537,14 @@ impl AppSeamProposer {
             }
         }
         let error = match parents.prepare(context.parent, context.parent_view) {
-            Ok(parent) => return check(Some(&parent.check), Some(parent.frame_number), bytes),
+            Ok(parent) => {
+                let checks = VoteChecks {
+                    parent_number: Some(parent.frame_number),
+                    body: Some(&parent.check),
+                    ready: self.readiness.as_ref().map(|_| &parent.readiness),
+                };
+                return check(checks, bytes);
+            }
             Err(error) => error,
         };
         // The parent may have become the tip since the read above: the next
@@ -1496,20 +1604,115 @@ impl AppSeamProposer {
         }
     }
 
-    /// Check one proposal against its selected parent, frame `parent_number`
-    /// (`None` when unknown, which refuses), whose state
-    /// `requests_root_check` reads. `Err` as [`Self::check_proposal`].
-    #[allow(clippy::too_many_arguments)] // the proposal and what it is judged by
+    /// The vote on a proposal: no, yes, or later. A frame that passes every
+    /// check but that this member cannot execute without a long verification
+    /// ([`AppReadinessCheck`]) gets no yes: the vote is asked again while the
+    /// verification may still end in time. Until then only that is asked, not
+    /// the checks this body passed in this view; they run once more before
+    /// the yes.
     fn verify_with(
         &self,
-        requests_root_check: Option<&AppRequestsRootCheck>,
-        parent_number: Option<u64>,
+        checks: VoteChecks<'_>,
         leader: Option<[u8; 32]>,
         view: u64,
         parent: Digest,
         digest: Digest,
         bytes: Option<Vec<u8>>,
     ) -> std::result::Result<bool, Deferral> {
+        let frame = bytes.as_deref().and_then(decode_app_frame);
+        let body = bytes.as_deref().map(|bytes| (bytes, frame.as_ref()));
+        let hash: Option<[u8; 32]> = bytes.as_deref().map(|bytes| {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(bytes).into()
+        });
+        let passed = self
+            .passed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|passed| passed.view == view && Some(passed.body) == hash);
+        if let (true, Some(frame)) = (passed, frame.as_ref()) {
+            self.ready(checks.ready, frame, hash, view)?;
+        }
+        if !self.passes_checks(checks, leader, view, parent, digest, body)? {
+            return Ok(false);
+        }
+        let (Some(bytes), Some(frame)) = (bytes.as_deref(), frame.as_ref()) else {
+            return Ok(false);
+        };
+        self.ready(checks.ready, frame, hash, view)?;
+        if !self.persist_sealed(&digest, bytes) {
+            self.note(
+                Step::Verify,
+                view,
+                "proposal body not persisted",
+                String::new(),
+            );
+            return Ok(false);
+        }
+        if let Some(header) = frame.header.as_ref() {
+            self.block_meta
+                .lock()
+                .unwrap()
+                .insert(digest, header.frame_number);
+        }
+        Ok(true)
+    }
+
+    /// Whether `frame`, of hash `body`, waits for this member's proof
+    /// verifications, which defers its vote in `view` and remembers that the
+    /// body passed the checks.
+    fn ready(
+        &self,
+        check: Option<&AppReadinessCheck>,
+        frame: &AppShardFrame,
+        body: Option<[u8; 32]>,
+        view: u64,
+    ) -> std::result::Result<(), Deferral> {
+        let Some(waits) = check.and_then(|check| check(frame).err()) else {
+            return Ok(());
+        };
+        tracing::debug!(
+            view,
+            reason = waits.reason,
+            check = waits.check,
+            "cw app verify: an operation of the frame is not verified here; deferring the vote"
+        );
+        self.note(
+            Step::Verify,
+            view,
+            "an operation of the frame is not verified here yet",
+            waits.reason,
+        );
+        let why = waits.reason.to_string();
+        if let Some(body) = body {
+            *self.passed.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(PassedVote { view, body, waits });
+        }
+        Err(Deferral {
+            delay: READINESS_DEFER,
+            until_view_end: false,
+            why: Some(why),
+        })
+    }
+
+    /// Every check of a proposal but [`Self::ready`]'s, each refusal noted.
+    /// `body` is its bytes and, where they decode, its frame. `Err` waits, as
+    /// long as the view, for the engine's height to reach the parent.
+    fn passes_checks(
+        &self,
+        checks: VoteChecks<'_>,
+        leader: Option<[u8; 32]>,
+        view: u64,
+        parent: Digest,
+        digest: Digest,
+        body: Option<(&[u8], Option<&AppShardFrame>)>,
+    ) -> std::result::Result<bool, Deferral> {
+        let VoteChecks {
+            parent_number,
+            body: requests_root_check,
+            ..
+        } = checks;
         // Approval is a vote and seals these bytes as locally verified. A
         // syncing member must never approve data it cannot validate.
         if !self.data_ready.load(std::sync::atomic::Ordering::Acquire)
@@ -1523,13 +1726,13 @@ impl AppSeamProposer {
             self.note(Step::Verify, view, self.unready_reason(), String::new());
             return Ok(false);
         }
-        let Some(bytes) = bytes else {
+        let Some((bytes, frame)) = body else {
             // Counted by reason in the worker's refusal summary.
             tracing::debug!(view, "cw app verify: block not delivered (nullify)");
             self.note(Step::Verify, view, "block not delivered", String::new());
             return Ok(false);
         };
-        let Some(frame) = decode_app_frame(&bytes) else {
+        let Some(frame) = frame else {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: its block does not decode",
                 &self.filter,
@@ -1650,7 +1853,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some(latest) = self.validator.unanchored_after_activation(&frame) {
+        if let Some(latest) = self.validator.unanchored_after_activation(frame) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: it names no GLOBAL anchor, which GLOBAL requires now",
                 &self.filter,
@@ -1679,7 +1882,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some(latest) = self.validator.fee_vote_out_of_bounds_now(&frame) {
+        if let Some(latest) = self.validator.fee_vote_out_of_bounds_now(frame) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: its fee vote is outside the bounds every leader computes",
                 &self.filter,
@@ -1710,7 +1913,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some(latest) = self.validator.config_replay_stale_now(&frame) {
+        if let Some(latest) = self.validator.config_replay_stale_now(frame) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: config replay",
                 &self.filter,
@@ -1741,7 +1944,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some(latest) = self.validator.ownerless_deploy_now(&frame) {
+        if let Some(latest) = self.validator.ownerless_deploy_now(frame) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: owner key",
                 &self.filter,
@@ -1772,7 +1975,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some(latest) = self.validator.cross_domain_compute_now(&frame) {
+        if let Some(latest) = self.validator.cross_domain_compute_now(frame) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: cross-domain compute",
                 &self.filter,
@@ -1803,7 +2006,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some((latest, rule)) = self.validator.payment_rule_escaped_now(&frame) {
+        if let Some((latest, rule)) = self.validator.payment_rule_escaped_now(frame) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: payment rule",
                 &self.filter,
@@ -1835,7 +2038,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some((latest, rule)) = self.validator.content_rule_escaped_now(&frame) {
+        if let Some((latest, rule)) = self.validator.content_rule_escaped_now(frame) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: content rule",
                 &self.filter,
@@ -1867,7 +2070,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        let moved = match self.validator.delivery_into_moved_block_now(&frame) {
+        let moved = match self.validator.delivery_into_moved_block_now(frame) {
             Ok(None) => None,
             Ok(Some(block)) => Some(format!("block {block}")),
             Err(error) => Some(format!("orphan record unreadable: {error}")),
@@ -1900,7 +2103,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if app_frame_digest(&frame) != Some(digest) {
+        if app_frame_digest(frame) != Some(digest) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: its block does not match the proposed digest",
                 &self.filter,
@@ -1926,7 +2129,7 @@ impl AppSeamProposer {
             return Ok(false);
         }
         // Validate the app digest, storage attestation and structure before voting.
-        match self.validator.validate_proposal(&frame) {
+        match self.validator.validate_proposal(frame) {
             Ok(true) => {
                 // Body-root cross-check. `validate_proposal`
                 // recomputes the output from the DECLARED `requests_root` but
@@ -1938,7 +2141,7 @@ impl AppSeamProposer {
                 // a vote. A node must finish synchronization before participating.
                 match requests_root_check {
                     Some(check) => {
-                        if let Err((reason, detail)) = check(&frame) {
+                        if let Err((reason, detail)) = check(frame) {
                             if reason == "not at the parent frame" {
                                 // This worker's lag, counted by reason in its
                                 // refusal summary.
@@ -1980,19 +2183,6 @@ impl AppSeamProposer {
                         return Ok(false);
                     }
                 }
-                if !self.persist_sealed(&digest, &bytes) {
-                    self.note(
-                        Step::Verify,
-                        view,
-                        "proposal body not persisted",
-                        String::new(),
-                    );
-                    return Ok(false);
-                }
-                self.block_meta
-                    .lock()
-                    .unwrap()
-                    .insert(digest, header.frame_number);
                 Ok(true)
             }
             other => {
@@ -3358,6 +3548,9 @@ pub fn activate_app_consensus_cw(
     // Body-root cross-check for the verify path; see
     // [`AppRequestsRootCheck`]. `None` disables proposal production and voting.
     requests_root_check: Option<AppRequestsRootCheck>,
+    // Whether this member can execute a frame before it votes for it; see
+    // [`AppReadinessCheck`].
+    readiness: Option<AppReadinessCheck>,
     // Gates propose/verify until the covered shard's data is staged (see
     // `AppSeamProposer::data_ready`).
     data_ready: Arc<std::sync::atomic::AtomicBool>,
@@ -3422,7 +3615,8 @@ pub fn activate_app_consensus_cw(
         filter,
         requests_root_check,
         data_ready,
-    );
+    )
+    .with_readiness(readiness);
     if let Some(bodies) = sealed_bodies.clone() {
         proposer = proposer.with_sealed_bodies(bodies);
     }

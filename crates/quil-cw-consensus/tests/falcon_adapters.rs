@@ -664,6 +664,149 @@ fn a_busy_voter_answers_once_free_instead_of_nullifying() {
     );
 }
 
+/// Waits for a proof verification the way an application voter does: asked
+/// every two seconds, it has the verdict after `verdict_after`, or never. It
+/// waits for the parent's execution before, for `parent_waits` asks.
+struct VerifyingVoter {
+    asked: std::sync::atomic::AtomicU32,
+    parent_waits: u32,
+    verdict_after: Option<Duration>,
+}
+impl VerifyingVoter {
+    const DEFER: Duration = Duration::from_secs(2);
+}
+impl GlobalProposer for VerifyingVoter {
+    fn propose(&self, _view: u64, _parent: Sha256Digest) -> Option<(Sha256Digest, Vec<u8>)> {
+        None
+    }
+    fn verify(&self, _: u64, _: Sha256Digest, _: Sha256Digest, _: Option<Vec<u8>>) -> bool {
+        unreachable!("the adapter checks through verify_or_defer")
+    }
+    fn verify_or_defer(
+        &self,
+        _: quil_cw_consensus::adapters::ProposalContext,
+        _: Sha256Digest,
+        _: Option<Vec<u8>>,
+    ) -> Result<bool, quil_cw_consensus::adapters::Deferral> {
+        let asked = self.asked.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let Some(asked) = asked.checked_sub(self.parent_waits) else {
+            return Err(quil_cw_consensus::adapters::Deferral::busy(
+                "the parent executes",
+            ));
+        };
+        match self.verdict_after {
+            Some(after) if Self::DEFER * asked >= after => Ok(true),
+            _ => Err(Self::DEFER.into()),
+        }
+    }
+}
+
+/// What a voter answers a proposal that came `late` after the view began,
+/// and how long after it came; no answer when the view ended first. The
+/// verification starts once the parent executed, `parent` after it came.
+fn verifying_vote(
+    late: Duration,
+    parent: Duration,
+    verdict_after: Option<Duration>,
+) -> (Option<bool>, Duration) {
+    use commonware_consensus::{simplex::types::Context, Automaton as _};
+    use commonware_runtime::Clock as _;
+    use quil_cw_consensus::engine_host::GlobalEngineParams;
+    let leader = FalconPrivateKey::random(commonware_utils::test_rng()).public_key();
+    let view_lasts =
+        GlobalEngineParams::new("timeouts", 1, Sha256Digest([0; 32])).certification_timeout;
+    let poll = quil_cw_consensus::adapters::Deferral::busy("").delay;
+    deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+        let voter = Arc::new(VerifyingVoter {
+            asked: 0.into(),
+            parent_waits: (parent.as_millis() / poll.as_millis()) as u32,
+            verdict_after,
+        });
+        let store = BlockStore::new();
+        let payload = Sha256Digest([9; 32]);
+        store.put(payload, vec![9]);
+        let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+            context.child("automaton"),
+            voter,
+            store,
+        );
+        let pending = automaton
+            .verify(
+                Context {
+                    round: Round::new(Epoch::new(1), View::new(5)),
+                    leader,
+                    parent: (View::new(4), Sha256Digest([1; 32])),
+                },
+                payload,
+            )
+            .await;
+        let came = context.current();
+        let vote = tokio::select! {
+            vote = pending => vote.ok(),
+            _ = context.sleep(view_lasts - late) => None,
+        };
+        (vote, context.current().duration_since(came).unwrap())
+    })
+}
+
+/// A voter whose verification ends within its patience votes for the
+/// proposal, one whose does not declines it then, and a proposal that came
+/// late in its view leaves it only what the view still lasts.
+#[test]
+fn a_voter_waits_for_its_verification_within_its_patience_and_its_view() {
+    let secs = Duration::from_secs;
+    for (late, verdict_after, vote, answered) in [
+        (secs(0), Some(secs(10)), Some(true), secs(10)),
+        (secs(0), None, Some(false), secs(20)),
+        (secs(14), Some(secs(18)), Some(true), secs(18)),
+        // The view ends 35 s after it began.
+        (secs(20), Some(secs(18)), None, secs(15)),
+        (secs(20), None, None, secs(15)),
+    ] {
+        let (got, after) = verifying_vote(late, Duration::ZERO, verdict_after);
+        println!("measured: {late:?} late, verdict after {verdict_after:?}: {got:?} at {after:?}");
+        assert_eq!(
+            got, vote,
+            "WRONG ANSWER: a proposal {late:?} late whose verdict takes {verdict_after:?}"
+        );
+        assert!(
+            after >= answered && after < answered + secs(1),
+            "WRONG TIME: a proposal {late:?} late whose verdict takes {verdict_after:?} was \
+             answered after {after:?}"
+        );
+    }
+}
+
+/// A vote deferred for its parent and then for a proof: only the second wait
+/// counts toward the vote's patience, so a parent that took long costs no
+/// vote whose verdict comes while the view lasts. Without a verdict the vote
+/// is a no before the view's timeout, unless the parent took so long that the
+/// patience outlasts the view, whose timeout then ends it.
+#[test]
+fn a_vote_deferred_for_its_parent_and_then_for_a_proof_ends_with_its_view() {
+    let secs = Duration::from_secs;
+    for (parent, verdict_after, vote, answered) in [
+        (secs(5), Some(secs(10)), Some(true), secs(15)),
+        (secs(5), None, Some(false), secs(25)),
+        (secs(14), None, Some(false), secs(34)),
+        (secs(20), Some(secs(10)), Some(true), secs(30)),
+        // The view ends 35 s after it began.
+        (secs(20), None, None, secs(35)),
+    ] {
+        let (got, after) = verifying_vote(secs(0), parent, verdict_after);
+        println!("measured: parent {parent:?}, verdict {verdict_after:?}: {got:?} at {after:?}");
+        assert_eq!(
+            got, vote,
+            "WRONG ANSWER: a parent of {parent:?}, then a verdict after {verdict_after:?}"
+        );
+        assert!(
+            after >= answered && after < answered + secs(1),
+            "WRONG TIME: a parent of {parent:?}, then a verdict after {verdict_after:?}, was \
+             answered after {after:?}"
+        );
+    }
+}
+
 /// Paces its first ask, declines its first attempt to wait for its parent,
 /// then finds itself behind (a GLOBAL state sync installing) and gives the
 /// turn up.

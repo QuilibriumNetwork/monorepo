@@ -1655,8 +1655,9 @@ pub trait GlobalProposer: Send + Sync + 'static {
     /// the proposal yet for a reason of its own that clears (its execution was
     /// busy, see also [`Self::verify_delay`]). The adapter asks again after the
     /// deferral's delay while the view lasts, within [`VERIFY_PATIENCE`] unless
-    /// [`Deferral::until_view_end`]. Each attempt is a complete check, so
-    /// deferring never accepts more.
+    /// [`Deferral::until_view_end`]. No attempt accepts without a complete
+    /// check of its own, so deferring never accepts more; one that defers
+    /// again may ask only what it waits for.
     fn verify_or_defer(
         &self,
         context: ProposalContext,

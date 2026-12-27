@@ -2694,6 +2694,20 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                     }
                 }
                 note_long_holds(&self.filter, frame_number, &bundles, &choices, &ended);
+                // One a vote may have waited for a moment ago waits out its
+                // pause: proposed again at once, it could cost the next view
+                // too.
+                {
+                    let holds = LONG_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+                    for (canon, proofs) in canonical_requests.iter().zip(&mut proofs) {
+                        proofs.held |= !proofs.released
+                            && holds.paused(
+                                &self.filter,
+                                &crate::admission_verify::digest(canon),
+                                now,
+                            );
+                    }
+                }
                 let selection = verification_budget_selection(&proofs, budget_secs);
                 // A long bundle its committee may have verified by now, or
                 // another held past `MAX_PROOF_HOLD`, verifies next on this
@@ -2821,7 +2835,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                             verifying,
                             for_committee,
                             released,
-                            budget_secs,
+                            budget_secs = budget,
                             "deferring confidential token bundles: proofs verifying in the background \
                              (verifying), long ones the committee may still be verifying (for_committee) \
                              or beyond the proof-verification budget ride a later frame; released ones \
@@ -3082,15 +3096,24 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
             }
         }
         // The leader executes these after finalization like every member;
-        // start verifying their proofs now.
+        // start verifying their proofs now. Its next proposals leave the
+        // other members time for theirs.
         if let Some(exec) = self.execution_engine.as_ref() {
+            pause_deferrable(
+                exec,
+                &self.app_address,
+                &canonical_requests,
+                &self.filter,
+                (anchor_gfn != 0).then_some(anchor_gfn),
+                |_| true,
+            );
             prewarm_proof_verdicts(
                 exec,
                 &self.app_address,
                 &canonical_requests,
                 &self.filter,
-                frame_number,
-                (anchor_gfn != 0).then_some(anchor_gfn),
+                (frame_number, (anchor_gfn != 0).then_some(anchor_gfn)),
+                |_| true,
             );
         }
         // Deliveries of globally committed outputs this shard owns, each its
@@ -6039,6 +6062,7 @@ impl AppConsensusEngine {
             );
         match decision {
             Deferral::Wait { first: true, .. } => {
+                FRAMES_WAITED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let header = self
                     .clock_store
                     .get_shard_clock_frame_header(&self.filter, frame_number)
@@ -13564,6 +13588,14 @@ impl AppConsensusEngine {
                 check(frame)
             }) as crate::cw_app_seams::AppRequestsRootCheck
         });
+        let readiness = self.execution_engine.clone().map(|exec| {
+            build_readiness_check(
+                exec,
+                self.app_address.clone(),
+                self.filter.clone(),
+                Some(self.message_collector.clone()),
+            )
+        });
         // Stage-gate: the CW proposer/verifier are gated on `data_ready` until this
         // member holds the covered sub-shard's committed DATA in its own CRDT.
         // Without it, `build_vote_openings` yields no storage openings → the frame
@@ -13680,6 +13712,7 @@ impl AppConsensusEngine {
                         .map(|s| (s.base_frame, s.genesis)),
                 )
                 .for_core(self.core_id)
+                .with_pool(self.message_collector.clone())
                 .with_cited_frame_source(
                     self.global_anchor_source.clone(),
                     tokio::runtime::Handle::try_current().ok(),
@@ -13853,6 +13886,7 @@ impl AppConsensusEngine {
             cw_app_storage_dir,
             vote_ledger,
             requests_root_check,
+            readiness,
             self.data_ready.clone(),
             session_host,
             self.private_parents.clone(),
@@ -17271,13 +17305,200 @@ pub(crate) fn build_requests_root_check(
                 &app_addr,
                 &canonical,
                 &filter_for_verify,
-                header.frame_number,
-                (header.global_frame_number != 0).then_some(header.global_frame_number),
+                (
+                    header.frame_number,
+                    (header.global_frame_number != 0).then_some(header.global_frame_number),
+                ),
+                // A vote that waits for one offers it again, and says so.
+                |_| false,
             );
             Ok(())
         },
     )
 }
+
+/// What a vote waits for beyond the frame's own checks: whether this member
+/// can execute the frame without a verification its next frames would wait
+/// for. It is asked only by a vote, against the state of the selected parent
+/// (`exec`), never of a parent another quorum already certified. Not ready
+/// when a confidential operation the frame would verify here
+///
+/// - is not known to verify within the budget ([`verifies_in_background`]),
+/// - does not fit it together with the frame's others, or
+/// - names a source or a policy that state does not hold, which other members
+///   may hold.
+///
+/// It is ready with every verdict here, accepted or not, with an operation
+/// refused for good, and without a proof worker, which would never give a
+/// verdict. What it waits for is queued for verification. The frame's
+/// bundles held in `pool` as well pause here ([`LongHolds::pause`]).
+pub(crate) fn build_readiness_check(
+    exec: Arc<quil_execution::ExecutionEngineManager>,
+    app_addr: Vec<u8>,
+    filter: Vec<u8>,
+    pool: Option<Arc<MessageCollector>>,
+) -> crate::cw_app_seams::AppReadinessCheck {
+    Arc::new(move |frame: &quil_types::proto::global::AppShardFrame| {
+        let Some(header) = frame.header.as_ref() else {
+            return Ok(());
+        };
+        let anchor = (header.global_frame_number != 0).then_some(header.global_frame_number);
+        let canonical: Vec<Vec<u8>> = frame
+            .requests
+            .iter()
+            .filter_map(|bundle| crate::consensus_wire::app_bundle_to_canonical_bytes(bundle).ok())
+            .collect();
+        let held = |bundle: &[u8]| {
+            pool.as_ref()
+                .is_some_and(|pool| pool.holds_key(&crate::message_collector::message_key(bundle)))
+        };
+        pause_deferrable(&exec, &app_addr, &canonical, &filter, anchor, held);
+        let standings = vote_standings(&exec, &app_addr, &canonical, anchor);
+        let Some((index, reason)) = vote_waits_for(&standings, exec.token_verification_budget())
+        else {
+            return Ok(());
+        };
+        prewarm_proof_verdicts(
+            &exec,
+            &app_addr,
+            &canonical,
+            &filter,
+            (header.frame_number, anchor),
+            held,
+        );
+        let digest = crate::admission_verify::digest(&canonical[index]);
+        let queue = crate::admission_verify::global();
+        let queued_ahead = queue.queued_ahead(&digest);
+        Err(crate::cw_app_seams::NotReady {
+            reason,
+            bundle: digest,
+            age: crate::admission_verify::arrival(&digest).map(|(at, _)| at.elapsed()),
+            check: if queued_ahead.is_some() {
+                "queued"
+            } else if queue.pending(&digest) || proof_prewarm_running(&canonical[index]) {
+                "running"
+            } else {
+                "not started"
+            },
+            queued_ahead,
+        })
+    })
+}
+
+/// What a vote on a frame carrying the bundles `canonical` waits for in each
+/// ([`quil_execution::ExecutionEngineManager::vote_standing`]).
+fn vote_standings(
+    exec: &quil_execution::ExecutionEngineManager,
+    app_address: &[u8],
+    canonical: &[Vec<u8>],
+    anchor: Option<u64>,
+) -> Vec<quil_execution::manager::VoteStanding> {
+    let executing = quil_execution::manager::ExecutingFrame::App(anchor);
+    canonical
+        .iter()
+        .map(|bundle| {
+            exec.vote_standing(executing, app_address, bundle)
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// The estimated worker seconds of verifying `operations`.
+fn estimated_secs<'a>(
+    operations: impl IntoIterator<Item = &'a quil_execution::manager::OperationEstimate>,
+) -> f64 {
+    operations
+        .into_iter()
+        .map(quil_execution::ExecutionEngineManager::estimated_operation_secs)
+        .sum()
+}
+
+/// The first bundle of a frame a vote waits for, and why, by what each one
+/// has unverified here and the frame's verification budget (`None`: no proof
+/// worker, nothing is waited for).
+fn vote_waits_for(
+    standings: &[quil_execution::manager::VoteStanding],
+    budget_secs: Option<f64>,
+) -> Option<(usize, &'static str)> {
+    let budget = budget_secs?;
+    for (index, standing) in standings.iter().enumerate() {
+        if let Some(reason) = standing.pending {
+            return Some((index, reason));
+        }
+        if verifies_in_background(&standing.unverified, budget_secs) {
+            return Some((
+                index,
+                "an operation not known to verify within the budget has no verdict here yet",
+            ));
+        }
+    }
+    let together = estimated_secs(standings.iter().flat_map(|standing| &standing.unverified));
+    if together <= budget {
+        return None;
+    }
+    standings
+        .iter()
+        .position(|standing| !standing.unverified.is_empty())
+        .map(|index| {
+            (
+                index,
+                "the operations without a verdict here exceed the verification budget together",
+            )
+        })
+}
+
+/// Which bundles of a frame a member without any verdict on them would wait
+/// for ([`vote_waits_for`]), whatever this node verified already.
+fn deferrable(
+    standings: &[quil_execution::manager::VoteStanding],
+    budget_secs: Option<f64>,
+) -> Vec<bool> {
+    let Some(budget) = budget_secs else {
+        return vec![false; standings.len()];
+    };
+    let over = estimated_secs(standings.iter().flat_map(|standing| &standing.operations)) > budget;
+    standings
+        .iter()
+        .map(|standing| {
+            standing.pending.is_some()
+                || (over && !standing.operations.is_empty())
+                || verifies_in_background(&standing.operations, budget_secs)
+        })
+        .collect()
+}
+
+/// Pause the bundles of a proposal of shard `filter` that a member may still
+/// have to verify before it votes ([`LongHolds::pause`]), those `held` says
+/// this node holds itself: a proposal must not make it remember others.
+fn pause_deferrable(
+    exec: &quil_execution::ExecutionEngineManager,
+    app_address: &[u8],
+    canonical: &[Vec<u8>],
+    filter: &[u8],
+    anchor: Option<u64>,
+    held: impl Fn(&[u8]) -> bool,
+) {
+    let standings = vote_standings(exec, app_address, canonical, anchor);
+    let digests: Vec<[u8; 32]> = canonical
+        .iter()
+        .zip(deferrable(&standings, exec.token_verification_budget()))
+        .filter(|(bundle, deferrable)| *deferrable && held(bundle))
+        .map(|(bundle, _)| crate::admission_verify::digest(bundle))
+        .collect();
+    if digests.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut holds = LONG_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    for digest in digests {
+        holds.pause(filter, digest, now);
+    }
+}
+
+/// Finalized shard frames of this process whose execution waited for a proof
+/// verification all the same: what the votes' readiness did not prevent.
+pub(crate) static FRAMES_WAITED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Whether a shard frame anchored at GLOBAL frame `anchor` sits under the
 /// floor its parent, shard frame `parent_frame` anchored at `parent_anchor`,
@@ -17338,21 +17559,23 @@ static PROOF_PREWARM_THREADS: std::sync::atomic::AtomicUsize =
 /// transfer's frame spent 10.6 s verifying after finalization, delaying the
 /// next frame that relays its spend. Verdicts are deterministic; this changes
 /// only when they are computed. Bounded: at most [`MAX_PROOF_PREWARMS`] threads,
-/// and a body already warming is not warmed again. A body with an operation
-/// not known to verify within the budget is queued as a warm-up of `frame`
+/// and a body already warming is not warmed again. A bundle with an operation
+/// not known to verify within the budget, and every one of a body whose
+/// operations exceed it together, is queued as a warm-up of `frame`
 /// of `shard` in the admission queue ([`crate::admission_verify`]) instead:
 /// behind the submissions finalized frames wait on, bounded, and dropped
 /// once its time passed or `shard` materialized `frame`, since the proposal
 /// may never finalize (a leader could otherwise queue unbounded work ahead
-/// of every honest frame). The proposal's operations are judged as it
-/// executes them once finalized, at its GLOBAL `anchor`.
+/// of every honest frame). One `held` says this node holds itself is not
+/// dropped then: it waits among the arrivals again. The proposal's operations
+/// are judged as it executes them once finalized, at its GLOBAL `anchor`.
 pub(crate) fn prewarm_proof_verdicts(
     exec: &Arc<quil_execution::ExecutionEngineManager>,
     app_address: &[u8],
     canonical: &[Vec<u8>],
     shard: &[u8],
-    frame: u64,
-    anchor: Option<u64>,
+    (frame, anchor): (u64, Option<u64>),
+    held: impl Fn(&[u8]) -> bool,
 ) {
     let addr = app_address[..app_address.len().min(32)].to_vec();
     let executing = quil_execution::manager::ExecutingFrame::App(anchor);
@@ -17368,24 +17591,34 @@ pub(crate) fn prewarm_proof_verdicts(
     // instead: verified beside the queue's own verification, each ran at
     // half speed (devnet, 2026-10-29).
     let budget = exec.token_verification_budget();
-    let (long, bundles): (Vec<Vec<u8>>, Vec<Vec<u8>>) = bundles.into_iter().partition(|bundle| {
-        verifies_in_background(
-            &exec.unverified_confidential_operations_for(
-                executing,
-                &[(addr.clone(), bundle.clone())],
-            ),
-            budget,
-        )
-    });
-    for bundle in &long {
+    let bundles: Vec<(Vec<u8>, Vec<_>)> = bundles
+        .into_iter()
+        .map(|bundle| {
+            let pair = [(addr.clone(), bundle)];
+            let unverified = exec.unverified_confidential_operations_for(executing, &pair);
+            let [(_, bundle)] = pair;
+            (bundle, unverified)
+        })
+        .filter(|(_, unverified)| !unverified.is_empty())
+        .collect();
+    let together = estimated_secs(bundles.iter().flat_map(|(_, unverified)| unverified));
+    let over = budget.is_some_and(|budget| together > budget);
+    let (long, bundles): (Vec<_>, Vec<_>) = bundles
+        .into_iter()
+        .partition(|(_, unverified)| over || verifies_in_background(unverified, budget));
+    let bundles: Vec<Vec<u8>> = bundles.into_iter().map(|(bundle, _)| bundle).collect();
+    for (bundle, _) in &long {
         crate::admission_verify::offer_warmup_submission(
             crate::admission_verify::global(),
             exec,
             &addr,
             bundle,
-            shard,
-            frame,
-            anchor,
+            crate::admission_verify::WarmFor {
+                shard,
+                frame,
+                anchor,
+                held: held(bundle),
+            },
         );
     }
     if bundles.is_empty() {
@@ -18958,18 +19191,73 @@ impl LongHold {
     }
 }
 
+/// How long a bundle whose proposal some members may not have voted for yet
+/// waits before this node proposes it again: this long after the first
+/// proposal, twice as long after each later one, at most [`MAX_PROOF_HOLD`].
+const FIRST_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
+/// The pauses kept per shard, the oldest leaving first.
+const PAUSES_PER_SHARD: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+struct Pause {
+    from: std::time::Instant,
+    length: std::time::Duration,
+}
+
 /// The long bundles each shard's leaders on this node hold for their
 /// committee, by `(filter, submission)`. It keeps its own start of each hold:
-/// the arrival clock may drop a stamp while the bundle is held.
+/// the arrival clock may drop a stamp while the bundle is held. And the
+/// bundles proposed a moment ago, by the same key.
 #[derive(Default)]
 struct LongHolds {
     held: HashMap<(Vec<u8>, [u8; 32]), LongHold>,
+    paused: HashMap<(Vec<u8>, [u8; 32]), Pause>,
 }
 
 static LONG_HOLDS: std::sync::LazyLock<std::sync::Mutex<LongHolds>> =
     std::sync::LazyLock::new(Default::default);
 
 impl LongHolds {
+    /// Bundle `digest`, which this node holds, was proposed for shard
+    /// `filter` at `now`, here or by another leader: no proposal of this node
+    /// carries it until its pause ends. Proposed again while it runs, it
+    /// stays as it is.
+    fn pause(&mut self, filter: &[u8], digest: [u8; 32], now: std::time::Instant) {
+        self.paused.retain(|_, pause| {
+            now.saturating_duration_since(pause.from + pause.length) < LONG_HOLD_MEMORY
+        });
+        if let Some(pause) = self.paused.get_mut(&(filter.to_vec(), digest)) {
+            if now >= pause.from + pause.length {
+                *pause = Pause {
+                    from: now,
+                    length: (pause.length * 2).min(MAX_PROOF_HOLD),
+                };
+            }
+            return;
+        }
+        let of_shard = || self.paused.iter().filter(|((shard, _), _)| shard == filter);
+        if of_shard().count() >= PAUSES_PER_SHARD {
+            let oldest = of_shard()
+                .min_by_key(|((_, digest), pause)| (pause.from, *digest))
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.paused.remove(&oldest);
+            }
+        }
+        let pause = Pause {
+            from: now,
+            length: FIRST_PAUSE,
+        };
+        self.paused.insert((filter.to_vec(), digest), pause);
+    }
+
+    /// Whether the pause of bundle `digest` on shard `filter` runs at `now`.
+    fn paused(&self, filter: &[u8], digest: &[u8; 32], now: std::time::Instant) -> bool {
+        self.paused
+            .get(&(filter.to_vec(), *digest))
+            .is_some_and(|pause| now < pause.from + pause.length)
+    }
+
     /// What a proposal of shard `filter` at `now` does with each of the long
     /// bundles it collected, all of them in `bundles`, and the reported holds
     /// that ended. A bundle's hold starts when it arrived, or at this shard's
@@ -18983,6 +19271,8 @@ impl LongHolds {
     /// - Several: each at least [`LONG_HOLD_SPACING`] after the one before
     ///   it, of `bundles` and those carried here, still within
     ///   [`MAX_PROOF_HOLD`] of its own start.
+    /// - Refused by its verdict: no hold and no spacing; no member verifies
+    ///   it for longer than this one did, and no frame executes it.
     fn turn(
         &mut self,
         filter: &[u8],
@@ -18993,6 +19283,9 @@ impl LongHolds {
         self.held
             .retain(|_, hold| now.saturating_duration_since(hold.seen) < LONG_HOLD_MEMORY);
         for bundle in bundles {
+            if bundle.standing == LongStanding::Rejected {
+                continue;
+            }
             let arrived = bundle.arrived.unwrap_or(now);
             let hold = self
                 .held
@@ -19066,6 +19359,17 @@ impl LongHolds {
         let choices = bundles
             .iter()
             .map(|bundle| {
+                if bundle.standing == LongStanding::Rejected {
+                    return LongChoice {
+                        carry: true,
+                        age: bundle
+                            .arrived
+                            .map(|arrived| now.saturating_duration_since(arrived)),
+                        verdict: "rejected",
+                        ahead_from: None,
+                        overdue: false,
+                    };
+                }
                 let key = (filter.to_vec(), bundle.digest);
                 let Some(hold) = self.held.get_mut(&key) else {
                     // Past the entries kept: held until a turn has room.
@@ -31556,7 +31860,8 @@ mod tests {
                 vec![expected]
             );
         }
-        assert_eq!(runs, MAX_FAILURES as usize);
+        // With the last one, after its release.
+        assert_eq!(runs, MAX_FAILURES as usize + 1);
     }
 
     /// A bundle with an operation of a size class this node has not

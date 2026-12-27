@@ -905,6 +905,15 @@ fn shield_requests(
     count: u8,
     exits: &[u8],
 ) -> (Rig, Vec<MessageBundle>, Vec<LegacyCoin>, tempfile::TempDir) {
+    shield_requests_paying(2, count, exits)
+}
+
+/// [`shield_requests`] that each pay `fee`.
+fn shield_requests_paying(
+    fee: u128,
+    count: u8,
+    exits: &[u8],
+) -> (Rig, Vec<MessageBundle>, Vec<LegacyCoin>, tempfile::TempDir) {
     use quil_execution::token_intrinsic::{legacy_migration, materialize as made};
     use quil_lattice_ct::confidential::{
         relation::membership::IDENTITY_BYTES,
@@ -933,7 +942,7 @@ fn shield_requests(
     let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
     let coin = legacy_migration::TransparentCoin {
         owner_address: quil_crypto::poseidon::hash_bytes_to_32(&public).unwrap(),
-        amount: 12,
+        amount: 10 + fee,
     };
     let type_hash = legacy_migration::transparent_type_hash(&application).unwrap();
     let context = parameter_context(&network, &application);
@@ -949,8 +958,8 @@ fn shield_requests(
             application,
             transparent_address: address,
             owner_public_key: public.clone().try_into().unwrap(),
-            amount: 12,
-            fee: 2,
+            amount: coin.amount,
+            fee,
             outputs: vec![Output {
                 commitment: CommitmentKey::derive(&context)
                     .commit(10, &AmountOpening::from_seed(&context, &[n; 32])),
@@ -997,7 +1006,12 @@ fn shields(count: u8, exits: &[u8]) -> Shields {
 /// after the proofs were verified, they stand for coins an earlier frame of
 /// the chain creates: only the captured view knows them.
 fn write_coins(rig: &Rig, coins: &[LegacyCoin]) {
-    let state = quil_execution::hypergraph_state::HypergraphState::new(rig.manager.crdt());
+    write_coins_to(&rig.manager.crdt(), coins);
+}
+
+/// [`write_coins`] into the state `crdt`.
+fn write_coins_to(crdt: &Arc<quil_hypergraph::HypergraphCrdt>, coins: &[LegacyCoin]) {
+    let state = quil_execution::hypergraph_state::HypergraphState::new(crdt.clone());
     for coin in coins {
         state
             .set(
@@ -1011,7 +1025,7 @@ fn write_coins(rig: &Rig, coins: &[LegacyCoin]) {
     }
     state.commit().unwrap();
     state.abort();
-    rig.manager.crdt().commit(0).unwrap();
+    crdt.commit(0).unwrap();
 }
 
 fn runs(dir: &std::path::Path) -> usize {
@@ -1536,3 +1550,8 @@ fn a_finalized_frame_past_the_delivery_cap_executes_whole() {
         .count();
     assert_eq!(placed, 65, "EXEC-CAP: deliveries of a finalized frame");
 }
+
+#[path = "app_parent_progress_tests.rs"]
+mod progress;
+#[path = "app_parent_readiness_tests.rs"]
+mod readiness;
