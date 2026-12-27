@@ -174,6 +174,9 @@ pub struct ArchiveAppShardIngest {
     known_tips: std::sync::Mutex<HashMap<Vec<u8>, KnownTip>>,
     /// How long the last scan took over the shards' tips.
     tip_scan: Duration,
+    /// Scans of the shards' tips so far, which rotate the order their digests
+    /// are searched for in, so searches that fail do not use every scan's time.
+    tip_scans: usize,
     /// Stored copies read to compare with the frame committed at a tip.
     #[cfg(test)]
     tip_copies_read: AtomicU64,
@@ -195,7 +198,8 @@ pub struct ArchiveAppShardIngest {
     /// ([`Self::with_missing_frame_reports`]). Each is asked for until its
     /// certified body is stored, for at most [`OWED_BODY_ASKS`] asks and
     /// [`OWED_BODY_TTL`] ([`Self::request_owed_bodies`]). Kept in memory
-    /// only: after a restart a frame is owed again once a peer asks for it.
+    /// only: after a restart a frame is owed again once a peer asks for it, or
+    /// the next scan finds it missing at its shard's committed tip.
     owed_bodies: HashMap<Vec<u8>, BTreeMap<u64, OwedBody>>,
     /// When [`Self::request_owed_bodies`] last warned about bodies still owed.
     owed_warned: Option<Instant>,
@@ -875,6 +879,7 @@ impl ArchiveAppShardIngest {
             missing_tips: HashMap::new(),
             known_tips: Default::default(),
             tip_scan: Duration::ZERO,
+            tip_scans: 0,
             #[cfg(test)]
             tip_copies_read: AtomicU64::new(0),
             committed_ranges: HashMap::new(),
@@ -2083,10 +2088,11 @@ impl ArchiveAppShardIngest {
     /// A tip at or below the highest frame stored is served only if the frame
     /// stored there is the one GLOBAL committed, where its digest is known: a
     /// session can end below frames this archive stored, and the next one
-    /// makes their numbers again. Such a tip at or below the cursor is owed
-    /// instead ([`Self::owe_committed_tip`]). Digests are searched for until
-    /// [`RANGE_SCAN_TIME`] is used up, at least one per scan; the other tips
-    /// are judged by number until a later scan.
+    /// makes their numbers again. An unserved tip at or below the cursor is
+    /// owed instead ([`Self::owe_committed_tip`]), whether or not a frame is
+    /// stored above it. Digests are searched for until [`RANGE_SCAN_TIME`] is
+    /// used up, at least one per scan, across shards in an order that rotates;
+    /// the other tips are judged by number until a later scan.
     ///
     /// Each shard is asked at most every [`COMMITTED_TIP_ASK`]; a frame still
     /// missing after [`COMMITTED_TIP_WARN`] is warned about once per that
@@ -2121,12 +2127,18 @@ impl ArchiveAppShardIngest {
             .map(|summary| summary.filter)
             .filter(|filter| !filter.is_empty())
             .collect();
-        let Some(tips) = self
-            .committed_tip_reads
-            .read_tips(&self.hypergraph, &filters, started)
+        let Some(mut tips) =
+            self.committed_tip_reads
+                .read_tips(&self.hypergraph, &filters, started)
         else {
             return;
         };
+        if !tips.is_empty() {
+            tips.sort_by(|(a, _), (b, _)| a.cmp(b));
+            let turn = self.tip_scans % tips.len();
+            tips.rotate_left(turn);
+        }
+        self.tip_scans = self.tip_scans.wrapping_add(1);
         let ranges: Vec<_> = tips
             .iter()
             .map(|(filter, tip)| (filter.clone(), tip.frame))
@@ -2151,9 +2163,13 @@ impl ArchiveAppShardIngest {
                     .flatten()
                     .unwrap_or(0)
             };
+            // Fetched there, a frame is stored only if owed, by its digest.
+            let at_cursor = self
+                .materialized_height(&filter)
+                .is_ok_and(|cursor| tip <= cursor);
             // While no digest is known, the number alone tells whether the
             // tip is served.
-            let unserved = (tip > 0 && served >= tip)
+            let unserved = (tip > 0 && (served >= tip || at_cursor))
                 .then(|| {
                     digest.or_else(|| {
                         searches
@@ -2164,14 +2180,9 @@ impl ArchiveAppShardIngest {
                 })
                 .flatten()
                 .filter(|&digest| !self.serves_tip(&filter, tip, digest));
-            if let Some(digest) = unserved {
-                if self
-                    .materialized_height(&filter)
-                    .is_ok_and(|cursor| tip <= cursor)
-                {
-                    self.owe_committed_tip(&filter, tip, digest);
-                    continue;
-                }
+            if let Some(digest) = unserved.filter(|_| at_cursor) {
+                self.owe_committed_tip(&filter, tip, digest);
+                continue;
             }
             if tip == 0 || (served >= tip && unserved.is_none()) {
                 if let Some(found) = tracked.filter(|found| found.asks > 0) {
@@ -3298,9 +3309,12 @@ impl ArchiveAppShardIngest {
     /// [`OWED_BODY_ASKS`] times or owed for [`OWED_BODY_TTL`] (warned about
     /// once a pass). One at its shard's committed tip is owed again by the
     /// next scan ([`Self::request_committed_tips`]), so an archive whose
-    /// peers come back later still gets it. While one has been owed for
-    /// [`COMMITTED_TIP_WARN`], warn once per that interval.
+    /// peers come back later still gets it. One served without its
+    /// certificate is not owed again: that copy is the frame executed there.
+    /// While one has been owed for [`COMMITTED_TIP_WARN`], warn once per that
+    /// interval.
     fn request_owed_bodies(&mut self) {
+        let mut uncertified: Vec<(Vec<u8>, u64, u32)> = Vec::new();
         let mut expired: Vec<(Vec<u8>, u64, u32)> = Vec::new();
         let mut expired_tips: Vec<(Vec<u8>, u64, u32)> = Vec::new();
         let known_tips = self.known_tips.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -3312,7 +3326,9 @@ impl ArchiveAppShardIngest {
                     let at_tip = known_tips
                         .get(address)
                         .is_some_and(|tip| tip.frame == number && tip.digest == body.selector);
-                    let list = if at_tip {
+                    let list = if body.uncertified_served {
+                        &mut uncertified
+                    } else if at_tip {
                         &mut expired_tips
                     } else {
                         &mut expired
@@ -3331,6 +3347,12 @@ impl ArchiveAppShardIngest {
         // frame, not a whole interval later.
         for address in rescan {
             self.replaced_scanned.remove(&address);
+        }
+        if let Some((address, number, asks)) = uncertified.first() {
+            info!(frames = uncertified.len(), filter = %hex::encode(address), frame = number, asks,
+                "archive no longer asks for a certified copy of shard frames at or below its cursor: no member or \
+                 archive served one in 24 hours; it keeps serving the copy it stored without a certificate, which \
+                 is the frame executed there");
         }
         if let Some((address, number, asks)) = expired.first() {
             warn!(expired = expired.len(), filter = %hex::encode(address), frame = number, asks,
@@ -6883,6 +6905,13 @@ pub(crate) mod tests {
             .collect()
     }
 
+    fn sorted_keys(signers: &[quil_crypto::FalconSigner]) -> Vec<Vec<u8>> {
+        use quil_types::crypto::Signer as _;
+        let mut keys: Vec<Vec<u8>> = signers.iter().map(|s| s.public_key().to_vec()).collect();
+        keys.sort();
+        keys
+    }
+
     /// The checkpoint digest [`seal_sessions`] takes for a session that seals
     /// at its base, never having run.
     const NEVER_RAN: [u8; 32] = [0; 32];
@@ -6898,9 +6927,7 @@ pub(crate) mod tests {
         use quil_execution::global_intrinsic::handoff::{
             self, CertificateSubmission, DesiredCommittee,
         };
-        use quil_types::crypto::Signer as _;
-        let mut members: Vec<Vec<u8>> = signers.iter().map(|s| s.public_key().to_vec()).collect();
-        members.sort();
+        let members = sorted_keys(signers);
         let mut source = Session {
             chain_id: [7; 32],
             filter: filter.to_vec(),
@@ -7630,6 +7657,16 @@ pub(crate) mod tests {
             sealed: bool,
             at_tip: impl FnOnce(&AppShardFrame, &AppShardFrame) -> Option<AppShardFrame>,
         ) -> Self {
+            Self::stored_through(8, cursor, sealed, at_tip)
+        }
+
+        /// [`Self::with_tip`]; `top`: the last frame the first session left.
+        fn stored_through(
+            top: u64,
+            cursor: u64,
+            sealed: bool,
+            at_tip: impl FnOnce(&AppShardFrame, &AppShardFrame) -> Option<AppShardFrame>,
+        ) -> Self {
             use quil_types::store::ClockStore as _;
             let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
             let frames = chain(&filter, 5);
@@ -7640,6 +7677,7 @@ pub(crate) mod tests {
                 header.output = vec![0xd0 + header.frame_number as u8; 32];
             }
             let discarded = old[4].clone();
+            old.truncate(top as usize);
             let first = (3, identity_of(&frames[2]));
             let tip = (5, identity_of(&committed));
             let global = if sealed {
@@ -7788,6 +7826,66 @@ pub(crate) mod tests {
             assert_eq!(archive.scan(), (vec![], vec![4]));
             assert!(!archive.ingest.owes_body(&archive.filter, 5));
         }
+    }
+
+    /// A tip executed from its header, with nothing stored at or above it, was
+    /// asked for as a missing tip once its debt expired or the archive had
+    /// restarted, and every answer dropped as not owed. It is owed while it
+    /// is the tip; a debt it already has stays as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_absent_tip_at_the_cursor_is_owed_with_nothing_stored_above_it() {
+        for restarted in [false, true] {
+            let mut archive = OldHead::stored_through(4, 5, false, |_, _| None);
+            let (filter, committed) = (archive.filter.clone(), archive.committed.clone());
+            if !restarted {
+                let (identity, origin) = (identity_of(&committed), OwedOrigin::Executed);
+                assert!(archive.ingest.owe_body(&filter, 5, identity, origin));
+                assert_eq!(archive.scan().1, vec![5]);
+                let owed = archive.ingest.owed_bodies.get_mut(&filter).unwrap();
+                let owed = owed.get_mut(&5).unwrap();
+                assert_eq!((owed.origin, owed.asks), (origin, 1), "KEPT: its own debt");
+                owed.asks = OWED_BODY_ASKS;
+            }
+            let asked = archive.scan();
+            archive.ingest.admit_verified(committed.clone(), true);
+            assert_eq!(
+                archive.serves(),
+                Some(committed),
+                "TOP-TIP: the frame fetched for the tip is dropped, restarted: {restarted}"
+            );
+            assert_eq!(asked, (vec![], vec![5]), "on the prefetch queue alone");
+            assert!(!archive.ingest.owes_body(&filter, 5));
+        }
+    }
+
+    /// A debt that expires while a copy without its certificate is served was
+    /// logged as a frame the archive lacks, at which replaying nodes stop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_expired_debt_served_without_a_certificate_is_not_logged_as_lacking() {
+        let mut archive = OldHead::stored_through(4, 5, false, |_, _| None);
+        let filter = archive.filter.clone();
+        let below = chain(&filter, 2).remove(1);
+        for frame in [archive.committed.clone(), below] {
+            let number = frame.header.as_ref().unwrap().frame_number;
+            let (identity, origin) = (identity_of(&frame), OwedOrigin::Executed);
+            assert!(archive.ingest.owe_body(&filter, number, identity, origin));
+            archive.scan();
+            archive.ingest.admit_verified(frame, false);
+            let owed = archive.ingest.owed_bodies.get_mut(&filter).unwrap();
+            let owed = owed.get_mut(&number).unwrap();
+            assert!(owed.uncertified_served, "premise: served meanwhile");
+            owed.asks = OWED_BODY_ASKS;
+            let mut asked = Default::default();
+            let log = logged(|| asked = archive.scan());
+            assert!(
+                !log.contains("still lacks the frame") && !log.contains("stopped asking"),
+                "SERVED-EXPIRED: frame {number} is served: {log}"
+            );
+            assert!(log.contains("no longer asks for a certified copy"), "{log}");
+            assert_eq!(asked, (vec![], vec![]), "served: not owed again");
+            assert!(!archive.ingest.owes_body(&filter, number));
+        }
+        assert_eq!(archive.serves(), Some(archive.committed.clone()));
     }
 
     /// The committed frame, held without a certificate of its own, was not
@@ -7946,6 +8044,63 @@ pub(crate) mod tests {
                 "SEARCHES: one per scan once its time is used up"
             );
         }
+    }
+
+    /// A search that finds no digest is made again by every scan. One early in
+    /// the shards' order used up each scan's time, and the tips after it were
+    /// judged by number for good. Each scan starts at another shard.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_tip_search_does_not_hold_back_the_shards_after_it() {
+        use quil_types::store::ClockStore as _;
+        let global = global_without_sessions();
+        let signers = committee();
+        let (failing, later) = (vec![1; 32], vec![2; 32]);
+        seal_sessions(&global, &signers, &later, &[(5, [5; 32])]);
+        // Based at frame 5, with no record of the session sealed there.
+        let view = quil_execution::global_intrinsic::handoff::CommittedView::capture(&global);
+        let next = view.unwrap().frame() + 1;
+        let session = quil_cw_consensus::handoff::Session {
+            chain_id: [7; 32],
+            filter: failing.clone(),
+            generation: 1,
+            genesis: [9; 32],
+            base_frame: 5,
+            authorization: [0; 32],
+            members: sorted_keys(&signers),
+        };
+        let state = quil_execution::hypergraph_state::HypergraphState::new(global.clone());
+        quil_execution::global_intrinsic::handoff::initialize(&state, next, &session).unwrap();
+        state.commit().unwrap();
+        state.abort();
+        let cursor = quil_store::encoding::global_materialized_cursor_key();
+        global.commit_with_global_cursor(next, &cursor).unwrap();
+        let digest = crate::app_handoff::committed_or_sealed_digest(&global, &failing, 5);
+        assert!(!matches!(digest, Ok(Some(_))), "premise: {digest:?}");
+
+        let filters = [failing, later.clone()];
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        for filter in &filters {
+            let old = frame_with_output(filter, 5);
+            clock
+                .store_shard_clock_frame_for_serving(&identity_of(&old), &old)
+                .unwrap();
+        }
+        let (gap, mut gaps) = tokio::sync::mpsc::channel(8);
+        let registry = registry_serving(&filters);
+        let mut ingest = fixture_with_registry(global, Some(clock), registry)
+            .with_gap_fetch(gap)
+            .sequenced();
+        ingest.range_scan_time = Duration::ZERO;
+        for filter in &filters {
+            ingest.last_materialized.insert(filter.clone(), 3);
+            ingest.last_tip_scan = None;
+            ingest.request_committed_tips();
+        }
+        assert_eq!(
+            take_requests(&mut gaps),
+            vec![(later, 5)],
+            "ROTATED: the failing search came first in both scans"
+        );
     }
 
     /// The scan's longest time, which its summary line names, left out the
