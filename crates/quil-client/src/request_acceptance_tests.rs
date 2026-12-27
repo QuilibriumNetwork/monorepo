@@ -781,3 +781,108 @@ fn a_client_deploy_lands_at_its_address_and_its_owner_can_update_it() {
     }
     quil_execution::owner_key::set_owner_key_frame_for_thread(None);
 }
+
+/// A code finalize signed with the client's own key, of the compute
+/// application the client's own deploy creates, passes the node's engine with
+/// real Falcon verification. No client command builds one, so its message and
+/// separator come from the functions the node verifies with.
+#[test]
+fn a_client_signed_code_finalize_applies_to_the_application_it_deployed() {
+    use quil_execution::compute_intrinsic::{conversions, intrinsic, materialize};
+    use quil_execution::engines::{ComputeExecutionEngine, ExecutionMode};
+    use quil_execution::hypergraph_state::{vertex_adds_discriminator, HypergraphState};
+    use quil_execution::message_envelope::{
+        proto_message_request_to_canonical_inner_bytes, CanonicalMessageRequest,
+    };
+    use quil_types::crypto::Signer;
+    use quil_types::execution::ShardExecutionEngine;
+    use quil_types::proto::compute::{CodeFinalize, ExecutionResult, StateTransition};
+    use quil_types::proto::global::{message_request::Request, MessageRequest};
+
+    use crate::commands::deploy::{compute::build_compute_deploy, DeployKeys};
+
+    quil_execution::owner_key::set_owner_key_frame_for_thread(Some(0));
+    let km = make_km();
+    let key = prover_pubkey(&km);
+    let keys = DeployKeys {
+        read: own_read_key(&km).unwrap(),
+        write: key.clone(),
+        owner: key,
+    };
+    let schema = b"@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+        @prefix qcl: <https://types.quilibrium.com/qcl/> .\n\
+        :Note a rdfs:Class .\n:Field a rdfs:Property ;\n  rdfs:domain qcl:Uint ;\n  \
+        qcl:size 8 ;\n  qcl:order 0 ;\n  rdfs:range :Note .\n"
+        .to_vec();
+    let (deploy, domain) = build_compute_deploy(keys, schema, true).unwrap();
+    let domain: [u8; 32] = domain[..].try_into().unwrap();
+    let deploy = proto_message_request_to_canonical_inner_bytes(&MessageRequest {
+        request: Some(Request::ComputeDeploy(deploy)),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut finalize = CodeFinalize {
+        rendezvous: vec![3; 32],
+        results: vec![ExecutionResult {
+            operation_id: vec![1],
+            success: true,
+            output: Vec::new(),
+            error: Vec::new(),
+        }],
+        state_changes: vec![StateTransition {
+            domain: domain.to_vec(),
+            address: vec![4; 32],
+            old_value: Vec::new(),
+            new_value: vec![5],
+            proof: Vec::new(),
+        }],
+        proof_of_execution: Vec::new(),
+        message_output: Vec::new(),
+    };
+    let unsigned = conversions::code_finalize_from_proto(&finalize).unwrap();
+    let signer: Box<dyn Signer> = km.get_signer_by_id("q-prover-key").unwrap();
+    finalize.proof_of_execution = signer
+        .sign_with_domain(
+            &intrinsic::code_finalize_signing_message(&unsigned).unwrap(),
+            &intrinsic::code_finalize_domain(&domain),
+        )
+        .unwrap();
+    let finalize = conversions::code_finalize_from_proto(&finalize)
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+
+    let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+        Arc::new(quil_hypergraph::testing::MemStore::new()),
+        Arc::new(quil_types::crypto::NoopInclusionProver),
+    ));
+    let engine = ComputeExecutionEngine::new_with_state(
+        ExecutionMode::Application,
+        crdt.clone(),
+        Arc::new(quil_crypto::DefaultKeyManager::new()),
+        quil_execution::testing::NoopExecutionCrypto::new().circuit_compiler,
+    );
+    let apply = |frame: u64, address: &[u8], inner: Vec<u8>| {
+        let message = CanonicalMessageRequest::wrap(inner)?.to_canonical_bytes()?;
+        engine.validate_message(frame, address, &message)?;
+        engine
+            .process_message(frame, &num_bigint::BigInt::from(0), address, &message)
+            .map(|_| ())
+    };
+    apply(10, &quil_execution::domains::COMPUTE, deploy).expect("harness: the deploy applies");
+    let result: quil_types::error::Result<()> = apply(11, &domain, finalize);
+    let stored = HypergraphState::new(crdt)
+        .get(
+            &domain,
+            &materialize::results_address(&[3; 32]).unwrap(),
+            &vertex_adds_discriminator().unwrap(),
+        )
+        .unwrap();
+    assert!(
+        result.is_ok() && stored.is_some(),
+        "CLIENT-FINALIZE: the finalize the client signed is refused: {result:?}"
+    );
+    quil_execution::owner_key::set_owner_key_frame_for_thread(None);
+}
