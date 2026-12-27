@@ -521,6 +521,9 @@ fn queue_ran() {
 #[path = "frame_materializer_lease_missed_tests.rs"]
 mod missed_tests;
 
+#[path = "frame_materializer_vote_rule_tests.rs"]
+mod vote_rule_tests;
+
 /// An unfinalized ancestor deploys a token and mints on it. The published
 /// state has no such token, yet the queued mint is verified.
 #[test]

@@ -760,6 +760,7 @@ fn a_voter_waits_for_its_verification_within_its_patience_and_its_view() {
         (secs(0), None, Some(false), secs(20)),
         (secs(14), Some(secs(18)), Some(true), secs(18)),
         // The view ends 35 s after it began.
+        (secs(18), None, None, secs(17)),
         (secs(20), Some(secs(18)), None, secs(15)),
         (secs(20), None, None, secs(15)),
     ] {
