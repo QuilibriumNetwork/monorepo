@@ -66,7 +66,7 @@ pub struct ExecutionEngineManager {
     /// Checks signatures for the engines and [`Self::precommit_signed`].
     key_manager: Arc<dyn quil_types::crypto::KeyManager>,
     /// The shard grid store (`None` for app-shard-only managers). Held so
-    /// [`Self::refresh_shard_prefixes`] can re-read the grid after a split/merge
+    /// [`Self::try_refresh_shard_prefixes`] can re-read the grid after a split/merge
     /// flip and re-attribute the CRDT's per-app prefix sets + size buckets.
     shards_store: Option<Arc<dyn quil_types::store::ShardsStore>>,
     global_quil_fee: RwLock<Option<crate::pricing::GlobalQuilFeeSnapshot>>,
@@ -2142,7 +2142,7 @@ impl ExecutionEngineManager {
         shards_store: Option<Arc<dyn quil_types::store::ShardsStore>>,
         shards_db: Option<Arc<dyn quil_types::store::KvDb>>,
     ) -> Self {
-        // Keep a handle for `refresh_shard_prefixes` before the store is moved into
+        // Keep a handle for `try_refresh_shard_prefixes` before the store is moved into
         // the global engine below.
         let shards_store_for_manager = shards_store.clone();
         let mut engines: HashMap<String, Box<dyn ShardExecutionEngine>> = HashMap::new();
@@ -2218,39 +2218,14 @@ impl ExecutionEngineManager {
     /// basis) can't resolve the new deep-split sub-shards and reports size 0 for
     /// them (the parent bucket lingers on a now-merged shallow prefix). Mirrors the
     /// node's `refresh_crdt_shard_prefixes`: a changed shard set rebuilds its
-    /// size buckets from committed state under the CRDT commit barrier. Failed
-    /// rebuilds retain the old layout and remain eligible for retry. Unchanged
-    /// sets need no rebuild. Returns the number of successfully changed apps.
-    pub fn refresh_shard_prefixes(&self) -> usize {
-        let Some(store) = self.shards_store.as_ref() else {
-            return 0;
-        };
-        let rows = match store.range_app_shards() {
-            Ok(r) => r,
-            Err(_) => return 0,
-        };
-        let mut by_app: HashMap<[u8; 32], Vec<Vec<u32>>> = HashMap::new();
-        for row in rows {
-            if row.shard_key.len() >= 35 {
-                let mut l2 = [0u8; 32];
-                l2.copy_from_slice(&row.shard_key[3..35]);
-                by_app.entry(l2).or_default().push(row.prefix);
-            }
-        }
-        let mut changed = 0usize;
-        for (app, prefixes) in by_app {
-            match self.crdt.refresh_app_shard_prefixes(app, prefixes) {
-                Ok(true) => changed += 1,
-                Ok(false) => {}
-                Err(e) => tracing::warn!(app = %hex::encode(app), error = %e,
-                    "refresh_shard_prefixes: layout unchanged after rebuild failure; will retry"),
-            }
-        }
-        changed
-    }
-
-    /// Checked refresh for tentative execution. A failure may follow earlier
-    /// in-memory layout changes, so the owner must discard the whole branch.
+    /// size buckets from committed state under the CRDT commit barrier. Unchanged
+    /// sets need no rebuild. Returns the number of changed apps.
+    ///
+    /// On an unreadable grid or a failed rebuild returns the error: an app whose
+    /// rebuild failed keeps its old layout and stays eligible for a retry, while
+    /// apps before it may already have changed. A tentative execution's owner
+    /// must then discard the whole branch; the canonical one must succeed here
+    /// before it executes another frame.
     pub fn try_refresh_shard_prefixes(&self) -> Result<usize> {
         let Some(store) = &self.shards_store else {
             return Ok(0);

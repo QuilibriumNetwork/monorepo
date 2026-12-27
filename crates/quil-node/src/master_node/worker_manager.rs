@@ -384,8 +384,12 @@ pub(crate) fn initialize_worker_size_accounting(
     label: &str,
 ) -> quil_types::error::Result<()> {
     crdt.warm_sizes(&[]).inspect_err(|error| {
+        // The step names no core; `store` tells which worker it is.
+        let next_step = quil_forest::storage_health::damaged_state_next_step(Some(
+            quil_forest::StoreRole::Worker(0),
+        ));
         tracing::error!(store = label, %error,
-            "worker application sizes not loaded; its stored sizes are unchanged and it cannot execute selected parents privately. Check the disk, its free space and earlier store errors, then restart the worker");
+            "worker application sizes not loaded; its stored sizes are unchanged and it cannot execute selected parents privately. Check the disk, its free space and earlier store errors, then restart the worker. If this repeats, its store is damaged: {next_step}");
     })
 }
 

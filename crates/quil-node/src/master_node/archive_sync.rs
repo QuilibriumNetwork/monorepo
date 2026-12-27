@@ -19,6 +19,8 @@ const INLINE_SHARD_CHANGES: &str = "shard splits and merges due at a GLOBAL fram
 const ADMISSION_REFRESH: &str = "shard admission refresh";
 const INLINE_COMMIT: &str = "hypergraph commit of a GLOBAL frame";
 const INLINE_REFRESH: &str = "prover registry refresh after a GLOBAL frame";
+const INLINE_LAYOUTS: &str =
+    "refresh of the application shard layouts after a GLOBAL frame (state roots keep the earlier ones)";
 const INLINE_PROCESSING: &str = "execution of a GLOBAL frame by the poller";
 const WORKER_ALLOCATION: &str = "worker allocation at a GLOBAL frame";
 const FRAME_INGEST: &str = "ingest of the application frames a GLOBAL frame waits for";
@@ -2523,6 +2525,7 @@ const STATE_JUMP_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_
 ///
 /// Returns the synced frame on success. Best-effort: on any failure it returns
 /// `None` and the node falls back to the normal poller.
+#[allow(clippy::too_many_arguments)] // Each is a handle its callers hold apart.
 async fn run_state_jump(
     pool: Arc<quil_rpc::ArchiveEndpointPool>,
     seed: Vec<u8>,
@@ -2532,6 +2535,7 @@ async fn run_state_jump(
     frame_validate: quil_rpc::frame_sync::FrameValidator,
     prover_registry: Arc<quil_execution::SharedProverRegistry>,
     crdt: Arc<quil_hypergraph::HypergraphCrdt>,
+    inline_frames: super::inline_frames::SharedInlineFrames,
     // Archives pull EVERY app-shard so they can serve full state. A regular
     // (non-archive) passes `false`: it pulls only the global prover tree +
     // advances the cursor — enough to STOP replaying ancient pre-migration
@@ -2720,6 +2724,9 @@ async fn run_state_jump(
                     continue;
                 }
             };
+
+            // From here on, even if a later step fails, the state is the target's.
+            inline_frames.state_jumped(target);
 
             // Every app's forest tree. Post-cutover (UNIFIED mode) an app is ONE tree
             // keyed by the BARE app address (`l2`); its sub-shards are subtrees of that
@@ -2971,6 +2978,8 @@ pub(crate) struct ArchiveSyncArgs {
     /// the at-cutover prover-tree reset on regular nodes to re-seed the genesis
     /// committee locally (deterministic, so no dependence on syncing the wipe).
     pub genesis_seed: String,
+    /// Shared with gossip, which leaves frames to the poller here.
+    pub(super) inline_frames: super::inline_frames::SharedInlineFrames,
     pub archive_mode: bool,
     pub archive_pool: Arc<quil_rpc::ArchiveEndpointPool>,
     pub clock_store: Arc<quil_store::RocksClockStore>,
@@ -4479,7 +4488,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
         committed_shard_sizes,
         mtls_seed,
         network,
-        genesis_seed: _genesis_seed,
+        genesis_seed,
+        inline_frames,
         archive_mode,
         archive_pool,
         clock_store,
@@ -4657,6 +4667,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             let sj_crdt = crdt.clone();
             let sj_all_shards = archive_mode;
             let sj_mainnet_quil_grid = network == 0;
+            let sj_frames = inline_frames.clone();
             // DETACH (fire-and-forget) — NOT `sup.spawn`. The state-jump is a
             // one-shot task that RETURNS when done (jump complete or no-op); a
             // supervised task that exits is treated as a fatal
@@ -4674,6 +4685,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                         sj_fv,
                         sj_pr,
                         sj_crdt,
+                        sj_frames,
                         sj_all_shards,
                         sj_mainnet_quil_grid,
                         // Boot: hold the barrier and retry until the jump completes (or
@@ -4711,6 +4723,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
         let pp_for_poller = prover_pipeline.clone();
         let hg_for_poller = hg_store.clone();
         let crdt_for_poller = crdt.clone();
+        let clock_for_poller = clock_store.clone();
         let gmtx_for_poller = global_msg_tx.clone();
         let fm_for_poller = frame_materializer.clone();
         let shards_store_for_poller: Arc<dyn quil_types::store::ShardsStore> =
@@ -4756,6 +4769,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             let fb_pr = prover_registry.clone();
             let fb_crdt = crdt.clone();
             let fb_mainnet = network == 0;
+            let fb_frames = inline_frames.clone();
             Some(Arc::new(
                 move |_head: u64, cancel: tokio_util::sync::CancellationToken| {
                     let pool = fb_pool.clone();
@@ -4766,10 +4780,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     let fv = fb_fv.clone();
                     let pr = fb_pr.clone();
                     let crdt = fb_crdt.clone();
+                    let frames = fb_frames.clone();
                     Box::pin(async move {
                         let jumped = run_state_jump(
-                            pool, seed, cs, hg, ss, fv, pr, crdt, /*sync_all_shards*/ false,
-                            fb_mainnet, /*retry*/ false,
+                            pool, seed, cs, hg, ss, fv, pr, crdt, frames,
+                            /*sync_all_shards*/ false, fb_mainnet, /*retry*/ false,
                             // The poller's cancel — so `run_state_jump`'s internal
                             // `wait_nonempty` is interrupted on node shutdown rather
                             // than hanging this supervised task.
@@ -4876,118 +4891,159 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     // Session-enabled regulars follow authenticated GLOBAL state through sync
                     // from activation on. Replaying against incomplete local shard metadata can
                     // turn an archive's rejected join into local-only prover records.
+                    let mut caught_up = true;
                     if !signaled
                         && !archive_mode_poller
                         && (network == 99
                             || !quil_types::consensus::committee_handoff_active(frame_num))
                     {
                         let _execute = probe::section(ProbeSection::GlobalFrameExecution);
-                        // Process frame messages through execution pipeline
-                        match quil_engine::frame_processor::process_global_frame(
-                            &exec_mgr_for_poller,
+                        // Each frame executes on the shard layouts the one before it
+                        // left; while those do not load, frames wait here.
+                        let refresh_layouts = |frame_num: u64| {
+                            let layouts = super::engines::refresh_crdt_shard_prefixes(
+                                crdt_for_poller.as_ref(),
+                                shards_store_for_poller.as_ref(),
+                            );
+                            quil_engine::bounded_warn::note_retry(
+                                INLINE_LAYOUTS,
+                                frame_num,
+                                layouts.as_ref().err(),
+                            );
+                            layouts.map(|_| ())
+                        };
+                        let execute =
+                            |frame_num: u64, frame: &quil_types::proto::global::GlobalFrame| {
+                                // Process frame messages through execution pipeline
+                                match quil_engine::frame_processor::process_global_frame(
+                                    &exec_mgr_for_poller,
+                                    frame,
+                                    &num_bigint::BigInt::from(1),
+                                ) {
+                                    Ok((applied, skipped)) => {
+                                        quil_engine::bounded_warn::note_retry(
+                                            INLINE_PROCESSING,
+                                            frame_num,
+                                            None::<&quil_types::error::QuilError>,
+                                        );
+                                        if applied > 0 || skipped > 0 {
+                                            info!(
+                                                frame = frame_num,
+                                                applied, skipped, "processed frame messages"
+                                            );
+                                        }
+                                        // After per-bundle materialize calls flushed
+                                        // their changesets to the in-memory CRDT (via
+                                        // each engine's `state.commit`), persist the
+                                        // resulting phase trees to the on-disk
+                                        // hypergraph store. Without this commit, the
+                                        // store still serves the previous frame's
+                                        // trees and the registry refresh below sees
+                                        // no new ProverJoin/Confirm/Leave writes.
+                                        if applied > 0 {
+                                            // Flip to the unified app-tree commitment at exactly
+                                            // the cutover frame, BEFORE this frame commits.
+                                            crate::unified_consolidation::gate_unified_at_frame(
+                                                crdt_for_poller.as_ref(),
+                                                &hg_for_poller,
+                                                shards_store_for_poller.as_ref(),
+                                                frame_num,
+                                            );
+                                            // (The at-cutover prover-tree reset for regulars runs in
+                                            // the gossip apply path — `message_loop.rs` — where they
+                                            // apply frames FIRST/in-order; here `applied` is already 0
+                                            // so this poller path carries the cutover frame only when
+                                            // gossip left it here, and then resets first.)
+                                            // Apply any epoch-aligned shard split/merge due at this
+                                            // frame BEFORE committing, so the reassignment writes ride
+                                            // the same commit and the shards store reflects the new
+                                            // topology. On the ARCHIVE this runs in the FrameMaterializer;
+                                            // regular nodes have no materializer (it's archive-only) and
+                                            // otherwise NEVER apply splits locally — their shards_store
+                                            // stays single-shard, so `refresh_crdt_shard_prefixes` never
+                                            // sees the leaves, `app_prefixes`/size-buckets/compute_shard_root
+                                            // go stale, and provers churn (proposing to leave the
+                                            // data-bearing leaf they read as size 0). The global intrinsic
+                                            // here has shards_store+shards_db wired (init_engines), so this
+                                            // records + applies deterministically, converging the reg to the
+                                            // archive's committed topology. (No-op when nothing is due.)
+                                            let applied = exec_mgr_for_poller
+                                                .apply_global_due_shard_changes(frame_num);
+                                            quil_engine::bounded_warn::note_retry(
+                                                INLINE_SHARD_CHANGES,
+                                                frame_num,
+                                                applied.as_ref().err(),
+                                            );
+                                            // This node executes GLOBAL itself, so its shards
+                                            // store is the topology: admit the new shards now,
+                                            // not at a remote refresh that may never succeed.
+                                            let admitted = mc_for_poller
+                                                .refresh_valid_shard_addresses(
+                                                    shards_store_for_poller.as_ref(),
+                                                    frame_num,
+                                                );
+                                            quil_engine::bounded_warn::note_retry(
+                                                ADMISSION_REFRESH,
+                                                frame_num,
+                                                admitted.as_ref().err(),
+                                            );
+                                            let committed =
+                                                exec_mgr_for_poller.commit_frame(frame_num);
+                                            quil_engine::bounded_warn::note_retry(
+                                                INLINE_COMMIT,
+                                                frame_num,
+                                                committed.as_ref().err(),
+                                            );
+                                            let refreshed = {
+                                                let _refresh = probe::section(
+                                                    ProbeSection::ProverRegistryRefresh,
+                                                );
+                                                pr_for_poller
+                                                    .refresh_from_store(hg_for_poller.as_ref())
+                                            };
+                                            quil_engine::bounded_warn::note_retry(
+                                                INLINE_REFRESH,
+                                                frame_num,
+                                                refreshed.as_ref().err(),
+                                            );
+                                            // The caller then brings the CRDT's per-app shard sets
+                                            // in sync with the shards store, so a split applied this
+                                            // frame (at an epoch boundary) is reflected in the NEXT
+                                            // frame's app root, deterministically on every node.
+                                        }
+                                        applied > 0
+                                    }
+                                    Err(e) => {
+                                        quil_engine::bounded_warn::note_retry(
+                                            INLINE_PROCESSING,
+                                            frame_num,
+                                            Some(&e),
+                                        );
+                                        false
+                                    }
+                                }
+                            };
+                        caught_up = inline_frames.run(
+                            frame_num,
                             frame,
-                            &num_bigint::BigInt::from(1),
-                        ) {
-                            Ok((applied, skipped)) => {
-                                quil_engine::bounded_warn::note_retry(
-                                    INLINE_PROCESSING,
-                                    frame_num,
-                                    None::<&quil_types::error::QuilError>,
-                                );
-                                if applied > 0 || skipped > 0 {
-                                    info!(
-                                        frame = frame_num,
-                                        applied, skipped, "processed frame messages"
-                                    );
-                                }
-                                // After per-bundle materialize calls flushed
-                                // their changesets to the in-memory CRDT (via
-                                // each engine's `state.commit`), persist the
-                                // resulting phase trees to the on-disk
-                                // hypergraph store. Without this commit, the
-                                // store still serves the previous frame's
-                                // trees and the registry refresh below sees
-                                // no new ProverJoin/Confirm/Leave writes.
-                                if applied > 0 {
-                                    // Flip to the unified app-tree commitment at exactly
-                                    // the cutover frame, BEFORE this frame commits.
-                                    crate::unified_consolidation::gate_unified_at_frame(
-                                        crdt_for_poller.as_ref(),
+                            &super::inline_frames::InlineSteps {
+                                reset: &|frame_num| {
+                                    crate::unified_consolidation::reset_prover_tree_due_at(
+                                        &crdt_for_poller,
                                         &hg_for_poller,
-                                        shards_store_for_poller.as_ref(),
+                                        network,
+                                        &genesis_seed,
                                         frame_num,
-                                    );
-                                    // (The at-cutover prover-tree reset for regulars runs in
-                                    // the gossip apply path — `message_loop.rs` — where they
-                                    // apply frames FIRST/in-order; here `applied` is already 0
-                                    // so this poller path never carries the cutover frame.)
-                                    // Apply any epoch-aligned shard split/merge due at this
-                                    // frame BEFORE committing, so the reassignment writes ride
-                                    // the same commit and the shards store reflects the new
-                                    // topology. On the ARCHIVE this runs in the FrameMaterializer;
-                                    // regular nodes have no materializer (it's archive-only) and
-                                    // otherwise NEVER apply splits locally — their shards_store
-                                    // stays single-shard, so `refresh_crdt_shard_prefixes` never
-                                    // sees the leaves, `app_prefixes`/size-buckets/compute_shard_root
-                                    // go stale, and provers churn (proposing to leave the
-                                    // data-bearing leaf they read as size 0). The global intrinsic
-                                    // here has shards_store+shards_db wired (init_engines), so this
-                                    // records + applies deterministically, converging the reg to the
-                                    // archive's committed topology. (No-op when nothing is due.)
-                                    let applied = exec_mgr_for_poller
-                                        .apply_global_due_shard_changes(frame_num);
-                                    quil_engine::bounded_warn::note_retry(
-                                        INLINE_SHARD_CHANGES,
-                                        frame_num,
-                                        applied.as_ref().err(),
-                                    );
-                                    // This node executes GLOBAL itself, so its shards
-                                    // store is the topology: admit the new shards now,
-                                    // not at a remote refresh that may never succeed.
-                                    let admitted = mc_for_poller.refresh_valid_shard_addresses(
-                                        shards_store_for_poller.as_ref(),
-                                        frame_num,
-                                    );
-                                    quil_engine::bounded_warn::note_retry(
-                                        ADMISSION_REFRESH,
-                                        frame_num,
-                                        admitted.as_ref().err(),
-                                    );
-                                    let committed = exec_mgr_for_poller.commit_frame(frame_num);
-                                    quil_engine::bounded_warn::note_retry(
-                                        INLINE_COMMIT,
-                                        frame_num,
-                                        committed.as_ref().err(),
-                                    );
-                                    let refreshed = {
-                                        let _refresh =
-                                            probe::section(ProbeSection::ProverRegistryRefresh);
-                                        pr_for_poller.refresh_from_store(hg_for_poller.as_ref())
-                                    };
-                                    quil_engine::bounded_warn::note_retry(
-                                        INLINE_REFRESH,
-                                        frame_num,
-                                        refreshed.as_ref().err(),
-                                    );
-                                    // Keep the CRDT's per-app shard sets in sync with the
-                                    // shards store so a split applied this frame (at an
-                                    // epoch boundary) is reflected in the NEXT frame's app
-                                    // root — deterministically on every node. Cheap: reuses
-                                    // the store the poller already reads.
-                                    super::engines::refresh_crdt_shard_prefixes(
-                                        crdt_for_poller.as_ref(),
-                                        shards_store_for_poller.as_ref(),
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                quil_engine::bounded_warn::note_retry(
-                                    INLINE_PROCESSING,
-                                    frame_num,
-                                    Some(&e),
-                                );
-                            }
-                        }
+                                    )
+                                },
+                                prepare: &|frame_num| {
+                                    exec_mgr_for_poller.prepare_exact_state_sizes(frame_num)
+                                },
+                                execute: &execute,
+                                refresh_layouts: &refresh_layouts,
+                                stored: &|frame_num| clock_for_poller.get_global_frame(frame_num),
+                            },
+                        );
                     } // end inline-processing fallback (no serial materializer wired)
 
                     // Trigger worker allocation reconciliation. Skip in
@@ -5025,7 +5081,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     // only happened on the rare frames where we applied
                     // prover messages — leaving the lifecycle gate held
                     // perpetually for non-archive nodes.
-                    pl_for_poller.set_prover_root_verified_frame(frame_num);
+                    // A frame that waits for its shard layouts is not in our
+                    // tree yet.
+                    if caught_up {
+                        pl_for_poller.set_prover_root_verified_frame(frame_num);
+                    }
 
                     // Refresh the lifecycle's per-filter byte-size map
                     // before evaluating. Without this the proposer falls
@@ -5572,6 +5632,12 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     // A stored record whose body is not the one its
                                     // header commits is never executed.
                                     if execution_refuses(&frame) {
+                                        break;
+                                    }
+                                    // As in the live worker, which waits out a layout
+                                    // fault from here.
+                                    if m.retry_owed_layouts() != quil_engine::frame_materializer::OwedLayouts::Settled {
+                                        info!(frame = n, "startup re-materialize: shard layouts not loaded — the live worker continues from here");
                                         break;
                                     }
                                     // Its application frames first, as in the live
@@ -6201,6 +6267,22 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 }
                                             }
                                         }
+                                        // Shard layouts the last frame could not
+                                        // load are retried in place the same way,
+                                        // before anything runs on its state:
+                                        // ingest reads them too. A brief fault
+                                        // costs a wait; one that outlasts the
+                                        // longest wait stops the node.
+                                        {
+                                            use quil_engine::frame_materializer::OwedLayouts;
+                                            match m.retry_owed_layouts() {
+                                                OwedLayouts::Settled => {}
+                                                OwedLayouts::Retry(wait) => break Ok(Some(wait)),
+                                                OwedLayouts::GaveUp(why) => {
+                                                    break Err(quil_types::error::QuilError::ExecutionUnavailable(why))
+                                                }
+                                            }
+                                        }
                                         let next = m.last_materialized_frame() + 1;
                                         let _on = probe::detail(format_args!("GLOBAL frame {next}"));
                                         let now = std::time::Instant::now();
@@ -6398,19 +6480,22 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                     }
                                                 }
                                             }
-                                            // A frame held at its epoch boundary pass by a
-                                            // local fault is retried in place at the top of
-                                            // this loop, each retry warned and waiting
-                                            // longer, never given up; only a frame no retry
-                                            // here can recover stops the node (its restart
-                                            // recovers it).
+                                            // A frame held by a local fault, at its epoch
+                                            // boundary pass or before it staged anything for
+                                            // want of its shard layouts, is retried in place
+                                            // at the top of this loop, each retry warned and
+                                            // waiting longer; only a frame no retry here can
+                                            // recover stops the node (its restart recovers
+                                            // it).
                                             Err(e) => {
-                                                if m.boundary_held_frame().is_some() {
+                                                if m.held_in_place() {
                                                     continue;
                                                 }
-                                                // Its mutations stay staged, so the node
-                                                // stops, for want of a record too: the
-                                                // restart waits for it with nothing staged.
+                                                // Any other failure may leave the frame's
+                                                // mutations staged, which only a restart
+                                                // drops: the node stops, for want of a
+                                                // record too, and the restart waits for it
+                                                // with nothing staged.
                                                 break Err(e);
                                             }
                                         }

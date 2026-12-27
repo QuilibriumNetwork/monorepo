@@ -1,18 +1,26 @@
-//! A node whose application sizes cannot be read does not start, and leaves
-//! its stored sizes as they are for the next start. One that only lost a part
-//! of its trees does.
+//! A node whose application sizes or shard layouts cannot be read does not
+//! start, leaves its stored sizes as they are for the next start, and tells the
+//! operator the step that gets it going again. One that only lost a part of its
+//! trees starts, and one that lost applications from its stored sizes starts and
+//! names them.
 
-use std::sync::Arc;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 
 use quil_execution::global_intrinsic::materialize::unified_tree_cutover_frame;
 use quil_hypergraph::{HypergraphCrdt, Location};
+use quil_types::error::{QuilError, Result};
 use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
-use quil_types::store::{ClockStore, ShardInfo};
+use quil_types::store::{ClockStore, ShardInfo, ShardsStore, Transaction};
 
-use super::engines::{init_engines, EngineHandles};
+use super::engines::{init_engines, reprime_after_genesis, EngineHandles};
 use super::storage::StorageHandles;
+use super::worker_manager::{build_thread_worker_hypergraph, initialize_worker_size_accounting};
 
 const APP: [u8; 32] = [0x2a; 32];
+/// An application without shard rows.
+const ROWLESS: [u8; 32] = [0x2c; 32];
+const SIZE_RECORD: &[u8] = b"hgsz:buckets";
 /// Not mainnet: its token would be declared with the genesis grid.
 const NETWORK: u8 = 99;
 
@@ -92,16 +100,120 @@ fn put_cutover_frame(storage: &StorageHandles) {
 }
 
 fn write(crdt: &HypergraphCrdt) {
+    write_to(crdt, APP, 1);
+}
+
+fn write_to(crdt: &HypergraphCrdt, app: [u8; 32], version: u64) {
     for first in [0x00, 0x80] {
         let mut data_address = [0u8; 32];
         data_address[0] = first;
         let location = Location {
-            app_address: APP,
+            app_address: app,
             data_address,
         };
         crdt.add_vertex(&location, b"committed").unwrap();
     }
-    crdt.commit(1).unwrap();
+    crdt.commit(version).unwrap();
+}
+
+/// The log lines of this thread since [`Log::start`].
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The lines that contain `text`.
+    fn lines(&self, text: &str) -> Vec<String> {
+        let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        log.lines()
+            .filter(|line| line.contains(text))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
+    type Writer = Log;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// The line that says the sizes were not loaded tells a regular node to move
+/// this store aside.
+fn assert_names_the_recovery(log: &Log, line: &str, store: &str) {
+    let lines = log.lines(line);
+    assert_eq!(lines.len(), 1, "one line says the start failed: {lines:?}");
+    let step = format!("move the {store} store's directory aside");
+    assert!(
+        lines[0].contains(&step),
+        "the line names the recovery step: {}",
+        lines[0]
+    );
+}
+
+/// The store's head marker of [`APP`]'s first tree.
+fn head_marker() -> Vec<u8> {
+    let mut marker = quil_store::FOREST_NAMESPACE.to_vec();
+    marker.extend_from_slice(&[0xfe, 3, 33, 0]);
+    marker.extend_from_slice(&APP);
+    marker
+}
+
+/// Change bytes on disk of the stored size record, so reading it fails.
+fn damage_size_record(db: &quil_forest::CoordinatedDb) {
+    let files = || -> std::collections::BTreeSet<String> {
+        let files = db.live_files().unwrap();
+        files.into_iter().map(|file| file.name).collect()
+    };
+    db.flush().unwrap();
+    // Below the record's file: with one level of few files RocksDB looks in
+    // all of them for any key, and opening the store would meet the damage.
+    db.compact_range(None::<&[u8]>, None::<&[u8]>).unwrap();
+    let before = files();
+    db.put(SIZE_RECORD, 0u32.to_be_bytes()).unwrap();
+    db.flush().unwrap();
+    let added: Vec<String> = files().difference(&before).cloned().collect();
+    assert_eq!(added.len(), 1, "one file holds the record alone: {added:?}");
+    let path = db.path().join(added[0].trim_start_matches('/'));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[8] ^= 0xff;
+    std::fs::write(&path, bytes).unwrap();
+}
+
+/// Shard rows that do not read.
+struct UnreadableShards;
+
+impl ShardsStore for UnreadableShards {
+    fn range_app_shards(&self) -> Result<Vec<ShardInfo>> {
+        Err(QuilError::Store("range app shards: unreadable".into()))
+    }
+    fn get_app_shards(&self, _: &[u8], _: &[u32]) -> Result<Vec<ShardInfo>> {
+        self.range_app_shards()
+    }
+    fn put_app_shard(&self, _: &dyn Transaction, _: &ShardInfo) -> Result<()> {
+        Ok(())
+    }
+    fn delete_app_shard(&self, _: &dyn Transaction, _: &[u8], _: &[u32]) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -120,9 +232,7 @@ async fn a_failed_size_read_stops_the_start_and_keeps_the_stored_sizes() {
     delete_shard(&storage, &[]);
     put_shards(&storage, &[vec![0], vec![128]]);
     let db = storage.db_arc.inner();
-    let mut marker = quil_store::FOREST_NAMESPACE.to_vec();
-    marker.extend_from_slice(&[0xfe, 3, 33, 0]);
-    marker.extend_from_slice(&APP);
+    let marker = head_marker();
     let head = db.get(&marker).unwrap().expect("the tree has a head");
     db.put(&marker, b"bad").unwrap();
     let record = db.get(b"hgsz:buckets").unwrap().unwrap();
@@ -171,4 +281,246 @@ async fn an_unproven_loss_does_not_stop_the_start_of_a_split_application() {
     let crdt = started.unwrap().crdt;
     assert_eq!(crdt.total_size(), b"committed".len().into());
     assert_eq!(crdt.dump_persisted_size_buckets(&APP).len(), 2);
+}
+
+/// The tree's head marker stays unreadable however often the node starts. The
+/// logged step gets a regular node going; a copy of the store from before the
+/// damage, an archive's step, does too.
+#[tokio::test]
+async fn a_damaged_tree_names_the_recovery_that_works() {
+    let root = tempfile::tempdir().unwrap();
+    let (path, backup) = (root.path().join("store"), root.path().join("backup"));
+    let node = storage(&path);
+    put_shards(&node, &[vec![]]);
+    let engines = start(&node).unwrap();
+    write(&engines.crdt);
+    let total = engines.crdt.total_size();
+    drop(engines);
+    put_cutover_frame(&node);
+    delete_shard(&node, &[]);
+    put_shards(&node, &[vec![0], vec![128]]);
+    node.db_arc.inner().flush().unwrap();
+    std::fs::create_dir(&backup).unwrap();
+    for file in std::fs::read_dir(&path).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), backup.join(file.file_name())).unwrap();
+        }
+    }
+    node.db_arc.inner().put(head_marker(), b"bad").unwrap();
+
+    let (log, guard) = Log::start();
+    assert!(start(&node).is_err());
+    drop(guard);
+    assert_names_the_recovery(&log, "application sizes not loaded", "master");
+    assert!(start(&node).is_err(), "a restart alone meets it again");
+    drop(node);
+
+    std::fs::rename(&path, root.path().join("aside")).unwrap();
+    start(&storage(&path)).expect("a node starts once its store is aside");
+    let engines = start(&storage(&backup)).expect("a node starts on the earlier copy");
+    assert_eq!(engines.crdt.total_size(), total);
+}
+
+/// A worker in the master's process runs on without its sizes, and says how
+/// they come back.
+#[tokio::test]
+async fn a_thread_worker_without_sizes_names_the_recovery_that_works() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("worker");
+    let prover = || Arc::new(quil_tries::ShaInclusionProver);
+    let db = Arc::new(quil_store::RocksDb::open(&path).unwrap());
+    damage_size_record(&db.inner());
+
+    let (log, guard) = Log::start();
+    drop(build_thread_worker_hypergraph(&db, prover(), false));
+    drop(guard);
+    assert_names_the_recovery(&log, "worker application sizes not loaded", "worker");
+    drop(db);
+
+    std::fs::rename(&path, root.path().join("aside")).unwrap();
+    let db = Arc::new(quil_store::RocksDb::open(&path).unwrap());
+    let crdt = build_thread_worker_hypergraph(&db, prover(), false);
+    initialize_worker_size_accounting(&crdt, "worker").expect("sizes load once it is aside");
+}
+
+/// A worker process ends without its sizes, and says how it starts again.
+#[tokio::test]
+async fn a_worker_process_without_sizes_names_the_recovery_that_works() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("worker");
+    let mut config = quil_config::Config::default();
+    config.db.path = root.path().join("store").display().to_string();
+    config.db.worker_paths = vec![path.display().to_string()];
+    config.proof_worker.disabled = true;
+    let db = quil_store::RocksDb::open(&path).unwrap();
+    damage_size_record(&db.inner());
+    drop(db);
+
+    let (log, guard) = Log::start();
+    let started = crate::worker_node::start(
+        quil_lifecycle::Supervisor::new(),
+        &config,
+        root.path(),
+        1,
+        0,
+    )
+    .await;
+    drop(guard);
+    assert!(started.is_err(), "a worker without sizes must not start");
+    assert_names_the_recovery(&log, "worker application sizes not loaded", "worker");
+
+    // The process's end lets go of the store; this one goes on and holds it, so
+    // the store that replaces it takes another path.
+    let anew = root.path().join("anew");
+    let db = Arc::new(quil_store::RocksDb::open(&anew).unwrap());
+    let prover = Arc::new(quil_tries::ShaInclusionProver);
+    let crdt = build_thread_worker_hypergraph(&db, prover, false);
+    initialize_worker_size_accounting(&crdt, "worker").expect("sizes load once it is aside");
+}
+
+/// Without its shard rows a start would restore sizes stored for older layouts
+/// and commit GLOBAL roots of them.
+#[tokio::test]
+async fn unreadable_shard_layouts_stop_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = storage(dir.path());
+    put_shards(&node, &[vec![]]);
+    let engines = start(&node).unwrap();
+    write(&engines.crdt);
+    drop(engines);
+    let record = node.db_arc.inner().get(SIZE_RECORD).unwrap();
+
+    let rows = std::mem::replace(&mut node.shards_store, Arc::new(UnreadableShards));
+    let (log, guard) = Log::start();
+    assert!(
+        start(&node).is_err(),
+        "a start without shard layouts must not succeed"
+    );
+    drop(guard);
+    assert_names_the_recovery(&log, "application shard layouts not loaded", "master");
+    assert_eq!(
+        node.db_arc.inner().get(SIZE_RECORD).unwrap(),
+        record,
+        "the failed start leaves the stored sizes"
+    );
+    node.shards_store = rows;
+    start(&node).expect("a node starts once its shard rows read");
+}
+
+/// The same after genesis, which adds shard rows: unreadable ones, and one
+/// whose application keeps the layout from before.
+#[tokio::test]
+async fn shard_layouts_not_loaded_after_genesis_stop_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = storage(dir.path());
+    put_shards(&node, &[vec![]]);
+    let engines = start(&node).unwrap();
+    write(&engines.crdt);
+    assert!(
+        reprime_after_genesis(&engines.crdt, &UnreadableShards).is_err(),
+        "unreadable rows must not pass"
+    );
+    reprime_after_genesis(&engines.crdt, node.shards_store.as_ref()).unwrap();
+
+    delete_shard(&node, &[]);
+    put_shards(&node, &[vec![0], vec![128]]);
+    // Paths of the old layout make the rebuild for the new one fail.
+    engines.crdt.set_app_shard_bit_paths(APP, vec![vec![]]);
+    assert!(
+        reprime_after_genesis(&engines.crdt, node.shards_store.as_ref()).is_err(),
+        "a layout that was not applied must not pass"
+    );
+}
+
+/// A store on the unified tree that holds [`APP`] and [`ROWLESS`], and the
+/// size record from before the second was written.
+fn two_applications(node: &StorageHandles) -> Vec<u8> {
+    put_shards(node, &[vec![]]);
+    write(&start(node).unwrap().crdt);
+    put_cutover_frame(node);
+    let engines = start(node).unwrap();
+    let record = node.db_arc.inner().get(SIZE_RECORD).unwrap().unwrap();
+    write_to(&engines.crdt, ROWLESS, 2);
+    record
+}
+
+const MISSING: &str = "stored application sizes leave out applications";
+
+/// Sizes feed the GLOBAL roots, so a start names what its record lacks and
+/// changes nothing.
+#[tokio::test]
+async fn a_start_names_applications_its_stored_sizes_leave_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = storage(dir.path());
+    let short = two_applications(&node);
+    let db = node.db_arc.inner();
+    db.put(SIZE_RECORD, &short).unwrap();
+
+    let (log, guard) = Log::start();
+    let engines = start(&node).unwrap();
+    drop(guard);
+    let lines = log.lines(MISSING);
+    assert_eq!(lines.len(), 1, "one line names what is missing: {lines:?}");
+    let named = format!("{} (2 leaves, 18 bytes)", hex::encode(ROWLESS));
+    assert!(
+        lines[0].contains(" WARN ")
+            && lines[0].contains("missing=1 ")
+            && lines[0].contains(&named)
+            && lines[0].contains("move the master store's directory aside"),
+        "{}",
+        lines[0]
+    );
+    assert!(!lines[0].contains(&hex::encode(APP)), "{}", lines[0]);
+    assert!(
+        engines
+            .crdt
+            .sub_shard_metadata_for_filter(&ROWLESS)
+            .is_none(),
+        "the start sizes nothing"
+    );
+    assert_eq!(
+        db.get(SIZE_RECORD).unwrap().unwrap(),
+        short,
+        "the start leaves the stored sizes"
+    );
+}
+
+/// A node whose record is whole hears only how long the check took, and keeps
+/// its sizes, record and roots.
+#[tokio::test]
+async fn a_healthy_start_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = storage(dir.path());
+    two_applications(&node);
+    let db = node.db_arc.inner();
+    let state = |engines: &EngineHandles| {
+        let mut buckets: Vec<_> = [APP, ROWLESS]
+            .iter()
+            .map(|app| engines.crdt.dump_persisted_size_buckets(app))
+            .collect();
+        buckets.iter_mut().for_each(|own| own.sort_unstable());
+        (
+            buckets,
+            engines.crdt.total_size(),
+            engines.crdt.global_commitments(),
+        )
+    };
+    let before = state(&start(&node).unwrap());
+    assert_eq!(before.0.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+    let bytes = db.get(SIZE_RECORD).unwrap().unwrap().len();
+
+    let (log, guard) = Log::start();
+    let engines = start(&node).unwrap();
+    drop(guard);
+    assert_eq!(log.lines(MISSING), Vec::<String>::new());
+    let checked = log.lines("application sizes cover every application");
+    assert_eq!(
+        checked.len(),
+        1,
+        "a healthy start logs its check: {checked:?}"
+    );
+    assert!(checked[0].contains("check_ms="), "{checked:?}");
+    assert_eq!(state(&engines), before, "sizes, record and roots stay");
+    assert_eq!(db.get(SIZE_RECORD).unwrap().unwrap().len(), bytes);
 }

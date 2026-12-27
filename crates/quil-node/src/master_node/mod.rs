@@ -31,6 +31,9 @@ pub(crate) mod frame_pipeline;
 pub(crate) mod global_execution;
 pub(crate) mod grpc;
 pub(crate) mod historical_committees;
+mod inline_frames;
+#[cfg(test)]
+mod inline_frames_tests;
 pub(crate) mod keys;
 pub(crate) mod message_loop;
 pub(crate) mod networking;
@@ -407,15 +410,18 @@ pub(crate) async fn start(
     // cutover frame, not the local head). The frame-gated paths check
     // `boot_reset_applied` and no-op once this has run.
     if std::env::var("QUIL_DISABLE_UNIFIED").is_err() {
-        crate::unified_consolidation::boot_apply_cutover_reset(
-            &hg_store,
-            &crdt,
-            shards_store.as_ref(),
-            db_arc.as_ref(),
-            clock_store.as_ref(),
-            network,
-            &config.engine.genesis_seed,
-        );
+        use crate::unified_consolidation::retry_boot_step;
+        retry_boot_step("cutover reset", &std::thread::sleep, || {
+            crate::unified_consolidation::boot_apply_cutover_reset(
+                &hg_store,
+                &crdt,
+                shards_store.as_ref(),
+                db_arc.as_ref(),
+                clock_store.as_ref(),
+                network,
+                &config.engine.genesis_seed,
+            )
+        })?;
         // Consolidation-only re-run. The full reset above is gated by its own
         // marker and now SKIPS (already applied), but it only ever set the
         // BOOT_RESET marker — never the CONSOLIDATION marker — so `is_consolidated`
@@ -423,23 +429,31 @@ pub(crate) async fn start(
         // NOT touch the prover tree) re-runs the fold. Its enumeration now includes
         // every GRID app, so QUIL's historical sub-shard data finally folds into
         // its unified app tree — the empty-app-tree bug that made splits impossible.
-        crate::unified_consolidation::boot_consolidate_and_gate(
-            &hg_store,
-            shards_store.as_ref(),
-            clock_store.as_ref(),
-            &crdt,
-        );
+        retry_boot_step(
+            "application tree consolidation",
+            &std::thread::sleep,
+            || {
+                crate::unified_consolidation::boot_consolidate_and_gate(
+                    &hg_store,
+                    shards_store.as_ref(),
+                    clock_store.as_ref(),
+                    &crdt,
+                )
+            },
+        )?;
         // v5 catch-up: a node that state-jumped past frame 759_000 never ran the
         // v5 grid reseed (the grid is LOCAL and doesn't sync), so its stale grid
         // blocks `ProposeJoin` and it can't refill the shards. Reseed the local
         // grid to sentinel genesis on boot if past v5 and the marker is unset.
-        crate::unified_consolidation::boot_apply_v5_grid_reset(
-            &hg_store,
-            shards_store.as_ref(),
-            db_arc.as_ref(),
-            clock_store.as_ref(),
-            network,
-        );
+        retry_boot_step("shard grid reset", &std::thread::sleep, || {
+            crate::unified_consolidation::boot_apply_v5_grid_reset(
+                &hg_store,
+                shards_store.as_ref(),
+                db_arc.as_ref(),
+                clock_store.as_ref(),
+                network,
+            )
+        })?;
     }
 
     // One-time corrective restore of the global-committee provers' Seniority.
@@ -1609,9 +1623,11 @@ pub(crate) async fn start(
         }))
     };
 
+    let inline_frames = inline_frames::SharedInlineFrames::default();
     archive_sync::spawn_all(
         &mut sup,
         archive_sync::ArchiveSyncArgs {
+            inline_frames: inline_frames.clone(),
             historical_committees: historical_committees.clone(),
             inclusion_prover: inclusion_prover.clone(),
             committed_shard_sizes: committed_shard_sizes.clone(),
@@ -2045,6 +2061,7 @@ pub(crate) async fn start(
     message_loop::spawn(
         &mut sup,
         message_loop::MessageLoopArgs {
+            inline_frames,
             remote_workers: remote_worker_manager_for_halt.clone(),
             local_cw_tag: quil_engine::bitmasks::shard_cw_addressee_tag(&bls_pubkey),
             clock_store: clock_store.clone(),

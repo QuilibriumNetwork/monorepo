@@ -1531,7 +1531,7 @@ impl GlobalIntrinsic {
                                 self.shards_store
                                     .as_ref()
                                     .map(|s| {
-                                        !shard_filter_is_registered(
+                                        shard_filter_is_registered(
                                             &quil_store::ShardMetadataBatch::new(
                                                 s.clone(),
                                                 state.pending_records(),
@@ -1539,7 +1539,8 @@ impl GlobalIntrinsic {
                                             filter,
                                         )
                                     })
-                                    .unwrap_or(false)
+                                    .transpose()?
+                                    .is_some_and(|registered| !registered)
                             };
                             let _timing =
                                 crate::step_timing::section("confirm: halt-risk check and apply");
@@ -7448,20 +7449,17 @@ fn committed_prover_scan<'c>(
     Ok(cell.get_or_init(|| scan))
 }
 
-fn shard_filter_is_registered(store: &dyn ShardsStore, filter: &[u8]) -> bool {
-    let Ok(rows) = store.range_app_shards() else {
-        return true;
-    };
-    for s in rows {
+fn shard_filter_is_registered(store: &dyn ShardsStore, filter: &[u8]) -> Result<bool> {
+    for s in store.range_app_shards()? {
         if s.shard_key.len() < 35 {
             continue;
         }
         let f = quil_forest::shard_prefix_to_filter(&s.shard_key[3..35], &s.prefix);
         if f == filter {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Whether the grid admits `filter` as a shard to join: it is one of its
@@ -7704,6 +7702,45 @@ mod tests {
     use crate::global_intrinsic::addressed_signature::AddressedSignature;
     use crate::global_schema::{write_field, write_type};
     use quil_types::crypto::KeyType;
+
+    /// Rows that do not read say nothing of a shard: taken as registered, they
+    /// refused the confirm of a shard that split, which other nodes admit.
+    #[test]
+    fn a_shard_whose_rows_do_not_read_is_not_taken_as_registered() {
+        use quil_types::store::{ShardInfo, Transaction};
+        struct Rows(Option<ShardInfo>);
+        impl ShardsStore for Rows {
+            fn range_app_shards(&self) -> Result<Vec<ShardInfo>> {
+                let row = self.0.clone();
+                row.map(|row| vec![row])
+                    .ok_or_else(|| QuilError::Store("unread".into()))
+            }
+            fn get_app_shards(&self, _: &[u8], _: &[u32]) -> Result<Vec<ShardInfo>> {
+                self.range_app_shards()
+            }
+            fn put_app_shard(&self, _: &dyn Transaction, _: &ShardInfo) -> Result<()> {
+                Ok(())
+            }
+            fn delete_app_shard(&self, _: &dyn Transaction, _: &[u8], _: &[u32]) -> Result<()> {
+                Ok(())
+            }
+        }
+        let app = [0x3c; 32];
+        let prefix = quil_forest::bit_path_to_prefix(&[true]);
+        let filter = quil_forest::shard_prefix_to_filter(&app, &prefix);
+        let rows = Rows(Some(ShardInfo {
+            shard_key: [vec![0; 3], app.to_vec()].concat(),
+            prefix,
+            size: Vec::new(),
+            data_shards: 0,
+            commitment: Vec::new(),
+        }));
+        assert!(shard_filter_is_registered(&rows, &filter).unwrap());
+        assert!(!shard_filter_is_registered(&rows, &app).unwrap());
+        let error = shard_filter_is_registered(&Rows(None), &app)
+            .expect_err("unread shard rows decided a confirm");
+        assert!(error.is_execution_unavailable());
+    }
 
     /// Only the drain anchor refusal itself counts as a packed one.
     #[test]

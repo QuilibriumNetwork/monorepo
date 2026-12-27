@@ -55,6 +55,8 @@ const COMMITTED_ROWS_DEFAULT_MB: usize = 512;
 /// [`crate::bounded_warn`] reports them.
 const REQUEST_OUTCOMES: &str = "record of a GLOBAL frame's request outcomes";
 const ADMISSION_REFRESH: &str = "shard admission refresh after a GLOBAL commit";
+const LAYOUT_REFRESH: &str = "shard layout refresh after a GLOBAL commit";
+const EXACT_SIZES: &str = "exact state sizes a GLOBAL frame needs before it executes";
 const REGISTRY_REFRESH: &str = "prover registry refresh (eviction waits for it)";
 const ALT_SHARD_UPDATES: &str = "record of alt shard updates";
 const SEALED_ROOTS: &str = "index of the shard states a GLOBAL frame sealed";
@@ -422,6 +424,14 @@ pub struct FrameMaterializer {
     catchup_tx: std::sync::Mutex<
         Option<tokio::sync::mpsc::UnboundedSender<(quil_types::proto::global::GlobalFrame, u64)>>,
     >,
+    /// The last completed frame could not refresh the shard layouts: the next
+    /// frame or capture must first ([`Self::settle_owed_layouts`]).
+    layouts_owed: AtomicBool,
+    /// The last execution was refused for its layouts, before it staged
+    /// anything ([`Self::held_in_place`]).
+    layouts_refused: AtomicBool,
+    /// The tries of [`Self::retry_owed_layouts`] on the current state.
+    layout_hold: std::sync::Mutex<LayoutHold>,
     /// Whether the local prover root matches the network.
     prover_root_synced: AtomicBool,
     /// Serialize diagnostic publishers with canonical execution adoption.
@@ -571,6 +581,19 @@ const BOUNDARY_PASS_BACKOFF: std::time::Duration = std::time::Duration::from_mil
 pub const BOUNDARY_PASS_HOLD_FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// The longest wait between in-place retries of a held boundary pass.
 pub const BOUNDARY_PASS_HOLD_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The wait after failed try `tries` (from 1) of a read of the shard layouts,
+/// on the schedule of a held boundary pass; `None` once the try after its
+/// longest wait has failed too: the fault is not a brief one.
+pub fn layout_retry_wait(tries: u32) -> Option<std::time::Duration> {
+    let after = |tries: u32| {
+        BOUNDARY_PASS_HOLD_FIRST_WAIT
+            .saturating_mul(1u32 << tries.saturating_sub(1).min(6))
+            .min(BOUNDARY_PASS_HOLD_MAX_WAIT)
+    };
+    (tries < 2 || after(tries - 1) < BOUNDARY_PASS_HOLD_MAX_WAIT).then(|| after(tries))
+}
+
 /// Wait before a finalized frame's message, refused a busy proof worker,
 /// is tried again in place ([`FrameMaterializer::wait_for_proof_worker`]),
 /// doubled after each refusal, up to [`PROOF_WORKER_BUSY_MAX_WAIT`].
@@ -649,6 +672,36 @@ pub struct RecoveredBoundary {
     pub skipped_bundles: Vec<Vec<u8>>,
     /// As [`MaterializeResult::seat_parts`].
     pub seat_parts: Vec<quil_types::execution::SeatPartChange>,
+}
+
+/// What an operator does about shard layouts that do not load.
+const LAYOUT_RUNBOOK: &str = "check this node's disk, its free space and earlier store errors. A \
+    restart loads the layouts again; if it stops there too, the store is damaged and its log \
+    names the recovery";
+
+/// What [`FrameMaterializer::retry_owed_layouts`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwedLayouts {
+    /// The layouts are the current state's: execution goes on.
+    Settled,
+    /// Not tried yet, or the fault remains: retry after this wait.
+    Retry(std::time::Duration),
+    /// The try after the longest wait failed too: stop the node, with this
+    /// text.
+    GaveUp(String),
+}
+
+/// The tries, since the last completed frame, to load what the next one
+/// executes on.
+#[derive(Debug, Default)]
+struct LayoutHold {
+    /// The last completed frame.
+    frame: Option<u64>,
+    tries: u32,
+    /// No try before this instant, however often a new frame signal asks.
+    next_try: Option<std::time::Instant>,
+    /// Why the last one failed.
+    error: String,
 }
 
 /// What a frame held at its epoch boundary pass keeps for its in-place
@@ -762,6 +815,9 @@ impl FrameMaterializer {
             )),
             last_materialized_frame: AtomicU64::new(0),
             catchup_tx: std::sync::Mutex::new(None),
+            layouts_owed: AtomicBool::new(false),
+            layouts_refused: AtomicBool::new(false),
+            layout_hold: std::sync::Mutex::new(LayoutHold::default()),
             prover_root_synced: AtomicBool::new(false),
             prover_status: std::sync::Mutex::new(()),
             prover_root_mismatch: AtomicBool::new(false),
@@ -945,6 +1001,7 @@ impl FrameMaterializer {
         &self,
         frame: &quil_types::proto::global::GlobalFrame,
     ) -> Result<MaterializeResult> {
+        self.layouts_refused.store(false, Ordering::SeqCst);
         let _execution = self.frame_execution.lock().map_err(|_| {
             QuilError::ExecutionUnavailable("materializer frame lock poisoned".into())
         })?;
@@ -1023,11 +1080,7 @@ impl FrameMaterializer {
             )));
         }
 
-        // From the exact state-size epoch every node counts sizes from its
-        // committed leaves; the epoch's first frame rebuilds them before it
-        // executes (a no-op otherwise).
-        self.execution_manager
-            .prepare_exact_state_sizes(frame_number)?;
+        self.prepare_layouts(frame_number)?;
 
         // Time the full materialization (verify + apply + commit) — records on
         // every real exit path (success or `?`-error) below the idempotency
@@ -1925,12 +1978,14 @@ impl FrameMaterializer {
         // `sub_meta_for` — GetAppShards size + the reward basis — can't resolve the
         // new deep-split sub-shards and reports size 0 for them (the parent bucket
         // lingers on a now-merged shallow prefix), starving joins + rewards.
-        // No-op (just a grid read + compare) when nothing changed.
-        let prefix_changes = if self.tentative_execution {
-            self.execution_manager.try_refresh_shard_prefixes()?
-        } else {
-            self.execution_manager.refresh_shard_prefixes()
-        };
+        // No-op (just a grid read + compare) when nothing changed. This frame has
+        // committed, so a failure is owed before the next one executes.
+        let refreshed = self.execution_manager.try_refresh_shard_prefixes();
+        self.layouts_owed
+            .store(refreshed.is_err(), Ordering::SeqCst);
+        let prefix_changes = self
+            .settle_duty(LAYOUT_REFRESH, frame_number, refreshed)?
+            .unwrap_or(0);
         if prefix_changes > 0 {
             info!(
                 frame = frame_number,
@@ -2734,6 +2789,136 @@ impl FrameMaterializer {
             "archive epoch registry refresh"
         );
         Ok(())
+    }
+
+    /// Refresh the shard layouts the last completed frame could not, before
+    /// anything executes on its state: sizes and rewards on the old layout
+    /// differ from other nodes'. An error refuses that execution with nothing
+    /// staged. The caller holds the frame lock.
+    fn settle_owed_layouts(&self) -> Result<()> {
+        if !self.layouts_owed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let refreshed = self.execution_manager.try_refresh_shard_prefixes();
+        crate::bounded_warn::note_retry(
+            LAYOUT_REFRESH,
+            self.last_materialized_frame.load(Ordering::SeqCst),
+            refreshed.as_ref().err(),
+        );
+        refreshed?;
+        self.layouts_owed.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Load what frame `frame_number` executes on, before it stages anything:
+    /// the shard layouts, and from the exact state-size epoch the sizes counted
+    /// from the committed leaves, rebuilt at the epoch's first frame (a no-op
+    /// otherwise). Both read the shard rows, so a brief read fault refuses the
+    /// frame, which [`Self::retry_owed_layouts`] then waits out.
+    fn prepare_layouts(&self, frame_number: u64) -> Result<()> {
+        self.settle_owed_layouts()
+            .and_then(|()| {
+                let prepared = self
+                    .execution_manager
+                    .prepare_exact_state_sizes(frame_number);
+                crate::bounded_warn::note_retry(EXACT_SIZES, frame_number, prepared.as_ref().err());
+                prepared
+            })
+            .inspect_err(|error| {
+                self.layout_hold(self.last_materialized_frame()).error = error.to_string();
+                self.layouts_owed.store(true, Ordering::SeqCst);
+                self.layouts_refused.store(true, Ordering::SeqCst);
+            })
+    }
+
+    /// The hold on the state of completed frame `frame`, begun anew when
+    /// execution has moved on since the last one.
+    fn layout_hold(&self, frame: u64) -> std::sync::MutexGuard<'_, LayoutHold> {
+        let mut hold = self.layout_hold.lock().unwrap_or_else(|e| e.into_inner());
+        if hold.frame != Some(frame) {
+            *hold = LayoutHold {
+                frame: Some(frame),
+                ..LayoutHold::default()
+            };
+        }
+        hold
+    }
+
+    /// Load, in place, the shard layouts that a failed read left behind the
+    /// last completed frame, before anything executes on its state. The first
+    /// try runs at once and each further one waits as
+    /// [`Self::retry_held_boundary_pass`] does ([`layout_retry_wait`]),
+    /// however often this is called. A brief fault is waited out; when the try
+    /// after the longest wait fails too, it gives up and the node stops: with
+    /// no layouts it can execute nothing. A frame refused again after the
+    /// layouts loaded counts on. Nothing is staged at any point.
+    pub fn retry_owed_layouts(&self) -> OwedLayouts {
+        if !self.layouts_owed.load(Ordering::SeqCst) {
+            return OwedLayouts::Settled;
+        }
+        let frame = self.last_materialized_frame();
+        {
+            let hold = self.layout_hold(frame);
+            if hold.tries > 0 && layout_retry_wait(hold.tries).is_none() {
+                return Self::layouts_given_up(&hold);
+            }
+            let now = std::time::Instant::now();
+            if let Some(wait) = hold
+                .next_try
+                .and_then(|at| at.checked_duration_since(now))
+                .filter(|wait| !wait.is_zero())
+            {
+                return OwedLayouts::Retry(wait);
+            }
+        }
+        let settled = {
+            let execution = self.frame_execution.lock().map_err(|_| {
+                QuilError::ExecutionUnavailable("materializer frame lock poisoned".into())
+            });
+            execution.and_then(|_execution| self.settle_owed_layouts())
+        };
+        let mut hold = self.layout_hold(frame);
+        hold.tries += 1;
+        let tries = hold.tries;
+        let wait = layout_retry_wait(tries);
+        hold.next_try = wait.map(|wait| std::time::Instant::now() + wait);
+        let Err(error) = settled else {
+            return OwedLayouts::Settled;
+        };
+        hold.error = error.to_string();
+        let Some(wait) = wait else {
+            return Self::layouts_given_up(&hold);
+        };
+        if wait < BOUNDARY_PASS_HOLD_MAX_WAIT {
+            warn!(frame, tries, wait_s = wait.as_secs(), %error, scope = "this node",
+                action = "none while it recovers",
+                "shard layouts still not loaded; GLOBAL execution waits and retries in place");
+        } else {
+            warn!(frame, tries, wait_s = wait.as_secs(), %error, scope = "this node",
+                action = LAYOUT_RUNBOOK,
+                "shard layouts not loaded for longer than a brief fault; the node stops if the next try fails");
+        }
+        OwedLayouts::Retry(wait)
+    }
+
+    fn layouts_given_up(hold: &LayoutHold) -> OwedLayouts {
+        OwedLayouts::GaveUp(format!(
+            "shard layouts after GLOBAL frame {} not loaded in {} tries, the last after a wait of \
+             {} s; nothing executed on the earlier ones and nothing is staged: {}. Next: {}",
+            hold.frame.unwrap_or_default(),
+            hold.tries,
+            BOUNDARY_PASS_HOLD_MAX_WAIT.as_secs(),
+            hold.error,
+            LAYOUT_RUNBOOK
+        ))
+    }
+
+    /// Whether the frame that just failed waits, for a local fault, for a
+    /// retry in this process: at its epoch boundary pass, or before it staged
+    /// anything, for its shard layouts. Any other failure leaves the frame's
+    /// mutations staged, which only a restart drops.
+    pub fn held_in_place(&self) -> bool {
+        self.boundary_held_frame().is_some() || self.layouts_refused.load(Ordering::SeqCst)
     }
 
     /// Settles a step whose failure the canonical path survives: a tentative

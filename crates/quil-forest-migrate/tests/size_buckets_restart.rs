@@ -628,3 +628,43 @@ fn a_loss_that_cannot_be_proven_pays_by_the_sizes_of_a_plain_read() {
         }
     }
 }
+
+/// An installed snapshot brings the record of a source that holds fewer
+/// applications than this store. The next start sizes them all, as on a node
+/// that installed none.
+#[test]
+fn a_snapshot_install_keeps_the_sizes_of_other_applications() {
+    let (kept, reopened) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let running = two_nodes(kept.path(), reopened.path());
+    // The source: the split application alone, as the first run writes it.
+    let source = open(&reopened.path().join("snapshot"));
+    source.crdt.set_app_shard_prefixes(SPLIT, whole());
+    source.crdt.warm_sizes(&[SPLIT]).unwrap();
+    let filler = vec![7u8; 10];
+    for (first, tag, blob) in [
+        (0x00, 1, &filler[..]),
+        (0x80, 2, &filler),
+        (0xff, 3, b"last"),
+    ] {
+        source
+            .crdt
+            .add_vertex(&at(SPLIT, first, tag), blob)
+            .unwrap();
+    }
+    source.crdt.commit(1).unwrap();
+    source.db.flush().unwrap();
+    drop(source);
+
+    let installing = open(reopened.path());
+    RocksHypergraphStore::new(installing.db.clone())
+        .apply_snapshot(reopened.path().to_str().unwrap())
+        .unwrap();
+    assert!(!reopened.path().join("snapshot").exists(), "installed");
+    drop(installing);
+
+    let restarted = open(reopened.path());
+    restarted.crdt.set_app_shard_prefixes(SPLIT, whole());
+    restarted.crdt.set_app_shard_prefixes(GRID, numbered_grid());
+    restarted.crdt.warm_sizes(&[SPLIT, GRID]).unwrap();
+    assert_same_node(&restarted, &running);
+}

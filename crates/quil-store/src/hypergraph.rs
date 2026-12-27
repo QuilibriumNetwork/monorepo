@@ -2218,6 +2218,10 @@ impl RocksHypergraphStore {
         }
         // Commit completion with the final batch, including an empty remainder.
         // A failed write leaves the import pending.
+        // The copied size record lists only the source's applications, while
+        // this store may hold others: without one the next start counts every
+        // application of the merged tree.
+        batch.delete(quil_hypergraph::crdt::SIZE_BUCKETS_KEY);
         batch.put(crate::coin_changes::SNAPSHOT_INSTALL_STATE, b"0");
         if journal_enabled {
             let (key, value) =
