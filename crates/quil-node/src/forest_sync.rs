@@ -536,8 +536,8 @@ where
         info!(%filter, phase, leaves = log.planned, rebases = log.rebases,
             elapsed_secs = started.elapsed().as_secs(), walk_ms = spent.walk_ms(),
             walk_bytes = spent.walk_bytes(), fetch_ms = spent.fetch_ms(),
-            fetch_wait_ms = spent.fetch_wait_ms(), apply_ms = spent.apply_ms(),
-            fetched_bytes = spent.fetched_bytes(), outcome,
+            fetch_wait_ms = spent.fetch_wait_ms(), staged_wait_ms = spent.staged_wait_ms(),
+            apply_ms = spent.apply_ms(), fetched_bytes = spent.fetched_bytes(), outcome,
             "sync phase: installing changed leaves finished");
     }
     finished
@@ -588,8 +588,9 @@ where
                 info!(%filter, phase, installed, planned = log.planned, rebases = log.rebases,
                     elapsed_secs = started.elapsed().as_secs(), walk_ms = spent.walk_ms(),
                     walk_bytes = spent.walk_bytes(), fetch_ms = spent.fetch_ms(),
-                    fetch_wait_ms = spent.fetch_wait_ms(), apply_ms = spent.apply_ms(),
-                    fetched_bytes = spent.fetched_bytes(), "sync phase: installing");
+                    fetch_wait_ms = spent.fetch_wait_ms(), staged_wait_ms = spent.staged_wait_ms(),
+                    apply_ms = spent.apply_ms(), fetched_bytes = spent.fetched_bytes(),
+                    "sync phase: installing");
                 while next_report <= installed {
                     next_report *= 2;
                 }
@@ -664,6 +665,7 @@ where
                     if since.elapsed() >= STAGED_WRITES_WAIT {
                         return Err(e);
                     }
+                    let _waiting = spent.awaiting_staged();
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
                 Err(e) if sync_phase_advanced(&e) && log.rebases < MAX_SYNC_REBASES => {
@@ -1520,6 +1522,53 @@ mod tests {
             "fetching and applying mixed up"
         );
         assert!(end[0].contains("outcome=\"installed\""), "{end:?}");
+    }
+
+    /// The wait for local writes staged in the tree counts apart from this
+    /// node's own work, in the install's line and in the shard's.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_staged_writes_is_not_this_nodes_work() {
+        use crate::sync_spent::tests::field;
+        const CHUNK: u64 = ASKED + HELD_BACK + CHECKED;
+        let lines = crate::sync_spent::tests::Lines::default();
+        let _logging = tracing::subscriber::set_default(lines.subscriber());
+        let app = [0x79; 32];
+        // Two chunks.
+        let (source, version, root) = source_of(app, 1_100);
+        let target = memory_crdt();
+        let install = crate::sync_spent::shard_sync(&app, async {
+            install_timed(&source, &target, app, (version, root), None)
+                .await
+                .map(|installed| installed == root)
+        });
+        // One of the source's leaves, staged while the second chunk is
+        // fetched, so that chunk is refused, and committed while it is
+        // fetched again, so it is then rebased and fetched a third time.
+        let writes = async {
+            let secs = |secs| tokio::time::sleep(std::time::Duration::from_secs(secs));
+            secs(CHUNK + 1).await;
+            let mut address = [0x5a; 32];
+            address[..2].copy_from_slice(&1_099u16.to_be_bytes());
+            let at = quil_hypergraph::Location {
+                app_address: app,
+                data_address: address,
+            };
+            target.add_vertex(&at, &blob_of(&address)).unwrap();
+            secs(CHUNK).await;
+            target.commit(1).unwrap();
+        };
+        let (installed, ()) = tokio::join!(install, writes);
+        assert!(installed.unwrap());
+        for text in ["installing changed leaves finished", "app shard synced"] {
+            let line = lines.with(text);
+            assert_eq!(line.len(), 1, "{line:?}");
+            assert_eq!(
+                times(&line[0]),
+                [ASKED + HELD_BACK, HELD_BACK, CHECKED].map(|secs| 4 * secs * 1_000),
+                "the wait for staged writes counted as this node's work"
+            );
+            assert_eq!(field(&line[0], "staged_wait_ms"), 250);
+        }
     }
 
     /// A shard is reported synced once per start, with what every pull took:

@@ -11143,6 +11143,7 @@ impl AppConsensusEngine {
                 warn!(core_id = self.core_id, error = %e, "app consensus host stopped with an error");
             }
         }
+        self.log_own_first_vote();
         self.execution.set_lagging_voter(false);
         self.execution.state("stopped", "engine exited");
     }
@@ -11964,14 +11965,7 @@ impl AppConsensusEngine {
     fn track_own_votes(&mut self) {
         let _probe = probe::section(probe::Section::OwnVotes);
         let now = std::time::Instant::now();
-        if let Some(at) = self.own_votes.first_sent() {
-            crate::own_votes::log_first_vote(self.core_id, &self.filter, at, || {
-                (
-                    self.execution.snapshot().materialized_frame,
-                    self.seat_confirmed_ago(at),
-                )
-            });
-        }
+        self.log_own_first_vote();
         let hosting = self.cw_session.is_some()
             && self.cw_handle.as_ref().is_some_and(|host| !host.is_dead());
         let log = if hosting {
@@ -11981,6 +11975,22 @@ impl AppConsensusEngine {
         };
         self.execution.votes(self.own_votes.report());
         self.log_own_votes(log);
+    }
+
+    /// Log this seat's first vote since the process started, if the running
+    /// session host sent it. Called each tick and before a host's count is
+    /// dropped: a vote sent since the last tick would be lost with it, and a
+    /// later host's logged as the first.
+    fn log_own_first_vote(&self) {
+        let Some(at) = self.own_votes.first_sent() else {
+            return;
+        };
+        crate::own_votes::log_first_vote(self.core_id, &self.filter, at, || {
+            (
+                self.execution.snapshot().materialized_frame,
+                self.seat_confirmed_ago(at),
+            )
+        });
     }
 
     /// Seconds from the GLOBAL frame that confirmed this worker's seat to
@@ -12595,6 +12605,7 @@ impl AppConsensusEngine {
                         warn!(core_id = self.core_id, error = %e, "retired app consensus host stopped with an error");
                     }
                 }
+                self.log_own_first_vote();
                 let ended = self.own_votes.stop("its committee session retired");
                 self.log_own_votes(ended);
                 self.cw_session = None;
@@ -14276,6 +14287,7 @@ impl AppConsensusEngine {
                 base_frame = session.base_frame, members = session.members.len(),
                 session = %hex::encode(session.id()?), "app committee session host started");
         }
+        self.log_own_first_vote();
         let ended = match session.as_ref() {
             Some(session) => self.own_votes.restart(
                 sent_votes,
