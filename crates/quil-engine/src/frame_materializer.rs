@@ -559,6 +559,9 @@ pub struct FrameMaterializer {
     /// The last finalized frame whose execution failed for want of an older
     /// GLOBAL frame's record, and that older frame.
     missing_record: std::sync::Mutex<Option<(u64, u64)>>,
+    /// What an archive remembers of the seals it settled, shared with the
+    /// branches captured from this materializer.
+    seal_notes: Arc<crate::sealed_shards::SealNotes>,
 }
 
 /// Frame at and after which inactive-prover eviction actually mutates
@@ -844,6 +847,7 @@ impl FrameMaterializer {
             execution_counters: Default::default(),
             registry_catch_up_failures: AtomicU64::new(0),
             missing_record: Default::default(),
+            seal_notes: Default::default(),
         }
     }
 
@@ -3486,7 +3490,7 @@ impl FrameMaterializer {
                  this archive's store"
             );
         }
-        crate::sealed_shards::settle(&self.hypergraph, frame_number, sealed)
+        crate::sealed_shards::settle(&self.seal_notes, &self.hypergraph, frame_number, sealed)
     }
 
     /// Extract AltShardUpdate messages from the frame and persist each

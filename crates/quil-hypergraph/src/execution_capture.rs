@@ -367,6 +367,10 @@ impl ExecutionCapture<'_> {
                 snapshot_mgr: SnapshotManager::new(),
                 // A capture installs no GLOBAL sync plan.
                 global_sync_installs: Arc::new(AtomicU64::new(0)),
+                // The installs its captured trees hold.
+                app_sync_installs: AtomicU64::new(source.app_sync_installs()),
+                #[cfg(any(test, feature = "test-utils"))]
+                shard_root_searches: AtomicU64::new(0),
                 local_vertex_observer: RwLock::new(None),
                 local_vertex_key_observers: RwLock::new(Vec::new()),
                 execution_vertex_changes: match &source.execution_vertex_changes {

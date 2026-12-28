@@ -19,6 +19,11 @@
 //!   tree is committed by GLOBAL frames and by each shard's own frames, whose
 //!   numbers are unrelated; the same index shows it the same way.
 //!
+//! The index also holds entries that name no tree of their own: an archive
+//! records where in its application's tree a sealed shard's root was, at frame
+//! 0. They are kept and bound nothing, for the store of an archive that later
+//! runs as a regular node prunes its applications too.
+//!
 //! Blob versions are shared by all trees of one application keyspace, so they
 //! are pruned only when every such tree has a watermark, and to the least of
 //! them. The newest blob of every vertex is always kept.
@@ -69,6 +74,12 @@ fn one_history(entries: &mut [IndexEntry], head: Option<u64>) -> bool {
     }
 }
 
+/// Whether `entries`, indexed for `shard_id`, only name versions of its
+/// application's tree: all at frame 0, for a shard without a tree of its own.
+fn names_application_versions(shard_id: &[u8], entries: &[IndexEntry], head: Option<u64>) -> bool {
+    shard_id.len() > 32 && head.is_none() && entries.iter().all(|(_, _, frame)| *frame == 0)
+}
+
 /// `cull` maps a tree's newest indexed frame to its cull frame, or `None` to
 /// keep all of it.
 pub(crate) fn plan_prune(
@@ -81,7 +92,11 @@ pub(crate) fn plan_prune(
     // trees cannot be pruned.
     let mut keyspaces: HashMap<(u8, u8, [u8; 32]), Option<u64>> = HashMap::new();
     for ((set, phase, shard_id), mut entries) in trees {
-        let clean = one_history(&mut entries, head(&(set, phase, shard_id.clone())));
+        let head = head(&(set, phase, shard_id.clone()));
+        if names_application_versions(&shard_id, &entries, head) {
+            continue;
+        }
+        let clean = one_history(&mut entries, head);
         // The version current at the cull frame, but never above a version
         // committed after it: when frames do not rise with versions, every
         // root committed after the cull stays resolvable.

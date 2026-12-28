@@ -439,6 +439,57 @@ fn an_indexed_shard_root_past_retention_is_unavailable_never_another_tree() {
     assert_eq!(crdt.resolve_root(&shard, 0, root), None, "another tree");
 }
 
+/// A store that ran as an archive, and indexed a sealed shard's root there,
+/// prunes the application's blobs once it runs as a regular node. The entry of
+/// the sealed root stays.
+#[test]
+fn an_archives_sealed_root_entry_does_not_stop_a_regular_nodes_pruning() {
+    use quil_hypergraph::RetentionPolicy;
+    let fixture = Fixture::new();
+    let archive = fixture.crdt();
+    commit_frames(&archive, 1..=2);
+    let shard = [APP.as_slice(), &[0, 1, 0]].concat();
+    let root: [u8; 32] = archive
+        .sub_shard_commitment_for_filter("vertex", "adds", &shard)
+        .try_into()
+        .unwrap();
+    let sealed = quil_hypergraph::SealedShard {
+        filter: shard.clone(),
+        generation: 1,
+        sealed_frame: 2,
+        recorded_at: 2,
+        roots: [root, [0; 32], [0; 32], [0; 32]],
+    };
+    archive
+        .settle_sealed_shards(b"test/owed", 1, &[], &[sealed], &[])
+        .unwrap();
+    commit_frames(&archive, 3..=10);
+    let policy = |is_archive| RetentionPolicy {
+        retain_frames: 3,
+        ..RetentionPolicy::for_archive(is_archive)
+    };
+    archive
+        .prune_retaining_policy(&policy(true), &mut |_| {})
+        .unwrap();
+    assert_eq!(fixture.blob_versions(&record()).len(), 10, "an archive");
+    drop(archive);
+
+    let regular = fixture.crdt();
+    regular
+        .prune_retaining_policy(&policy(false), &mut |_| {})
+        .unwrap();
+    assert_eq!(
+        fixture.blob_versions(&record()).len(),
+        4,
+        "a sealed root's entry keeps the application's blobs"
+    );
+    let entry = fixture
+        .store
+        .get_root_version("vertex", "adds", &shard, &root)
+        .unwrap();
+    assert!(entry.is_some_and(|(_, frame)| frame == 0));
+}
+
 /// A tree head below the watermark (a store whose versions ran backwards
 /// without a new index entry) keeps all its nodes.
 #[test]

@@ -1696,6 +1696,11 @@ pub struct HypergraphCrdt {
     committed_rows: RwLock<Option<crate::committed_rows::KeptRows>>,
     /// Chunks of GLOBAL sync plans committed ([`Self::global_sync_installs`]).
     global_sync_installs: Arc<AtomicU64>,
+    /// Installs of application trees ([`Self::app_sync_installs`]).
+    pub(crate) app_sync_installs: AtomicU64,
+    /// Searches made ([`Self::shard_root_searches`]).
+    #[cfg(any(test, feature = "test-utils"))]
+    shard_root_searches: AtomicU64,
 }
 
 /// READ-ONLY snapshot of where an app's forest leaves actually live — the
@@ -1869,7 +1874,17 @@ impl HypergraphCrdt {
             sync_completions: std::sync::Mutex::new(HashMap::new()),
             committed_rows: RwLock::new(None),
             global_sync_installs: Arc::new(AtomicU64::new(0)),
+            app_sync_installs: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-utils"))]
+            shard_root_searches: AtomicU64::new(0),
         }
+    }
+
+    /// How many times this CRDT searched an application's retained versions
+    /// for a shard's root.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn shard_root_searches(&self) -> u64 {
+        self.shard_root_searches.load(Ordering::Relaxed)
     }
 
     /// How many chunks of GLOBAL sync plans this CRDT committed: each can
@@ -1879,6 +1894,25 @@ impl HypergraphCrdt {
     /// without the CRDT.
     pub fn global_sync_installs(&self) -> Arc<AtomicU64> {
         self.global_sync_installs.clone()
+    }
+
+    /// How many times a sync installed leaves into an application's tree in
+    /// this CRDT, or in the one it was forked from before that. Each can
+    /// bring back a root this CRDT did not hold, which frames do not.
+    pub fn app_sync_installs(&self) -> u64 {
+        self.app_sync_installs.load(Ordering::Acquire)
+    }
+
+    /// Count an install of synced leaves into `shard_id`'s tree, committed
+    /// under the commit lock.
+    fn note_sync_install(&self, shard_id: &[u8]) {
+        let global = shard_id.starts_with(&[0xff; 32]);
+        let installs = if global {
+            &*self.global_sync_installs
+        } else {
+            &self.app_sync_installs
+        };
+        installs.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Count a GLOBAL sync install as [`Self::apply_sync_chunk`] does, for
@@ -6201,9 +6235,7 @@ impl HypergraphCrdt {
         txn.commit()?;
         // Any phase of a GLOBAL plan, whatever it binds: its leaves may
         // replace records readers cached.
-        if plan.shard_id.starts_with(&[0xff; 32]) {
-            self.global_sync_installs.fetch_add(1, Ordering::AcqRel);
-        }
+        self.note_sync_install(&plan.shard_id);
         self.invalidate_local_observer_after_sync(&app, plan.phase_idx);
         staged
             .publish_memory()
@@ -7539,6 +7571,8 @@ impl HypergraphCrdt {
         let Some(head) = self.resolve_phase_version_checked(&forest, app, phase_idx)? else {
             return Ok(None);
         };
+        #[cfg(any(test, feature = "test-utils"))]
+        self.shard_root_searches.fetch_add(1, Ordering::Relaxed);
         // Version is exact; a subtree lookup has no recorded global frame. Its
         // sync caller uses the certified shard header's frame, never this zero,
         // to advance its materialized cursor.

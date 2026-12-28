@@ -239,6 +239,12 @@ fn an_archive_serves_a_sealed_origin_after_its_other_half_moved_on() {
     );
 }
 
+/// `archive` settles `sealed`, the seals GLOBAL frame `frame` carried.
+fn settle(archive: &FrameMaterializer, frame: u64, sealed: Vec<SealedShard>) {
+    let (notes, crdt) = (&archive.seal_notes, &archive.hypergraph);
+    crate::sealed_shards::settle(notes, crdt, frame, sealed).unwrap();
+}
+
 /// The index entry of `root` for `filter`'s vertex adds, in the archive's store.
 fn entry(archive: &FrameMaterializer, filter: &[u8], root: &[u8; 32]) -> Option<(u64, u64)> {
     archive
@@ -461,6 +467,23 @@ fn a_wait_for_a_sealed_state_ends_at_the_bound() {
     );
 }
 
+/// The wait ends as well where the archive settled no frame at the bound, at
+/// the next one it settles.
+#[test]
+fn a_wait_ends_at_the_first_frame_settled_past_the_bound() {
+    let drained = Drained::new([0x46; 32], Split::scheduled);
+    drained.complete(SEAL_FRAME, &drained.seal);
+    let bound = SEAL_FRAME + quil_types::consensus::epoch_length_frames();
+    drained.complete(bound - 1, &GlobalFrame::default());
+    let log = super::tests::logged(|| drained.complete(bound + 1, &GlobalFrame::default()));
+    assert_eq!(drained.owed(), [], "the wait skipped its end");
+    assert_eq!(
+        lines_with(&log, "no longer waits for a sealed shard's state"),
+        1,
+        "{log}"
+    );
+}
+
 /// Where the session's successor covers the same shard, the wait is reported
 /// at the bound, and lasts.
 #[test]
@@ -489,9 +512,7 @@ fn the_record_drops_its_oldest_seals_past_its_bound() {
             ..first.clone()
         });
         let more = more.collect();
-        super::tests::logged(|| {
-            crate::sealed_shards::settle(&drained.archive.hypergraph, SEAL_FRAME + 1, more).unwrap()
-        })
+        super::tests::logged(|| settle(&drained.archive, SEAL_FRAME + 1, more))
     };
     let log = more(1..=4);
     let owed = drained.owed();
@@ -537,9 +558,23 @@ pub(super) fn unreadable_cursor(db: &quil_store::RocksDb, shard: &SealedShard) {
     db.inner().put(cursor, b"cut").unwrap();
 }
 
+/// `shard`'s cursor holds its sealed frame again.
+fn readable_cursor(db: &quil_store::RocksDb, crdt: &HypergraphCrdt, shard: &SealedShard) {
+    let cursor = quil_store::encoding::consensus_materialized_cursor_key(&shard.filter);
+    db.inner().delete(cursor).unwrap();
+    applied(crdt, &shard.filter, SEALED_AT);
+}
+
 /// How many of `log`'s lines hold `text`.
 fn lines_with(log: &str, text: &str) -> usize {
     log.lines().filter(|line| line.contains(text)).count()
+}
+
+/// The seals `archive` has recorded.
+fn recorded(archive: &FrameMaterializer) -> Vec<SealedShard> {
+    let key = quil_store::encoding::owed_sealed_shards_key();
+    let recorded = archive.hypergraph.owed_sealed_shards(&key).unwrap();
+    recorded.expect("a record that decodes")
 }
 
 const UNREAD: &str = "sealed shard states could not be read";
@@ -582,9 +617,7 @@ fn an_unreadable_seal_stays_recorded_and_the_others_are_indexed() {
     let key = quil_store::encoding::owed_sealed_shards_key();
     crdt.settle_sealed_shards(&key, 8, &[bad.clone(), good.clone()], &[], &[])
         .unwrap();
-    let settle = |frame, sealed| {
-        super::tests::logged(|| crate::sealed_shards::settle(crdt, frame, sealed).unwrap())
-    };
+    let settle = |frame, sealed| super::tests::logged(|| settle(&archive, frame, sealed));
     let owed = || crdt.owed_sealed_shards(&key).unwrap().unwrap();
 
     let log = settle(SEAL_FRAME + 1, vec![late.clone()]);
@@ -607,15 +640,190 @@ fn an_unreadable_seal_stays_recorded_and_the_others_are_indexed() {
     let again = settle(epoch, Vec::new()) + &settle(epoch + 1, Vec::new());
     assert_eq!(lines_with(&again, UNREAD), 1, "once per epoch: {again}");
 
-    db.inner()
-        .delete(quil_store::encoding::consensus_materialized_cursor_key(
-            &bad.filter,
-        ))
-        .unwrap();
-    applied(crdt, &bad.filter, SEALED_AT);
-    settle(epoch + 2, Vec::new());
+    readable_cursor(&db, crdt, &bad);
+    // The third try failed at `epoch`: the next is four frames later.
+    settle(epoch + 4, Vec::new());
     assert_eq!(owed(), []);
     assert!(entry(&archive, &bad.filter, &bad.roots[0]).is_some());
+}
+
+/// A seal that stays unreadable is tried at growing intervals and given up
+/// after an epoch, with a warning: it no longer holds a place in the record.
+#[test]
+fn an_unreadable_seal_is_tried_at_intervals_and_given_up_after_an_epoch() {
+    let db = quil_store::RocksDb::open_in_memory().unwrap();
+    let archive = archive(&db);
+    let crdt = &archive.hypergraph;
+    let bad = sealed_half(crdt, [0x47; 32]);
+    unreadable_cursor(&db, &bad);
+    let settle = |frame, sealed| super::tests::logged(|| settle(&archive, frame, sealed));
+    let key = quil_store::encoding::owed_sealed_shards_key();
+    let owed = || crdt.owed_sealed_shards(&key).unwrap().unwrap();
+    const GIVEN_UP: &str = "gives up a sealed shard's state it could not read";
+
+    settle(SEAL_FRAME, vec![bad.clone()]);
+    let end = SEAL_FRAME + quil_types::consensus::epoch_length_frames();
+    for frame in SEAL_FRAME + 1..end {
+        let log = settle(frame, Vec::new());
+        assert_eq!(lines_with(&log, GIVEN_UP), 0, "early, at {frame}: {log}");
+    }
+    assert_eq!(owed(), std::slice::from_ref(&bad), "ended early");
+
+    let mut given_up = Vec::new();
+    for frame in end..end + 64 {
+        let log = settle(frame, Vec::new());
+        if lines_with(&log, GIVEN_UP) > 0 {
+            assert!(log.contains(&hex::encode(&bad.filter)), "{log}");
+            given_up.push(frame);
+        }
+    }
+    assert_eq!(given_up.len(), 1, "never given up, or not once");
+    assert!(given_up[0] > end, "tried at every frame: {given_up:?}");
+    assert_eq!(owed(), []);
+}
+
+/// GLOBAL frames that jump an epoch give no tries in between: a seal that
+/// failed once before is given up only after spaced tries past the jump.
+#[test]
+fn a_jump_of_an_epoch_does_not_give_up_an_unreadable_seal() {
+    let db = quil_store::RocksDb::open_in_memory().unwrap();
+    let archive = archive(&db);
+    let bad = sealed_half(&archive.hypergraph, [0x4b; 32]);
+    unreadable_cursor(&db, &bad);
+    settle(&archive, SEAL_FRAME, vec![bad.clone()]);
+    let jumped = SEAL_FRAME + quil_types::consensus::epoch_length_frames() + 1;
+    // The second try, then five more at intervals of 2, 4, 8, 16 and 32.
+    let last = jumped + 62;
+    for frame in jumped..last {
+        settle(&archive, frame, Vec::new());
+        assert_eq!(
+            recorded(&archive),
+            std::slice::from_ref(&bad),
+            "given up at {frame}, {} frames past the jump",
+            frame - jumped
+        );
+    }
+    settle(&archive, last, Vec::new());
+    assert_eq!(recorded(&archive), [], "never given up");
+}
+
+/// A seal the last GLOBAL frame could not read is indexed by the shard frame
+/// applied next: the shard can change past a lookup's reach before another
+/// GLOBAL frame.
+#[test]
+fn an_applied_shard_frame_indexes_a_seal_that_could_not_be_read() {
+    let db = quil_store::RocksDb::open_in_memory().unwrap();
+    let archive = archive(&db);
+    let crdt = &archive.hypergraph;
+    let shard = sealed_half(crdt, [0x4c; 32]);
+    unreadable_cursor(&db, &shard);
+    settle(&archive, SEAL_FRAME, vec![shard.clone()]);
+    assert_eq!(recorded(&archive), std::slice::from_ref(&shard));
+
+    readable_cursor(&db, crdt, &shard);
+    crate::sealed_shards::settle_applied(crdt, &shard.filter, SEALED_AT).unwrap();
+    assert!(
+        entry(&archive, &shard.filter, &shard.roots[0]).is_some(),
+        "left to the next GLOBAL frame"
+    );
+    assert_eq!(recorded(&archive), []);
+}
+
+/// A sealed state this archive did not hold is indexed when a sync brought it
+/// before GLOBAL frames carry the seal again.
+#[test]
+fn a_sealed_state_a_sync_brought_is_indexed_when_carried_again() {
+    let app = [0x4d; 32];
+    let source_db = quil_store::RocksDb::open_in_memory().unwrap();
+    let source = archive(&source_db).hypergraph;
+    let shard = sealed_half(&source, app);
+    let db = quil_store::RocksDb::open_in_memory().unwrap();
+    let archive = archive(&db);
+    let crdt = &archive.hypergraph;
+    applied(crdt, &shard.filter, SEALED_AT);
+    settle(&archive, SEAL_FRAME, vec![shard.clone()]);
+    assert_eq!(entry(&archive, &shard.filter, &shard.roots[0]), None);
+
+    let (version, _) = source.serve_forest_head(&app, 0).unwrap();
+    let forest =
+        quil_forest::Forest::with_namespace(source_db.inner(), quil_store::FOREST_NAMESPACE);
+    let reader = forest.shard_phase_reader(&app, quil_forest::PHASES[0]);
+    let mut plan = crdt
+        .prepare_phase_sync(&reader, version, &app, 0, &[], None)
+        .unwrap();
+    crdt.apply_sync_chunk(&mut plan, &[1u64.to_be_bytes().to_vec()])
+        .unwrap();
+    crdt.finish_phase_sync(&plan).unwrap();
+    assert_eq!(shard_roots(crdt, &shard.filter)[0], shard.roots[0]);
+
+    settle(&archive, SEAL_FRAME + 1, vec![shard.clone()]);
+    assert!(
+        entry(&archive, &shard.filter, &shard.roots[0]).is_some(),
+        "still taken for missing"
+    );
+}
+
+/// Two archives of one process settle the same seals: what one lacks or cannot
+/// read does not keep the other from its index.
+#[test]
+fn what_one_archive_misses_does_not_bind_another() {
+    let dbs = [(); 2].map(|()| quil_store::RocksDb::open_in_memory().unwrap());
+    let [lacking, holding] = [&dbs[0], &dbs[1]].map(archive);
+    let [missed, unread] =
+        [[0x4e; 32], [0x4f; 32]].map(|app| sealed_half(&holding.hypergraph, app));
+    applied(&lacking.hypergraph, &missed.filter, SEALED_AT);
+    unreadable_cursor(&dbs[0], &unread);
+    // The other archive awaits the second seal.
+    settle(&holding, SEAL_FRAME, vec![unread.clone()]);
+    let both = vec![missed.clone(), unread.clone()];
+    settle(&lacking, SEAL_FRAME, both);
+    // Its second try: the next is two frames later.
+    settle(&lacking, SEAL_FRAME + 1, Vec::new());
+
+    for shard in [&missed, &unread] {
+        applied(&holding.hypergraph, &shard.filter, SEALED_AT);
+    }
+    settle(&holding, SEAL_FRAME + 2, vec![missed.clone()]);
+    for (which, shard) in [("missed", &missed), ("unread", &unread)] {
+        assert!(
+            entry(&holding, &shard.filter, &shard.roots[0]).is_some(),
+            "{which} by the other archive"
+        );
+    }
+}
+
+/// A seal GLOBAL frames carry again is not searched for again, whether this
+/// archive holds its state or not, nor one a frame carries twice.
+#[test]
+fn a_seal_carried_again_is_not_searched_for_again() {
+    let db = quil_store::RocksDb::open_in_memory().unwrap();
+    let archive = archive(&db);
+    let crdt = &archive.hypergraph;
+    let mut body = GlobalFrame::default();
+    // The second seal names a root this archive does not hold.
+    let [held, _] = [([0x48; 32], None), ([0x49; 32], Some([0x4a; 32]))].map(|(app, other)| {
+        write(crdt, app, 0, 1, 1);
+        let shard = Split::renewed(crdt, app);
+        let mut roots = shard_roots(crdt, &shard.origin);
+        roots[0] = other.unwrap_or(roots[0]);
+        let submission = shard.seal(roots);
+        accept(crdt, &submission);
+        applied(crdt, &shard.origin, SEALED_AT);
+        for _ in 0..2 {
+            body.requests.extend(carrying(&submission).requests);
+        }
+        (shard.origin, roots[0])
+    });
+    let searches = |frame| {
+        let before = crdt.shard_root_searches();
+        archive
+            .complete_frame(frame, Some(&body), None, || Ok(()))
+            .unwrap();
+        crdt.shard_root_searches() - before
+    };
+    assert_eq!(searches(SEAL_FRAME), 2, "one search per seal");
+    assert!(entry(&archive, &held.0, &held.1).is_some());
+    assert_eq!(searches(SEAL_FRAME + 1), 0, "searched for again");
 }
 
 /// A seal this GLOBAL frame carried is recorded, to be tried again, also when
@@ -626,7 +834,7 @@ fn a_new_seal_with_an_unreadable_cursor_is_recorded() {
     let archive = archive(&db);
     let bad = sealed_half(&archive.hypergraph, [0x3f; 32]);
     unreadable_cursor(&db, &bad);
-    crate::sealed_shards::settle(&archive.hypergraph, SEAL_FRAME, vec![bad.clone()]).unwrap();
+    settle(&archive, SEAL_FRAME, vec![bad.clone()]);
     let key = quil_store::encoding::owed_sealed_shards_key();
     let owed = archive.hypergraph.owed_sealed_shards(&key).unwrap();
     assert_eq!(owed, Some(vec![bad]), "lost");
@@ -715,9 +923,8 @@ fn a_seal_over_an_unreadable_tree_stays_recorded_and_the_others_are_indexed() {
     for node in nodes {
         db.inner().put(node, [0xff]).unwrap();
     }
-    let log = super::tests::logged(|| {
-        crate::sealed_shards::settle(crdt, SEAL_FRAME, vec![bad.clone(), good.clone()]).unwrap()
-    });
+    let log =
+        super::tests::logged(|| settle(&archive, SEAL_FRAME, vec![bad.clone(), good.clone()]));
     let key = quil_store::encoding::owed_sealed_shards_key();
     assert_eq!(
         crdt.owed_sealed_shards(&key).unwrap(),
