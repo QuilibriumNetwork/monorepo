@@ -214,7 +214,12 @@ pub fn due(reason: &'static str, filter: &[u8], source: &[u8]) -> Option<u64> {
     due_at(reason, filter, source, Instant::now())
 }
 
-fn due_at(reason: &'static str, filter: &[u8], source: &[u8], now: Instant) -> Option<u64> {
+pub(crate) fn due_at(
+    reason: &'static str,
+    filter: &[u8],
+    source: &[u8],
+    now: Instant,
+) -> Option<u64> {
     let (shared, report) = {
         let mut lines = LINES.lock().unwrap_or_else(|e| e.into_inner());
         let key = lines.line(reason, filter, source, now);

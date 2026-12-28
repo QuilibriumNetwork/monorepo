@@ -861,12 +861,31 @@ impl RocksTreeStore {
     /// Whether this tree holds any key at all (node, value, stale index or
     /// preimage).
     pub fn has_any_key(&self) -> Result<bool> {
-        let Some(upper) = self.prefix_upper_bound() else {
-            return Ok(false);
-        };
-        let mut it = self
-            .db
-            .iterator(&self.prefix, &upper, rocksdb::ReadOptions::default())?;
+        match self.prefix_upper_bound() {
+            Some(upper) => self.any_key_below(&upper, rocksdb::ReadOptions::default()),
+            None => Ok(false),
+        }
+    }
+
+    /// Whether this tree holds a key besides its size rows, which sort last: a
+    /// size read that a reset overtakes writes one into the emptied tree.
+    /// Where a block fails its checksum, its keys as they stand tell: the
+    /// block may be a neighbour's.
+    pub(crate) fn shows_any_key(&self) -> Result<bool> {
+        let mut upper = self.prefix.clone();
+        upper.push(TAG_SIZE);
+        let checked = self.any_key_below(&upper, rocksdb::ReadOptions::default());
+        checked.or_else(|_| {
+            let mut unverified = rocksdb::ReadOptions::default();
+            unverified.set_verify_checksums(false);
+            // No checked read may meet that block in the cache.
+            unverified.fill_cache(false);
+            self.any_key_below(&upper, unverified)
+        })
+    }
+
+    fn any_key_below(&self, upper: &[u8], options: rocksdb::ReadOptions) -> Result<bool> {
+        let mut it = self.db.iterator(&self.prefix, upper, options)?;
         it.seek(&self.prefix)?;
         Ok(it.valid())
     }

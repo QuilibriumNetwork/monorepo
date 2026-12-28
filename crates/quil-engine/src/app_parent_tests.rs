@@ -65,6 +65,16 @@ fn leader_with(
     anchor: Arc<dyn ClockStore>,
     registry: Arc<dyn ProverRegistry>,
 ) -> Arc<AppLeaderProvider> {
+    let fees = Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10));
+    leader_with_fees(rig, anchor, registry, fees)
+}
+
+fn leader_with_fees(
+    rig: &Rig,
+    anchor: Arc<dyn ClockStore>,
+    registry: Arc<dyn ProverRegistry>,
+    fee_manager: Arc<dyn quil_types::consensus::DynamicFeeManager>,
+) -> Arc<AppLeaderProvider> {
     Arc::new(AppLeaderProvider {
         filter: rig.filter.clone(),
         clock_store: rig.clock.clone(),
@@ -75,7 +85,7 @@ fn leader_with(
         prover_registry: registry,
         message_collector: Arc::new(MessageCollector::new()),
         mempool: Arc::new(MessageCollector::new()),
-        fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
+        fee_manager,
         local_prover_address: vec![1; 32],
         local_public_key: vec![],
         current_difficulty: Arc::new(AtomicU32::new(0)),
@@ -1247,25 +1257,9 @@ fn a_parent_header_the_store_fails_to_read_passes_the_anchor_floor() {
     );
 }
 
-/// The leader's cadence gate is the voters' floor: a leader whose GLOBAL
-/// store yields no frame (anchor 0) declines to extend an anchored parent,
-/// a frame its committee would refuse, and proposes once it anchors above
-/// the parent's anchor.
-#[test]
-fn a_leader_extends_an_anchored_parent_only_from_above_its_anchor() {
-    use quil_consensus::leader_provider::LeaderProvider as _;
+/// A registry whose one prover, this node, is active on the shard.
+fn one_active_prover(rig: &Rig) -> Arc<crate::test_support::TestProverRegistry> {
     use quil_types::consensus::{ProverAllocationInfo, ProverInfo, ProverStatus};
-    const PARENT_ANCHOR: u64 = 4;
-    let rig = rig();
-    let (frame, _) = parent(&rig, PARENT_ANCHOR);
-    commit_canonical_parent(&rig, &frame);
-    rig.materialized.store(1, Ordering::SeqCst);
-    let held = rig.clock.get_latest_shard_clock_frame(&rig.filter).unwrap();
-    assert_eq!(
-        held.header.map(|h| (h.frame_number, h.global_frame_number)),
-        Some((1, PARENT_ANCHOR)),
-        "harness: the leader's shard head must be the anchored parent"
-    );
     let allocation = ProverAllocationInfo {
         status: ProverStatus::Active,
         confirmation_filter: rig.filter.clone(),
@@ -1285,7 +1279,7 @@ fn a_leader_extends_an_anchored_parent_only_from_above_its_anchor() {
         ring: 0,
         vertex_address: Vec::new(),
     };
-    let registry = Arc::new(crate::test_support::TestProverRegistry::with_prover(
+    Arc::new(crate::test_support::TestProverRegistry::with_prover(
         ProverInfo {
             public_key: Vec::new(),
             address: vec![1; 32],
@@ -1296,7 +1290,28 @@ fn a_leader_extends_an_anchored_parent_only_from_above_its_anchor() {
             seniority: 0,
             delegate_address: Vec::new(),
         },
-    ));
+    ))
+}
+
+/// The leader's cadence gate is the voters' floor: a leader whose GLOBAL
+/// store yields no frame (anchor 0) declines to extend an anchored parent,
+/// a frame its committee would refuse, and proposes once it anchors above
+/// the parent's anchor.
+#[test]
+fn a_leader_extends_an_anchored_parent_only_from_above_its_anchor() {
+    use quil_consensus::leader_provider::LeaderProvider as _;
+    const PARENT_ANCHOR: u64 = 4;
+    let rig = rig();
+    let (frame, _) = parent(&rig, PARENT_ANCHOR);
+    commit_canonical_parent(&rig, &frame);
+    rig.materialized.store(1, Ordering::SeqCst);
+    let held = rig.clock.get_latest_shard_clock_frame(&rig.filter).unwrap();
+    assert_eq!(
+        held.header.map(|h| (h.frame_number, h.global_frame_number)),
+        Some((1, PARENT_ANCHOR)),
+        "harness: the leader's shard head must be the anchored parent"
+    );
+    let registry = one_active_prover(&rig);
     let parent_id: quil_consensus::models::Identity =
         quil_crypto::poseidon::hash_bytes_to_32(&frame.header.as_ref().unwrap().output)
             .unwrap()
@@ -1350,6 +1365,229 @@ fn a_leader_extends_an_anchored_parent_only_from_above_its_anchor() {
         Ok(PARENT_ANCHOR + 1),
         "HALT: a leader anchored above its parent's anchor did not propose"
     );
+}
+
+/// A leader whose store does not give a root of the shard has no state to
+/// build on: it lets its view go, and proposes again once the row reads.
+#[test]
+fn a_leader_does_not_propose_over_a_root_it_cannot_read() {
+    use quil_consensus::leader_provider::LeaderProvider as _;
+    let rig = rig();
+    let app: [u8; 32] = rig.filter[..32].try_into().unwrap();
+    let crdt = rig.manager.crdt();
+    for key in [0x01, 0x81] {
+        let vertex = quil_hypergraph::addressing::Location {
+            app_address: app,
+            data_address: [key; 32],
+        };
+        crdt.add_vertex(&vertex, &[key; 48]).unwrap();
+    }
+    crdt.commit(1).unwrap();
+    let committed = crdt.sub_shard_commitment_for_filter("vertex", "adds", &rig.filter);
+    let (frame, _) = parent(&rig, 0);
+    commit_canonical_parent(&rig, &frame);
+    rig.materialized.store(1, Ordering::SeqCst);
+    let parent_id: quil_consensus::models::Identity =
+        quil_crypto::poseidon::hash_bytes_to_32(&frame.header.as_ref().unwrap().output)
+            .unwrap()
+            .to_vec();
+    let registry = one_active_prover(&rig);
+    let propose = || {
+        leader_with(&rig, rig.clock.clone(), registry.clone())
+            .prove_next_state(RANK + 1, &rig.filter, 1, &parent_id)
+            .map(|state| state.state.state_roots)
+    };
+    let healthy = propose().expect("harness: the leader proposes over a store that reads");
+    assert_eq!(
+        healthy,
+        [committed, vec![0; 32], vec![0; 32], vec![0; 32]],
+        "the committed root, and three phases without one"
+    );
+
+    let unread =
+        crate::test_damage::UnreadRoot::new(rig.db.inner(), &app, quil_forest::Phase::VertexAdds);
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _installed = logs.install();
+    for turn in ["first", "second"] {
+        let proposed = propose();
+        assert!(
+            matches!(proposed, Err(QuilError::NoVote(_))),
+            "ZERO-ROOT: the {turn} turn proposed {proposed:?}"
+        );
+    }
+    let named = logs.lines_with(crate::app_engine::PARENT_ROOTS);
+    assert_eq!(named.len(), 1, "ROOT-SILENT: one line for both turns");
+    for part in [
+        " WARN ",
+        &hex::encode(&rig.filter),
+        "frame=2",
+        "cannot be read",
+        "restore the store",
+    ] {
+        assert!(named[0].contains(part), "no {part:?} in {}", named[0]);
+    }
+    unread.mend();
+    assert_eq!(
+        propose().expect("ROOT-STICKS: the row reads"),
+        healthy,
+        "the proposal is what it was"
+    );
+    let named = logs.lines_with(crate::app_engine::PARENT_ROOTS);
+    assert_eq!(named.len(), 2, "one more line, for the end: {named:?}");
+    assert!(
+        named[1].contains("succeeded after failures"),
+        "{}",
+        named[1]
+    );
+}
+
+/// Commits a vertex the first time a proposal asks for its fee, which is after
+/// it has read its parent's roots.
+struct CommitsMeanwhile {
+    fees: crate::fees::InMemoryDynamicFeeManager,
+    crdt: Arc<quil_hypergraph::HypergraphCrdt>,
+    vertex: std::sync::Mutex<Option<quil_hypergraph::addressing::Location>>,
+}
+
+impl CommitsMeanwhile {
+    fn commit(&self) {
+        if let Some(vertex) = self.vertex.lock().unwrap().take() {
+            self.crdt.add_vertex(&vertex, &[7; 48]).unwrap();
+            self.crdt.commit(2).unwrap();
+        }
+    }
+}
+
+impl quil_types::consensus::DynamicFeeManager for CommitsMeanwhile {
+    fn add_frame_fee_vote(&self, filter: &[u8], frame: u64, vote: u64) -> Result<()> {
+        self.fees.add_frame_fee_vote(filter, frame, vote)
+    }
+    fn get_next_fee_multiplier(&self, filter: &[u8]) -> Result<u64> {
+        self.commit();
+        self.fees.get_next_fee_multiplier(filter)
+    }
+    fn get_vote_history(&self, filter: &[u8]) -> Result<Vec<u64>> {
+        self.commit();
+        self.fees.get_vote_history(filter)
+    }
+    fn get_average_window_size(&self, filter: &[u8]) -> Result<usize> {
+        self.commit();
+        self.fees.get_average_window_size(filter)
+    }
+    fn prune_old_data(&self, max_age: u64) -> Result<()> {
+        self.fees.prune_old_data(max_age)
+    }
+    fn rewind_to_frame(&self, filter: &[u8], frame: u64) -> Result<usize> {
+        self.fees.rewind_to_frame(filter, frame)
+    }
+}
+
+/// A snapshot is published under a proposal's root only while the shard still
+/// has that root; the proposal states what it read either way.
+#[test]
+fn a_leader_publishes_no_snapshot_of_a_shard_that_moved_on() {
+    use quil_consensus::leader_provider::LeaderProvider as _;
+    let rig = rig();
+    let crdt = rig.manager.crdt();
+    let vertex = |key: u8| quil_hypergraph::addressing::Location {
+        app_address: rig.filter[..32].try_into().unwrap(),
+        data_address: [key; 32],
+    };
+    crdt.add_vertex(&vertex(0x01), &[1; 48]).unwrap();
+    crdt.commit(1).unwrap();
+    let root = || crdt.sub_shard_commitment_for_filter("vertex", "adds", &rig.filter);
+    let before = root();
+    let (frame, _) = parent(&rig, 0);
+    commit_canonical_parent(&rig, &frame);
+    rig.materialized.store(1, Ordering::SeqCst);
+    let parent_id: quil_consensus::models::Identity =
+        quil_crypto::poseidon::hash_bytes_to_32(&frame.header.as_ref().unwrap().output)
+            .unwrap()
+            .to_vec();
+    let fees = Arc::new(CommitsMeanwhile {
+        fees: crate::fees::InMemoryDynamicFeeManager::new(10),
+        crdt: crdt.clone(),
+        vertex: std::sync::Mutex::new(Some(vertex(0x81))),
+    });
+    let leader = leader_with_fees(&rig, rig.clock.clone(), one_active_prover(&rig), fees);
+    let propose = || {
+        let state = leader.prove_next_state(RANK + 1, &rig.filter, 1, &parent_id);
+        state.unwrap().state.state_roots[0].clone()
+    };
+
+    assert_eq!(propose(), before, "the roots the proposal read");
+    let after = root();
+    assert_ne!(after, before, "harness: nothing was committed meanwhile");
+    assert!(
+        crdt.acquire_snapshot(&before).is_none(),
+        "NEWER-DATA: a snapshot of the new state under the old root"
+    );
+    assert!(crdt.acquire_snapshot(&after).is_none());
+
+    assert_eq!(propose(), after);
+    assert!(
+        crdt.acquire_snapshot(&after).is_some(),
+        "NO-SNAPSHOT: the shard has the root the proposal states"
+    );
+}
+
+/// Snapshots skipped because a commit runs are told in one line for the
+/// shard, not one a proposal, and a later line counts those in between.
+#[test]
+fn snapshots_skipped_for_a_running_commit_are_counted_in_one_line() {
+    use quil_consensus::leader_provider::LeaderProvider as _;
+    let rig = rig();
+    let crdt = rig.manager.crdt();
+    let vertex = quil_hypergraph::addressing::Location {
+        app_address: rig.filter[..32].try_into().unwrap(),
+        data_address: [1; 32],
+    };
+    crdt.add_vertex(&vertex, &[1; 48]).unwrap();
+    crdt.commit(1).unwrap();
+    let (frame, _) = parent(&rig, 0);
+    commit_canonical_parent(&rig, &frame);
+    rig.materialized.store(1, Ordering::SeqCst);
+    let parent_id: quil_consensus::models::Identity =
+        quil_crypto::poseidon::hash_bytes_to_32(&frame.header.as_ref().unwrap().output)
+            .unwrap()
+            .to_vec();
+    let leader = leader_with(&rig, rig.clock.clone(), one_active_prover(&rig));
+    let propose = || {
+        let state = leader.prove_next_state(RANK + 1, &rig.filter, 1, &parent_id);
+        state.unwrap().state.state_roots[0].clone()
+    };
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let installed = logs.install();
+    let told = || logs.lines_with("published no snapshot of their shard root");
+
+    let root = {
+        let _commit = crdt.hold_commit_lock();
+        for _ in 0..2 {
+            propose();
+        }
+        propose()
+    };
+    assert!(crdt.acquire_snapshot(&root).is_none(), "harness: published");
+    let lines = told();
+    assert_eq!(lines.len(), 1, "BUSY-UNTOLD: {lines:?}");
+    let filter = format!("filter={}", hex::encode(&rig.filter));
+    for field in ["skipped=1", filter.as_str(), "sync client"] {
+        assert!(
+            lines[0].contains(field),
+            "BUSY-FIELDS: {field} in {lines:?}"
+        );
+    }
+    let later = std::time::Instant::now() + crate::bounded_warn::WARN_REPEAT;
+    assert_eq!(
+        crate::bounded_warn::due_at(crate::app_engine::SNAPSHOT_BUSY, &rig.filter, &[], later),
+        Some(3),
+        "BUSY-UNCOUNTED: a later skip tells of the two in between too"
+    );
+
+    propose();
+    assert!(crdt.acquire_snapshot(&root).is_some(), "the lock is free");
+    assert_eq!(told().len(), 1, "a published snapshot is no skip");
+    drop(installed);
 }
 
 /// The hash storage proofs and the named storage beacon rule on this thread,

@@ -960,6 +960,17 @@ impl Forest {
         }
     }
 
+    /// Whether the tree of a phase without a head shows no key but the size
+    /// rows of a read that its reset overtook, although a
+    /// damaged block next to it may fail its checksum. An error if the block
+    /// cannot be told apart into keys.
+    pub fn headless_phase_shows_no_key(&self, shard_id: &[u8], phase: Phase) -> Result<bool> {
+        match self.store(&TreeId::shard_phase(shard_id, phase)) {
+            TreeStore::Rocks(store) => Ok(!store.shows_any_key()?),
+            TreeStore::Mem(_) => Ok(false),
+        }
+    }
+
     /// A head marker a reset left behind: it names a version with no root,
     /// and the tree holds no key at all. Resets before
     /// [`Self::reset_shard_phase_tree`] dropped the marker cleared the tree

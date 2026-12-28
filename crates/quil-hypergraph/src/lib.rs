@@ -18,7 +18,7 @@ pub use crdt::{
     commit_lock_wait_on_this_thread, staged_writes_on_this_thread, ApplicationChange,
     ApplicationState, ExecutionCapture, ExecutionFork, ExecutionForkLimits, ExecutionMetadataUsage,
     ForestConfinement, ForestWriteGuard, HypergraphCrdt, IndexedShardRoots, LineageRecord,
-    Mutation, PreparedCrdtAdoption, SettledShards, ShardMetadata, StagedWrites,
+    Mutation, PreparedCrdtAdoption, ProposalSnapshot, SettledShards, ShardMetadata, StagedWrites,
 };
 pub use retention::{
     snapshot_pin_limit_from_env, spawn_retention_pruner, RetentionPacing, RetentionPass,

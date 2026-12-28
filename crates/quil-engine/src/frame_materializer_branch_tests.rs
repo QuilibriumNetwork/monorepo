@@ -14,6 +14,9 @@ mod layout_refresh_tests;
 #[path = "frame_materializer_uncitable_citation_tests.rs"]
 mod uncitable_citation_tests;
 
+#[path = "frame_materializer_layout_tests.rs"]
+mod layout_tests;
+
 fn limits() -> MaterializerBranchLimits {
     MaterializerBranchLimits {
         execution: ExecutionBranchLimits {

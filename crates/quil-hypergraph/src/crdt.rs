@@ -489,6 +489,16 @@ impl CommitLock {
     }
 }
 
+/// What [`HypergraphCrdt::publish_proposal_snapshot`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalSnapshot {
+    Published,
+    /// Nothing: the shard no longer has the proposal's roots.
+    Moved,
+    /// Nothing: the commit lock was held.
+    Busy,
+}
+
 const PHASE_STR: [(&str, &str); 4] = [
     ("vertex", "adds"),
     ("vertex", "removes"),
@@ -2569,11 +2579,12 @@ impl HypergraphCrdt {
     /// none may stop for it. Either is logged. What cannot be read (the head,
     /// a node nothing proves, the record of a lost root, leaf values) is this
     /// node's own fault and an error: a guess would order split children
-    /// unlike the other nodes. A phase with neither a head nor a record of its
-    /// root was never committed and counts as nothing. A branch is discarded
-    /// for an error and its frame runs in place, where the error stops the
-    /// node; a restart runs the frame again, and goes on once the row reads or
-    /// the store is restored.
+    /// unlike the other nodes. A phase with neither a head nor a root was never
+    /// committed and counts as nothing, unless it holds a key other than a size
+    /// row: it then lost its head marker, or what told of an unreadable root. A
+    /// branch is discarded for an error and its frame runs in place, where the
+    /// error stops the node; a restart runs the frame again, and goes on once
+    /// the row reads or the store is restored.
     fn phase_size_recovered(
         &self,
         forest: &Forest,
@@ -2606,11 +2617,19 @@ impl HypergraphCrdt {
                 continue;
             };
             forest.note_lost_data();
-            // Nothing tells of a tree here: a damaged row next to where its
-            // root would be fails that lookup too.
-            let never_committed = head.is_none() && matches!(why, quil_forest::Unproven::NoRecord);
+            // Nothing tells of a tree here, and none is: a damaged row next
+            // to where its root would be fails that lookup too.
+            let never_committed = || {
+                Ok::<_, QuilError>(
+                    head.is_none()
+                        && matches!(why, quil_forest::Unproven::NoRecord)
+                        && forest
+                            .headless_phase_shows_no_key(app, PHASES[phase_idx])
+                            .map_err(fault)?,
+                )
+            };
             let record = matches!(why, quil_forest::Unproven::RecordUnread(_));
-            if (node.unreadable.is_some() && !never_committed) || record {
+            if record || (node.unreadable.is_some() && !never_committed()?) {
                 unread.get_or_insert_with(|| {
                     anyhow::anyhow!(
                         "the node at {:?} of phase {phase_idx} of application {}: {why}",
@@ -2644,6 +2663,14 @@ impl HypergraphCrdt {
     ) -> anyhow::Result<Vec<quil_forest::RecoveredSize>> {
         let version = head.unwrap_or(fallback);
         let root = |unreadable: bool| {
+            if !unreadable && head.is_none() && forest.supports_checkpoint_reads() {
+                // The commit that wrote its keys wrote a head with them.
+                return match forest.headless_phase_shows_no_key(app, PHASES[phase_idx]) {
+                    Ok(true) => LostRoot::Empty,
+                    Ok(false) => LostRoot::Unread("the tree holds keys but no head marker".into()),
+                    Err(error) => LostRoot::Unread(format!("{error:#}")),
+                };
+            }
             if !unreadable && Self::tree_is_empty(forest, app, phase_idx, head) {
                 return LostRoot::Empty;
             }
@@ -2835,18 +2862,29 @@ impl HypergraphCrdt {
         shard_id: &[u8],
         phase_idx: usize,
     ) -> Result<[u8; 32]> {
-        let head = self.resolve_phase_version_checked(forest, shard_id, phase_idx)?;
-        let version = head.unwrap_or_else(|| self.forest_version.load(Ordering::SeqCst));
-        match forest
-            .shard_phase_root(shard_id, PHASES[phase_idx], version)
-            .map_err(|e| QuilError::ExecutionUnavailable(format!("read phase root: {e}")))?
-        {
-            Some(root) => Ok(root),
-            None if head.is_none() => Ok([0; 32]),
-            None => Err(QuilError::ExecutionUnavailable(
+        match self.read_phase_head_and_root(forest, shard_id, phase_idx)? {
+            (_, Some(root)) => Ok(root),
+            (None, None) => Ok([0; 32]),
+            (Some(_), None) => Err(QuilError::ExecutionUnavailable(
                 "persisted phase head has no root".into(),
             )),
         }
+    }
+
+    /// The head version of a shard/phase tree and its root there, or at the
+    /// forest version without a head. Only a failed read is an error.
+    fn read_phase_head_and_root(
+        &self,
+        forest: &Forest,
+        shard_id: &[u8],
+        phase_idx: usize,
+    ) -> Result<(Option<u64>, Option<[u8; 32]>)> {
+        let head = self.resolve_phase_version_checked(forest, shard_id, phase_idx)?;
+        let version = head.unwrap_or_else(|| self.forest_version.load(Ordering::SeqCst));
+        let root = forest
+            .shard_phase_root(shard_id, PHASES[phase_idx], version)
+            .map_err(|e| QuilError::ExecutionUnavailable(format!("read phase root: {e}")))?;
+        Ok((head, root))
     }
 
     fn current_app_phase_root(
@@ -2867,20 +2905,27 @@ impl HypergraphCrdt {
         prefixes: &[Vec<u32>],
         phase_idx: usize,
     ) -> Result<Vec<u8>> {
+        self.app_phase_root_by(app, prefixes, |shard_id| {
+            self.read_shard_phase_root_checked(forest, shard_id, phase_idx)
+        })
+    }
+
+    /// One phase root of `app`, from the roots `read` gives for its trees.
+    fn app_phase_root_by(
+        &self,
+        app: &[u8; 32],
+        prefixes: &[Vec<u32>],
+        mut read: impl FnMut(&[u8]) -> Result<[u8; 32]>,
+    ) -> Result<Vec<u8>> {
         if self.unified_tree() || (prefixes.len() == 1 && prefixes[0].is_empty()) {
-            return Ok(self
-                .read_shard_phase_root_checked(forest, app, phase_idx)?
-                .to_vec());
+            return Ok(read(app)?.to_vec());
         }
         let shard_roots: Vec<(Vec<bool>, [u8; 32])> = prefixes
             .iter()
             .zip(self.shard_bit_paths(app))
             .map(|(prefix, bits)| {
                 let shard_id = Forest::addr_path_shard_id(app, prefix);
-                Ok((
-                    bits,
-                    self.read_shard_phase_root_checked(forest, &shard_id, phase_idx)?,
-                ))
+                Ok((bits, read(&shard_id)?))
             })
             .collect::<Result<_>>()?;
         Ok(app_root_from_shard_paths(&shard_roots).to_vec())
@@ -5199,6 +5244,45 @@ impl HypergraphCrdt {
         self.current_app_phase_root(&forest, &shard_key.l2, &prefixes, phase_idx)
     }
 
+    /// The four phase roots a proposal for the shard of `filter` states, in
+    /// the header's order: those of [`Self::sub_shard_commitment_for_filter`]
+    /// under the unified tree (a worker that holds only its shard's subtree
+    /// cannot tell the application's root), else of
+    /// [`Self::compute_shard_root`], zero for a phase without a tree. A failed
+    /// read is an error, never a zero root. A head whose root is absent, not
+    /// unreadable, states zero as it does there: a reset can leave such a head
+    /// for good. Empty for a phase without an answer (a filter without an
+    /// application).
+    pub fn proposal_state_roots(&self, filter: &[u8]) -> Result<[Vec<u8>; 4]> {
+        let mut roots = <[Vec<u8>; 4]>::default();
+        for (phase_idx, root) in roots.iter_mut().enumerate() {
+            *root = if self.unified_tree() {
+                match self.registered_shard_of(filter) {
+                    Some((app, prefix)) => self.sub_shard_root(&app, &prefix, phase_idx)?,
+                    None => Vec::new(),
+                }
+            } else {
+                let mut app = [0u8; 32];
+                let len = filter.len().min(32);
+                app[..len].copy_from_slice(&filter[..len]);
+                let forest = self.forest.read().unwrap();
+                let mut absent = false;
+                let read = self.app_phase_root_by(&app, &self.app_prefixes(&app), |shard_id| {
+                    let (head, root) =
+                        self.read_phase_head_and_root(&forest, shard_id, phase_idx)?;
+                    absent |= head.is_some() && root.is_none();
+                    Ok(root.unwrap_or_default())
+                })?;
+                if absent {
+                    vec![0; 32]
+                } else {
+                    read
+                }
+            };
+        }
+        Ok(roots)
+    }
+
     /// A SPECIFIC sub-shard's phase commitment (vs [`compute_shard_root`], which
     /// is the app aggregate). UNIFIED mode: the in-place subtree root via
     /// [`Forest::app_subtree_root`] at the shard's canonical bit-path — a READ,
@@ -5223,8 +5307,24 @@ impl HypergraphCrdt {
             ("hyperedge", "removes") => 3,
             _ => return Vec::new(),
         };
+        // An unreadable head answers like an unreadable root.
+        self.sub_shard_root(&shard_key.l2, prefix, phase_idx)
+            .unwrap_or_else(|_| {
+                if self.unified_tree() {
+                    Vec::new()
+                } else {
+                    vec![0; 32]
+                }
+            })
+    }
+
+    /// [`Self::sub_shard_commitment`] of one phase, with a failed read as an
+    /// error. A shard without data has a root: a path that ends above it
+    /// answers. So does a store synced for this shard alone, which holds the
+    /// whole path to it. Only a node that the one above it names and the store
+    /// lacks fails here, until the store is restored.
+    fn sub_shard_root(&self, app: &[u8; 32], prefix: &[u32], phase_idx: usize) -> Result<Vec<u8>> {
         let forest = self.forest.read().unwrap();
-        let app = &shard_key.l2;
         if self.unified_tree() {
             // The shard's canonical bit-path within the app's COMPLETE prefix set
             // (handles non-uniform splits; the isolated `prefix_to_bits` is only a
@@ -5239,19 +5339,17 @@ impl HypergraphCrdt {
                     quil_forest::shard_bit_path_from_prefix(prefix)
                         .unwrap_or_else(|| quil_forest::prefix_to_bits(prefix, 6))
                 });
-            // An unreadable head answers like an unreadable root.
-            let Ok(head) = self.resolve_phase_version_checked(&forest, app, phase_idx) else {
-                return Vec::new();
-            };
-            let ver = head.unwrap_or(0);
+            let ver = self
+                .resolve_phase_version_checked(&forest, app, phase_idx)?
+                .unwrap_or(0);
             forest
                 .app_subtree_root(app, PHASES[phase_idx], ver, &bits)
                 .map(|r| r.to_vec())
-                .unwrap_or_default()
+                .map_err(|e| QuilError::ExecutionUnavailable(format!("read shard root: {e}")))
         } else {
             let sid = Forest::addr_path_shard_id(app, prefix);
-            self.read_shard_phase_root(&forest, &sid, phase_idx)
-                .to_vec()
+            let (_, root) = self.read_phase_head_and_root(&forest, &sid, phase_idx)?;
+            Ok(root.unwrap_or_default().to_vec())
         }
     }
 
@@ -5273,15 +5371,20 @@ impl HypergraphCrdt {
         phase_type: &str,
         filter: &[u8],
     ) -> Vec<u8> {
-        if filter.len() < 32 {
+        let Some((app, prefix)) = self.registered_shard_of(filter) else {
             return Vec::new();
-        }
-        let mut app = [0u8; 32];
-        app.copy_from_slice(&filter[..32]);
+        };
         let shard_key = ShardKey {
             l1: crate::addressing::get_bloom_filter_indices(&app, 256, 3),
             l2: app,
         };
+        self.sub_shard_commitment(set_type, phase_type, &shard_key, &prefix)
+    }
+
+    /// The application of a wire filter and its registered prefix, or the
+    /// filter's own without one; `None` for a filter without an application.
+    fn registered_shard_of(&self, filter: &[u8]) -> Option<([u8; 32], Vec<u32>)> {
+        let app: [u8; 32] = filter.get(..32)?.try_into().ok()?;
         // The registered prefix for this filter's shard, matched by CANONICAL
         // bit-path (NOT a byte-exact wire compare, which misses when the filter
         // and the stored prefix are in different encodings — a byte-suffix
@@ -5323,7 +5426,7 @@ impl HypergraphCrdt {
             })
             .map(|(_, p)| p.clone())
             .unwrap_or(lookup_prefix);
-        self.sub_shard_commitment(set_type, phase_type, &shard_key, &prefix)
+        Some((app, prefix))
     }
 
     /// Build a forest membership proof for one or more vertices in a
@@ -9248,6 +9351,31 @@ impl HypergraphCrdt {
                 Ok(false)
             }
         }
+    }
+
+    /// [`Self::publish_snapshot_capturing`] under the vertex adds root of
+    /// `roots`, which [`Self::proposal_state_roots`] gave for the shard of
+    /// `filter`, if they are still its roots. No commit runs from that check
+    /// to the capture, so the snapshot holds what the root commits to. This
+    /// never waits for a commit.
+    pub fn publish_proposal_snapshot(
+        &self,
+        filter: &[u8],
+        roots: &[Vec<u8>; 4],
+        frame_number: u64,
+    ) -> Result<ProposalSnapshot> {
+        let Some(_guard) = self
+            .commit_lock
+            .try_lock_to_read()
+            .map_err(|_| QuilError::ExecutionUnavailable("snapshot commit lock poisoned".into()))?
+        else {
+            return Ok(ProposalSnapshot::Busy);
+        };
+        if self.proposal_state_roots(filter)? != *roots {
+            return Ok(ProposalSnapshot::Moved);
+        }
+        self.publish_snapshot_capturing(roots[0].clone(), frame_number)?;
+        Ok(ProposalSnapshot::Published)
     }
 
     pub fn acquire_snapshot(&self, expected_root: &[u8]) -> Option<GenerationHandle> {

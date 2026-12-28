@@ -1015,6 +1015,9 @@ fn sub_shard_commitment_for_filter_matches_leader_from_partial_storage() {
         follower_x, leader_x,
         "subtree-only worker reproduces the leader's per-shard state_root from partial storage"
     );
+    // Its proposal finds every node on the path to the shard.
+    let roots = follower.proposal_state_roots(&filter_x);
+    assert_eq!(roots.expect("SYNCED-SUBTREE")[0], leader_x);
 }
 
 /// (A) unsplit app is a no-op: the bare-app filter's subtree root IS the app
