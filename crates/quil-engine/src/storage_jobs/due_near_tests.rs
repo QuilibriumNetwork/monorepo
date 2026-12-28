@@ -479,6 +479,145 @@ fn a_near_encodes_refusal_repeats_bounded_and_ends_as_it_starts() {
     );
 }
 
+/// An encode refused at critical pressure on a host of `memory`, a changed
+/// reason logged at soonest `every` after its last line, the same one
+/// hourly.
+fn refused_at_critical(memory: fn() -> HostMemory, every: Duration) -> NearWork {
+    let mut admission = strict(0, memory, running, Duration::ZERO);
+    admission.due_wait_repeat = Duration::from_secs(3600);
+    admission.near_reason_every = every;
+    let work = NearWork::ask(Box::leak(Box::new(admission)), ENCODE);
+    refused_by(&work, NearReason::CriticalPressure);
+    work
+}
+
+/// Wait until a pass refused `work` for `reason`: its waiter logs what it
+/// does of that under the same hold of the lock.
+fn refused_by(work: &NearWork, reason: NearReason) {
+    until("setup: no pass refused the encode for the reason", || {
+        let mut state = work.admission.state();
+        if state.near_refused.values().any(|by| by.reason == reason) {
+            return true;
+        }
+        state.stale = true;
+        drop(state);
+        work.admission.changed.notify_all();
+        false
+    });
+}
+
+/// Critical pressure with room for [`ENCODE`], or room for less of it once
+/// `over` is set.
+fn critical_or_over(over: &AtomicBool) -> HostMemory {
+    HostMemory {
+        capacity: Some(if over.load(Ordering::SeqCst) {
+            GIB / 2
+        } else {
+            8 * GIB
+        }),
+        ..critical_roomy()
+    }
+}
+
+/// What refuses the encode changes: a second line names the new reason and
+/// its action long before the hourly repeat, once, not per look.
+#[test]
+fn a_near_encodes_changed_refusal_is_logged_as_it_changes() {
+    static OVER: AtomicBool = AtomicBool::new(false);
+    let work = refused_at_critical(|| critical_or_over(&OVER), Duration::ZERO);
+    OVER.store(true, Ordering::SeqCst);
+    refused_by(&work, NearReason::OverCapacity);
+    println!("NEAR-REACH");
+    work.looked_again(20);
+    let lines = work.logs.lines_with(REFUSED);
+    assert_eq!(lines.len(), 2, "TAG-REASON-CHANGED: {lines:?}");
+    assert!(
+        lines[0].contains("reason=\"critical_pressure\"")
+            && lines[1].contains("reason=\"over_capacity\"")
+            && lines[1].contains("waiting does not start it"),
+        "TAG-REASON-CHANGED: {lines:?}"
+    );
+}
+
+/// Within the interval of its last line a changed reason logs nothing.
+#[test]
+fn a_near_encodes_changing_refusals_log_bounded() {
+    static OVER: AtomicBool = AtomicBool::new(false);
+    let work = refused_at_critical(|| critical_or_over(&OVER), Duration::from_secs(3600));
+    for over in [true, false, true] {
+        OVER.store(over, Ordering::SeqCst);
+        refused_by(
+            &work,
+            if over {
+                NearReason::OverCapacity
+            } else {
+                NearReason::CriticalPressure
+            },
+        );
+    }
+    println!("NEAR-REACH");
+    let lines = work.logs.lines_with(REFUSED);
+    assert_eq!(lines.len(), 1, "TAG-REASON-UNBOUNDED: {lines:?}");
+}
+
+/// A reason that changed within the interval is logged once that is over.
+#[test]
+fn a_near_encodes_early_changed_refusal_is_logged_later() {
+    static OVER: AtomicBool = AtomicBool::new(false);
+    let work = refused_at_critical(|| critical_or_over(&OVER), Duration::from_secs(2));
+    OVER.store(true, Ordering::SeqCst);
+    refused_by(&work, NearReason::OverCapacity);
+    println!("NEAR-REACH");
+    until(
+        "TAG-REASON-LOST: the changed reason was never logged",
+        || {
+            work.admission.changed.notify_all();
+            work.logs.lines_with(REFUSED).len() == 2
+        },
+    );
+}
+
+/// Near its window's end while another process keeps the turn to decide, no
+/// pass refuses the encode: its wait is logged until one does, then only
+/// what refuses it.
+#[test]
+fn a_near_encode_no_pass_refused_yet_says_it_still_waits() {
+    const STILL: &str = "still waits to start";
+    let dir = tempfile::tempdir().unwrap();
+    let other = HostLedger::open_as(dir.path(), "other").unwrap();
+    let turn = other
+        .grant_turn(Duration::ZERO)
+        .unwrap()
+        .expect("setup: the turn is taken");
+    let mut admission = strict(0, critical_roomy, running, Duration::ZERO);
+    admission.grant_patience = Duration::from_secs(3600);
+    admission.due_wait_repeat = Duration::ZERO;
+    assert!(admission.use_ledger(HostLedger::open_as(dir.path(), "short").unwrap()));
+    let work = NearWork::ask(Box::leak(Box::new(admission)), ENCODE);
+    work.looked_again(3);
+    println!("NEAR-REACH");
+    let refused = work.logs.lines_with(REFUSED);
+    assert!(refused.is_empty(), "setup: a pass refused it: {refused:?}");
+    assert!(
+        !work.logs.lines_with(STILL).is_empty(),
+        "TAG-SILENT-WAIT: near its window's end, refused by no pass, it logged nothing"
+    );
+
+    drop(turn);
+    refused_by(&work, NearReason::CriticalPressure);
+    let still = work.logs.lines_with(STILL).len();
+    work.looked_again(3);
+    assert_eq!(
+        work.logs.lines_with(STILL).len(),
+        still,
+        "TAG-TWO-LINES: refused, it logged its wait too"
+    );
+    assert!(
+        !work.logs.lines_with(REFUSED).is_empty(),
+        "TAG-NO-REFUSAL: the refusal was not logged"
+    );
+}
+
 /// Work due now under pressure, its window's end not near, waits by
 /// design: its line says from which GLOBAL frame it is tried alone, and
 /// warns of nothing.

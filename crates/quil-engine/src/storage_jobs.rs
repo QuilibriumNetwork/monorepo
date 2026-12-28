@@ -1201,6 +1201,8 @@ struct NearRefusal {
 struct NearWait {
     since: Instant,
     reason: NearReason,
+    /// The reason its last warning named.
+    logged: NearReason,
 }
 
 /// What refused work due now that fits the host's capacity,
@@ -1989,6 +1991,8 @@ pub struct Admission {
     grant_patience: Duration,
     /// [`DUE_WAIT_REPEAT`], shorter in tests.
     due_wait_repeat: Duration,
+    /// [`NEAR_REASON_EVERY`], other in tests.
+    near_reason_every: Duration,
 }
 
 /// How often work due now that still waits for memory logs that it does,
@@ -1996,6 +2000,12 @@ pub struct Admission {
 /// expected, one of hours is the node's to see (a macOS node's settlement
 /// waited hours with one line).
 const DUE_WAIT_REPEAT: Duration = Duration::from_secs(10 * 60);
+
+/// How soon after its last line work refused near its window's end logs that
+/// something else refuses it now: an encode's near span is shorter than
+/// [`DUE_WAIT_REPEAT`], so its first line's action would stay the only one
+/// named. Reasons that alternate log at most one line per this.
+const NEAR_REASON_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct State {
@@ -2377,6 +2387,7 @@ impl Admission {
             ledger_warned: AtomicBool::new(false),
             grant_patience: GRANT_PATIENCE,
             due_wait_repeat: DUE_WAIT_REPEAT,
+            near_reason_every: NEAR_REASON_EVERY,
         }
     }
 
@@ -2958,13 +2969,18 @@ impl Admission {
             if let Some(refusal) = refusal {
                 let now = Instant::now();
                 let begins = near_wait.is_none();
-                let since = near_wait.map_or(now, |wait| wait.since);
-                near_wait = Some(NearWait {
-                    since,
+                let wait = near_wait.get_or_insert(NearWait {
+                    since: now,
                     reason: refusal.reason,
+                    logged: refusal.reason,
                 });
-                if begins || now.saturating_duration_since(logged) >= self.due_wait_repeat {
+                wait.reason = refusal.reason;
+                let quiet = now.saturating_duration_since(logged);
+                let changed = wait.logged != refusal.reason && quiet >= self.near_reason_every;
+                if begins || changed || quiet >= self.due_wait_repeat {
                     logged = now;
+                    wait.logged = refusal.reason;
+                    let since = wait.since;
                     self.log_near_refused(&state, job.as_ref(), bytes, refusal, since, started);
                 }
             }
@@ -3014,8 +3030,12 @@ impl Admission {
                 self.leave(state, ticket, urgency, label, bytes, started, near_wait);
                 return None;
             }
-            // Near its window's end, what refuses it is logged instead.
-            if urgency == Urgency::Due && !is_near && logged.elapsed() >= self.due_wait_repeat {
+            // Refused near its window's end, what refuses it is logged
+            // instead; near it with no pass yet to refuse it, this is.
+            if urgency == Urgency::Due
+                && !state.near_refused.contains_key(&ticket)
+                && logged.elapsed() >= self.due_wait_repeat
+            {
                 logged = Instant::now();
                 let look = state.last_look;
                 let limit = self.limit(&state, bytes);
@@ -3130,8 +3150,8 @@ impl Admission {
             "storage job due now is refused near its window's end: `reason` is what refused it, \
              `action` what ends that. If it lasts, the window passes: a seat renews without its \
              storage registration, a settlement's storage share is withheld. Logged every 10 \
-             minutes it lasts; the job's next line with `near_refused_seconds` says it started \
-             or gave up"
+             minutes it lasts and, at most once a minute, when `reason` changes; the job's next \
+             line with `near_refused_seconds` says it started or gave up"
         );
     }
 
