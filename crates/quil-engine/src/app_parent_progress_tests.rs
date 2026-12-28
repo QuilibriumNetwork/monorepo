@@ -2,8 +2,8 @@
 //! held shut. A committee of four, each member with its own store, its real
 //! proposer and its own proof worker, votes view by view; the worker of every
 //! member ends only once the test opens the gate. A member counts as waiting
-//! once its check runs behind the shut gate or its vote is put off, never
-//! after a time.
+//! once a check it needs runs behind the shut gate or its vote is put off,
+//! never after a time.
 use super::*;
 use crate::app_engine::shield_hold_tests as hold;
 use crate::cw_app_seams::AppSeamProposer;
@@ -62,7 +62,8 @@ impl Node {
         })
     }
 
-    /// Whether it is verifying the proofs of a parent it has not executed.
+    /// Whether it is at the proofs of a parent it has not executed. It passes
+    /// here over a parent that has none to verify, too.
     fn verifies_a_parent(&self) -> bool {
         self.parents.is_executing() && self.steps.lock().unwrap().last() == Some(&Step::Proofs)
     }
@@ -164,8 +165,14 @@ impl Committee {
                     Ok(Ok(answer)) => return Did::Answered(answer),
                     Ok(Err(deferral)) => break deferral,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let checks = runs(self.marks.path()) > 0;
-                        if !self.is_open() && checks && node.verifies_a_parent() {
+                        // Over a clean tip a node only passes this step,
+                        // whatever check another member's vote started. Over
+                        // one that carries the operation the shut gate holds
+                        // it there, in a check it started or joined: the
+                        // nodes of a process share the running ones, so the
+                        // marks do not say whose check it is.
+                        let held = !self.tip.clean && runs(self.marks.path()) > 0;
+                        if !self.is_open() && held && node.verifies_a_parent() {
                             return Did::Waited("the parent's proofs, before executing it".into());
                         }
                     }
@@ -301,6 +308,36 @@ fn assert_the_shard_keeps_finalizing(
 fn a_shard_keeps_finalizing_after_a_leaders_unseen_operation() {
     let (committee, operation) = Committee::new();
     assert_the_shard_keeps_finalizing(committee, &operation, true);
+}
+
+/// The leader of the last of those views is slow over a tip that carries
+/// nothing to verify, while the members' checks run. It passes the step where
+/// a parent's proofs are verified and has no check of its own behind the
+/// gate: it proposes, and is not one that waits.
+#[test]
+fn a_leader_passing_an_empty_parents_proofs_is_not_waiting() {
+    // The tip executed for the carrying view, then the two finalized after.
+    const LAST: u32 = LATER as u32;
+    let (committee, operation) = Committee::new();
+    let passed = Arc::new(AtomicU32::new(0));
+    let (steps, count) = (committee.leader.steps.clone(), passed.clone());
+    let marks = committee.marks.path().to_path_buf();
+    *committee.leader.parents.at_step.lock().unwrap() = Some(Arc::new(move |step| {
+        steps.lock().unwrap().push(step);
+        if step == Step::Proofs && count.fetch_add(1, Ordering::SeqCst) + 1 == LAST {
+            while runs(&marks) == 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Many times what the committee waits before it looks at the step.
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }));
+    assert_the_shard_keeps_finalizing(committee, &operation, true);
+    let passed = passed.load(Ordering::SeqCst);
+    assert!(
+        passed >= LAST,
+        "setup: the leader was never slow: it passed the step {passed} times"
+    );
 }
 
 /// The same when an honest leader holds a long operation that arrived 12 s
