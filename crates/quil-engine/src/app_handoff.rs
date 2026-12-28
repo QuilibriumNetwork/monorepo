@@ -2621,6 +2621,42 @@ pub fn committed_tip_record_in(
     }))
 }
 
+/// Whether GLOBAL committed a frame of `filter`, or of a shard its state
+/// comes from: a split or merge starts a new filter at frame 0 over the
+/// frames of the shards it replaces. An error while that is not known: no
+/// GLOBAL view, or a shard of a managed application without a session yet.
+pub fn frames_committed(global: &Arc<HypergraphCrdt>, filter: &[u8]) -> Result<bool> {
+    let view = CommittedView::capture(global)?;
+    let Some(tip) = committed_tip_record_in(&view, filter)? else {
+        if handoff::legacy::pending(&view, filter)? {
+            return Ok(true);
+        }
+        if handoff::manages_application(&view, filter)? {
+            return Err(QuilError::ExecutionUnavailable(
+                "the shard has no session yet to name the shards its state comes from".into(),
+            ));
+        }
+        return Ok(false);
+    };
+    if tip.frame > 0 {
+        return Ok(true);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = vec![tip.session];
+    while let Some(session) = pending.pop() {
+        if !seen.insert(session) {
+            continue;
+        }
+        for (source, checkpoint) in handoff::origins(&view, &session)? {
+            if checkpoint.frame > 0 {
+                return Ok(true);
+            }
+            pending.push(source.id()?);
+        }
+    }
+    Ok(false)
+}
+
 /// The lowest of its own shard frames a member running `session` may still
 /// read: its base (the journal genesis), and of each same-filter origin it
 /// took over from, or was looked through to, the base and checkpoint. A
@@ -4645,6 +4681,62 @@ pub(crate) mod successor_tests {
         assert!(handoff::head(&view, &filter).unwrap().is_none());
         assert!(!retains_worker(&global, &filter, &member));
         assert_eq!(worker_retention(&global, &filter, &member), Some(false));
+    }
+
+    /// GLOBAL's word on whether a shard has a committed state: none before
+    /// its first frame, one from then on, also for a shard split from it,
+    /// and unknown without a view or before that shard has a session.
+    #[test]
+    fn frames_are_committed_from_the_first_one_and_across_a_split() {
+        let (global, state) = global_state();
+        let app = vec![0x0d; 32];
+        let halves = [false, true].map(|bit| quil_forest::encode_shard_bit_path(&app, &[bit]));
+        assert!(
+            frames_committed(&global, &app).is_err(),
+            "UNKNOWN-FRAMES-TAKEN-AS-NONE: no view"
+        );
+        commit(&global, &state, 1);
+        assert!(!frames_committed(&global, &app).unwrap());
+        let members = vec![quil_crypto::FalconSigner::generate().public_key().to_vec()];
+        let source = Session {
+            chain_id: [7; 32],
+            filter: app.clone(),
+            generation: 1,
+            genesis: quil_crypto::poseidon::hash_bytes_to_32(&[0; 32]).unwrap(),
+            base_frame: 0,
+            authorization: [0; 32],
+            members: members.clone(),
+        };
+        handoff::initialize(&state, 2, &source).unwrap();
+        commit(&global, &state, 2);
+        assert!(!frames_committed(&global, &app).unwrap());
+        assert!(
+            frames_committed(&global, &halves[0]).is_err(),
+            "UNKNOWN-FRAMES-TAKEN-AS-NONE: no session"
+        );
+        let targets = halves.iter().map(|filter| DesiredCommittee {
+            filter: filter.clone(),
+            members: members.clone(),
+        });
+        let split = handoff::schedule(&state, 3, vec![app.clone()], targets.collect()).unwrap();
+        let tip = Checkpoint {
+            frame: 3,
+            view: 5,
+            digest: [3; 32],
+            state_roots: [[1; 32]; 4],
+            history_root: [2; 32],
+        };
+        handoff::record_session_tip(&state, 4, &source.id().unwrap(), &tip).unwrap();
+        commit(&global, &state, 4);
+        assert!(frames_committed(&global, &app).unwrap());
+        let due = schedule::fence_due_frame(split.frame);
+        schedule::fence_stalled_sources(&state, due, std::slice::from_ref(&app), None).unwrap();
+        commit(&global, &state, due);
+        assert_eq!(committed_tip(&global, &halves[0]).unwrap(), Some(0));
+        assert!(
+            frames_committed(&global, &halves[0]).unwrap(),
+            "SPLIT-SHARD-TAKEN-AS-NEW"
+        );
     }
 
     /// Install `archive`'s GLOBAL records into `global` as a regular node's

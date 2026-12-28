@@ -276,11 +276,16 @@ pub fn leaf_data_at(
     Ok(out)
 }
 
-/// Seed a worker's own committed data for its full coverage filter. Unified
+/// Seed a worker's own store with its full coverage filter's data. A store
+/// that holds committed state of the shard is never written: that state is
+/// what the shard's frames built, and `source` may be older or hold records
+/// no member has. A store that cannot tell is an error. Unified
 /// workers reject unrelated addresses before retaining blobs and do not write
 /// unchanged vertices again. Legacy trees retain whole-app seed semantics.
 /// A process worker already uses its own CRDT as the source; skip that copy
 /// before enumerating blobs, including before unified mode is enabled.
+/// A failed copy leaves nothing staged: a retry would skip the rows it finds
+/// staged, and the next frame's commit would take a part of the seed.
 pub fn sync_app_shard_to_own_crdt(
     source: &HypergraphCrdt,
     own: &HypergraphCrdt,
@@ -303,8 +308,14 @@ pub fn sync_app_shard_to_own_crdt(
     } else {
         None
     };
-    if std::ptr::eq(source, own) {
+    if std::ptr::eq(source, own) || holds_committed_state(own, filter, &app, bits.as_deref())? {
         return Ok(0);
+    }
+    // The commit below would take these too, and a failure drop them.
+    if own.has_staged_mutations() {
+        return Err(QuilError::ExecutionUnavailable(
+            "the store to seed holds uncommitted rows".into(),
+        ));
     }
     let matches = |key: &[u8]| {
         key.len() == 64
@@ -318,7 +329,7 @@ pub fn sync_app_shard_to_own_crdt(
     };
     let mut copied = 0usize;
     let mut failure = None;
-    source.for_each_vertex_adds_blob_matching(&app, &matches, &mut |key, blob| {
+    let listed = source.for_each_vertex_adds_blob_matching(&app, &matches, &mut |key, blob| {
         if blob.is_empty() || failure.is_some() {
             return;
         }
@@ -339,14 +350,55 @@ pub fn sync_app_shard_to_own_crdt(
             Ok(()) => copied += 1,
             Err(error) => failure = Some(error),
         }
-    })?;
-    if let Some(error) = failure {
+    });
+    let mut outcome = listed.and(failure.map_or(Ok(()), Err));
+    if outcome.is_ok() && copied > 0 {
+        outcome = own.commit(frame_number).map(|_| ());
+    }
+    if let Err(error) = outcome {
+        own.discard_staged_mutations()?;
         return Err(error);
     }
-    if copied > 0 {
-        own.commit(frame_number)?;
-    }
     Ok(copied)
+}
+
+/// [`sync_app_shard_to_own_crdt`] for a shard GLOBAL committed no frame of.
+/// `None` once it did: `source` does not follow the shard's frames, so its
+/// records may be older than the committed state or foreign to it, and a
+/// store seeded with them would count as staged. An archive has that state.
+/// Without a handoff policy `global` records no shard's frames and is not
+/// asked. An error while `global` cannot tell.
+pub fn seed_uncommitted_shard(
+    global: Option<&std::sync::Arc<HypergraphCrdt>>,
+    source: &HypergraphCrdt,
+    own: &HypergraphCrdt,
+    filter: &[u8],
+    frame_number: u64,
+) -> quil_types::error::Result<Option<usize>> {
+    if std::ptr::eq(source, own) {
+        return Ok(Some(0));
+    }
+    let policy = quil_types::consensus::committee_handoff_policy();
+    if let Some(global) = global.filter(|_| policy.is_some()) {
+        if crate::app_handoff::frames_committed(global, filter)? {
+            return Ok(None);
+        }
+    }
+    sync_app_shard_to_own_crdt(source, own, filter, frame_number).map(Some)
+}
+
+/// Whether `own` holds committed state of the shard `filter`: a frame of it
+/// materialized, even one that left it empty, or data in the scope a seed
+/// writes, which is `bits` of the application, or all of it without them.
+fn holds_committed_state(
+    own: &HypergraphCrdt,
+    filter: &[u8],
+    app: &[u8; 32],
+    bits: Option<&[bool]>,
+) -> quil_types::error::Result<bool> {
+    let cursor = quil_store::encoding::consensus_materialized_cursor_key(filter);
+    Ok(own.read_frame_cursor(&cursor)? > 0
+        || own.holds_committed_app_state(app, bits.unwrap_or_default())?)
 }
 
 /// Split a coverage `filter` into its `(app_address(≤32B), forest sub-shard
@@ -1386,13 +1438,216 @@ mod tests {
         source.commit(4).unwrap();
         assert_eq!(
             sync_app_shard_to_own_crdt(&source, &own, &filter, 5).unwrap(),
-            1
+            0
         );
         assert_eq!(
             own.get_vertex_data_checked(&covered).unwrap(),
-            Some(b"updated".to_vec())
+            Some(b"covered".to_vec()),
+            "a seeded store keeps its state"
         );
-        assert_eq!(roots(&source), roots(&own));
+    }
+
+    const SEED_APP: [u8; 32] = [0x71; 32];
+
+    fn put(crdt: &HypergraphCrdt, address: u8, value: &[u8]) {
+        let at = Location {
+            app_address: SEED_APP,
+            data_address: [address; 32],
+        };
+        crdt.add_vertex(&at, value).unwrap();
+    }
+
+    fn get(crdt: &HypergraphCrdt, address: u8) -> Option<Vec<u8>> {
+        crdt.get_vertex_data_checked(&Location {
+            app_address: SEED_APP,
+            data_address: [address; 32],
+        })
+        .unwrap()
+    }
+
+    /// `db`'s store as a restarted process opens it.
+    fn reopened(db: &quil_store::RocksDb, unified: bool) -> HypergraphCrdt {
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let crdt = HypergraphCrdt::new(store, Arc::new(StubProver));
+        crdt.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE.to_vec(),
+        ));
+        crdt.set_unified_tree(unified);
+        crdt
+    }
+
+    /// The master's store may hold an older value of a record, or one no
+    /// member has. Neither reaches a store with the shard's committed state,
+    /// in one tree or per shard, also before a restarted process has set the
+    /// unified flag again.
+    #[test]
+    fn a_seed_leaves_committed_state_as_it_is() {
+        let split: Vec<Vec<u32>> = (0..64).map(|i| vec![i]).collect();
+        for (committed, flag, prefixes) in [
+            (true, true, None),
+            (true, false, None),
+            (false, false, None),
+            (false, false, Some(split)),
+        ] {
+            let case = format!("{committed} {flag} {}", prefixes.is_some());
+            let (_, source) = seed_test_crdt(true);
+            put(&source, 1, b"older");
+            put(&source, 2, b"extra");
+            source.commit(1).unwrap();
+            let (db, own) = seed_test_crdt(committed);
+            if let Some(prefixes) = &prefixes {
+                own.set_app_shard_prefixes(SEED_APP, prefixes.clone());
+            }
+            put(&own, 1, b"newer");
+            own.commit(4).unwrap();
+            drop(own);
+            let own = reopened(&db, flag);
+            if let Some(prefixes) = prefixes {
+                own.set_app_shard_prefixes(SEED_APP, prefixes);
+            }
+            let before = db.inner().latest_sequence_number();
+            let copied = sync_app_shard_to_own_crdt(&source, &own, &SEED_APP, 0).unwrap();
+            assert_eq!(
+                (copied, get(&own, 1), get(&own, 2)),
+                (0, Some(b"newer".to_vec()), None),
+                "SEED-OVER-COMMITTED-STATE: {case}"
+            );
+            assert_eq!(db.inner().latest_sequence_number(), before, "{case}");
+        }
+    }
+
+    /// Frames that left the shard empty committed a state too.
+    #[test]
+    fn a_seed_leaves_a_shard_its_frames_left_empty() {
+        let (_, source) = seed_test_crdt(true);
+        put(&source, 2, b"extra");
+        source.commit(1).unwrap();
+        let (_, own) = seed_test_crdt(true);
+        let cursor = quil_store::encoding::consensus_materialized_cursor_key(&SEED_APP);
+        own.commit_with_frame_cursor(3, &cursor).unwrap();
+        let copied = sync_app_shard_to_own_crdt(&source, &own, &SEED_APP, 0).unwrap();
+        assert_eq!((copied, get(&own, 2)), (0, None), "SEED-OVER-EMPTY-STATE");
+    }
+
+    /// A new assignment is seeded beside the shard of the same application
+    /// the store already holds, whose state stays.
+    #[test]
+    fn a_new_assignment_is_seeded_beside_a_held_shard() {
+        let (_, source) = seed_test_crdt(true);
+        put(&source, 0x01, b"older");
+        put(&source, 0x81, b"assigned");
+        source.commit(1).unwrap();
+        let (_, own) = seed_test_crdt(true);
+        put(&own, 0x01, b"newer");
+        own.commit(4).unwrap();
+        let assigned = quil_forest::encode_shard_bit_path(&SEED_APP, &[true]);
+        assert_eq!(
+            sync_app_shard_to_own_crdt(&source, &own, &assigned, 0).unwrap(),
+            1,
+            "NEW-ASSIGNMENT-NOT-SEEDED"
+        );
+        assert_eq!(get(&own, 0x81), Some(b"assigned".to_vec()));
+        assert_eq!(get(&own, 0x01), Some(b"newer".to_vec()));
+        assert_eq!(
+            own.sub_shard_commitment_for_filter("vertex", "adds", &assigned),
+            source.sub_shard_commitment_for_filter("vertex", "adds", &assigned),
+        );
+    }
+
+    /// A copy that fails on a row or at its commit stages nothing, so the
+    /// next frame's commit takes no part of it and a retry copies every row.
+    #[test]
+    fn a_failed_seed_leaves_nothing_staged() {
+        let (_, source) = seed_test_crdt(true);
+        put(&source, 1, b"one");
+        put(&source, 2, b"two");
+        source.commit(1).unwrap();
+        for case in ["row", "commit"] {
+            let store = Arc::new(quil_hypergraph::testing::MemStore::new());
+            let own = HypergraphCrdt::new(store.clone(), Arc::new(StubProver));
+            own.set_unified_tree(true);
+            if case == "row" {
+                // Every record but the first one read fails.
+                let mut first: Option<Vec<u8>> = None;
+                store.fail_vertex_reads_where(Some(Box::new(move |key: &[u8]| {
+                    first.get_or_insert_with(|| key.to_vec()).as_slice() != key
+                })));
+            } else {
+                store.fail_commit_setup(true, false);
+            }
+            let failed = sync_app_shard_to_own_crdt(&source, &own, &SEED_APP, 0);
+            store.fail_vertex_reads_where(None);
+            store.fail_commit_setup(false, false);
+            assert!(failed.is_err(), "seed_setup: {case}: {failed:?}");
+            let staged = own.has_staged_mutations();
+            let retried = sync_app_shard_to_own_crdt(&source, &own, &SEED_APP, 0);
+            assert!(
+                !staged && matches!(retried, Ok(2)),
+                "FAILED-SEED-LEFT-ROWS: {case}: staged {staged}, retry {retried:?}"
+            );
+            assert_eq!(get(&own, 1), Some(b"one".to_vec()), "{case}");
+            assert_eq!(get(&own, 2), Some(b"two".to_vec()), "{case}");
+        }
+    }
+
+    /// Rows something else staged are neither committed nor dropped.
+    #[test]
+    fn a_seed_waits_for_rows_staged_by_others() {
+        let (_, source) = seed_test_crdt(true);
+        put(&source, 1, b"one");
+        source.commit(1).unwrap();
+        let (_, own) = seed_test_crdt(true);
+        put(&own, 2, b"staged");
+        let copied = sync_app_shard_to_own_crdt(&source, &own, &SEED_APP, 0);
+        assert!(
+            copied.is_err() && own.has_staged_mutations() && get(&own, 1).is_none(),
+            "SEED-TOOK-STAGED-ROWS: {copied:?}"
+        );
+    }
+
+    /// A store that cannot say whether it holds the shard is not written:
+    /// its cursor or a tree's head cannot be read, or its tree's root is lost.
+    #[test]
+    fn a_store_that_cannot_be_read_is_not_seeded() {
+        let (_, source) = seed_test_crdt(true);
+        put(&source, 1, b"older");
+        source.commit(1).unwrap();
+        let cursor = quil_store::encoding::consensus_materialized_cursor_key(&SEED_APP);
+        for case in ["cursor", "head", "root"] {
+            for flag in [true, false] {
+                let (db, own) = seed_test_crdt(true);
+                put(&own, 1, b"newer");
+                own.commit(4).unwrap();
+                drop(own);
+                let inner = db.inner();
+                let forest = quil_forest::Forest::with_namespace(
+                    db.inner(),
+                    quil_store::FOREST_NAMESPACE.to_vec(),
+                );
+                let put_head = |version| {
+                    forest
+                        .head_version_put(&SEED_APP, quil_forest::PHASES[0], version)
+                        .unwrap()
+                };
+                match case {
+                    "cursor" => inner.put(&cursor, b"bad").unwrap(),
+                    "head" => inner.put(put_head(1).0, b"bad").unwrap(),
+                    _ => {
+                        // A head no root was written at.
+                        let (key, value) = put_head(99);
+                        inner.put(key, value).unwrap();
+                    }
+                }
+                let own = reopened(&db, flag);
+                let before = db.inner().latest_sequence_number();
+                let copied = sync_app_shard_to_own_crdt(&source, &own, &SEED_APP, 0);
+                assert!(
+                    copied.is_err() && db.inner().latest_sequence_number() == before,
+                    "SEED-INTO-UNREADABLE-STORE: {case} {flag} {copied:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1707,6 +1962,25 @@ mod tests {
             has_committed_shard_data(&target, &filter),
             Some(false),
             "but the subtree is not staged"
+        );
+        // Nor is a part of it seeded that no leaf has reached yet.
+        let part = vec![true, false, true, false, false, false, true];
+        assert_eq!(
+            target.unified_subtree_leaf_count_checked("vertex", "adds", &app, &part),
+            Some(0)
+        );
+        let (_, older) = open();
+        let at = Location {
+            app_address: app,
+            data_address: [0xa3; 32],
+        };
+        older.add_vertex(&at, b"older").unwrap();
+        older.commit(1).unwrap();
+        let part = quil_forest::encode_shard_bit_path(&app, &part);
+        assert_eq!(
+            sync_app_shard_to_own_crdt(&older, &target, &part, 0).unwrap(),
+            0,
+            "SEED-INTO-UNFINISHED-DOWNLOAD"
         );
         let rest = blob(&plan, 2);
         target.apply_sync_chunk(&mut plan, &rest).unwrap();

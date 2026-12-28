@@ -7317,6 +7317,45 @@ impl HypergraphCrdt {
             .or_else(|| Self::tree_is_empty(&forest, app, phase_idx, head).then_some(0))
     }
 
+    /// Whether this store holds committed state of `app` under `bit_path`: a
+    /// leaf in any phase, or the part of one a download has installed so far.
+    /// Read from the trees this CRDT commits `app` to: its one tree, which a
+    /// store past the unified cutover has before the flag is set again, and
+    /// while the flag is off its per-shard trees too, whatever `bit_path`. A
+    /// part that cannot be read is an error, never an empty subtree.
+    pub fn holds_committed_app_state(&self, app: &[u8; 32], bit_path: &[bool]) -> Result<bool> {
+        if self.sync_incomplete(app, bit_path)? {
+            return Ok(true);
+        }
+        let mut trees = vec![(app.to_vec(), bit_path)];
+        if !self.unified_tree() {
+            let prefixes = self.app_prefixes(app);
+            let split = prefixes.iter().filter(|prefix| !prefix.is_empty());
+            trees.extend(split.map(|p| (Forest::addr_path_shard_id(app, p), &[][..])));
+        }
+        let forest = self.forest.read().unwrap();
+        for (tree, bits) in trees {
+            for (phase_idx, phase) in PHASES.iter().enumerate() {
+                let head = self.resolve_phase_version_checked(&forest, &tree, phase_idx)?;
+                // A migrated tree at version 0 has no head marker.
+                let leaves = forest
+                    .app_subtree_leaf_count_checked(&tree, *phase, head.unwrap_or(0), bits)
+                    .map_err(|e| QuilError::ExecutionUnavailable(format!("count leaves: {e}")))?;
+                match leaves {
+                    Some(0) => {}
+                    Some(_) => return Ok(true),
+                    None if Self::tree_is_empty(&forest, &tree, phase_idx, head) => {}
+                    None => {
+                        return Err(QuilError::ExecutionUnavailable(
+                            "the store lost the root of a committed tree".into(),
+                        ))
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// DEEP-BIFURCATION split PROPOSAL: compute a shard's MEANINGFUL
     /// split children as bit-path shard filters. Runs
     /// [`Forest::first_split_bifurcation`] on the app tree from the shard's
