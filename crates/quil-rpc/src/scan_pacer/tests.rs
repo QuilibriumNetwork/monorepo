@@ -153,10 +153,46 @@ async fn parallel_scans_too_large_to_share_one_rate_all_end() {
     );
 }
 
+/// The page a caller asks for after its idle time, and is refused.
+#[derive(Clone, Copy, PartialEq)]
+enum Stale {
+    None,
+    /// Of an abandoned scan the pacer has dropped.
+    Pruned,
+    /// Of an abandoned scan the pacer has yet to drop.
+    Unpruned,
+}
+
+const ABANDONED: Id = [9; 32];
+
+async fn abandon_a_scan(pacer: &Arc<ScanPacer>) {
+    let turn = pacer.turn(visitor(1), &page_after(0, ABANDONED, 8)).await;
+    let page = Page {
+        snapshot: ABANDONED,
+        cursor: Some(id(8)),
+        coins: 8,
+        total: Some(COINS),
+        bytes: 8 * COIN_BYTES,
+        has_more: true,
+    };
+    turn.served(page, |_| Some(SCAN_MAX_AGE));
+}
+
+/// Ask for the abandoned scan's next page; `kept` is whether the pacer still
+/// holds that scan.
+async fn ask_for_a_stale_page(pacer: &Arc<ScanPacer>, kept: bool) {
+    let holds = (pacer.state.lock().accounts.values())
+        .flat_map(|account| &account.scans)
+        .any(|scan| scan.snapshot == ABANDONED);
+    assert_eq!(holds, kept, "premise: whether the scan is pruned");
+    let turn = pacer.turn(visitor(1), &page_after(8, ABANDONED, 8)).await;
+    turn.answered(&Err(Status::unavailable("expired")), |_| None);
+}
+
 /// A caller scanning on a schedule makes up for the waits while it is idle,
-/// so counting reports the delays pacing makes, scan by scan.
-#[tokio::test(start_paused = true)]
-async fn idle_time_between_scans_is_not_counted_as_refill() {
+/// so counting reports the delays pacing makes, scan by scan, also when it
+/// asks for a `stale` page before each new scan.
+async fn scheduled_scans_are_counted_as_paced(stale: Stale) {
     const COINS: u64 = 2_000;
     // A scan's bytes take 1,900 s to refill, and the burst holds one scan.
     const BYTES: u64 = COINS * COIN_BYTES;
@@ -173,10 +209,22 @@ async fn idle_time_between_scans_is_not_counted_as_refill() {
             let took = scan(&pacer, visitor(1), SNAPSHOT, COINS, 8, takes).await;
             assert!(took.is_some(), "premise: the scan ends");
             let next = began + Duration::from_secs(*next);
-            assert!(Instant::now() < next, "premise: the caller is idle");
+            assert!(
+                Instant::now() + SCAN_IDLE < next,
+                "premise: the caller is idle until its scans are forgotten"
+            );
+            if stale != Stale::None {
+                abandon_a_scan(&pacer).await;
+            }
             tokio::time::sleep_until(next).await;
+            if stale == Stale::Unpruned {
+                ask_for_a_stale_page(&pacer, true).await;
+            }
             let report = pacer.take(&Traffic::new()).unwrap();
             waited.push(report.delay.as_secs());
+            if stale == Stale::Pruned {
+                ask_for_a_stale_page(&pacer, false).await;
+            }
         }
         delays.push(waited);
     }
@@ -189,6 +237,21 @@ async fn idle_time_between_scans_is_not_counted_as_refill() {
         (counted.iter().zip(paced)).all(|(counted, paced)| counted.abs_diff(*paced) <= 10),
         "idle time was credited: counted {counted:?} s, paced {paced:?} s"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_time_between_scans_is_not_counted_as_refill() {
+    scheduled_scans_are_counted_as_paced(Stale::None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_time_before_a_stale_page_is_not_counted_as_refill() {
+    scheduled_scans_are_counted_as_paced(Stale::Pruned).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_time_before_an_unpruned_scans_page_is_not_counted_as_refill() {
+    scheduled_scans_are_counted_as_paced(Stale::Unpruned).await;
 }
 
 struct NoFrames;

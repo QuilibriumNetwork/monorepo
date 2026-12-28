@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use quil_config::{ScanPacing, DEFAULT_SCAN_BURST_BYTES, DEFAULT_SCAN_BYTES_PER_HOUR};
+use quil_hypergraph::snapshot::SCAN_IDLE;
 use quil_types::proto::{global, node};
 use quil_types::store::scan_page_entries;
 use tokio::time::Instant;
@@ -120,6 +121,14 @@ struct Scan {
     owed_before: Duration,
 }
 
+impl Scan {
+    /// Nobody pages it any more: a page that would continue it is of a scan
+    /// not known.
+    fn forgotten(&self, now: Duration) -> bool {
+        self.in_flight == 0 && now.saturating_sub(self.used) >= SCAN_IDLE
+    }
+}
+
 /// One caller.
 struct Account {
     /// When the refill has paid for everything the caller took.
@@ -145,9 +154,9 @@ impl Account {
 
     /// The scan a page after `after` continues: one whose last answer ended
     /// there, else one that asked for this page before.
-    fn find(&mut self, snapshot: &Id, after: Option<Id>) -> Option<&mut Scan> {
+    fn find(&mut self, snapshot: &Id, after: Option<Id>, now: Duration) -> Option<&mut Scan> {
         let rank = |scan: &Scan| {
-            if scan.snapshot != *snapshot {
+            if scan.snapshot != *snapshot || scan.forgotten(now) {
                 None
             } else if scan.next == after && scan.in_flight == 0 {
                 Some(0)
@@ -197,10 +206,7 @@ impl State {
     /// Forget scans nobody pages and callers with nothing left to remember.
     fn prune(&mut self, now: Duration) {
         self.accounts.retain(|_, account| {
-            account.scans.retain(|scan| {
-                scan.in_flight > 0
-                    || now.saturating_sub(scan.used) < quil_hypergraph::snapshot::SCAN_IDLE
-            });
+            account.scans.retain(|scan| !scan.forgotten(now));
             account.pages > 0
                 || !account.scans.is_empty()
                 || account.clock > now + account.late(now)
@@ -316,8 +322,12 @@ impl ScanPacer {
             .get_mut(&turn.visitor.caller)
             .and_then(|account| {
                 let clock = account.clock;
+                let late = account.late(now);
                 account.used = now;
-                let scan = account.find(snapshot, turn.after)?;
+                let Some(scan) = account.find(snapshot, turn.after, now) else {
+                    account.owed = late;
+                    return None;
+                };
                 turn.scan = Some(scan.serial);
                 turn.ends_known = scan.ends.is_some();
                 let pause = self.pause(clock, scan, turn.entries, now);
