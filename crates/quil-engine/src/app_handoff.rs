@@ -842,6 +842,17 @@ impl ParentSource {
 }
 
 impl ParentSource {
+    /// The session's read of a selected parent that is not materialized here:
+    /// `parents` executes it privately, then [`Self::read_private`].
+    pub(crate) fn execute_private(
+        &self,
+        parents: &crate::app_engine::AppParentExecutor,
+        context: ProposalContext,
+    ) -> Result<AuthorizedParent> {
+        let parent = parents.prepare(context.parent, context.parent_view)?;
+        self.read_private(context, &parent)
+    }
+
     /// Checkpoint of a selected parent executed privately over the materialized
     /// tip: the committed checkpoint extended by exactly that frame, with roots
     /// and outgoing history read from the private branch. Caches nothing.

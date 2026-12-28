@@ -509,6 +509,25 @@ fn active_registry() -> Arc<crate::test_support::TestProverRegistry> {
     ))
 }
 
+/// Store an empty GLOBAL frame `number`.
+fn put_global(store: &quil_store::RocksClockStore, number: u64) {
+    let txn = store.new_transaction(false).unwrap();
+    store
+        .put_global_clock_frame(
+            &GlobalFrame {
+                header: Some(GlobalFrameHeader {
+                    frame_number: number,
+                    output: vec![7; 516],
+                    ..Default::default()
+                }),
+                requests: vec![],
+            },
+            txn.as_ref(),
+        )
+        .unwrap();
+    txn.commit().unwrap();
+}
+
 /// A member that missed a notarized parent's body refuses every child of it:
 /// no peer serves bodies and archives hold only finalized frames. Once the
 /// body arrives on the block channel, stored as peer ingress stores it, the
@@ -1320,21 +1339,7 @@ fn a_leader_extends_an_anchored_parent_only_from_above_its_anchor() {
         let db = quil_store::RocksDb::open_in_memory().unwrap();
         let store = Arc::new(quil_store::RocksClockStore::new(db.inner()));
         if anchor > 0 {
-            let txn = store.new_transaction(false).unwrap();
-            store
-                .put_global_clock_frame(
-                    &GlobalFrame {
-                        header: Some(GlobalFrameHeader {
-                            frame_number: anchor,
-                            output: vec![7; 516],
-                            ..Default::default()
-                        }),
-                        requests: vec![],
-                    },
-                    txn.as_ref(),
-                )
-                .unwrap();
-            txn.commit().unwrap();
+            put_global(&store, anchor);
         }
         let resolved = crate::app_engine::resolve_global_anchor(&*store).0;
         assert_eq!(
@@ -2375,7 +2380,15 @@ fn built(proposal: Option<(Digest, Vec<u8>)>) -> Option<(u64, Vec<u8>)> {
 
 /// A proposing leader over `rig`, and its executor.
 fn proposing(rig: &Rig) -> (crate::cw_app_seams::AppSeamProposer, Arc<AppParentExecutor>) {
-    let led = leader_with(rig, rig.clock.clone(), active_registry());
+    proposing_as(rig, active_registry())
+}
+
+/// [`proposing`] with the provers of `registry`.
+fn proposing_as(
+    rig: &Rig,
+    registry: Arc<dyn ProverRegistry>,
+) -> (crate::cw_app_seams::AppSeamProposer, Arc<AppParentExecutor>) {
+    let led = leader_with(rig, rig.clock.clone(), registry);
     let parents = Arc::new(executor_led(
         rig,
         rig.clock.clone(),
@@ -2724,6 +2737,125 @@ fn a_session_turn_over_an_unreadable_tip_is_held_for_seconds_then_given_up() {
             Some((2, digest.as_ref().to_vec())),
             "TURN LOST: the tip is readable, committed parent read: {committed}"
         );
+    }
+}
+
+/// A leader over `rig`: of a host without a committee session, or of one whose
+/// parents are read as the engine's session host reads them.
+fn turn_host(rig: &Rig, session: bool) -> Box<dyn quil_cw_consensus::adapters::GlobalProposer> {
+    let (inner, parents) = proposing_as(rig, one_active_prover(rig));
+    if session {
+        Box::new(session_voter(rig, parents, inner))
+    } else {
+        Box::new(inner.with_private_parents(parents, true))
+    }
+}
+
+/// How `proposer`'s turn at `view` over `parent` ends, asked as the consensus
+/// adapter asks: after how long, and with a proposal or given up. `change`
+/// happens once the turn was held for its time.
+fn turn_end(
+    proposer: &dyn quil_cw_consensus::adapters::GlobalProposer,
+    parent: Digest,
+    session: bool,
+    view: u64,
+    change: Option<(std::time::Duration, &dyn Fn())>,
+) -> (std::time::Duration, bool) {
+    let context = quil_cw_consensus::adapters::ProposalContext {
+        epoch: u64::from(session),
+        ..turn(parent, RANK, view)
+    };
+    let mut held = std::time::Duration::ZERO;
+    loop {
+        if let Some((_, happens)) = change.filter(|(at, _)| *at == held) {
+            happens();
+        }
+        let proposal = proposer.propose_with_context(context);
+        if proposal.is_some() {
+            assert_eq!(built(proposal), Some((2, parent.as_ref().to_vec())));
+            return (held, true);
+        }
+        match proposer.propose_retry() {
+            Some(wait) if held < std::time::Duration::from_secs(20) => held += wait,
+            _ => return (held, false),
+        }
+    }
+}
+
+/// A parent this leader executes privately, under the cadence gate until the
+/// next GLOBAL frame lands: a session's turn is held for the adapter's 20 s
+/// and builds at the first ask after that frame, as a turn without one.
+#[test]
+fn a_paced_session_turn_over_a_private_parent_builds_no_later_than_a_plain_one() {
+    use std::time::Duration;
+    const ANCHOR: u64 = 4;
+    let lands = Duration::from_secs(5);
+    let late = |session: bool| {
+        let rig = rig();
+        put_global(&rig.clock, ANCHOR);
+        let (frame, digest) = parent(&rig, ANCHOR);
+        offer(&rig, &frame);
+        let host = turn_host(&rig, session);
+        assert_eq!(
+            turn_end(host.as_ref(), digest, session, RANK + 1, None),
+            (Duration::from_secs(20), false),
+            "GIVEN UP: session {session}"
+        );
+        let next = || put_global(&rig.clock, ANCHOR + 1);
+        let (held, built) = turn_end(
+            host.as_ref(),
+            digest,
+            session,
+            RANK + 2,
+            Some((lands, &next)),
+        );
+        assert!(built, "TURN LOST: session {session}, held {held:?}");
+        held - lands
+    };
+    let (plain, session) = (late(false), late(true));
+    assert_eq!(plain, Duration::ZERO);
+    assert!(
+        session <= plain,
+        "BUILT LATE: {session:?} after the GLOBAL frame, plain {plain:?}"
+    );
+}
+
+/// A parent whose body this leader lacks. One that arrives within the wait for
+/// a committed parent is built on when that ends, with a session or without.
+/// After it a session gives the turn up, for the reason at `PARENT_WAITS` in
+/// the handoff automaton, where a host without one holds it for 20 s; its next
+/// turn builds on the body.
+#[test]
+fn a_session_turn_ends_with_the_parent_wait_when_the_parent_body_is_missing() {
+    use std::time::Duration;
+    for session in [false, true] {
+        for (arrives, ends) in [
+            (Some(2), (PARENT_WAIT, true)),
+            (Some(5), (Duration::from_secs(5), true)),
+            (None, (Duration::from_secs(20), false)),
+        ] {
+            let rig = rig();
+            let (frame, digest) = parent(&rig, 0);
+            let host = turn_host(&rig, session);
+            let body = || {
+                offer(&rig, &frame);
+            };
+            let change = arrives.map(|at| (Duration::from_secs(at), &body as &dyn Fn()));
+            let early = session && arrives != Some(2);
+            assert_eq!(
+                turn_end(host.as_ref(), digest, session, RANK + 1, change),
+                if early { (PARENT_WAIT, false) } else { ends },
+                "TURN END: session {session}, body after {arrives:?} s"
+            );
+            if early {
+                body();
+                assert_eq!(
+                    turn_end(host.as_ref(), digest, session, RANK + 2, None),
+                    (PARENT_WAIT, true),
+                    "TURN LOST: the body is here, first awaited for {arrives:?} s"
+                );
+            }
+        }
     }
 }
 
@@ -4561,9 +4693,7 @@ fn session_voter_after(
         .with_private_reader(Some(Arc::new(
             move |context: quil_cw_consensus::adapters::ProposalContext| {
                 before_private();
-                parents
-                    .prepare(context.parent, context.parent_view)
-                    .and_then(|parent| source.read_private(context, &parent))
+                source.execute_private(&parents, context)
             },
         )))
 }

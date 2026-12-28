@@ -54,6 +54,10 @@ pub struct HandoffProposer {
     read_private_checkpoint: Option<CheckpointReader>,
     /// View whose parent this leader could not read yet, and how often it asked.
     parent_waits: std::sync::Mutex<(u64, u32)>,
+    /// The last view whose waits for the committed parent were spent. Its
+    /// later asks read the private parent at once: waiting again, each would
+    /// reach the data proposer seconds after the one before.
+    waited_view: std::sync::Mutex<Option<u64>>,
     /// Where this member's reasons for declining and refusing are noted.
     liveness: Option<Arc<Liveness>>,
     /// Re-sealing ([`Self::with_seal_parents`]): the proposal bodies this
@@ -133,9 +137,11 @@ fn short(digest: &[u8; 32]) -> String {
 /// A new view opens when its parent is notarized; the leader materializes that
 /// parent only once it is finalized, moments later. It asks again this many
 /// times (250 ms apart) before giving the view up, so a member that is really
-/// behind costs the committee seconds, not its whole leader timeout. The
-/// data proposer's own waits for the parent count here too
-/// ([`GlobalProposer::lacks_parent`]).
+/// behind costs the committee seconds, not its whole leader timeout. A parent
+/// body it lacks ends the turn here too, though it may still arrive: no peer
+/// serves bodies, and a later leader holding this one re-sends it only once
+/// this view is nullified. The data proposer's own waits for the parent count
+/// here too ([`GlobalProposer::lacks_parent`]).
 const PARENT_WAITS: u32 = 12;
 
 /// The refusal of a proposal whose body has not reached this member.
@@ -231,6 +237,7 @@ impl HandoffProposer {
             read_private_parent: None,
             read_private_checkpoint: None,
             parent_waits: std::sync::Mutex::new((0, 0)),
+            waited_view: std::sync::Mutex::new(None),
             liveness: None,
             seal_parents: None,
             checkpoint_votes: None,
@@ -885,7 +892,11 @@ impl GlobalProposer for HandoffProposer {
         }
         let waited = {
             let waits = self.parent_waits.lock().unwrap();
-            waits.0 == context.view && waits.1 >= PARENT_WAITS
+            let mut spent = self.waited_view.lock().unwrap();
+            if waits.0 == context.view && waits.1 >= PARENT_WAITS {
+                *spent = Some(context.view);
+            }
+            *spent == Some(context.view)
         };
         let (parent, committed) = match self.parent_or_private(context, waited) {
             Ok(parent) => parent,

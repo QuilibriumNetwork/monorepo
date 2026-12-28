@@ -1115,6 +1115,53 @@ fn a_paced_data_turn_is_not_ended_by_the_parent_waits() {
     }
 }
 
+/// A data proposer that declines every turn, asks to be asked again, and
+/// counts how often it was.
+#[derive(Default)]
+struct CountedPaced(AtomicUsize);
+impl GlobalProposer for CountedPaced {
+    fn propose(&self, _: u64, _: Digest) -> Option<(Digest, Vec<u8>)> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+    fn verify(&self, _: u64, _: Digest, _: Digest, _: Option<Vec<u8>>) -> bool {
+        false
+    }
+    fn propose_retry(&self) -> Option<Duration> {
+        Some(Duration::from_millis(250))
+    }
+}
+
+/// A turn over a parent only a private execution reads waits for the
+/// committed one once. After that every ask reaches the data proposer, which
+/// would otherwise learn seconds late that what it waits for has come. The
+/// next view waits for its own parent again.
+#[test]
+fn a_turn_waits_for_the_committed_parent_once() {
+    let (session, _) = session();
+    let parent = genesis(&session);
+    let ctx = context(&session, &parent, 1);
+    let paced = Arc::new(CountedPaced::default());
+    let proposer = HandoffProposer::new(paced.clone(), session, reader(Arc::new(Mutex::new(None))))
+        .unwrap()
+        .with_private_reader(Some(reader(Arc::new(Mutex::new(Some(parent))))));
+    for view in [1, 2] {
+        let turn = ProposalContext { view, ..ctx };
+        let before = paced.0.load(Ordering::SeqCst);
+        let ask = || {
+            assert!(proposer.propose_with_context(turn).is_none());
+            assert!(proposer.propose_retry().is_some(), "PACED TURN LOST");
+            paced.0.load(Ordering::SeqCst) - before
+        };
+        for _ in 0..12 {
+            assert_eq!(ask(), 0, "NOT WAITED: view {view}");
+        }
+        for asked in 1..=20 {
+            assert_eq!(ask(), asked, "WAITED AGAIN: view {view}");
+        }
+    }
+}
+
 /// A leader behind for longer than its parent waits (its committed GLOBAL
 /// view withheld while a state sync installs) gives its turn up at the
 /// first ask; one that is not behind waits for its parent as before, and
