@@ -7705,7 +7705,12 @@ impl AppConsensusEngine {
                 .get_shard_clock_frame(&self.filter, number - 1, false)
             {
                 Ok(frame) => Some(frame),
-                Err(QuilError::NotFound(_)) => return Ok(()),
+                Err(QuilError::NotFound(_)) => {
+                    return Err(QuilError::ExecutionUnavailable(format!(
+                        "frame {}, which the committed tip follows, is not stored here",
+                        number - 1
+                    )))
+                }
                 Err(error) => return Err(error),
             }
         } else {
@@ -7844,6 +7849,132 @@ impl AppConsensusEngine {
             retry_secs = self.fence_reanchor.retry().as_secs(), scope = scope, action = action, "{wait}");
     }
 
+    /// Drop the fee window and the finalized records above frame `kept`.
+    fn discard_records_above(&self, kept: u64) -> Result<()> {
+        let _ = self.fee_manager.rewind_to_frame(&self.filter, kept);
+        if let Some(directory) = self.finalized_records_directory() {
+            crate::cw_app_seams::FinalizedRecords::open(directory)
+                .map_err(|e| QuilError::Internal(format!("open finalized app frames: {e}")))?
+                .discard_above(kept);
+        }
+        Ok(())
+    }
+
+    /// Whether the re-anchor `marker` owes only the execution of `anchor`
+    /// again: `anchor` is the marker's fence, this shard's stored cursor and
+    /// its clock head.
+    fn reapplies_tip(
+        &self,
+        marker: &crate::app_handoff::ReanchorMarker,
+        anchor: &quil_types::proto::global::AppShardFrame,
+    ) -> Result<bool> {
+        let Some(header) = anchor.header.as_ref() else {
+            return Ok(false);
+        };
+        let number = header.frame_number;
+        if marker.fence != number
+            || marker.from_cursor != number
+            || self.load_materialized_cursor()? != number
+        {
+            return Ok(false);
+        }
+        let head = self
+            .stored_head()?
+            .and_then(|head| head.header)
+            .filter(|head| head.frame_number == number);
+        Ok(head.is_some_and(|head| head.output == header.output))
+    }
+
+    /// Get ready to execute the stored tip `number` again over the state
+    /// before it. The tip, the clock head, the stored cursor and the marker
+    /// all stay until that execution commits ([`Self::finish_reapplied_tip`]):
+    /// a stop before then leaves what [`Self::reopen_at_tip`] starts from, so
+    /// no archive has to serve the tip.
+    fn reapply_tip(&mut self, number: u64) -> Result<()> {
+        let shard = self
+            .execution_engine
+            .as_ref()
+            .map(|manager| manager.crdt())
+            .ok_or_else(|| {
+                QuilError::ExecutionUnavailable("a re-anchor needs shard state".into())
+            })?;
+        crate::app_handoff::delete_frame_records(
+            &shard,
+            self.clock_store.as_ref(),
+            &self.filter,
+            number,
+            number,
+        )?;
+        let before = number.saturating_sub(1);
+        self.discard_records_above(before)?;
+        self.set_materialized_frame(before);
+        self.restart_prewarm_past_install(before);
+        self.shard_frame_number = before;
+        self.drop_held_chain_state();
+        self.fence_reanchor.reapplying = Some(number);
+        // The frame an earlier attempt's wait was for went with the rest.
+        if let Some(wait) = self.proof_wait.take() {
+            self.log_proof_wait_end(wait, before, proof_wait_now());
+        }
+        Ok(())
+    }
+
+    /// An attempt to execute the tip that [`Self::reapply_tip`] made ready
+    /// ended without executing it, in the installation or on the retry timer.
+    /// While it waits for its proofs the timer executes it; any other end
+    /// leaves the engine at the tip its stores still name, where a later look
+    /// tries again. An engine or stores moved elsewhere since stay there.
+    fn leave_unapplied_tip(&mut self) {
+        let Some(number) = self.fence_reanchor.reapplying else {
+            return;
+        };
+        if self.proof_wait.is_some_and(|wait| wait.frame == number) {
+            return;
+        }
+        self.fence_reanchor.reapplying = None;
+        let moved = self
+            .load_materialized_cursor()
+            .is_ok_and(|stored| stored != number);
+        if self.last_materialized_frame + 1 == number && !moved {
+            self.set_materialized_frame(number);
+            self.shard_frame_number = number;
+        }
+    }
+
+    /// The tip [`Self::reapply_tip`] made ready was executed and committed:
+    /// its re-anchor is no longer owed. A marker that cannot be cleared stays
+    /// owed, and the tip is executed once more.
+    fn finish_reapplied_tip(&mut self) {
+        if self.fence_reanchor.reapplying.take().is_none() {
+            return;
+        }
+        let cleared =
+            crate::app_handoff::clear_reanchor_marker(self.clock_store.as_ref(), &self.filter)
+                .and_then(|()| {
+                    crate::app_handoff::clear_dropped_lineage(
+                        self.clock_store.as_ref(),
+                        &self.filter,
+                    )
+                });
+        self.tip_gate.forget_tries();
+        if let Err(error) = cleared {
+            if let Some(attempts) = bounded_warn::due(TIP_MARKER_KEPT, &self.filter, &[]) {
+                warn!(attempts, core_id = self.core_id, filter = hex::encode(&self.filter),
+                    frame = self.last_materialized_frame, %error, scope = "this node",
+                    action = "the tip is executed again at a later look; check this node's disk if it persists",
+                    "{TIP_MARKER_KEPT}");
+            }
+            return;
+        }
+        self.finish_reanchor(std::time::Instant::now());
+        info!(
+            core_id = self.core_id,
+            filter = hex::encode(&self.filter),
+            frame = self.last_materialized_frame,
+            "the shard's committed tip was executed again; its re-anchor is no longer owed"
+        );
+    }
+
     /// The archive sync of an owed re-anchor installed anchor `anchor`'s
     /// pre-state: rebase the shard below it
     /// ([`crate::app_handoff::rebase_for_reanchor`]), dropping the
@@ -7862,23 +7993,7 @@ impl AppConsensusEngine {
             .ok_or_else(|| {
                 QuilError::ExecutionUnavailable("a re-anchor needs shard state".into())
             })?;
-        let (base, fees, filter) = (
-            self.cw_storage_base.clone(),
-            self.fee_manager.clone(),
-            self.filter.clone(),
-        );
-        let discard_above = move |kept: u64| -> Result<()> {
-            let _ = fees.rewind_to_frame(&filter, kept);
-            if let Some(base) = base {
-                let directory = base
-                    .join("cw-app-consensus")
-                    .join(format!("finalized-{}", hex::encode(&filter)));
-                crate::cw_app_seams::FinalizedRecords::open(directory)
-                    .map_err(|e| QuilError::Internal(format!("open finalized app frames: {e}")))?
-                    .discard_above(kept);
-            }
-            Ok(())
-        };
+        let discard_above = |kept| self.discard_records_above(kept);
         let rebased = crate::app_handoff::rebase_for_reanchor(
             &shard,
             self.clock_store.as_ref(),
@@ -8544,7 +8659,8 @@ impl AppConsensusEngine {
     /// proofs. The wait ends as the materialization's does: with the
     /// verdicts cached, or with the proofs verified inline once the
     /// background verification cannot finish them; any other stop ends it
-    /// too, and the recovery replays as before.
+    /// too, and the recovery replays as before; a tip being executed again is
+    /// then left to a later look ([`Self::leave_unapplied_tip`]).
     async fn retry_proof_wait(&mut self) -> Option<u64> {
         let next = self.last_materialized_frame + 1;
         self.proof_wait.filter(|wait| wait.frame == next)?;
@@ -8963,7 +9079,7 @@ impl AppConsensusEngine {
         self.finalized_requests_roots
             .insert(number, header.requests_root.clone());
         self.received_full_frames.insert(number, frame);
-        self.try_materialize_follower_frames().await;
+        self.attempt_follower_frames().await;
         if self.last_materialized_frame < number {
             // Authenticated, committed and kept: it materializes once its
             // proofs verify, on the retry timer or at the next recovery's
@@ -8974,6 +9090,7 @@ impl AppConsensusEngine {
                 self.step_catch_up_prewarm(crate::admission_verify::global(), now);
                 return Err(QuilError::ExecutionUnavailable(wait.reason()));
             }
+            self.leave_unapplied_tip();
             return Err(QuilError::ExecutionUnavailable(
                 "archive replay materialization did not commit".into(),
             ));
@@ -9945,7 +10062,15 @@ impl AppConsensusEngine {
         let mut owed_for = None;
         let at_tip = self.fence_reanchor.at_tip;
         if let Some(marker) = reanchor.as_ref() {
-            match self.rebase_for_reanchor(marker, anchor_n, predecessor.as_ref()) {
+            let prepared = match self.reapplies_tip(marker, &anchor) {
+                Ok(true) => {
+                    let owed = self.fence_reanchor.since.map(|since| since.elapsed());
+                    self.reapply_tip(anchor_n).map(|()| owed)
+                }
+                Ok(false) => self.rebase_for_reanchor(marker, anchor_n, predecessor.as_ref()),
+                Err(error) => Err(error),
+            };
+            match prepared {
                 Ok(owed) => owed_for = owed,
                 Err(error) => {
                     if let Some(attempts) = bounded_warn::due(
@@ -9969,6 +10094,7 @@ impl AppConsensusEngine {
                 .commit_shard_clock_head(&predecessor, synced_to)
                 .is_err()
             {
+                self.leave_unapplied_tip();
                 return false;
             }
             if let Err(error) = self.reconcile_with_sync(synced_to).await {
@@ -9978,6 +10104,7 @@ impl AppConsensusEngine {
                     warn!(attempts, core_id = self.core_id, synced_to, error = %error,
                         "app-shard bootstrap checkpoint failed");
                 }
+                self.leave_unapplied_tip();
                 return false;
             }
         }
@@ -9993,6 +10120,7 @@ impl AppConsensusEngine {
                 warn!(attempts, core_id = self.core_id, anchor_frame = anchor_n, %error,
                     "app-shard bootstrap anchor replay failed");
             }
+            self.leave_unapplied_tip();
             return false;
         }
         info!(
@@ -15920,8 +16048,21 @@ impl AppConsensusEngine {
     /// (or a future sync resolves it). Then the catch-up prewarm steps
     /// ([`Self::step_catch_up_prewarm`]): one begins when an archive
     /// recovery's frame waits for proofs. A frame kept for its proofs warns
-    /// once it overruns, and logs its end ([`Self::log_proof_wait`]).
+    /// once it overruns, and logs its end ([`Self::log_proof_wait`]). A tip
+    /// whose wait ended without its execution is left to a later look
+    /// ([`Self::leave_unapplied_tip`]).
     async fn try_materialize_follower_frames(&mut self) {
+        let waited = self.proof_wait.is_some();
+        self.attempt_follower_frames().await;
+        if waited {
+            self.leave_unapplied_tip();
+        }
+    }
+
+    /// [`Self::try_materialize_follower_frames`] for an archive replay, which
+    /// reads from the cursor whether its frame materialized and only then
+    /// leaves a tip that did not.
+    async fn attempt_follower_frames(&mut self) {
         let (waiting, cursor) = (self.proof_wait, self.last_materialized_frame);
         self.materialize_follower_frames().await;
         if let Some(wait) = waiting {
@@ -15930,7 +16071,7 @@ impl AppConsensusEngine {
         self.step_catch_up_prewarm(crate::admission_verify::global(), std::time::Instant::now());
     }
 
-    /// [`Self::try_materialize_follower_frames`] without the prewarm's step
+    /// [`Self::attempt_follower_frames`] without the prewarm's step
     /// and the end of a wait.
     async fn materialize_follower_frames(&mut self) {
         if let Some((height, frame)) = self.pending_follower_clock.as_ref() {
@@ -16074,6 +16215,7 @@ impl AppConsensusEngine {
             {
                 Ok((processed, skipped)) => {
                     self.set_materialized_frame(next);
+                    self.finish_reapplied_tip();
                     self.extend_audited_history(next);
                     // Advance the clock head in lockstep with the cursor. This is
                     // the critical case: a follower drains finalized frames it
@@ -24919,6 +25061,11 @@ const TIP_REANCHOR_CAUSE: &str = "state at the committed tip not proven whole";
 /// The warning of a failed [`AppConsensusEngine::reopen_at_tip`].
 const TIP_REOPEN_FAILED: &str = "could not check the shard's state at its committed tip";
 
+/// The warning of a marker that outlived the execution it was kept for
+/// ([`AppConsensusEngine::finish_reapplied_tip`]).
+const TIP_MARKER_KEPT: &str =
+    "could not clear the re-anchor of a committed tip that was executed again";
+
 /// Why an owed re-anchor waits when no shard sync took its last request.
 const REANCHOR_UNTAKEN: &str = "no shard sync took the requested attempt";
 
@@ -24961,6 +25108,9 @@ struct FenceReanchor {
     /// The owed re-anchor is that of a worker restarted at the committed
     /// tip with its gate shut ([`AppConsensusEngine::reopen_at_tip`]).
     at_tip: bool,
+    /// The stored tip being executed again under its marker
+    /// ([`AppConsensusEngine::reapply_tip`]).
+    reapplying: Option<u64>,
     /// Attempts that ended without installing.
     failures: u32,
 }

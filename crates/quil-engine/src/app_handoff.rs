@@ -4304,7 +4304,7 @@ pub(crate) fn commit_clock_head(
 /// Delete what this member recorded of `filter`'s frames `from..=to` as it
 /// applied them: relay records (fee total, settlements, spends, accumulator
 /// digest) and shard commits.
-fn delete_frame_records(
+pub(crate) fn delete_frame_records(
     shard: &Arc<HypergraphCrdt>,
     clock: &dyn ClockStore,
     filter: &[u8],
@@ -6370,7 +6370,7 @@ pub(crate) mod successor_tests {
         successor: Session,
         pub(crate) filter: Vec<u8>,
         fenced_digest: [u8; 32],
-        fenced_roots: [[u8; 32]; 4],
+        pub(crate) fenced_roots: [[u8; 32]; 4],
         due: u64,
     }
 
@@ -6414,12 +6414,23 @@ pub(crate) mod successor_tests {
         clock: &quil_store::RocksClockStore,
         header: quil_types::proto::global::FrameHeader,
     ) {
+        store_frame(
+            clock,
+            quil_types::proto::global::AppShardFrame {
+                header: Some(header),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Commit `frame` to `clock` as its shard's frame at that height.
+    fn store_frame(
+        clock: &quil_store::RocksClockStore,
+        frame: quil_types::proto::global::AppShardFrame,
+    ) {
         use quil_types::store::ClockStore as _;
+        let header = frame.header.as_ref().unwrap();
         let (filter, number) = (header.address.clone(), header.frame_number);
-        let frame = quil_types::proto::global::AppShardFrame {
-            header: Some(header),
-            ..Default::default()
-        };
         let selector = vec![number as u8; 32];
         let txn = clock.new_transaction(false).unwrap();
         clock
@@ -6466,15 +6477,16 @@ pub(crate) mod successor_tests {
         )
     }
 
-    /// [`past_fence_due`] with frame 3 as `fence`, and without any vertex
-    /// unless `rows`.
+    /// [`past_fence_due`] with frame 3 as `fence`, of the whole application
+    /// it names, and without any vertex unless `rows`.
     fn past_fence_from(
         due: u64,
         fence: quil_types::proto::global::FrameHeader,
         rows: bool,
     ) -> PastFence {
         let (global, state) = global_state();
-        let filter = vec![0x02; 32];
+        let filter = fence.address.clone();
+        let app_address: [u8; 32] = filter.as_slice().try_into().unwrap();
         let (source, _, _) = closing_session(&global, &state, &filter);
         let clock_db = quil_store::RocksDb::open_in_memory().unwrap();
         let clock = quil_store::RocksClockStore::new(clock_db.inner());
@@ -6482,7 +6494,7 @@ pub(crate) mod successor_tests {
         let shard = crdt_on(&clock_db);
         shard.set_unified_tree(true);
         let at = |byte: u8| quil_hypergraph::Location {
-            app_address: [0x02; 32],
+            app_address,
             data_address: [byte; 32],
         };
         if rows {
@@ -6556,11 +6568,20 @@ pub(crate) mod successor_tests {
         mut header: quil_types::proto::global::FrameHeader,
     ) -> quil_types::proto::global::FrameHeader {
         header.requests_root = vec![0; 32];
+        sealed_over(header, &[])
+    }
+
+    /// `header` with the output it produces, `global_output` being that of
+    /// the GLOBAL frame it is anchored at.
+    pub(crate) fn sealed_over(
+        mut header: quil_types::proto::global::FrameHeader,
+        global_output: &[u8],
+    ) -> quil_types::proto::global::FrameHeader {
         header.output = quil_crypto::porep::deterministic_app_frame_output(
             &header.parent_selector,
             &header.requests_root,
             &header.state_roots,
-            &quil_crypto::porep::derive_storage_beacon(0, &[]),
+            &quil_crypto::porep::derive_storage_beacon(header.global_frame_number, global_output),
             header.frame_number,
             header.rank,
             &header.prover,
@@ -6583,7 +6604,25 @@ pub(crate) mod successor_tests {
     /// `rows` the shard holds one vertex, whose blob was since written over
     /// by an edit that is no frame's; without, nothing.
     pub(crate) fn at_committed_tip(rows: bool) -> PastFence {
-        let address = vec![0x02; 32];
+        at_committed_tip_of([0x02; 32], rows, |_, header| {
+            quil_types::proto::global::AppShardFrame {
+                header: Some(sealed_header(header)),
+                ..Default::default()
+            }
+        })
+    }
+
+    /// [`at_committed_tip`] for application `app`, with the frame 4 that
+    /// `tip` makes of its header, not yet sealed.
+    pub(crate) fn at_committed_tip_of(
+        app: [u8; 32],
+        rows: bool,
+        tip: impl FnOnce(
+            &PastFence,
+            quil_types::proto::global::FrameHeader,
+        ) -> quil_types::proto::global::AppShardFrame,
+    ) -> PastFence {
+        let address = app.to_vec();
         let past = past_fence_from(
             3 + schedule::FENCE_AFTER_EPOCHS * quil_types::consensus::epoch_length_frames(),
             sealed_header(quil_types::proto::global::FrameHeader {
@@ -6595,19 +6634,21 @@ pub(crate) mod successor_tests {
             }),
             rows,
         );
-        let tip = sealed_header(quil_types::proto::global::FrameHeader {
+        let header = quil_types::proto::global::FrameHeader {
             address,
             frame_number: 4,
             rank: 6,
             parent_selector: past.successor.genesis.to_vec(),
             state_roots: past.fenced_roots.iter().map(|root| root.to_vec()).collect(),
             ..Default::default()
-        });
+        };
+        let tip = tip(&past, header);
         past.clock
             .delete_shard_clock_frame_range(&past.filter, 4, 5)
             .unwrap();
-        past.execute_successor_at(quil_crypto::poseidon::hash_bytes_to_32(&tip.output).unwrap());
-        store_header(&past.clock, tip);
+        let output = &tip.header.as_ref().unwrap().output;
+        past.execute_successor_at(quil_crypto::poseidon::hash_bytes_to_32(output).unwrap());
+        store_frame(&past.clock, tip);
         past
     }
 
