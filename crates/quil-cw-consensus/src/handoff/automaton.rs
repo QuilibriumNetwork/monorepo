@@ -167,8 +167,9 @@ pub const PARENT_BUSY: &str = "private execution of another parent running";
 pub const EXECUTION_STOPPED: &str = "private execution of the parent stopped";
 
 /// Why a vote waits while this member still executes the parent, or a frame
-/// below it, canonically: once that ends the parent is readable. Waits as on
-/// [`PARENT_BUSY`]; a leader's turn keeps its counted wait.
+/// below it, canonically: once that ends the parent is readable. So does one
+/// whose private execution of a seal's checkpoint got no answer on a proof.
+/// Waits as on [`PARENT_BUSY`]; a leader's turn keeps its counted wait.
 pub const PARENT_EXECUTING: &str = "parent executing here";
 
 /// Whether a vote whose parent read failed for `reason` waits as long as the

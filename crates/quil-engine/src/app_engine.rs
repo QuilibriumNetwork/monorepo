@@ -14099,16 +14099,11 @@ impl AppConsensusEngine {
                     read_tip: source.tip_reader(),
                     read_private_parent,
                     read_private_checkpoint: self.private_parents.clone().map(|parents| {
-                        let source = source.clone();
-                        Arc::new(move |context: quil_cw_consensus::adapters::ProposalContext,
-                                      checkpoint: &quil_cw_consensus::handoff::Checkpoint| {
-                            let parent = parents.prepare_checkpoint(checkpoint)?;
-                            source.read_private(quil_cw_consensus::adapters::ProposalContext {
-                                parent: parent.digest,
-                                parent_view: parent.view,
-                                ..context
-                            }, &parent)
-                        }) as quil_cw_consensus::handoff::automaton::CheckpointReader
+                        source.checkpoint_reader(Arc::new(
+                            move |checkpoint: &quil_cw_consensus::handoff::Checkpoint| {
+                                parents.prepare_checkpoint(checkpoint)
+                            },
+                        ))
                     }),
                     on_sealed: Arc::new(move |seal, cert, implied| {
                         let implied = implied

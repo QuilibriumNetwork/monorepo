@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use quil_cw_consensus::adapters::ProposalContext;
 use quil_cw_consensus::handoff::automaton::{
-    execution_wait, AuthorizedParent, BehindProbe, ClosingAbsence, ClosingProbe, ParentReader,
+    execution_wait, AuthorizedParent, BehindProbe, CheckpointReader, ClosingAbsence, ClosingProbe,
+    ParentReader,
 };
 use quil_cw_consensus::handoff::reseal_wait::{
     EndedWait, ResealWait, ResealWaits, Uncarried, WaitEnd,
@@ -447,6 +448,38 @@ impl ParentSource {
                         "committee session parent unavailable; abstaining");
                 }
             })
+        })
+    }
+
+    /// The checkpoint of a seal to repeat while it lies above the local
+    /// materialized tip, executed by `private`
+    /// (`HandoffProposer::with_private_checkpoint_reader`). An execution whose
+    /// proof got no answer reads as [`QuilError::ParentExecuting`]: the vote
+    /// is asked again while its view lasts, a leader's turn as often as for
+    /// any parent it cannot read yet.
+    pub(crate) fn checkpoint_reader(
+        self: &Arc<Self>,
+        private: CheckpointExecutor,
+    ) -> CheckpointReader {
+        let source = self.clone();
+        Arc::new(move |context, checkpoint| {
+            let parent = private(checkpoint).map_err(|error| {
+                let unanswered = proof_unanswered(&error);
+                match error {
+                    QuilError::ExecutionUnavailable(why) if unanswered => {
+                        QuilError::ParentExecuting(why)
+                    }
+                    error => error,
+                }
+            })?;
+            source.read_private(
+                ProposalContext {
+                    parent: parent.digest,
+                    parent_view: parent.view,
+                    ..context
+                },
+                &parent,
+            )
         })
     }
 
@@ -935,9 +968,15 @@ impl ParentSource {
 fn passes(error: &QuilError) -> bool {
     execution_wait(error).is_some()
         || error.is_parent_executing()
-        || quil_execution::token_intrinsic::is_proof_worker_busy(error)
-        || quil_execution::token_intrinsic::is_proof_worker_timeout(error)
+        || proof_unanswered(error)
         || handoff::global_sync_in_progress(error)
+}
+
+/// Whether `error` is a proof check that gave no verdict: no proof worker was
+/// free, or the check overran its deadline.
+fn proof_unanswered(error: &QuilError) -> bool {
+    quil_execution::token_intrinsic::is_proof_worker_busy(error)
+        || quil_execution::token_intrinsic::is_proof_worker_timeout(error)
 }
 
 /// Whether a stored record could not be read, or does not decode.

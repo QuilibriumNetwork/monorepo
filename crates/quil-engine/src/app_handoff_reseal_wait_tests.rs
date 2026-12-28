@@ -723,6 +723,110 @@ fn a_timed_out_proof_worker_is_waited_for() {
     });
 }
 
+/// A member asked to repeat the seal of a checkpoint above its own tip, which
+/// it executes for each ask.
+struct AboveTheTip {
+    case: Case,
+    proposer: HandoffProposer,
+    tip: Arc<Mutex<AuthorizedParent>>,
+}
+
+impl AboveTheTip {
+    /// Every execution of the checkpoint fails with `error`.
+    fn new(error: fn() -> QuilError) -> Self {
+        let case = Case::drained(Closing::Split, 0);
+        let tip = Arc::new(Mutex::new(AuthorizedParent {
+            checkpoint: Checkpoint {
+                frame: case.checkpoint.frame - 1,
+                ..case.checkpoint.clone()
+            },
+            closing_request: Some(case.request),
+        }));
+        let read = tip.clone();
+        let reader: ParentReader = Arc::new(move |_| Ok(read.lock().unwrap().clone()));
+        let execute: CheckpointExecutor = Arc::new(move |_| Err(error()));
+        let proposer = HandoffProposer::new(Arc::new(NoData), case.session.clone(), reader.clone())
+            .unwrap()
+            .with_seal_parents(case.blocks.clone(), reader)
+            .with_private_checkpoint_reader(Some(case.source.checkpoint_reader(execute)));
+        Self {
+            case,
+            proposer,
+            tip,
+        }
+    }
+
+    /// The vote on the seal's repetition.
+    fn vote(&self) -> std::result::Result<bool, Deferral> {
+        let seal = self.case.repetition();
+        let digest = digest_from_identity(seal.digest());
+        self.proposer
+            .verify_or_defer(self.case.above, digest, Some(seal.encode()))
+    }
+}
+
+/// A checkpoint whose execution got no answer on a proof refuses no vote: it
+/// is asked again until the checkpoint reads. A turn is asked again too, but
+/// a bounded number of times.
+fn a_vote_outlasts(error: fn() -> QuilError) {
+    let text = error().to_string();
+    let member = AboveTheTip::new(error);
+    for _ in 0..3 {
+        assert_eq!(
+            member.vote(),
+            Err(Deferral::busy(text.clone())),
+            "the vote on a repeated seal was refused at once"
+        );
+    }
+    let asks = (1..100).find(|_| {
+        assert_eq!(
+            member.proposer.propose_or_defer(member.case.above),
+            Ok(None)
+        );
+        member.proposer.propose_retry().is_none()
+    });
+    assert!(
+        asks.is_some_and(|asks| asks > 1),
+        "asks of a turn: {asks:?}"
+    );
+    member.tip.lock().unwrap().checkpoint = member.case.checkpoint.clone();
+    assert_eq!(member.vote(), Ok(true), "{text}: the checkpoint reads now");
+}
+
+#[test]
+fn a_vote_outlasts_a_busy_proof_worker() {
+    a_vote_outlasts(|| {
+        QuilError::ExecutionUnavailable(quil_execution::token_intrinsic::PROOF_WORKER_BUSY.into())
+    });
+}
+
+#[test]
+fn a_vote_outlasts_a_timed_out_proof_worker() {
+    a_vote_outlasts(|| {
+        QuilError::ExecutionUnavailable(
+            quil_execution::token_intrinsic::PROOF_WORKER_TIMEOUT.into(),
+        )
+    });
+}
+
+/// Any other failed execution still refuses the vote at once.
+#[test]
+fn a_vote_is_refused_when_the_checkpoint_cannot_be_executed() {
+    let errors: [fn() -> QuilError; 3] = [
+        || unavailable("seal checkpoint body is not available"),
+        || QuilError::ExecutionUnavailable("token proof worker: Process(Crashed)".into()),
+        || QuilError::Store("injected read failure".into()),
+    ];
+    for error in errors {
+        assert_eq!(
+            AboveTheTip::new(error).vote(),
+            Ok(false),
+            "a vote waits for {}",
+            error()
+        );
+    }
+}
+
 /// The checkpoint commits between the read of its header and its execution,
 /// which then fails: its header is read again.
 #[test]
