@@ -28,16 +28,18 @@
 //! every confidential frame of its session again, one after another. Once
 //! its archive recovery's frame waits for proofs ([`ProofWait::recovering`]),
 //! the same prewarm runs past that frame ([`Cause::CatchUp`]); it ends once
-//! the cursor passed every frame it fetched with no frame waiting, or past
-//! [`MAX_LIFETIME`]; one runs per waiting frame. A member that waits only on the frame consensus just
-//! finalized fetches nothing: the archive has no later frame to give.
+//! the cursor passed every frame it fetched with no frame waiting, at an
+//! install past them, or past [`MAX_LIFETIME`]; one runs per waiting frame,
+//! so the next wait past an install begins another. A member that waits only
+//! on the frame consensus just finalized fetches nothing: the archive has no
+//! later frame to give.
 //!
 //! Bounds: the seat lane runs behind the submissions this node's frames wait
 //! on and its vote-time warm-ups and never pushes either out
 //! ([`crate::admission_verify`]). One fetch at a time per worker, at most
 //! [`BATCH_FRAMES`] frames, one every [`RETRY`] while the prewarm runs; at most
-//! [`MAX_FRAMES`] frames and [`MAX_BYTES`] per prewarm, counted anew from an
-//! install that passes them. A fetch stops at the
+//! [`MAX_FRAMES`] frames and [`MAX_BYTES`] per prewarm, a seat's counted anew
+//! from an install that passes them. A fetch stops at the
 //! first submission the seat lane has no room for, keeping none, and the next
 //! resumes at its frame: a prewarm holds at most the frame it reads, and
 //! what it queued counts against the queue's own bounds. The fetched frames are
@@ -159,6 +161,9 @@ pub(super) struct Run {
     queue: Arc<AdmissionQueue>,
     /// The next frame to fetch.
     next: u64,
+    /// The frame past the last one the latest fetch was asked for, or, once
+    /// a step took up where that fetch ended, `next`.
+    asked_to: u64,
     asked: Option<Instant>,
     fetch: Option<tokio::task::JoinHandle<()>>,
     progress: Arc<Mutex<Progress>>,
@@ -431,20 +436,31 @@ impl AppConsensusEngine {
     }
 
     /// An install moved the cursor to `installed`. When that passes every
-    /// frame the running prewarm fetched, none of them is replayed: drop
-    /// their queued submissions and fetch from past `installed` at the next
-    /// step, with the frame and byte bounds whole. The prewarm keeps its
-    /// start, so its lifetime stays bounded. A replay that passes the
-    /// fetched frames restarts nothing: it used them.
+    /// frame the running prewarm fetched, and every frame a fetch still
+    /// running was asked for, the replay reaches none of them. A seat
+    /// prewarm then drops their queued submissions and fetches from past
+    /// `installed` at the next step, with the frame and byte bounds whole;
+    /// it keeps its start, so its lifetime stays bounded. A catch-up prewarm
+    /// ends: the frame it ran for is passed, and the next its recovery waits
+    /// on begins another. An install among the frames of a running fetch
+    /// leaves the prewarm as it is: the replay reaches the later ones. A
+    /// replay that passes the fetched frames restarts nothing: it used them.
     pub(super) fn restart_prewarm_past_install(&mut self, installed: u64) {
         let Some(run) = self.seat_prewarm.run.as_mut() else {
             return;
         };
         let (totals, next) = {
             let progress = run.progress.lock().unwrap_or_else(|p| p.into_inner());
-            (progress.totals, progress.resume.unwrap_or(run.next))
+            (progress.totals, progress.resume.unwrap_or(run.asked_to))
         };
         if run.asked.is_none() || installed.saturating_add(1) < next {
+            return;
+        }
+        if run.cause == Cause::CatchUp {
+            self.end_seat_prewarm(
+                "an installed checkpoint passed every frame it fetched",
+                Instant::now(),
+            );
             return;
         }
         if let Some(fetch) = run.fetch.take() {
@@ -480,8 +496,8 @@ impl AppConsensusEngine {
     /// frames past the one this worker's archive recovery waits on for
     /// proofs, fetch the next frames while it runs, and end it once the
     /// cursor passed every frame it fetched with no frame waiting, or past
-    /// its bound; one per waiting frame. A seat prewarm runs on its own steps. Submissions go to
-    /// `queue`'s seat lane.
+    /// its bound; one per waiting frame. A seat prewarm runs on its own
+    /// steps. Submissions go to `queue`'s seat lane.
     pub(super) fn step_catch_up_prewarm(&mut self, queue: &Arc<AdmissionQueue>, now: Instant) {
         let cursor = self.last_materialized_frame;
         // A wait an archive recovery found: frames past it are committed
@@ -583,6 +599,7 @@ impl AppConsensusEngine {
             started: now,
             queue: queue.clone(),
             next: cursor + 1,
+            asked_to: cursor + 1,
             asked: None,
             fetch: None,
             progress: Arc::default(),
@@ -616,6 +633,7 @@ impl AppConsensusEngine {
             let mut progress = run.progress.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(resume) = progress.resume.take() {
                 run.next = resume;
+                run.asked_to = resume;
             }
             progress.totals
         };
@@ -629,6 +647,9 @@ impl AppConsensusEngine {
             return;
         }
         run.asked = Some(now);
+        let from = run.next.max(cursor + 1);
+        let count = BATCH_FRAMES.min(MAX_FRAMES - totals.frames);
+        run.asked_to = from.saturating_add(count);
         let fetch = Fetch {
             cause: run.cause,
             source,
@@ -638,8 +659,8 @@ impl AppConsensusEngine {
             filter,
             seat: run.seat.clone(),
             core_id,
-            from: run.next.max(cursor + 1),
-            count: BATCH_FRAMES.min(MAX_FRAMES - totals.frames),
+            from,
+            count,
             budget: MAX_BYTES - totals.bytes,
             progress: run.progress.clone(),
         };
