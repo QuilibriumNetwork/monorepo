@@ -315,21 +315,22 @@ async fn spent_prewarm(
     (rig, queue, asked, now)
 }
 
-/// The next step after an install at [`INSTALLED`] fetches the frames right
+/// The next step after an install at `installed` fetches the frames right
 /// past it, at once, and nothing of the frames below stays queued.
 async fn assert_restarted(
-    mut rig: Rig,
-    queue: Arc<AdmissionQueue>,
-    asked: Arc<std::sync::Mutex<Vec<u64>>>,
+    rig: &mut Rig,
+    queue: &Arc<AdmissionQueue>,
+    asked: &std::sync::Mutex<Vec<u64>>,
     now: std::time::Instant,
+    installed: u64,
     what: &str,
 ) {
-    assert_eq!(rig.engine.last_materialized_frame, INSTALLED);
-    rig.engine.step_seat_prewarm(false, &queue, now);
+    assert_eq!(rig.engine.last_materialized_frame, installed);
+    rig.engine.step_seat_prewarm(false, queue, now);
     rig.engine.seat_prewarm.settle().await;
     assert_eq!(
         *asked.lock().unwrap(),
-        (INSTALLED + 1..=INSTALLED + seat_prewarm::BATCH_FRAMES).collect::<Vec<_>>(),
+        (installed + 1..=installed + seat_prewarm::BATCH_FRAMES).collect::<Vec<_>>(),
         "TAG-BOUND-SPENT: {what} left the prewarm its bound spent on frames never replayed"
     );
     assert_eq!(
@@ -349,19 +350,252 @@ async fn a_checkpoint_install_past_a_spent_prewarm_restarts_it_past_the_checkpoi
     for cursor in [0, 5] {
         let (mut rig, queue, asked, now) = spent_prewarm(cursor).await;
         rig.engine.reconcile_with_sync(INSTALLED).await.unwrap();
-        assert_restarted(rig, queue, asked, now, "a checkpoint install").await;
+        let what = "a checkpoint install";
+        assert_restarted(&mut rig, &queue, &asked, now, INSTALLED, what).await;
     }
 }
 
-/// A re-anchor's rebase moves the cursor past the fetched frames as a
-/// checkpoint install does.
+/// An install exactly at the last fetched frame passes every one of them:
+/// the replay starts at the frame after it.
 #[tokio::test]
-async fn a_reanchor_past_a_spent_prewarm_restarts_it_past_the_anchor() {
-    let (mut rig, queue, asked, now) = spent_prewarm(5).await;
+async fn an_install_at_the_last_fetched_frame_restarts_the_prewarm() {
+    let (mut rig, queue, asked, now) = spent_prewarm(0).await;
+    let installed = seat_prewarm::MAX_FRAMES;
+    rig.engine.reconcile_with_sync(installed).await.unwrap();
+    let what = "an install at the last fetched frame";
+    assert_restarted(&mut rig, &queue, &asked, now, installed, what).await;
+}
+
+/// A restart renews what a prewarm may fetch, never how long it runs: it
+/// ends at its bound counted from its first start.
+#[tokio::test]
+async fn a_restarted_prewarm_ends_at_its_bound_from_its_first_start() {
+    let (mut rig, queue, asked, now) = spent_prewarm(0).await;
+    let fetches = seat_prewarm::MAX_FRAMES / seat_prewarm::BATCH_FRAMES;
+    let started = now - seat_prewarm::RETRY * (fetches - 1) as u32;
+    rig.engine.reconcile_with_sync(INSTALLED).await.unwrap();
+    let what = "a checkpoint install";
+    assert_restarted(&mut rig, &queue, &asked, now, INSTALLED, what).await;
+    let bound = started + seat_prewarm::MAX_LIFETIME;
+    rig.engine
+        .step_seat_prewarm(false, &queue, bound - std::time::Duration::from_nanos(1));
+    assert!(
+        rig.engine.seat_prewarm.running(),
+        "a restarted prewarm goes on until its bound"
+    );
+    rig.engine.step_seat_prewarm(false, &queue, bound);
+    assert!(
+        !rig.engine.seat_prewarm.running(),
+        "TAG-LIFETIME-RENEWED: a restart moved the start a prewarm's lifetime counts from"
+    );
+}
+
+/// Hold [`archive_of`]'s source at frame `held` until the permit given is
+/// added.
+fn hold_at(rig: &mut Rig, held: u64) -> Arc<tokio::sync::Semaphore> {
+    let inner = rig.engine.delivery_frame_source.clone().unwrap();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = release.clone();
+    let source: DeliveryFrameSource = Arc::new(move |filter: Vec<u8>, number: u64| {
+        let (frame, gate) = (inner(filter, number), gate.clone());
+        Box::pin(async move {
+            if number == held {
+                gate.acquire().await.unwrap().forget();
+            }
+            frame.await
+        })
+    });
+    rig.engine.delivery_frame_source = Some(source);
+    release
+}
+
+/// The cursor of a worker whose first batch carries frame [`SHIELDED`].
+const NEAR: u64 = SHIELDED - 10;
+
+/// A worker at [`NEAR`] whose prewarm runs its first fetch, held at the frame
+/// past [`SHIELDED`], whose submission is queued.
+struct HeldFetch {
+    rig: Rig,
+    queue: Arc<AdmissionQueue>,
+    /// The frames asked for, and the first of them.
+    asked: Arc<std::sync::Mutex<Vec<u64>>>,
+    from: u64,
+    /// A permit lets the fetch go on.
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+/// The [`HeldFetch`] of a prewarm for `cause`.
+async fn held_fetch(cause: seat_prewarm::Cause, now: std::time::Instant) -> HeldFetch {
+    let mut rig = rig(half(false), Proofs::Refuting);
+    let requests = shielded_requests(&rig);
+    archive_of(&mut rig, requests, 1..=2 * INSTALLED);
+    let release = hold_at(&mut rig, SHIELDED + 1);
+    let asked = asked(&mut rig);
+    rig.engine.last_materialized_frame = NEAR;
+    let queue = AdmissionQueue::new(256, 64 << 20, false);
+    let from = match cause {
+        seat_prewarm::Cause::Seat => {
+            seat(&mut rig, 2, sealed(true));
+            rig.engine.step_seat_prewarm(false, &queue, now);
+            NEAR + 1
+        }
+        seat_prewarm::Cause::CatchUp => {
+            recovery_waits(&mut rig, true);
+            rig.engine.step_catch_up_prewarm(&queue, now);
+            NEAR + 2
+        }
+    };
+    while asked.lock().unwrap().last() != Some(&(SHIELDED + 1)) {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(rig.engine.seat_prewarm.cause(), Some(cause));
+    assert_eq!(queue.proof_load().2, 1, "setup: the submission is queued");
+    HeldFetch {
+        rig,
+        queue,
+        asked,
+        from,
+        release,
+    }
+}
+
+/// An install among the frames a running fetch was asked for leaves the
+/// later ones to the replay: the fetch goes on and what it queued of them
+/// stays. Compared with the batch's first frame instead, the install ended
+/// the fetch and dropped both.
+#[tokio::test]
+async fn an_install_inside_a_running_fetch_keeps_what_the_replay_still_reaches() {
+    for cause in [seat_prewarm::Cause::Seat, seat_prewarm::Cause::CatchUp] {
+        let now = std::time::Instant::now();
+        let HeldFetch {
+            mut rig,
+            queue,
+            asked,
+            from,
+            release,
+        } = held_fetch(cause, now).await;
+        rig.engine.reconcile_with_sync(SHIELDED - 1).await.unwrap();
+        assert!(
+            rig.engine.seat_prewarm.cause() == Some(cause) && queue.proof_load().2 == 1,
+            "TAG-INSIDE-DROPPED: an install before a queued frame of a running {cause:?} fetch \
+             dropped it, though the replay reaches it"
+        );
+        release.add_permits(1);
+        rig.engine.seat_prewarm.settle().await;
+        assert_eq!(
+            *asked.lock().unwrap(),
+            (from..from + seat_prewarm::BATCH_FRAMES).collect::<Vec<_>>(),
+            "TAG-INSIDE-ABORTED: an install inside a running {cause:?} fetch stopped it short"
+        );
+    }
+}
+
+/// An install at the last frame a running fetch was asked for, or past it,
+/// leaves the replay none of them: the fetch is dropped and the prewarm
+/// restarts past the install.
+#[tokio::test]
+async fn an_install_past_a_running_fetch_restarts_the_prewarm() {
+    for installed in [NEAR + seat_prewarm::BATCH_FRAMES, INSTALLED] {
+        let now = std::time::Instant::now();
+        let mut held = held_fetch(seat_prewarm::Cause::Seat, now).await;
+        let rig = &mut held.rig;
+        rig.engine.reconcile_with_sync(installed).await.unwrap();
+        held.asked.lock().unwrap().clear();
+        // A fetch the install did not end goes on, and shows in the frames asked.
+        held.release.add_permits(1);
+        let what = "an install past a running fetch";
+        assert_restarted(rig, &held.queue, &held.asked, now, installed, what).await;
+    }
+}
+
+/// A fetch that reached the archive's tip ends short of the batch it was asked
+/// for. A step before the next fetch is due takes up where it ended: an
+/// install at its last frame, or between there and the batch's end, passes
+/// every fetched frame and restarts the prewarm; one below a frame it queued
+/// keeps that. Compared with the batch's end instead, neither restarted it.
+#[tokio::test]
+async fn an_install_past_a_short_fetch_restarts_the_prewarm_after_a_step() {
+    for installed in [SEALED, SEALED + 8] {
+        let mut rig = rig(half(false), Proofs::Refuting);
+        let requests = shielded_requests(&rig);
+        archive_of(&mut rig, requests.clone(), 1..=SEALED);
+        let short = asked(&mut rig);
+        rig.engine.last_materialized_frame = NEAR;
+        let queue = AdmissionQueue::new(256, 64 << 20, false);
+        let now = std::time::Instant::now();
+        seat(&mut rig, 2, sealed(true));
+        for _ in 0..2 {
+            rig.engine.step_seat_prewarm(false, &queue, now);
+            rig.engine.seat_prewarm.settle().await;
+        }
+        assert_eq!(
+            *short.lock().unwrap(),
+            (NEAR + 1..=SEALED + 1).collect::<Vec<_>>(),
+            "setup: one fetch, ended at the archive's tip"
+        );
+        rig.engine.reconcile_with_sync(SHIELDED - 1).await.unwrap();
+        assert_eq!(
+            queue.proof_load().2,
+            1,
+            "TAG-SHORT-DROPPED: an install before a queued frame of an ended fetch dropped it, \
+             though the replay reaches it"
+        );
+        archive_of(&mut rig, requests, 1..=2 * INSTALLED);
+        let asked = asked(&mut rig);
+        rig.engine.reconcile_with_sync(installed).await.unwrap();
+        let what = "an install past a short fetch";
+        assert_restarted(&mut rig, &queue, &asked, now, installed, what).await;
+    }
+}
+
+/// A fetch the byte bound cut short leaves the prewarm nothing more to fetch;
+/// an install past its frames renews the bounds and the prewarm fetches
+/// again, also after a step found the bound spent.
+#[tokio::test]
+async fn an_install_past_a_fetch_the_byte_bound_cut_short_renews_the_bounds() {
+    let mut rig = rig(half(false), Proofs::Refuting);
+    archive_of(&mut rig, Vec::new(), 1..=2 * INSTALLED);
+    // The first two frames spend the byte bound.
+    let inner = rig.engine.delivery_frame_source.clone().unwrap();
+    let source: DeliveryFrameSource = Arc::new(move |filter: Vec<u8>, number: u64| {
+        let frame = inner(filter, number);
+        Box::pin(async move {
+            let mut frame = frame.await?;
+            if number <= NEAR + 2 {
+                frame.header.as_mut()?.output = vec![0x20; seat_prewarm::MAX_BYTES / 2];
+            }
+            Some(frame)
+        })
+    });
+    rig.engine.delivery_frame_source = Some(source);
+    let asked = asked(&mut rig);
+    rig.engine.last_materialized_frame = NEAR;
+    let queue = AdmissionQueue::new(256, 64 << 20, false);
+    let started = std::time::Instant::now();
+    seat(&mut rig, 2, sealed(true));
+    for now in [started, started + seat_prewarm::RETRY] {
+        rig.engine.step_seat_prewarm(false, &queue, now);
+        rig.engine.seat_prewarm.settle().await;
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [NEAR + 1, NEAR + 2],
+            "setup: the first fetch spent the byte bound, and no other follows"
+        );
+    }
+    asked.lock().unwrap().clear();
+    let installed = NEAR + 8;
+    rig.engine.reconcile_with_sync(installed).await.unwrap();
+    let now = started + seat_prewarm::RETRY;
+    let what = "an install past a fetch the byte bound cut short";
+    assert_restarted(&mut rig, &queue, &asked, now, installed, what).await;
+}
+
+/// Rebase the rig's shard to [`INSTALLED`], as a re-anchor does.
+fn reanchor(rig: &mut Rig, from_cursor: u64) {
     let marker = crate::app_handoff::ReanchorMarker {
         generation: 1,
         fence: 2,
-        from_cursor: 5,
+        from_cursor,
         head: None,
     };
     let predecessor = AppShardFrame {
@@ -376,7 +610,72 @@ async fn a_reanchor_past_a_spent_prewarm_restarts_it_past_the_anchor() {
     rig.engine
         .rebase_for_reanchor(&marker, INSTALLED + 1, Some(&predecessor))
         .unwrap();
-    assert_restarted(rig, queue, asked, now, "a re-anchor").await;
+}
+
+/// An install past what a catch-up prewarm fetched passes the frame it ran
+/// for: it ends there, by a checkpoint or a re-anchor, and says so. It
+/// logged a restart and a fetch past the checkpoint, and the step that ends
+/// the install then ended it before any fetch. The next frame the recovery
+/// waits on begins another.
+#[tokio::test]
+async fn an_install_past_a_catch_up_prewarm_ends_it() {
+    let lines = super::tests::capture_lines(tracing::Level::INFO);
+    for reanchors in [false, true] {
+        let mut rig = rig(half(false), Proofs::Refuting);
+        let requests = shielded_requests(&rig);
+        archive_of(&mut rig, requests, 1..=2 * INSTALLED);
+        let asked = asked(&mut rig);
+        rig.engine.last_materialized_frame = NEAR;
+        let queue = AdmissionQueue::new(256, 64 << 20, false);
+        let now = std::time::Instant::now();
+        recovery_waits(&mut rig, true);
+        rig.engine.step_catch_up_prewarm(&queue, now);
+        rig.engine.seat_prewarm.settle().await;
+        assert_eq!(queue.proof_load().2, 1, "setup: the submission is queued");
+        asked.lock().unwrap().clear();
+        lines.lock().unwrap().clear();
+        if reanchors {
+            reanchor(&mut rig, NEAR);
+        } else {
+            rig.engine.reconcile_with_sync(INSTALLED).await.unwrap();
+        }
+        let logged = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logged.contains("proof prewarm restarted"),
+            "TAG-CATCH-UP-RESTARTED: a catch-up prewarm that ends at the install (a re-anchor: \
+             {reanchors}) logged a restart past it: {logged}"
+        );
+        assert!(
+            !rig.engine.seat_prewarm.running() && queue.proof_load().2 == 0,
+            "TAG-CATCH-UP-PASSED: a catch-up prewarm outlived an install past what it fetched (a \
+             re-anchor: {reanchors}) or kept its submissions queued"
+        );
+        assert_eq!(
+            logged
+                .matches("an installed checkpoint passed every frame it fetched")
+                .count(),
+            1,
+            "TAG-CATCH-UP-REASON: the prewarm's end does not name the install (a re-anchor: \
+             {reanchors}): {logged}"
+        );
+        recovery_waits(&mut rig, true);
+        rig.engine.step_catch_up_prewarm(&queue, now);
+        rig.engine.seat_prewarm.settle().await;
+        assert_eq!(
+            asked.lock().unwrap().first(),
+            Some(&(INSTALLED + 2)),
+            "the next waiting frame begins a prewarm of the frames past it"
+        );
+    }
+}
+
+/// A re-anchor's rebase moves the cursor past the fetched frames as a
+/// checkpoint install does.
+#[tokio::test]
+async fn a_reanchor_past_a_spent_prewarm_restarts_it_past_the_anchor() {
+    let (mut rig, queue, asked, now) = spent_prewarm(5).await;
+    reanchor(&mut rig, 5);
+    assert_restarted(&mut rig, &queue, &asked, now, INSTALLED, "a re-anchor").await;
 }
 
 /// The bound holds against everything but an install past the fetched
