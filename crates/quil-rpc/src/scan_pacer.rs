@@ -3,14 +3,18 @@
 //!
 //! Every page a caller takes advances one clock by the time its bytes take at
 //! the refill rate. While that clock is no further ahead than the burst takes
-//! to refill, pages are answered at once; past it, each waits, and since all
-//! of a caller's scans advance the same clock, parallel scans share one rate.
+//! to refill, pages are answered at once; past it, each waits. All of a
+//! caller's scans advance the same clock, so parallel scans share one rate as
+//! far as the next paragraph lets their pages wait.
 //!
 //! A page is never refused. A scan reads one snapshot that is released at a
 //! fixed age, so a page waits at most its even share of what is left of that
 //! age after the time the scan's own pages take: a scan slowed past the age
-//! would start over and send everything twice. A page the pacer knows too
-//! little about, or has no room for, is answered at once and counted.
+//! would start over and send everything twice. So scans too large to share the
+//! rate within that age exceed it: at the default refill, one scan of the QUIL
+//! shard's 36,669 coins takes about the hour a snapshot lives, and four at
+//! once send about four times the refill. A page the pacer knows too little
+//! about, or has no room for, is answered at once and counted.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -26,13 +30,21 @@ use quil_types::store::scan_page_entries;
 use tokio::time::Instant;
 use tonic::{Response, Status};
 
+use crate::archive_client::REQUEST_TIMEOUT;
+use crate::node_service::COIN_READ_WAIT;
 use crate::pqnoise_channel::PqConnectInfo;
 use crate::rpc_traffic::{Caller, Traffic, MAX_CALLERS};
 
-/// The longest wait before a page. A forwarding node gives a page 15 s from
-/// its request to the answer's headers, which also holds the 5 s a page can
-/// wait for a scan slot, and the read.
-const MAX_PAUSE: Duration = Duration::from_secs(8);
+/// What a page's read is left of the time a forwarding node gives the page:
+/// four times what a scan page is reported as slow for.
+const READ_RESERVE: Duration = Duration::from_secs(4);
+
+/// The longest wait before a page. A forwarding node gives a page
+/// [`REQUEST_TIMEOUT`] from its request to the answer's headers, which also
+/// holds the wait for a scan slot, and the read.
+const MAX_PAUSE: Duration = Duration::from_secs(
+    REQUEST_TIMEOUT.as_secs() - COIN_READ_WAIT.as_secs() - READ_RESERVE.as_secs(),
+);
 
 /// Of a snapshot's age, what no wait uses, so that one late slow page does
 /// not cost the scan.
@@ -112,8 +124,11 @@ struct Scan {
 struct Account {
     /// When the refill has paid for everything the caller took.
     clock: Duration,
-    /// How much later the caller would be had its pages waited.
+    /// How much later the caller would have been at `used` had its pages
+    /// waited; see [`Self::late`].
     owed: Duration,
+    /// When a page was last asked for or answered.
+    used: Duration,
     scans: Vec<Scan>,
     source: Option<IpAddr>,
     /// Since the last read: pages answered and scans started.
@@ -122,6 +137,12 @@ struct Account {
 }
 
 impl Account {
+    /// How much later the caller would be at `now`: the time since its last
+    /// page would have gone into the waits first.
+    fn late(&self, now: Duration) -> Duration {
+        self.owed.saturating_sub(now.saturating_sub(self.used))
+    }
+
     /// The scan a page after `after` continues: one whose last answer ended
     /// there, else one that asked for this page before.
     fn find(&mut self, snapshot: &Id, after: Option<Id>) -> Option<&mut Scan> {
@@ -180,7 +201,9 @@ impl State {
                 scan.in_flight > 0
                     || now.saturating_sub(scan.used) < quil_hypergraph::snapshot::SCAN_IDLE
             });
-            account.pages > 0 || !account.scans.is_empty() || account.clock > now + account.owed
+            account.pages > 0
+                || !account.scans.is_empty()
+                || account.clock > now + account.late(now)
         });
     }
 
@@ -200,6 +223,7 @@ impl State {
             .or_insert(Account {
                 clock: now,
                 owed: Duration::ZERO,
+                used: now,
                 scans: Vec::new(),
                 source: None,
                 pages: 0,
@@ -292,6 +316,7 @@ impl ScanPacer {
             .get_mut(&turn.visitor.caller)
             .and_then(|account| {
                 let clock = account.clock;
+                account.used = now;
                 let scan = account.find(snapshot, turn.after)?;
                 turn.scan = Some(scan.serial);
                 turn.ends_known = scan.ends.is_some();
@@ -375,6 +400,8 @@ impl ScanPacer {
             let now = self.epoch.elapsed();
             let bytes = prost::Message::encoded_len(page) as u64;
             if let Some(account) = self.state.lock().account(visitor, now) {
+                account.owed = account.late(now);
+                account.used = now;
                 let owed = account.owed;
                 self.charge(account, bytes, now, owed);
             }
@@ -528,6 +555,10 @@ impl Turn {
             return;
         };
         account.pages += 1;
+        if self.first {
+            account.owed = account.late(self.asked);
+        }
+        account.used = now;
         counts.page_entries_max = counts.page_entries_max.max(self.entries);
         if !self.pause.is_zero() {
             counts.delayed_pages += 1;
@@ -623,8 +654,8 @@ struct Page {
 /// The coin scans peers paged between two reads. It names no caller.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanReport {
-    /// Pages past a budget waited; otherwise the delays are what they would
-    /// have waited.
+    /// Pages past a budget waited; otherwise the delays estimate what they
+    /// would have waited.
     pub pages_wait: bool,
     /// Callers that took a page, at most [`MAX_CALLERS`].
     pub callers: usize,

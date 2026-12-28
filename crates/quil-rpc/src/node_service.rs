@@ -108,11 +108,11 @@ static COIN_WITNESS_WORKERS: tokio::sync::Semaphore =
 // with two shared slots and no queue a few wallets refused everyone else
 // ("no node serving application ... answered this node").
 const COIN_SCAN_SLOTS: usize = 8;
-static COIN_SCAN_WORKERS: tokio::sync::Semaphore =
+pub(crate) static COIN_SCAN_WORKERS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(COIN_SCAN_SLOTS);
 static COIN_READ_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// How long a coin read waits for a worker before the node answers busy.
-const COIN_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const COIN_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Coin reads waiting for a worker beyond which more are refused at once.
 const MAX_COIN_READ_WAITERS: usize = 128;
 
