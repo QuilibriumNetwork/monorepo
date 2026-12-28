@@ -713,6 +713,16 @@ fn a_busy_proof_worker_is_waited_for() {
     });
 }
 
+/// A proof whose check overran its deadline has no verdict yet either.
+#[test]
+fn a_timed_out_proof_worker_is_waited_for() {
+    waits_for_a_passing_error(|| {
+        QuilError::ExecutionUnavailable(
+            quil_execution::token_intrinsic::PROOF_WORKER_TIMEOUT.into(),
+        )
+    });
+}
+
 /// The checkpoint commits between the read of its header and its execution,
 /// which then fails: its header is read again.
 #[test]

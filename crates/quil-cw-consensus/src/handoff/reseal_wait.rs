@@ -18,7 +18,10 @@
 //! leader in a row. A member that was offline then, or whose process has
 //! started again since, counts from when it learns of the notarization, else
 //! from its own first turn or vote; a committee that needs it may wait that
-//! much longer.
+//! much longer. So may one that needs a member that held no body of the two or
+//! more seals in a row before the one it is first asked to repeat: a seal names
+//! only the one it repeats, so that member counts from the second-last, up to
+//! about one cap late.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
