@@ -5359,7 +5359,9 @@ impl StorageEpochCheck {
     /// (`storage_snapshot::seals_pre_registered`): the children of a split
     /// of it, the target of a merge of it. Read from the snapshot sources
     /// recorded with each (`ReplicaStore::put_snapshot_sources`), the ones
-    /// GLOBAL checks its seal against while the change is pending.
+    /// GLOBAL checks its seal against while the change is pending. None while
+    /// those wait to be looked up beside a replica stored whole
+    /// (`storage_snapshot::frame_snapshot_sources`): a later frame seals.
     fn pre_registered_seats(&self, global_frame_number: u64) -> Vec<Vec<u8>> {
         use quil_execution::global_intrinsic::storage_snapshot::{
             decode_plan, seals_pre_registered,
@@ -5369,21 +5371,17 @@ impl StorageEpochCheck {
             return Vec::new();
         };
         let replicas = quil_store::replica_store::ReplicaStore::new(kv);
-        replicas
-            .snapshot_source_filters(seal_epoch)
+        crate::storage_snapshot::frame_snapshot_sources(&replicas, seal_epoch)
             .unwrap_or_default()
             .into_iter()
-            .filter(|shard| {
-                replicas
-                    .get_snapshot_sources(seal_epoch, shard)
-                    .ok()
-                    .flatten()
-                    .and_then(|plan| decode_plan(&plan))
+            .filter(|(shard, plan)| {
+                decode_plan(plan)
                     .and_then(|plan| plan.into_iter().find(|(filter, _)| filter == shard))
                     .is_some_and(|(_, sources)| {
                         seals_pre_registered(&self.filter, shard, &sources, seal_epoch)
                     })
             })
+            .map(|(shard, _)| shard)
             .collect()
     }
 
@@ -28840,6 +28838,51 @@ mod tests {
         assert!(
             !announced.iter().any(|key| key.filter == elsewhere),
             "a seat encoded from another shard's data was sealed here: {announced:?}"
+        );
+    }
+
+    /// The seats a worker pre-registered on a child are looked for each
+    /// GLOBAL frame: beside a replica stored whole, only within a full
+    /// leaf's memory, and a later frame finds them.
+    #[tokio::test]
+    async fn a_frame_looks_no_seat_up_beside_a_whole_replica_without_memory() {
+        use quil_execution::global_intrinsic::storage_snapshot::{encode_plan, Source};
+        quil_types::consensus::set_sealed_storage_epoch_for_thread(Some(0));
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        let (mut engine, _handle, _events) = test_engine(registry);
+        let (db, replicas) = crate::storage_snapshot::tests::BesideWhole::open();
+        engine.kv_db = Some(db.clone());
+        let current = 7;
+        let child = [engine.filter.as_slice(), &[0]].concat();
+        let snapshot = quil_types::consensus::StorageSnapshotRoots {
+            epoch: current + 1,
+            frame: 1,
+            anchor: 1,
+            roots: [[0; 32]; 4],
+        };
+        let sources = vec![Source {
+            filter: engine.filter.clone(),
+            snapshot,
+        }];
+        let plan = encode_plan(&[(child.clone(), sources)]);
+        replicas
+            .put_snapshot_sources(current + 1, &child, &plan)
+            .unwrap();
+        let frame = quil_types::consensus::epoch_start_frame(current) + 20;
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let check = engine.storage_epoch_check();
+        while check.pre_registered_seats(frame) != [child.clone()] {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "FRAME-FINDS: no frame finds the seat pre-registered on the child"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        quil_types::consensus::set_sealed_storage_epoch_for_thread(None);
+        let unreserved = db.unreserved();
+        assert!(
+            unreserved.is_empty(),
+            "FRAME-UNRESERVED: a frame looked up {unreserved:?}"
         );
     }
 

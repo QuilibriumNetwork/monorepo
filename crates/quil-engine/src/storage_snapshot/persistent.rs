@@ -1374,6 +1374,7 @@ pub(super) fn encode_leaf(
     // leaf stored before the failure again whole, 512 MB each, as an
     // alias of the epoch's own leaf is refused).
     let source = sector_leaf_source(captured, member, prefix, &sector.cert);
+    let lookups = super::encode_lookup_memory(replicas, captured.epoch, stop)?;
     match replicas.stored_from(captured.epoch, &leaf, &source, stop) {
         Ok(StoredFrom::Whole(_)) => {
             replicas.note_snapshot(captured.epoch, &leaf, &fingerprint)?;
@@ -1396,11 +1397,15 @@ pub(super) fn encode_leaf(
             }
         }
     }
+    // Not held while the encode waits for its own.
+    drop(lookups);
     if stop() {
         return Err(unavailable("persistent snapshot stopped".into()));
     }
+    // Storing the replica looks up the records beside it.
+    let storing = super::storing_bytes(n, replicas.records_beside_whole()?);
     let _memory = crate::storage_jobs::reserve_until_near(
-        proof::encoding_owned_with_labels_bytes(n),
+        proof::encoding_owned_with_labels_bytes(n).max(storing),
         stop,
         &|| super::near_grace(captured.epoch),
         super::near_grace_from(captured.epoch),
@@ -1650,7 +1655,10 @@ pub(super) fn prepare(
     let mut bindings = Vec::new();
     let prepared = crate::storage_jobs::for_each_parallel(&slot.leaves, |prefix| {
         let leaf = quil_execution::global_intrinsic::leaf_id_bytes(filter, prefix);
+        let lookups =
+            super::beside_whole_memory(replicas, &|bytes| super::seal_memory(bytes, epoch))?;
         let source = Source::new(store, replicas, member, target, leaf.clone())?;
+        drop(lookups);
         let n = source.stored.n;
         if !source.sector.certified {
             return Err(unavailable(
@@ -8342,6 +8350,132 @@ mod tests {
                 .unwrap(),
             3
         );
+    }
+
+    /// An encode into a certified sector, and a seal of a leaf that is not
+    /// stored, look nothing up beside a replica stored whole without a full
+    /// leaf's memory: such a lookup may read that replica.
+    #[test]
+    fn a_sector_encode_looks_nothing_up_beside_a_whole_replica_without_memory() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            LabelStore::with_space(dir.path().to_owned(), crate::storage_labels::ample_space());
+        let (member, app, epoch) = ([19; 32], [0x74; 32], 1500);
+        let captured = super::super::tests::small_snapshot(&app, epoch);
+        let prefix = &captured.prefixes[0];
+        prewarm_sectors(&captured, &store, &member).unwrap();
+        let leaf = quil_execution::global_intrinsic::leaf_id_bytes(&app, prefix);
+        let nodes = captured.node_count(prefix).unwrap();
+        let (path, id, _) = reserve(&store, &member, &leaf, epoch, nodes).unwrap();
+        let mut capacity = Sector::load(path).unwrap().unwrap();
+        capacity.certified = true;
+        capacity.save().unwrap();
+        store.release_certified_sector(epoch, &member, &id);
+        let (db, replicas) = super::super::tests::BesideWhole::open();
+        encode_leaf(&captured, &member, prefix, &replicas, Some(&store), &|| {
+            false
+        })
+        .unwrap();
+        let unreserved = db.unreserved();
+        assert!(
+            unreserved.is_empty(),
+            "SECTOR-UNRESERVED: an encode looked up {unreserved:?}"
+        );
+    }
+
+    #[test]
+    fn a_seal_looks_nothing_up_beside_a_whole_replica_without_memory() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install(dir.path().join("labels"));
+        let (app, epoch) = ([0x75; 32], 1500);
+        let captured = super::super::tests::small_snapshot(&app, epoch + 2);
+        let (db, replicas) = super::super::tests::BesideWhole::open();
+        let slot = quil_types::consensus::StorageSeatSlot {
+            epoch: epoch + 2,
+            leaves: captured.prefixes.clone(),
+            registered_at: 1,
+            sealed_at: None,
+            frames: 0,
+            accumulator: [0; 32],
+            chained: Vec::new(),
+            open: true,
+        };
+        let sealed = prepare(
+            &replicas,
+            &[20; 32],
+            &app,
+            epoch,
+            &slot,
+            &[0x77; 516],
+            &captured,
+        );
+        let Err(error) = sealed else {
+            panic!("a leaf that is not stored was sealed");
+        };
+        assert!(
+            error.to_string().contains("persistent replica is absent"),
+            "SEAL-REACHED: {error}"
+        );
+        let unreserved = db.unreserved();
+        assert!(
+            unreserved.is_empty(),
+            "SEAL-UNRESERVED: a seal looked up {unreserved:?}"
+        );
+    }
+
+    /// A seal's lookup beside a replica stored whole stops waiting for
+    /// memory at the first frame GLOBAL refuses the seal, not one before: it
+    /// held the seat's lane until memory was free.
+    #[test]
+    fn a_seals_lookup_gives_up_memory_as_its_window_closes() {
+        gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage_labels::install(dir.path().join("labels"));
+        let (app, epoch) = ([0x78; 32], 1500);
+        let captured = super::super::tests::small_snapshot(&app, epoch + 2);
+        let (_db, replicas) = super::super::tests::BesideWhole::open();
+        let slot = quil_types::consensus::StorageSeatSlot {
+            epoch: epoch + 2,
+            leaves: captured.prefixes.clone(),
+            registered_at: 1,
+            sealed_at: None,
+            frames: 0,
+            accumulator: [0; 32],
+            chained: Vec::new(),
+            open: true,
+        };
+        crate::storage_snapshot::note_global_frame(starts(epoch + 1) + 20);
+        let held = hold_memory();
+        let seal = std::thread::spawn(move || {
+            gates(true);
+            let output = [0x77; 516];
+            prepare(&replicas, &[20; 32], &app, epoch, &slot, &output, &captured)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        let admission = crate::storage_jobs::admission();
+        // The memory's holder and the leaf's lookup.
+        assert!(admission.waits_of_for_tests(2), "setup: the lookup waits");
+        let waits = || admission.still_waits_for_tests(&|| seal.is_finished());
+        crate::storage_snapshot::note_global_frame(starts(epoch + 2) - 1);
+        assert!(
+            waits(),
+            "SEAL-LOOKUP-EARLY: a seal's lookup does not wait for memory at its window's last frame"
+        );
+        crate::storage_snapshot::note_global_frame(starts(epoch + 2));
+        assert!(
+            !waits(),
+            "SEAL-LOOKUP-KEPT: a seal's lookup still waits for memory after its window closed"
+        );
+        let error = seal.join().unwrap().expect_err("it had no memory");
+        assert!(
+            crate::storage_epoch_batch::names_window_closed(&error),
+            "{error}"
+        );
+        drop(held);
+        gates(false);
     }
 
     #[test]

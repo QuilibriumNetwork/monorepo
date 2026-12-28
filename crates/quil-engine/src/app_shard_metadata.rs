@@ -442,7 +442,7 @@ pub fn retire_unchallengeable_replicas(
         return false;
     }
     crate::storage_snapshot::note_replica_eviction(current_epoch);
-    match replica_store.evict_below_epoch_once(keep_from, &hex::encode(filter)) {
+    match crate::storage_snapshot::evict_replicas(replica_store, keep_from, &hex::encode(filter)) {
         Ok(false) => {
             retired_below.fetch_max(keep_from, Ordering::AcqRel);
             false
@@ -460,6 +460,8 @@ pub fn retire_unchallengeable_replicas(
             );
             true
         }
+        // In the background, which logs its end; asked again until then.
+        Err(quil_types::error::QuilError::ExecutionUnavailable(_)) => false,
         Err(error) => {
             tracing::warn!(
                 frame = frame_number,
@@ -601,7 +603,11 @@ pub(crate) fn renewal_grace_frame(epoch: u64) -> u64 {
 /// one after another, and one starting too late for the grace by its
 /// estimate was given up, leaving its shard no sealed member (2026-11-03:
 /// the second child of a split of a 32 million node leaf, estimated at
-/// 2,410 s, would start about 1,840 s into a 3,200 s grace).
+/// 2,410 s, would start about 1,840 s into a 3,200 s grace). A shard whose
+/// partition is still looked up
+/// ([`quil_types::error::QuilError::StorageSnapshotPending`]) does not hold
+/// up the shards after it: the first such wait is returned once all are
+/// asked for.
 pub fn request_storage_snapshots(
     crdt: &std::sync::Arc<HypergraphCrdt>,
     replica_store: &quil_store::replica_store::ReplicaStore,
@@ -619,13 +625,21 @@ pub fn request_storage_snapshots(
     {
         return Ok(());
     }
+    let mut waits = None;
     for filter in filters {
         let Some((_, sources)) = snapshots.iter().find(|(shard, _)| shard == filter) else {
             continue;
         };
+        let partition =
+            match crate::storage_snapshot::renewal_partition(replica_store, filter, epoch) {
+                Err(why @ quil_types::error::QuilError::StorageSnapshotPending(_)) => {
+                    waits.get_or_insert(why);
+                    continue;
+                }
+                partition => partition?,
+            };
         // A snapshot given up renews its seat without it.
-        if crate::storage_snapshot::renewal_partition(replica_store, filter, epoch)?.is_none()
-            && !crate::storage_snapshot::snapshot_given_up(member, filter, epoch)
+        if partition.is_none() && !crate::storage_snapshot::snapshot_given_up(member, filter, epoch)
         {
             crate::storage_snapshot::request_member(
                 crdt.clone(),
@@ -638,7 +652,7 @@ pub fn request_storage_snapshots(
             );
         }
     }
-    Ok(())
+    waits.map_or(Ok(()), Err)
 }
 
 /// Whether this is the first renewal of `member`'s seat on `filter` for
@@ -2133,6 +2147,62 @@ mod tests {
         quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     }
 
+    /// A shard whose partition is still looked up beside a replica stored
+    /// whole does not hold up the shards after it: their snapshots are asked
+    /// for, and the renewal still waits for the first.
+    #[test]
+    fn a_shard_after_one_still_looked_up_is_asked_for_too() {
+        use quil_types::error::QuilError;
+        use std::time::{Duration, Instant};
+        let (_db, crdt) = seed_test_crdt(true);
+        let filters = [vec![0x57u8; 32], vec![0x58u8; 32]];
+        for filter in &filters {
+            let location = quil_hypergraph::Location {
+                app_address: filter[..].try_into().unwrap(),
+                data_address: [1; 32],
+            };
+            crdt.add_vertex(&location, &vec![5; 256]).unwrap();
+        }
+        crdt.commit(1).unwrap();
+        let (_beside, replicas) = crate::storage_snapshot::tests::BesideWhole::open();
+        let epoch = 7u64;
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(epoch));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let pause = || {
+            assert!(
+                Instant::now() < deadline,
+                "the background work does not end"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // The later shard's partition is known, the first one's is not.
+        let later = &filters[1];
+        while crate::storage_snapshot::renewal_partition(&replicas, later, epoch).is_err() {
+            pause();
+        }
+        let snapshots: Vec<_> = filters
+            .iter()
+            .map(|filter| {
+                let source = crate::storage_snapshot::current_source(&crdt, filter, epoch);
+                (filter.clone(), vec![source])
+            })
+            .collect();
+        let asked =
+            request_storage_snapshots(&crdt, &replicas, &filters, &[0xC4; 32], epoch, &snapshots);
+        assert!(
+            matches!(asked, Err(QuilError::StorageSnapshotPending(_))),
+            "the first shard's partition is looked up: {asked:?}"
+        );
+        while crate::storage_jobs::lane_state(later).is_some() {
+            pause();
+        }
+        assert!(
+            replicas.get_partition(epoch, later).unwrap().is_some(),
+            "LATER-SHARD: no snapshot is asked for of a shard after one still looked up"
+        );
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+    }
+
     /// A renewal's request encodes the seat's snapshot in the background, in
     /// the seat's lane of `crate::storage_jobs`, recording each leaf's node
     /// count beside its partition; before hash storage proofs it asks for none.
@@ -2261,6 +2331,34 @@ mod tests {
             b"f",
             4
         ));
+    }
+
+    /// Beside a replica stored whole, an eviction looks the chunks up that
+    /// later epochs read only within a full leaf's memory, and evicts.
+    #[test]
+    fn replica_retirement_looks_nothing_up_beside_a_whole_replica_without_memory() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (db, replicas) = crate::storage_snapshot::tests::BesideWhole::open();
+        for epoch in 3..=6 {
+            replicas.put(epoch, b"leaf", &[epoch as u8]).unwrap();
+        }
+        let retired_below = AtomicU64::new(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while retired_below.load(Ordering::Acquire) < 5 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "RETIRE-ENDS: the boundary is not applied"
+            );
+            retire_unchallengeable_replicas(&replicas, &retired_below, 6, b"f", 1);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let unreserved = db.unreserved();
+        assert!(
+            unreserved.is_empty(),
+            "RETIRE-UNRESERVED: an eviction looked up {unreserved:?}"
+        );
+        assert_eq!(replicas.get(4, b"leaf").unwrap(), None);
+        assert_eq!(replicas.get(5, b"leaf").unwrap(), Some(vec![5]));
     }
 
     #[test]
