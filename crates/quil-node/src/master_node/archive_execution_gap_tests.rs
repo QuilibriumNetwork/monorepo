@@ -132,8 +132,54 @@ impl quil_rpc::FrameLookup for Shaped {
     }
 }
 
+/// A peer whose head's header names the prover tree the frame below it left.
+struct Anchored {
+    shape: fn(u64) -> GlobalFrame,
+    prover_root: Vec<u8>,
+}
+
+impl quil_rpc::FrameLookup for Anchored {
+    fn get_latest_frame(&self) -> Result<GlobalFrame, String> {
+        self.get_frame(SHAPED_HEAD)
+    }
+    fn get_frame(&self, number: u64) -> Result<GlobalFrame, String> {
+        let mut frame = (self.shape)(number);
+        frame.header.as_mut().unwrap().prover_tree_commitment = self.prover_root.clone();
+        Ok(frame)
+    }
+}
+
+/// A pool of one peer serving `shape` and a prover tree frame
+/// `SHAPED_HEAD - 1` left.
+async fn anchored_pool(shape: fn(u64) -> GlobalFrame) -> Arc<quil_rpc::ArchiveEndpointPool> {
+    let prover = [0xff; 32];
+    let tree = open_crdt(&Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+    let at = quil_hypergraph::Location {
+        app_address: prover,
+        data_address: [1; 32],
+    };
+    tree.add_vertex(&at, b"prover").unwrap();
+    tree.commit(SHAPED_HEAD - 1).unwrap();
+    let (_, prover_root) = tree.serve_forest_head(&prover, 0).unwrap();
+    let peer = Anchored {
+        shape,
+        prover_root: prover_root.to_vec(),
+    };
+    let service = quil_rpc::GlobalRpcServer::new(Arc::new(peer))
+        .with_forest_server(Arc::new(crate::master_node::grpc::CrdtForestServer(tree)));
+    let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(
+        std::time::Duration::from_secs(60),
+    ));
+    pool.add(serve_service(service).await).await;
+    pool
+}
+
 /// Serves `peer` on the authenticated listener archives dial: its address.
 async fn serve(peer: impl quil_rpc::FrameLookup + 'static) -> String {
+    serve_service(quil_rpc::GlobalRpcServer::new(Arc::new(peer))).await
+}
+
+async fn serve_service(service: quil_rpc::GlobalRpcServer) -> String {
     let key = quil_p2p::generate_falcon_signing_key();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -149,7 +195,6 @@ async fn serve(peer: impl quil_rpc::FrameLookup + 'static) -> String {
         let stream = streams.recv().await?;
         Some((Ok::<_, std::io::Error>(stream), streams))
     });
-    let service = quil_rpc::GlobalRpcServer::new(Arc::new(peer));
     tokio::spawn(
         quil_rpc::pqnoise_channel::peer_server()
             .add_service(GlobalServiceServer::new(service))
@@ -1621,8 +1666,9 @@ async fn a_state_jump_clears_the_marker_of_an_unfinished_execution() {
     );
 }
 
-// The frames that wait for their shard layouts up to the head are part of the
-// state the jump installs, also when it then fails to store that head.
+// The state the jump installs is the one the frame below the head left: the
+// frames up to that one are part of it, also when the jump then fails to store
+// the head. The head itself has yet to execute.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_state_jump_leaves_no_covered_frame_to_execute() {
     use crate::master_node::inline_frames::{InlineSteps, SharedInlineFrames};
@@ -1653,14 +1699,14 @@ async fn a_state_jump_leaves_no_covered_frame_to_execute() {
             assert!(!run(number, false), "SETUP: the frame waits");
         }
         let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
-        let (pool, _) = shaped_pool(&[shape]).await;
+        let pool = anchored_pool(shape).await;
         let (_, jumped) = state_jump_on(db, pool, frames.clone(), false, Default::default()).await;
         assert_eq!(jumped.is_some(), landed, "SETUP: jumped");
         assert!(run(SHAPED_HEAD + 2, true));
         assert_eq!(
             *executed.borrow(),
-            [SHAPED_HEAD + 1, SHAPED_HEAD + 2],
-            "a frame executed on a state newer than it"
+            [SHAPED_HEAD, SHAPED_HEAD + 1, SHAPED_HEAD + 2],
+            "the frames that execute on the state jumped to"
         );
     }
 }

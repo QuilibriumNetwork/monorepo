@@ -675,7 +675,8 @@ pub struct RecoveredBoundary {
 }
 
 /// What an operator does about shard layouts that do not load.
-const LAYOUT_RUNBOOK: &str = "check this node's disk, its free space and earlier store errors. A \
+pub const LAYOUT_RUNBOOK: &str =
+    "check this node's disk, its free space and earlier store errors. A \
     restart loads the layouts again; if it stops there too, the store is damaged and its log \
     names the recovery";
 

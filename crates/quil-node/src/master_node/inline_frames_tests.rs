@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use quil_hypergraph::{HypergraphCrdt, Location};
 use quil_types::error::{QuilError, Result};
@@ -33,7 +34,7 @@ fn frame(number: u64) -> GlobalFrame {
 /// A node with one tree per shard, whose frame 1 splits its application, so
 /// the roots of the frames after it follow the layout they execute on.
 struct Node {
-    clock: quil_store::RocksClockStore,
+    clock: Arc<quil_store::RocksClockStore>,
     shards: FaultyShards,
     crdt: HypergraphCrdt,
     frames: SharedInlineFrames,
@@ -57,7 +58,7 @@ impl Node {
         ));
         crdt.refresh_app_shard_prefixes(APP, vec![vec![]]).unwrap();
         Self {
-            clock: quil_store::RocksClockStore::new(db.inner()),
+            clock: Arc::new(quil_store::RocksClockStore::new(db.inner())),
             shards: FaultyShards::new(db.inner()),
             crdt,
             frames: SharedInlineFrames::default(),
@@ -108,8 +109,12 @@ impl Node {
 
     /// The poller stores frame `number` and runs it.
     fn poll(&self, number: u64) -> bool {
+        self.poll_at(number, Instant::now())
+    }
+
+    fn poll_at(&self, number: u64, now: Instant) -> bool {
         let node = self;
-        node.frames.run(
+        node.frames.run_at(
             number,
             &frame(number),
             &InlineSteps {
@@ -141,7 +146,15 @@ impl Node {
                     }
                 },
             },
+            now,
         )
+    }
+
+    /// The error that stops the node, once the frames that wait are given up.
+    async fn stopped(&self) -> Option<String> {
+        let poller = self.frames.run_poller(std::future::pending());
+        let ended = tokio::time::timeout(Duration::ZERO, poller).await.ok()?;
+        Some(ended.unwrap_err().to_string())
     }
 
     /// Gossip brings frame `number`: whether it executed at once.
@@ -324,4 +337,169 @@ fn a_state_jump_drops_the_waiting_frames_it_covers() {
         Some(&6),
         "the layouts stay owed over the jump"
     );
+}
+
+/// The poller holds a head it cannot certify yet, and passes it.
+#[test]
+fn a_frame_gossip_leaves_executes_though_the_poller_passed_it() {
+    let node = Node::new();
+    node.shards.fail_reads(0, 1);
+    assert!(node.poll(1));
+    assert!(!node.gossip(2));
+    assert!((3..=6).all(|number| node.poll(number)));
+    assert_eq!(
+        node.numbers(),
+        [1, 2, 3, 5, 6],
+        "the frame gossip left did not execute in its place"
+    );
+    assert!(*node.committed.borrow() == unfaulted());
+}
+
+#[test]
+fn frames_gossip_leaves_execute_once_and_in_number_order() {
+    let node = Node::new();
+    // After frame 1 and before frame 2.
+    node.shards.fail_reads(0, 2);
+    assert!(node.poll(1));
+    assert!(!node.gossip(3) && !node.gossip(2) && !node.poll(2));
+    assert!(node.poll(3));
+    assert!(node.poll(5) && node.poll(6));
+    assert_eq!(node.numbers(), [1, 2, 3, 5, 6], "each once, in order");
+    assert!(*node.committed.borrow() == unfaulted());
+}
+
+/// Gossip can be ahead of the poller.
+#[test]
+fn a_frame_gossip_leaves_waits_for_the_ones_before_it() {
+    let node = Node::new();
+    node.shards.fail_reads(0, 1);
+    assert!(node.poll(1));
+    assert!(!node.gossip(3));
+    assert!(node.poll(2));
+    assert_eq!(node.numbers(), [1, 2], "a frame passed the poller");
+    assert!(node.poll(3) && node.poll(5) && node.poll(6));
+    assert!(*node.committed.borrow() == unfaulted());
+}
+
+/// The reset takes what the poller's run of the frame changed.
+#[test]
+fn a_frame_the_poller_executed_executes_again_after_its_late_reset() {
+    let node = Node::new();
+    node.shards.fail_reads(0, 1);
+    assert!(node.poll(1));
+    assert!(!node.gossip(1));
+    assert!(node.poll(2));
+    assert_eq!(*node.resets.borrow(), [(1, vec![1])]);
+    assert_eq!(
+        node.numbers(),
+        [1, 1, 2],
+        "the state lacks what the reset took"
+    );
+}
+
+/// Frames ten seconds apart: the eighth counted try is at 160 seconds.
+#[tokio::test]
+async fn a_lasting_layout_fault_stops_the_node() {
+    let node = Node::new();
+    let start = Instant::now();
+    node.shards.fail_reads(0, usize::MAX);
+    assert!(node.poll_at(1, start));
+    for step in 0..16 {
+        assert!(!node.poll_at(2 + step, start + Duration::from_secs(10 * step)));
+        assert_eq!(node.stopped().await, None, "after {step} frames");
+    }
+    assert!(!node.poll_at(18, start + Duration::from_secs(160)));
+    let error = node.stopped().await.expect("the node goes on");
+    assert!(error.contains("in 8 tries"), "{error}");
+    assert_eq!(node.numbers(), [1]);
+}
+
+/// A replayed backlog brings its frames at once.
+#[tokio::test]
+async fn many_frames_in_a_brief_fault_do_not_stop_the_node() {
+    let node = Node::new();
+    let now = Instant::now();
+    node.shards.fail_reads(0, usize::MAX);
+    assert!(node.poll_at(1, now));
+    assert!((2..=200).all(|number| !node.poll_at(number, now)));
+    assert_eq!(node.stopped().await, None, "a backlog stopped the node");
+}
+
+/// Two faults, each too short to stop the node.
+#[tokio::test]
+async fn an_executed_frame_ends_the_count_of_failed_tries() {
+    let node = Node::new();
+    let start = Instant::now();
+    assert!(node.poll_at(1, start));
+    for fault in [0, 200] {
+        node.unprepared.set(10);
+        for step in 0..10 {
+            let now = start + Duration::from_secs(fault + 10 * step);
+            assert!(!node.poll_at(2 + fault + step, now));
+        }
+        let now = start + Duration::from_secs(fault + 100);
+        assert!(node.poll_at(12 + fault, now));
+    }
+    assert_eq!(node.stopped().await, None, "two faults counted as one");
+}
+
+/// Seven counted tries fail before the jump, the eighth is due at 160 seconds,
+/// and the fault goes on from 155: the node waits out a whole schedule again.
+#[tokio::test]
+async fn a_state_jump_ends_the_count_of_failed_tries() {
+    let node = Node::new();
+    let start = Instant::now();
+    node.shards.fail_reads(0, usize::MAX);
+    assert!(node.poll_at(1, start));
+    for step in 0..16 {
+        assert!(!node.poll_at(2 + step, start + Duration::from_secs(10 * step)));
+    }
+    node.frames.state_jumped(17);
+    let jumped = start + Duration::from_secs(155);
+    for step in 0..16 {
+        assert!(!node.poll_at(18 + step, jumped + Duration::from_secs(10 * step)));
+        assert_eq!(
+            node.stopped().await,
+            None,
+            "tries from before a state jump stopped the node"
+        );
+    }
+    assert!(!node.poll_at(34, jumped + Duration::from_secs(160)));
+    assert!(
+        node.stopped().await.is_some(),
+        "the first try after a state jump waited for one before it"
+    );
+}
+
+/// The poller the node runs, with no archive to ask.
+#[tokio::test(start_paused = true)]
+async fn a_lasting_layout_fault_ends_the_supervisor() {
+    let node = Node::new();
+    let mut sup = quil_lifecycle::Supervisor::new();
+    super::archive_sync::spawn_poller(
+        &mut sup,
+        Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO)),
+        node.clock.clone(),
+        Vec::new(),
+        quil_rpc::ArchivePollerConfig::default(),
+        Arc::new(quil_engine::frame_validator::GlobalFrameVerifier::new(
+            Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+        )),
+        node.frames.clone(),
+    );
+    node.shards.fail_reads(0, usize::MAX);
+    let start = Instant::now();
+    assert!(node.poll_at(1, start));
+    for step in 0..=16 {
+        assert!(!node.poll_at(2 + step, start + Duration::from_secs(10 * step)));
+    }
+    // The test clock: it passes only once every task waits.
+    let ended = tokio::time::timeout(Duration::from_secs(3600), sup.run()).await;
+    match ended.expect("the supervisor runs on after the give-up") {
+        quil_lifecycle::ShutdownReason::TaskError(task, error) => {
+            assert_eq!(task, "archive-poller");
+            assert!(error.to_string().contains("in 8 tries"), "{error}");
+        }
+        _ => panic!("the supervisor ended for another reason"),
+    }
 }

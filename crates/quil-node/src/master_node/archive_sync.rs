@@ -2892,8 +2892,9 @@ async fn run_state_jump(
                 }
             };
 
-            // From here on, even if a later step fails, the state is the target's.
-            inline_frames.state_jumped(target);
+            // From here on, even if a later step fails, the state is the one the
+            // pinned frame left: `target` itself has yet to execute on it.
+            inline_frames.state_jumped(prover_pinned_frame);
 
             // Every app's forest tree. Post-cutover (UNIFIED mode) an app is ONE tree
             // keyed by the BARE app address (`l2`); its sub-shards are subtrees of that
@@ -4644,6 +4645,33 @@ fn upcoming_shard_frames(
     targets
 }
 
+/// Start the poller that fetches GLOBAL frames and executes them. It ends in
+/// an error, which stops the node, once `frames` gives up those that wait.
+pub(super) fn spawn_poller(
+    sup: &mut Supervisor<anyhow::Error>,
+    pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    clock_store: Arc<quil_store::RocksClockStore>,
+    seed: Vec<u8>,
+    config: quil_rpc::ArchivePollerConfig,
+    verifier: Arc<quil_engine::frame_validator::GlobalFrameVerifier>,
+    frames: super::inline_frames::SharedInlineFrames,
+) {
+    // A blocked poller fetches and executes no GLOBAL frame; the watchdog
+    // names where it is blocked.
+    let poller_probe = super::stall_watch::watch(
+        ProbeSection::ArchivePoller,
+        super::stall_watch::POLLER_IMPACT,
+        super::stall_watch::POLLER_STALL_AFTER,
+    );
+    sup.run_until_cancelled("archive-poller", move |cancel| {
+        probe::task_probed(poller_probe, async move {
+            let poller =
+                quil_rpc::run_archive_poller(pool, clock_store, seed, config, verifier, cancel);
+            frames.run_poller(poller).await
+        })
+    });
+}
+
 pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncArgs) {
     let ArchiveSyncArgs {
         historical_committees,
@@ -4913,6 +4941,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
         // best-effort pass — `retry = false`) instead of forward-filling the whole
         // gap. Archives keep verifying via the poller (no blind runtime jump), so
         // the hook is `None` for them. Mirrors the boot state-jump's args.
+        let poller_frames = inline_frames.clone();
         let far_behind_jump: Option<quil_rpc::frame_sync::FarBehindJump> = if archive_mode {
             None
         } else {
@@ -5392,35 +5421,15 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             startup_barrier: poller_startup_barrier,
             ..Default::default()
         };
-        {
-            let pool = archive_pool.clone();
-            let cs = clock_store.clone();
-            let verifier = frame_verifier.clone();
-            // A blocked poller fetches and executes no GLOBAL frame; the
-            // watchdog names where it is blocked.
-            let poller_probe = super::stall_watch::watch(
-                ProbeSection::ArchivePoller,
-                super::stall_watch::POLLER_IMPACT,
-                super::stall_watch::POLLER_STALL_AFTER,
-            );
-            sup.run_until_cancelled("archive-poller", {
-                let seed = seed.clone();
-                move |cancel| {
-                    probe::task_probed(poller_probe, async move {
-                        quil_rpc::run_archive_poller(
-                            pool,
-                            cs,
-                            seed,
-                            poller_config,
-                            verifier,
-                            cancel,
-                        )
-                        .await;
-                        Ok(())
-                    })
-                }
-            });
-        }
+        spawn_poller(
+            sup,
+            archive_pool.clone(),
+            clock_store.clone(),
+            seed.clone(),
+            poller_config,
+            frame_verifier.clone(),
+            poller_frames,
+        );
         info!("archive frame poller spawned (with execution pipeline)");
 
         // Periodic incremental HyperSync — refreshes prover registry every ~5 minutes.
