@@ -2084,6 +2084,106 @@ async fn a_listing_keeps_what_another_writer_records_meanwhile() {
     );
 }
 
+/// A/B reproducer: each change of the pre-funded settlement journal reads it
+/// and writes it back, and nothing kept another qclient's change out from
+/// between the two, so one of them was lost. Every writer opens the journal
+/// for itself here, as separate processes do.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn concurrent_writers_lose_no_prefund_change() {
+    const WRITERS: u8 = 6;
+    const ROUNDS: u8 = 5;
+    let directory = tempfile::tempdir().unwrap();
+    let (_listener, multiaddr) = bind_loopback().await;
+    let tc = paid_mint_ctx(directory.path(), multiaddr);
+    let journal = prefund_journal(&tc);
+    let receipt = |kind: u8, writer: u8, round: u8| {
+        let mut receipt = [kind; 32];
+        receipt[..2].copy_from_slice(&[writer, round]);
+        receipt
+    };
+    let (recorded, marked, forgotten) = (1, 2, 3);
+    let each = || (0..WRITERS).flat_map(|w| (0..ROUNDS).map(move |r| (w, r)));
+    let seeded: Vec<_> = each()
+        .flat_map(|(w, r)| [receipt(marked, w, r), receipt(forgotten, w, r)])
+        .map(|receipt| prefunded(receipt, [0x42; 32], 10))
+        .collect();
+    write_prefunded(&journal, &seeded).unwrap();
+    let start = std::sync::Barrier::new(WRITERS.into());
+    std::thread::scope(|scope| {
+        for w in 0..WRITERS {
+            let (tc, journal, start) = (&tc, &journal, &start);
+            scope.spawn(move || {
+                start.wait();
+                for r in 0..ROUNDS {
+                    record_prefunded(tc, prefunded(receipt(recorded, w, r), [0x42; 32], 10))
+                        .unwrap();
+                    mark_prefunded_used(journal, &receipt(marked, w, r), 7).unwrap();
+                    forget_prefunded(tc, &receipt(forgotten, w, r)).unwrap();
+                }
+            });
+        }
+    });
+    let entries = read_prefunded_checked(&tc).unwrap();
+    let used = |receipt| {
+        entries
+            .iter()
+            .find(|e| e.receipt == receipt)
+            .map(|e| e.used)
+    };
+    let lost = each()
+        .flat_map(|(w, r)| {
+            [
+                used(receipt(recorded, w, r)) != Some(0),
+                used(receipt(marked, w, r)) != Some(7),
+                used(receipt(forgotten, w, r)).is_some(),
+            ]
+        })
+        .filter(|lost| *lost)
+        .count();
+    assert_eq!(
+        lost, 0,
+        "concurrent writers lost changes of the pre-funded settlement journal"
+    );
+}
+
+/// A/B reproducer: a payment that read a settlement unclaimed took it even
+/// when another qclient claimed it during the read of its consumption, so two
+/// bundles claimed one settlement and the second was refused. The payment now
+/// leaves it to the first.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_payment_leaves_a_prefund_another_claims_meanwhile() {
+    use quil_types::store::HypergraphStore;
+    let directory = tempfile::tempdir().unwrap();
+    let (listener, multiaddr) = bind_loopback().await;
+    let tc = paid_mint_ctx(directory.path(), multiaddr);
+    let (destination, contested) = ([0x42; 32], [1; 32]);
+    record_prefunded(&tc, prefunded(contested, destination, 10)).unwrap();
+    let journal = prefund_journal(&tc);
+    let store = marker_store(destination, &[]);
+    let interleaved = std::sync::Once::new();
+    #[allow(clippy::result_large_err)] // the resolver type returns tonic's Status by value
+    let resolver: quil_rpc::node_service::AppHypergraphStores = Arc::new(move |_| {
+        interleaved.call_once(|| assert!(mark_prefunded_used(&journal, &contested, 7).unwrap()));
+        Ok(vec![store.clone() as Arc<dyn HypergraphStore>])
+    });
+    let server = quil_rpc::node_service::NodeRpcServer::new().with_app_hypergraph_stores(resolver);
+    let (stop, serving) = serve_node(listener, server);
+    let taken = take_prefunded(&tc, destination, 10).await.unwrap();
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    assert!(
+        taken.is_none(),
+        "a payment took a settlement another payment had claimed"
+    );
+    assert_eq!(
+        read_prefunded_checked(&tc).unwrap()[0].used,
+        7,
+        "the first claim's mark was overwritten"
+    );
+}
+
 /// A pre-funded settlement a payment's take left unclaimed (its consumption
 /// unknown) comes out of `claim_prefunded` with the mark the send sites set
 /// once a node accepts the bundle; one the take marked claimed, without.
