@@ -1138,7 +1138,9 @@ fn start_repair(store: &LabelStore, member: &[u8], epoch: u64, sector: &Sector) 
 /// size, and never for a sector given up: each failing leaf would read it
 /// again. The reservation waits until the window of the seal of `epoch`
 /// closes at most; the layer, not read then, is not known to be damaged, so
-/// no repair starts.
+/// no repair starts, and the error names the cap's, then why there is no
+/// memory: the wait gave up (`crate::storage_epoch_batch::memory_gave_up`)
+/// or the node is stopping.
 fn cap_or_repair(
     store: &LabelStore,
     member: &[u8],
@@ -1154,13 +1156,9 @@ fn cap_or_repair(
     }
     let whole = {
         // The seal of `epoch` is of the part two epochs before it.
-        let Some(_memory) = super::seal_memory_in(
-            crate::storage_jobs::admission(),
-            sector.cert.n.saturating_mul(32),
-            epoch.saturating_sub(2),
-        ) else {
-            return Err(error);
-        };
+        let bytes = sector.cert.n.saturating_mul(32);
+        let _memory = super::seal_memory(bytes, epoch.saturating_sub(2))
+            .map_err(|no_memory| unavailable(format!("{error}; {no_memory}")))?;
         sector
             .last()
             .ok()
@@ -2974,9 +2972,9 @@ pub(crate) fn poll_sector_certificates(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    fn gates(on: bool) {
+    pub(crate) fn gates(on: bool) {
         quil_types::consensus::set_persistent_storage_epoch_for_thread(on.then_some(1500));
         quil_types::consensus::set_stable_replica_key_epoch_for_thread(on.then_some(1393));
         // These fixtures intentionally cover existing eleven-layer sectors.
@@ -7323,6 +7321,47 @@ mod tests {
         PathBuf,
         u64,
     ) {
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let (snap, slot, path, n) = registered_leaf_in(&replicas, store, member, app);
+        (snap, slot, replicas, path, n)
+    }
+    /// A seat of `member` on `app` registered for epoch 1502 in a label
+    /// store installed at `dir`, its snapshot kept for its seal and its
+    /// sector's cap on disk damaged: its replicas' store, its slot, and the
+    /// sector's directory.
+    pub(crate) fn damaged_cap_seat(
+        dir: &Path,
+        member: &[u8; 32],
+        app: [u8; 32],
+    ) -> (
+        Arc<quil_store::RocksDb>,
+        quil_types::consensus::StorageSeatSlot,
+        PathBuf,
+    ) {
+        crate::storage_labels::install_with_space(
+            dir.to_owned(),
+            crate::storage_labels::ample_space(),
+        );
+        let store = crate::storage_labels::installed().unwrap();
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let replicas = ReplicaStore::new(db.clone());
+        let (snap, slot, path, _) = registered_leaf_in(&replicas, store, member, app);
+        super::super::keep(Arc::new(snap));
+        fs::write(path.join("cap"), b"torn").unwrap();
+        (db, slot, path)
+    }
+    /// [`registered_leaf`], its replicas stored in `replicas`.
+    fn registered_leaf_in(
+        replicas: &ReplicaStore,
+        store: &LabelStore,
+        member: &[u8; 32],
+        app: [u8; 32],
+    ) -> (
+        Captured,
+        quil_types::consensus::StorageSeatSlot,
+        PathBuf,
+        u64,
+    ) {
         let crdt = super::super::tests::test_crdt();
         let location = quil_hypergraph::Location {
             app_address: app,
@@ -7340,8 +7379,7 @@ mod tests {
         sector.certified = true;
         sector.save().unwrap();
         store.release_certified_sector(1502, member, &id);
-        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
-        encode_leaf(&snap, member, &prefix, &replicas, Some(store), &|| false).unwrap();
+        encode_leaf(&snap, member, &prefix, replicas, Some(store), &|| false).unwrap();
         let slot = quil_types::consensus::StorageSeatSlot {
             epoch: 1502,
             leaves: vec![prefix],
@@ -7352,7 +7390,7 @@ mod tests {
             chained: Vec::new(),
             open: true,
         };
-        (snap, slot, replicas, path, n)
+        (snap, slot, path, n)
     }
     /// A registered replica whose sector's repair was given up
     /// (`Sector::given_up`) marks no repair when its seal fails, nor warns

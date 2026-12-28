@@ -4267,6 +4267,10 @@ pub(crate) mod tests {
         (crdt, captured)
     }
 
+    /// Persistent storage's epochs for this thread and a seat whose sector's
+    /// cap is damaged, for an engine's test.
+    pub(crate) use super::persistent::tests::{damaged_cap_seat, gates as persistent_gates};
+
     /// The line warned where a wait for storage memory ended with its
     /// window; a seal line's check quotes only its first words.
     pub(crate) const WAIT_ENDED: &str =
