@@ -1536,6 +1536,7 @@ async fn install_inherited_base(
             log_base_state_wait(filter, &base, &unsynced);
             return Ok(ShardRecoveryProgress::NotReady(BASE_STATE_UNAVAILABLE));
         }
+        log_bootstrapped(filter, &base.anchors);
         true
     };
     target.inherited_base_synced(base.session, frame).await?;
@@ -2606,7 +2607,8 @@ where
                 ));
             }
         }
-        tracing::info!(filter = %hex::encode(filter), refused_frame = number, origins = origin_anchors.len(),
+        tracing::info!(filter = %hex::encode(filter), refused_frame = number,
+            origins = ?origin_filters(origin_anchors),
             "archive's latest shard frame refused; bootstrapped from the origins' sealed state at the session base");
         return Ok(ShardSyncResult::Inherited { pinned: true });
     }
@@ -2680,6 +2682,21 @@ impl UnsyncedOrigin<'_> {
     }
 }
 
+/// The filters of `origin_anchors`, as the lines of their syncs name them.
+fn origin_filters(origin_anchors: &[(Vec<u8>, [[u8; 32]; 4])]) -> Vec<String> {
+    origin_anchors
+        .iter()
+        .map(|(source, _)| hex::encode(source))
+        .collect()
+}
+
+/// Log that the shard of `filter` holds its origins' state: their syncs
+/// ([`sync_pinned_origins`]) log under the origins' filters only.
+fn log_bootstrapped(filter: &[u8], origin_anchors: &[(Vec<u8>, [[u8; 32]; 4])]) {
+    tracing::info!(filter = %hex::encode(filter), origins = ?origin_filters(origin_anchors),
+        "shard bootstrapped from its origins' sealed state");
+}
+
 /// Sync each origin's range pinned to its sealed roots, which the sync
 /// verifies; the first an archive did not supply ends it.
 async fn sync_pinned_origins<'a>(
@@ -2722,8 +2739,7 @@ async fn sync_origins(
     crate::worker_execution::recovery_phase("installing_leaves");
     if !origin_anchors.is_empty() {
         let Some(unsynced) = sync_pinned_origins(syncer, origin_anchors).await? else {
-            tracing::info!(filter = %hex::encode(filter), origins = origin_anchors.len(),
-                "shard bootstrapped from its origins' sealed state");
+            log_bootstrapped(filter, origin_anchors);
             return Ok(Ok(true));
         };
         let (source, sealed_roots) = (unsynced.source, unsynced.sealed_roots());
@@ -5783,6 +5799,8 @@ mod tests {
     async fn a_refused_tip_over_an_unexecuted_base_syncs_only_certified_state() {
         let refuse = |_: AppShardFrame, _: Option<AppShardFrame>| async { Ok(false) };
 
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logging = logs.install();
         let anchors = vec![(vec![1; 32], [[0x51; 32]; 4])];
         let calls = Arc::new(Mutex::new(Vec::new()));
         let archive = Archive {
@@ -5796,6 +5814,14 @@ mod tests {
             result,
             ShardSyncResult::Inherited { pinned: true }
         ));
+        let line = logs.lines_with("bootstrapped from the origins' sealed state");
+        assert_eq!(line.len(), 1, "{line:?}");
+        for shard in [[5; 32], [1; 32]] {
+            assert!(
+                line[0].contains(&hex::encode(shard)),
+                "base_origin_unnamed: {line:?}"
+            );
+        }
         assert_eq!(
             *calls.lock().unwrap(),
             ["fetch 0", "sync 81"],
@@ -5988,6 +6014,8 @@ mod tests {
         ];
         let never =
             |_: AppShardFrame, _: Option<AppShardFrame>| async { panic!("no frame to validate") };
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logging = logs.install();
 
         let calls = Arc::new(Mutex::new(Vec::new()));
         let archive = FramelessArchive {
@@ -6006,6 +6034,14 @@ mod tests {
             [(1, Some(0x51)), (2, Some(0x61))],
             "pinned, never unpinned"
         );
+        let line = logs.lines_with("shard bootstrapped from its origins");
+        assert_eq!(line.len(), 1, "{line:?}");
+        for shard in [&child, &left, &right] {
+            assert!(
+                line[0].contains(&hex::encode(shard)),
+                "origin_unnamed: {line:?}"
+            );
+        }
 
         let calls = Arc::new(Mutex::new(Vec::new()));
         let archive = FramelessArchive {

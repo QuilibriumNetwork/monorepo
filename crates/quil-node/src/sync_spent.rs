@@ -1,7 +1,8 @@
 //! What a tree sync's time goes to: waiting for the archive's tree nodes (the
-//! walk that finds the changed leaves), waiting for those leaves' data, or
-//! this node's own work. The lines that report an install carry all three, so
-//! an operator sees whether a slow start waits on an archive or on this node.
+//! walk that finds the changed leaves), waiting for those leaves' data,
+//! waiting for this node's staged writes to commit, or this node's own work.
+//! The lines that report an install carry all four, so an operator sees
+//! whether a slow start waits on an archive or on this node, and for what.
 //!
 //! Every wait and every chunk adds its time when it ends, however it ends, so
 //! a pull that fails, is given up or is repeated keeps its time.
@@ -30,6 +31,7 @@ pub(crate) struct Spent {
     fetch_us: AtomicU64,
     /// The part of `fetch_us` with a request of ours out.
     asked_us: AtomicU64,
+    staged_us: AtomicU64,
     apply_us: AtomicU64,
     fetched_bytes: AtomicU64,
     leaves: AtomicU64,
@@ -71,6 +73,12 @@ impl Spent {
         self.fetch_us.load(Ordering::Relaxed).saturating_sub(asked) / 1000
     }
 
+    /// Milliseconds spent waiting for local writes staged in the same tree to
+    /// commit: neither the archive's time nor this node's CPU or disk.
+    pub(crate) fn staged_wait_ms(&self) -> u64 {
+        self.staged_us.load(Ordering::Relaxed) / 1000
+    }
+
     /// Milliseconds of this node's own work: comparing the trees, and
     /// decoding, checking and storing leaves.
     pub(crate) fn apply_ms(&self) -> u64 {
@@ -93,10 +101,20 @@ impl Spent {
     }
 
     /// Counts as waiting for the archive until dropped.
-    pub(crate) fn fetching(self: &Arc<Self>) -> Fetching {
-        Fetching {
+    pub(crate) fn fetching(self: &Arc<Self>) -> Waiting {
+        self.waiting(|spent| &spent.fetch_us)
+    }
+
+    /// Counts as waiting for staged local writes until dropped.
+    pub(crate) fn awaiting_staged(self: &Arc<Self>) -> Waiting {
+        self.waiting(|spent| &spent.staged_us)
+    }
+
+    fn waiting(self: &Arc<Self>, counter: fn(&Self) -> &AtomicU64) -> Waiting {
+        Waiting {
             spent: self.clone(),
             since: Instant::now(),
+            counter,
         }
     }
 
@@ -111,7 +129,7 @@ impl Spent {
     }
 
     /// Counts as this node's own work until dropped, except what counts as
-    /// waiting for the archive meanwhile.
+    /// waiting, for the archive or for staged writes, meanwhile.
     pub(crate) fn applying(self: &Arc<Self>) -> Applying {
         Applying {
             spent: self.clone(),
@@ -120,9 +138,13 @@ impl Spent {
         }
     }
 
-    /// What was spent waiting for the archive, for nodes or leaves.
+    /// What was spent waiting, for the archive's nodes or leaves or for
+    /// staged local writes.
     fn waited_us(&self) -> u64 {
-        self.walk_us.load(Ordering::Relaxed) + self.fetch_us.load(Ordering::Relaxed)
+        [&self.walk_us, &self.fetch_us, &self.staged_us]
+            .map(|waited| waited.load(Ordering::Relaxed))
+            .iter()
+            .sum()
     }
 
     fn out(&self) -> MutexGuard<'_, (usize, Option<Instant>)> {
@@ -170,16 +192,17 @@ impl Drop for Finding {
     }
 }
 
-/// See [`Spent::fetching`].
-pub(crate) struct Fetching {
+/// See [`Spent::fetching`] and [`Spent::awaiting_staged`].
+pub(crate) struct Waiting {
     spent: Arc<Spent>,
     since: Instant,
+    counter: fn(&Spent) -> &AtomicU64,
 }
 
-impl Drop for Fetching {
+impl Drop for Waiting {
     fn drop(&mut self) {
         let waited = self.since.elapsed().as_micros() as u64;
-        self.spent.add(|spent| &spent.fetch_us, waited);
+        self.spent.add(self.counter, waited);
     }
 }
 
@@ -275,6 +298,7 @@ fn log_shard_synced(filter: &[u8]) {
         walk_bytes = shard.spent.walk_bytes(),
         fetch_ms = shard.spent.fetch_ms(),
         fetch_wait_ms = shard.spent.fetch_wait_ms(),
+        staged_wait_ms = shard.spent.staged_wait_ms(),
         apply_ms = shard.spent.apply_ms(),
         since_start_secs = quil_types::process_start::secs(),
         "app shard synced for the first time since this process started"

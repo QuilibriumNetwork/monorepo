@@ -647,6 +647,8 @@ async fn a_worker_below_its_sessions_base_asks_for_the_shards_state() {
 /// the old session. The worker then starts and proposes the next frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_created_shard_starts_from_its_origins_state() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logging = logs.install();
     let shard = recreated();
     let stores = stores();
     // The worker relayed a fee in the old session.
@@ -679,6 +681,14 @@ async fn a_re_created_shard_starts_from_its_origins_state() {
         archive.synced.lock().unwrap()
     );
     assert_eq!(*archive.synced.lock().unwrap(), [shard.whole.clone()]);
+    // The sync ran, and logged, under the merged shard's filter.
+    let line = logs.lines_with("shard bootstrapped from its origins");
+    assert!(
+        line.len() == 1
+            && line[0].contains(&format!("filter={} ", hex::encode(&shard.half)))
+            && line[0].contains(&format!("\"{}\"", hex::encode(&shard.whole))),
+        "bootstrapped_shard_unnamed: {line:?}"
+    );
     assert_eq!(
         stores
             .clock
@@ -1559,4 +1569,87 @@ async fn a_certificate_beyond_the_walk_leaves_the_state_undecided() {
         let said = logs.lines_with("cannot tell whether this worker's state");
         assert_eq!(said.len(), usize::from(applied > walk), "{said:?}");
     }
+}
+
+/// The lines that report `shard`'s seat's first vote.
+fn first_votes(logs: &crate::outage::test_logs::CapturedLogs, shard: &Recreated) -> usize {
+    logs.lines_with("this seat sent its first vote")
+        .iter()
+        .filter(|line| line.contains(&hex::encode(&shard.half)))
+        .count()
+}
+
+/// Replaces the count of `engine`'s host by one the test votes in: this
+/// shard's one member hands no vote to the node.
+fn count_votes(engine: &mut AppConsensusEngine) -> crate::own_votes::SentVotes {
+    let sent = crate::own_votes::SentVotes::default();
+    let now = std::time::Instant::now();
+    engine.own_votes.restart(sent.clone(), Some(0), now, 0);
+    sent
+}
+
+/// A first vote sent since the last tick is logged though its host is then
+/// replaced: a later host's vote would be logged as the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_vote_is_logged_when_its_host_is_replaced() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logging = logs.install();
+    let (shard, stores) = (recreated(), stores());
+    let (mut engine, _handle, _events) = staged(&shard, &stores).await;
+    count_votes(&mut engine).note();
+    let host = engine
+        .start_consensus_cw(falcon(&shard.signers[0]))
+        .await
+        .unwrap();
+    assert_eq!(first_votes(&logs, &shard), 1, "replaced_hosts_vote_lost");
+    host.shutdown_and_join().await.unwrap();
+}
+
+/// [`a_first_vote_is_logged_when_its_host_is_replaced`], for a host whose
+/// session GLOBAL retired: the tick retires it before it reads its votes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_vote_is_logged_when_its_session_retires() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logging = logs.install();
+    let (shard, stores) = (recreated(), stores());
+    let (mut engine, _handle, _events) = staged(&shard, &stores).await;
+    let host = engine
+        .start_consensus_cw(falcon(&shard.signers[0]))
+        .await
+        .unwrap();
+    engine.cw_handle = Some(host);
+    count_votes(&mut engine).note();
+    engine.cw_session.as_mut().unwrap().generation += 1;
+    engine.maintain_committee_session().await;
+    assert!(engine.cw_handle.is_none(), "not retired");
+    assert_eq!(first_votes(&logs, &shard), 1, "retired_hosts_vote_lost");
+}
+
+/// [`a_first_vote_is_logged_when_its_host_is_replaced`], for an engine that
+/// ends: the shard's next engine in this process counts its own votes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_vote_is_logged_when_its_engine_ends() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logging = logs.install();
+    let (shard, stores) = (recreated(), stores());
+    let (mut engine, handle, _events) = staged(&shard, &stores).await;
+    let host = engine
+        .start_consensus_cw(falcon(&shard.signers[0]))
+        .await
+        .unwrap();
+    engine.cw_handle = Some(host);
+    let sent = count_votes(&mut engine);
+    let vote_and_stop = async {
+        // The first tick reports the count; the next is ten seconds off.
+        // The test runner bounds the wait.
+        while handle.execution.snapshot().own_votes != Some(0) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(first_votes(&logs, &shard), 0, "nothing sent yet");
+        sent.note();
+        handle.stop();
+    };
+    let signers = signer_source(&shard.signers[0]);
+    tokio::join!(engine.run(signers), vote_and_stop);
+    assert_eq!(first_votes(&logs, &shard), 1, "ended_engines_vote_lost");
 }
