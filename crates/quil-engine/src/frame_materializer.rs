@@ -4441,14 +4441,23 @@ pub(crate) fn global_message_route(
     else {
         return Ok(None);
     };
+    decoded_global_route(&bundle, frame_number, pricing_network, registry).map(Some)
+}
+
+/// [`global_message_route`] of a decoded message.
+pub(crate) fn decoded_global_route(
+    bundle: &quil_types::proto::global::MessageBundle,
+    frame_number: u64,
+    pricing_network: u8,
+    registry: &dyn ProverRegistry,
+) -> Result<Vec<u8>> {
     let uncovered_active = frame_number
         >= quil_execution::token_intrinsic::constants::global_uncovered_shard_tx_frame(
             pricing_network,
         );
-    bundle_global_route(&bundle, uncovered_active, |domain| {
+    bundle_global_route(bundle, uncovered_active, |domain| {
         shard_is_uncovered(registry, pricing_network, domain, frame_number)
     })
-    .map(Some)
 }
 
 /// A shard is "uncovered" when it has too few active provers to produce its
@@ -4518,7 +4527,7 @@ fn bundle_global_route(
     Ok(quil_execution::domains::GLOBAL.to_vec())
 }
 
-fn bundle_token_reward_domain(
+pub(crate) fn bundle_token_reward_domain(
     bundle: &quil_types::proto::global::MessageBundle,
 ) -> Option<Vec<u8>> {
     use quil_types::proto::global::message_request::Request;

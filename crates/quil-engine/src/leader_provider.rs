@@ -890,6 +890,9 @@ pub(crate) struct ExecutedAncestors<'a> {
     /// The frame they were executed over, the branch's executed base:
     /// they may yet be abandoned, it may not.
     pub base: u64,
+    /// Whether this archive owns the last of them, the proposal's parent
+    /// ([`crate::reader_rule::owns`]).
+    pub parent_owned: bool,
     /// The bundles they consumed.
     pub consumed: &'a [Vec<u8>],
     /// The storage seat parts they applied.
@@ -983,6 +986,15 @@ pub struct GlobalLeaderProvider {
     /// The shard headers this leader's proposal leaves out so far
     /// ([`Self::log_left_out`]).
     left_out: std::sync::Mutex<LeftOut>,
+    /// Whether the parent this leader proposes on is owned here: a proposal on
+    /// any other leaves out what reads application state
+    /// ([`crate::reader_rule`]).
+    parent_owned: bool,
+    /// How many messages the last proposal left out for that.
+    held_readers: std::sync::atomic::AtomicUsize,
+    /// Lead as before the reader rule: every parent passes for owned.
+    #[cfg(test)]
+    keeps_readers: std::sync::atomic::AtomicBool,
 }
 
 impl GlobalLeaderProvider {
@@ -1231,6 +1243,11 @@ impl GlobalLeaderProvider {
         }
         leader.mempool = Some((self.message_collector.clone(), ancestors.base));
         leader.published = self.message_validator.clone();
+        leader.parent_owned = ancestors.parent_owned;
+        #[cfg(test)]
+        {
+            leader.parent_owned |= self.keeps_readers.load(std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(leader)
     }
 
@@ -1281,7 +1298,23 @@ impl GlobalLeaderProvider {
             published: None,
             carried_only: std::sync::Mutex::new(None),
             left_out: Default::default(),
+            parent_owned: true,
+            held_readers: Default::default(),
+            #[cfg(test)]
+            keeps_readers: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keep_readers(&self, keep: bool) {
+        self.keeps_readers
+            .store(keep, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many messages the last proposal left pending because this archive
+    /// does not own its parent.
+    pub(crate) fn held_readers(&self) -> usize {
+        self.held_readers.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether `frame` seals a value this archive holds, with the state's
@@ -2259,6 +2292,9 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                 // for good and its sender had to send it again.
                 let mut held: std::collections::HashMap<String, usize> =
                     std::collections::HashMap::new();
+                // Those that read application state over a parent this archive
+                // does not own ([`crate::reader_rule`]).
+                let mut held_readers = 0usize;
                 let mut fence_unavailable = 0usize;
                 // Op kinds → (messages, total ms, slowest ms), logged when
                 // validation is slow, to tell one costly op from a slow store.
@@ -2285,7 +2321,19 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                             &raw,
                             frame_number,
                         ) {
-                            in_lockstep_shard.push(raw);
+                            if self.parent_owned {
+                                in_lockstep_shard.push(raw);
+                            } else {
+                                left_out.note_bundle(&raw, Reason::ParentNotOwned);
+                                held_readers += 1;
+                                *held
+                                    .entry(format!(
+                                        "{} :: {}",
+                                        msg_type(&raw),
+                                        crate::reader_rule::PARENT_NOT_OWNED
+                                    ))
+                                    .or_insert(0) += 1;
+                            }
                         } else if crate::message_collector::bundle_shard_frames_ahead(
                             &raw,
                             frame_number,
@@ -2348,6 +2396,24 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                             .entry(format!("{} :: refused earlier: {}", msg_type(&raw), reason))
                             .or_insert(0) += 1;
                         invalid.push(raw);
+                        continue;
+                    }
+                    if !self.parent_owned
+                        && crate::reader_rule::reads_application_state(
+                            &raw,
+                            frame_number,
+                            validator.pricing_network(),
+                            &*self.prover_registry,
+                        )
+                    {
+                        held_readers += 1;
+                        *held
+                            .entry(format!(
+                                "{} :: {}",
+                                msg_type(&raw),
+                                crate::reader_rule::PARENT_NOT_OWNED
+                            ))
+                            .or_insert(0) += 1;
                         continue;
                     }
                     if validation_started.elapsed() >= MESSAGE_VALIDATION_BUDGET {
@@ -2672,6 +2738,8 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                         .entry("shard tip :: not verifiable this frame".to_string())
                         .or_insert(0) += tips.deferred;
                 }
+                self.held_readers
+                    .store(held_readers, std::sync::atomic::Ordering::Relaxed);
                 if !held.is_empty() {
                     let mut breakdown: Vec<(String, usize)> = held.into_iter().collect();
                     breakdown.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

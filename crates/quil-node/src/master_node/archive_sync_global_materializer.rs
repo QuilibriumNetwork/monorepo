@@ -57,7 +57,10 @@ impl GlobalMaterializer {
         // Highest signaled target. Atomic finalization
         // also retries on a timer without a new signal.
         let mut target = 0u64;
-        let mut retry: Option<std::time::Duration> = None;
+        // An archive makes one pass at once: the frame a restart finds at its
+        // cursor settles then, though no other follows. Proposals on it wait
+        // for that, and with every archive waiting no signal would come.
+        let mut retry = ingest.as_ref().map(|_| std::time::Duration::ZERO);
         let catch_up = std::sync::Arc::new(std::sync::Mutex::new(
             quil_engine::global_catch_up::CatchUp::default(),
         ));

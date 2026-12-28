@@ -165,6 +165,15 @@ struct Plan {
     headers: u64,
     faults: Faults,
     size_rule: Option<SizeRule>,
+    /// Leaders put readers on a parent they have not published, as before the
+    /// leader's rule ([`crate::reader_rule`]).
+    faulty_leaders: bool,
+    /// Gossip brings each header to every archive, not only to the leader of
+    /// its frame, so that one left out is there for a later leader. From
+    /// frame 5 on a leader proposes once it published the parent, as leaders
+    /// at the network's pace mostly do: this fleet has no pace, and one that
+    /// proposes the moment its parent certifies never owns it.
+    gossiped: bool,
     /// A rule no code has yet: an archive votes for a reader only once
     /// it published the parent, and only a faulty first leader proposes one.
     reader_rule: bool,
@@ -187,6 +196,8 @@ impl Plan {
             headers,
             faults,
             size_rule: None,
+            faulty_leaders: false,
+            gossiped: false,
             reader_rule: false,
             goal: 7,
             limit: Duration::from_secs(600),
@@ -223,6 +234,8 @@ struct Shared {
     /// Each frame finalized by a certificate of its own, and when.
     finalized: Mutex<BTreeMap<u64, (GlobalFrame, u64)>>,
     inbound: Mutex<HashMap<FalconPublicKey, [Inbound; 3]>>,
+    /// Every archive's mempool, if the plan has headers reach them all.
+    mempools: Mutex<Vec<Arc<MessageCollector>>>,
 }
 
 fn number_of(frame: &GlobalFrame) -> u64 {
@@ -541,14 +554,22 @@ impl GlobalProposer for RigProposer {
         self.shared.view.fetch_max(context.view, Ordering::SeqCst);
         if let Some(parent) = self.parent(context) {
             let number = number_of(&parent);
+            if self.plan.gossiped && number >= 4 && self.member.cursor() < number {
+                return Err(Duration::from_millis(20).into());
+            }
             let withheld = self.plan.reader_rule
                 && self.member.cursor() < number
                 && context.view > context.parent_view + 1;
+            let faulty = self.plan.faulty_leaders && !withheld;
+            self.member.rig.leader.keep_readers(faulty);
             if let Some(header) = self.headers.get(number as usize).filter(|_| !withheld) {
                 self.member
                     .rig
                     .collector
                     .add_message(context.view, header.clone());
+                for mempool in self.shared.mempools.lock().unwrap().iter() {
+                    mempool.add_message(context.view, header.clone());
+                }
             }
         }
         let Some((digest, bytes)) = self.seam.propose_or_defer(context)? else {
@@ -701,6 +722,15 @@ impl Outcome {
             .iter()
             .filter(|(_, frames)| frames.len() > 1)
             .map(|(number, _)| *number)
+            .collect()
+    }
+
+    /// How many bundles each final frame that has any carries.
+    fn carried(&self) -> Vec<usize> {
+        let clock = &self.members[0].rig.clock;
+        (1..=self.members[0].cursor())
+            .map(|number| clock.get_global_clock_frame(number).unwrap().requests.len())
+            .filter(|bundles| *bundles > 0)
             .collect()
     }
 
@@ -1121,6 +1151,10 @@ fn run(plan: Plan) -> Outcome {
             let elapsed = || runtime.current().duration_since(began).unwrap();
             let begin = |life, members: &[Arc<Member>], paused| -> Vec<_> {
                 let stores: Vec<_> = members.iter().map(|m| m.rig.blocks.clone()).collect();
+                if plan.gossiped {
+                    let mempools = members.iter().map(|m| m.rig.collector.clone());
+                    *shared.mempools.lock().unwrap() = mempools.collect();
+                }
                 members
                     .iter()
                     .flat_map(|member| {
@@ -1185,8 +1219,9 @@ fn run(plan: Plan) -> Outcome {
 
 /// Frame 1 loses its finalize votes, as do the others `lost` names; frame 2's
 /// arrive once frame 3 is certified. With two headers, frame 3 then stands on
-/// the state without what frame 1's header moved.
-fn conflict(headers: u64, lost: &[u64]) -> Plan {
+/// the state without what frame 1's header moved, unless frame 2's leader
+/// leaves the second out.
+fn unowned_parents(headers: u64, lost: &[u64]) -> Plan {
     Plan::readers(
         headers,
         Faults {
@@ -1195,6 +1230,14 @@ fn conflict(headers: u64, lost: &[u64]) -> Plan {
             ..Faults::default()
         },
     )
+}
+
+/// [`unowned_parents`] under leaders that leave no reader out.
+fn conflict(headers: u64, lost: &[u64]) -> Plan {
+    Plan {
+        faulty_leaders: true,
+        ..unowned_parents(headers, lost)
+    }
 }
 
 /// It reached its goal, and the four hold one state.
@@ -1254,6 +1297,27 @@ fn a_conflict_whose_child_is_never_final_halts() {
     let outcome = halted("conflict, child not final", conflict(2, &[1, 3]), 3);
     assert_eq!(outcome.parted(), [3], "NO-CONFLICT: {outcome:?}");
     assert!(outcome.members.iter().all(|member| member.cursor() == 2));
+}
+
+/// The same faults, and leaders that leave a reader out on a parent they have
+/// not published: frame 2 comes in its own view, without the second header,
+/// which lands later in a frame whose leader published the parent.
+#[test]
+fn the_leader_rule_prevents_that_halt() {
+    for lost in [&[1][..], &[1, 3]] {
+        let plan = Plan {
+            gossiped: true,
+            ..unowned_parents(2, lost)
+        };
+        let outcome = went_on("conflict, leader rule", plan);
+        assert_eq!(
+            outcome.parted(),
+            [0; 0],
+            "LEADER KEEPS THE CONFLICT: {outcome:?}"
+        );
+        assert_eq!(outcome.lost_views(), 0, "{outcome:?}");
+        assert_eq!(outcome.carried(), [1, 1], "NEVER LANDED: {outcome:?}");
+    }
 }
 
 /// The same faults, and an archive votes for a reader only once it published

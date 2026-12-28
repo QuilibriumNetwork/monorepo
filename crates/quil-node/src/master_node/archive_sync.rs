@@ -2435,6 +2435,9 @@ fn adopt_synced_head(
                      digest and quil_digest in the `local \
                      shard grid` line with other archives",
                 );
+                // Its own headers have yet to move their shards, which the
+                // worker does; with no later frame nothing else wakes it.
+                m.enqueue_catchup(Default::default(), to);
             }
         }
         Err(e) => {
@@ -6057,6 +6060,9 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                 .and_then(|f| f.header.map(|h| h.frame_number))
                 .unwrap_or(0),
         ));
+        // Set by GLOBAL consensus while it waits for a certified frame to
+        // publish here; the frame poller answers it.
+        let poller_poke = Arc::new(quil_engine::poller_poke::PollerPoke::default());
         // Shared frame verifier (VDF + BLS) — the SAME check the gossip
         // GLOBAL_FRAME / GLOBAL_CONSENSUS handlers run. Built from the frame
         // prover already in scope + a fresh BLS constructor (mirrors
@@ -6273,6 +6279,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             header_follow: header_follow.clone(),
             far_behind_jump,
             head_target: Some(head_target),
+            poke: Some(poller_poke.clone()),
             // With atomic finalization, a certified frame fetched from a peer
             // waits as a durable candidate and is published together with its
             // execution state, instead of entering the canonical clock first.
@@ -6819,6 +6826,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             // loop below — archives normally skip the sync, but a mismatch must
             // pull from a peer to recover instead of logging forever).
             let sync_mat = frame_materializer.clone();
+            let sync_poke = poller_poke.clone();
             let seed = std::sync::Arc::new(seed.clone());
             // The localnet launcher has always saved this override. Honor it
             // here so session authorization and reward reads do not lag five
@@ -8020,7 +8028,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                     genesis_frame_number, genesis_digest,
                                                     quil_engine::frame_materializer::GlobalParentLimits::default()
                                                         .with_leader_timeout_secs(sync_consensus_leader_timeout_secs),
-                                                ))
+                                                ).with_poller_poke(sync_poke.clone()))
                                             });
 
                                             // This node's committee identity IS its proving key

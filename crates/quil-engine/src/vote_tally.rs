@@ -30,9 +30,11 @@ pub(crate) struct Votes {
     pub voted: u64,
     pub refused: u64,
     pub deferred: [u64; CAUSES],
-    /// Waits that ended with an answer, with the patience running out, and
-    /// with their view.
+    /// Waits that ended because what they waited for arrived and the vote was
+    /// given, with a refusal, with the patience running out, and with their
+    /// view.
     pub arrived: u64,
+    pub ended_refused: u64,
     pub declined: u64,
     pub view_ended: u64,
     /// Among waits that ended with an answer or a decline.
@@ -77,7 +79,11 @@ impl VoteTally {
             self.counts.refused += 1;
         }
         if let Some(wait) = self.open.remove(&view) {
-            self.counts.arrived += 1;
+            if voted {
+                self.counts.arrived += 1;
+            } else {
+                self.counts.ended_refused += 1;
+            }
             self.ended(wait, now);
         }
     }
@@ -125,6 +131,7 @@ impl VoteTally {
             deferred_confidential = deferred(Cause::Confidential),
             deferred_busy_source = deferred(Cause::BusySource),
             ended_by_arrival = votes.arrived,
+            ended_by_refusal = votes.ended_refused,
             ended_by_decline = votes.declined,
             ended_with_view = votes.view_ended,
             waiting = self.open.len(),
@@ -157,13 +164,17 @@ mod tests {
         tally.answered(6, false, at(800));
         tally.deferred(7, Cause::ShardBody, at(1000));
         tally.declined(7, at(9000));
+        // View 9 waits, and what it waited for shows the proposal is wrong.
+        tally.deferred(9, Cause::ShardBody, at(9000));
+        tally.answered(9, false, at(9050));
         tally.deferred(8, Cause::Settling, at(9100));
         tally.deferred(8 + OPEN_VIEWS + 1, Cause::Publication, at(9200));
 
         let mut expected = Votes {
             voted: 1,
-            refused: 1,
+            refused: 2,
             arrived: 1,
+            ended_refused: 1,
             declined: 1,
             view_ended: 1,
             longest: Duration::from_millis(8000),
@@ -171,9 +182,13 @@ mod tests {
         };
         expected.deferred[Cause::OwnExecution as usize] = 1;
         expected.deferred[Cause::Settling as usize] = 2;
-        expected.deferred[Cause::ShardBody as usize] = 1;
+        expected.deferred[Cause::ShardBody as usize] = 2;
         expected.deferred[Cause::Publication as usize] = 1;
-        assert_eq!(tally.counts(), expected);
+        assert_eq!(
+            tally.counts(),
+            expected,
+            "REFUSAL-COUNTED-AS-ARRIVAL: one wait ended each way"
+        );
 
         assert_eq!(
             tally.take_due(start + REPORT_EVERY - Duration::from_millis(1)),

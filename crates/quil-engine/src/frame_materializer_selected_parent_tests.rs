@@ -225,6 +225,10 @@ impl Rig {
             .with_body_availability(bodies)
             .with_body_fetch(fetch),
         );
+        // The token deploys and shard headers these tests carry on a parent
+        // not published here stand for any message. The rule that leaves them
+        // out there has its own tests (`reader_rule_tests`).
+        leader.keep_readers(true);
         let verifier = Arc::new(
             GlobalFrameVerifier::new(prover)
                 .with_global_committee(vec![signer.public_key().to_vec()]),

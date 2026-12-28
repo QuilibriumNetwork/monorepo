@@ -599,6 +599,9 @@ pub struct GlobalParentExecutor {
     /// GLOBAL frame sequences before executing it
     /// ([`Self::sequence_with_ingest`]).
     ingest: std::sync::OnceLock<Arc<IngestMarks>>,
+    /// The archive frame poller's poke, once there is one
+    /// ([`Self::with_poller_poke`]).
+    poke: Option<Arc<crate::poller_poke::PollerPoke>>,
     /// The ancestor's operation the last execution stopped at for want of a
     /// verdict here ([`Self::take_missed`]).
     missed: std::sync::Mutex<Option<MissedOperation>>,
@@ -847,6 +850,13 @@ impl PreparedGlobalParent {
     /// The bytes of [`Self::ancestors`], as their voters measured them.
     pub(crate) fn ancestor_bytes(&self) -> usize {
         self.ancestry_bytes
+    }
+    /// How many readers the last proof left pending because this archive does
+    /// not own the parent ([`crate::reader_rule`]).
+    pub(crate) fn held_readers(&self) -> usize {
+        self.leader
+            .as_ref()
+            .map_or(0, |leader| leader.held_readers())
     }
     #[cfg(test)]
     pub(crate) fn kept_ancestors(&self) -> usize {
@@ -1696,6 +1706,7 @@ impl GlobalParentExecutor {
             },
             finalized: std::sync::atomic::AtomicU64::new(0),
             ingest: Default::default(),
+            poke: None,
             missed: Default::default(),
             #[cfg(test)]
             planted: Default::default(),
@@ -1930,6 +1941,20 @@ impl GlobalParentExecutor {
     pub(crate) fn sequence_with_ingest(&self, marks: Arc<IngestMarks>) {
         let kept = self.ingest.get_or_init(|| marks.clone());
         debug_assert!(Arc::ptr_eq(kept, &marks), "one ingest per executor");
+    }
+
+    /// Set `poke` while proposals and votes wait for finalized frames to
+    /// publish here, so that the frame poller fetches what is missing.
+    pub fn with_poller_poke(mut self, poke: Arc<crate::poller_poke::PollerPoke>) -> Self {
+        self.poke = Some(poke);
+        self
+    }
+
+    /// Ask the frame poller, if there is one, to poll at once.
+    pub(crate) fn poke_poller(&self) {
+        if let Some(poke) = &self.poke {
+            poke.set();
+        }
     }
 
     /// The highest canonical frame in this node's clock, or 0 while it holds
@@ -2354,10 +2379,7 @@ impl GlobalParentExecutor {
         )?;
         timing.mark("capture branch");
         let cursor = branch.cursor()?;
-        if (number > cursor || for_proposal)
-            && crate::global_finalization::settles_when_published(cursor)
-            && settled.is_some_and(|settled| settled < cursor)
-        {
+        if (number > cursor || for_proposal) && !crate::reader_rule::settled_here(cursor, settled) {
             return Err(quil_execution::busy_unavailable(
                 "application state of the published GLOBAL frame, whose headers are settling",
             ));
@@ -2593,6 +2615,8 @@ impl GlobalParentExecutor {
         }
         deadline()?;
         let state = ParentState::read(&branch)?;
+        // The ancestry above was checked to reach the frame at the cursor.
+        let parent_owned = crate::reader_rule::owns(number, cursor, settled);
         let leader = if for_proposal {
             Some(self.leader.for_execution_branch(
                 branch.execution(),
@@ -2602,6 +2626,7 @@ impl GlobalParentExecutor {
                 self.limits.max_proposal_message_items,
                 crate::leader_provider::ExecutedAncestors {
                     base: cursor,
+                    parent_owned,
                     consumed: &consumed,
                     seat_parts: &seat_parts,
                 },

@@ -12,6 +12,9 @@ use std::sync::Mutex;
 #[path = "frame_materializer_reader_rig_tests.rs"]
 mod reader_rig_tests;
 
+#[path = "frame_materializer_reader_rule_tests.rs"]
+mod reader_rule_tests;
+
 /// This thread's follow executed tip frame, until dropped.
 struct FollowTip;
 
@@ -110,6 +113,7 @@ impl Archive {
     fn over(rig: Rig, shards: Option<Shards>) -> Self {
         let shards = shards.unwrap_or_else(|| Shards::of(&rig.source));
         let (pipeline, ingest) = following(&rig, &shards);
+        rig.leader.keep_readers(false);
         Self {
             rig,
             shards,
@@ -120,21 +124,28 @@ impl Archive {
 
     /// Its next process: the same store, nothing of what it held in memory.
     fn restarted(self) -> Self {
+        self.restarted_with(None)
+    }
+
+    /// [`Self::restarted`], its frame poller listening to `poke`.
+    fn restarted_with(self, poke: Option<Arc<crate::poller_poke::PollerPoke>>) -> Self {
         let Self { rig, shards, .. } = self;
-        let executor = Arc::new(
-            GlobalParentExecutor::new(
-                rig.source.clone(),
-                rig.leader.clone(),
-                0,
-                0,
-                rig.genesis,
-                GlobalParentLimits {
-                    branch: limits(),
-                    ..GlobalParentLimits::default()
-                },
-            )
-            .with_trial_clock(Arc::new(|| Duration::ZERO)),
-        );
+        let mut executor = GlobalParentExecutor::new(
+            rig.source.clone(),
+            rig.leader.clone(),
+            0,
+            0,
+            rig.genesis,
+            GlobalParentLimits {
+                branch: limits(),
+                ..GlobalParentLimits::default()
+            },
+        )
+        .with_trial_clock(Arc::new(|| Duration::ZERO));
+        if let Some(poke) = poke {
+            executor = executor.with_poller_poke(poke);
+        }
+        let executor = Arc::new(executor);
         Self::over(Rig { executor, ..rig }, Some(shards))
     }
 

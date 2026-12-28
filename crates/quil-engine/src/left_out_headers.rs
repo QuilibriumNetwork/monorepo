@@ -45,6 +45,9 @@ pub(crate) enum Reason {
     AnchorOut,
     /// Anchored ahead of the frame's window.
     AnchorAhead,
+    /// It reads application state, and this archive has not published the
+    /// parent frame ([`crate::reader_rule`]).
+    ParentNotOwned,
     /// Past the bytes or items a proposal copies.
     ProposalBudget,
     /// Its bundle is not in its canonical encoding.
@@ -76,6 +79,7 @@ impl Reason {
             Self::AboveRank => "above the proposal's rank",
             Self::AnchorOut => "anchor out of window",
             Self::AnchorAhead => "anchor ahead",
+            Self::ParentNotOwned => "parent not published here",
             Self::ProposalBudget => "proposal budget",
             Self::NonCanonical => "not canonical",
             Self::NotJudgeable => "not verifiable now",

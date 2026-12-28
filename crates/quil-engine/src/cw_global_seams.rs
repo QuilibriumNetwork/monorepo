@@ -214,6 +214,40 @@ struct SequencedWait {
     /// The published and highest finalized frame when last seen waiting.
     published: u64,
     finalized: u64,
+    /// Whether it waited for a frame to publish, and for one to settle.
+    publishing: bool,
+    settling: bool,
+    /// The view that waited last, since when, and the longest that one view
+    /// waited.
+    view: Option<(u64, std::time::Instant)>,
+    longest: std::time::Duration,
+}
+
+impl SequencedWait {
+    /// `view` waits at `now`, for the published frame to settle or for
+    /// finalized frames to publish.
+    fn waiting(&mut self, view: u64, settling: bool, now: std::time::Instant) {
+        if !self.outage.is_active() {
+            (self.publishing, self.settling) = (false, false);
+            (self.view, self.longest) = (None, std::time::Duration::ZERO);
+        }
+        self.publishing |= !settling;
+        self.settling |= settling;
+        let since = match self.view {
+            Some((waited, since)) if waited == view => since,
+            _ => now,
+        };
+        self.view = Some((view, since));
+        self.longest = self.longest.max(now.saturating_duration_since(since));
+    }
+
+    fn cause(&self) -> &'static str {
+        match (self.publishing, self.settling) {
+            (true, true) => "publication and settling",
+            (false, true) => "settling",
+            _ => "publication",
+        }
+    }
 }
 
 impl Default for SequencedWait {
@@ -222,6 +256,10 @@ impl Default for SequencedWait {
             outage: crate::outage::Outage::begin_after_repeating(1, SEQUENCED_WAIT_LOG_EVERY),
             published: 0,
             finalized: 0,
+            publishing: false,
+            settling: false,
+            view: None,
+            longest: std::time::Duration::ZERO,
         }
     }
 }
@@ -737,7 +775,9 @@ impl GlobalSeamProposer {
     /// Not bounded per view: the proposal retries and the vote defers while
     /// the view lasts, and the views after it wait the same way until those
     /// frames publish, which needs nothing from consensus. Logs the wait's
-    /// start, a repeat every [`SEQUENCED_WAIT_LOG_EVERY`] and its end. An
+    /// start, a repeat every [`SEQUENCED_WAIT_LOG_EVERY`] and its end, and
+    /// pokes the frame poller while a frame waits to publish: this archive may
+    /// lack it, and the poller's backoff outlasts the view's proposal. An
     /// unread clock head holds nothing back and logs nothing here: the next
     /// read that succeeds tells whether the frames waited for published.
     ///
@@ -759,9 +799,16 @@ impl GlobalSeamProposer {
         let Ok(mut state) = self.sequenced_wait.lock() else {
             return wait;
         };
+        let now = std::time::Instant::now();
         if let Some((published, finalized)) = wait {
             state.published = published;
             state.finalized = finalized;
+            state.waiting(view, published == finalized, now);
+            // What a settling frame lacks are application records, which the
+            // GLOBAL frame poller does not fetch.
+            if published != finalized {
+                executor.poke_poller();
+            }
         }
         let (published, finalized) = (state.published, state.finalized);
         // Set while the frame after the published one has no verdict on a
@@ -769,7 +816,18 @@ impl GlobalSeamProposer {
         let proof_wait = executor.proof_awaited_frame();
         // The published frame's own headers have yet to move their shards.
         let settling = published == finalized;
-        match state.outage.observe(std::time::Instant::now(), wait.is_none()) {
+        match state.outage.observe(now, wait.is_none()) {
+            Some(OutageEvent::Began) if settling => tracing::info!(
+                view,
+                parent = number,
+                published,
+                finalized,
+                settling,
+                proof_check_awaited_at = proof_wait,
+                "GLOBAL proposals and votes wait for this archive's published frame to settle: its own shard \
+                 headers have yet to move their shards, and executing on it first would miss that; the wait \
+                 ends when it settles"
+            ),
             Some(OutageEvent::Began) => tracing::info!(
                 view,
                 parent = number,
@@ -786,6 +844,7 @@ impl GlobalSeamProposer {
                 published,
                 finalized,
                 waited_s = secs,
+                longest_view_wait_ms = state.longest.as_millis() as u64,
                 settling,
                 scope = "local",
                 action = "wait",
@@ -797,13 +856,15 @@ impl GlobalSeamProposer {
                 } else {
                     "finalization of the frame after the published one is still ingesting its application frames; its sequenced pass and ingest lines show progress"
                 },
-                "GLOBAL proposals and votes still wait for this archive's finalized frames to publish"
+                "GLOBAL proposals and votes still wait for this archive's finalized frames to publish and settle"
             ),
             Some(OutageEvent::Ended { secs, .. }) => tracing::info!(
                 view,
                 parent = number,
                 through = finalized,
+                cause = state.cause(),
                 waited_s = secs,
+                longest_view_wait_ms = state.longest.as_millis() as u64,
                 "GLOBAL proposals and votes no longer wait: this archive published its finalized frames"
             ),
             _ => {}
@@ -1831,6 +1892,7 @@ impl GlobalProposer for GlobalSeamProposer {
             bytes = bytes.len(),
             unfinalized_ancestors = prepared.ancestors().len(),
             unfinalized_bytes = prepared.ancestor_bytes(),
+            held_readers = prepared.held_readers(),
             "cw propose: proposed GLOBAL frame as leader"
         );
         Some((digest, bytes))
