@@ -83,11 +83,88 @@ fn a_frames_copies_and_its_last_byte_are_counted() {
             forward_timeouts: 1,
             unfinished: 1,
             last_byte: Some((Duration::from_millis(700), Duration::from_millis(9_300))),
+            half: Some(Duration::from_millis(700)),
+            nine_tenths: Some(Duration::from_millis(400)),
+            below_nine_tenths: 1,
         }
     );
     let next = own.take(settled + SETTLED).unwrap();
     assert_eq!((next.frames, next.unfinished, next.last_byte), (1, 1, None));
     assert_eq!(own.take(settled + SETTLED), None, "each frame once");
+}
+
+/// The report of one frame published with `copies`.
+fn report_of(copies: &[(CopyEvent, u64)]) -> OwnFramesReport {
+    let own = OwnFrames::default();
+    let start = Instant::now();
+    publish(&own, 1, start, copies);
+    own.take(start + SETTLED).unwrap()
+}
+
+#[test]
+fn one_slow_peer_of_ten_moves_only_the_last_byte() {
+    use CopyEvent::*;
+    let ms = Duration::from_millis;
+    let mut copies = vec![(Published, 0); 10];
+    copies.extend((1..=9).map(|copy| (Written, copy * 100)));
+    copies.push((Written, 50_000));
+    let report = report_of(&copies);
+    assert_eq!(report.last_byte, Some((ms(50_000), ms(50_000))));
+    assert_eq!(report.half, Some(ms(500)), "half is the fifth copy");
+    assert_eq!(
+        report.nine_tenths,
+        Some(ms(900)),
+        "nine tenths are reached without the slow peer"
+    );
+    assert_eq!(report.below_nine_tenths, 0);
+}
+
+#[test]
+fn a_copy_queued_late_clears_the_early_marks() {
+    use CopyEvent::*;
+    let ms = Duration::from_millis;
+    // The first copy is written while the others are still to be queued.
+    let copies = [
+        (Published, 0),
+        (Written, 1),
+        (Published, 2),
+        (Published, 2),
+        (Written, 300),
+        (Written, 800),
+    ];
+    let report = report_of(&copies);
+    assert_eq!(
+        (report.half, report.nine_tenths),
+        (Some(ms(300)), Some(ms(800))),
+        "the marks are of all three copies"
+    );
+}
+
+#[test]
+fn a_frame_below_nine_tenths_is_counted_and_left_out() {
+    use CopyEvent::*;
+    let ms = Duration::from_millis;
+    // Two of ten copies dropped, eight written: half, not nine tenths.
+    let mut copies = vec![(Published, 0); 10];
+    copies.extend([(PublishTimedOut, 5_000); 2]);
+    copies.extend([(Written, 6_000); 8]);
+    let alone = report_of(&copies);
+    assert_eq!(
+        (alone.half, alone.nine_tenths),
+        (Some(ms(6_000)), None),
+        "a dropped copy stays in the share, and no frame gives no median"
+    );
+
+    let own = OwnFrames::default();
+    let start = Instant::now();
+    publish(&own, 1, start, &copies);
+    publish(&own, 2, start, &[(Published, 0), (Written, 700)]);
+    let report = own.take(start + SETTLED).unwrap();
+    assert_eq!(report.nine_tenths, Some(ms(700)));
+    assert_eq!(
+        report.below_nine_tenths, 1,
+        "the frame left out of the median is counted"
+    );
 }
 
 #[test]
@@ -194,9 +271,8 @@ async fn the_last_byte_waits_for_a_slow_peer() {
     assert_eq!((report.first_copies, report.unfinished), (2, 0));
 }
 
-/// The line an operator sees: one, with every count.
-#[test]
-fn the_interval_has_one_line() {
+/// What `report` logs.
+fn logged(report: &OwnFramesReport) -> String {
     #[derive(Clone, Default)]
     struct Written(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Written {
@@ -208,15 +284,6 @@ fn the_interval_has_one_line() {
             Ok(())
         }
     }
-    let report = OwnFramesReport {
-        frames: 40,
-        first_copies: 4_480,
-        answers: 780,
-        publish_timeouts: 12,
-        forward_timeouts: 5,
-        unfinished: 3,
-        last_byte: Some((Duration::from_millis(2_400), Duration::from_millis(9_300))),
-    };
     let written = Written::default();
     let writer = written.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -228,6 +295,25 @@ fn the_interval_has_one_line() {
     });
     let line = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
     println!("{line}");
+    line
+}
+
+/// The line an operator sees: one, with every count.
+#[test]
+fn the_interval_has_one_line() {
+    let report = OwnFramesReport {
+        frames: 40,
+        first_copies: 4_480,
+        answers: 780,
+        publish_timeouts: 12,
+        forward_timeouts: 5,
+        unfinished: 3,
+        last_byte: Some((Duration::from_millis(2_400), Duration::from_millis(9_300))),
+        half: Some(Duration::from_millis(800)),
+        nine_tenths: Some(Duration::from_millis(1_900)),
+        below_nine_tenths: 2,
+    };
+    let line = logged(&report);
     assert_eq!(line.lines().count(), 1, "one line");
     let fields: Vec<&str> = line.split_whitespace().collect();
     for field in [
@@ -240,7 +326,17 @@ fn the_interval_has_one_line() {
         "first_copies_unfinished=3",
         "publish_to_last_byte_p50_ms=2400",
         "publish_to_last_byte_max_ms=9300",
+        "publish_to_half_copies_p50_ms=800",
+        "publish_to_nine_tenths_copies_p50_ms=1900",
+        "frames_below_nine_tenths=2",
     ] {
         assert!(fields.contains(&field), "{field} is missing from: {line}");
     }
+}
+
+#[test]
+fn a_median_without_a_frame_is_absent_from_the_line() {
+    let line = logged(&report_of(&[(CopyEvent::Published, 0)]));
+    assert!(line.contains("frames_below_nine_tenths=1"), "{line}");
+    assert!(!line.contains("_p50_ms"), "no frame, no median: {line}");
 }
