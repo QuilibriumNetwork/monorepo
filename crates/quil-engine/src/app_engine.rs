@@ -1054,6 +1054,18 @@ struct RoutingSeen {
     message: [u8; 32],
 }
 
+impl RoutingSeen {
+    /// How long the bundle has waited for its turn on this shard: from its
+    /// arrival, and not at all while no turn has collected one that arrived
+    /// halted ([`restart_halted_stamps`]).
+    fn waited(&self, now: std::time::Instant) -> std::time::Duration {
+        if self.halted {
+            return std::time::Duration::ZERO;
+        }
+        now.saturating_duration_since(self.arrived)
+    }
+}
+
 /// Whether the mempool holds the message of this collector key
 /// ([`MessageCollector::holds_key`]). Asked with the clock locked, so it must
 /// not take the clock.
@@ -1105,7 +1117,7 @@ fn routing_waits(
                 message: message(index),
             });
             let first = !std::mem::replace(&mut entry.logged, true);
-            (now.saturating_duration_since(entry.arrived), first)
+            (entry.waited(now), first)
         })
         .unzip()
 }
@@ -1707,6 +1719,34 @@ impl AppLeaderProvider {
             "holding deploys naming an owner until a proposal is anchored at the owner key frame"
         );
         Some(keep)
+    }
+
+    /// How many live shards of the application the registry lists at GLOBAL
+    /// frame `anchor_gfn`, and those that still produce frames, which
+    /// [`routed_selection`] orders a bundle over. Reads the registry's memory,
+    /// no store.
+    fn producing_app_shards(&self, anchor_gfn: u64) -> (usize, Vec<Vec<u8>>) {
+        let listed = self
+            .prover_registry
+            .get_prover_shard_summaries(anchor_gfn)
+            .map(|summaries| live_app_shards(&self.app_address, &summaries))
+            .unwrap_or_default();
+        let listed_count = listed.len();
+        let shards = producing_shards(listed, anchor_gfn, |filter| {
+            self.prover_registry
+                .get_active_provers(filter, anchor_gfn)
+                .ok()
+                .map(|provers| {
+                    provers
+                        .iter()
+                        .flat_map(|prover| prover.allocations.iter())
+                        .filter(|allocation| allocation.confirmation_filter == filter)
+                        .map(|allocation| allocation.last_active_frame_number)
+                        .max()
+                        .unwrap_or(0)
+                })
+        });
+        (listed_count, shards)
     }
 
     /// Which of `canonical`, the bundles of a proposal anchored at `anchor`,
@@ -2509,26 +2549,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         let mut arrivals: HashMap<[u8; 32], (Option<std::time::Instant>, std::time::Duration)> =
             HashMap::new();
         if operations.iter().any(|ops| *ops > 0) {
-            let listed = self
-                .prover_registry
-                .get_prover_shard_summaries(anchor_gfn)
-                .map(|summaries| live_app_shards(&self.app_address, &summaries))
-                .unwrap_or_default();
-            let listed_count = listed.len();
-            let shards = producing_shards(listed, anchor_gfn, |filter| {
-                self.prover_registry
-                    .get_active_provers(filter, anchor_gfn)
-                    .ok()
-                    .map(|provers| {
-                        provers
-                            .iter()
-                            .flat_map(|prover| prover.allocations.iter())
-                            .filter(|allocation| allocation.confirmation_filter == filter)
-                            .map(|allocation| allocation.last_active_frame_number)
-                            .max()
-                            .unwrap_or(0)
-                    })
-            });
+            let (listed_count, shards) = self.producing_app_shards(anchor_gfn);
             note_routing_shards(&self.app_address, &shards);
             let hashes: Vec<[u8; 32]> = canonical_requests
                 .iter()
@@ -3106,12 +3127,18 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // After the carries above, so what they filed again is not reported. A
         // private parent's collector is a copy: nothing leaves the mempool here.
         if !self.private_parent {
+            let left: Vec<&Vec<u8>> = aged_out
+                .iter()
+                .filter(|data| !self.mempool.holds(data))
+                .collect();
             note_aged_out(
                 &self.filter,
                 rank,
-                &aged_out,
-                &self.mempool,
+                &left,
                 self.execution_engine.as_ref(),
+                self.global_hypergraph.as_ref(),
+                &self.routing_seen,
+                || self.producing_app_shards(anchor_gfn).1,
             );
         }
         // Past every bound above, so each line is of a bundle in the frame.
@@ -12560,7 +12587,9 @@ impl AppConsensusEngine {
             info!(filter = %filter, executed_tip = tip, frames = expired,
                 horizon_frames = REOFFER_HORIZON_FRAMES,
                 "source frames left the spend re-offer horizon without being examined: \
-                 a spend GLOBAL skipped there stays uncommitted until its sender submits it again");
+                 a spend GLOBAL skipped there stays uncommitted. Its sender sends it again only \
+                 after its wallet shows the coins unspent and no pending operation: a second \
+                 submission that picks other coins can pay twice");
         }
         for frame in self.relay_watch.due() {
             let found = match unrelayed_bundles(
@@ -12588,7 +12617,7 @@ impl AppConsensusEngine {
                     if self.relay_watch.note_given_up(&hash) {
                         warn!(filter = %filter, source_frame = frame, executed_tip = tip, bundle = %bundle,
                             reoffers = MAX_REOFFERS, scope = "network: GLOBAL keeps skipping this bundle's relay",
-                            action = "it stays uncommitted and consumed nothing: its sender submits it again",
+                            action = "none here: it consumed nothing, but another member may still re-offer it; its sender sends it again only after its wallet shows the coins unspent and no pending operation, as a second submission that picks other coins can pay twice",
                             "giving up re-offering a confidential bundle");
                     }
                     continue;
@@ -12616,7 +12645,7 @@ impl AppConsensusEngine {
                     warn!(filter = %filter, source_frame = frame, executed_tip = tip,
                         stranded = found.stranded.len(), tx = %hex::encode(&first[..8]),
                         scope = "network: GLOBAL executed past every header relaying these operations",
-                        action = "they stay uncommitted and consumed nothing: their senders submit them again",
+                        action = "none here: they consumed nothing; their senders send them again only after their wallets show the coins unspent and no pending operation, as a second submission that picks other coins can pay twice",
                         "cannot re-offer spends GLOBAL skipped: their bundle also changed the shard \
                          itself or does not decode");
                 }
@@ -19887,7 +19916,14 @@ struct AgedOut {
     messages: u64,
     bytes: u64,
     confidential: u64,
+    /// Verified ones this shard was admitted to propose, GLOBAL not known
+    /// to have decided them.
     verified: u64,
+    /// Those GLOBAL already decided, or can only reject.
+    decided: u64,
+    /// Verified ones whose turn on this shard had not come.
+    verified_elsewhere: u64,
+    /// Names of `verified` ones.
     bundles: Vec<String>,
     logged: Option<std::time::Instant>,
 }
@@ -19898,45 +19934,125 @@ const AGED_OUT_SAMPLE: usize = 64;
 const AGED_OUT_NAMED: usize = 8;
 const AGED_OUT_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Count what this collection pruned and nothing filed again; at most one line
+/// Count `left`, what this collection pruned and nothing filed again; at most one line
 /// per [`AGED_OUT_LOG_EVERY`] per shard while it keeps leaving. A warning when
-/// a verified bundle left, which nothing else reports and the wallet is not
-/// told of; forged submissions ageing out are routine.
+/// a verified bundle left that this shard was admitted to propose
+/// ([`routed_selection`] over `shards`, the live ones, and its wait in
+/// `clock`), which nothing else reports and the wallet is not told of. Every
+/// shard of the application holds a copy, so one whose turn here had not come
+/// is only counted; forged submissions ageing out are routine. One admitted
+/// earlier and routed away since, by a changed list, is carried until its turn
+/// returns, so the rule at its leaving misses none.
+///
+/// Nor does one warn that `global`, the GLOBAL state here, already decided or
+/// can only reject: another shard's frame carried it and a copy commits
+/// nothing. Without that state, or when a read of it fails, it warns. Asked
+/// only of what would warn, so of at most [`AGED_OUT_SAMPLE`] bundles a turn,
+/// with no lock of this function held. Per operation that reads its decision,
+/// each marker it consumes, the escrow it claims, and the root history if it
+/// names a root (up to three times while that root is unknown).
+///
+/// Only a turn that collects ages anything out: one that is halted, drains
+/// or closes its session prunes and reports nothing, and the first to collect
+/// after it reports what left then. `shards` is asked at most once, with no
+/// lock held.
 fn note_aged_out(
     filter: &[u8],
     rank: u64,
-    aged: &[Vec<u8>],
-    mempool: &MessageCollector,
+    left: &[&Vec<u8>],
     manager: Option<&Arc<quil_execution::ExecutionEngineManager>>,
+    global: Option<&Arc<quil_hypergraph::HypergraphCrdt>>,
+    clock: &RoutingClock,
+    shards: impl FnOnce() -> Vec<Vec<u8>>,
 ) {
     static AGED: std::sync::LazyLock<std::sync::Mutex<HashMap<Vec<u8>, AgedOut>>> =
         std::sync::LazyLock::new(Default::default);
-    use sha3::{Digest, Sha3_256};
-    let left: Vec<&Vec<u8>> = aged.iter().filter(|data| !mempool.holds(data)).collect();
     if left.is_empty() {
         return;
     }
     let application = &filter[..filter.len().min(32)];
+    let confidential: Vec<(&Vec<u8>, usize)> = left
+        .iter()
+        .take(AGED_OUT_SAMPLE)
+        .map(|data| {
+            let operations = quil_execution::ExecutionEngineManager::confidential_operation_count(
+                application,
+                data,
+            );
+            (*data, operations)
+        })
+        .filter(|(_, operations)| *operations > 0)
+        .collect();
+    let (verified, operations): (Vec<Vec<u8>>, Vec<usize>) = confidential
+        .iter()
+        .filter(|(data, _)| {
+            manager.is_some_and(|manager| manager.verified_to_execute(application, data))
+        })
+        .map(|(data, operations)| (canonical_app_message(data), *operations))
+        .unzip();
+    let now = std::time::Instant::now();
+    let hashes: Vec<[u8; 32]> = verified.iter().map(|canon| routing_key(canon)).collect();
+    let admitted = if hashes.is_empty() {
+        Vec::new()
+    } else {
+        let sources: Vec<Option<[u8; 32]>> = verified
+            .iter()
+            .map(|canon| quil_execution::ExecutionEngineManager::shield_source(canon))
+            .collect();
+        // One without a stamp starts waiting now, as in `routing_waits`.
+        let waited: Vec<std::time::Duration> = {
+            let seen = clock.lock().unwrap_or_else(|e| e.into_inner());
+            hashes
+                .iter()
+                .map(|hash| {
+                    seen.get(hash)
+                        .map_or(std::time::Duration::ZERO, |entry| entry.waited(now))
+                })
+                .collect()
+        };
+        routed_selection(
+            filter,
+            &shards(),
+            &hashes,
+            &operations,
+            &sources,
+            &waited,
+            ROUTED_FALLBACK,
+        )
+    };
+    let decided: Vec<bool> = verified
+        .iter()
+        .zip(&admitted)
+        .map(|(canon, admitted)| {
+            *admitted
+                && global.is_some_and(|global| {
+                    quil_execution::ExecutionEngineManager::decided_globally(
+                        global.clone(),
+                        application,
+                        canon,
+                    )
+                })
+        })
+        .collect();
     let mut all = AGED.lock().unwrap_or_else(|e| e.into_inner());
     let out = all.entry(filter.to_vec()).or_default();
     out.messages += left.len() as u64;
     out.bytes += left.iter().map(|data| data.len() as u64).sum::<u64>();
-    for data in left.iter().take(AGED_OUT_SAMPLE) {
-        if quil_execution::ExecutionEngineManager::confidential_operation_count(application, data)
-            == 0
-        {
+    out.confidential += confidential.len() as u64;
+    for ((hash, admitted), decided) in hashes.iter().zip(&admitted).zip(&decided) {
+        if !*admitted {
+            out.verified_elsewhere += 1;
             continue;
         }
-        out.confidential += 1;
-        let verified =
-            manager.is_some_and(|manager| manager.verified_to_execute(application, data));
-        out.verified += u64::from(verified);
-        if verified && out.bundles.len() < AGED_OUT_NAMED {
-            let hash: [u8; 32] = Sha3_256::digest(data).into();
+        if *decided {
+            out.decided += 1;
+            continue;
+        }
+        out.verified += 1;
+        if out.bundles.len() < AGED_OUT_NAMED {
             out.bundles.push(hex::encode(&hash[..4]));
         }
     }
-    let now = std::time::Instant::now();
     if out
         .logged
         .is_some_and(|at| now.saturating_duration_since(at) < AGED_OUT_LOG_EVERY)
@@ -19959,13 +20075,21 @@ fn note_aged_out(
             bytes = logged.bytes,
             confidential = logged.confidential,
             verified = logged.verified,
+            decided = logged.decided,
+            verified_elsewhere = logged.verified_elsewhere,
             bundles = %bundles,
             sampled_per_turn = AGED_OUT_SAMPLE,
             scope = "this shard",
-            action = "check the shard's frames and the wallet: a named bundle needs resubmitting unless this proposal's frame finalizes",
+            action = "check the shard's frames, this proposal's among them, then the wallet; send a named bundle's operation again only after the wallet shows its coins unspent and no pending operation: a second submission that picks other coins can pay twice",
             "submissions left this shard's mempool by age, verified ones among them"
         );
     } else {
+        let reason = match (logged.decided > 0, logged.verified_elsewhere > 0) {
+            (true, true) => "GLOBAL already decided each decided bundle, or can only reject it; another shard is designated to propose each verified_elsewhere bundle, whose turn here had not come",
+            (true, false) => "GLOBAL already decided each decided bundle, or can only reject it",
+            (false, true) => "another shard is designated to propose each verified_elsewhere bundle; this shard's turn had not come",
+            (false, false) => "nothing verified among those read",
+        };
         info!(
             filter = %hex::encode(filter),
             rank,
@@ -19973,9 +20097,12 @@ fn note_aged_out(
             bytes = logged.bytes,
             confidential = logged.confidential,
             verified = 0u64,
+            decided = logged.decided,
+            verified_elsewhere = logged.verified_elsewhere,
             sampled_per_turn = AGED_OUT_SAMPLE,
+            reason,
             scope = "this shard",
-            action = "none: nothing verified among those read",
+            action = "none",
             "submissions left this shard's mempool by age"
         );
     }

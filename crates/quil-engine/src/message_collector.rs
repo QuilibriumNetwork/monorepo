@@ -5172,7 +5172,9 @@ impl CarriedEvictLog {
             "message collector: carried bundles past their relay's carried share or their rank's carried \
              total left the mempool, unverified ones first; peers relayed more routed or held bundles than \
              this node carries: if it repeats, check which peers relay confidential bundles; a verified \
-             bundle, named here, may need resubmitting"
+             bundle, named here, may still execute from another member's pool: its sender sends it \
+             again only after its wallet shows the coins unspent and no pending operation, as a second \
+             submission that picks other coins can pay twice"
         );
         *self = CarriedEvictLog {
             logged: Some(now),

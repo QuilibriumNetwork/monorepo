@@ -253,7 +253,9 @@ pub fn check(frame: u64, filter: &[u8], anchor: u64, previous: u64, shard_frame:
                 frames; not this node",
             action = "spends of the shard's uncovered frames commit only if its members offer \
                 them again, within a bound; shields there are not re-routed, so past that their \
-                senders must resubmit; check the GLOBAL leaders' carry of \
+                senders must send them again, only after their wallets show the coins unspent and \
+                no pending operation (a second submission that picks other coins can pay twice); \
+                check the GLOBAL leaders' carry of \
                 this shard (budget deferrals, body holdbacks, refused tips) around these frames, \
                 and report it to the maintainers if it repeats",
             "spend relay coverage skipped: GLOBAL executed a shard header more than the relay \
@@ -289,8 +291,9 @@ fn log(frame: u64, report: Option<Report>) {
         unlisted_shards = report.unlisted_shards,
         scope = "network: GLOBAL leaders' carry of shard headers, not this node",
         action = "spends of the uncovered shard frames commit only if the shards' members offer \
-            them again, within a bound; past that their senders must resubmit; check the GLOBAL \
-            leaders' carry of these shards",
+            them again, within a bound; past that their senders must send them again, only after \
+            their wallets show the coins unspent and no pending operation (a second submission \
+            that picks other coins can pay twice); check the GLOBAL leaders' carry of these shards",
         "spend relay coverage: shard frames no executed header relayed",
     );
 }
