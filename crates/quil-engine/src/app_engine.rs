@@ -3530,7 +3530,8 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 {
                     // (1) worker-side shard-data sync into its OWN store.
                     if let Some(source) = self.storage_source_hypergraph.as_ref() {
-                        match crate::app_shard_metadata::sync_app_shard_to_own_crdt(
+                        match crate::app_shard_metadata::seed_uncommitted_shard(
+                            self.global_hypergraph.as_ref(),
                             source,
                             own_crdt,
                             &self.filter,
@@ -3543,7 +3544,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                                     frame_number,
                                     None::<&QuilError>,
                                 );
-                                if n > 0 {
+                                if let Some(n @ 1..) = n {
                                     tracing::info!(
                                         frame = frame_number,
                                         copied = n,
@@ -4416,6 +4417,9 @@ pub struct AppConsensusEngine {
     /// true when the join-time data bootstrap converges, or immediately when the
     /// data is already present (archive / restart / shared-state).
     data_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The start's seed is still to be made
+    /// ([`Self::seed_from_storage_source`]).
+    seed_due: bool,
     /// This member joined the first session of a merged shard and has not yet
     /// inherited the merged range: its own data covers only the source it came
     /// from, so "some data under the prefix" does not mean "staged".
@@ -4868,6 +4872,7 @@ impl AppConsensusEngine {
             shard_mat_frame,
             execution,
             data_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            seed_due: false,
             inherit_pending: std::sync::atomic::AtomicBool::new(false),
             pre_state_mismatches: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             seal_roots: Arc::default(),
@@ -10166,17 +10171,18 @@ impl AppConsensusEngine {
     /// before the cutover. Every worker on the shard runs it at the same anchored
     /// frame over committed state, so producers and verifiers flip together and
     /// agree on the post-cutover roots. Called before producing/validating a frame.
-    fn maybe_flip_unified_at_cutover(&self) {
+    /// `false` while a failed consolidation defers the flip.
+    fn maybe_flip_unified_at_cutover(&self) -> bool {
         let Some(hg) = self.hypergraph.as_ref() else {
-            return;
+            return true;
         };
         if hg.unified_tree() {
-            return;
+            return true;
         }
         let (anchor_gfn, _) = resolve_global_anchor(self.global_anchor_store.as_ref());
         if anchor_gfn < quil_execution::global_intrinsic::materialize::unified_tree_cutover_frame()
         {
-            return;
+            return true;
         }
         if let Some(hook) = self.unified_cutover_hook.as_ref() {
             if !hook(&self.filter, anchor_gfn) {
@@ -10185,7 +10191,7 @@ impl AppConsensusEngine {
                     anchor_gfn,
                     "unified cutover consolidation failed — deferring flip this cycle"
                 );
-                return;
+                return false;
             }
         }
         hg.set_unified_tree(true);
@@ -10193,6 +10199,66 @@ impl AppConsensusEngine {
             core_id = self.core_id,
             anchor_gfn,
             "worker app-tree unified commitment ACTIVATED at cutover"
+        );
+        true
+    }
+
+    /// The copy of the covered shard's data from the storage source into this
+    /// worker's store, if that holds no committed state of it and GLOBAL
+    /// committed no frame of it: from then on an archive has its state. Made
+    /// before the first consensus start, and again before each later one
+    /// while GLOBAL's view, the cutover's consolidation or the copy itself
+    /// is not through.
+    fn seed_from_storage_source(&mut self) {
+        let first = !std::mem::replace(&mut self.seed_due, false);
+        let (Some(source), Some(own)) = (&self.storage_source_hypergraph, &self.hypergraph) else {
+            return;
+        };
+        // The unified flag is not stored, so each process starts without it;
+        // without it the copy is of the whole application, not this shard.
+        if !self.maybe_flip_unified_at_cutover() {
+            self.seed_due = true;
+            return;
+        }
+        let seeded = crate::app_shard_metadata::seed_uncommitted_shard(
+            self.global_hypergraph.as_ref(),
+            source,
+            own,
+            &self.filter,
+            0,
+        );
+        match &seeded {
+            Ok(Some(0)) => {}
+            Ok(Some(copied)) => info!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                copied,
+                "startup: synced app-shard seed data into own crdt (deterministic pre-state)"
+            ),
+            Ok(None) => tracing::debug!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                "startup: GLOBAL committed frames of this shard; not seeding it from the main store"
+            ),
+            Err(reason @ QuilError::ExecutionUnavailable(_)) => {
+                self.seed_due = true;
+                if first {
+                    info!(
+                        core_id = self.core_id,
+                        filter = hex::encode(&self.filter),
+                        %reason,
+                        "startup: this shard's seed waits; it is tried again before each consensus start"
+                    );
+                }
+                return;
+            }
+            Err(_) => self.seed_due = true,
+        }
+        bounded_warn::note_shard_retry(
+            OWN_STORE_SYNC,
+            &self.filter,
+            self.last_materialized_frame,
+            seeded.as_ref().err(),
         );
     }
 
@@ -10446,30 +10512,9 @@ impl AppConsensusEngine {
         // (state_roots mismatch) and the app-shard CW churns views + leaks journal
         // buffers. Syncing here makes the own crdt's committed root deterministic
         // from frame 1 (mat=0) on every node, so leader and verifier agree. No-op
-        // for archives/tests (no separate source) and for empty shards (copied=0).
-        if let (Some(source), Some(own_crdt)) = (
-            self.storage_source_hypergraph.as_ref(),
-            self.hypergraph.as_ref(),
-        ) {
-            match crate::app_shard_metadata::sync_app_shard_to_own_crdt(
-                source.as_ref(),
-                own_crdt.as_ref(),
-                &self.filter,
-                0,
-            ) {
-                Ok(n) if n > 0 => info!(
-                    core_id = self.core_id,
-                    copied = n,
-                    "startup: synced app-shard seed data into own crdt (deterministic pre-state)"
-                ),
-                Err(e) => warn!(
-                    core_id = self.core_id,
-                    error = %e,
-                    "startup app-shard sync into own crdt failed"
-                ),
-                _ => {}
-            }
-        }
+        // for archives/tests (no separate source), for empty shards (copied=0)
+        // and once GLOBAL committed a frame of the shard.
+        self.seed_from_storage_source();
 
         // A CW engine must not emit its first simplex messages until its topic
         // is subscribed locally and a remote subscriber is present. The master
@@ -13134,6 +13179,9 @@ impl AppConsensusEngine {
         // refused start keeps every frame.
         self.retention_pin = Some(self.hold_own_frames(0));
         self.session_pinned = false;
+        if self.seed_due {
+            self.seed_from_storage_source();
+        }
         let result = self.start_consensus_cw_observed(signer).await;
         match &result {
             Ok(_) => self.observe_consensus_phase(),

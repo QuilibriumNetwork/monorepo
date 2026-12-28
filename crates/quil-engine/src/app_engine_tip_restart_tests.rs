@@ -782,3 +782,292 @@ async fn a_tip_whose_predecessor_is_missing_is_warned_about() {
     assert!(!ready(&engine), "nothing was installed");
     stop(engine).await;
 }
+
+/// A master's store holding `records` of the application.
+fn master_store(records: &[(u8, &[u8])]) -> Arc<quil_hypergraph::HypergraphCrdt> {
+    let master = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+        Arc::new(quil_hypergraph::testing::MemStore::new()),
+        Arc::new(quil_hypergraph::testing::StubProver),
+    ));
+    master.set_unified_tree(true);
+    for (address, value) in records {
+        let at = quil_hypergraph::Location {
+            app_address: APP,
+            data_address: [*address; 32],
+        };
+        master.add_vertex(&at, value).unwrap();
+    }
+    master.commit(1).unwrap();
+    master
+}
+
+fn committed_roots(past: &PastFence) -> Vec<Vec<u8>> {
+    let held = past.shard.capture_committed_shard(&past.filter).unwrap();
+    held.roots.iter().map(|root| root.to_vec()).collect()
+}
+
+/// A worker with committed frames starts beside a master's store that holds
+/// an older value of its record, or a record it does not have: its state stays
+/// the one its frames built, and the network's next frame replays on it.
+#[tokio::test]
+async fn a_restarted_worker_keeps_its_state_beside_a_differing_master_store() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    for (case, records) in [
+        ("older value", vec![(1, b"older".as_slice())]),
+        (
+            "extra record",
+            vec![
+                (1, b"one, changed after the fence".as_slice()),
+                (9, b"extra"),
+            ],
+        ),
+    ] {
+        let past = at_committed_tip(true);
+        let before = committed_roots(&past);
+        let (mut engine, _base) = restarted(&past);
+        engine.storage_source_hypergraph = Some(master_store(&records));
+        engine.seed_from_storage_source();
+        let after = committed_roots(&past);
+
+        let mut next = frame(&past, 4);
+        let header = next.header.as_mut().unwrap();
+        header.frame_number = 5;
+        header.rank = 7;
+        header.parent_selector = quil_crypto::poseidon::hash_bytes_to_32(&header.output)
+            .unwrap()
+            .to_vec();
+        header.output = vec![0x55; 32];
+        header.state_roots = before.clone();
+        header.requests_root = engine
+            .recompute_requests_root_offloaded(Vec::new(), 5)
+            .await
+            .unwrap();
+        let replayed = engine
+            .replay_archive_frame_with(next, None, |_| Ok(true))
+            .await;
+        assert!(
+            after == before && matches!(replayed, Ok(5)),
+            "SEED-CHANGED-COMMITTED-STATE: {case}: same root {}, next frame {replayed:?}",
+            after == before
+        );
+    }
+}
+
+/// A worker's store and clock as a first start finds them: nothing held.
+struct Fresh {
+    clock: Arc<dyn ClockStore>,
+    own: Arc<quil_hypergraph::HypergraphCrdt>,
+}
+
+impl Fresh {
+    fn new() -> Self {
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let own = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+            Arc::new(quil_hypergraph::testing::StubProver),
+        ));
+        own.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        Self {
+            clock: Arc::new(quil_store::RocksClockStore::new(db.inner())),
+            own,
+        }
+    }
+
+    /// GLOBAL's frame `number` is this node's newest.
+    fn global_at(&self, number: u64) {
+        let txn = self.clock.new_transaction(false).unwrap();
+        let global = quil_types::proto::global::GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number: number,
+                output: vec![9; 32],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        self.clock
+            .put_global_clock_frame(&global, txn.as_ref())
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    fn engine(
+        &self,
+        filter: Vec<u8>,
+        global: Option<Arc<quil_hypergraph::HypergraphCrdt>>,
+        master: &Arc<quil_hypergraph::HypergraphCrdt>,
+    ) -> (AppConsensusEngine, tempfile::TempDir) {
+        let (mut engine, base) =
+            super::anchor_wait_tests::engine_on(self.clock.clone(), filter, global, None, 5);
+        engine.hypergraph = Some(self.own.clone());
+        engine.storage_source_hypergraph = Some(master.clone());
+        (engine, base)
+    }
+
+    fn held(&self, address: u8) -> Option<Vec<u8>> {
+        self.own
+            .get_vertex_data_checked(&quil_hypergraph::Location {
+                app_address: APP,
+                data_address: [address; 32],
+            })
+            .unwrap()
+    }
+}
+
+fn cutover() -> u64 {
+    quil_execution::global_intrinsic::materialize::unified_tree_cutover_frame()
+}
+
+fn half(bit: bool) -> Vec<u8> {
+    quil_forest::encode_shard_bit_path(&APP, &[bit])
+}
+
+/// A worker whose store holds nothing is seeded at its start: the covered
+/// shard only, once GLOBAL is past the unified cutover, also in a process
+/// that has not set the unified flag yet.
+#[tokio::test]
+async fn a_first_start_seeds_the_covered_shard_alone() {
+    let fresh = Fresh::new();
+    let master = master_store(&[(1, b"low"), (0x81, b"high")]);
+    let started = |filter: Vec<u8>| {
+        let (mut engine, base) = fresh.engine(filter, None, &master);
+        engine.seed_from_storage_source();
+        base
+    };
+    fresh.global_at(cutover() + 1);
+
+    let _first = started(half(false));
+    assert_eq!(
+        (fresh.held(1), fresh.held(0x81)),
+        (Some(b"low".to_vec()), None),
+        "SEED-NOT-SCOPED-TO-THE-SHARD"
+    );
+    // The process ends; the next one is assigned the other half.
+    fresh.own.set_unified_tree(false);
+    let _second = started(half(true));
+    assert_eq!(
+        fresh.held(0x81),
+        Some(b"high".to_vec()),
+        "FIRST-START-NOT-SEEDED"
+    );
+}
+
+/// A restarted worker whose store was folded into one tree at the cutover,
+/// but holds none of its shard, does not take the main store's records of a
+/// shard GLOBAL committed frames of: its gate stays shut and it asks for the
+/// shard's state.
+#[tokio::test]
+async fn a_shard_with_committed_frames_is_not_seeded_from_the_main_store() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let master = master_store(&[(1, b"older"), (9, b"foreign")]);
+    let fresh = Fresh::new();
+    fresh.global_at(cutover() + 1);
+    let (mut engine, _base) = fresh.engine(past.filter.clone(), Some(past.global.clone()), &master);
+    // The marker is there: nothing is left to fold.
+    engine.unified_cutover_hook = Some(Arc::new(|_: &[u8], _| true));
+    let (events, mut requested) = mpsc::unbounded_channel();
+    engine.event_tx = events;
+    engine.seed_from_storage_source();
+    engine.request_data_bootstrap_if_unstaged();
+    let asked = std::iter::from_fn(|| requested.try_recv().ok())
+        .any(|event| matches!(event, AppEngineEvent::ShardDataBootstrapRequested { .. }));
+    assert!(
+        fresh.held(1).is_none() && fresh.held(9).is_none() && !ready(&engine) && asked,
+        "SEEDED-OVER-COMMITTED-FRAMES: held {:?} {:?}, gate open {}, state asked for {asked}",
+        fresh.held(1),
+        fresh.held(9),
+        ready(&engine)
+    );
+}
+
+/// While GLOBAL's view cannot tell whether it committed frames of the shard,
+/// nothing is seeded. The seed is made before a later consensus start.
+#[tokio::test]
+async fn a_seed_waits_for_globals_view() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let fresh = Fresh::new();
+    fresh.global_at(cutover() + 1);
+    let (global, state) = crate::app_handoff::successor_tests::global_state();
+    let master = master_store(&[(1, b"genesis")]);
+    let (mut engine, _base) = fresh.engine(APP.to_vec(), Some(global.clone()), &master);
+    engine.seed_from_storage_source();
+    assert_eq!(fresh.held(1), None, "SEEDED-WITHOUT-GLOBALS-VIEW");
+    // GLOBAL's first frame is in: the shard has none.
+    crate::app_handoff::successor_tests::commit(&global, &state, 1);
+    let _ = start(&mut engine).await;
+    assert_eq!(
+        fresh.held(1),
+        Some(b"genesis".to_vec()),
+        "WAITING-SEED-NOT-MADE"
+    );
+    stop(engine).await;
+}
+
+/// The start's seed runs the cutover's consolidation first, for its shard
+/// and at GLOBAL's frame. A consolidation that fails leaves the store in its
+/// old layout and unseeded; the seed is made once it succeeds.
+#[tokio::test]
+async fn a_seed_follows_the_cutovers_consolidation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fresh = Fresh::new();
+    fresh.global_at(cutover() + 1);
+    let master = master_store(&[(1, b"low"), (0x81, b"high")]);
+    let (mut engine, _base) = fresh.engine(half(false), None, &master);
+    let works = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (hook_works, hook_calls) = (works.clone(), calls.clone());
+    engine.unified_cutover_hook = Some(Arc::new(move |filter: &[u8], frame| {
+        hook_calls.lock().unwrap().push((filter.to_vec(), frame));
+        hook_works.load(Ordering::SeqCst)
+    }));
+    engine.seed_from_storage_source();
+    assert_eq!(
+        (fresh.own.unified_tree(), fresh.held(1), fresh.held(0x81)),
+        (false, None, None),
+        "SEEDED-AFTER-FAILED-CONSOLIDATION"
+    );
+    works.store(true, Ordering::SeqCst);
+    let _ = start(&mut engine).await;
+    assert_eq!(
+        (fresh.own.unified_tree(), fresh.held(1), fresh.held(0x81)),
+        (true, Some(b"low".to_vec()), None),
+        "SEED-NOT-MADE-AFTER-CONSOLIDATION"
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![(half(false), cutover() + 1); 2],
+        "CONSOLIDATION-CALLS"
+    );
+    stop(engine).await;
+}
+
+/// Before the cutover the seed is of the whole application, in the old
+/// layout, and nothing is consolidated.
+#[tokio::test]
+async fn a_seed_before_the_cutover_keeps_the_old_layout() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fresh = Fresh::new();
+    fresh.global_at(cutover() - 1);
+    let master = master_store(&[(1, b"low"), (0x81, b"high")]);
+    let (mut engine, _base) = fresh.engine(half(false), None, &master);
+    let called = Arc::new(AtomicBool::new(false));
+    let hook_called = called.clone();
+    engine.unified_cutover_hook = Some(Arc::new(move |_: &[u8], _| {
+        hook_called.store(true, Ordering::SeqCst);
+        true
+    }));
+    engine.seed_from_storage_source();
+    assert_eq!(
+        (fresh.own.unified_tree(), called.load(Ordering::SeqCst)),
+        (false, false),
+        "CONSOLIDATED-BEFORE-THE-CUTOVER"
+    );
+    assert_eq!(
+        (fresh.held(1), fresh.held(0x81)),
+        (Some(b"low".to_vec()), Some(b"high".to_vec())),
+        "NOT-SEEDED-BEFORE-THE-CUTOVER"
+    );
+}

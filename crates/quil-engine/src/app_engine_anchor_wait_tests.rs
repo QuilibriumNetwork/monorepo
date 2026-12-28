@@ -392,7 +392,7 @@ pub(super) fn install_policy(
 /// state `shard`, its finalized records under a temporary directory; one
 /// frame (7) held for its GLOBAL anchor and one (`buffered`) buffered for
 /// catch-up.
-fn engine_on(
+pub(super) fn engine_on(
     clock: Arc<dyn ClockStore>,
     filter: Vec<u8>,
     global: Option<Arc<quil_hypergraph::HypergraphCrdt>>,
