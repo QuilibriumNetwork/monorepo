@@ -9,6 +9,11 @@
 //! arena serves every allocation of 8 MiB and over), its free extents by
 //! size, and how many allocations of each size of 8 MiB and over were
 //! made since the last line.
+//!
+//! It also shows what the metadata is made of. jemalloc never gives it
+//! back: each arena keeps the extent structs it once needed for its own
+//! reuse, so many arenas each at their own peak hold more than the
+//! extents there are now.
 
 use crate::mem_stats::fmt_mb;
 use std::time::{Duration, Instant};
@@ -38,6 +43,21 @@ pub struct LargeClass {
     pub live: u64,
 }
 
+/// What the allocator's own metadata, resident memory it never gives
+/// back, is made of.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Metadata {
+    /// Bytes of the arenas' base allocators: extent structs, the page map
+    /// (all of it in arena 0's) and the arenas themselves.
+    pub base: u64,
+    /// Bytes of the allocator's internal allocations, as thread caches.
+    pub internal: u64,
+    /// Extent structs the arenas keep unused.
+    pub unused_structs: u64,
+    /// `(arena, base bytes)`, the [`TOP_ARENAS`] largest first.
+    pub top: Vec<(usize, u64)>,
+}
+
 /// One sample of where the retained space sits.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetainedBreakdown {
@@ -51,6 +71,8 @@ pub struct RetainedBreakdown {
     pub extents: [(u64, u64); BUCKETS.len()],
     /// Size classes of [`LARGE_FLOOR`] and over that were ever allocated.
     pub large: Vec<LargeClass>,
+    /// The metadata, unless one of its stats does not read.
+    pub metadata: Option<Metadata>,
 }
 
 /// The [`BUCKETS`] index an extent of `size` bytes counts under.
@@ -134,6 +156,7 @@ pub fn fmt_large(large: &[LargeClass], previous: &[LargeClass]) -> String {
 /// Logs one line for `b`, counting allocations since `previous`.
 pub fn log(b: &RetainedBreakdown, previous: &[LargeClass], since: Option<Duration>) {
     let retained: u64 = b.extents.iter().map(|(_, bytes)| bytes).sum();
+    let metadata = b.metadata.as_ref();
     tracing::info!(
         retained_mb = %fmt_mb(retained),
         arenas = b.arenas,
@@ -142,11 +165,18 @@ pub fn log(b: &RetainedBreakdown, previous: &[LargeClass], since: Option<Duratio
         oversize_retained_mb = crate::mem_stats::mb_field(b.oversize.map(|(_, bytes)| bytes)),
         retained_extents = %fmt_extents(&b.extents),
         large_allocs = %fmt_large(&b.large, previous),
+        metadata_base_mb = crate::mem_stats::mb_field(metadata.map(|m| m.base)),
+        metadata_internal_mb = crate::mem_stats::mb_field(metadata.map(|m| m.internal)),
+        top_arenas_base_mb = metadata.map(|m| tracing::field::display(fmt_top(&m.top))),
+        unused_extent_structs = metadata.map(|m| m.unused_structs),
         since_secs = since.map(|d| d.as_secs()),
         "jemalloc retained breakdown: where the allocator's retained address \
          space sits and which sizes of 8 MiB and over it allocates \
          (size=+allocations since the last line/live); retained growth in one \
-         arena, or in the oversize arena, names the allocating path"
+         arena, or in the oversize arena, names the allocating path. The \
+         metadata is resident and never given back: unused extent structs \
+         (128 bytes each) are what the arenas needed at their peaks, arena \
+         0's base also holds the page map"
     );
 }
 
@@ -155,6 +185,26 @@ fn read<T: Copy>(name: &str) -> Option<T> {
     let name = format!("{name}\0");
     // SAFETY: callers name only mallctls whose C type matches `T`.
     unsafe { tikv_jemalloc_ctl::raw::read::<T>(name.as_bytes()).ok() }
+}
+
+/// Samples the metadata of the initialized `arenas`, or `None` when one of
+/// its stats does not read.
+#[cfg(not(target_env = "msvc"))]
+fn sample_metadata(arenas: impl Iterator<Item = usize>) -> Option<Metadata> {
+    let mut metadata = Metadata::default();
+    for i in arenas {
+        let at = |field: &str| read::<usize>(&format!("stats.arenas.{i}.{field}"));
+        let base = at("base")? as u64;
+        metadata.base += base;
+        metadata.internal += at("internal")? as u64;
+        metadata.unused_structs += at("extent_avail")? as u64;
+        metadata.top.push((i, base));
+    }
+    metadata
+        .top
+        .sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+    metadata.top.truncate(TOP_ARENAS);
+    Some(metadata)
 }
 
 /// Samples the breakdown, or `None` when the allocator's stats are not
@@ -178,6 +228,7 @@ pub fn sample() -> Option<RetainedBreakdown> {
         })
         .collect();
     b.arenas = retained.len();
+    b.metadata = sample_metadata(retained.iter().map(|&(i, _)| i));
     b.oversize = oversize
         .and_then(|(auto, threshold)| oversize_arena(auto as usize, threshold))
         .and_then(|arena| retained.iter().copied().find(|(i, _)| *i == arena));
@@ -330,6 +381,12 @@ mod tests {
                     live: 0,
                 },
             ],
+            metadata: Some(Metadata {
+                base: 300 * MIB,
+                internal: 20 * MIB,
+                unused_structs: 1500,
+                top: vec![(0, 100 * MIB), (56, 60 * MIB)],
+            }),
         };
         let previous = [
             LargeClass {
@@ -358,6 +415,10 @@ mod tests {
             "oversize_arena=56",
             "retained_extents=>=8MiB:2x20.0MB >=512MiB:1x600.0MB",
             "large_allocs=24MiB=+40/1 32MiB=+10/3",
+            "metadata_base_mb=300.0",
+            "metadata_internal_mb=20.0",
+            "top_arenas_base_mb=0=100.0 56=60.0",
+            "unused_extent_structs=1500",
             "since_secs=600",
         ] {
             assert!(line.contains(field), "field_missing {field}: {line}");
@@ -394,5 +455,61 @@ mod tests {
         let extents: u64 = b.extents.iter().map(|(_, bytes)| bytes).sum();
         assert!(extents >= 12 * MIB, "extents_unread: {:?}", b.extents);
         assert!(b.arenas >= 2 && !b.top.is_empty(), "arenas_unread: {b:?}");
+    }
+
+    /// In this process: the arenas' metadata sums to jemalloc's own total,
+    /// and extents freed and merged leave their structs counted unused:
+    /// the metadata stays when what needed it is gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn freed_extents_leave_their_structs_in_the_metadata() {
+        const N: usize = 10_000;
+        let unused = || {
+            let metadata = sample().and_then(|b| b.metadata).expect("metadata");
+            let total = read::<usize>("stats.metadata").expect("total") as u64;
+            assert_eq!(
+                metadata.base + metadata.internal,
+                total,
+                "metadata_not_the_total: {metadata:?}"
+            );
+            assert!(!metadata.top.is_empty(), "arenas_unread: {metadata:?}");
+            metadata.unused_structs
+        };
+        let before = unused();
+        // Of 20 KiB, a large size: each its own extent, never touched.
+        let bufs: Vec<Vec<u8>> = (0..N).map(|_| Vec::with_capacity(20 << 10)).collect();
+        std::hint::black_box(&bufs);
+        drop(bufs);
+        let stats = crate::mem_stats::jemalloc_stats().expect("jemalloc stats");
+        assert!(crate::jemalloc_purge::purge(stats).ok, "purge_refused");
+        let after = unused();
+        assert!(
+            after >= before + N as u64 / 2,
+            "freed_structs_uncounted: {before} then {after}"
+        );
+    }
+
+    /// The node's line says what the metadata is made of.
+    #[test]
+    fn the_nodes_line_names_its_metadata() {
+        let capture = crate::util::log_capture::Capture::default();
+        {
+            let _guard = capture.install();
+            log_if_due(Instant::now());
+        }
+        let lines = capture.lines_with("jemalloc retained breakdown");
+        assert_eq!(lines.len(), 1, "one_line: {lines:?}");
+        for field in [
+            "metadata_base_mb=",
+            "metadata_internal_mb=",
+            "top_arenas_base_mb=",
+            "unused_extent_structs=",
+        ] {
+            assert!(
+                lines[0].contains(field),
+                "metadata_unnamed {field}: {}",
+                lines[0]
+            );
+        }
     }
 }
