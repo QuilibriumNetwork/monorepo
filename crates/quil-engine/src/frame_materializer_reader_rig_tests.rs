@@ -11,8 +11,8 @@
 
 use super::*;
 use crate::frame_materializer::CanonicalAttempt;
-use quil_cw_consensus::_codec::DecodeExt as _;
-use quil_cw_consensus::_consensus::simplex::types::Vote;
+use quil_cw_consensus::_codec::{Decode as _, DecodeExt as _};
+use quil_cw_consensus::_consensus::simplex::types::{Certificate, Vote};
 use quil_cw_consensus::_runtime::{
     deterministic, Clock as _, IoBuf, Runner as _, Spawner as _, Supervisor as _,
 };
@@ -140,6 +140,23 @@ struct Faults {
     finalize_lost: BTreeSet<u64>,
     /// Frame `.0`'s finalize votes arrive once frame `.1` is certified at all.
     finalize_late: Option<(u64, u64)>,
+    /// Frame `.0`'s finalize votes reach archive `.1` alone, and no
+    /// finalization of it reaches any.
+    finalize_to: Option<(u64, usize)>,
+}
+
+/// Where an archive's next process finds that frame 1 is final. Its store
+/// holds the certified frame each time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Restart {
+    /// Its consensus journal holds the finalization too.
+    JournalKept,
+    /// The journals of the four are gone.
+    JournalLost,
+    /// The others' journals hold frame 1 certified and not final: they
+    /// fetched it, as an archive's poller does, from this archive, which
+    /// alone saw it final.
+    Fetched(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -155,9 +172,13 @@ struct Plan {
     goal: u64,
     limit: Duration,
     /// Restart the four with frame 1 final and unpublished everywhere.
-    restart: bool,
+    restart: Option<Restart>,
     /// The workers start this long after consensus does.
     worker_after: Duration,
+    /// This many archives lack an application record frame 1's header names.
+    lacking_records: usize,
+    /// They get it once consensus is in this view.
+    records_at: Option<u64>,
 }
 
 impl Plan {
@@ -169,8 +190,10 @@ impl Plan {
             reader_rule: false,
             goal: 7,
             limit: Duration::from_secs(600),
-            restart: false,
+            restart: None,
             worker_after: Duration::ZERO,
+            lacking_records: 0,
+            records_at: None,
         }
     }
 
@@ -195,6 +218,8 @@ struct Shared {
     /// The world size at the end of each frame, as its next leaders executed it.
     sizes: Mutex<BTreeMap<(u64, Digest), BTreeSet<u64>>>,
     certified: Mutex<BTreeMap<u64, Certified>>,
+    /// Every frame certified at each number.
+    rivals: Mutex<BTreeMap<u64, BTreeSet<Digest>>>,
     /// Each frame finalized by a certificate of its own, and when.
     finalized: Mutex<BTreeMap<u64, (GlobalFrame, u64)>>,
     inbound: Mutex<HashMap<FalconPublicKey, [Inbound; 3]>>,
@@ -237,11 +262,15 @@ struct Member {
     trusts_record: AtomicBool,
     /// The states it held when it finished each frame.
     states: Mutex<BTreeMap<u64, Declared>>,
+    /// The newest frame it knew final as its process began, and as its
+    /// worker did.
+    knew_final: Mutex<Vec<u64>>,
 }
 
 impl Member {
     fn new(index: usize, key: FalconPublicKey, rig: Rig, shards: Shards) -> Self {
         let (pipeline, ingest) = following(&rig, &shards);
+        let knew_final = Mutex::new(vec![rig.executor.finalized_frame()]);
         Self {
             index,
             key,
@@ -252,6 +281,7 @@ impl Member {
             handed_over: AtomicU64::new(0),
             trusts_record: AtomicBool::new(true),
             states: Mutex::default(),
+            knew_final,
         }
     }
 
@@ -330,8 +360,8 @@ impl Member {
         let source = &self.rig.source;
         loop {
             let next = self.cursor() + 1;
-            if self.ingest.settle_due(next - 1) {
-                assert!(self.ingest.settle(next - 1).unwrap());
+            if self.ingest.settle_due(next - 1) && !self.ingest.settle(next - 1).unwrap() {
+                return Duration::from_secs(1);
             }
             if let Some(wait) = source.finalized_proof_wait() {
                 return wait;
@@ -572,6 +602,8 @@ impl FrameFinalizer for RigFinalizer {
     fn on_notarized(&self, view: u64, digest: Digest, bytes: Option<Vec<u8>>) {
         if let Some(frame) = self.shared.frame(&digest) {
             let now = self.shared.now();
+            let mut rivals = self.shared.rivals.lock().unwrap();
+            rivals.entry(number_of(&frame)).or_default().insert(digest);
             let mut certified = self.shared.certified.lock().unwrap();
             certified
                 .entry(number_of(&frame))
@@ -662,6 +694,24 @@ impl Outcome {
             .collect()
     }
 
+    /// The numbers at which more than one frame was certified.
+    fn rivals(&self) -> Vec<u64> {
+        let rivals = self.shared.rivals.lock().unwrap();
+        rivals
+            .iter()
+            .filter(|(_, frames)| frames.len() > 1)
+            .map(|(number, _)| *number)
+            .collect()
+    }
+
+    /// [`Member::knew_final`] of each.
+    fn knew_final(&self) -> Vec<Vec<u64>> {
+        self.members
+            .iter()
+            .map(|member| member.knew_final.lock().unwrap().clone())
+            .collect()
+    }
+
     /// The views that brought no frame, up to the newest certified one.
     fn lost_views(&self) -> u64 {
         let certified = self.shared.certified.lock().unwrap();
@@ -724,11 +774,14 @@ impl std::fmt::Debug for Outcome {
         write!(
             f,
             "reached {} at {} ms in view {}; certified (view, ms, bodies), archives {certified:?}; \
-             finalized {finalized:?}; cursors {cursors:?}; parted {:?}; one state {}; \
+             finalized {finalized:?}; rivals {:?}; cursors {cursors:?}; knew final {:?}; \
+             parted {:?}; one state {}; \
              recorded sizes in {:?}; lost views {}; sizes apart {:?}",
             self.reached,
             self.ended_ms,
             self.shared.view.load(Ordering::SeqCst),
+            self.rivals(),
+            self.knew_final(),
             self.parted(),
             self.one_state(),
             self.recorded_sizes(),
@@ -813,11 +866,17 @@ async fn route(
     mut out: UnboundedReceiver<quil_cw_consensus::p2p_bridge::Outbound<FalconPublicKey>>,
     shared: Arc<Shared>,
     faults: Faults,
+    keys: Arc<[FalconPublicKey]>,
     clock: deterministic::Context,
 ) {
+    let alone = |digest: &Digest| {
+        let number = shared.frame(digest).map_or(0, |f| number_of(&f));
+        faults.finalize_to.filter(|(alone, _)| *alone == number)
+    };
     let mut held = Vec::new();
     loop {
         while let Ok(sent) = out.try_recv() {
+            let mut only = None;
             let release: Option<u64> = match sent.channel {
                 0 => match Vote::<SimplexFalconScheme, Digest>::decode(&sent.bytes[..]) {
                     Ok(Vote::Finalize(vote)) => {
@@ -827,6 +886,7 @@ async fn route(
                         if faults.finalize_lost.contains(&number) {
                             continue;
                         }
+                        only = alone(&vote.proposal.payload).map(|(_, to)| keys[to].clone());
                         faults
                             .finalize_late
                             .filter(|(late, _)| *late == number)
@@ -834,22 +894,36 @@ async fn route(
                     }
                     _ => None,
                 },
+                1 => {
+                    let bytes = &sent.bytes[..];
+                    match Certificate::<SimplexFalconScheme, Digest>::decode_cfg(bytes, &MEMBERS) {
+                        Ok(Certificate::Finalization(of))
+                            if alone(&of.proposal.payload).is_some() =>
+                        {
+                            continue
+                        }
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
-            held.push((release, sent));
+            held.push((release, only, sent));
         }
         let mut kept = Vec::new();
-        for (release, sent) in held {
+        for (release, only, sent) in held {
             let due = match release {
                 None => true,
                 Some(number) => shared.certified_at_all(number),
             };
             if !due {
-                kept.push((release, sent));
+                kept.push((release, only, sent));
                 continue;
             }
             let inbound = shared.inbound.lock().unwrap();
-            for to in sent.recipients.iter().filter(|to| **to != from) {
+            let meant = |to: &&FalconPublicKey| {
+                **to != from && only.as_ref().is_none_or(|only| only == *to)
+            };
+            for to in sent.recipients.iter().filter(meant) {
                 if let Some(channels) = inbound.get(to) {
                     let _ = channels[sent.channel as usize]
                         .send((from.clone(), IoBuf::from(sent.bytes.clone())));
@@ -900,10 +974,11 @@ fn start(
     let name = format!("{}-{life}", member.index);
     let routing = {
         let (from, shared, faults) = (member.key.clone(), shared.clone(), plan.faults.clone());
+        let keys = peers.clone();
         runtime
             .child("route")
             .with_attribute("member", &name)
-            .spawn(move |clock| route(from, sent, shared, faults, clock))
+            .spawn(move |clock| route(from, sent, shared, faults, keys, clock))
     };
 
     let (jobs, _) = unbounded_channel();
@@ -952,11 +1027,17 @@ fn start(
         member: member.index,
         shared: shared.clone(),
     });
-    let params = GlobalEngineParams::new(
-        format!("reader-rig-{}", member.index),
-        0,
-        member.rig.genesis,
-    );
+    let lost = life > 0 && plan.restart == Some(Restart::JournalLost);
+    let journal = if lost { life } else { 0 };
+    let partition = format!("reader-rig-{}-{journal}", member.index);
+    let mut params = GlobalEngineParams::new(partition, 0, member.rig.genesis);
+    if lost {
+        // As a node whose vote ledger is gone with its journal, but for the
+        // gate's window, which passes in real time: none of the runtime's.
+        params = params
+            .with_cold_start(None)
+            .with_cold_window(Duration::ZERO);
+    }
     let signer = &member.rig.signer;
     let key = FalconPrivateKey::from_bytes(signer.private_key(), signer.public_key()).unwrap();
     let engine = build_global_engine(
@@ -982,6 +1063,8 @@ fn start(
             // The virtual clock's start, as the instants the waits compare.
             let (base, began) = (Instant::now(), clock.current());
             clock.sleep(plan.worker_after).await;
+            let knows = member.rig.executor.finalized_frame();
+            member.knew_final.lock().unwrap().push(knows);
             loop {
                 let elapsed = clock.current().duration_since(began).unwrap();
                 let wait = member.work(base + elapsed, &plan);
@@ -990,6 +1073,19 @@ fn start(
         }));
     }
     tasks
+}
+
+/// Every other archive gets frame 1 and its certificate from archive `from`.
+fn fetch_first(members: &[Arc<Member>], from: usize) {
+    let clock = &members[from].rig.clock;
+    let stored = clock.range_global_clock_frame_candidates(1, 1, 9);
+    let stored = stored.unwrap();
+    let fetched = |member: &Arc<Member>| {
+        assert_eq!(member.rig.executor.finalized_frame(), 0);
+        stored.iter().any(|f| member.pipeline.offer_synced(f))
+    };
+    let mut others = members.iter().filter(|member| member.index != from);
+    assert!(others.all(fetched), "setup: fetched");
 }
 
 fn run(plan: Plan) -> Outcome {
@@ -1002,6 +1098,14 @@ fn run(plan: Plan) -> Outcome {
         for member in &members[..rule.lacking] {
             member.trusts_record.store(false, Ordering::SeqCst);
         }
+    }
+    let short = &members[..plan.lacking_records];
+    let lacks: Vec<_> = short
+        .iter()
+        .map(|member| member.shards.lacks.clone())
+        .collect();
+    for lacks in &lacks {
+        lacks.store(1, Ordering::SeqCst);
     }
     let shared = Arc::new(Shared::default());
     let plan = Arc::new(plan);
@@ -1024,10 +1128,14 @@ fn run(plan: Plan) -> Outcome {
                     })
                     .collect()
             };
-            let mut tasks = begin(0, &members, plan.restart);
-            if plan.restart {
+            let mut tasks = begin(0, &members, plan.restart.is_some());
+            if let Some(restart) = plan.restart {
                 let held = |member: &Arc<Member>| member.rig.executor.finalized_frame() >= 1;
-                while !members.iter().all(held) {
+                let ready = || match restart {
+                    Restart::Fetched(from) => shared.certified_at_all(1) && held(&members[from]),
+                    _ => members.iter().all(held),
+                };
+                while !ready() {
                     assert!(elapsed() < plan.limit, "setup: frame 1 is final at all");
                     runtime.sleep(Duration::from_millis(5)).await;
                 }
@@ -1036,6 +1144,9 @@ fn run(plan: Plan) -> Outcome {
                 }
                 runtime.sleep(Duration::from_secs(1)).await;
                 assert!(members.iter().all(|member| member.cursor() == 0));
+                if let Restart::Fetched(from) = restart {
+                    fetch_first(&members, from);
+                }
                 members = members.iter().map(|m| Arc::new(m.restarted())).collect();
                 tasks = begin(1, &members, false);
             }
@@ -1045,7 +1156,19 @@ fn run(plan: Plan) -> Outcome {
                 shared
                     .now_ms
                     .store(elapsed().as_millis() as u64, Ordering::SeqCst);
-                reached = members.iter().all(|member| member.cursor() >= plan.goal);
+                let view = shared.view.load(Ordering::SeqCst);
+                if plan.records_at.is_some_and(|at| view >= at) {
+                    for lacks in &lacks {
+                        lacks.store(0, Ordering::SeqCst);
+                    }
+                }
+                let able = match plan.records_at {
+                    Some(_) => 0,
+                    None => plan.lacking_records,
+                };
+                reached = members[able..]
+                    .iter()
+                    .all(|member| member.cursor() >= plan.goal);
             }
             for task in tasks {
                 task.abort();
@@ -1069,6 +1192,7 @@ fn conflict(headers: u64, lost: &[u64]) -> Plan {
         Faults {
             finalize_lost: lost.iter().copied().collect(),
             finalize_late: Some((2, 3)),
+            ..Faults::default()
         },
     )
 }
@@ -1145,23 +1269,99 @@ fn the_voter_rule_prevents_that_halt() {
     assert_eq!(outcome.lost_views(), 1, "{outcome:?}");
 }
 
-/// The four stopped with frame 1 final and unpublished. Their next processes
-/// find it in their stores, and lead on it before their workers publish it.
-#[test]
-fn a_restarted_fleet_settles_a_final_frame_before_it_executes_the_child() {
-    let plan = Plan {
-        restart: true,
+/// The four stop with frame 1 final and unpublished. In their next processes
+/// they lead on it before their workers publish it.
+fn restarting(restart: Restart) -> Plan {
+    let from = match restart {
+        Restart::Fetched(from) => Some((1, from)),
+        _ => None,
+    };
+    Plan {
+        restart: Some(restart),
         worker_after: Duration::from_secs(45),
         ..Plan::readers(
             2,
             Faults {
                 finalize_late: Some((2, 3)),
+                finalize_to: from,
                 ..Faults::default()
             },
         )
-    };
-    let outcome = went_on("restart", plan);
+    }
+}
+
+/// Consensus replays the finalization its journal holds before it votes, and
+/// the finalizer notes the frame then: this passes whether or not the archives
+/// read their stores for it.
+#[test]
+fn a_restarted_fleet_settles_a_final_frame_before_it_executes_the_child() {
+    let outcome = went_on("restart", restarting(Restart::JournalKept));
     assert_eq!(outcome.parted(), [0; 0], "UNSETTLED: {outcome:?}");
+}
+
+/// Three archives hold frame 1's certificate only because they fetched it, so
+/// no journal of theirs replays it: their stores alone tell them to wait.
+/// Archive 2 has it from consensus; archive 3 leads the first view that can
+/// bring a frame.
+#[test]
+fn a_restarted_fleet_settles_a_final_frame_only_its_stores_hold() {
+    let outcome = went_on("restart, fetched", restarting(Restart::Fetched(2)));
+    assert_eq!(outcome.parted(), [0; 0], "UNSETTLED: {outcome:?}");
+    let knew = outcome.knew_final();
+    assert!(knew.iter().all(|knew| knew[0] == 1), "{outcome:?}");
+}
+
+/// Without the four journals consensus starts over at genesis and certifies a
+/// second frame 1, whatever the stores hold: this restart shows nothing about
+/// what the archives read from them.
+#[test]
+fn a_fleet_without_its_journals_certifies_a_second_first_frame() {
+    let outcome = went_on("restart, no journal", restarting(Restart::JournalLost));
+    assert_eq!(outcome.rivals(), [1], "NO-RIVAL: {outcome:?}");
+}
+
+/// `archives` of the four lack a record they need to settle frame 1, until
+/// view `at` if one is given. Frames up to `headers` read the shard's state.
+fn holding(archives: usize, headers: u64, at: Option<u64>) -> Plan {
+    Plan {
+        lacking_records: archives,
+        records_at: at,
+        ..Plan::readers(headers, Faults::default())
+    }
+}
+
+/// It leads no frame, and the other three are a quorum: its views are lost.
+#[test]
+fn one_archive_that_cannot_settle_costs_the_views_it_leads() {
+    let none = went_on("0 short", holding(0, 2, None));
+    assert_eq!(none.lost_views(), 0, "{none:?}");
+    for headers in [1, 2] {
+        let outcome = went_on("1 short", holding(1, headers, None));
+        assert_eq!(outcome.members[0].cursor(), 1, "{outcome:?}");
+        assert_eq!(outcome.lost_views(), 2, "{outcome:?}");
+    }
+}
+
+/// They vote for frame 2 and for nothing above it, whether or not a frame
+/// after frame 1 reads the shard's state. No view and no time ends that. The
+/// wait alone does it, and so, without the wait, does the refusal to capture
+/// a published state that has not settled.
+#[test]
+fn two_archives_that_cannot_settle_halt_global() {
+    for headers in [1, 2] {
+        let outcome = halted("2 short", holding(2, headers, None), 2);
+        let finalized = outcome.shared.finalized.lock().unwrap();
+        assert_eq!(finalized.last_key_value().unwrap().0, &2, "{outcome:?}");
+    }
+}
+
+/// The records are all it takes: GLOBAL goes on, and every archive catches up.
+#[test]
+fn archives_that_can_settle_again_recover_unaided() {
+    for archives in [1, 2] {
+        let name = format!("{archives} short, supplied");
+        went_on(&name, holding(archives, 2, Some(12)));
+    }
 }
 
 fn lacking(lacking: usize, regain: Regain) -> Plan {

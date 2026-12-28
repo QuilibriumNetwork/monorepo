@@ -37,6 +37,8 @@ struct Shards {
     crdt: Arc<quil_hypergraph::HypergraphCrdt>,
     /// The GLOBAL frames whose headers moved it, as its store keeps them.
     moved: Arc<Mutex<BTreeSet<u64>>>,
+    /// The GLOBAL frame whose application records its archive lacks, or 0.
+    lacks: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Shards {
@@ -44,7 +46,16 @@ impl Shards {
         Self {
             crdt: source.hypergraph.clone(),
             moved: Arc::default(),
+            lacks: Arc::default(),
         }
+    }
+
+    /// Moves the shards of `number`, or waits for what the archive lacks.
+    fn settle(&self, number: u64) -> quil_types::error::Result<bool> {
+        if number > 0 && self.lacks.load(Ordering::SeqCst) == number {
+            return Ok(false);
+        }
+        self.apply(number).map(|()| true)
     }
 
     fn apply(&self, number: u64) -> quil_types::error::Result<()> {
@@ -63,15 +74,15 @@ impl Shards {
         sequenced(move |frame: &GlobalFrame| {
             let number = frame.header.as_ref().unwrap().frame_number;
             let from = quil_execution::global_intrinsic::handoff::follow_executed_tip_frame();
-            if number > from {
-                before.apply(number - 1)?;
+            if number > from && !before.settle(number - 1)? {
+                return Ok(false);
             }
             if number < from {
                 before.apply(number)?;
             }
             Ok(true)
         })
-        .with_settle(move |published| settling.apply(published).map(|()| true))
+        .with_settle(move |published| settling.settle(published))
     }
 }
 
