@@ -95,6 +95,8 @@ fn assert_writer_strips(write: impl Fn(&RocksClockStore, &global::GlobalFrame)) 
             "BOUNDARY-BEHIND: after frame {n}"
         );
     }
+    // Closed, so that no compaction deletes a table during the copies.
+    drop(s);
     let (log, ends) = log_ends(dir.path());
     assert!(ends.len() > order.len(), "a write for each frame: {ends:?}");
     for end in ends {
@@ -125,7 +127,6 @@ fn assert_writer_strips(write: impl Fn(&RocksClockStore, &global::GlobalFrame)) 
             );
         }
     }
-    drop(s);
     let s = open(dir.path());
     s.strip_global_requests();
     for n in order {
