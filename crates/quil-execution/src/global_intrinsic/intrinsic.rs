@@ -1710,7 +1710,14 @@ impl GlobalIntrinsic {
                                 self.key_manager.as_ref(),
                             )
                         },
-                        materialize::materialize_prover_reject,
+                        |alloc_tree, frame| {
+                            // Validation checked the timing on the published
+                            // allocation; this one is the frame's own.
+                            if quil_types::consensus::staged_state_recheck_active(frame) {
+                                verify::validate_confirm_timing(frame, alloc_tree)?;
+                            }
+                            materialize::materialize_prover_reject(alloc_tree, frame)
+                        },
                     )?;
                 }
                 let filters: Vec<&[u8]> = op.filters.iter().map(Vec::as_slice).collect();
@@ -4498,10 +4505,11 @@ impl GlobalIntrinsic {
     /// before message processing), so the check is deterministic across
     /// nodes. Fails closed: returns false when the registry is unavailable
     /// or the proposer is unknown.
-    /// Authorize a shard split/merge signer as an ACTIVE GLOBAL prover, checked
-    /// against COMMITTED hypergraph state — IDENTICAL to `validate_message`'s
-    /// `verify_shard_op_signer_is_active_global`, so invoke and validate always
-    /// agree on the same node.
+    /// Authorize a shard split/merge signer as an ACTIVE GLOBAL prover with
+    /// `validate_message`'s own check, `verify_shard_op_signer_is_active_global`:
+    /// against COMMITTED hypergraph state as validation reads it, and from
+    /// the staged-state recheck epoch against `state`, which holds what the
+    /// frame applied before this operation.
     ///
     /// FOLLOWER nodes (regular nodes, not the global committee) wire the intrinsic
     /// with `install_frame_prover`, NOT `install_frame_header_deps`, so their
@@ -4515,12 +4523,23 @@ impl GlobalIntrinsic {
     /// the `PendingShardChange` → `apply_due_shard_changes` no-oped → the
     /// follower's shards_store stayed single-shard forever (stale app_prefixes →
     /// size-buckets → compute_shard_root: the deep-split empty-leaf churn).
-    fn proposer_is_active_global(&self, prover_tree: &quil_tries::VectorCommitmentTree) -> bool {
+    fn proposer_is_active_global(
+        &self,
+        frame_number: u64,
+        prover_tree: &quil_tries::VectorCommitmentTree,
+        state: &HypergraphState,
+    ) -> bool {
         let Some(hg) = self.hypergraph.as_ref() else {
             // No committed state (follower) → trust the finalized frame, like validate.
             return true;
         };
-        let hg_state = crate::hypergraph_state::HypergraphState::new(hg.clone());
+        let committed;
+        let hg_state = if quil_types::consensus::staged_state_recheck_active(frame_number) {
+            state
+        } else {
+            committed = HypergraphState::new(hg.clone());
+            &committed
+        };
         let Ok(va_disc) = crate::hypergraph_state::vertex_adds_discriminator() else {
             return true;
         };
@@ -4619,7 +4638,7 @@ impl GlobalIntrinsic {
         // ACTIVE GLOBAL prover (one with an allocation whose
         // confirmation_filter is empty + status Active) may propose a
         // shard split.
-        if !self.proposer_is_active_global(&prover_tree) {
+        if !self.proposer_is_active_global(frame_number, &prover_tree, state) {
             tracing::warn!(
                 frame = frame_number,
                 proposer = hex::encode(&prover_address),
@@ -4729,7 +4748,7 @@ impl GlobalIntrinsic {
         }
         // Authorization (Go parity, global_shard_merge.go:84-100): only an
         // ACTIVE GLOBAL prover may propose a shard merge.
-        if !self.proposer_is_active_global(&prover_tree) {
+        if !self.proposer_is_active_global(frame_number, &prover_tree, state) {
             return Err(QuilError::InvalidArgument(
                 "invoke_shard_merge: proposer is not an active global prover".into(),
             ));
