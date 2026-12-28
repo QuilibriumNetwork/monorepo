@@ -1733,8 +1733,13 @@ static GLOBAL_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub fn note_global_frame(frame: u64) {
     let before = GLOBAL_FRAME.fetch_max(frame, std::sync::atomic::Ordering::Relaxed);
     let epoch = quil_types::consensus::epoch_for_frame(frame);
-    if epoch > quil_types::consensus::epoch_for_frame(before) {
+    let ended = quil_types::consensus::epoch_for_frame(before);
+    if epoch > ended {
         seat_leaves::epoch_began(epoch);
+        // The first frame this process sees ends no epoch it saw.
+        if before > 0 {
+            crate::storage_jobs::epoch_ended(ended);
+        }
     }
     quil_types::consensus::note_frame_time_head(frame);
 }
