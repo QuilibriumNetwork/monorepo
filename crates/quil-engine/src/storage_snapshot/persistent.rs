@@ -9215,6 +9215,25 @@ mod tests {
         );
         gates(false);
     }
+    /// The storage work of a worker process goes by the newest GLOBAL frame
+    /// the process noted. While it runs no engine, the worker notes each
+    /// frame its master sends, those before any sector is polled included.
+    #[test]
+    fn a_separate_worker_without_an_engine_notes_each_global_frame() {
+        let pool = Pool::new();
+        let joining = JoiningWorker::new(&pool, None);
+        let early = quil_types::consensus::epoch_start_frame(1400);
+        assert!(!crate::sector_poll::due(early) && crate::sector_poll::due(pool.frame));
+        for frame in [early, pool.frame + 1, pool.frame + 2] {
+            joining.receive(frame);
+            assert_eq!(
+                super::super::global_frame(),
+                Some(frame),
+                "GLOBAL-FRAME-STALE: the newest GLOBAL frame a worker without an engine noted"
+            );
+        }
+        gates(false);
+    }
     /// The GLOBAL frame after a joining seat's precommit, whose output its
     /// certificate needs, may never reach a worker that is a process of its
     /// own, as while its master's stream was down. The worker fetches it

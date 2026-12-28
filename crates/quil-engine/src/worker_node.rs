@@ -1721,10 +1721,11 @@ impl WorkerOnlyNode {
     }
 
     /// Do for a joining seat what its engine does once the join is
-    /// confirmed: keep the GLOBAL header, whose output is the beacon of the
-    /// sector certificates, and poll for them. This process holds the
-    /// sector pool and its labels, its master neither. An engine that runs
-    /// does both itself.
+    /// confirmed: note the GLOBAL frame, which this process's storage work
+    /// goes by ([`crate::storage_snapshot::global_frame`]), keep its header,
+    /// whose output is the beacon of the sector certificates, and poll for
+    /// them. This process holds the sector pool and its labels, its master
+    /// neither. An engine that runs does all three itself.
     fn poll_sectors_without_engine(&self, data: &[u8]) {
         if self.running_engine().is_some() {
             return;
@@ -1733,6 +1734,7 @@ impl WorkerOnlyNode {
             return;
         };
         let frame = header.frame_number;
+        crate::storage_snapshot::note_global_frame(frame);
         if !crate::sector_poll::due(frame) {
             return;
         }

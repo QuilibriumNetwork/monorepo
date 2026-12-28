@@ -36,6 +36,17 @@ pub(crate) struct Anchors {
     runtime: Option<tokio::runtime::Handle>,
 }
 
+/// Why a fetch did not start, and what to check, where nothing serves this
+/// process GLOBAL frames.
+const NO_SOURCE: (&str, &str) = ("this process has no source of GLOBAL frames", CHECK_MASTER);
+/// The same where a source is there, but nothing to run the fetch on.
+const NO_RUNTIME: (&str, &str) = (
+    "the poll ran outside this process's async runtime, so the fetch cannot start",
+    "report this line: a fault of this build, not of the node's master or an archive",
+);
+/// What to check when a fetch fails.
+const CHECK_MASTER: &str = "check that this node's master runs and reaches an archive";
+
 /// The fetches running, by store and frame: one per frame at a time, whoever
 /// polls.
 static FETCHING: Mutex<BTreeSet<(usize, u64)>> = Mutex::new(BTreeSet::new());
@@ -89,15 +100,17 @@ impl Anchors {
         if fetches.is_empty() {
             return;
         }
-        let (Some(source), Some(runtime)) = (self.source.clone(), &self.runtime) else {
-            for fetch in fetches {
-                let none = "this process has no source of GLOBAL frames";
-                fetched(
-                    fetch.frame,
-                    Err(QuilError::ExecutionUnavailable(none.into())),
-                );
+        let unstarted = |(why, action): (&str, &str)| {
+            for fetch in &fetches {
+                let error = QuilError::ExecutionUnavailable(why.into());
+                fetched(fetch.frame, Err(error), action);
             }
-            return;
+        };
+        let Some(source) = self.source.clone() else {
+            return unstarted(NO_SOURCE);
+        };
+        let Some(runtime) = &self.runtime else {
+            return unstarted(NO_RUNTIME);
         };
         let store = self.store.clone();
         runtime.spawn(probe::probed(
@@ -105,7 +118,7 @@ impl Anchors {
             async move {
                 for fetch in fetches {
                     let outcome = ensure_global_anchor(store.as_ref(), &source, fetch.frame).await;
-                    fetched(fetch.frame, outcome);
+                    fetched(fetch.frame, outcome, CHECK_MASTER);
                 }
             },
         ));
@@ -113,8 +126,8 @@ impl Anchors {
 }
 
 /// Report the outcome of a fetch of GLOBAL frame `frame`'s header: the first
-/// failure, bounded repeats, and the end.
-fn fetched(frame: u64, outcome: Result<()>) {
+/// failure with the `action` to take, bounded repeats, and the end.
+fn fetched(frame: u64, outcome: Result<()>, action: &str) {
     let key = ("sector certificate beacon header", Vec::new(), frame, 0);
     match outcome {
         Ok(()) => {
@@ -131,8 +144,7 @@ fn fetched(frame: u64, outcome: Result<()>) {
         Err(error) => {
             if let Some(Report::Failing { attempts, duration }) = bounded_warn::failed(&key, 0) {
                 warn!(beacon_frame = frame, attempts, ongoing_secs = duration.as_secs(), %error,
-                    scope = "this node",
-                    action = "check that this node's master runs and reaches an archive",
+                    scope = "this node", action,
                     fetched_by = "each later poll asks this node's master, which asks an archive for a frame it lacks",
                     until = "the header arrives; or the precommit expires, and the sector precommits for a new epoch",
                     "a sector certificate waits for a GLOBAL header this process lacks and could not fetch");
@@ -301,6 +313,39 @@ mod tests {
             .filter(|line| line.contains(text))
             .map(str::to_owned)
             .collect()
+    }
+
+    /// A fetch that cannot start says why: a process without a source of
+    /// GLOBAL frames is told apart from a poll outside the async runtime,
+    /// which the node's master has no part in.
+    #[test]
+    fn a_fetch_that_cannot_start_says_why() {
+        let logs = capture_logs();
+        let source: GlobalAnchorSource =
+            Arc::new(|_| panic!("a fetch started without a runtime to run it"));
+        let store = || Arc::new(quil_store::testing::InMemoryClockStore::new());
+        Anchors::new(store(), Some(source)).fetch(vec![7]);
+        Anchors::new(store(), None).fetch(vec![8]);
+        let warned = |frame: u64| {
+            let warned = lines(&logs, &format!("beacon_frame={frame}"));
+            assert_eq!(warned.len(), 1, "one warning of frame {frame}: {warned:?}");
+            warned[0].clone()
+        };
+        let (no_runtime, no_source) = (warned(7), warned(8));
+        assert!(
+            no_runtime.contains("outside this process's async runtime")
+                && !no_runtime.contains("no source of GLOBAL frames"),
+            "RUNTIME-MISNAMED: a missing runtime is reported as another cause: {no_runtime}"
+        );
+        assert!(
+            !no_runtime.contains("check that this node's master runs"),
+            "MASTER-BLAMED: a missing runtime sends the operator to the master: {no_runtime}"
+        );
+        assert!(
+            no_source.contains("no source of GLOBAL frames")
+                && no_source.contains("check that this node's master runs"),
+            "SOURCE-MISNAMED: a missing source is not reported as one: {no_source}"
+        );
     }
 
     /// A poll past its bound is reported once under its own name, with how
