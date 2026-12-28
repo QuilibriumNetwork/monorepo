@@ -1,4 +1,5 @@
 use super::*;
+use crate::node_service::COIN_SCAN_WORKERS;
 use crate::stub_services::{AppShardFrameProvider, AppShardRpcServer};
 use quil_hypergraph::snapshot::SCAN_MAX_AGE;
 use quil_p2p::PeerId;
@@ -128,6 +129,66 @@ async fn parallel_scans_of_a_caller_share_one_rate() {
         rate(1, one)
     );
     assert_eq!(shared.take(&Traffic::new()).unwrap().scans_at_once_max, 4);
+}
+
+/// Four scans of the QUIL shard's size at once cannot share the default
+/// refill within their snapshots' age: all still end, at about four times it.
+#[tokio::test(start_paused = true)]
+async fn parallel_scans_too_large_to_share_one_rate_all_end() {
+    const COINS: u64 = 36_669;
+    let pacer = no_burst(ScanPacing::On, 0);
+    let takes = |_| Duration::from_millis(350);
+    let began = Instant::now();
+    let scans = (0..4).map(|n| scan(&pacer, visitor(1), [n; 32], COINS, 64, takes));
+    let ended = futures::future::join_all(scans).await;
+    assert!(
+        ended.iter().all(Option::is_some),
+        "a full-size scan outlived its age: {ended:?}"
+    );
+    let sent = (4 * COINS * COIN_BYTES) as f64 / began.elapsed().as_secs_f64();
+    let refills = sent / pacer.bytes_per_sec;
+    assert!(
+        (3.8..4.4).contains(&refills),
+        "four scans sent {refills:.2} times the refill"
+    );
+}
+
+/// A caller scanning on a schedule makes up for the waits while it is idle,
+/// so counting reports the delays pacing makes, scan by scan.
+#[tokio::test(start_paused = true)]
+async fn idle_time_between_scans_is_not_counted_as_refill() {
+    const COINS: u64 = 2_000;
+    // A scan's bytes take 1,900 s to refill, and the burst holds one scan.
+    const BYTES: u64 = COINS * COIN_BYTES;
+    // The gap before the last scan leaves less debt than the scan before it
+    // was delayed.
+    const STARTS: [u64; 8] = [0, 1_800, 3_600, 5_400, 7_200, 9_000, 11_050, 13_000];
+    let takes = |_| Duration::from_millis(350);
+    let mut delays = Vec::new();
+    for mode in [ScanPacing::Count, ScanPacing::On] {
+        let pacer = ScanPacer::new(mode, BYTES, BYTES * 3_600 / 1_900).unwrap();
+        let began = Instant::now();
+        let mut waited = Vec::new();
+        for next in &STARTS[1..] {
+            let took = scan(&pacer, visitor(1), SNAPSHOT, COINS, 8, takes).await;
+            assert!(took.is_some(), "premise: the scan ends");
+            let next = began + Duration::from_secs(*next);
+            assert!(Instant::now() < next, "premise: the caller is idle");
+            tokio::time::sleep_until(next).await;
+            let report = pacer.take(&Traffic::new()).unwrap();
+            waited.push(report.delay.as_secs());
+        }
+        delays.push(waited);
+    }
+    let (counted, paced) = (&delays[0], &delays[1]);
+    assert!(
+        paced[5] > 200 && paced[6] > 50,
+        "premise: pacing delayed the scans {paced:?} s"
+    );
+    assert!(
+        (counted.iter().zip(paced)).all(|(counted, paced)| counted.abs_diff(*paced) <= 10),
+        "idle time was credited: counted {counted:?} s, paced {paced:?} s"
+    );
 }
 
 struct NoFrames;
@@ -271,6 +332,31 @@ async fn waiting_pages_hold_no_scan_slot() {
         page.await.unwrap().expect("a page that waited is read");
     }
     assert_eq!(began.elapsed().as_secs(), MAX_PAUSE.as_secs());
+}
+
+/// A page that waited its longest, then for a slot as long as one can, still
+/// has time for a slow read before the forwarding node gives up on it.
+#[tokio::test(start_paused = true)]
+async fn the_longest_waits_leave_a_slow_read_its_time() {
+    const SLOW_READ: Duration = Duration::from_secs(4);
+    let pacer = no_burst(ScanPacing::On, 1_000_000);
+    let archive = archive(&pacer, false);
+    let by = peer(false);
+    page(&archive, &by, 0).await.unwrap();
+    let mut held = Vec::new();
+    while let Ok(slot) = COIN_SCAN_WORKERS.try_acquire() {
+        held.push(slot);
+    }
+    let asked = Instant::now();
+    let refused = page(&archive, &by, 8).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+    // The page could have had a slot until now.
+    let waited = asked.elapsed();
+    assert!(waited > COIN_READ_WAIT, "premise: no pause in {waited:?}");
+    assert!(
+        waited + SLOW_READ <= REQUEST_TIMEOUT + Duration::from_millis(10),
+        "a slow read outlasts the request: it starts after {waited:?}"
+    );
 }
 
 /// Counting delays nothing, and reports the delays pacing makes.

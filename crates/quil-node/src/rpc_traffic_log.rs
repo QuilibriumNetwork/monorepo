@@ -336,7 +336,7 @@ fn log_scans(scans: &ScanReport, snapshots_evicted: u64, interval: Duration) {
         delay_s = scans.delay.as_secs(),
         unpaced_pages = scans.unpaced_pages,
         "wallet coin scans peers paged here; with pages_wait false (p2p.streamScanPacing: \
-         count) the delays are what pages past a peer's budget would have waited, at most, and \
+         count) the delays estimate what pages past a peer's budget would have waited, and \
          nothing waited; scans_expired outlived their snapshot and must restart, as must those \
          of snapshots_evicted, released for newer scans; unpaced_pages never wait, for want of \
          room or of a scan's size or age"
