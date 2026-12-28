@@ -4260,7 +4260,7 @@ pub(crate) fn commit_clock_head(
 /// Delete what this member recorded of `filter`'s frames `from..=to` as it
 /// applied them: relay records (fee total, settlements, spends, accumulator
 /// digest) and shard commits.
-fn delete_frame_records(
+pub(crate) fn delete_frame_records(
     shard: &Arc<HypergraphCrdt>,
     clock: &dyn ClockStore,
     filter: &[u8],

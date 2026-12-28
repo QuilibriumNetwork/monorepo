@@ -469,3 +469,124 @@ async fn recoveries_ending_at_the_tip_with_the_gate_shut_are_warned_about() {
     let ends = logs.lines_with("no longer stays shut at its committed tip");
     assert_eq!(ends.len(), 1, "tip_gate_end_is_logged");
 }
+
+/// What the execution of `past`'s tip answers from here on, if not its result.
+fn hold_the_tip(past: &PastFence, held: Option<&'static str>) {
+    hold_for_proofs(&past.filter, 4, held);
+}
+
+/// Start a worker on `past` whose state proves whole and whose tip is then
+/// not executed, for `held`.
+async fn started_with_the_tip_held(
+    past: &PastFence,
+    held: &'static str,
+) -> (AppConsensusEngine, tempfile::TempDir) {
+    list_incomplete(past, &[(0, &[])]);
+    let (mut engine, base) = restarted(past);
+    hold_the_tip(past, Some(held));
+    let refused = start(&mut engine).await;
+    assert!(refused.is_err() && !ready(&engine), "tip_held_setup: shut");
+    (engine, base)
+}
+
+/// `past`'s stores still hold what a start at the tip begins from: the tip,
+/// the cursor on it, and the re-anchor that has it executed again.
+fn holds_the_tip(past: &PastFence) {
+    let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(&past.filter);
+    let stored = past
+        .clock
+        .get_shard_clock_frame(&past.filter, 4, false)
+        .is_ok();
+    let cursor = past.shard.read_frame_cursor(&cursor_key).unwrap();
+    let (marker, _) = crate::app_handoff::load_reanchor_marker(&past.clock, &past.filter).unwrap();
+    assert_eq!(
+        (stored, cursor, marker.is_some()),
+        (true, 4, true),
+        "tip_reapply_keeps_the_tip: stored, cursor, owed"
+    );
+}
+
+/// A process that stops after the tip was taken up again and before its
+/// execution commits: the next start finishes it from here, without an
+/// archive.
+#[tokio::test]
+async fn a_worker_stopped_before_the_tip_is_executed_again_finishes_at_its_next_start() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let pending = quil_execution::token_intrinsic::PROOF_VERIFICATION_PENDING;
+    let (engine, base) = started_with_the_tip_held(&past, pending).await;
+    holds_the_tip(&past);
+    stop(engine).await;
+    drop(base);
+    hold_the_tip(&past, None);
+    votes_again_at_the_tip(&past, "tip_reapply_after_a_stop").await;
+}
+
+/// The same wait within one process ends on the retry timer, with nothing
+/// left owed.
+#[tokio::test]
+async fn a_tip_waiting_for_its_proofs_owes_nothing_once_they_verify() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let pending = quil_execution::token_intrinsic::PROOF_VERIFICATION_PENDING;
+    let (mut engine, _base) = started_with_the_tip_held(&past, pending).await;
+    engine.request_data_bootstrap_if_unstaged();
+    assert!(!ready(&engine), "tip_reapply_waiting_does_not_vote");
+    hold_the_tip(&past, None);
+    assert_eq!(engine.retry_proof_wait().await, None, "the verdicts are in");
+    assert_eq!(engine.last_materialized_frame, 4);
+    let (marker, _) = crate::app_handoff::load_reanchor_marker(&past.clock, &past.filter).unwrap();
+    assert!(marker.is_none(), "tip_reapply_owes_nothing");
+    engine.request_data_bootstrap_if_unstaged();
+    assert!(ready(&engine), "tip_reapply_opens_the_gate");
+    stop(engine).await;
+}
+
+/// An execution that fails leaves the worker at the tip, where a later look
+/// tries again.
+#[tokio::test]
+async fn a_tip_whose_execution_failed_is_executed_at_a_later_look() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let (mut engine, _base) = started_with_the_tip_held(&past, "store write failed").await;
+    assert_eq!(
+        engine.last_materialized_frame, 4,
+        "tip_reapply_failed_stays_at_the_tip"
+    );
+    holds_the_tip(&past);
+    hold_the_tip(&past, None);
+    engine.tip_gate.look_again();
+    let started = start(&mut engine).await;
+    assert!(ready(&engine), "tip_reapply_after_a_failure: {started:?}");
+    assert!(engine.fence_reanchor.owed().is_none(), "nothing is owed");
+    stop(engine).await;
+}
+
+/// Without the frame before the tip the state here cannot be checked: said
+/// once per interval, naming that frame.
+#[tokio::test]
+async fn a_tip_whose_predecessor_is_missing_is_warned_about() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    list_incomplete(&past, &[(0, &[])]);
+    past.clock
+        .delete_shard_clock_frame_range(&past.filter, 3, 4)
+        .unwrap();
+    let (mut engine, _base) = restarted(&past);
+    let logs = CapturedLogs::default();
+    let _guard = logs.install();
+    let started = std::time::Instant::now();
+    for secs in [600, 1200, 1800] {
+        engine
+            .reopen_at_tip(started + std::time::Duration::from_secs(secs))
+            .await;
+    }
+    let lines = logs.lines_with("frame 3, which the committed tip follows, is not stored here");
+    assert_eq!(lines.len(), 1, "tip_predecessor_is_named_once: {lines:?}");
+    let filter = hex::encode(&past.filter);
+    for part in ["WARN", filter.as_str()] {
+        assert!(lines[0].contains(part), "{part}: {}", lines[0]);
+    }
+    assert!(!ready(&engine), "nothing was installed");
+    stop(engine).await;
+}
