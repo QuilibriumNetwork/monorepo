@@ -337,9 +337,8 @@ impl ScanPacer {
                 scan.used = now;
                 if let (false, Some(pause)) = (self.waits, pause) {
                     scan.owed += pause;
-                    let owed = scan.owed;
-                    account.owed = account.owed.max(owed);
                 }
+                account.owed = late.max(scan.owed);
                 pause
             });
         match pause {
@@ -396,12 +395,13 @@ impl ScanPacer {
         }
     }
 
-    /// Advance `account`'s clock by `bytes` taken by a caller `owed` later
-    /// than now. Debt past what any page would wait for is dropped.
+    /// Advance `account`'s clock by `bytes` taken by a scan `owed` later than
+    /// now. Debt past what any page would wait for, also one as late as the
+    /// caller, is dropped.
     fn charge(&self, account: &mut Account, bytes: u64, now: Duration, owed: Duration) {
-        let now = now + owed;
         let cost = seconds(bytes as f64 / self.bytes_per_sec);
-        account.clock = (account.clock.max(now) + cost).min(now + self.burst + MAX_PAUSE);
+        account.clock =
+            (account.clock.max(now + owed) + cost).min(now + account.owed + self.burst + MAX_PAUSE);
     }
 
     /// Charge a legacy coin listing, which never waits, to the same budget.
@@ -565,6 +565,7 @@ impl Turn {
             return;
         };
         account.pages += 1;
+        let late = account.late(now);
         if self.first {
             account.owed = account.late(self.asked);
         }
@@ -619,6 +620,7 @@ impl Turn {
         if let Some(index) = index {
             let scan = &mut account.scans[index];
             owed = scan.owed;
+            account.owed = late.max(owed);
             scan.used = now;
             scan.ends = scan.ends.or(ends);
             scan.total = page.total.or(scan.total);
