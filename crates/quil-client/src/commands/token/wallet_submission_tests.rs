@@ -2147,6 +2147,27 @@ async fn concurrent_writers_lose_no_prefund_change() {
     );
 }
 
+/// A change of the pre-funded settlement journal gives up on a lock another
+/// qclient keeps, naming it, and goes through once that lock is released.
+#[cfg(feature = "native-proof")]
+#[test]
+fn a_held_prefund_journal_lock_is_waited_for_and_named() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("wallet-prefunded-settlements.txt");
+    let held = lock_prefunded(&journal, std::time::Duration::ZERO).unwrap();
+    let error = lock_prefunded(&journal, std::time::Duration::from_millis(20))
+        .expect_err("a held journal lock was taken twice")
+        .to_string();
+    assert!(
+        error.contains("wallet-prefunded-settlements.txt.lock is still held"),
+        "the held lock was not named: {error}"
+    );
+    drop(held);
+    write_prefunded(&journal, &[prefunded([1; 32], [0x42; 32], 10)]).unwrap();
+    assert!(mark_prefunded_used(&journal, &[1; 32], 7).unwrap());
+    assert_eq!(read_prefunded_at(&journal).unwrap()[0].used, 7);
+}
+
 /// A/B reproducer: a payment that read a settlement unclaimed took it even
 /// when another qclient claimed it during the read of its consumption, so two
 /// bundles claimed one settlement and the second was refused. The payment now

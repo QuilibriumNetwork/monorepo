@@ -6976,9 +6976,67 @@ fn read_prefunded_at(journal: &std::path::Path) -> anyhow::Result<Vec<PrefundedS
     Ok(text.lines().filter_map(parse).collect())
 }
 
+/// How long a change of the pre-funded settlement journal waits for another
+/// qclient's: one takes milliseconds, so only a suspended process holds the
+/// lock this long.
+#[cfg(feature = "native-proof")]
+const PREFUND_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Take the exclusive lock on `<journal>.lock` that every change of the
+/// journal holds, waiting at most `wait` for another qclient to release it;
+/// released when the returned file drops. The journal itself cannot carry
+/// the lock: each write replaces the file.
+#[cfg(feature = "native-proof")]
+fn lock_prefunded(
+    journal: &std::path::Path,
+    wait: std::time::Duration,
+) -> anyhow::Result<std::fs::File> {
+    let mut name = journal.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let path = journal.with_file_name(name);
+    let file = quil_config::open_private_create(&path, quil_config::PrivateCreate::Lock)
+        .map_err(|e| anyhow::anyhow!("lock {}: {e}", path.display()))?;
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::ensure!(
+                start.elapsed() < wait,
+                "{} is still held by another qclient after {} ms: let it finish (a suspended \
+                 one holds it until resumed or stopped), then retry",
+                path.display(),
+                wait.as_millis()
+            ),
+            Err(std::fs::TryLockError::Error(e)) => {
+                anyhow::bail!("lock {}: {e}", path.display())
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// The one way the journal at `journal` changes: under its lock
+/// ([`lock_prefunded`]), read it, let `change` change the entries, and write
+/// them back if it says it did. No other qclient's change falls between the
+/// read and the write, so none is lost. Returns what `change` said.
+#[cfg(feature = "native-proof")]
+fn update_prefunded(
+    journal: &std::path::Path,
+    change: impl FnOnce(&mut Vec<PrefundedSettlement>) -> bool,
+) -> anyhow::Result<bool> {
+    let _lock = lock_prefunded(journal, PREFUND_LOCK_WAIT)?;
+    let mut entries = read_prefunded_at(journal)?;
+    let changed = change(&mut entries);
+    if changed {
+        write_prefunded(journal, &entries)?;
+    }
+    Ok(changed)
+}
+
 /// Replace the journal at `journal` with `entries`, through
-/// [`quil_config::atomic_write`]: every writer of the journal comes here, so
-/// a crash mid-write never leaves a torn journal that reads as fewer entries.
+/// [`quil_config::atomic_write`], so a crash mid-write never leaves a torn
+/// journal that reads as fewer entries. Only [`update_prefunded`] calls it,
+/// holding the journal's lock.
 #[cfg(feature = "native-proof")]
 fn write_prefunded(
     journal: &std::path::Path,
@@ -7005,21 +7063,22 @@ fn write_prefunded(
 /// Replace (or add) one entry, keyed by receipt.
 #[cfg(feature = "native-proof")]
 fn record_prefunded(tc: &TokenCtx, entry: PrefundedSettlement) -> anyhow::Result<()> {
-    let mut entries: Vec<PrefundedSettlement> = read_prefunded_checked(tc)?
-        .into_iter()
-        .filter(|e| e.receipt != entry.receipt)
-        .collect();
-    entries.push(entry);
-    write_prefunded(&prefund_journal(tc), &entries)
+    update_prefunded(&prefund_journal(tc), |entries| {
+        entries.retain(|e| e.receipt != entry.receipt);
+        entries.push(entry);
+        true
+    })
+    .map(drop)
 }
 
 #[cfg(feature = "native-proof")]
 fn forget_prefunded(tc: &TokenCtx, receipt: &[u8; 32]) -> anyhow::Result<()> {
-    let entries: Vec<PrefundedSettlement> = read_prefunded_checked(tc)?
-        .into_iter()
-        .filter(|e| &e.receipt != receipt)
-        .collect();
-    write_prefunded(&prefund_journal(tc), &entries)
+    update_prefunded(&prefund_journal(tc), |entries| {
+        let before = entries.len();
+        entries.retain(|e| &e.receipt != receipt);
+        entries.len() != before
+    })
+    .map(drop)
 }
 
 /// What the destination application's tree says of a settlement.
@@ -7132,21 +7191,27 @@ fn consumption_of(
     }
 }
 
-/// Mark the journal's entry for `receipt` claimed at `now`; whether it is
-/// still there.
+/// Mark the journal's entry for `receipt` claimed at `now`; whether this did.
+/// An entry no longer there, or claimed by another qclient since it was read,
+/// is left as it is.
 #[cfg(feature = "native-proof")]
 fn mark_prefunded_used(
     journal: &std::path::Path,
     receipt: &[u8; 32],
     now: u64,
 ) -> anyhow::Result<bool> {
-    let mut entries = read_prefunded_at(journal)?;
-    let Some(entry) = entries.iter_mut().find(|e| &e.receipt == receipt) else {
-        return Ok(false);
-    };
-    entry.used = now;
-    write_prefunded(journal, &entries)?;
-    Ok(true)
+    update_prefunded(journal, |entries| {
+        let unclaimed = entries
+            .iter_mut()
+            .find(|e| &e.receipt == receipt && e.used == 0);
+        match unclaimed {
+            Some(entry) => {
+                entry.used = now;
+                true
+            }
+            None => false,
+        }
+    })
 }
 
 /// A pre-funded settlement claimed while whether it was consumed was unknown:
@@ -7266,7 +7331,14 @@ pub(super) async fn run_prefund(
             created: RecipientWallet::unix_now(),
             used: 0,
         },
-    )?;
+    )
+    .map_err(|e| {
+        e.context(format!(
+            "settlement {} is paid but was not recorded, so no payment reuses it; claim it by \
+             hand with `token settlement-claim`",
+            hex::encode(receipt)
+        ))
+    })?;
     println!(
         "Pre-funded {amount} base units for {}; any bundle signed by {key_id} may claim it once.",
         hex::encode(destination)
