@@ -1398,6 +1398,17 @@ impl ThreadWorkerManager {
 }
 
 impl ThreadWorkerManager {
+    /// Whether the engine of any worker runs.
+    fn engine_runs(&self) -> bool {
+        self.workers.lock().unwrap().values().any(|w| {
+            w.execution_handle
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|engine| engine.is_running())
+        })
+    }
+
     /// Mutate a worker's in-memory state under lock, snapshot the
     /// post-mutation state, drop the lock, then persist the snapshot.
     /// All five setter methods follow this exact pattern; centralizing
@@ -1435,6 +1446,13 @@ impl WorkerManager for ThreadWorkerManager {
     }
 
     fn poll_sector_certificates(&self, frame: u64) {
+        // This process's storage work goes by the newest GLOBAL frame it
+        // noted ([`crate::storage_snapshot::global_frame`]). A running engine
+        // notes each; while none runs, as while every seat joins, the master
+        // does.
+        if !self.engine_runs() {
+            crate::storage_snapshot::note_global_frame(frame);
+        }
         if !crate::sector_poll::due(frame) {
             return;
         }
@@ -2522,6 +2540,52 @@ mod tests {
         );
         mgr.set_worker_filter(1, b"joining-filter", false).unwrap();
         assert!(!mgr.range_workers().unwrap()[0].allocated);
+    }
+
+    /// A master whose thread workers only join runs no engine to note the
+    /// GLOBAL frames its storage work goes by, so its poll notes each, those
+    /// before any sector is polled included. Beside a running engine, which
+    /// notes them itself, it notes none.
+    #[tokio::test]
+    async fn a_master_without_a_running_engine_notes_each_global_frame() {
+        let mgr = Arc::new(ThreadWorkerManager::new_with_count(1));
+        let mut rx = mgr.take_master_rx().unwrap();
+        mgr.set_worker_filter(1, b"joining-filter", false).unwrap();
+        // Started, then bound: its thread leaves the engine slot alone now.
+        assert!(worker_ready(&mgr, &mut rx).await && worker_ready(&mgr, &mut rx).await);
+        let noted = crate::storage_snapshot::global_frame;
+        for frame in [7, 8] {
+            mgr.poll_sector_certificates(frame);
+            assert_eq!(
+                noted(),
+                Some(frame),
+                "MASTER-FRAME-STALE: the newest GLOBAL frame a master with only a joining seat noted"
+            );
+        }
+
+        let (engine, messages) =
+            crate::app_engine::AppEngineHandle::for_test(b"joining-filter".to_vec());
+        let slot = mgr.workers.lock().unwrap()[&1].execution_handle.clone();
+        *slot.lock().unwrap() = Some(engine);
+        mgr.poll_sector_certificates(9);
+        assert_eq!(
+            noted(),
+            Some(8),
+            "NOTED-BESIDE-ENGINE: the master noted a frame its running engine notes"
+        );
+        drop(messages);
+        mgr.poll_sector_certificates(10);
+        assert_eq!(
+            noted(),
+            Some(10),
+            "ENDED-ENGINE-TRUSTED: the master left a frame to an engine that no longer runs"
+        );
+
+        let done = mgr.clone();
+        let running = tokio::task::spawn_blocking(move || {
+            done.shutdown_workers(std::time::Duration::from_secs(5))
+        });
+        assert!(running.await.unwrap().is_empty());
     }
 
     fn self_test_key() -> quil_crypto::FalconSigner {

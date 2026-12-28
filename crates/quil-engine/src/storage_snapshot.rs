@@ -1725,7 +1725,7 @@ pub fn snapshot_given_up(member: &[u8], filter: &[u8], epoch: u64) -> bool {
 static GLOBAL_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Note that GLOBAL reached `frame` (an app shard's engine notes each GLOBAL
-/// frame, as does a worker process that runs none, and a renewal its own):
+/// frame, as does a process whose workers run none, and a renewal its own):
 /// labelling ahead for an epoch whose snapshot
 /// frame it reached gives up (`crate::storage_labels::precompute`), and a
 /// snapshot's leaf that cannot be labelled by the renewal's grace frame is

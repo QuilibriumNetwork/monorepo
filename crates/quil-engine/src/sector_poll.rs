@@ -46,6 +46,9 @@ const NO_RUNTIME: (&str, &str) = (
 );
 /// What to check when a fetch fails.
 const CHECK_MASTER: &str = "check that this node's master runs and reaches an archive";
+/// What fetches a header after a fetch that started failed.
+const FETCHED_BY: &str =
+    "each later poll asks this node's master, which asks an archive for a frame it lacks";
 
 /// The fetches running, by store and frame: one per frame at a time, whoever
 /// polls.
@@ -103,7 +106,7 @@ impl Anchors {
         let unstarted = |(why, action): (&str, &str)| {
             for fetch in &fetches {
                 let error = QuilError::ExecutionUnavailable(why.into());
-                fetched(fetch.frame, Err(error), action);
+                fetched(fetch.frame, Err(error), action, None);
             }
         };
         let Some(source) = self.source.clone() else {
@@ -118,7 +121,7 @@ impl Anchors {
             async move {
                 for fetch in fetches {
                     let outcome = ensure_global_anchor(store.as_ref(), &source, fetch.frame).await;
-                    fetched(fetch.frame, outcome, CHECK_MASTER);
+                    fetched(fetch.frame, outcome, CHECK_MASTER, Some(FETCHED_BY));
                 }
             },
         ));
@@ -127,7 +130,9 @@ impl Anchors {
 
 /// Report the outcome of a fetch of GLOBAL frame `frame`'s header: the first
 /// failure with the `action` to take, bounded repeats, and the end.
-fn fetched(frame: u64, outcome: Result<()>, action: &str) {
+/// `fetched_by` says what fetches the header next, `None` (left out of the
+/// line) where no fetch can start.
+fn fetched(frame: u64, outcome: Result<()>, action: &str, fetched_by: Option<&str>) {
     let key = ("sector certificate beacon header", Vec::new(), frame, 0);
     match outcome {
         Ok(()) => {
@@ -144,8 +149,7 @@ fn fetched(frame: u64, outcome: Result<()>, action: &str) {
         Err(error) => {
             if let Some(Report::Failing { attempts, duration }) = bounded_warn::failed(&key, 0) {
                 warn!(beacon_frame = frame, attempts, ongoing_secs = duration.as_secs(), %error,
-                    scope = "this node", action,
-                    fetched_by = "each later poll asks this node's master, which asks an archive for a frame it lacks",
+                    scope = "this node", action, fetched_by,
                     until = "the header arrives; or the precommit expires, and the sector precommits for a new epoch",
                     "a sector certificate waits for a GLOBAL header this process lacks and could not fetch");
             }
@@ -317,7 +321,8 @@ mod tests {
 
     /// A fetch that cannot start says why: a process without a source of
     /// GLOBAL frames is told apart from a poll outside the async runtime,
-    /// which the node's master has no part in.
+    /// which the node's master has no part in. Neither names what fetches the
+    /// header: nothing does.
     #[test]
     fn a_fetch_that_cannot_start_says_why() {
         let logs = capture_logs();
@@ -346,6 +351,12 @@ mod tests {
                 && no_source.contains("check that this node's master runs"),
             "SOURCE-MISNAMED: a missing source is not reported as one: {no_source}"
         );
+        for line in [&no_runtime, &no_source] {
+            assert!(
+                !line.contains("fetched_by="),
+                "FETCHER-NAMED: no fetch starts, yet the line says what fetches the header: {line}"
+            );
+        }
     }
 
     /// A poll past its bound is reported once under its own name, with how
