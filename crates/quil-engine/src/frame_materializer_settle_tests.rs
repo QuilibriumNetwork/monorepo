@@ -9,6 +9,9 @@ use crate::vote_tally::{Cause, Votes};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
+#[path = "frame_materializer_reader_rig_tests.rs"]
+mod reader_rig_tests;
+
 /// This thread's follow executed tip frame, until dropped.
 struct FollowTip;
 
