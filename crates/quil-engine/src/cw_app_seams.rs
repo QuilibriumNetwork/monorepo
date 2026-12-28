@@ -5436,7 +5436,7 @@ mod tests {
             (1, 1, 1),
             "only the body a finalization waited for is late, once"
         );
-        assert_eq!(delivery.bodies_in(16..=17), 2);
+        assert_eq!(delivery.bodies_in(16..=17).len(), 2);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

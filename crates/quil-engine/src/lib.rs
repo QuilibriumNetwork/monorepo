@@ -99,6 +99,7 @@ pub mod time_reel;
 mod tip_gate;
 mod unheld_finalization;
 mod verifier_memory_wait;
+mod vote_clock;
 pub mod worker;
 pub mod worker_allocator;
 pub mod worker_consensus_storage;

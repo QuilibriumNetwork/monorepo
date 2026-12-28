@@ -3758,6 +3758,8 @@ struct EngineCwTransport {
     /// standalone worker it runs on another machine), so a vote the network
     /// never carries still counts.
     sent: crate::own_votes::SentVotes,
+    /// When this member last voted: its own votes are not received back.
+    last_vote: crate::vote_clock::LastVote,
 }
 impl crate::cw_app_seams::AppConsensusTransport for EngineCwTransport {
     fn deliver(
@@ -3766,6 +3768,9 @@ impl crate::cw_app_seams::AppConsensusTransport for EngineCwTransport {
         recipients: Vec<quil_cw_consensus::falcon_base::FalconPublicKey>,
         bytes: Vec<u8>,
     ) {
+        if channel == crate::own_votes::VOTE_CHANNEL {
+            self.last_vote.note(std::time::Instant::now());
+        }
         if self.alone {
             return;
         }
@@ -11433,15 +11438,12 @@ impl AppConsensusEngine {
     /// again every [`crate::app_stall::STALL_REPEAT`], and when a view
     /// finalizes. Each line names the members by their vote in the stalled
     /// view closest to a quorum and counts this member's own refusals and
-    /// declined turns since the last finalization, by reason. Each also
-    /// carries a diagnostic `context` ([`Self::stall_context`]). Runs on
-    /// every retry tick from the tallies the session's liveness already
-    /// keeps.
+    /// declined turns since the last finalization, by reason, names the
+    /// leaders of the last views and dates the silent members' last votes.
+    /// Each also carries a diagnostic `context` ([`Self::stall_context`]).
+    /// Runs on every retry tick from the tallies the session's liveness
+    /// already keeps.
     fn watch_view_stall(&mut self) {
-        use crate::app_stall::{
-            indices, listed_labels, scanned_views, stall_text, stall_votes, Look, StallCause,
-            StallLog, ViewVotes, VoteCounts,
-        };
         let now = std::time::Instant::now();
         self.global_sync_installs.poll(now);
         let hosting = self.cw_handle.as_ref().is_some_and(|host| !host.is_dead())
@@ -11460,13 +11462,33 @@ impl AppConsensusEngine {
             .as_ref()
             .map(|liveness| liveness.decisions())
             .unwrap_or_default();
-        let look = seen.map(|seen| Look {
+        let look = seen.map(|seen| crate::app_stall::Look {
             host: (generation, self.cw_host_epoch),
             finalized: seen.finalized,
             decided: &decided,
         });
         let Some(log) = self.view_stall.check(now, look) else {
             return;
+        };
+        self.log_view_stall(now, generation, seen, &decided, log, |view| {
+            liveness.as_ref()?.view_signers(view)
+        });
+    }
+
+    /// Log `log` of the session host of `generation`, whose liveness showed
+    /// `seen`, this member's decisions `decided` and each view's `signers`.
+    fn log_view_stall(
+        &self,
+        now: std::time::Instant,
+        generation: u64,
+        seen: Option<quil_cw_consensus::adapters::LivenessSnapshot>,
+        decided: &quil_cw_consensus::adapters::Decisions,
+        log: crate::app_stall::StallLog,
+        signers: impl Fn(u64) -> Option<quil_cw_consensus::adapters::ViewSigners>,
+    ) {
+        use crate::app_stall::{
+            indices, last_votes, listed_labels, recent_leaders, scanned_views, stall_text,
+            stall_votes, StallCause, StallLog, ViewVotes, VoteCounts,
         };
         let filter = hex::encode(&self.filter);
         let materialized = self.last_materialized_frame;
@@ -11485,20 +11507,41 @@ impl AppConsensusEngine {
                 own,
             } => (stalled, repeat, since_view, own),
         };
-        let (Some(liveness), Some(seen), Some(session)) =
-            (liveness, seen, self.cw_session.as_ref())
-        else {
+        let (Some(seen), Some(session)) = (seen, self.cw_session.as_ref()) else {
             return;
         };
         let members = session.members.len();
         let quorum = members - members.saturating_sub(1) / 3;
+        let scanned = scanned_views(since_view, seen.view);
+        let recent: std::collections::BTreeMap<_, _> = scanned
+            .clone()
+            .filter_map(|view| Some((view, signers(view)?)))
+            .collect();
         let votes = stall_votes(members, since_view, seen.view, |view| {
-            liveness.view_signers(view)
+            recent.get(&view).cloned()
         });
-        let bodies_arrived = self
-            .body_delivery
-            .bodies_in(scanned_views(since_view, seen.view));
+        let bodies = self.body_delivery.bodies_in(scanned);
+        let bodies_arrived = bodies.len();
         let me = self.session_silent.me;
+        let leaders = recent_leaders(
+            since_view,
+            seen.view,
+            &recent,
+            &bodies,
+            |view| quil_cw_consensus::engine_host::round_robin_leader(generation, view, members),
+            |leader| {
+                let leader = leader as usize;
+                let label = member_label(&session.members, leader);
+                if Some(leader) == me {
+                    format!("{label}, this node,")
+                } else {
+                    label
+                }
+            },
+        );
+        let silent_last_votes = last_votes(&votes.silent, |member| {
+            self.session_silent.last_vote(member as usize, now)
+        });
         let cause = StallCause::of(
             &votes,
             quorum,
@@ -11517,17 +11560,11 @@ impl AppConsensusEngine {
             )
             .collect();
         let holding_back = list_missing(&session.members, &held, me);
-        let prev = seen
-            .view
-            .checked_sub(1)
-            .and_then(|prev| liveness.view_signers(prev));
+        let prev = seen.view.checked_sub(1).and_then(&signers);
         let context = self.stall_context(
             now,
             Some(ViewVotes {
-                now: liveness
-                    .view_signers(seen.view)
-                    .as_ref()
-                    .map(VoteCounts::of),
+                now: signers(seen.view).as_ref().map(VoteCounts::of),
                 prev: prev.as_ref().map(VoteCounts::of),
                 prev_nullifiers: prev.map_or_else(Vec::new, |prev| {
                     listed_labels(
@@ -11557,7 +11594,8 @@ impl AppConsensusEngine {
             best_view = %votes.view.map_or_else(|| "none".to_string(), |view| view.to_string()),
             notarized = votes.notarized.len(), nullified = votes.nullified.len(), silent = votes.silent.len(),
             notarized_members = %indices(&votes.notarized), nullified_members = %indices(&votes.nullified),
-            silent_members = %indices(&votes.silent),
+            silent_members = %indices(&votes.silent), silent_last_votes = %silent_last_votes,
+            recent_leaders = %leaders,
             member = %me.map_or_else(|| "none".to_string(), |me| me.to_string()), holding_back = %holding_back,
             views = votes.views, proposed_views = votes.proposed_views, bodies_arrived, own_accepted = own.accepted,
             own_refused = %by_reason(&own.refused), own_proposed = own.proposed,
@@ -13480,6 +13518,7 @@ impl AppConsensusEngine {
                 filter: filter.clone(),
                 event_tx: self.event_tx.clone(),
                 alone: member_pubkeys.len() == 1,
+                last_vote: crate::vote_clock::LastVote::of(&filter, &my_pk),
                 me: my_pk.clone(),
                 sent: sent_votes.clone(),
             });
@@ -13863,6 +13902,8 @@ impl AppConsensusEngine {
                     session.members.binary_search(&my_pk).ok(),
                     std::time::Instant::now(),
                 );
+                self.session_silent
+                    .keep_last_votes(&self.filter, &session.members);
                 Some(crate::cw_app_seams::SessionHost {
                     session: session.clone(),
                     behind: Some(source.behind_probe()),
@@ -23226,6 +23267,8 @@ struct SilentMembers {
     me: Option<usize>,
     /// Per member: heard at all, and heard on the vote channel.
     heard: Vec<(bool, bool)>,
+    /// Per member: when it last voted, across this process's hosts.
+    last_votes: Vec<crate::vote_clock::LastVote>,
     /// The highest certified view seen, and when it last rose (or the host
     /// started).
     certified: u64,
@@ -23273,6 +23316,26 @@ impl SilentMembers {
             *any = true;
             *votes |= channel == VOTE_CHANNEL;
         }
+        if channel == VOTE_CHANNEL {
+            if let Some(last) = self.last_votes.get(member) {
+                last.note(std::time::Instant::now());
+            }
+        }
+    }
+
+    /// Date the votes of `members`, the committee of the shard `filter` this
+    /// host runs, on the process's clock.
+    fn keep_last_votes(&mut self, filter: &[u8], members: &[Vec<u8>]) {
+        self.last_votes = members
+            .iter()
+            .map(|member| crate::vote_clock::LastVote::of(filter, member))
+            .collect();
+    }
+
+    /// How long before `now` `member` last voted; `None` if not since this
+    /// process started.
+    fn last_vote(&self, member: usize, now: std::time::Instant) -> Option<Duration> {
+        self.last_votes.get(member)?.since(now)
     }
 
     fn observed(&self, now: std::time::Instant) -> Duration {
@@ -30992,6 +31055,187 @@ mod tests {
         );
     }
 
+    /// The stall line a member of `members` logs at `now`, 200 s into a stall
+    /// since view 100 of generation 7 that reached `view`: `signers` are the
+    /// views' votes, `bodies` the views a proposal's body arrived for, and
+    /// `voted` the members seen voting, each so long before `now`.
+    fn stall_line(
+        members: usize,
+        view: u64,
+        signers: &[(u64, &[u32], &[u32])],
+        bodies: &[u64],
+        voted: &[(usize, u64)],
+    ) -> String {
+        let (mut engine, _handle, _events) =
+            test_engine(Arc::new(crate::test_support::TestProverRegistry::new()));
+        // A shard of its own: the vote clock is the process's.
+        let shard = format!("stall line {members} {view} {bodies:?} {voted:?}");
+        engine.filter = <sha2::Sha256 as sha2::Digest>::digest(shard).to_vec();
+        let keys: Vec<Vec<u8>> = (0..members).map(|n| vec![n as u8; 897]).collect();
+        let start = std::time::Instant::now();
+        engine.session_silent.restart(members, Some(0), start);
+        engine.session_silent.keep_last_votes(&engine.filter, &keys);
+        engine.cw_session = Some(quil_cw_consensus::handoff::Session {
+            chain_id: [7; 32],
+            filter: engine.filter.clone(),
+            generation: 7,
+            genesis: [0; 32],
+            base_frame: 0,
+            authorization: [0; 32],
+            members: keys,
+        });
+        let now = start + Duration::from_secs(1_000);
+        for &(member, secs) in voted {
+            engine.session_silent.last_votes[member].note(now - Duration::from_secs(secs));
+        }
+        for &view in bodies {
+            engine.body_delivery.body_arrived(start, view, false, None);
+        }
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _guard = logs.install();
+        engine.log_view_stall(
+            now,
+            7,
+            Some(quil_cw_consensus::adapters::LivenessSnapshot {
+                view,
+                ..Default::default()
+            }),
+            &Default::default(),
+            crate::app_stall::StallLog::Stalled {
+                stalled: Duration::from_secs(200),
+                repeat: false,
+                since_view: 100,
+                own: Default::default(),
+            },
+            |at| {
+                let (_, notarize, nullify) = signers.iter().find(|(view, ..)| *view == at)?;
+                Some(quil_cw_consensus::adapters::ViewSigners {
+                    view: at,
+                    notarize: notarize.iter().copied().collect(),
+                    nullify: nullify.iter().copied().collect(),
+                    finalize: Default::default(),
+                })
+            },
+        );
+        let mut lines = logs.lines_with("app shard consensus stalled");
+        assert_eq!(lines.len(), 1, "one line per stall: {lines:?}");
+        lines.remove(0)
+    }
+
+    /// `member` of [`stall_line`]'s committee as its lines name it.
+    fn stall_member(member: usize) -> String {
+        let keys: Vec<Vec<u8>> = (0..=member).map(|n| vec![n as u8; 897]).collect();
+        member_label(&keys, member)
+    }
+
+    /// The stall line names a leader that proposed nothing and dates its last
+    /// vote. The elector's leader of view 104 in generation 7 of 5 members is
+    /// member 1.
+    #[test]
+    fn a_stall_line_names_a_silent_leader_and_its_last_vote() {
+        let line = stall_line(5, 104, &[(104, &[], &[0, 2, 3, 4])], &[], &[(1, 412)]);
+        let turn = format!("view 104: {} no proposal seen ", stall_member(1));
+        assert!(line.contains(&turn), "silent leader not named: {line}");
+        assert!(
+            line.contains("silent_members=1 silent_last_votes=1 412 s ago recent_leaders="),
+            "silent member's last vote not dated: {line}"
+        );
+        let own = format!(
+            "view 103: {}, this node, no proposal seen;",
+            stall_member(0)
+        );
+        assert!(line.contains(&own), "own turn not marked: {line}");
+    }
+
+    /// The stall line tells a leader whose proposal drew no vote from one
+    /// that proposed nothing.
+    #[test]
+    fn a_stall_line_names_a_leader_whose_proposal_drew_no_vote() {
+        let line = stall_line(
+            5,
+            102,
+            &[(101, &[], &[0, 1, 2]), (102, &[4], &[0, 1, 2, 3])],
+            &[101],
+            &[],
+        );
+        let turns = format!(
+            "recent_leaders=view 101: {} proposed, no vote; view 102: {} proposed, no vote but its own ",
+            stall_member(3),
+            stall_member(4)
+        );
+        assert!(
+            line.contains(&turns),
+            "unanswered proposal not named: {line}"
+        );
+    }
+
+    /// The stall line says which silent members this process never saw vote.
+    #[test]
+    fn a_stall_line_says_which_silent_members_never_voted() {
+        let line = stall_line(5, 101, &[(101, &[3], &[0])], &[], &[(2, 30)]);
+        assert!(
+            line.contains(
+                "silent_members=1,2,4 silent_last_votes=2 30 s ago; 1,4 not since this process started "
+            ),
+            "never-voting members not named: {line}"
+        );
+    }
+
+    /// A line over a committee past every bound names 8 leaders and 64 silent
+    /// members, and one over the largest committees names each member.
+    #[test]
+    fn a_stall_line_stays_bounded_with_a_full_committee() {
+        let voted: Vec<(usize, u64)> = (0..25).map(|member| (member, 700)).collect();
+        let line = stall_line(25, 1_000, &[], &[], &voted);
+        assert_eq!(line.matches(" 700 s ago").count(), 25, "{line}");
+        assert_eq!(
+            line.matches("no proposal seen").count(),
+            8,
+            "leaders not bounded: {line}"
+        );
+        assert!(line.len() < 8 * 1024, "{} bytes: {line}", line.len());
+        let voted: Vec<(usize, u64)> = (0..200).map(|member| (member, 700)).collect();
+        let line = stall_line(200, 1_000, &[], &[], &voted);
+        assert_eq!(line.matches(" 700 s ago").count(), 64, "{line}");
+        assert!(line.contains("; +136 recent_leaders="), "{line}");
+        assert_eq!(
+            line.matches("no proposal seen").count(),
+            8,
+            "leaders not bounded: {line}"
+        );
+        assert!(line.len() < 8 * 1024, "{} bytes: {line}", line.len());
+    }
+
+    /// A member's votes are dated as they arrive, this member's own as it
+    /// sends them, and both outlive the session host that saw them.
+    #[test]
+    fn last_votes_are_dated_on_arrival_and_outlive_a_session_host() {
+        use crate::cw_app_seams::AppConsensusTransport as _;
+        let filter = b"last votes outlive a host".to_vec();
+        let keys: Vec<Vec<u8>> = (0..3).map(|n| vec![n; 897]).collect();
+        let start = std::time::Instant::now();
+        let mut silent = SilentMembers::default();
+        silent.restart(3, Some(0), start);
+        silent.keep_last_votes(&filter, &keys);
+        silent.record(1, VOTE_CHANNEL);
+        silent.record(2, crate::cw_app_seams::CW_APP_BLOCK_CHANNEL);
+        let (event_tx, _events) = mpsc::unbounded_channel();
+        EngineCwTransport {
+            last_vote: crate::vote_clock::LastVote::of(&filter, &keys[0]),
+            filter: filter.clone(),
+            event_tx,
+            alone: false,
+            me: keys[0].clone(),
+            sent: Default::default(),
+        }
+        .deliver(VOTE_CHANNEL, Vec::new(), Vec::new());
+        silent.restart(3, Some(0), start);
+        silent.keep_last_votes(&filter, &keys);
+        let now = std::time::Instant::now();
+        let voted = [0, 1, 2].map(|member| silent.last_vote(member, now).is_some());
+        assert_eq!(voted, [true, true, false], "last votes lost or misdated");
+    }
+
     /// Every message carries the members it is addressed to, this member
     /// left out: votes, certificates and blocks as well as resolver messages.
     #[test]
@@ -31004,6 +31248,7 @@ mod tests {
             alone: false,
             me: vec![6; 897],
             sent: Default::default(),
+            last_vote: Default::default(),
         };
         let key =
             |n: u8| quil_cw_consensus::falcon_base::FalconPublicKey::from_bytes(&[n; 897]).unwrap();
@@ -31047,6 +31292,7 @@ mod tests {
             alone: true,
             me: Vec::new(),
             sent: Default::default(),
+            last_vote: Default::default(),
         };
         let member =
             quil_cw_consensus::falcon_base::FalconPublicKey::from_bytes(&[5; 897]).unwrap();
