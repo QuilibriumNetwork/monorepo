@@ -909,6 +909,20 @@ impl PreparedGlobalParent {
         self.extends(header) && self.state.matches(header)
     }
 
+    /// `(recorded, declared)` when the child `header` declares another world
+    /// size than this node recorded at the end of its parent. The size is in
+    /// no root, and it prices the child's fees.
+    pub(crate) fn world_size_differs(&self, header: &GlobalFrameHeader) -> Option<(u64, u64)> {
+        let recorded = self
+            .branch
+            .execution()
+            .manager()
+            .crdt()
+            .world_size_at(header.frame_number.checked_sub(1)?)?;
+        (self.extends(header) && recorded != header.world_state_size)
+            .then_some((recorded, header.world_state_size))
+    }
+
     /// The child's height, view and parent identity follow this parent.
     fn extends(&self, header: &GlobalFrameHeader) -> bool {
         self.parent
@@ -1960,6 +1974,11 @@ impl GlobalParentExecutor {
     /// ([`Self::executed_base`]), and its result stands only once the head was
     /// read ([`Self::settle_ingest`]). Nor does it show that the frames waited
     /// for published.
+    ///
+    /// Also while the published frame's own headers have yet to move their
+    /// shards ([`IngestMarks::settled`]): its canonical child executes after
+    /// that, so a private execution before it can part from it. Then
+    /// `finalized` is `published`, unless later frames wait too.
     pub(crate) fn sequenced_publication_wait(&self, number: u64) -> Result<Option<(u64, u64)>> {
         if !self.sequences_with_ingest() {
             return Ok(None);
@@ -1967,6 +1986,10 @@ impl GlobalParentExecutor {
         let published = self.source.last_materialized_frame();
         if number <= published {
             return Ok(None);
+        }
+        if let Some(settling) = self.unsettled(published) {
+            let finalized = self.finalized.load(Ordering::Acquire);
+            return Ok(Some((settling, finalized.max(settling))));
         }
         let mut finalized = self.finalized.load(Ordering::Acquire);
         if let Some(marks) = self.ingest.get() {
@@ -1980,6 +2003,25 @@ impl GlobalParentExecutor {
             finalized = self.canonical_head()?;
         }
         Ok((finalized > published).then_some((published, finalized)))
+    }
+
+    /// `published` while its own headers have yet to move their shards here
+    /// ([`crate::global_finalization::SequencedIngest::settle`]).
+    fn unsettled(&self, published: u64) -> Option<u64> {
+        let marks = self.ingest.get()?;
+        marks.unsettled(published).then_some(published)
+    }
+
+    /// `Some((number, number))` while a proposal on published frame `number`
+    /// waits for that frame to settle: proving it executes its messages on
+    /// that state. A vote on such a proposal executes nothing and does not
+    /// wait.
+    pub(crate) fn proposal_settle_wait(&self, number: u64) -> Option<(u64, u64)> {
+        let published = self.source.last_materialized_frame();
+        (number == published)
+            .then(|| self.unsettled(published))
+            .flatten()
+            .map(|settling| (settling, settling))
     }
 
     /// The finalized frame this node's execution waits at for a proof check.
@@ -2303,12 +2345,23 @@ impl GlobalParentExecutor {
                 Ok(())
             }
         };
+        // Read before the capture: a frame that published since the caller's
+        // wait, or settles during the capture, counts as unsettled.
+        let settled = self.ingest.get().map(|marks| marks.settled());
         let mut branch = self.source.capture_execution_branch_as(
             self.limits.ancestry_branch(),
             crate::execution_summary::ExecutionRole::Proposal,
         )?;
         timing.mark("capture branch");
         let cursor = branch.cursor()?;
+        if (number > cursor || for_proposal)
+            && crate::global_finalization::settles_when_published(cursor)
+            && settled.is_some_and(|settled| settled < cursor)
+        {
+            return Err(quil_execution::busy_unavailable(
+                "application state of the published GLOBAL frame, whose headers are settling",
+            ));
+        }
         if !self.within_window(cursor, number) {
             return Err(unavailable(
                 "selected GLOBAL parent is outside the execution window",

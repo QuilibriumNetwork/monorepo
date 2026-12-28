@@ -295,6 +295,26 @@ impl GlobalMaterializer {
                     let now = std::time::Instant::now();
                     catch_up.observe_and_log(now, next - 1, head(), m.execution_counts());
                     summary.observe_and_log(now, next - 1, head());
+                    // The published frame's own headers move their shards
+                    // before anything can end this pass: proposals and votes
+                    // on it wait for that.
+                    if let Some(ingest) = ingest.as_ref().filter(|i| i.settle_due(next - 1)) {
+                        probe::step(ProbeSection::MaterializerIngest);
+                        let built = app_ingest.get().is_some();
+                        let settled = ingest.settle(next - 1);
+                        quil_engine::bounded_warn::note_retry(FRAME_SETTLE, next - 1, settled.as_ref().err());
+                        let wait = match settled {
+                            Ok(true) => None,
+                            Ok(false) => Some(std::time::Duration::from_secs(1)),
+                            Err(_) => Some(std::time::Duration::from_secs(5)),
+                        };
+                        if let Some(wait) = wait {
+                            if let Err(e) = record_wait.holds(&m) {
+                                break Err(e);
+                            }
+                            break if built { ahead_of_proofs(wait) } else { Ok(Some(wait)) };
+                        }
+                    }
                     if pipeline.is_none() && next > target {
                         break Ok(None);
                     }

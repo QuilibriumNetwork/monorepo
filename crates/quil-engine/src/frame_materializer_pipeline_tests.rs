@@ -10,6 +10,8 @@ use quil_hypergraph::ApplicationState;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
+#[path = "frame_materializer_implied_base_tests.rs"]
+mod implied_base_tests;
 #[path = "frame_materializer_staged_recheck_tests.rs"]
 mod staged_recheck_tests;
 
@@ -1357,11 +1359,21 @@ fn install_header_deps(fixture: &Fixture) {
 }
 
 /// `parent` with a shard header of [`REWARDED_APP`] that `shard` certified.
-fn with_shard_header(mut parent: GlobalFrame, shard: &quil_crypto::FalconSigner) -> GlobalFrame {
+fn with_shard_header(parent: GlobalFrame, shard: &quil_crypto::FalconSigner) -> GlobalFrame {
+    with_shard_header_of(parent, shard, 1)
+}
+
+/// [`with_shard_header`] with the header of the shard's frame `number`.
+fn with_shard_header_of(
+    mut parent: GlobalFrame,
+    shard: &quil_crypto::FalconSigner,
+    number: u64,
+) -> GlobalFrame {
+    let rank = 4 + number;
     let mut header = quil_types::proto::global::FrameHeader {
         address: REWARDED_APP.to_vec(),
-        frame_number: 1,
-        rank: 5,
+        frame_number: number,
+        rank,
         timestamp: 1,
         difficulty: 200_000,
         parent_selector: vec![0; 32],
@@ -1393,7 +1405,7 @@ fn with_shard_header(mut parent: GlobalFrame, shard: &quil_crypto::FalconSigner)
     namespace.extend_from_slice(&REWARDED_APP);
     header.public_key_signature_bls48581 =
         Some(quil_types::proto::keys::Bls48581AggregateSignature {
-            signature: finalization_certificate(&namespace, shard, 0, 5, 0, &header.output),
+            signature: finalization_certificate(&namespace, shard, 0, rank, 0, &header.output),
             ..Default::default()
         });
     parent.requests = vec![quil_types::proto::global::MessageBundle {

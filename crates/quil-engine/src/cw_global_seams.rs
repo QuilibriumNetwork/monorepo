@@ -187,6 +187,8 @@ pub struct GlobalSeamProposer {
     /// This archive's wait for its finalized frames to publish
     /// ([`Self::await_sequenced_publication`]).
     sequenced_wait: Mutex<SequencedWait>,
+    /// This node's votes and their waits per interval.
+    votes: Mutex<crate::vote_tally::VoteTally>,
     /// The finalizer, which hands finalizations reported without their body
     /// to publication once the body arrives ([`Self::await_unheld_parent`]).
     finalizer: Option<Arc<GlobalSeamFinalizer>>,
@@ -246,6 +248,11 @@ const PROPOSAL_BUSY_LOG_EVERY: std::time::Duration = std::time::Duration::from_s
 /// reports them.
 const NO_VOTE_VERIFIER: &str = "GLOBAL vote declined: no confidential proof verifier";
 
+/// A proposal's declared world size against this node's own record, as
+/// [`crate::bounded_warn`] reports it.
+const WORLD_SIZE_DIFFERS: &str =
+    "GLOBAL proposal declares another world size than this node recorded at its parent";
+
 /// What a vote waited for last in one view.
 struct VoteWait {
     cause: String,
@@ -290,7 +297,8 @@ enum Deferral<'a> {
     /// The finalized parent is publishing ([`GlobalSeamProposer::yield_to_publication`]).
     Publication,
     /// This archive's finalized frames wait to publish
-    /// ([`GlobalSeamProposer::await_sequenced_publication`]).
+    /// ([`GlobalSeamProposer::await_sequenced_publication`]), or, with
+    /// `finalized` the published frame itself, its headers to settle.
     SequencedPublication {
         parent: u64,
         published: u64,
@@ -325,6 +333,26 @@ enum Deferral<'a> {
         parent: u64,
         error: &'a quil_types::error::QuilError,
     },
+}
+
+impl Deferral<'_> {
+    fn cause(&self) -> crate::vote_tally::Cause {
+        use crate::vote_tally::Cause;
+        match self {
+            Self::OwnExecution => Cause::OwnExecution,
+            Self::Publication => Cause::Publication,
+            Self::SequencedPublication {
+                published,
+                finalized,
+                ..
+            } if published == finalized => Cause::Settling,
+            Self::SequencedPublication { .. } => Cause::SequencedPublication,
+            Self::UnheldParent { .. } => Cause::UnheldParent,
+            Self::ShardBody { .. } => Cause::ShardBody,
+            Self::Confidential { .. } => Cause::Confidential,
+            Self::BusySource { .. } => Cause::BusySource,
+        }
+    }
 }
 
 /// A proposal whose retries keep finding an execution source in use, as one
@@ -378,6 +406,7 @@ impl GlobalSeamProposer {
             votes_unchecked: Default::default(),
             proposal_busy: Mutex::default(),
             sequenced_wait: Mutex::default(),
+            votes: Mutex::default(),
             finalizer: None,
             unheld_patience: crate::unheld_finalization::UNHELD_PATIENCE,
         }
@@ -388,6 +417,10 @@ impl GlobalSeamProposer {
     /// on a source in use is logged; the adapter asks again every
     /// [`VOTE_DEFER`], and those repeats are not.
     fn defer_vote(&self, view: u64, why: Deferral<'_>) -> std::time::Duration {
+        self.votes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .deferred(view, why.cause(), std::time::Instant::now());
         let Ok(mut waits) = self.vote_waits.lock() else {
             return VOTE_DEFER;
         };
@@ -420,6 +453,16 @@ impl GlobalSeamProposer {
             Deferral::Publication => {
                 wait.cause = "publication of the finalized parent".into();
                 wait.check = "this node's parent publication outlasted the patience; check its publication lines";
+            }
+            Deferral::SequencedPublication {
+                parent,
+                published,
+                finalized,
+            } if published == finalized => {
+                wait.cause = format!(
+                    "parent {parent} is above this archive's published frame {published}, whose own headers have yet to move their shards"
+                );
+                wait.check = "expected while this archive fetches the application records those headers name; its line on that wait names them";
             }
             Deferral::SequencedPublication {
                 parent,
@@ -678,6 +721,11 @@ impl GlobalSeamProposer {
     }
 
     #[cfg(test)]
+    pub(crate) fn vote_counts(&self) -> crate::vote_tally::Votes {
+        self.votes.lock().unwrap().counts()
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_publication_priority(mut self, priority: std::time::Duration) -> Self {
         self.publication_priority = priority;
         self
@@ -692,14 +740,22 @@ impl GlobalSeamProposer {
     /// start, a repeat every [`SEQUENCED_WAIT_LOG_EVERY`] and its end. An
     /// unread clock head holds nothing back and logs nothing here: the next
     /// read that succeeds tells whether the frames waited for published.
+    ///
+    /// From the follow executed tip frame the wait lasts until the published
+    /// frame's own headers moved their shards, also for `proposing` on that
+    /// frame ([`crate::frame_materializer::GlobalParentExecutor::proposal_settle_wait`]).
     fn await_sequenced_publication(
         &self,
         executor: &crate::frame_materializer::GlobalParentExecutor,
         view: u64,
         number: u64,
+        proposing: bool,
     ) -> Option<(u64, u64)> {
         use crate::outage::OutageEvent;
-        let wait = executor.sequenced_publication_wait(number).ok()?;
+        let mut wait = executor.sequenced_publication_wait(number).ok()?;
+        if proposing {
+            wait = wait.or_else(|| executor.proposal_settle_wait(number));
+        }
         let Ok(mut state) = self.sequenced_wait.lock() else {
             return wait;
         };
@@ -711,12 +767,15 @@ impl GlobalSeamProposer {
         // Set while the frame after the published one has no verdict on a
         // confidential proof: its ingest is done, and only the check is left.
         let proof_wait = executor.proof_awaited_frame();
+        // The published frame's own headers have yet to move their shards.
+        let settling = published == finalized;
         match state.outage.observe(std::time::Instant::now(), wait.is_none()) {
             Some(OutageEvent::Began) => tracing::info!(
                 view,
                 parent = number,
                 published,
                 finalized,
+                settling,
                 proof_check_awaited_at = proof_wait,
                 "GLOBAL proposals and votes wait for this archive's finalized frames to publish: executing them \
                  first would miss the application frames their finalization ingests; the wait ends when they publish"
@@ -727,11 +786,14 @@ impl GlobalSeamProposer {
                 published,
                 finalized,
                 waited_s = secs,
+                settling,
                 scope = "local",
                 action = "wait",
                 proof_check_awaited_at = proof_wait,
                 check = if proof_wait.is_some() {
                     "GLOBAL execution waits for a proof check of the frame after the published one; its own lines say how long and why"
+                } else if settling {
+                    "the published frame's own headers have yet to move their shards; the line on that wait names the application records it lacks"
                 } else {
                     "finalization of the frame after the published one is still ingesting its application frames; its sequenced pass and ingest lines show progress"
                 },
@@ -1315,147 +1377,7 @@ impl GlobalSeamProposer {
     }
 }
 
-impl GlobalProposer for GlobalSeamProposer {
-    fn propose_with_context(&self, context: ProposalContext) -> Option<(Digest, Vec<u8>)> {
-        let Some(executor) = self.selected_execution.as_ref() else {
-            return self.propose(context.view, context.parent);
-        };
-        if !executor.accepts_context(context) || !executor.binds_clock(self.clock_store.as_ref()) {
-            return None;
-        }
-        if self.await_unheld_parent(executor, context).is_some() {
-            return None; // retried by `propose_retry`
-        }
-        let number = self.selected_parent_number(context.parent)?;
-        if self
-            .await_sequenced_publication(executor, context.view, number)
-            .is_some()
-            || self.yield_to_publication(executor, context.view, number)
-        {
-            return None; // retried by `propose_retry`
-        }
-        // Read after the waits: the frames finalized before are published.
-        let published = executor.published_frame();
-        let started = std::time::Instant::now();
-        let mut application = None;
-        let prepared = executor.prepare_over(
-            context,
-            number,
-            self.block_store.as_ref()?,
-            &self.verifier,
-            true,
-            &mut application,
-        );
-        let busy = prepared
-            .as_ref()
-            .err()
-            .filter(|error| quil_execution::source_busy(error));
-        self.note_proposal_prepare(context.view, number, busy, std::time::Instant::now());
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) if quil_execution::source_busy(&error) => return None, // retried by `propose_retry`
-            Err(error) => {
-                if let Some(attempts) = crate::bounded_warn::due(
-                    "selected GLOBAL parent execution unavailable",
-                    &[],
-                    &[],
-                ) {
-                    tracing::warn!(attempts, view = context.view, parent = number, %error, "selected GLOBAL parent execution unavailable");
-                }
-                return None;
-            }
-        };
-        executor.settle_proposals(&prepared);
-        crate::global_turn::start_proofs();
-        let state = prepared.prove(&self.filter)
-            .inspect_err(|error| if let Some(attempts) = crate::bounded_warn::due("private GLOBAL proposal failed", &[], &[]) {
-                tracing::warn!(attempts, view = context.view, %error, "private GLOBAL proposal failed");
-            }).ok()?;
-        let frame = global_frame_from_state(&state);
-        let header = frame.header.as_ref()?;
-        let state_matches = prepared.matches_child(header);
-        let proof_matches = self.verifier.validate(&frame).ok()?;
-        let body_matches = self
-            .verifier
-            .verify_global_requests_root(header, &frame.requests);
-        if !state_matches || !proof_matches || !body_matches {
-            if let Some(attempts) =
-                crate::bounded_warn::due("private GLOBAL proposal does not reproduce", &[], &[])
-            {
-                tracing::warn!(
-                    attempts,
-                    view = context.view,
-                    state_matches,
-                    proof_matches,
-                    body_matches,
-                    "private GLOBAL proposal does not reproduce selected parent state or valid input"
-                );
-            }
-            return None;
-        }
-        // Preparing and proving take seconds; the waits above were checked
-        // before them.
-        if self
-            .discard_stale_execution(
-                executor,
-                "proposal",
-                context,
-                number,
-                published,
-                application.as_deref(),
-                started,
-            )
-            .is_some()
-        {
-            return None; // retried by `propose_retry`
-        }
-        let digest = frame_digest(header)?;
-        let bytes = encode_global_frame(&frame).ok()?;
-        if !GlobalFrameForm::Wire(&bytes).fits(executor.max_frame_bytes())
-            || prepared.check().is_err()
-        {
-            return None;
-        }
-        for ancestor in prepared.ancestors() {
-            if !self.persist_candidate(ancestor) {
-                return None;
-            }
-        }
-        if !self.persist_candidate(&frame) {
-            return None;
-        }
-        prepared.check().ok()?;
-        self.note_frame(digest, header.frame_number);
-        if let Ok(routed) = executor.routed_bundles(&frame) {
-            executor.note_proposal(context.view, (header.frame_number, digest), &routed, true);
-        }
-        if let Some(turns) = self.turns() {
-            let proving = crate::global_turn::take_proofs();
-            let now = std::time::Instant::now();
-            turns.proposed(context.view, now - started, proving, now);
-        }
-        // One line per leader turn this node wins; the other members vote.
-        tracing::info!(
-            view = context.view,
-            frame = header.frame_number,
-            bytes = bytes.len(),
-            unfinalized_ancestors = prepared.ancestors().len(),
-            unfinalized_bytes = prepared.ancestor_bytes(),
-            "cw propose: proposed GLOBAL frame as leader"
-        );
-        Some((digest, bytes))
-    }
-
-    fn verify_with_context(
-        &self,
-        context: ProposalContext,
-        digest: Digest,
-        bytes: Option<Vec<u8>>,
-    ) -> bool {
-        self.verify_or_defer(context, digest, bytes)
-            .unwrap_or(false)
-    }
-
+impl GlobalSeamProposer {
     /// Defers while this node's own execution is busy (publishing the
     /// previous frame, proposing, or checking another proposal), a source its
     /// capture takes is in use by a reader, or a confidential operation of
@@ -1463,7 +1385,7 @@ impl GlobalProposer for GlobalSeamProposer {
     /// ([`Self::confidential_wait`]); no wait holds the execution slot.
     /// Answering then nullified valid proposals at once, and a view needs a
     /// quorum of votes. A source poisoned by a panic is refused at once.
-    fn verify_or_defer(
+    fn check_or_defer(
         &self,
         context: ProposalContext,
         digest: Digest,
@@ -1530,7 +1452,7 @@ impl GlobalProposer for GlobalSeamProposer {
             return Ok(false);
         };
         if let Some((published, finalized)) =
-            self.await_sequenced_publication(executor, context.view, number)
+            self.await_sequenced_publication(executor, context.view, number, false)
         {
             return Err(self
                 .defer_vote(
@@ -1713,6 +1635,22 @@ impl GlobalProposer for GlobalSeamProposer {
             prepared.matches_child(header),
             prepared.own_parent_state_differs(header),
         );
+        if let Some((recorded, declared)) = prepared.world_size_differs(header) {
+            if let Some(attempts) = crate::bounded_warn::due(WORLD_SIZE_DIFFERS, &[], &[]) {
+                tracing::warn!(
+                    attempts,
+                    view = context.view,
+                    frame = header.frame_number,
+                    leader = %context.leader.map(hex::encode).unwrap_or_default(),
+                    recorded,
+                    declared,
+                    scope = "this node or the leader",
+                    action = "check",
+                    check = "one leader: that archive's state differs; most leaders: this archive's does; the vote does not depend on it",
+                    "{WORLD_SIZE_DIFFERS}"
+                );
+            }
+        }
         if !prepared.matches_child(header) {
             // A re-synced or unreceipted member that disagrees with the
             // proposers' parent state notes the fork for the prover-tree
@@ -1765,9 +1703,175 @@ impl GlobalProposer for GlobalSeamProposer {
         self.note_frame(digest, header.frame_number);
         Ok(true)
     }
+}
+
+impl GlobalProposer for GlobalSeamProposer {
+    fn propose_with_context(&self, context: ProposalContext) -> Option<(Digest, Vec<u8>)> {
+        let Some(executor) = self.selected_execution.as_ref() else {
+            return self.propose(context.view, context.parent);
+        };
+        if !executor.accepts_context(context) || !executor.binds_clock(self.clock_store.as_ref()) {
+            return None;
+        }
+        if self.await_unheld_parent(executor, context).is_some() {
+            return None; // retried by `propose_retry`
+        }
+        let number = self.selected_parent_number(context.parent)?;
+        if self
+            .await_sequenced_publication(executor, context.view, number, true)
+            .is_some()
+            || self.yield_to_publication(executor, context.view, number)
+        {
+            return None; // retried by `propose_retry`
+        }
+        // Read after the waits: the frames finalized before are published.
+        let published = executor.published_frame();
+        let started = std::time::Instant::now();
+        let mut application = None;
+        let prepared = executor.prepare_over(
+            context,
+            number,
+            self.block_store.as_ref()?,
+            &self.verifier,
+            true,
+            &mut application,
+        );
+        let busy = prepared
+            .as_ref()
+            .err()
+            .filter(|error| quil_execution::source_busy(error));
+        self.note_proposal_prepare(context.view, number, busy, std::time::Instant::now());
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) if quil_execution::source_busy(&error) => return None, // retried by `propose_retry`
+            Err(error) => {
+                if let Some(attempts) = crate::bounded_warn::due(
+                    "selected GLOBAL parent execution unavailable",
+                    &[],
+                    &[],
+                ) {
+                    tracing::warn!(attempts, view = context.view, parent = number, %error, "selected GLOBAL parent execution unavailable");
+                }
+                return None;
+            }
+        };
+        executor.settle_proposals(&prepared);
+        crate::global_turn::start_proofs();
+        let state = prepared.prove(&self.filter)
+            .inspect_err(|error| if let Some(attempts) = crate::bounded_warn::due("private GLOBAL proposal failed", &[], &[]) {
+                tracing::warn!(attempts, view = context.view, %error, "private GLOBAL proposal failed");
+            }).ok()?;
+        let frame = global_frame_from_state(&state);
+        let header = frame.header.as_ref()?;
+        let state_matches = prepared.matches_child(header);
+        let proof_matches = self.verifier.validate(&frame).ok()?;
+        let body_matches = self
+            .verifier
+            .verify_global_requests_root(header, &frame.requests);
+        if !state_matches || !proof_matches || !body_matches {
+            if let Some(attempts) =
+                crate::bounded_warn::due("private GLOBAL proposal does not reproduce", &[], &[])
+            {
+                tracing::warn!(
+                    attempts,
+                    view = context.view,
+                    state_matches,
+                    proof_matches,
+                    body_matches,
+                    "private GLOBAL proposal does not reproduce selected parent state or valid input"
+                );
+            }
+            return None;
+        }
+        // Preparing and proving take seconds; the waits above were checked
+        // before them.
+        if self
+            .discard_stale_execution(
+                executor,
+                "proposal",
+                context,
+                number,
+                published,
+                application.as_deref(),
+                started,
+            )
+            .is_some()
+        {
+            return None; // retried by `propose_retry`
+        }
+        let digest = frame_digest(header)?;
+        let bytes = encode_global_frame(&frame).ok()?;
+        if !GlobalFrameForm::Wire(&bytes).fits(executor.max_frame_bytes())
+            || prepared.check().is_err()
+        {
+            return None;
+        }
+        for ancestor in prepared.ancestors() {
+            if !self.persist_candidate(ancestor) {
+                return None;
+            }
+        }
+        if !self.persist_candidate(&frame) {
+            return None;
+        }
+        prepared.check().ok()?;
+        self.note_frame(digest, header.frame_number);
+        if let Ok(routed) = executor.routed_bundles(&frame) {
+            executor.note_proposal(context.view, (header.frame_number, digest), &routed, true);
+        }
+        if let Some(turns) = self.turns() {
+            let proving = crate::global_turn::take_proofs();
+            let now = std::time::Instant::now();
+            turns.proposed(context.view, now - started, proving, now);
+        }
+        // One line per leader turn this node wins; the other members vote.
+        tracing::info!(
+            view = context.view,
+            frame = header.frame_number,
+            bytes = bytes.len(),
+            unfinalized_ancestors = prepared.ancestors().len(),
+            unfinalized_bytes = prepared.ancestor_bytes(),
+            "cw propose: proposed GLOBAL frame as leader"
+        );
+        Some((digest, bytes))
+    }
+
+    fn verify_with_context(
+        &self,
+        context: ProposalContext,
+        digest: Digest,
+        bytes: Option<Vec<u8>>,
+    ) -> bool {
+        self.verify_or_defer(context, digest, bytes)
+            .unwrap_or(false)
+    }
+
+    /// [`Self::check_or_defer`], counted.
+    fn verify_or_defer(
+        &self,
+        context: ProposalContext,
+        digest: Digest,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<bool, quil_cw_consensus::adapters::Deferral> {
+        let answer = self.check_or_defer(context, digest, bytes);
+        let now = std::time::Instant::now();
+        let mut votes = self.votes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Ok(voted) = answer {
+            votes.answered(context.view, voted, now);
+        }
+        votes.report(now);
+        drop(votes);
+        answer
+    }
 
     /// One warn per declined vote, with what it waited for.
     fn verify_patience_ran_out(&self, context: ProposalContext, waited: std::time::Duration) {
+        {
+            let now = std::time::Instant::now();
+            let mut votes = self.votes.lock().unwrap_or_else(|p| p.into_inner());
+            votes.declined(context.view, now);
+            votes.report(now);
+        }
         let wait = self.vote_waits.lock().ok().and_then(|waits| {
             waits
                 .get(&context.view)

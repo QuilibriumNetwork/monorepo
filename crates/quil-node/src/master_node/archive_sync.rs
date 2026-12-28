@@ -25,6 +25,8 @@ const INLINE_PROCESSING: &str = "execution of a GLOBAL frame by the poller";
 const WORKER_ALLOCATION: &str = "worker allocation at a GLOBAL frame";
 const TREE_LISTING: &str = "read whether the prover tree is partly pulled";
 const FRAME_INGEST: &str = "ingest of the application frames a GLOBAL frame waits for";
+const FRAME_SETTLE: &str = "move of the shards a published GLOBAL frame's headers name \
+     (proposals and votes on it wait)";
 const VIEW_KEPT: &str = "hold on the GLOBAL view from before a sync \
      (committee-session reads may be refused while the sync installs)";
 const CURSOR_RECORD: &str = "record of a verified sync's GLOBAL cursor \
@@ -4488,7 +4490,10 @@ pub(crate) type AppIngestCell = Arc<
 /// From the follow executed tip frame ([`follows_executed_tip_at`]) a session
 /// header moves its shard one GLOBAL frame later, before the frame after the
 /// one that carried it, and only if that one executed it
-/// ([`executed_shard_headers`]).
+/// ([`executed_shard_headers`]). They move as soon as it is published
+/// (`SequencedIngest::settle`), so that proposals and votes on it execute
+/// over the state its canonical child does; the pass before that child finds
+/// them moved.
 ///
 /// A frame that keeps waiting names the shards and frames it waits for: the
 /// wait itself was silent, and an archive sat on one GLOBAL frame for two
@@ -4506,12 +4511,16 @@ fn sequenced_ingest_hook(
     clock: Arc<dyn quil_types::store::ClockStore>,
     records: IngestRecords,
 ) -> quil_engine::global_finalization::SequencedIngest {
+    use quil_types::proto::global::GlobalFrame;
     const QUIET_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
     const WAIT_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
     /// GLOBAL frames read ahead of a waiting one, about half an hour of them.
     const LOOKAHEAD_FRAMES: u64 = 120;
     const LOOKAHEAD_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
     let wait: std::sync::Mutex<Option<GlobalWait>> = Default::default();
+    // The same for the published frame before `GlobalWait`'s, whose own
+    // headers have yet to move their shards.
+    let settle_wait: std::sync::Mutex<Option<GlobalWait>> = Default::default();
     // (GLOBAL frame, read at, per shard the highest frame the frames after it carry)
     let lookahead: std::sync::Mutex<
         Option<(
@@ -4522,11 +4531,14 @@ fn sequenced_ingest_hook(
     > = Default::default();
     // The last GLOBAL frame whose passed over headers were logged.
     let passed_over_logged = std::sync::atomic::AtomicU64::new(0);
-    let sequence = move |frame: &quil_types::proto::global::GlobalFrame| {
+    // What precedes the execution of `frame_number`: all of it with `frame`,
+    // only what the frame before it carried without (it settles).
+    let sequence = move |frame_number: u64, frame: Option<&GlobalFrame>| {
         let Some(ingest) = cell.get() else {
             return Ok(false); // not built yet: execute nothing without it
         };
-        let frame_number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+        let settling = frame.is_none();
+        let wait = if settling { &settle_wait } else { &wait };
         // The flag day's discard precedes the first GLOBAL frame from
         // activation, so no session frame it sequences is ever discarded.
         quil_engine::archive_ingest::lock_ingest(ingest).discard_legacy_history_at(frame_number)?;
@@ -4537,14 +4549,20 @@ fn sequenced_ingest_hook(
         let VouchedHeaders {
             shards,
             mut unheld_anchors,
-        } = vouched_shard_headers(
-            frame,
-            frame_number,
-            clock.as_ref(),
-            &state,
-            frame_prover.as_ref(),
-            prover_registry.as_ref(),
-        )?;
+        } = match frame {
+            Some(frame) => vouched_shard_headers(
+                frame,
+                frame_number,
+                clock.as_ref(),
+                &state,
+                frame_prover.as_ref(),
+                prover_registry.as_ref(),
+            )?,
+            None => VouchedHeaders {
+                shards: Default::default(),
+                unheld_anchors: Default::default(),
+            },
+        };
         // Per shard, every header it may move through: two sessions' or two
         // of one number, of which the ingest takes the one the chain names.
         let mut vouched: std::collections::BTreeMap<Vec<u8>, Vec<_>> = shards
@@ -4583,7 +4601,7 @@ fn sequenced_ingest_hook(
                 }
                 // Which headers it carried is unknown without the record:
                 // waited for, like a header's anchor.
-                Err(_) if previous > 0 && cursor == Some(previous) => {
+                Err(_) if settling || (previous > 0 && cursor == Some(previous)) => {
                     unheld_anchors.insert(previous);
                 }
                 Err(_) => {}
@@ -4675,7 +4693,14 @@ fn sequenced_ingest_hook(
         if missing.is_empty() && unheld_anchors.is_empty() {
             use std::sync::atomic::Ordering::Relaxed;
             let mut wait = wait.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(waited) = ended_wait(&mut wait, frame_number) {
+            let ended = ended_wait(&mut wait, frame_number);
+            if let Some(waited) = ended.filter(|_| settling) {
+                info!(
+                    frame = previous,
+                    waited_secs = waited.as_secs(),
+                    "published GLOBAL frame's shard headers moved their shards; proposals and votes may build on it"
+                );
+            } else if let Some(waited) = ended {
                 info!(
                     frame = frame_number,
                     waited_secs = waited.as_secs(),
@@ -4711,6 +4736,19 @@ fn sequenced_ingest_hook(
         drop(lookahead);
         let mut wait = wait.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = std::time::Instant::now();
+        if settling && wait.as_ref().is_none_or(|state| state.0 != frame_number) {
+            info!(
+                frame = previous,
+                ?missing,
+                ?unheld_anchors,
+                scope = "this archive",
+                until = "its application frame ingest and GLOBAL record backfill supply them",
+                "published GLOBAL frame's shard headers wait for records this archive lacks; \
+                 proposals and votes on it wait too"
+            );
+            // Logged, so its end is too.
+            *wait = Some((frame_number, now, Some(now)));
+        }
         let (_, since, logged) = match wait.as_mut() {
             Some(state) if state.0 == frame_number => state,
             _ => wait.insert((frame_number, now, None)),
@@ -4722,6 +4760,7 @@ fn sequenced_ingest_hook(
             if !missing.is_empty() {
                 warn!(
                     frame = frame_number,
+                    settling_previous = settling,
                     waited_secs = since.elapsed().as_secs(),
                     ?missing,
                     "GLOBAL frame waits for application frames this archive has not ingested"
@@ -4730,6 +4769,7 @@ fn sequenced_ingest_hook(
             if !unheld_anchors.is_empty() {
                 warn!(
                     frame = frame_number,
+                    settling_previous = settling,
                     waited_secs = since.elapsed().as_secs(),
                     ?unheld_anchors,
                     scope = "this archive",
@@ -4741,7 +4781,15 @@ fn sequenced_ingest_hook(
         }
         Ok(false)
     };
-    quil_engine::global_finalization::SequencedIngest::new(sequence)
+    let sequence = Arc::new(sequence);
+    let settle = sequence.clone();
+    quil_engine::global_finalization::SequencedIngest::new(move |frame| {
+        let frame_number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+        sequence(frame_number, Some(frame))
+    })
+    // As the pass before the next frame does it: the ingest takes a header
+    // only from a GLOBAL frame below the one it is given.
+    .with_settle(move |published| settle(published.saturating_add(1), None))
 }
 
 /// The GLOBAL frame that waits for frames this archive lacks, since when, and

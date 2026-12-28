@@ -136,6 +136,12 @@ pub const CONSENSUS_GLOBAL_BOUNDARY_PASS: u8 = 0x0A;
 /// not applied yet, at most one per sealed session
 /// (`HypergraphCrdt::settle_sealed_shards`). Absent when none is.
 pub const CONSENSUS_OWED_SEALED_SHARDS: u8 = 0x0B;
+/// `[CONSENSUS, 0x0D]` → 8-byte BE GLOBAL frame, then 8-byte BE world size:
+/// the size at the end of the last frame this store completed, written in the
+/// batch that completes it. The live size moves on before the next frame
+/// executes (that frame's application frames are ingested first), so a restart
+/// in between cannot read it back from the state.
+pub const CONSENSUS_GLOBAL_WORLD_SIZE: u8 = 0x0D;
 /// `[CONSENSUS, 0x0E] ‖ filter` → the four 32-byte roots an archive's certified
 /// first frame of an ended session attested for the shard's base, which GLOBAL
 /// executed no frame past: this store synced, or is to sync, that state.
@@ -1231,6 +1237,11 @@ pub fn state_jump_unfinished_key() -> Vec<u8> {
 
 pub fn global_boundary_pass_key() -> Vec<u8> {
     vec![CONSENSUS, CONSENSUS_GLOBAL_BOUNDARY_PASS]
+}
+
+/// See [`CONSENSUS_GLOBAL_WORLD_SIZE`].
+pub fn global_world_size_key() -> Vec<u8> {
+    vec![CONSENSUS, CONSENSUS_GLOBAL_WORLD_SIZE]
 }
 
 /// See [`CONSENSUS_OWED_SEALED_SHARDS`].

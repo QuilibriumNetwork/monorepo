@@ -219,13 +219,15 @@ impl Archive {
         );
         let asked = self.asked.clone();
         let fails = self.ingest_fails.clone();
+        let settling = hook.clone();
         let ingest = SequencedIngest::new(move |frame: &GlobalFrame| {
             asked.fetch_add(1, Ordering::SeqCst);
             if fails.load(Ordering::SeqCst) {
                 return Err(quil_types::error::QuilError::Internal("ingest".into()));
             }
             hook(frame)
-        });
+        })
+        .with_settle(move |published| settling.settle(published));
         let worker = GlobalMaterializer {
             m: m.clone(),
             cov: Arc::new(quil_engine::coverage::CoverageMonitor::new(
@@ -656,4 +658,33 @@ async fn a_catch_up_checks_a_proof_outside_the_frame_lock() {
     })
     .await;
     assert_eq!(archive.checks(), 1, "checked again");
+}
+
+// The last canonical frame carried a session header and nothing follows it:
+// its own headers still move their shards, since proposals and votes on it
+// wait for that, and the pass that finds no next frame would end first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_canonical_frame_settles_though_no_frame_follows() {
+    use quil_execution::global_intrinsic::handoff;
+    // Read once in this process; the loop runs on a thread of its own.
+    std::env::set_var("QUIL_PRESENCE_REPORT_FRAME", "0");
+    std::env::set_var("QUIL_FOLLOW_EXECUTED_TIP_FRAME", "3");
+    handoff::init_presence_report_frame(1);
+    assert_eq!(handoff::init_follow_executed_tip_frame(1), 3);
+    let archive = Archive::new();
+    let header = archive.rig.certified(1, 2);
+    archive.rig.admit_body(&header);
+    archive.store(&archive.second, vec![single(header)]);
+    let m = archive.rig.reopened();
+
+    let (_signals, live) = archive.worker(&m, &archive.rig.ingest, 3);
+    tokio::spawn(live);
+    until("setup: the frame does not execute", || {
+        m.last_materialized_frame() == 3
+    })
+    .await;
+    until("NEVER SETTLED: its header did not move its shard", || {
+        archive.rig.height() == 1
+    })
+    .await;
 }
