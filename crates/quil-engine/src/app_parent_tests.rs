@@ -4960,5 +4960,147 @@ fn a_vote_deferred_behind_a_private_execution_takes_no_wrong_number() {
     }
 }
 
+/// A member that holds the selected parent, and its voter: under a committee
+/// session (epoch 1) or without one (epoch 0). The private execution of the
+/// parent fails with `error` until `free`.
+struct Unproven {
+    frames: CommittedNumber,
+    free: Arc<AtomicBool>,
+    epoch: u64,
+    voter: Box<dyn quil_cw_consensus::adapters::GlobalProposer>,
+}
+
+impl Unproven {
+    fn new(session: bool, error: fn() -> QuilError) -> Self {
+        let frames = committed_number();
+        let member = frames.member();
+        offer(&member, &frames.parent);
+        let free = Arc::new(AtomicBool::new(false));
+        let validate: ProposalValidation = {
+            let free = free.clone();
+            Arc::new(move |_: &AppShardFrame| {
+                if free.load(Ordering::SeqCst) {
+                    Ok(true)
+                } else {
+                    Err(error())
+                }
+            })
+        };
+        let (parents, plain) = voter_over(&member, validate);
+        Self {
+            voter: if session {
+                Box::new(session_voter(&member, parents, plain))
+            } else {
+                Box::new(plain)
+            },
+            epoch: session.into(),
+            frames,
+            free,
+        }
+    }
+
+    fn ask(&self, frame: &AppShardFrame) -> Option<bool> {
+        self.frames.ask(self.voter.as_ref(), self.epoch, frame)
+    }
+}
+
+fn proof_worker(outcome: &str) -> QuilError {
+    QuilError::ExecutionUnavailable(outcome.into())
+}
+
+/// A vote whose parent's execution got no answer on a proof is asked again,
+/// naming the proof worker, and given in the same view once there is one.
+fn a_vote_outlasts(session: bool, error: fn() -> QuilError) {
+    let member = Unproven::new(session, error);
+    let child = &member.frames.child;
+    for _ in 0..3 {
+        let asked = member.voter.verify_or_defer(
+            member.frames.context(member.epoch),
+            app_frame_digest(child).unwrap(),
+            Some(prost::Message::encode_to_vec(child)),
+        );
+        let deferral = asked.expect_err("a proof without an answer refused the vote");
+        assert!(deferral.until_view_end, "{deferral:?}");
+        let why = deferral.why.unwrap_or_default();
+        assert!(why.contains("token proof worker"), "{why}");
+    }
+    member.free.store(true, Ordering::SeqCst);
+    assert_eq!(member.ask(child), Some(true), "the proof has its answer");
+    assert_eq!(member.ask(&member.frames.alternate), Some(false));
+}
+
+#[test]
+fn a_session_vote_outlasts_a_busy_proof_worker() {
+    a_vote_outlasts(true, || {
+        proof_worker(quil_execution::token_intrinsic::PROOF_WORKER_BUSY)
+    });
+}
+
+#[test]
+fn a_session_vote_outlasts_a_timed_out_proof_worker() {
+    a_vote_outlasts(true, || {
+        proof_worker(quil_execution::token_intrinsic::PROOF_WORKER_TIMEOUT)
+    });
+}
+
+#[test]
+fn a_vote_without_a_session_outlasts_a_busy_proof_worker() {
+    a_vote_outlasts(false, || {
+        proof_worker(quil_execution::token_intrinsic::PROOF_WORKER_BUSY)
+    });
+}
+
+#[test]
+fn a_vote_without_a_session_outlasts_a_timed_out_proof_worker() {
+    a_vote_outlasts(false, || {
+        proof_worker(quil_execution::token_intrinsic::PROOF_WORKER_TIMEOUT)
+    });
+}
+
+/// Any other failed execution of the parent refuses the vote at once.
+fn a_vote_is_refused_after_another_failure(session: bool) {
+    let errors: [fn() -> QuilError; 3] = [
+        || proof_worker("token proof worker: Process(UnexpectedExit(Some(1)))"),
+        || unavailable("the frame does not execute"),
+        || QuilError::Store("injected read failure".into()),
+    ];
+    for error in errors {
+        let member = Unproven::new(session, error);
+        assert_eq!(
+            member.ask(&member.frames.child),
+            Some(false),
+            "a vote waits for {}",
+            error()
+        );
+    }
+}
+
+#[test]
+fn a_session_vote_is_refused_when_its_parent_cannot_be_executed() {
+    a_vote_is_refused_after_another_failure(true);
+}
+
+#[test]
+fn a_vote_without_a_session_is_refused_when_its_parent_cannot_be_executed() {
+    a_vote_is_refused_after_another_failure(false);
+}
+
+/// A leader's turn waits for the answer a counted number of times.
+#[test]
+fn a_session_turn_counts_its_waits_for_a_proof_worker() {
+    let member = Unproven::new(true, || {
+        proof_worker(quil_execution::token_intrinsic::PROOF_WORKER_BUSY)
+    });
+    let context = member.frames.context(member.epoch);
+    let asks = (1..100).find(|_| {
+        assert_eq!(member.voter.propose_or_defer(context), Ok(None));
+        member.voter.propose_retry().is_none()
+    });
+    assert!(
+        asks.is_some_and(|asks| asks > 1),
+        "asks of a turn: {asks:?}"
+    );
+}
+
 #[path = "app_parent_wide_tests.rs"]
 mod wide;

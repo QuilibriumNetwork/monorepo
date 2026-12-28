@@ -71,12 +71,14 @@ const THIS_NODE_ACTION: &str = "own_refused says why: 'not at the parent frame' 
      maintainer; holding_back also names the other members that hold back";
 
 /// The same, when every refusal is [`PARENT_UNAVAILABLE`] or a parent still
-/// executing here.
-const PARENT_WAIT_ACTION: &str = "nothing to fix on this node; own_refused names only the parent: this worker \
-     waits for the parent frame's state, either a GLOBAL state sync installing its last chunk or the canonical \
-     execution of the next frame (last_refused names which); it lasts a few minutes and ends by itself when the \
-     parent is applied and a view finalizes (logged); report this line with its shard to the maintainer only if \
-     the stall lasts over 15 minutes; holding_back also names the other members that hold back";
+/// executing here, one whose proofs got no answer among them.
+const PARENT_WAIT_ACTION: &str = "own_refused names only the parent: this worker waits for the parent frame's \
+     state, and last_refused names for what; 'token proof worker' there means this node's proof worker was busy or \
+     timed out: if it repeats, check this node's CPU and memory and its proofWorker settings; a GLOBAL state sync \
+     installing its last chunk or the canonical execution of the next frame needs nothing fixed on this node; the \
+     wait lasts a few minutes and ends by itself when the parent is applied and a view finalizes (logged); report \
+     this line with its shard to the maintainer only if the stall lasts over 15 minutes; holding_back also names \
+     the other members that hold back";
 
 impl OwnDecisions {
     pub(crate) fn refused_total(&self) -> u64 {
@@ -841,7 +843,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(waiting.refusal_action(), PARENT_WAIT_ACTION);
-        assert!(waiting.refusal_action().contains("ends by itself"));
+        let action = waiting.refusal_action();
+        for named in [
+            "ends by itself",
+            "token proof worker",
+            "proofWorker settings",
+        ] {
+            assert!(action.contains(named), "{named} missing: {action}");
+        }
         assert_eq!(refused.refusal_action(), THIS_NODE_ACTION);
         assert!(refused.refusal_action().contains("report this line"));
         let mixed = OwnDecisions {

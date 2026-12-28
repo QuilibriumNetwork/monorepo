@@ -809,6 +809,12 @@ fn a_vote_outlasts_a_timed_out_proof_worker() {
     });
 }
 
+/// The sync began while the checkpoint was executed.
+#[test]
+fn a_vote_outlasts_a_global_sync_that_withholds_the_checkpoint() {
+    a_vote_outlasts(|| unavailable(handoff::GLOBAL_SYNC_IN_PROGRESS));
+}
+
 /// Any other failed execution still refuses the vote at once.
 #[test]
 fn a_vote_is_refused_when_the_checkpoint_cannot_be_executed() {

@@ -20,6 +20,7 @@ use quil_cw_consensus::handoff::{Checkpoint, Seal, Session};
 use quil_execution::global_intrinsic::handoff::{
     self, schedule, CertificateSubmission, CommittedView, Status,
 };
+use quil_execution::token_intrinsic::proof_unanswered;
 use quil_hypergraph::HypergraphCrdt;
 use quil_types::error::{QuilError, Result};
 use quil_types::store::ClockStore;
@@ -454,32 +455,31 @@ impl ParentSource {
     /// The checkpoint of a seal to repeat while it lies above the local
     /// materialized tip, executed by `private`
     /// (`HandoffProposer::with_private_checkpoint_reader`). An execution whose
-    /// proof got no answer reads as [`QuilError::ParentExecuting`]: the vote
-    /// is asked again while its view lasts, a leader's turn as often as for
-    /// any parent it cannot read yet.
+    /// proof got no answer, or during which a GLOBAL state sync began to
+    /// install, reads as [`QuilError::ParentExecuting`]: the vote is asked
+    /// again while its view lasts, a leader's turn as often as for any parent
+    /// it cannot read yet.
     pub(crate) fn checkpoint_reader(
         self: &Arc<Self>,
         private: CheckpointExecutor,
     ) -> CheckpointReader {
         let source = self.clone();
         Arc::new(move |context, checkpoint| {
-            let parent = private(checkpoint).map_err(|error| {
-                let unanswered = proof_unanswered(&error);
-                match error {
-                    QuilError::ExecutionUnavailable(why) if unanswered => {
-                        QuilError::ParentExecuting(why)
-                    }
-                    error => error,
-                }
-            })?;
-            source.read_private(
-                ProposalContext {
-                    parent: parent.digest,
-                    parent_view: parent.view,
-                    ..context
-                },
-                &parent,
-            )
+            let read = private(checkpoint).and_then(|parent| {
+                source.read_private(
+                    ProposalContext {
+                        parent: parent.digest,
+                        parent_view: parent.view,
+                        ..context
+                    },
+                    &parent,
+                )
+            });
+            read.map_err(|error| {
+                waits_when(error, |error| {
+                    proof_unanswered(error) || handoff::global_sync_in_progress(error)
+                })
+            })
         })
     }
 
@@ -876,13 +876,16 @@ impl ParentSource {
 
 impl ParentSource {
     /// The session's read of a selected parent that is not materialized here:
-    /// `parents` executes it privately, then [`Self::read_private`].
+    /// `parents` executes it privately, then [`Self::read_private`]. A proof
+    /// without an answer reads as in [`Self::checkpoint_reader`].
     pub(crate) fn execute_private(
         &self,
         parents: &crate::app_engine::AppParentExecutor,
         context: ProposalContext,
     ) -> Result<AuthorizedParent> {
-        let parent = parents.prepare(context.parent, context.parent_view)?;
+        let parent = parents
+            .prepare(context.parent, context.parent_view)
+            .map_err(|error| waits_when(error, proof_unanswered))?;
         self.read_private(context, &parent)
     }
 
@@ -972,11 +975,14 @@ fn passes(error: &QuilError) -> bool {
         || handoff::global_sync_in_progress(error)
 }
 
-/// Whether `error` is a proof check that gave no verdict: no proof worker was
-/// free, or the check overran its deadline.
-fn proof_unanswered(error: &QuilError) -> bool {
-    quil_execution::token_intrinsic::is_proof_worker_busy(error)
-        || quil_execution::token_intrinsic::is_proof_worker_timeout(error)
+/// The error of a private read, as [`QuilError::ParentExecuting`] when it
+/// `passes`: it says nothing about the frames, so a vote is asked again.
+fn waits_when(error: QuilError, passes: impl Fn(&QuilError) -> bool) -> QuilError {
+    let passes = passes(&error);
+    match error {
+        QuilError::ExecutionUnavailable(why) if passes => QuilError::ParentExecuting(why),
+        error => error,
+    }
 }
 
 /// Whether a stored record could not be read, or does not decode.

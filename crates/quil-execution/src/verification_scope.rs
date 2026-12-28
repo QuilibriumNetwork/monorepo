@@ -22,6 +22,8 @@ use quil_forest::{execution_clock, ExecutionView, HoldDenied, ViewHold};
 use quil_types::error::{QuilError, Result};
 use tracing::{info, warn};
 
+use crate::token_intrinsic::proof_unanswered;
+
 type VerdictKey = [u8; 32];
 
 /// Verdicts some pin keeps, and how many pins do.
@@ -94,8 +96,8 @@ pub(crate) struct ResidualOperation {
     pub(crate) key: VerdictKey,
     /// The worker's admission slots.
     pub(crate) lanes: usize,
-    /// Verify it now; whether that gave a verdict.
-    pub(crate) verify: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Verify it now; the error says why that gave no verdict.
+    pub(crate) verify: Box<dyn Fn() -> Result<()> + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -144,10 +146,13 @@ impl Drop for EnteredScope {
 }
 
 /// What verifying a chain's residual operations came to.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct ResidualVerified {
     pub operations: usize,
     pub verified: usize,
+    /// Why one gave no verdict: the first that merely got no answer
+    /// ([`proof_unanswered`]), else the first error.
+    pub failure: Option<QuilError>,
 }
 
 impl VerificationScope {
@@ -288,6 +293,7 @@ impl VerificationScope {
         let lanes = operations.iter().map(|o| o.lanes).max().unwrap_or(0);
         let scope = Self::before_view(&self.pin);
         let (next, verified) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let failure = Mutex::new(None);
         std::thread::scope(|threads| {
             for lane in 0..lanes.clamp(0, operations.len()) {
                 std::thread::Builder::new()
@@ -299,8 +305,14 @@ impl VerificationScope {
                             let Some(operation) = operations.get(index) else {
                                 break;
                             };
-                            if (operation.verify)() {
+                            let Err(error) = (operation.verify)() else {
                                 verified.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+                            let mut failure = lock(&failure);
+                            let known = failure.as_ref().map(proof_unanswered);
+                            if known.is_none_or(|known| !known && proof_unanswered(&error)) {
+                                *failure = Some(error);
                             }
                         }
                     })
@@ -310,6 +322,7 @@ impl VerificationScope {
         ResidualVerified {
             operations: operations.len(),
             verified: verified.into_inner(),
+            failure: failure.into_inner().unwrap_or_else(|p| p.into_inner()),
         }
     }
 }

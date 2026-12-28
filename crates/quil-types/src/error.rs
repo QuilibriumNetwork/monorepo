@@ -39,7 +39,8 @@ pub enum QuilError {
     /// the frames below it: execution unavailable like
     /// [`Self::ExecutionUnavailable`], but only until that execution ends, so
     /// a vote for the parent's child asks again instead of refusing. Also a
-    /// seal's checkpoint whose private execution got no answer on a proof.
+    /// parent or a seal's checkpoint whose private execution got no answer on
+    /// a proof.
     #[error("execution unavailable: {0}")]
     ParentExecuting(String),
 

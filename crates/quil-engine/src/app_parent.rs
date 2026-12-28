@@ -853,9 +853,9 @@ impl AppParentExecutor {
                     "verified proofs of an unfinalized chain without holding its view"
                 );
                 if done.verified == 0 {
-                    return Err(unavailable(
-                        quil_execution::token_intrinsic::PROOF_WORKER_BUSY,
-                    ));
+                    return Err(done.failure.unwrap_or_else(|| {
+                        unavailable(quil_execution::token_intrinsic::PROOF_WORKER_BUSY)
+                    }));
                 }
                 Ok(None)
             }

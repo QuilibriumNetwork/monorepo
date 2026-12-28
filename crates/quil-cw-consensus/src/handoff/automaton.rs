@@ -168,7 +168,8 @@ pub const EXECUTION_STOPPED: &str = "private execution of the parent stopped";
 
 /// Why a vote waits while this member still executes the parent, or a frame
 /// below it, canonically: once that ends the parent is readable. So does one
-/// whose private execution of a seal's checkpoint got no answer on a proof.
+/// whose private execution of the parent, or of a seal's checkpoint, got no
+/// answer on a proof.
 /// Waits as on [`PARENT_BUSY`]; a leader's turn keeps its counted wait.
 pub const PARENT_EXECUTING: &str = "parent executing here";
 
@@ -576,6 +577,8 @@ impl HandoffProposer {
     }
 
     /// Above a seal only its re-seal: nothing else continues a closed session.
+    /// A tip that cannot be read may wait for a GLOBAL state sync, as any
+    /// parent does ([`Self::with_behind_probe`]).
     fn verify_reseal(
         &self,
         context: ProposalContext,
@@ -590,7 +593,11 @@ impl HandoffProposer {
             }
             Err((reason, detail)) => {
                 self.note(Step::Verify, context, reason, detail);
-                return Checked::Known(false);
+                return if reason == PARENT_UNAVAILABLE {
+                    Checked::ParentUnavailable
+                } else {
+                    Checked::Known(false)
+                };
             }
         };
         if !Seal::is_encoding(bytes) {
