@@ -251,6 +251,14 @@ where
 const WALK_LOG_READS: u64 = 1 << 16;
 const WALK_LOG_AFTER: Duration = Duration::from_secs(30);
 
+/// Counts what a walk takes from its archive ([`RemoteTreeReader::metered`]).
+pub trait WalkMeter: Send + Sync {
+    /// A read waited `took` for the archive, its retries included.
+    fn waited(&self, took: Duration);
+    /// The archive served `bytes` of tree nodes or leaves.
+    fn served(&self, bytes: usize);
+}
+
 /// A remote view of ONE shard/phase tree on a peer archive, addressed by
 /// `(shard_id, phase)`. Clone-cheap (the client shares one h2 channel).
 pub struct RemoteTreeReader {
@@ -272,6 +280,7 @@ pub struct RemoteTreeReader {
     listing: std::sync::atomic::AtomicBool,
     /// The sync's pace from this archive ([`Self::paced`]).
     pace: Option<std::sync::Arc<crate::sync_pace::PeerPace>>,
+    meter: Option<std::sync::Arc<dyn WalkMeter>>,
 }
 
 impl RemoteTreeReader {
@@ -294,6 +303,7 @@ impl RemoteTreeReader {
             batched: std::sync::atomic::AtomicBool::new(true),
             listing: std::sync::atomic::AtomicBool::new(true),
             pace: None,
+            meter: None,
         }
     }
 
@@ -305,14 +315,31 @@ impl RemoteTreeReader {
         self
     }
 
+    /// Count every read's wait and bytes in `meter`, failed reads included.
+    pub fn metered(mut self, meter: std::sync::Arc<dyn WalkMeter>) -> Self {
+        self.meter = Some(meter);
+        self
+    }
+
     /// Run the archive call `call` on the runtime, in the walk's pace.
     fn wait<T>(&self, call: impl Future<Output = T>) -> Result<T> {
-        match &self.pace {
+        let began = std::time::Instant::now();
+        let answer = match &self.pace {
             None => Ok(self.handle.block_on(call)),
             Some(pace) => self
                 .handle
                 .block_on(pace.remote(crate::sync_pace::Wait::Walk, call))
                 .ok_or_else(|| anyhow::anyhow!(crate::sync_pace::PACE_GIVEN_UP)),
+        };
+        if let Some(meter) = &self.meter {
+            meter.waited(began.elapsed());
+        }
+        answer
+    }
+
+    fn served(&self, bytes: usize) {
+        if let Some(meter) = &self.meter {
+            meter.served(bytes);
         }
     }
 
@@ -359,6 +386,7 @@ impl TreeReader for RemoteTreeReader {
         let bytes = self
             .wait(async move { client.get_forest_node(shard_id, phase, key_bytes).await })?
             .map_err(|e| anyhow::anyhow!("remote get_forest_node: {e}"))?;
+        self.served(bytes.as_ref().map_or(0, Vec::len));
         match bytes {
             Some(b) => Ok(Some(borsh::from_slice(&b)?)),
             None => Ok(None),
@@ -375,12 +403,15 @@ impl TreeReader for RemoteTreeReader {
         let shard_id = self.shard_id.clone();
         let phase = self.phase;
         let kh = key_hash.0.to_vec();
-        self.wait(async move {
-            client
-                .get_forest_value(shard_id, phase, max_version, kh)
-                .await
-        })?
-        .map_err(|e| anyhow::anyhow!("remote get_forest_value: {e}"))
+        let value = self
+            .wait(async move {
+                client
+                    .get_forest_value(shard_id, phase, max_version, kh)
+                    .await
+            })?
+            .map_err(|e| anyhow::anyhow!("remote get_forest_value: {e}"))?;
+        self.served(value.as_ref().map_or(0, Vec::len));
+        Ok(value)
     }
 
     fn get_rightmost_leaf(&self) -> Result<Option<(NodeKey, LeafNode)>> {
@@ -451,9 +482,16 @@ impl RemoteTreeReader {
             retry_forest_read(move || {
                 let (mut client, shard_id) = (self.client.clone(), self.shard_id.clone());
                 async move {
-                    client
+                    let page = client
                         .get_forest_leaves(shard_id, self.phase, version, first, last, after)
-                        .await
+                        .await?;
+                    self.served(
+                        page.0
+                            .iter()
+                            .map(|(key, leaf)| key.len() + leaf.len())
+                            .sum(),
+                    );
+                    Ok(page)
                 }
             })
         };
@@ -523,6 +561,7 @@ impl quil_forest::BatchTreeReader for RemoteTreeReader {
         let answers = self
             .wait(self.nodes(encoded))?
             .map_err(|e| anyhow::anyhow!("remote get_forest_nodes: {e}"))?;
+        self.served(answers.iter().flatten().map(Vec::len).sum());
         answers
             .into_iter()
             .map(|bytes| {
@@ -564,8 +603,11 @@ impl quil_forest::BatchTreeReader for RemoteTreeReader {
             .iter()
             .map(|(version, key)| (*version, key.0.to_vec()))
             .collect();
-        self.wait(self.values(reads))?
-            .map_err(|e| anyhow::anyhow!("remote get_forest_values: {e}"))
+        let values = self
+            .wait(self.values(reads))?
+            .map_err(|e| anyhow::anyhow!("remote get_forest_values: {e}"))?;
+        self.served(values.iter().flatten().map(Vec::len).sum());
+        Ok(values)
     }
 }
 

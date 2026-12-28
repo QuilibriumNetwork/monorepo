@@ -11892,6 +11892,14 @@ impl AppConsensusEngine {
     fn track_own_votes(&mut self) {
         let _probe = probe::section(probe::Section::OwnVotes);
         let now = std::time::Instant::now();
+        if let Some(at) = self.own_votes.first_sent() {
+            crate::own_votes::log_first_vote(self.core_id, &self.filter, at, || {
+                (
+                    self.execution.snapshot().materialized_frame,
+                    self.seat_confirmed_ago(at),
+                )
+            });
+        }
         let hosting = self.cw_session.is_some()
             && self.cw_handle.as_ref().is_some_and(|host| !host.is_dead());
         let log = if hosting {
@@ -11901,6 +11909,32 @@ impl AppConsensusEngine {
         };
         self.execution.votes(self.own_votes.report());
         self.log_own_votes(log);
+    }
+
+    /// Seconds from the GLOBAL frame that confirmed this worker's seat to
+    /// `at`; `None` when this node does not know the seat's confirmation or
+    /// no longer holds that frame.
+    fn seat_confirmed_ago(&self, at: std::time::Instant) -> Option<u64> {
+        let prover = self
+            .prover_registry
+            .get_prover_info(&self.local_prover_address)
+            .ok()??;
+        let confirmed = prover
+            .allocations
+            .iter()
+            .find(|a| a.confirmation_filter == self.filter)?
+            .join_confirm_frame_number;
+        if confirmed == 0 {
+            return None;
+        }
+        let frame = self
+            .global_anchor_store
+            .get_global_clock_frame(confirmed)
+            .ok()?;
+        let confirmed_ms = u64::try_from(frame.header?.timestamp).ok()?;
+        let voted_ms = crate::worker_execution::now_ms()
+            .saturating_sub(u64::try_from(at.elapsed().as_millis()).ok()?);
+        Some(voted_ms.saturating_sub(confirmed_ms) / 1000)
     }
 
     /// Log what [`crate::own_votes::OwnVotes`] reports for the running

@@ -66,7 +66,8 @@ pub(crate) async fn init(
     let p2p_node =
         quil_p2p::node::P2PNode::new_with_falcon_identity(&p2p_config, falcon_signing_key)?;
     let peer_id = p2p_node.peer_id;
-    info!(%peer_id, "P2P identity ready (Falcon network identity)");
+    info!(%peer_id, since_start_secs = quil_types::process_start::secs(),
+        "P2P identity ready (Falcon network identity)");
     p2p_node.peer_list_notes().log();
 
     info!(%peer_id, "starting P2P networking");

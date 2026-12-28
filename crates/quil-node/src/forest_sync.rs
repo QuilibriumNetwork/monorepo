@@ -19,6 +19,8 @@ use quil_types::error::{QuilError, Result};
 use quil_types::store::ShardKey;
 use tracing::{info, warn};
 
+use crate::sync_spent::{root_read, Spent};
+
 pub(crate) const EMPTY_PHASE_ROOT: [u8; 32] = *b"SPARSE_MERKLE_PLACEHOLDER_HASH__";
 
 /// The GLOBAL prover tree. The prover-tree resets wiped all four of its
@@ -77,9 +79,13 @@ trait PhaseSourceLookup {
 #[async_trait::async_trait]
 impl PhaseSourceLookup for ArchiveClient {
     async fn head(&mut self, shard: &[u8], phase: u32) -> Result<Option<(u64, Vec<u8>)>> {
-        quil_rpc::forest_sync_reader::forest_head(self, shard.to_vec(), phase)
-            .await
-            .map_err(|e| QuilError::Internal(format!("get_forest_head: {e}")))
+        root_read(quil_rpc::forest_sync_reader::forest_head(
+            self,
+            shard.to_vec(),
+            phase,
+        ))
+        .await
+        .map_err(|e| QuilError::Internal(format!("get_forest_head: {e}")))
     }
 
     async fn resolve(
@@ -88,12 +94,12 @@ impl PhaseSourceLookup for ArchiveClient {
         phase: u32,
         root: &[u8; 32],
     ) -> Result<Option<(u64, u64)>> {
-        quil_rpc::forest_sync_reader::resolve_forest_root(
+        root_read(quil_rpc::forest_sync_reader::resolve_forest_root(
             self,
             shard.to_vec(),
             phase,
             root.to_vec(),
-        )
+        ))
         .await
         .map_err(|e| QuilError::Internal(format!("resolve_root: {e}")))
     }
@@ -232,7 +238,8 @@ pub(crate) fn app_shard_key(shard_id: &[u8]) -> Option<ShardKey> {
 /// none). Tombstones are rebuilt from their leaves and local copies are
 /// reused; the rest come from the archive in batched requests (one key per
 /// request from an archive without them). Each blob is checked against its
-/// authenticated leaf.
+/// authenticated leaf. The wait for the archive and the bytes it serves count
+/// in `spent`.
 async fn fetch_sync_blobs(
     client: &mut ArchiveClient,
     crdt: &quil_hypergraph::HypergraphCrdt,
@@ -240,6 +247,7 @@ async fn fetch_sync_blobs(
     phase: u32,
     source_version: u64,
     leaves: &[([u8; 32], Option<Vec<u8>>)],
+    spent: &Arc<Spent>,
 ) -> Result<Vec<Vec<u8>>> {
     use quil_hypergraph::crdt::sync_blob_matches;
     let shard = app_shard_key(shard_id)
@@ -248,7 +256,7 @@ async fn fetch_sync_blobs(
     if !wanted.is_empty() {
         let shard_bytes: Vec<u8> = shard.l1.iter().copied().chain(shard.l2).collect();
         let fetched =
-            fetch_remote_blobs(client, &shard_bytes, phase, source_version, &wanted).await?;
+            fetch_remote_blobs(client, &shard_bytes, phase, source_version, &wanted, spent).await?;
         for ((i, vertex_id), blob) in wanted.into_iter().zip(fetched) {
             let blob = blob.ok_or_else(|| {
                 QuilError::ExecutionUnavailable(format!(
@@ -326,15 +334,25 @@ async fn fetch_remote_blobs(
     phase: u32,
     source_version: u64,
     wanted: &[(usize, Vec<u8>)],
+    spent: &Arc<Spent>,
 ) -> Result<Vec<Option<Vec<u8>>>> {
     use quil_rpc::forest_sync_reader::{fetch_in_batches, retry_forest_read};
+    let _fetching = spent.fetching();
     let keys: Vec<(Vec<u8>, u64)> = wanted
         .iter()
         .map(|(_, id)| (id.clone(), source_version))
         .collect();
     let batched = fetch_in_batches(keys.clone(), |chunk: Vec<(Vec<u8>, u64)>| {
         let (mut client, shard_bytes) = (client.clone(), shard_bytes.to_vec());
-        async move { client.get_vertex_blobs(shard_bytes, phase, chunk).await }
+        let spent = spent.clone();
+        async move {
+            let _asking = spent.asking();
+            let served = client.get_vertex_blobs(shard_bytes, phase, chunk).await;
+            if let Ok(blobs) = &served {
+                spent.fetched(blobs.iter().flatten().map(Vec::len).sum());
+            }
+            served
+        }
     })
     .await;
     match batched {
@@ -345,10 +363,16 @@ async fn fetch_remote_blobs(
                 let blob = retry_forest_read(|| {
                     let (mut client, shard_bytes, id) =
                         (client.clone(), shard_bytes.to_vec(), id.clone());
+                    let spent = spent.clone();
                     async move {
-                        client
+                        let _asking = spent.asking();
+                        let served = client
                             .get_vertex_blob_at(shard_bytes, phase, id, version)
-                            .await
+                            .await;
+                        if let Ok(Some(blob)) = &served {
+                            spent.fetched(blob.len());
+                        }
+                        served
                     }
                 })
                 .await
@@ -388,17 +412,30 @@ async fn sync_phase_data(
     hold: bool,
     pace: Option<&Arc<PeerPace>>,
 ) -> Result<[u8; 32]> {
+    let spent = Spent::for_install();
     let mut remote =
         RemoteTreeReader::new(client.clone(), handle.clone(), shard_id.to_vec(), phase)
-            .labelled(filter.to_vec());
+            .labelled(filter.to_vec())
+            .metered(spent.clone());
     if let Some(pace) = pace {
         remote = remote.paced(pace.clone());
     }
     let (client, store, shard) = (client.clone(), crdt.clone(), shard_id.to_vec());
+    let fetching = spent.clone();
     let fetch = move |leaves: Vec<([u8; 32], Option<Vec<u8>>)>| {
         let (mut client, store, shard) = (client.clone(), store.clone(), shard.clone());
+        let spent = fetching.clone();
         async move {
-            fetch_sync_blobs(&mut client, &store, &shard, phase, source_version, &leaves).await
+            fetch_sync_blobs(
+                &mut client,
+                &store,
+                &shard,
+                phase,
+                source_version,
+                &leaves,
+                &spent,
+            )
+            .await
         }
     };
     install_phase(
@@ -413,12 +450,24 @@ async fn sync_phase_data(
         fetch,
         hold,
         pace.map(Arc::as_ref),
+        &spent,
     )
     .await
 }
 
+/// What the lines of a running install report.
+struct InstallLog {
+    started: std::time::Instant,
+    planned: usize,
+    rebases: usize,
+    /// When a progress line was last logged; an install that logged one
+    /// also logs its end.
+    reported: Option<std::time::Instant>,
+}
+
 /// [`sync_phase_data`] from `source`, whose blobs `fetch` supplies for the
-/// leaves of each chunk.
+/// leaves of each chunk. `source` and `fetch` count their waits for the
+/// archive in `spent`; the rest of the install counts there as applying.
 ///
 /// A worker's recovery past its turn's hold limit hands the turn back after
 /// a chunk with more of the phase to come
@@ -440,23 +489,20 @@ async fn install_phase<R, F, Fut>(
     bit_path: Vec<bool>,
     anchor: Option<quil_forest::SubtreeSyncAnchor>,
     source: R,
-    mut fetch: F,
+    fetch: F,
     hold: bool,
     pace: Option<&PeerPace>,
+    spent: &Arc<Spent>,
 ) -> Result<[u8; 32]>
 where
     R: quil_forest::BatchTreeReader + Send + 'static,
     F: FnMut(Vec<([u8; 32], Option<Vec<u8>>)>) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<Vec<u8>>>>,
 {
-    use quil_engine::worker_execution::{recovery_turn_spent, turn_spent_error};
-    use quil_hypergraph::crdt::{
-        sync_blob_matches, sync_phase_advanced, sync_staged_writes, MAX_SYNC_CHUNK_BYTES,
-        MAX_SYNC_CHUNK_LEAVES,
-    };
     let c = crdt.clone();
     let sid = shard_id.to_vec();
     let started = std::time::Instant::now();
+    let applying = spent.applying();
     let mut plan = tokio::task::spawn_blocking(move || {
         c.prepare_phase_sync(
             &source,
@@ -469,40 +515,87 @@ where
     })
     .await
     .map_err(|e| QuilError::Internal(format!("sync preparation task: {e}")))??;
+    drop(applying);
     if hold {
         plan.hold_view();
     }
     let filter = hex::encode(filter);
-    let mut planned = plan.remaining().len();
+    let mut log = InstallLog {
+        started,
+        planned: plan.remaining().len(),
+        rebases: 0,
+        reported: None,
+    };
+    let finished = install_chunks(crdt, &filter, phase, plan, fetch, pace, spent, &mut log).await;
+    if log.reported.is_some() {
+        let outcome = match &finished {
+            Ok(_) => "installed",
+            Err(e) if quil_engine::worker_execution::turn_spent(e) => "turn handed back",
+            Err(_) => "failed",
+        };
+        info!(%filter, phase, leaves = log.planned, rebases = log.rebases,
+            elapsed_secs = started.elapsed().as_secs(), walk_ms = spent.walk_ms(),
+            walk_bytes = spent.walk_bytes(), fetch_ms = spent.fetch_ms(),
+            fetch_wait_ms = spent.fetch_wait_ms(), apply_ms = spent.apply_ms(),
+            fetched_bytes = spent.fetched_bytes(), outcome,
+            "sync phase: installing changed leaves finished");
+    }
+    finished
+}
+
+/// The chunks of [`install_phase`], and its completion.
+#[allow(clippy::too_many_arguments)]
+async fn install_chunks<F, Fut>(
+    crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
+    filter: &str,
+    phase: u32,
+    mut plan: quil_hypergraph::crdt::ForestSyncPlan,
+    mut fetch: F,
+    pace: Option<&PeerPace>,
+    spent: &Arc<Spent>,
+    log: &mut InstallLog,
+) -> Result<[u8; 32]>
+where
+    F: FnMut(Vec<([u8; 32], Option<Vec<u8>>)>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Vec<u8>>>>,
+{
+    use quil_engine::worker_execution::{recovery_turn_spent, turn_spent_error};
+    use quil_hypergraph::crdt::{
+        sync_blob_matches, sync_phase_advanced, sync_staged_writes, MAX_SYNC_CHUNK_BYTES,
+        MAX_SYNC_CHUNK_LEAVES,
+    };
+    let started = log.started;
     // A worker's recovery reports its progress; other syncs report nothing.
     let progress = |installed: usize, planned: usize| {
         quil_engine::worker_execution::recovery_leaves(phase, installed as u64, planned as u64);
     };
-    progress(0, planned);
-    if planned > 0 {
-        info!(%filter, phase, leaves = planned, walk_secs = started.elapsed().as_secs(),
+    progress(0, log.planned);
+    if log.planned > 0 {
+        info!(%filter, phase, leaves = log.planned, walk_secs = started.elapsed().as_secs(),
+            walk_ms = spent.walk_ms(), walk_bytes = spent.walk_bytes(),
             "sync phase: installing changed leaves");
     }
     let mut next_report = 1024usize;
-    // When a progress line was last logged; an install that logged one
-    // also logs its end.
-    let mut reported: Option<std::time::Instant> = None;
-    let mut rebases = 0usize;
     let mut staged_since: Option<std::time::Instant> = None;
     loop {
         while !plan.remaining().is_empty() {
-            let installed = planned.saturating_sub(plan.remaining().len());
-            progress(installed, planned);
+            let installed = log.planned.saturating_sub(plan.remaining().len());
+            progress(installed, log.planned);
             if installed >= next_report
-                || (installed > 0 && reported.unwrap_or(started).elapsed() >= SYNC_PROGRESS_REPEAT)
+                || (installed > 0
+                    && log.reported.unwrap_or(started).elapsed() >= SYNC_PROGRESS_REPEAT)
             {
-                info!(%filter, phase, installed, planned, rebases,
-                    elapsed_secs = started.elapsed().as_secs(), "sync phase: installing");
+                info!(%filter, phase, installed, planned = log.planned, rebases = log.rebases,
+                    elapsed_secs = started.elapsed().as_secs(), walk_ms = spent.walk_ms(),
+                    walk_bytes = spent.walk_bytes(), fetch_ms = spent.fetch_ms(),
+                    fetch_wait_ms = spent.fetch_wait_ms(), apply_ms = spent.apply_ms(),
+                    fetched_bytes = spent.fetched_bytes(), "sync phase: installing");
                 while next_report <= installed {
                     next_report *= 2;
                 }
-                reported = Some(std::time::Instant::now());
+                log.reported = Some(std::time::Instant::now());
             }
+            let _applying = spent.applying();
             // Take leaves up to the chunk's leaf and byte limits; sizes are
             // authenticated in the leaves, so no blob is held beyond a chunk.
             let mut take = 0usize;
@@ -556,6 +649,7 @@ where
             match applied {
                 Ok(()) => {
                     staged_since = None;
+                    spent.installed(take);
                     quil_engine::worker_execution::recovery_installed(take as u64);
                     // Only with more of the phase to come, so the scope
                     // stays marked incomplete. A repair of legacy state
@@ -572,17 +666,18 @@ where
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
-                Err(e) if sync_phase_advanced(&e) && rebases < MAX_SYNC_REBASES => {
-                    rebases += 1;
+                Err(e) if sync_phase_advanced(&e) && log.rebases < MAX_SYNC_REBASES => {
+                    log.rebases += 1;
                     plan = rebase(crdt, plan).await?;
-                    planned = plan.remaining().len();
-                    info!(%filter, phase, rebases, leaves = planned,
+                    log.planned = plan.remaining().len();
+                    info!(%filter, phase, rebases = log.rebases, leaves = log.planned,
                         "sync phase: local tree advanced; rebased onto it");
                 }
                 Err(e) => return Err(e),
             }
         }
-        progress(planned, planned);
+        progress(log.planned, log.planned);
+        let _applying = spent.applying();
         let c = crdt.clone();
         let (returned, finished) = tokio::task::spawn_blocking(move || {
             let finished = c.finish_phase_sync(&plan);
@@ -592,20 +687,12 @@ where
         .map_err(|e| QuilError::Internal(format!("sync completion task: {e}")))?;
         plan = returned;
         match finished {
-            Err(e) if sync_phase_advanced(&e) && rebases < MAX_SYNC_REBASES => {
-                rebases += 1;
+            Err(e) if sync_phase_advanced(&e) && log.rebases < MAX_SYNC_REBASES => {
+                log.rebases += 1;
                 plan = rebase(crdt, plan).await?;
-                planned = plan.remaining().len();
+                log.planned = plan.remaining().len();
             }
-            other => {
-                if reported.is_some() {
-                    info!(%filter, phase, leaves = planned, rebases,
-                        elapsed_secs = started.elapsed().as_secs(),
-                        outcome = if other.is_ok() { "installed" } else { "failed" },
-                        "sync phase: installing changed leaves finished");
-                }
-                return other;
-            }
+            other => return other,
         }
     }
 }
@@ -1300,6 +1387,7 @@ mod tests {
             fetch,
             false,
             None,
+            &Spent::for_install(),
         )
         .await
     }
@@ -1333,8 +1421,152 @@ mod tests {
             fetch,
             hold,
             None,
+            &Spent::for_install(),
         )
         .await
+    }
+
+    /// How long each step of [`install_timed`]'s fetches takes, in seconds:
+    /// a request out, the wait to ask again, then the check of its answer.
+    const ASKED: u64 = 3;
+    const HELD_BACK: u64 = 5;
+    const CHECKED: u64 = 7;
+
+    /// Installs phase 0 of `app` from `source` into `target` by fetches of
+    /// [`ASKED`], [`HELD_BACK`] and [`CHECKED`] seconds, the one of index
+    /// `fails` failing once it waited.
+    async fn install_timed(
+        source: &Arc<quil_hypergraph::HypergraphCrdt>,
+        target: &Arc<quil_hypergraph::HypergraphCrdt>,
+        app: [u8; 32],
+        (version, root): (u64, [u8; 32]),
+        fails: Option<usize>,
+    ) -> Result<[u8; 32]> {
+        let secs = |secs| tokio::time::sleep(std::time::Duration::from_secs(secs));
+        let reader = quil_hypergraph::testing::CrdtTreeReader {
+            source: source.clone(),
+            shard_id: app.to_vec(),
+            phase: 0,
+        };
+        let spent = Spent::for_install();
+        let fetching = spent.clone();
+        let mut fetches = 0usize;
+        let fetch = move |leaves: Vec<([u8; 32], Option<Vec<u8>>)>| {
+            let failed = fails == Some(fetches);
+            fetches += 1;
+            let spent = fetching.clone();
+            async move {
+                {
+                    let _fetching = spent.fetching();
+                    {
+                        let _asking = spent.asking();
+                        secs(ASKED).await;
+                    }
+                    secs(HELD_BACK).await;
+                }
+                if failed {
+                    return Err(QuilError::ExecutionUnavailable("archive gone".into()));
+                }
+                secs(CHECKED).await;
+                Ok(leaves.iter().map(|(key, _)| blob_of(key)).collect())
+            }
+        };
+        install_phase(
+            target,
+            &app,
+            &app,
+            0,
+            version,
+            Vec::new(),
+            Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+            reader,
+            fetch,
+            false,
+            None,
+            &spent,
+        )
+        .await
+    }
+
+    /// The milliseconds of `line`'s fetch, wait and apply fields.
+    fn times(line: &str) -> [u64; 3] {
+        ["fetch_ms", "fetch_wait_ms", "apply_ms"]
+            .map(|name| crate::sync_spent::tests::field(line, name))
+    }
+
+    /// The lines of an install tell the wait for the archive from this node's
+    /// own work, and within it the time this node held back before asking
+    /// again. Compared on a paused clock, which only the fetches advance.
+    #[tokio::test(start_paused = true)]
+    async fn an_installs_lines_tell_fetching_from_applying() {
+        let lines = crate::sync_spent::tests::Lines::default();
+        let _logging = tracing::subscriber::set_default(lines.subscriber());
+        let app = [0x77; 32];
+        // Two chunks.
+        let (source, version, root) = source_of(app, 1_100);
+        let target = memory_crdt();
+        install_timed(&source, &target, app, (version, root), None)
+            .await
+            .unwrap();
+        let chunk = [ASKED + HELD_BACK, HELD_BACK, CHECKED].map(|secs| secs * 1_000);
+        let progress = lines.with("sync phase: installing fil");
+        assert_eq!(progress.len(), 1, "{progress:?}");
+        assert_eq!(times(&progress[0]), chunk, "fetching and applying mixed up");
+        let end = lines.with("installing changed leaves finished");
+        assert_eq!(end.len(), 1, "{end:?}");
+        assert_eq!(
+            times(&end[0]),
+            chunk.map(|ms| 2 * ms),
+            "fetching and applying mixed up"
+        );
+        assert!(end[0].contains("outcome=\"installed\""), "{end:?}");
+    }
+
+    /// A shard is reported synced once per start, with what every pull took:
+    /// one that failed keeps its time, and logs its end.
+    #[tokio::test(start_paused = true)]
+    async fn a_shard_is_reported_synced_once_with_the_time_of_its_failed_pull() {
+        use crate::sync_spent::{shard_sync, tests::field};
+        let lines = crate::sync_spent::tests::Lines::default();
+        let _logging = tracing::subscriber::set_default(lines.subscriber());
+        let app = [0x78; 32];
+        let (source, version, root) = source_of(app, 1_100);
+        let target = memory_crdt();
+        let sync = |fails: Option<usize>| {
+            let (source, target) = (&source, &target);
+            async move {
+                install_timed(source, target, app, (version, root), fails)
+                    .await
+                    .map(|installed| installed == root)
+            }
+        };
+        // Fails in its second chunk; the first stays.
+        assert!(shard_sync(&app, sync(Some(1))).await.is_err());
+        let end = lines.with("installing changed leaves finished");
+        assert_eq!(end.len(), 1, "{end:?}");
+        assert!(end[0].contains("outcome=\"failed\""), "{end:?}");
+        assert!(lines.with("app shard synced").is_empty());
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+
+        for _ in 0..2 {
+            assert!(shard_sync(&app, sync(None)).await.unwrap());
+        }
+        let synced = lines.with("app shard synced");
+        assert_eq!(synced.len(), 1, "a shard reported synced again");
+        // Three fetches, the failed one never checked.
+        let waited = [3 * (ASKED + HELD_BACK), 3 * HELD_BACK, 2 * CHECKED];
+        assert_eq!(
+            times(&synced[0]),
+            waited.map(|secs| secs * 1_000),
+            "a failed pull's time was lost"
+        );
+        assert_eq!(field(&synced[0], "leaves"), 1_100);
+        assert_eq!(field(&synced[0], "attempts"), 2);
+        assert_eq!(
+            field(&synced[0], "secs"),
+            60 + waited[0] + waited[2],
+            "counted from the first pull"
+        );
     }
 
     /// A held install keeps its scope's view withheld after its last chunk,
@@ -1484,6 +1716,7 @@ mod tests {
                     fetch,
                     true,
                     Some(&pace),
+                    &Spent::for_install(),
                 )
                 .await
                 .map(|_| Some(1))

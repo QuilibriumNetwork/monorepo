@@ -24,7 +24,7 @@
 //! make its present members silent.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Simplex's vote channel (`cw_app_seams` routes channels 0/1/2 as
@@ -47,16 +47,53 @@ pub(crate) const WARN_REPEAT: Duration = Duration::from_secs(30 * 60);
 /// The votes one session host handed to the node to publish, counted by the
 /// transport on the consensus thread.
 #[derive(Clone, Debug, Default)]
-pub struct SentVotes(Arc<AtomicU64>);
+pub struct SentVotes(Arc<Sent>);
+
+#[derive(Debug, Default)]
+struct Sent {
+    count: AtomicU64,
+    /// When the first was sent.
+    first: OnceLock<Instant>,
+}
 
 impl SentVotes {
     pub(crate) fn note(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.0.first.get_or_init(Instant::now);
+        self.0.count.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn get(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.0.count.load(Ordering::Relaxed)
     }
+}
+
+/// The shards whose seat's first vote since the process started is logged.
+static FIRST_VOTES: quil_types::process_start::OncePerShard =
+    quil_types::process_start::OncePerShard::new();
+
+/// Logs the first vote this process sent for its seat on the shard of
+/// `filter`, sent at `at`, once per start: it ends the seat's start. `seat`,
+/// asked only when the line is due, gives the latest shard frame the worker
+/// applied and the seconds from the seat's confirmation to the vote, each
+/// where known.
+pub(crate) fn log_first_vote(
+    core_id: u32,
+    filter: &[u8],
+    at: Instant,
+    seat: impl FnOnce() -> (Option<u64>, Option<u64>),
+) {
+    if !FIRST_VOTES.first(filter) {
+        return;
+    }
+    let (frame, since_allocated_secs) = seat();
+    tracing::info!(
+        core_id,
+        filter = %hex::encode(filter),
+        frame,
+        since_allocated_secs,
+        since_start_secs = quil_types::process_start::secs_at(at),
+        "this seat sent its first vote since this process started"
+    );
 }
 
 /// What [`OwnVotes`] has to log.
@@ -147,6 +184,12 @@ impl OwnVotes {
         }
         self.peer_votes += 1;
         self.last_peer_vote = Some((now, now_ms));
+    }
+
+    /// When this member sent the running host's first vote, if it did.
+    pub fn first_sent(&self) -> Option<Instant> {
+        self.me?;
+        self.sent.as_ref()?.0.first.get().copied()
     }
 
     /// This member's index in the running host's session.
@@ -299,6 +342,38 @@ mod tests {
         assert_eq!(votes.check(start + MINUTE * 200), None, "logged once");
         assert_eq!(votes.report().own, Some(1));
         assert_eq!(votes.report().silent_ms, 0);
+    }
+
+    /// A seat's first vote is logged once per start, though its next host
+    /// sends a first vote too; another shard's seat has its own line.
+    #[test]
+    fn a_seats_first_vote_is_logged_once_per_start() {
+        let logs = crate::storage_snapshot::tests::capture_logs();
+        let start = Instant::now();
+        for filter in [[0xa1; 32], [0xa1; 32], [0xb2; 32]] {
+            let (votes, sent) = running(start);
+            assert_eq!(votes.first_sent(), None, "nothing sent yet");
+            sent.note();
+            let at = votes.first_sent().unwrap();
+            sent.note();
+            assert_eq!(votes.first_sent(), Some(at), "a later vote moved it");
+            log_first_vote(3, &filter, at, || (Some(41), Some(600)));
+        }
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let lines = |filter: [u8; 32]| {
+            logs.lines()
+                .filter(|line| line.contains("first vote") && line.contains(&hex::encode(filter)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines([0xa1; 32]).len(),
+            1,
+            "a seat's first vote logged again"
+        );
+        assert_eq!(lines([0xb2; 32]).len(), 1, "{logs}");
+        for field in ["frame=41", "since_allocated_secs=600", "since_start_secs="] {
+            assert!(lines([0xa1; 32])[0].contains(field), "{field}: {logs}");
+        }
     }
 
     /// While nobody's votes arrive the silence clock pauses and no repeat

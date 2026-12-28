@@ -47,6 +47,7 @@ pub struct ProdProverTreeSyncer {
 }
 
 use crate::forest_sync::{is_empty_phase_root, phase_anchor};
+use crate::sync_spent::root_read;
 
 /// Add the archive endpoints this worker's master discovered to `pool`,
 /// each pinned first to the peer the master pinned it to: pins are per
@@ -1510,9 +1511,13 @@ impl ProdProverTreeSyncer {
             let mut heads: Vec<(Vec<u8>, Vec<bool>, Option<(u64, [u8; 32])>)> =
                 Vec::with_capacity(sub_shards.len());
             for (shard_id, bits) in &sub_shards {
-                let h = quil_rpc::forest_sync_reader::forest_head(&client, shard_id.clone(), phase)
-                    .await
-                    .map_err(|e| QuilError::Internal(format!("get_forest_head: {e}")))?;
+                let h = root_read(quil_rpc::forest_sync_reader::forest_head(
+                    &client,
+                    shard_id.clone(),
+                    phase,
+                ))
+                .await
+                .map_err(|e| QuilError::Internal(format!("get_forest_head: {e}")))?;
                 let h32 = h
                     .map(|(v, r)| {
                         let root = phase_anchor(&r)?.ok_or_else(|| {
@@ -1606,12 +1611,12 @@ impl ProdProverTreeSyncer {
                 continue;
             }
             let source_version = if let Some(root) = pinned {
-                match quil_rpc::forest_sync_reader::resolve_forest_root(
+                match root_read(quil_rpc::forest_sync_reader::resolve_forest_root(
                     &client,
                     filter.to_vec(),
                     phase,
                     root.to_vec(),
-                )
+                ))
                 .await
                 {
                     Ok(Some((version, _))) => version,
@@ -1627,9 +1632,13 @@ impl ProdProverTreeSyncer {
             } else {
                 // No header exists for a brand-new child shard. Bootstrap must
                 // actually pull its inherited subtree; no anchor is not empty state.
-                match quil_rpc::forest_sync_reader::forest_head(&client, app.to_vec(), phase)
-                    .await
-                    .map_err(|e| QuilError::Internal(format!("get_forest_head: {e}")))?
+                match root_read(quil_rpc::forest_sync_reader::forest_head(
+                    &client,
+                    app.to_vec(),
+                    phase,
+                ))
+                .await
+                .map_err(|e| QuilError::Internal(format!("get_forest_head: {e}")))?
                 {
                     Some((version, _)) => version,
                     None => {
@@ -1781,36 +1790,41 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
     }
 
     async fn sync_shard_tree(&self, filter: &[u8], expected_roots: &[Vec<u8>]) -> Result<bool> {
-        // Skip when already caught up (works for single-shard and QUIL split).
-        // An interrupted download listed over such a subtree ends with it.
-        if self.caught_up_to_anchor(filter, expected_roots)
-            && self.settle_incomplete(filter, expected_roots).await?
-        {
-            return Ok(true);
-        }
-        // Counted in the archive's share, untimed: a tree takes minutes.
-        let (addr, share) = self.shard_source().await?;
-        let synced = self
-            .sync_shard_tree_from(&addr, filter, expected_roots)
-            .await;
-        // A turn handed back at its hold limit is no failure of the archive.
-        if !matches!(synced, Ok(true))
-            && !synced
-                .as_ref()
-                .is_err_and(quil_engine::worker_execution::turn_spent)
-        {
-            // The next attempt starts at another archive when one is known;
-            // what this one installed stays.
-            source_failed(&addr);
-            share.given_up();
-        } else {
-            share.answered();
-        }
-        // A phase pinned empty downloads nothing and so unlists nothing.
-        if matches!(synced, Ok(true)) {
-            self.settle_incomplete(filter, expected_roots).await?;
-        }
-        synced
+        let attempt = async {
+            // Skip when already caught up (works for single-shard and QUIL
+            // split). An interrupted download listed over such a subtree
+            // ends with it.
+            if self.caught_up_to_anchor(filter, expected_roots)
+                && self.settle_incomplete(filter, expected_roots).await?
+            {
+                return Ok(true);
+            }
+            // Counted in the archive's share, untimed: a tree takes minutes.
+            let (addr, share) = self.shard_source().await?;
+            let synced = self
+                .sync_shard_tree_from(&addr, filter, expected_roots)
+                .await;
+            // A turn handed back at its hold limit is no failure of the
+            // archive.
+            if !matches!(synced, Ok(true))
+                && !synced
+                    .as_ref()
+                    .is_err_and(quil_engine::worker_execution::turn_spent)
+            {
+                // The next attempt starts at another archive when one is
+                // known; what this one installed stays.
+                source_failed(&addr);
+                share.given_up();
+            } else {
+                share.answered();
+            }
+            // A phase pinned empty downloads nothing and so unlists nothing.
+            if matches!(synced, Ok(true)) {
+                self.settle_incomplete(filter, expected_roots).await?;
+            }
+            synced
+        };
+        crate::sync_spent::shard_sync(filter, attempt).await
     }
 
     async fn get_app_shard_frame(
@@ -2864,6 +2878,187 @@ mod archive_routing_tests {
 
     /// An archive's peer listener serving `source`'s trees.
     async fn archive_of(source: Arc<quil_hypergraph::HypergraphCrdt>) -> String {
+        archive_serving(Arc::new(crate::master_node::grpc::CrdtForestServer(source))).await
+    }
+
+    /// How long a [`CountedArchive`] takes to find a root, and again to serve
+    /// the first tree node: each longer than the rest of its walk.
+    const WALK_WAITS: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// An archive's trees, counting the bytes of the blobs, and apart from
+    /// them of the tree nodes and leaves, it serves.
+    struct CountedArchive {
+        trees: crate::master_node::grpc::CrdtForestServer,
+        served: Arc<std::sync::atomic::AtomicU64>,
+        walked: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl CountedArchive {
+        fn walked(&self, bytes: usize) {
+            let before = self
+                .walked
+                .fetch_add(bytes as u64, std::sync::atomic::Ordering::SeqCst);
+            if before == 0 {
+                std::thread::sleep(WALK_WAITS);
+            }
+        }
+    }
+
+    impl quil_rpc::global_service::ForestServer for CountedArchive {
+        fn serve_node(&self, shard_id: &[u8], phase: u32, node_key: &[u8]) -> Option<Vec<u8>> {
+            let node = self.trees.serve_node(shard_id, phase, node_key)?;
+            self.walked(node.len());
+            Some(node)
+        }
+        fn serve_value(
+            &self,
+            shard_id: &[u8],
+            phase: u32,
+            version: u64,
+            key_hash: [u8; 32],
+        ) -> Option<Vec<u8>> {
+            let leaf = self.trees.serve_value(shard_id, phase, version, key_hash)?;
+            self.walked(leaf.len());
+            Some(leaf)
+        }
+        fn serve_head(&self, shard_id: &[u8], phase: u32) -> Option<(u64, [u8; 32])> {
+            self.trees.serve_head(shard_id, phase)
+        }
+        fn serve_preimage(
+            &self,
+            shard_id: &[u8],
+            phase: u32,
+            key_hash: [u8; 32],
+        ) -> Option<Vec<u8>> {
+            self.trees.serve_preimage(shard_id, phase, key_hash)
+        }
+        fn serve_vertex_blob(
+            &self,
+            shard_key: &[u8],
+            phase: u32,
+            id: &[u8],
+            version: Option<u64>,
+        ) -> Option<Vec<u8>> {
+            let blob = self
+                .trees
+                .serve_vertex_blob(shard_key, phase, id, version)?;
+            self.served
+                .fetch_add(blob.len() as u64, std::sync::atomic::Ordering::SeqCst);
+            Some(blob)
+        }
+        fn serve_leaves(
+            &self,
+            shard_id: &[u8],
+            phase: u32,
+            version: u64,
+            first: &[u8; 32],
+            last: &[u8; 32],
+            after: Option<&[u8; 32]>,
+        ) -> Option<(Vec<([u8; 32], Vec<u8>)>, bool)> {
+            let page = self
+                .trees
+                .serve_leaves(shard_id, phase, version, first, last, after)?;
+            self.walked(page.0.iter().map(|(_, leaf)| 32 + leaf.len()).sum());
+            Some(page)
+        }
+        fn resolve_root(&self, shard_id: &[u8], phase: u32, root: [u8; 32]) -> Option<(u64, u64)> {
+            std::thread::sleep(WALK_WAITS);
+            self.trees.resolve_root(shard_id, phase, root)
+        }
+        fn serve_app_manifest(
+            &self,
+            app_address: &[u8],
+            phase: u32,
+            app_root: [u8; 32],
+        ) -> Option<Vec<(Vec<u8>, [u8; 32], u64)>> {
+            self.trees.serve_app_manifest(app_address, phase, app_root)
+        }
+    }
+
+    /// The line of a synced shard counts the bytes the archive served for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_synced_shards_line_counts_the_bytes_the_archive_served() {
+        use crate::sync_spent::tests::{field, Lines};
+        use tracing::instrument::WithSubscriber as _;
+        let app = [7u8; 32];
+        let tree = || {
+            let db = quil_store::RocksDb::open_in_memory().unwrap();
+            let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+            let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+                store.clone(),
+                Arc::new(quil_types::crypto::NoopInclusionProver),
+            ));
+            crdt.set_forest(quil_forest::Forest::with_namespace(
+                db.inner(),
+                quil_store::FOREST_NAMESPACE,
+            ));
+            crdt.set_unified_tree(true);
+            (db, store, crdt)
+        };
+        let (_source_db, _, source) = tree();
+        // More than one request's worth of blobs, of unequal sizes.
+        for i in 0..300u16 {
+            let mut data_address = [0x5a; 32];
+            data_address[..2].copy_from_slice(&i.to_be_bytes());
+            let at = quil_hypergraph::Location {
+                app_address: app,
+                data_address,
+            };
+            source
+                .add_vertex(&at, &vec![1; 1 + usize::from(i)])
+                .unwrap();
+        }
+        source.commit(1).unwrap();
+        let roots = source.capture_committed_shard(&app).unwrap().roots;
+        let roots = roots.map(|root| root.to_vec()).to_vec();
+        let served = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let walked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let archive = Arc::new(CountedArchive {
+            trees: crate::master_node::grpc::CrdtForestServer(source),
+            served: served.clone(),
+            walked: walked.clone(),
+        });
+
+        let (_db, hg_store, crdt) = tree();
+        let syncer = ProdProverTreeSyncer {
+            master_stream_addr: archive_serving(archive).await,
+            hg_store,
+            crdt,
+            falcon_signing_key: quil_p2p::generate_falcon_signing_key(),
+            archive_pool: None,
+            discover_archives_from_master: false,
+        };
+        let lines = Lines::default();
+        let synced = syncer
+            .sync_shard_tree(&app, &roots)
+            .with_subscriber(lines.subscriber())
+            .await;
+        assert!(synced.unwrap());
+        let synced = lines.with("app shard synced");
+        assert_eq!(synced.len(), 1, "{synced:?}");
+        let served = served.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(served > 0, "the archive served no blob");
+        assert_eq!(
+            field(&synced[0], "fetched_bytes"),
+            served,
+            "not the bytes the archive served"
+        );
+        assert_eq!(field(&synced[0], "leaves"), 300);
+        let walked = walked.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(walked > 0, "the archive served no tree node");
+        assert_eq!(
+            field(&synced[0], "walk_bytes"),
+            walked,
+            "not the tree nodes the archive served"
+        );
+        assert!(
+            u128::from(field(&synced[0], "walk_ms")) >= 2 * WALK_WAITS.as_millis(),
+            "a wait for the root or for a tree node was lost: {synced:?}"
+        );
+    }
+
+    /// An archive's peer listener over `trees`.
+    async fn archive_serving(trees: Arc<dyn quil_rpc::global_service::ForestServer>) -> String {
         use quil_types::proto::global::{global_service_server::GlobalServiceServer, GlobalFrame};
         struct NoFrames;
         impl quil_rpc::FrameLookup for NoFrames {
@@ -2882,8 +3077,7 @@ mod archive_routing_tests {
             let stream = quil_rpc::pqnoise_channel::pq_server_handshake(tcp, &key).await;
             Some((stream, (listener, key)))
         });
-        let service = quil_rpc::GlobalRpcServer::new(Arc::new(NoFrames))
-            .with_forest_server(Arc::new(crate::master_node::grpc::CrdtForestServer(source)));
+        let service = quil_rpc::GlobalRpcServer::new(Arc::new(NoFrames)).with_forest_server(trees);
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(GlobalServiceServer::new(service))
