@@ -894,16 +894,21 @@ impl ParentSource {
 }
 
 /// Whether `error` says only that the read cannot be made now: a private
-/// execution is busy, stopped or overtaken by the tip, or a state sync
-/// installs GLOBAL's records.
+/// execution is busy, stopped, overtaken by the tip or without a free proof
+/// worker, or a state sync installs GLOBAL's records.
 fn passes(error: &QuilError) -> bool {
     execution_wait(error).is_some()
         || error.is_parent_executing()
+        || quil_execution::token_intrinsic::is_proof_worker_busy(error)
         || handoff::global_sync_in_progress(error)
 }
 
+/// Whether a stored record could not be read, or does not decode.
 fn is_storage(error: &QuilError) -> bool {
-    matches!(error, QuilError::Store(_) | QuilError::Io(_))
+    matches!(
+        error,
+        QuilError::Store(_) | QuilError::Io(_) | QuilError::Serialization(_)
+    )
 }
 
 /// `with_disk` when `error` is a storage error, else `stores`.

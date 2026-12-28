@@ -92,6 +92,8 @@ struct Case {
     above: ProposalContext,
     /// The body of the seal to repeat.
     first: Vec<u8>,
+    /// The bodies this member holds.
+    blocks: BlockStore,
     waits: Arc<ResealWaits>,
     /// The seconds this member's own clock shows.
     clock: Arc<AtomicU64>,
@@ -234,6 +236,7 @@ impl Case {
             request,
             above,
             first: bytes,
+            blocks: store,
             waits,
             clock,
             committed: 3,
@@ -248,15 +251,7 @@ impl Case {
 
     /// Whether the seal is repeated now, by the leader and by the voters.
     fn repeats(&self) -> bool {
-        let seal = Seal {
-            request: self.request,
-            session: self.session.id().unwrap(),
-            view: self.above.view,
-            checkpoint: Checkpoint {
-                view: self.above.parent_view,
-                ..self.checkpoint.clone()
-            },
-        };
+        let seal = self.repetition();
         let (digest, bytes) = (digest_from_identity(seal.digest()), seal.encode());
         let vote = self
             .proposer
@@ -272,6 +267,19 @@ impl Case {
                 assert_eq!(vote, Err(deferral), "a voter waits as the leader does");
                 false
             }
+        }
+    }
+
+    /// The seal that repeats the one to repeat now.
+    fn repetition(&self) -> Seal {
+        Seal {
+            request: self.request,
+            session: self.session.id().unwrap(),
+            view: self.above.view,
+            checkpoint: Checkpoint {
+                view: self.above.parent_view,
+                ..self.checkpoint.clone()
+            },
         }
     }
 
@@ -457,16 +465,21 @@ fn the_cap_counts_from_the_notarization_of_a_seal_without_its_body() {
     cap_counts_from_the_notarization(false);
 }
 
-fn cap_counts_from_the_notarization(held: bool) {
-    use quil_cw_consensus::adapters::FrameFinalizer as _;
-    let case = Case::drained(Closing::Split, 0);
-    let finalizer = crate::cw_app_seams::AppSeamFinalizer::new(
+/// The shard's finalizer, which is told of `case`'s notarizations.
+fn finalizer(case: &Case) -> crate::cw_app_seams::AppSeamFinalizer {
+    crate::cw_app_seams::AppSeamFinalizer::new(
         Arc::new(|_| panic!("a seal is no data frame")),
         Arc::new(|_, _, _, _| true),
         BlockStore::new(),
         case.session.filter.clone(),
     )
-    .with_reseal_waits(case.session.id().unwrap(), case.waits.clone());
+    .with_reseal_waits(case.session.id().unwrap(), case.waits.clone())
+}
+
+fn cap_counts_from_the_notarization(held: bool) {
+    use quil_cw_consensus::adapters::FrameFinalizer as _;
+    let case = Case::drained(Closing::Split, 0);
+    let finalizer = finalizer(&case);
     let cap = RESEAL_WAIT_CAP.as_secs();
     case.clock.store(7, Ordering::Relaxed);
     let seal = held.then(|| case.first.clone());
@@ -475,6 +488,41 @@ fn cap_counts_from_the_notarization(held: bool) {
     assert!(!case.repeats(), "before the cap");
     case.clock.store(7 + cap, Ordering::Relaxed);
     assert!(case.repeats(), "the cap counts from the notarization");
+}
+
+/// The first seal was notarized without its body here, and this member was
+/// never asked to repeat it. The seal that repeated it was notarized and not
+/// finalized either: the cap still counts from the first one's notarization,
+/// whether the second's body was here when it was notarized or came later.
+#[test]
+fn the_cap_counts_from_the_first_seal_when_its_repetition_is_repeated() {
+    use quil_cw_consensus::adapters::FrameFinalizer as _;
+    let cap = RESEAL_WAIT_CAP.as_secs();
+    for late in [false, true] {
+        let mut case = Case::drained(Closing::Split, 0);
+        let finalizer = finalizer(&case);
+        case.clock.store(7, Ordering::Relaxed);
+        finalizer.on_notarized(case.above.parent_view, case.above.parent, None);
+
+        let second = case.repetition();
+        let (digest, bytes) = (digest_from_identity(second.digest()), second.encode());
+        case.clock.store(7 + cap / 2, Ordering::Relaxed);
+        finalizer.on_notarized(second.view, digest, (!late).then(|| bytes.clone()));
+        case.blocks.seal(digest, bytes);
+        case.above = ProposalContext {
+            view: second.view + 1,
+            parent_view: second.view,
+            parent: digest,
+            ..case.above
+        };
+        case.clock.store(7 + cap - 1, Ordering::Relaxed);
+        assert!(!case.repeats(), "body late {late}: before the cap");
+        case.clock.store(7 + cap, Ordering::Relaxed);
+        assert!(
+            case.repeats(),
+            "body late {late}: the cap counts from the first notarization"
+        );
+    }
 }
 
 const UNREAD_BODY: &str = "cannot read whether a frame GLOBAL has not executed has requests";
@@ -658,6 +706,13 @@ fn an_executing_parent_is_waited_for() {
     waits_for_a_passing_error(|| QuilError::ParentExecuting("the tip moved".into()));
 }
 
+#[test]
+fn a_busy_proof_worker_is_waited_for() {
+    waits_for_a_passing_error(|| {
+        QuilError::ExecutionUnavailable(quil_execution::token_intrinsic::PROOF_WORKER_BUSY.into())
+    });
+}
+
 /// The checkpoint commits between the read of its header and its execution,
 /// which then fails: its header is read again.
 #[test]
@@ -726,10 +781,14 @@ fn a_membership_change_does_not_wait_for_a_global_sync() {
 #[test]
 fn a_storage_error_is_not_waited_for() {
     type Failure = fn() -> QuilError;
-    let failures: [(Failure, bool); 3] = [
+    let failures: [(Failure, bool); 4] = [
         (|| QuilError::Store("corrupt block".into()), true),
         (
             || QuilError::Io(std::io::Error::other("unreadable sector")),
+            true,
+        ),
+        (
+            || QuilError::Serialization("undecodable record".into()),
             true,
         ),
         (|| unavailable("the frame does not execute"), false),
@@ -752,18 +811,33 @@ fn a_storage_error_is_not_waited_for() {
 }
 
 /// Nor does an execution that is busy hide that the checkpoint's own frame
-/// cannot be read.
+/// cannot be read, or that what is stored of it does not decode.
 #[test]
 fn a_storage_error_is_named_while_the_execution_is_busy() {
+    named_while_the_execution_is_busy(
+        |shard| shard.fail_header_reads(true),
+        "injected header read failure",
+    );
+}
+
+#[test]
+fn an_undecodable_header_is_named_while_the_execution_is_busy() {
+    named_while_the_execution_is_busy(
+        |shard| shard.garble_headers(),
+        "injected undecodable header",
+    );
+}
+
+fn named_while_the_execution_is_busy(fail: fn(&InMemoryClockStore), text: &str) {
     let logs = crate::outage::test_logs::CapturedLogs::default();
     let _logs = logs.install();
     let case = Case::drained(Closing::Split, 0);
     case.unexecuted(|| QuilError::PrivateExecutionBusy("all are taken".into()));
-    case.shard.fail_header_reads(true);
+    fail(&case.shard);
     assert!(case.repeats(), "nothing to wait for");
     let lines = logs.lines_with(UNREAD_CHECKPOINT);
     assert_eq!(lines.len(), 1, "one bounded line: {lines:?}");
-    for text in ["injected header read failure", DISK] {
+    for text in [text, DISK] {
         assert!(lines[0].contains(text), "{text} missing: {lines:?}");
     }
 }

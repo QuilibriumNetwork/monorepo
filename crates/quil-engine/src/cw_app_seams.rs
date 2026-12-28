@@ -3268,9 +3268,9 @@ impl AppSeamFinalizer {
 }
 
 impl FrameFinalizer for AppSeamFinalizer {
-    fn on_notarized(&self, _view: u64, digest: Digest, bytes: Option<Vec<u8>>) {
+    fn on_notarized(&self, view: u64, digest: Digest, bytes: Option<Vec<u8>>) {
         if let Some((session, waits)) = self.reseal_waits.as_ref() {
-            waits.seal_notarized(*session, &digest, bytes.as_deref());
+            waits.seal_notarized(*session, view, &digest, bytes.as_deref());
         }
         let Some(bytes) = bytes else { return };
         let Some(frame) = decode_app_frame(&bytes) else {
