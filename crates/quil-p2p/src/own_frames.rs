@@ -1,6 +1,7 @@
 //! What the large GLOBAL frames this node publishes cost it to send: the
-//! copies queued, the copies its queue timeouts dropped, and how long the
-//! last copy took to leave.
+//! copies queued, the copies its queue timeouts dropped, and how long half,
+//! nine tenths and the last of them took to leave. The last copy alone shows
+//! only the slowest peer.
 //!
 //! The pubsub behaviour and its connections report each copy (see
 //! [`libp2p::gossipsub::TrafficObserver`]); only frames this node published
@@ -35,6 +36,31 @@ struct Frame {
     written: u64,
     /// From the publish to the last byte of the last first copy written.
     last_byte: Duration,
+    /// From the publish until half of the first copies were written.
+    half: Option<Duration>,
+    /// From the publish until nine tenths of the first copies were written.
+    nine_tenths: Option<Duration>,
+}
+
+impl Frame {
+    /// The shares are of all first copies, dropped ones too, so a copy queued
+    /// after others were written clears the marks.
+    fn first_copy_queued(&mut self) {
+        self.first_copies += 1;
+        self.half = None;
+        self.nine_tenths = None;
+    }
+
+    fn first_copy_written(&mut self, taken: Duration) {
+        self.written += 1;
+        self.last_byte = self.last_byte.max(taken);
+        if self.written * 2 >= self.first_copies {
+            self.half.get_or_insert(taken);
+        }
+        if self.written * 10 >= self.first_copies * 9 {
+            self.nine_tenths.get_or_insert(taken);
+        }
+    }
 }
 
 /// The large GLOBAL frames this node published and has not yet reported.
@@ -59,6 +85,19 @@ pub(crate) struct OwnFramesReport {
     /// The median and the largest of the frames' times from the publish to
     /// the last byte of their first copies; `None` when none was written.
     pub last_byte: Option<(Duration, Duration)>,
+    /// The median of the frames' times from the publish until half of their
+    /// first copies were written, over the frames that got there.
+    pub half: Option<Duration>,
+    /// The same for nine tenths.
+    pub nine_tenths: Option<Duration>,
+    /// Frames left out of `nine_tenths`: too few of their copies were written.
+    pub below_nine_tenths: u64,
+}
+
+/// The lower median of `times`, sorted here; `None` without any.
+fn median(times: &mut [Duration]) -> Option<Duration> {
+    times.sort_unstable();
+    times.get(times.len().saturating_sub(1) / 2).copied()
 }
 
 impl OwnFrames {
@@ -86,6 +125,8 @@ impl OwnFrames {
                 forward_timeouts: 0,
                 written: 0,
                 last_byte: Duration::ZERO,
+                half: None,
+                nine_tenths: None,
             };
             frames.insert(message.into(), frame);
         }
@@ -101,14 +142,13 @@ impl OwnFrames {
             return;
         };
         match event {
-            CopyEvent::Published => frame.first_copies += 1,
+            CopyEvent::Published => frame.first_copy_queued(),
             CopyEvent::Answered => frame.answers += 1,
             CopyEvent::PublishTimedOut => frame.publish_timeouts += 1,
             CopyEvent::ForwardTimedOut => frame.forward_timeouts += 1,
             CopyEvent::Written => {
-                frame.written += 1;
                 let taken = now.saturating_duration_since(frame.published);
-                frame.last_byte = frame.last_byte.max(taken);
+                frame.first_copy_written(taken);
             }
         }
     }
@@ -117,6 +157,8 @@ impl OwnFrames {
     pub(crate) fn take(&self, now: Instant) -> Option<OwnFramesReport> {
         let mut report = OwnFramesReport::default();
         let mut last_bytes = Vec::new();
+        let mut halves = Vec::new();
+        let mut nine_tenths = Vec::new();
         self.frames().retain(|_, frame| {
             if now.saturating_duration_since(frame.published) < SETTLED {
                 return true;
@@ -134,13 +176,15 @@ impl OwnFrames {
                 if frame.written > 0 {
                     last_bytes.push(frame.last_byte);
                 }
+                halves.extend(frame.half);
+                nine_tenths.extend(frame.nine_tenths);
+                report.below_nine_tenths += u64::from(frame.nine_tenths.is_none());
             }
             false
         });
-        last_bytes.sort_unstable();
-        report.last_byte = last_bytes
-            .last()
-            .map(|max| (last_bytes[(last_bytes.len() - 1) / 2], *max));
+        report.last_byte = median(&mut last_bytes).zip(last_bytes.last().copied());
+        report.half = median(&mut halves);
+        report.nine_tenths = median(&mut nine_tenths);
         (report.frames > 0).then_some(report)
     }
 }
@@ -159,9 +203,13 @@ impl OwnFramesReport {
             first_copies_unfinished = self.unfinished,
             publish_to_last_byte_p50_ms = self.last_byte.map(|(p50, _)| ms(p50)),
             publish_to_last_byte_max_ms = self.last_byte.map(|(_, max)| ms(max)),
+            publish_to_half_copies_p50_ms = self.half.map(ms),
+            publish_to_nine_tenths_copies_p50_ms = self.nine_tenths.map(ms),
+            frames_below_nine_tenths = self.below_nine_tenths,
             "GLOBAL frames above 256 KiB this node published: copies sent at once and to peers \
-             that asked, and per frame the time until its last first copy was handed to its \
-             connection; a frame is counted once it is a minute old"
+             that asked, and per frame the time until half, nine tenths and the last of its first \
+             copies were handed to their connections (a late last copy alone is a slow peer); a \
+             frame is counted once it is a minute old"
         );
     }
 }
