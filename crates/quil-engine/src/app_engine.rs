@@ -13844,9 +13844,8 @@ impl AppConsensusEngine {
                     let filter = hex::encode(&self.filter);
                     let last_reported = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     Arc::new(move |context: quil_cw_consensus::adapters::ProposalContext| {
-                        parents
-                            .prepare(context.parent, context.parent_view)
-                            .and_then(|parent| source.read_private(context, &parent))
+                        source
+                            .execute_private(&parents, context)
                             .inspect_err(|error| {
                                 // Another parent's execution runs, or this
                                 // one was stopped: the consensus step says so
