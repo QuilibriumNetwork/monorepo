@@ -24,10 +24,10 @@ const NETWORK: u8 = 1;
 const NETWORK_ID: [u8; 32] = [1; 32];
 /// The shard frame every test executes, and the GLOBAL frames it may cite.
 const FRAME: u64 = 3;
-const CITED: u64 = 9;
+pub(super) const CITED: u64 = 9;
 const LATER: u64 = 10;
 
-fn app() -> [u8; 32] {
+pub(super) fn app() -> [u8; 32] {
     quil_execution::hypergraph_intrinsic::hypergraph_base_domain()
 }
 
@@ -36,6 +36,40 @@ impl quil_execution::hypergraph_intrinsic::HypergraphConfigResolver for Resolver
     fn write_public_key(&self, _domain: &[u8]) -> Option<Vec<u8>> {
         Some(self.0.clone())
     }
+}
+
+/// A manager of the shard in `crdt` that admits the paid writes ([`paid`])
+/// signed with `write_key`, reading the GLOBAL frames they cite from `clock`.
+pub(super) fn paying_manager(
+    crdt: Arc<quil_hypergraph::HypergraphCrdt>,
+    clock: Arc<dyn quil_types::store::ClockStore>,
+    write_key: &[u8],
+) -> Arc<quil_execution::ExecutionEngineManager> {
+    let crypto = quil_execution::testing::NoopExecutionCrypto::new();
+    let manager = quil_execution::ExecutionEngineManager::new(
+        Arc::new(quil_types::crypto::NoopInclusionProver),
+        Arc::new(crate::test_support::AcceptAllKeyManager),
+        crdt,
+        crypto.circuit_compiler.clone(),
+        clock.clone(),
+        Arc::new(Resolver(write_key.to_vec())),
+        false, // application mode
+    )
+    .with_global_clock_store(clock)
+    .unwrap()
+    .with_pricing_network(NETWORK);
+    Arc::new(manager)
+}
+
+/// Whether the shard in `crdt` holds the marker that settlement `receipt`
+/// was consumed.
+pub(super) fn consumed(crdt: &Arc<quil_hypergraph::HypergraphCrdt>, receipt: &[u8; 32]) -> bool {
+    let disc = quil_execution::hypergraph_state::vertex_adds_discriminator().unwrap();
+    let view = quil_execution::hypergraph_state::HypergraphState::new(crdt.clone());
+    let marker = consumption_marker(&app(), receipt).unwrap();
+    view.get(&app(), &marker, &disc)
+        .unwrap()
+        .is_some_and(|blob| is_consumption_marker(&blob))
 }
 
 /// One replica of the shard: its own store, CRDT, GLOBAL clock and manager.
@@ -54,24 +88,12 @@ impl Replica {
             Arc::new(quil_types::crypto::NoopInclusionProver),
         ));
         let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
-        let crypto = quil_execution::testing::NoopExecutionCrypto::new();
-        let manager = quil_execution::ExecutionEngineManager::new(
-            Arc::new(quil_types::crypto::NoopInclusionProver),
-            Arc::new(crate::test_support::AcceptAllKeyManager),
-            crdt.clone(),
-            crypto.circuit_compiler.clone(),
-            clock.clone(),
-            Arc::new(Resolver(write_key.to_vec())),
-            false, // application mode
-        )
-        .with_global_clock_store(clock.clone())
-        .unwrap()
-        .with_pricing_network(NETWORK);
+        let manager = paying_manager(crdt.clone(), clock.clone(), write_key);
         Self {
             store,
             crdt,
             clock,
-            manager: Arc::new(manager),
+            manager,
         }
     }
 
@@ -120,27 +142,22 @@ impl Replica {
     }
 
     fn consumed(&self, receipt: &[u8; 32]) -> bool {
-        let disc = quil_execution::hypergraph_state::vertex_adds_discriminator().unwrap();
-        let view = quil_execution::hypergraph_state::HypergraphState::new(self.crdt.clone());
-        let marker = consumption_marker(&app(), receipt).unwrap();
-        view.get(&app(), &marker, &disc)
-            .unwrap()
-            .is_some_and(|blob| is_consumption_marker(&blob))
+        consumed(&self.crdt, receipt)
     }
 }
 
 /// A paid write: a signed vertex add at `data_address`, funded by a GLOBAL
 /// settlement record proven at the root of GLOBAL frame `cited`.
-struct Paid {
-    bundle: MessageBundle,
-    canonical: Vec<u8>,
-    receipt: [u8; 32],
-    settlement: u128,
+pub(super) struct Paid {
+    pub(super) bundle: MessageBundle,
+    pub(super) canonical: Vec<u8>,
+    pub(super) receipt: [u8; 32],
+    pub(super) settlement: u128,
     /// The GLOBAL frame whose prover root proves the record.
-    global: GlobalFrame,
+    pub(super) global: GlobalFrame,
 }
 
-fn paid(
+pub(super) fn paid(
     signer: &quil_crypto::FalconSigner,
     data_address: u8,
     receipt: [u8; 32],
