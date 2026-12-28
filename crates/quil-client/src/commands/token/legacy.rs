@@ -773,7 +773,9 @@ pub(crate) fn record_shielded(
 
 /// Add the coins `addresses` of an operation submitted at `now` (Unix
 /// seconds) to the journal `name` in the config directory `dir`, as
-/// [`record_shielded`] does for shield-all's.
+/// [`record_shielded`] does for shield-all's. It holds the journal's lock
+/// ([`lock_beside`](crate::file_lock::lock_beside)) from its read to its
+/// write, so two qclient processes never lose each other's coins.
 #[cfg(feature = "native-proof")]
 pub(crate) fn record_journaled(
     dir: &Path,
@@ -783,6 +785,7 @@ pub(crate) fn record_journaled(
 ) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let path = dir.join(name);
+    let _lock = crate::file_lock::lock_beside(&path, crate::file_lock::LOCK_WAIT)?;
     let mut journal = match std::fs::read_to_string(&path) {
         Ok(journal) => journal,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),

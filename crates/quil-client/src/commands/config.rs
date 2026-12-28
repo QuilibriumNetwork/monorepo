@@ -96,14 +96,15 @@ fn render(
 }
 
 fn public_rpc(value: Option<&str>) -> anyhow::Result<()> {
-    let mut cfg = config::load()?;
-    match value.map(|v| v.to_lowercase()) {
-        Some(v) if v == "true" => cfg.public_rpc = true,
-        Some(v) if v == "false" => cfg.public_rpc = false,
-        Some(v) => anyhow::bail!("Invalid value '{v}'. Please use 'true' or 'false'."),
-        None => cfg.public_rpc = !cfg.public_rpc,
-    }
-    config::save(&cfg)?;
+    let cfg = config::update(|cfg| {
+        match value.map(|v| v.to_lowercase()) {
+            Some(v) if v == "true" => cfg.public_rpc = true,
+            Some(v) if v == "false" => cfg.public_rpc = false,
+            Some(v) => anyhow::bail!("Invalid value '{v}'. Please use 'true' or 'false'."),
+            None => cfg.public_rpc = !cfg.public_rpc,
+        }
+        Ok(())
+    })?;
     let status = if cfg.public_rpc {
         "enabled"
     } else {
@@ -116,21 +117,22 @@ fn public_rpc(value: Option<&str>) -> anyhow::Result<()> {
 }
 
 fn set_custom_rpc(value: Option<&str>) -> anyhow::Result<()> {
-    let mut cfg = config::load()?;
     let value = value.ok_or_else(|| {
         anyhow::anyhow!(
             "No argument provided. Please provide a valid URL or 'clear' to clear the custom RPC setting."
         )
     })?;
 
-    if value == "clear" {
-        cfg.custom_rpc = String::new();
+    let custom_rpc = if value == "clear" {
+        String::new()
     } else {
         validate_custom_rpc(value)?;
-        cfg.custom_rpc = value.to_string();
-    }
-
-    config::save(&cfg)?;
+        value.to_string()
+    };
+    config::update(|cfg| {
+        cfg.custom_rpc = custom_rpc;
+        Ok(())
+    })?;
     if value == "clear" {
         println!("Custom RPC URL cleared.");
     } else {

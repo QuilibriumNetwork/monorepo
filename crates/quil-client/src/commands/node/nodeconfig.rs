@@ -441,19 +441,18 @@ fn set(global: GlobalArgs, key: &str, value: &str) -> anyhow::Result<()> {
 }
 
 fn set_at(dir: &Path, key: &str, value: &str) -> anyhow::Result<()> {
-    let mut cfg = nodeconfig::load_existing_node_config(dir, false)?;
-
-    match key {
-        "p2p.listenMultiaddr" => cfg.p2p.listen_multiaddr = value.to_string(),
-        "listenGrpcMultiaddr" => cfg.listen_grpc_multiaddr = value.to_string(),
-        other => {
-            anyhow::bail!(
-                "Unsupported configuration key: {other}\nSupported keys: p2p.listenMultiaddr, listenGrpcMultiaddr"
-            );
+    nodeconfig::update_node_config(dir, false, |cfg| {
+        match key {
+            "p2p.listenMultiaddr" => cfg.p2p.listen_multiaddr = value.to_string(),
+            "listenGrpcMultiaddr" => cfg.listen_grpc_multiaddr = value.to_string(),
+            other => {
+                anyhow::bail!(
+                    "Unsupported configuration key: {other}\nSupported keys: p2p.listenMultiaddr, listenGrpcMultiaddr"
+                );
+            }
         }
-    }
-
-    quil_config::save_config(dir, &cfg).map_err(|e| anyhow::anyhow!("save config: {e}"))?;
+        Ok(())
+    })?;
     println!("Successfully updated {key} to {value} in {}", dir.display());
     Ok(())
 }
@@ -507,9 +506,14 @@ enum CleanOutcome {
 /// Comment out the retired settings of the config file at `path` (a
 /// symlink is followed): back it up, replace it atomically with the
 /// verified result, verify the written file again and restore the backup
-/// if that fails. Returns the resolved path and the outcome.
+/// if that fails, all under the file's lock, so another qclient's change is
+/// not lost. Returns the resolved path and the outcome.
 fn clean_config_file(path: &Path, dry_run: bool) -> anyhow::Result<(PathBuf, CleanOutcome)> {
-    let path = std::fs::canonicalize(path).with_context(|| format!("find {}", path.display()))?;
+    let named = path;
+    let path = std::fs::canonicalize(named).with_context(|| format!("find {}", named.display()))?;
+    let _lock = (!dry_run)
+        .then(|| crate::file_lock::lock_beside(named, crate::file_lock::LOCK_WAIT))
+        .transpose()?;
     let original =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let cleaned = quil_config::clean_retired_keys(&original)
@@ -1014,7 +1018,7 @@ mod tests {
             CleanOutcome::NothingToClean
         );
         let entries = std::fs::read_dir(dir.path()).unwrap().count();
-        assert_eq!(entries, 2, "config.yml and its backup only");
+        assert_eq!(entries, 3, "config.yml, its lock and its backup only");
     }
 
     /// A new backup swapped for a link before it gets its mode: the file the
@@ -1055,12 +1059,14 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), RETIRED);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         let refused = "p2p:\n  network: 1\n  d: &degree 8\n";
         std::fs::write(&path, refused).unwrap();
         let error = clean_config_file(&path, false).unwrap_err().to_string();
         assert!(error.contains("cannot safely change p2p.d"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), refused);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let entries = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(entries, 2, "config.yml and its lock only");
     }
 
     /// A symlinked config directory is followed: the target file is
@@ -1094,5 +1100,35 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    /// A/B reproducer: `node config set` wrote back the whole config it had
+    /// read, so two at once put back each other's old value.
+    #[test]
+    fn concurrent_sets_lose_no_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.yml"), "p2p:\n  network: 1\n").unwrap();
+        let mut lost = 0;
+        for round in 0..30 {
+            let p2p = format!("/ip4/127.0.0.1/udp/{}/quic-v1", 9_000 + round);
+            let grpc = format!("/ip4/127.0.0.1/tcp/{}", 9_000 + round);
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                for (key, value) in [
+                    ("p2p.listenMultiaddr", &p2p),
+                    ("listenGrpcMultiaddr", &grpc),
+                ] {
+                    let (dir, start) = (dir.path(), &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        set_at(dir, key, value).unwrap();
+                    });
+                }
+            });
+            let config = quil_config::load_config(dir.path()).unwrap();
+            lost += usize::from(config.p2p.listen_multiaddr != p2p);
+            lost += usize::from(config.listen_grpc_multiaddr != grpc);
+        }
+        assert_eq!(lost, 0, "concurrent sets lost node settings");
     }
 }

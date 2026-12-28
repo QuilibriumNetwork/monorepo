@@ -11,9 +11,11 @@
 //! arrival and the commit never decides it, so the wait ends then instead of
 //! at its deadline.
 //!
-//! The journal is a hint: an unreadable one holds nothing, and two commands
-//! writing at once may lose one entry, never corrupt the file. It is bounded
-//! by [`MAX_SPENDS`] entries and [`KEEP`].
+//! The journal is a hint: an unreadable one holds nothing. Each change holds
+//! its lock ([`lock_beside`](crate::file_lock::lock_beside)), so two commands
+//! writing at once lose no entry: a lost one would offer its coins again and
+//! leave its wait without the inputs to watch. It is bounded by
+//! [`MAX_SPENDS`] entries and [`KEEP`].
 //!
 //! Two older journals leave out coins for the same window
 //! ([`SUBMITTED_EXCLUSION_SECS`](super::super::legacy::SUBMITTED_EXCLUSION_SECS)):
@@ -211,8 +213,24 @@ impl PendingSpends {
     }
 
     /// Keep the entries `keep` takes that are under [`KEEP`] old at `now`,
-    /// the newest [`MAX_SPENDS`] of them.
+    /// the newest [`MAX_SPENDS`] of them, `add` included.
     fn rewrite(&self, now: u64, keep: impl Fn(&PendingSpend) -> bool, add: Option<PendingSpend>) {
+        // A hint: a journal that cannot be written holds nothing back.
+        if let Err(error) = self.try_rewrite(now, keep, add) {
+            super::super::output::detail(format!(
+                "Could not update the pending-spend journal {}: {error}",
+                self.path.display()
+            ));
+        }
+    }
+
+    fn try_rewrite(
+        &self,
+        now: u64,
+        keep: impl Fn(&PendingSpend) -> bool,
+        add: Option<PendingSpend>,
+    ) -> anyhow::Result<()> {
+        let _lock = crate::file_lock::lock_beside(&self.path, crate::file_lock::LOCK_WAIT)?;
         let mut spends: Vec<PendingSpend> = self
             .read()
             .into_iter()
@@ -222,13 +240,8 @@ impl PendingSpends {
         let excess = spends.len().saturating_sub(MAX_SPENDS);
         spends.drain(..excess);
         let body: String = spends.iter().map(|spend| spend.encode() + "\n").collect();
-        // A hint: a journal that cannot be written holds nothing back.
-        if let Err(error) = quil_config::atomic_write(&self.path, body.as_bytes(), 0o600) {
-            super::super::output::detail(format!(
-                "Could not update the pending-spend journal {}: {error}",
-                self.path.display()
-            ));
-        }
+        quil_config::atomic_write(&self.path, body.as_bytes(), 0o600)?;
+        Ok(())
     }
 
     /// Add `spend`, replacing an entry of the same operation.
@@ -806,5 +819,34 @@ mod tests {
         );
         std::fs::write(directory.path().join(FILE), "not a line\n").unwrap();
         assert!(spends.read().is_empty());
+    }
+
+    /// A/B reproducer: two commands recording at once lost each other's
+    /// spends, so their coins were offered again.
+    #[test]
+    fn concurrent_records_lose_no_pending_spend() {
+        const WRITERS: u8 = 6;
+        const ROUNDS: u8 = 10;
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::sync::Barrier::new(WRITERS.into());
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let (dir, start) = (dir.path(), &start);
+                scope.spawn(move || {
+                    let pending = PendingSpends::at(dir);
+                    start.wait();
+                    for r in 0..ROUNDS {
+                        pending.record(spend(w * ROUNDS + r, 1_000, &[w]));
+                    }
+                });
+            }
+        });
+        let kept: std::collections::BTreeSet<u8> = PendingSpends::at(dir.path())
+            .read()
+            .iter()
+            .map(|spend| spend.operation[0])
+            .collect();
+        let lost = usize::from(WRITERS * ROUNDS) - kept.len();
+        assert_eq!(lost, 0, "concurrent records lost pending spends");
     }
 }

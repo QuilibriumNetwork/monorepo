@@ -11,6 +11,7 @@ mod bounded_command;
 pub mod cli;
 pub mod config;
 pub mod context;
+mod file_lock;
 mod install_tree;
 pub mod keys;
 pub mod nodeconfig;

@@ -89,7 +89,9 @@ impl ActionLog {
     }
 
     /// Append one record of `kind` and `phase` with `fields` (an object),
-    /// stamped with the time (`ts`, Unix seconds).
+    /// stamped with the time (`ts`, Unix seconds). It holds the log's lock,
+    /// so a rewrite of [`Self::bound`] drops no record another qclient
+    /// appends meanwhile.
     #[cfg(any(test, feature = "native-proof"))]
     pub(crate) fn append(
         &self,
@@ -107,6 +109,11 @@ impl ActionLog {
         line.push('\n');
         private::ensure_dir(&self.dir)?;
         let path = self.path();
+        let _lock = crate::file_lock::lock_beside_as(
+            &path,
+            &format!("{DIR}/{FILE}"),
+            crate::file_lock::LOCK_WAIT,
+        )?;
         self.bound(&path, now, line.len() as u64)?;
         private::open_append(&path)?.write_all(line.as_bytes())?;
         Ok(())
@@ -1171,5 +1178,69 @@ mod tests {
         let kept = records(&log);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0]["batches"], 1);
+    }
+
+    /// A/B reproducer: an append that trimmed the log rewrote it from an
+    /// earlier read, dropping the record another qclient appended meanwhile.
+    /// Each round starts with the log at its size bound, so every append
+    /// that finds it so parses thousands of records between its read and
+    /// its rewrite. The writers start spread over half the time a trim
+    /// takes: a rewrite syncs before its append, so writers in step would
+    /// all have rewritten the log before the first appends. Half the bound
+    /// holds a whole round, so no trim may drop one of its records.
+    #[test]
+    fn concurrent_appends_lose_no_record_to_a_trim() {
+        const WRITERS: u32 = 6;
+        const ROUNDS: u32 = 5;
+        let config = tempfile::tempdir().unwrap();
+        let mut log = ActionLog::new(config.path());
+        // Creates the log with its owner-only modes, which a write in place
+        // keeps.
+        log.append("old", "start", serde_json::json!({})).unwrap();
+        let old = std::fs::read_to_string(log.path()).unwrap().repeat(20_000);
+        log.max_bytes = old.len() as u64;
+        std::fs::write(log.path(), &old).unwrap();
+        let alone = std::time::Instant::now();
+        log.append("old", "start", serde_json::json!({})).unwrap();
+        let apart = alone.elapsed() / (2 * WRITERS);
+        let mut lost = Vec::new();
+        for round in 0..ROUNDS {
+            std::fs::write(log.path(), &old).unwrap();
+            let start = std::sync::Barrier::new(WRITERS as usize);
+            std::thread::scope(|scope| {
+                for writer in 0..WRITERS {
+                    let (log, start) = (&log, &start);
+                    scope.spawn(move || {
+                        let record = serde_json::json!({ "round": round, "writer": writer });
+                        start.wait();
+                        std::thread::sleep(apart * writer);
+                        // A refused append leaves no record: counted below.
+                        let _ = log.append("race", "start", record);
+                    });
+                }
+            });
+            let kept = std::fs::read_to_string(log.path()).unwrap();
+            assert!(kept.len() < old.len(), "round {round} trimmed nothing");
+            let kept: Vec<serde_json::Value> = kept
+                .lines()
+                .filter(|line| line.contains("race"))
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            lost.extend(
+                (0..WRITERS)
+                    .filter(|writer| {
+                        !kept
+                            .iter()
+                            .any(|r| r["round"] == round && r["writer"] == *writer)
+                    })
+                    .map(|writer| (round, writer)),
+            );
+        }
+        assert!(
+            lost.is_empty(),
+            "concurrent appends lost action log records: {} of {}, as (round, writer) {lost:?}",
+            lost.len(),
+            WRITERS * ROUNDS
+        );
     }
 }

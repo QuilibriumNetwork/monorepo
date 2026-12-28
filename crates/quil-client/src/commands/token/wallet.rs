@@ -6976,47 +6976,8 @@ fn read_prefunded_at(journal: &std::path::Path) -> anyhow::Result<Vec<PrefundedS
     Ok(text.lines().filter_map(parse).collect())
 }
 
-/// How long a change of the pre-funded settlement journal waits for another
-/// qclient's: one takes milliseconds, so only a suspended process holds the
-/// lock this long.
-#[cfg(feature = "native-proof")]
-const PREFUND_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Take the exclusive lock on `<journal>.lock` that every change of the
-/// journal holds, waiting at most `wait` for another qclient to release it;
-/// released when the returned file drops. The journal itself cannot carry
-/// the lock: each write replaces the file.
-#[cfg(feature = "native-proof")]
-fn lock_prefunded(
-    journal: &std::path::Path,
-    wait: std::time::Duration,
-) -> anyhow::Result<std::fs::File> {
-    let mut name = journal.file_name().unwrap_or_default().to_os_string();
-    name.push(".lock");
-    let path = journal.with_file_name(name);
-    let file = quil_config::open_private_create(&path, quil_config::PrivateCreate::Lock)
-        .map_err(|e| anyhow::anyhow!("lock {}: {e}", path.display()))?;
-    let start = std::time::Instant::now();
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => anyhow::ensure!(
-                start.elapsed() < wait,
-                "{} is still held by another qclient after {} ms: let it finish (a suspended \
-                 one holds it until resumed or stopped), then retry",
-                path.display(),
-                wait.as_millis()
-            ),
-            Err(std::fs::TryLockError::Error(e)) => {
-                anyhow::bail!("lock {}: {e}", path.display())
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
 /// The one way the journal at `journal` changes: under its lock
-/// ([`lock_prefunded`]), read it, let `change` change the entries, and write
+/// ([`lock_beside`](crate::file_lock::lock_beside)), read it, let `change` change the entries, and write
 /// them back if it says it did. No other qclient's change falls between the
 /// read and the write, so none is lost. Returns what `change` said.
 #[cfg(feature = "native-proof")]
@@ -7024,7 +6985,7 @@ fn update_prefunded(
     journal: &std::path::Path,
     change: impl FnOnce(&mut Vec<PrefundedSettlement>) -> bool,
 ) -> anyhow::Result<bool> {
-    let _lock = lock_prefunded(journal, PREFUND_LOCK_WAIT)?;
+    let _lock = crate::file_lock::lock_beside(journal, crate::file_lock::LOCK_WAIT)?;
     let mut entries = read_prefunded_at(journal)?;
     let changed = change(&mut entries);
     if changed {
@@ -9511,7 +9472,13 @@ impl super::shield_pacing::ShieldIo for ShieldAllIo<'_> {
         let shard =
             super::legacy::deepest_shard(&self.paths, &self.batches[index][0].address).cloned();
         let delivered = submit_operation(self.tc, &self.wallet, &mut self.client, bytes).await?;
-        record_shielded(self.tc, &self.batches[index])?;
+        record_shielded(self.tc, &self.batches[index]).map_err(|e| {
+            e.context(format!(
+                "batch {} is submitted but its coins were not recorded, so a new run would \
+                 submit them again: wait for its inclusion first",
+                index + 1
+            ))
+        })?;
         let (total, fee) = self.proved.take().unwrap_or_default();
         let submitted = ShieldEvent::Submitted {
             index: index + 1,

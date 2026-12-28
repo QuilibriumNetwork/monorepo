@@ -3,10 +3,11 @@
 //! Port of `client/utils/types.go` (`ClientConfig`) and
 //! `client/utils/clientConfig.go` (load/save/create-default).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::file_lock::{lock_beside, LOCK_WAIT};
 use crate::system::{self, InstallLayout};
 
 /// `client/utils/types.go:3` — the qclient config, serialized as YAML with
@@ -98,22 +99,54 @@ pub fn config_dir() -> anyhow::Result<PathBuf> {
 pub fn load() -> anyhow::Result<ClientConfig> {
     let path = config_path()?;
     if !path.exists() {
-        let cfg = ClientConfig::default_for_load();
-        save(&cfg)?;
-        return Ok(cfg);
+        return update_at(&path, |_| Ok(()));
     }
-    let data = std::fs::read_to_string(&path)?;
-    let cfg: ClientConfig = serde_yaml::from_str(&data)?;
+    read(&path)
+}
+
+fn read(path: &Path) -> anyhow::Result<ClientConfig> {
+    Ok(serde_yaml::from_str(&std::fs::read_to_string(path)?)?)
+}
+
+/// Let `change` change the client config, or the default if the file is
+/// missing, and save it unless `change` refuses. The file's lock is held
+/// from the read to the write, so two qclient processes never lose each
+/// other's change. Returns the config saved.
+pub fn update(
+    change: impl FnOnce(&mut ClientConfig) -> anyhow::Result<()>,
+) -> anyhow::Result<ClientConfig> {
+    update_at(&config_path()?, change)
+}
+
+fn update_at(
+    path: &Path,
+    change: impl FnOnce(&mut ClientConfig) -> anyhow::Result<()>,
+) -> anyhow::Result<ClientConfig> {
+    let _lock = lock(path)?;
+    let mut cfg = if path.exists() {
+        read(path)?
+    } else {
+        ClientConfig::default_for_load()
+    };
+    change(&mut cfg)?;
+    save(path, &cfg)?;
     Ok(cfg)
 }
 
-/// Save the client config (0644 after ensuring the dir exists at 0755).
-/// Port of `SaveClientConfig`.
-pub fn save(cfg: &ClientConfig) -> anyhow::Result<()> {
-    let dir = config_dir()?;
-    std::fs::create_dir_all(&dir)?;
+/// The lock on the client config at `path`, its directory created (0755) if
+/// missing.
+fn lock(path: &Path) -> anyhow::Result<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    lock_beside(path, LOCK_WAIT)
+}
+
+/// Save the client config (0644); the caller holds its [`lock`]. Port of
+/// `SaveClientConfig`.
+fn save(path: &Path, cfg: &ClientConfig) -> anyhow::Result<()> {
     let data = serde_yaml::to_string(cfg)?;
-    quil_config::atomic_write(&config_path()?, data.as_bytes(), 0o644)?;
+    quil_config::atomic_write(path, data.as_bytes(), 0o644)?;
     Ok(())
 }
 
@@ -121,7 +154,8 @@ pub fn save(cfg: &ClientConfig) -> anyhow::Result<()> {
 pub fn create_default() -> anyhow::Result<()> {
     let path = config_path()?;
     println!("Creating default config: {}", path.display());
-    save(&ClientConfig::default_for_create())
+    let _lock = lock(&path)?;
+    save(&path, &ClientConfig::default_for_create())
 }
 
 /// Whether the qclient config turns the private action log off; read
@@ -221,5 +255,43 @@ mod tests {
         let cfg: ClientConfig = serde_yaml::from_str("publicRpc: true\n").unwrap();
         assert!(cfg.public_rpc);
         assert!(cfg.custom_rpc.is_empty());
+    }
+
+    /// Two commands changing the client config at once each keep their
+    /// change: one setting's command writes the whole file back.
+    #[test]
+    fn concurrent_updates_lose_no_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("made").join("qclient-config.yaml");
+        let mut lost = 0;
+        for round in 0..30 {
+            let wanted = format!("round-{round}");
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let (path, start, wanted) = (&path, &start, &wanted);
+                scope.spawn(move || {
+                    start.wait();
+                    update_at(path, |cfg| {
+                        cfg.custom_rpc = wanted.clone();
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+                scope.spawn(move || {
+                    start.wait();
+                    update_at(path, |cfg| {
+                        cfg.data_dir = wanted.clone();
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            });
+            let cfg = read(&path).unwrap();
+            lost += usize::from(cfg.custom_rpc != wanted);
+            lost += usize::from(cfg.data_dir != wanted);
+        }
+        assert_eq!(lost, 0, "concurrent updates lost client settings");
+        assert!(update_at(&path, |_| anyhow::bail!("refused")).is_err());
+        assert_eq!(read(&path).unwrap().custom_rpc, "round-29");
     }
 }

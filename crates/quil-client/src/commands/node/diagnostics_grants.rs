@@ -166,17 +166,17 @@ pub fn allow(global: &GlobalArgs, args: &AllowArgs) -> anyhow::Result<()> {
     let secs = parse_duration(&args.duration)?;
     let now = unix_now();
     let path = config_path(global)?;
-    let (config, _) = read_config(&path)?;
-    let mut report = config.diagnostics.health_report;
-    grant(&mut report, &peer, now + secs);
-    forget_ended(&mut report, now);
-    write_report(&path, &report)?;
+    let (config, _) = update_report(&path, |report| {
+        grant(report, &peer, now + secs);
+        forget_ended(report, now);
+        true
+    })?;
     print!(
         "Allowed {peer} until {} in {}.\nThis peer may fetch this node's health report, once per \
          {} s.\n{SHARED}{APPLY}",
         utc(now + secs),
         path.display(),
-        report.min_interval_secs,
+        config.diagnostics.health_report.min_interval_secs,
     );
     Ok(())
 }
@@ -184,12 +184,14 @@ pub fn allow(global: &GlobalArgs, args: &AllowArgs) -> anyhow::Result<()> {
 pub fn revoke(global: &GlobalArgs, args: &RevokeArgs) -> anyhow::Result<()> {
     let peer = parse_peer(&args.peer)?.to_base58();
     let path = config_path(global)?;
-    let (config, _) = read_config(&path)?;
-    let mut report = config.diagnostics.health_report;
-    let listed = take_off(&mut report, &peer);
+    let (config, listed) = update_report(&path, |report| {
+        let listed = take_off(report, &peer);
+        if listed {
+            forget_ended(report, unix_now());
+        }
+        listed
+    })?;
     if listed {
-        forget_ended(&mut report, unix_now());
-        write_report(&path, &report)?;
         print!("Revoked {peer} in {}.\n{APPLY}", path.display());
     } else {
         println!(
@@ -242,8 +244,28 @@ fn read_config(path: &Path) -> anyhow::Result<(Config, String)> {
     Ok((config, contents))
 }
 
+/// Let `change` change the health report settings of the config at `path`,
+/// and write them back if it says it did. The file's lock is held from the
+/// read to the write, so two qclient processes never lose each other's
+/// change: a lost revoke would leave the peer its access. Returns the config
+/// with the settings as changed, and what `change` said.
+fn update_report(
+    path: &Path,
+    change: impl FnOnce(&mut HealthReportConfig) -> bool,
+) -> anyhow::Result<(Config, bool)> {
+    std::fs::metadata(path).with_context(|| format!("read {}", path.display()))?;
+    let _lock = crate::file_lock::lock_beside(path, crate::file_lock::LOCK_WAIT)?;
+    let (mut config, _) = read_config(path)?;
+    let changed = change(&mut config.diagnostics.health_report);
+    if changed {
+        write_report(path, &config.diagnostics.health_report)?;
+    }
+    Ok((config, changed))
+}
+
 /// Replace the health report settings of the config at `path` (a symlink is
-/// followed) atomically, owner-readable only: it holds private keys.
+/// followed) atomically, owner-readable only: it holds private keys. Only
+/// [`update_report`] calls it, holding the file's lock.
 fn write_report(path: &Path, report: &HealthReportConfig) -> anyhow::Result<()> {
     let path = std::fs::canonicalize(path).with_context(|| format!("find {}", path.display()))?;
     let (_, original) = read_config(&path)?;
@@ -546,6 +568,49 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, ["config.yml"], "no temporary file or backup of keys");
+    }
+
+    /// Two commands changing the grants at once each keep their change: a
+    /// lost revoke would leave its peer the access.
+    #[test]
+    fn concurrent_grants_and_revokes_all_hold() {
+        const WRITERS: u64 = 6;
+        const ROUNDS: u64 = 5;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yml");
+        std::fs::write(&path, "p2p:\n  network: 1\n").unwrap();
+        update_report(&path, |report| {
+            for w in 0..WRITERS {
+                grant(report, &format!("old-{w}"), NOW + 60);
+            }
+            true
+        })
+        .unwrap();
+        let start = std::sync::Barrier::new(WRITERS as usize);
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for r in 0..ROUNDS {
+                        let peer = format!("new-{w}-{r}");
+                        update_report(path, |report| {
+                            grant(report, &peer, NOW + 60);
+                            true
+                        })
+                        .unwrap();
+                    }
+                    update_report(path, |report| take_off(report, &format!("old-{w}"))).unwrap();
+                });
+            }
+        });
+        let (config, _) = read_config(&path).unwrap();
+        let mut peers = config.diagnostics.health_report.allowed_peers;
+        peers.sort();
+        let wanted: Vec<String> = (0..WRITERS)
+            .flat_map(|w| (0..ROUNDS).map(move |r| format!("new-{w}-{r}")))
+            .collect();
+        assert_eq!(peers, wanted, "concurrent commands lost grant changes");
     }
 
     /// The package of the report's messages.

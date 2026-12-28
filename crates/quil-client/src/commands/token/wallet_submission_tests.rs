@@ -2154,8 +2154,8 @@ async fn concurrent_writers_lose_no_prefund_change() {
 fn a_held_prefund_journal_lock_is_waited_for_and_named() {
     let directory = tempfile::tempdir().unwrap();
     let journal = directory.path().join("wallet-prefunded-settlements.txt");
-    let held = lock_prefunded(&journal, std::time::Duration::ZERO).unwrap();
-    let error = lock_prefunded(&journal, std::time::Duration::from_millis(20))
+    let held = crate::file_lock::lock_beside(&journal, std::time::Duration::ZERO).unwrap();
+    let error = crate::file_lock::lock_beside(&journal, std::time::Duration::from_millis(20))
         .expect_err("a held journal lock was taken twice")
         .to_string();
     assert!(
