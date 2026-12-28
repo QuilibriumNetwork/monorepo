@@ -805,9 +805,10 @@ fn clock_reads_propagate_budget_and_corruption_errors_without_empty_fallbacks() 
     fill(&primary);
     let (overlay, store) = branch(db.clone());
     let t = store.new_transaction(false).unwrap();
-    t.set(&e::clock_global_latest_index(), b"broken").unwrap();
+    t.set(&e::clock_global_certified_state_latest_index(), b"broken")
+        .unwrap();
     t.commit().unwrap();
-    assert!(store.get_latest_global_clock_frame().is_err());
+    assert!(store.get_latest_certified_global_state().is_err());
     let t = store.new_transaction(false).unwrap();
     t.delete(&e::clock_global_frame_request_key(3, 0)).unwrap();
     t.commit().unwrap();
@@ -842,6 +843,92 @@ fn clock_reads_propagate_budget_and_corruption_errors_without_empty_fallbacks() 
         .get_global_clock_frame(5)
         .is_err());
     limited.close();
+}
+
+/// A branch over a store whose frame index is damaged reads the outermost
+/// stored frame and executes the next one: refused, an archive executed none
+/// until a canonical frame rewrote the index. The index a branch writes never
+/// stops short of a stored frame.
+#[test]
+fn a_branch_over_a_damaged_frame_index_uses_the_stored_frames() {
+    type Damage = fn(&quil_forest::CoordinatedDb, &[u8]);
+    let damages: [(&str, Damage); 2] = [
+        ("no number", |db, key| db.put(key, [0; 7]).unwrap()),
+        ("damaged block", crate::testing::damage_value),
+    ];
+    for (kind, damage) in damages {
+        let (_dir, db) = database();
+        let primary = RocksClockStore::new(db.clone());
+        for n in [4, 9] {
+            put(&primary, &frame(n));
+        }
+        damage(&db, &e::clock_global_latest_index());
+        let (overlay, store) = branch(db);
+        let read = store.get_latest_global_clock_frame();
+        assert_eq!(read.ok(), Some(frame(9)), "REFUSED-GLOBAL-INDEX: {kind}");
+        for (n, latest) in [(5, 9), (10, 10)] {
+            put(&store, &frame(n));
+            assert_eq!(
+                overlay.get(&e::clock_global_latest_index()).unwrap(),
+                Some(u64::to_be_bytes(latest).to_vec()),
+                "BRANCH-LOWERED: frame {n}, {kind}"
+            );
+        }
+        let earliest = store.get_earliest_global_clock_frame().unwrap();
+        assert_eq!(earliest, frame(4), "{kind}");
+        overlay.close();
+    }
+}
+
+/// The write alone, as a branch executes a frame without reading the head.
+#[test]
+fn a_branch_write_over_a_damaged_frame_index_keeps_the_stored_head() {
+    let (_dir, db) = database();
+    let primary = RocksClockStore::new(db.clone());
+    for n in [4, 9] {
+        put(&primary, &frame(n));
+    }
+    crate::testing::damage_value(&db, &e::clock_global_latest_index());
+    let (overlay, store) = branch(db);
+    put(&store, &frame(5));
+    let index = overlay.get(&e::clock_global_latest_index()).unwrap();
+    assert_eq!(index, Some(9u64.to_be_bytes().to_vec()), "BRANCH-LOWERED");
+    overlay.close();
+}
+
+/// The same of a shard's latest frame, whose filter other filters begin with.
+#[test]
+fn a_branch_over_a_damaged_shard_index_uses_the_stored_frames() {
+    let (_dir, db) = database();
+    let primary = RocksClockStore::new(db.clone());
+    let filter = [3; 32];
+    let longer = [&filter[..], &[0; 8]].concat();
+    for (filter, n) in [(&filter[..], 4), (&filter[..], 9), (&longer[..], 70)] {
+        primary
+            .store_shard_clock_frame_for_serving(&[], &app(filter, n))
+            .unwrap();
+    }
+    let index = e::clock_shard_latest_index(&filter);
+    db.put(&index, [0; 7]).unwrap();
+    let (overlay, store) = branch(db);
+    let read = store.get_latest_shard_clock_frame(&filter);
+    assert_eq!(read.ok(), Some(app(&filter, 9)), "REFUSED-SHARD-INDEX");
+    for (n, latest) in [(5, 9), (10, 10)] {
+        let txn = store.new_transaction(false).unwrap();
+        store
+            .stage_shard_clock_frame(&[7; 32], &app(&filter, n), txn.as_ref())
+            .unwrap();
+        store
+            .commit_shard_clock_frame(&filter, n, &[7; 32], txn.as_ref(), false)
+            .unwrap();
+        txn.commit().unwrap();
+        assert_eq!(
+            overlay.get(&index).unwrap(),
+            Some(u64::to_be_bytes(latest).to_vec()),
+            "BRANCH-LOWERED-SHARD: frame {n}"
+        );
+    }
+    overlay.close();
 }
 
 #[test]

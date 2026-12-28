@@ -8,8 +8,9 @@ use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    committed_consensus_anchor, committed_global_head, record_state_jump_cursor,
-    startup_execution_range, state_jump_local_head, STATE_JUMP_MAX_FRAME,
+    committed_consensus_anchor, committed_global_head, detach_boot_state_jump,
+    global_recovery_head, record_state_jump_cursor, startup_execution_range, state_jump_local_head,
+    stored_consensus_marker, STATE_JUMP_MAX_FRAME,
 };
 
 /// Between the fork the frozen-era recovery seeds to and any later head.
@@ -92,6 +93,84 @@ async fn a_shutdown_ends_the_wait_for_a_cursor_that_never_reads() {
     cancel.cancel();
     assert_eq!(wait.await.unwrap(), None);
     assert_eq!(rig.db.get(&key).unwrap(), Some(vec![0; 7]));
+}
+
+/// A shutdown ends the boot state jump's wait for a store that never reads,
+/// before the supervisor has to abort it.
+#[tokio::test]
+async fn a_shutdown_ends_the_boot_state_jump() {
+    let rig = rig(&[HEAD]);
+    let key = quil_store::encoding::clock_global_latest_index();
+    rig.db.fail_reads_of(Some(&key));
+    let mut node = quil_lifecycle::Supervisor::<anyhow::Error>::new()
+        .with_shutdown_timeout(Duration::from_secs(5));
+    let (done, jumped) = tokio::sync::oneshot::channel();
+    let (barrier, lifted) = tokio::sync::oneshot::channel();
+    let clock = rig.clock.clone();
+    detach_boot_state_jump(
+        &node.detached_spawner(),
+        done,
+        barrier,
+        |cancel| async move { state_jump_local_head(&clock, true, &cancel).await },
+    );
+    node.spawn("the end of the node", |_| async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(())
+    });
+    node.run().await;
+    rig.db.fail_reads_of(None);
+    assert_eq!(jumped.await, Ok(None), "JUMP-OUTLIVES-SHUTDOWN");
+    assert_eq!(lifted.await, Ok(()));
+}
+
+/// GLOBAL consensus is recovered from the stored head once it reads, and
+/// from none only over a fresh store.
+#[tokio::test]
+async fn an_unreadable_head_delays_the_recovery_of_consensus() {
+    let rig = rig(&[HEAD]);
+    let clock = rig.clock.clone();
+    let index = quil_store::encoding::clock_global_latest_index();
+    let head = over_a_failed_read(&rig.db, &index, async move {
+        global_recovery_head(&clock, &CancellationToken::new()).await
+    })
+    .await;
+    let head = head.flatten().and_then(|frame| frame.header);
+    assert_eq!(
+        head.map(|header| header.frame_number),
+        Some(HEAD),
+        "RECOVERY-REFUSED"
+    );
+    let fresh = self::rig(&[]);
+    let head = global_recovery_head(&fresh.clock, &CancellationToken::new()).await;
+    assert_eq!(head, Some(None));
+}
+
+/// A consensus marker that does not read is no missing one, for which the
+/// journal is wiped; a shutdown ends the wait for it.
+#[tokio::test]
+async fn an_unreadable_consensus_marker_is_not_a_missing_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("consensus.marker");
+    let cancel = CancellationToken::new();
+    assert_eq!(stored_consensus_marker(&path, &cancel).await, Some(None));
+    // A directory in its place fails the read.
+    std::fs::create_dir(&path).unwrap();
+    let wait = |cancel: CancellationToken| {
+        let path = path.clone();
+        tokio::spawn(async move { stored_consensus_marker(&path, &cancel).await })
+    };
+    let read = wait(cancel.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!read.is_finished(), "JOURNAL-WIPED");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, [5; 40]).unwrap();
+    assert_eq!(read.await.unwrap(), Some(Some(vec![5; 40])));
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let stopped = wait(cancel.clone());
+    cancel.cancel();
+    assert_eq!(stopped.await.unwrap(), None);
 }
 
 /// A migrated mainnet archive without a cursor is still seeded to the fork,

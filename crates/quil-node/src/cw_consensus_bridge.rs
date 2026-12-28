@@ -196,6 +196,8 @@ pub struct CwGlobalDeps {
     >,
     pub verifier: Arc<quil_engine::frame_validator::GlobalFrameVerifier>,
     pub clock_store: Arc<dyn quil_types::store::ClockStore>,
+    /// The stored GLOBAL head, `None` for a fresh store.
+    pub recovery_head: Option<quil_types::proto::global::GlobalFrame>,
     /// The node's existing global-materializer channel (`(frame, frame_number)`)
     /// — reused so finalized frames run the same commit/evict/rebalance worker.
     pub mat_job_tx:
@@ -272,6 +274,7 @@ pub fn start_cw_global_consensus(deps: CwGlobalDeps) -> Option<CwInboundRouter> 
         deps.leader_provider,
         deps.verifier,
         deps.clock_store,
+        deps.recovery_head,
         deps.mat_job_tx,
         deps.head_hook,
         deps.filter,

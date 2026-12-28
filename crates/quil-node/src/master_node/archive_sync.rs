@@ -592,6 +592,74 @@ async fn committed_global_head(
     .await
 }
 
+/// The GLOBAL head consensus is recovered from, `Some(None)` for a fresh
+/// store; `None` once cancelled. Activation reads it once: a failed read kept
+/// this member out of GLOBAL consensus until a restart.
+async fn global_recovery_head(
+    clock_store: &quil_store::RocksClockStore,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<Option<quil_types::proto::global::GlobalFrame>> {
+    use quil_types::store::ClockStore as _;
+    store_until_ok(
+        "reading the GLOBAL head (this member joins no GLOBAL consensus until it reads; if it is \
+         damaged, replace this node's store with a synced one)",
+        cancel,
+        || match clock_store.get_latest_global_clock_frame() {
+            Err(quil_types::error::QuilError::NotFound(_)) => Ok(None),
+            read => read.map(Some),
+        },
+    )
+    .await
+}
+
+/// The stored GLOBAL consensus genesis marker, `Some(None)` where there is
+/// none; `None` once cancelled. A marker that does not read is read again:
+/// taken for none, the journal with this member's own votes was wiped.
+async fn stored_consensus_marker(
+    path: &std::path::Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<Option<Vec<u8>>> {
+    store_until_ok(
+        "reading the GLOBAL consensus genesis marker (GLOBAL consensus waits for it; check the \
+         disk and the permissions of the store directory)",
+        cancel,
+        || match std::fs::read(path) {
+            Ok(marker) => Ok(Some(marker)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(quil_types::error::QuilError::Store(error.to_string())),
+        },
+    )
+    .await
+}
+
+/// Run the boot state jump, whose waits end with the node: held by a token
+/// nothing cancels, one on a store that does not read outlived the shutdown.
+/// Its result goes to `done` once all of it is stored; then, whatever it is,
+/// `barrier` lets the poller start.
+///
+/// Detached, not supervised: it returns when done, which of a supervised task
+/// stops the node.
+fn detach_boot_state_jump<Fut>(
+    spawner: &quil_lifecycle::DetachedSpawner<anyhow::Error>,
+    done: tokio::sync::oneshot::Sender<Option<u64>>,
+    barrier: tokio::sync::oneshot::Sender<()>,
+    jump: impl FnOnce(tokio_util::sync::CancellationToken) -> Fut,
+) where
+    Fut: std::future::Future<Output = Option<u64>> + Send + 'static,
+{
+    let jump = jump(spawner.token());
+    spawner.detach("state-jump", async move {
+        let jumped = jump.await;
+        if let Some(n) = jumped {
+            info!(target = n, "state-jump: fast-forwarded to peer head");
+            quil_execution::global_intrinsic::intrinsic::request_pending_repair();
+        }
+        let _ = done.send(jumped);
+        let _ = barrier.send(());
+        Ok(())
+    });
+}
+
 /// The GLOBAL frame this archive's state is at, 0 for a fresh store; `None`
 /// once cancelled. Nothing else in the store tells it, so while it does not
 /// read this archive executes no GLOBAL frame and joins no GLOBAL consensus,
@@ -2676,6 +2744,19 @@ fn state_jump_min_gap() -> u64 {
 /// to reconnect-storm the `:8340` path consensus shares.
 const STATE_JUMP_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The addresses of the applications whose unified trees a state jump of an
+/// archive syncs, one tree each. A list that does not read is an error: taken
+/// for an empty one, the jump would move the cursor past state it never read.
+pub(super) fn apps_to_sync(
+    shards: &dyn quil_types::store::ShardsStore,
+) -> quil_types::error::Result<std::collections::BTreeSet<[u8; 32]>> {
+    let rows = shards.range_app_shards()?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| row.shard_key.get(3..35)?.try_into().ok())
+        .collect())
+}
+
 /// Full-state "state jump" for a far-behind node (gap to head ≥
 /// [`STATE_JUMP_MIN_GAP`]): hypersync the prover tree + EVERY app-shard tree
 /// (all four phases) to a peer's snapshot at frame N — every pull pinned to N's
@@ -2919,17 +3000,21 @@ async fn run_state_jump(
             // + cursor advance is enough to stop them replaying ancient history.
             let mut shard_count = 0usize;
             if sync_all_shards {
-                let shard_rows = shards_store.range_app_shards().unwrap_or_default();
-                // Distinct app L2s (the bare-address unified trees to sync).
-                let mut apps: std::collections::BTreeSet<[u8; 32]> = Default::default();
-                for row in &shard_rows {
-                    if row.shard_key.len() < 35 {
+                let apps = match apps_to_sync(shards_store.as_ref()) {
+                    Ok(apps) => apps,
+                    Err(error) => {
+                        if let Some(attempts) = quil_engine::bounded_warn::due(
+                            "state-jump: shard list unread",
+                            &[],
+                            b"",
+                        ) {
+                            warn!(attempts, %error, target, scope = "this node",
+                                action = "none: the jump is tried again; if this repeats, check the store's disk",
+                                "state-jump: the shard list does not read, so the jump is not committed");
+                        }
                         continue;
                     }
-                    let mut l2 = [0u8; 32];
-                    l2.copy_from_slice(&row.shard_key[3..35]);
-                    apps.insert(l2);
-                }
+                };
                 let mut aborted = false;
                 'apps: for l2 in &apps {
                     if cancel.is_cancelled() {
@@ -4831,45 +4916,27 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             let sj_all_shards = archive_mode;
             let sj_mainnet_quil_grid = network == 0;
             let sj_frames = inline_frames.clone();
-            // DETACH (fire-and-forget) — NOT `sup.spawn`. The state-jump is a
-            // one-shot task that RETURNS when done (jump complete or no-op); a
-            // supervised task that exits is treated as a fatal
-            // "exited unexpectedly" and shuts the node down. Detached tasks may
-            // complete freely.
-            spawner.detach("state-jump", {
-                let seed = seed.clone();
-                async move {
-                    let jumped = run_state_jump(
-                        sj_pool,
-                        seed.clone(),
-                        sj_cs,
-                        sj_hg,
-                        sj_ss,
-                        sj_fv,
-                        sj_pr,
-                        sj_crdt,
-                        sj_frames,
-                        sj_all_shards,
-                        sj_mainnet_quil_grid,
-                        // Boot: hold the barrier and retry until the jump completes (or
-                        // we confirm we're caught up) — never drop a far-behind node
-                        // into the forward-fill grind because the pool was momentarily
-                        // empty/failing during PeerInfo discovery.
-                        true,
-                        tokio_util::sync::CancellationToken::new(),
-                    )
-                    .await;
-                    if let Some(n) = jumped {
-                        info!(target = n, "state-jump: fast-forwarded to peer head");
-                        quil_execution::global_intrinsic::intrinsic::request_pending_repair();
-                    }
-                    // Notify the registry task only after all jump verification,
-                    // data installation, cursor storage and registry refresh finish.
-                    let _ = bootstrap_tx.send(jumped);
-                    // Lift the barrier regardless of outcome so the poller proceeds.
-                    let _ = sj_tx.send(());
-                    Ok(())
-                }
+            let seed = seed.clone();
+            detach_boot_state_jump(&spawner, bootstrap_tx, sj_tx, |cancel| {
+                run_state_jump(
+                    sj_pool,
+                    seed,
+                    sj_cs,
+                    sj_hg,
+                    sj_ss,
+                    sj_fv,
+                    sj_pr,
+                    sj_crdt,
+                    sj_frames,
+                    sj_all_shards,
+                    sj_mainnet_quil_grid,
+                    // Boot: hold the barrier and retry until the jump completes (or
+                    // we confirm we're caught up) — never drop a far-behind node
+                    // into the forward-fill grind because the pool was momentarily
+                    // empty/failing during PeerInfo discovery.
+                    true,
+                    cancel,
+                )
             });
             Some(sj_rx)
         };
@@ -6508,9 +6575,14 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 p.set_extension("marker");
                                                 p
                                             };
+                                            let Some(marker) =
+                                                stored_consensus_marker(&marker_path, &sync_token).await
+                                            else {
+                                                return Ok(());
+                                            };
                                             let (genesis_frame_number, genesis_id): (u64, [u8; 32]) =
-                                                match std::fs::read(&marker_path) {
-                                                    Ok(buf) if buf.len() == 40 => {
+                                                match marker {
+                                                    Some(buf) if buf.len() == 40 => {
                                                         let mut fb = [0u8; 8];
                                                         fb.copy_from_slice(&buf[..8]);
                                                         let mut id = [0u8; 32];
@@ -6745,6 +6817,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                             let transport: Arc<dyn quil_engine::cw_global_seams::GlobalConsensusTransport> =
                                                 Arc::new(crate::cw_consensus_bridge::Cw8340Transport::new(direct_pub));
 
+                                            let Some(recovery_head) =
+                                                global_recovery_head(&sync_cs, &sync_token).await
+                                            else {
+                                                return Ok(());
+                                            };
                                             let deps = crate::cw_consensus_bridge::CwGlobalDeps {
                                                 selected_parent_execution,
                                                 finalization_pipeline,
@@ -6756,6 +6833,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 verifier: frame_verifier.clone(),
                                                 clock_store: sync_cs.clone()
                                                     as Arc<dyn quil_types::store::ClockStore>,
+                                                recovery_head,
                                                 mat_job_tx: mat_tx,
                                                 head_hook,
                                                 filter: Vec::new(),

@@ -12,6 +12,9 @@ fn error(e: impl std::fmt::Display) -> QuilError {
     QuilError::Store(e.to_string())
 }
 
+/// A row, or the damage of the block that holds it.
+pub(crate) type RowOrDamage = std::result::Result<Option<Vec<u8>>, String>;
+
 #[derive(Clone)]
 pub(crate) struct OverlayDb(pub(crate) Arc<ExecutionOverlay>);
 
@@ -140,6 +143,15 @@ impl OverlayDbSnapshot {
             .as_ref()
             .map_err(error)?
             .get(key.as_ref())
+            .map_err(error)
+    }
+
+    /// [`OverlayReadView::get_unless_damaged`].
+    pub(crate) fn get_unless_damaged(&self, key: &[u8]) -> Result<RowOrDamage> {
+        self.view
+            .as_ref()
+            .map_err(error)?
+            .get_unless_damaged(key)
             .map_err(error)
     }
 
@@ -417,19 +429,36 @@ impl OverlayTxn {
     /// Read our own staged writes when updating clock indices or committing a
     /// staged frame. The legacy Transaction::get contract remains unchanged.
     pub(crate) fn get_staged(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self.staged(key)? {
+            Some(value) => Ok(value),
+            None => self.db.get(key),
+        }
+    }
+
+    /// [`Self::get_staged`], a damaged row below the transaction told apart.
+    pub(crate) fn get_staged_unless_damaged(&self, key: &[u8]) -> Result<RowOrDamage> {
+        match self.staged(key)? {
+            Some(value) => Ok(Ok(value)),
+            None => self.db.0.get_unless_damaged(key).map_err(error),
+        }
+    }
+
+    /// What this transaction leaves at `key`, `None` where it does not touch
+    /// it.
+    fn staged(&self, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
         let batch = self.batch.lock().unwrap();
         batch.check(&self.db)?;
         for mutation in batch.mutations.iter().rev() {
             match mutation {
-                OverlayMutation::Put(k, v) if k == key => return Ok(Some(v.clone())),
-                OverlayMutation::Delete(k) if k == key => return Ok(None),
+                OverlayMutation::Put(k, v) if k == key => return Ok(Some(Some(v.clone()))),
+                OverlayMutation::Delete(k) if k == key => return Ok(Some(None)),
                 OverlayMutation::DeleteRange(a, b) if a.as_slice() <= key && key < b.as_slice() => {
-                    return Ok(None)
+                    return Ok(Some(None))
                 }
                 _ => {}
             }
         }
-        self.db.get(key)
+        Ok(None)
     }
 
     pub(crate) fn poison(&self, cause: impl std::fmt::Display) {

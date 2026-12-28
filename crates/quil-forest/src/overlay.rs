@@ -1525,6 +1525,37 @@ impl ExecutionOverlay {
         self.observe(self.get_at_inner(key, captured))
     }
 
+    /// [`Self::get`] of a row that other rows can answer for: one in a damaged
+    /// block of the captured database, which no retry reads, is the inner
+    /// error and no failure of the branch. The row stays a dependency.
+    pub fn get_unless_damaged(
+        &self,
+        key: &[u8],
+    ) -> Result<std::result::Result<Option<Vec<u8>>, String>> {
+        self.get_unless_damaged_at(key, None)
+    }
+
+    fn get_unless_damaged_at(
+        &self,
+        key: &[u8],
+        captured: Option<&Delta>,
+    ) -> Result<std::result::Result<Option<Vec<u8>>, String>> {
+        let error = match self.get_at_inner(key, captured) {
+            Ok(value) => return Ok(Ok(value)),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        let damaged = self
+            .lock_inner()?
+            .base
+            .as_ref()
+            .is_some_and(|base| base._db.read_damage(&text));
+        if damaged {
+            return Ok(Err(text));
+        }
+        self.observe(Err(error))
+    }
+
     fn get_at_inner(&self, key: &[u8], captured: Option<&Delta>) -> Result<Option<Vec<u8>>> {
         ensure!(
             key.len() <= self.limits.max_record_bytes,
@@ -1845,6 +1876,14 @@ impl OverlayReadView {
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.overlay.get_at(key, Some(&self.delta))
+    }
+
+    /// [`ExecutionOverlay::get_unless_damaged`] of this view.
+    pub fn get_unless_damaged(
+        &self,
+        key: &[u8],
+    ) -> Result<std::result::Result<Option<Vec<u8>>, String>> {
+        self.overlay.get_unless_damaged_at(key, Some(&self.delta))
     }
 
     pub fn cursor(&self, lower: &[u8], upper: &[u8]) -> Result<OverlayCursor<'_>> {

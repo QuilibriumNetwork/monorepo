@@ -13,7 +13,7 @@ use quil_types::error::{QuilError, Result};
 use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
 use quil_types::store::{ClockStore, ShardInfo, ShardsStore, Transaction};
 
-use super::engines::{init_engines, reprime_after_genesis, EngineHandles};
+use super::engines::{bootstrap_genesis, init_engines, reprime_after_genesis, EngineHandles};
 use super::storage::StorageHandles;
 use super::worker_manager::{build_thread_worker_hypergraph, initialize_worker_size_accounting};
 
@@ -408,6 +408,39 @@ async fn unreadable_shard_layouts_stop_the_start() {
     start(&node).expect("a node starts once its shard rows read");
 }
 
+/// A start whose genesis does not read is refused with one line that names
+/// the store and the remedy, and leaves that genesis; a fresh store still
+/// gets one, and the next start keeps it.
+#[tokio::test]
+async fn a_genesis_that_does_not_read_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = storage(dir.path());
+    let engines = start(&node).unwrap();
+    let config = quil_config::Config::default();
+    let bootstrap = || bootstrap_genesis(NETWORK, &config, &node, &engines, &[0xEE; 585]);
+    bootstrap().expect("a fresh store bootstraps");
+    let genesis = node.clock_store.get_global_clock_frame(0).unwrap();
+
+    let key = quil_store::encoding::clock_global_frame_key(0);
+    let db = node.db_arc.inner();
+    let header = db.get(&key).unwrap().unwrap();
+    db.put(&key, [0xff; 16]).unwrap();
+    let (log, guard) = Log::start();
+    let refused = bootstrap();
+    drop(guard);
+    assert!(refused.is_err(), "SECOND-GENESIS: the start went on");
+    db.put(&key, header).unwrap();
+    assert_names_the_recovery(
+        &log,
+        "the genesis frame in the master store does not read",
+        "master",
+    );
+    let kept = || node.clock_store.get_global_clock_frame(0).unwrap() == genesis;
+    assert!(kept(), "SECOND-GENESIS");
+    bootstrap().expect("the genesis reads again");
+    assert!(kept(), "SECOND-GENESIS");
+}
+
 /// The same after genesis, which adds shard rows: unreadable ones, and one
 /// whose application keeps the layout from before.
 #[tokio::test]
@@ -558,4 +591,13 @@ async fn a_fresh_store_starts_with_the_persistent_forest() {
     let dir = tempfile::tempdir().unwrap();
     let engines = start(&storage(dir.path())).unwrap();
     assert!(engines.crdt.forest_is_persistent());
+}
+
+/// A state jump syncs the applications of the shard list; one that does not
+/// read ends the attempt, where an empty one would commit the jump without
+/// their state.
+#[test]
+fn a_state_jump_takes_no_unread_shard_list_for_an_empty_one() {
+    let unread = crate::master_node::archive_sync::apps_to_sync(&UnreadableShards);
+    assert!(unread.is_err(), "JUMPED-WITHOUT-APPS");
 }

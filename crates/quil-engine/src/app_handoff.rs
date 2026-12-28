@@ -136,6 +136,30 @@ pub fn resolve(
     })
 }
 
+/// [`resolve`] at `clock`'s GLOBAL head. A store that holds no GLOBAL frame
+/// is at frame 0; a head that does not read is no frame 0, before activation,
+/// so it never makes a governed shard legacy.
+pub fn resolve_at_head(
+    global: &Arc<HypergraphCrdt>,
+    filter: &[u8],
+    clock: &dyn ClockStore,
+) -> Result<SessionChoice> {
+    let head = match clock.get_latest_global_clock_frame() {
+        Ok(frame) => Ok(frame.header.map_or(0, |header| header.frame_number)),
+        Err(QuilError::NotFound(_)) => Ok(0),
+        Err(error) => Err(error),
+    };
+    let choice = resolve(global, filter, *head.as_ref().unwrap_or(&0))?;
+    match (&choice, head) {
+        (SessionChoice::Legacy, Err(error))
+            if quil_types::consensus::committee_handoff_policy().is_some() =>
+        {
+            Err(error)
+        }
+        _ => Ok(choice),
+    }
+}
+
 /// Whether `session` is the first session of a shard that a merge created:
 /// its activating request sealed more than one source. A member of such a
 /// session holds at most the data of the source it came from, so it must
@@ -2951,7 +2975,7 @@ pub fn drop_old_lineage_past_base(
         delete_frame_records(shard, clock, filter, base.frame + 1, cursor)?;
         shard.checkpoint_frame_cursor(base.frame, &cursor_key)?;
     }
-    drop_unapplied_past_fence(clock, &session, &base, base.digest).map(Some)
+    drop_unapplied_past_fence(clock, &session, &base, vec![base.digest]).map(Some)
 }
 
 /// Whether the state of a member at `cursor`, past `base`, is the old
@@ -3072,7 +3096,7 @@ fn drop_old_frames_above(
     clock.move_shard_clock_head_back(&session.filter, head, lowest.frame_number, stored + 1)?;
     Ok(Some(FenceRewind::Unapplied {
         fence: head,
-        fenced,
+        fenced: vec![fenced],
         generation: session.generation,
         dropped: stored - lowest.frame_number + 1,
     }))
@@ -3181,11 +3205,12 @@ pub enum FenceRewind {
     /// the fenced session's frames past it that the clock store held
     /// (`dropped`, from the fence up) were deleted
     /// ([`drop_unapplied_past_fence`]). Its finalized records past the fence
-    /// that are not `generation`'s, or extend the frame `fenced` names, are
-    /// the fenced session's too, and go as well.
+    /// that are not `generation`'s, or extend what one of `fenced` names (the
+    /// fence frame, or the genesis of a session ended at its base), are
+    /// discarded too, and go as well.
     Unapplied {
         fence: u64,
-        fenced: [u8; 32],
+        fenced: Vec<[u8; 32]>,
         generation: u64,
         dropped: u64,
     },
@@ -3262,30 +3287,37 @@ fn own_frame_past(
 /// certificate alone, the session's own frame was deleted as the fenced
 /// session's; judged by a certified frame it does not link to, a fenced
 /// session's frame was kept as the session's, and its start refused it.
+/// When none tells and a held one could not be read, that error is returned:
+/// skipped, the session's own frames above it were deleted.
 fn held_past_fence_is_own(
     session: &Session,
     checkpoint: &Checkpoint,
     stored: u64,
-    held: impl Fn(u64) -> Option<quil_types::proto::global::FrameHeader>,
-) -> bool {
-    let mut frames = (checkpoint.frame + 1..=stored).filter_map(held);
-    let Some(lowest) = frames.next() else {
-        return false;
-    };
-    if lowest.frame_number == checkpoint.frame + 1 || certified_generation(&lowest).is_some() {
-        return own_frame_past(session, checkpoint, &lowest);
-    }
-    let mut below = lowest;
-    for header in frames {
-        if !crate::frame_validator::app_frame_links_to_child(&below, &header) {
-            return false;
+    held: impl Fn(u64) -> Result<Option<quil_types::proto::global::FrameHeader>>,
+) -> Result<bool> {
+    let mut unread = None;
+    let mut below: Option<quil_types::proto::global::FrameHeader> = None;
+    for number in checkpoint.frame + 1..=stored {
+        let header = match held(number) {
+            Ok(Some(header)) => header,
+            Ok(None) => continue,
+            Err(error) => {
+                unread.get_or_insert(error);
+                continue;
+            }
+        };
+        let linked = below
+            .as_ref()
+            .is_none_or(|below| crate::frame_validator::app_frame_links_to_child(below, &header));
+        if !linked {
+            break;
         }
-        if certified_generation(&header).is_some() {
-            return own_frame_past(session, checkpoint, &header);
+        if number == checkpoint.frame + 1 || certified_generation(&header).is_some() {
+            return Ok(own_frame_past(session, checkpoint, &header));
         }
-        below = header;
+        below = Some(header);
     }
-    false
+    unread.map_or(Ok(false), Err)
 }
 
 /// The generation the certificate a frame header carries claims, unverified.
@@ -3414,35 +3446,32 @@ fn earlier_sessions_head(
 /// held frame between links to the one below it
 /// ([`crate::frame_validator::app_frame_links_to_child`]: next number, later
 /// rank, parent selector naming its output). The first frame dropped extends
-/// `fenced`: the fence frame, or the genesis of a session ended at its base.
+/// one of `fenced`: the fence frame, or the genesis of a session ended at its
+/// base.
 fn drop_unapplied_past_fence(
     clock: &dyn ClockStore,
     session: &Session,
     checkpoint: &Checkpoint,
-    fenced: [u8; 32],
+    fenced: Vec<[u8; 32]>,
 ) -> Result<FenceRewind> {
     let unapplied = |dropped: u64| FenceRewind::Unapplied {
         fence: checkpoint.frame,
-        fenced,
+        fenced: fenced.clone(),
         generation: session.generation,
         dropped,
     };
-    let held = |number: u64| {
-        clock
-            .get_shard_clock_frame(&session.filter, number, false)
-            .ok()
-            .and_then(|frame| frame.header)
-    };
+    let held = |number: u64| held_header(clock, &session.filter, number);
     let Some(stored) =
         held_head(clock, &session.filter)?.filter(|&stored| stored > checkpoint.frame)
     else {
         return Ok(unapplied(0));
     };
-    // An index may name a frame that is not stored: nothing to drop.
-    if held(checkpoint.frame).is_none() || held_header(clock, &session.filter, stored)?.is_none() {
+    // An index may name a frame that is not stored: nothing to drop. A fence
+    // frame that does not read counts as one not held, which is asked for.
+    if !matches!(held(checkpoint.frame), Ok(Some(_))) || held(stored)?.is_none() {
         return Ok(unapplied(0));
     }
-    if held_past_fence_is_own(session, checkpoint, stored, held) {
+    if held_past_fence_is_own(session, checkpoint, stored, held)? {
         return Ok(unapplied(0));
     }
     clock.move_shard_clock_head_back(
@@ -3545,23 +3574,31 @@ pub fn fence_rewind_held(
                         error: None,
                     });
                 }
-            } else if cursor == checkpoint.frame {
+            } else if cursor == checkpoint.frame && !looked_through.is_empty() {
                 // A looked-through session's frames past it were never
-                // applied, or their rewind stopped before it deleted them.
-                let first = clock.get_shard_clock_frame_header(&session.filter, cursor + 1);
-                let ended = first.ok().and_then(|first| {
+                // applied, or their rewind stopped before it deleted them. A
+                // failed read is an error: as no frame, they stayed for good.
+                let first = held_header(clock, &session.filter, cursor + 1)?;
+                let ended = first.and_then(|first| {
                     looked_through
                         .iter()
                         .find(|ended| first.parent_selector == ended.genesis)
                 });
                 if let Some(ended) = ended {
-                    return drop_unapplied_past_fence(clock, session, &checkpoint, ended.genesis);
+                    let fenced = vec![ended.genesis];
+                    return drop_unapplied_past_fence(clock, session, &checkpoint, fenced);
                 }
             }
             continue;
         }
         if cursor <= checkpoint.frame {
-            return drop_unapplied_past_fence(clock, session, &checkpoint, checkpoint.digest);
+            // Past the fence may lie the fenced session's frames or those of a
+            // session looked through to it, whose first names that session's
+            // genesis: neither is this session's. Which one is not read here,
+            // since the records may outlive the frames.
+            let ended = looked_through.iter().map(|ended| ended.genesis);
+            let fenced = std::iter::once(checkpoint.digest).chain(ended).collect();
+            return drop_unapplied_past_fence(clock, session, &checkpoint, fenced);
         }
         // Past the fence is this session's own chain once GLOBAL has executed
         // the session's frames past it and the local frame at that tip is the
@@ -6839,6 +6876,122 @@ pub(crate) mod successor_tests {
         ended.assert_rewound();
     }
 
+    /// The start that finishes that rewind cannot read the frame after the
+    /// checkpoint: it is refused, and the next one finishes it. Taken for no
+    /// frame, the member started over the ended session's.
+    #[test]
+    fn a_rewind_to_a_sealed_checkpoint_is_not_ended_by_a_failed_read() {
+        let ended = ended_at_base(true);
+        ended.ended_frames();
+        let rewind = || fence_rewind(&ended.global, &ended.shard, &ended.clock, &ended.successor);
+        let fault = undeletable(&ended._clock_db, &ended.filter, 4);
+        let stopped = rewind();
+        assert!(stopped.is_err(), "premise: {stopped:?}");
+        fault.repair();
+        let db = ended._clock_db.inner();
+        let key = quil_store::encoding::clock_shard_frame_key(&ended.filter, 4);
+        let frame = db.get(&key).unwrap().unwrap();
+        ended.unreadable(4);
+        let refused = rewind();
+        db.put(&key, frame).unwrap();
+        assert!(refused.is_err(), "SEALED-UNREAD: {refused:?}");
+        rewind().unwrap();
+        ended.assert_rewound();
+    }
+
+    /// The start that finishes a rewind to a fence drops the finalized
+    /// records of the ended session it was looked through, the uncertified
+    /// one of its first frame too, whether or not its frames are still held.
+    /// That record was replayed into the successor at every start.
+    #[test]
+    fn a_finished_rewind_to_a_fence_drops_the_ended_sessions_records() {
+        use quil_types::store::ClockStore as _;
+        for frames_held in [true, false] {
+            let ended = ended_at_base(false);
+            ended.ended_frames();
+            let directory = tempfile::tempdir().unwrap();
+            let records =
+                crate::cw_app_seams::FinalizedRecords::open(directory.path().join("records"))
+                    .unwrap();
+            for number in [4, 5] {
+                let frame = ended
+                    .clock
+                    .get_shard_clock_frame(&ended.filter, number, false)
+                    .unwrap();
+                records
+                    .persist_implied(number, false, &prost::Message::encode_to_vec(&frame))
+                    .unwrap();
+            }
+            let rewind =
+                || fence_rewind(&ended.global, &ended.shard, &ended.clock, &ended.successor);
+            if frames_held {
+                let fault = undeletable(&ended._clock_db, &ended.filter, 4);
+                let stopped = rewind();
+                assert!(stopped.is_err(), "premise: {stopped:?}");
+                fault.repair();
+            } else {
+                rewind().unwrap();
+            }
+            let finished = rewind();
+            let Ok(FenceRewind::Unapplied {
+                fence,
+                fenced,
+                generation,
+                ..
+            }) = finished
+            else {
+                panic!("premise: {finished:?}");
+            };
+            records.discard_unapplied_above(fence, &fenced, generation);
+            assert!(
+                !records.any_above(3),
+                "ENDED-RECORDS-KEPT: frames held {frames_held}"
+            );
+        }
+    }
+
+    /// This session's own frames past a fence stay when the first of them
+    /// does not read: skipped, it left the next, finalized through a
+    /// descendant, without anything to show whose it is, and both went.
+    #[test]
+    fn own_frames_past_a_fence_are_not_dropped_by_a_failed_read() {
+        let past = past_fence();
+        let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(&past.filter);
+        let at_fence = crdt();
+        at_fence
+            .commit_with_frame_cursor_and_records(3, &cursor_key, &outflow_records(&past.filter, 3))
+            .unwrap();
+        let link = quil_crypto::poseidon::hash_bytes_to_32(&[0x45; 32]).unwrap();
+        for (number, output, parent) in [(4, 0x45, past.successor.genesis), (5, 0x46, link)] {
+            store_header(
+                &past.clock,
+                quil_types::proto::global::FrameHeader {
+                    address: past.filter.clone(),
+                    frame_number: number,
+                    rank: number + 3,
+                    output: vec![output; 32],
+                    parent_selector: parent.to_vec(),
+                    global_frame_number: past.due,
+                    ..Default::default()
+                },
+            );
+        }
+        let rewind = || fence_rewind(&past.global, &at_fence, &past.clock, &past.successor);
+        let db = past._clock_db.inner();
+        let key = quil_store::encoding::clock_shard_frame_key(&past.filter, 4);
+        let frame = db.get(&key).unwrap().unwrap();
+        db.put(&key, [0xff; 16]).unwrap();
+        let refused = rewind();
+        assert!(
+            refused.is_err() && db.get(&key).unwrap().is_some() && holds(&past, 5),
+            "OWN-DROPPED-UNREAD: {refused:?}"
+        );
+        db.put(&key, frame).unwrap();
+        let kept = rewind().unwrap();
+        assert!(nothing_past_the_fence(&kept, &past.successor), "{kept:?}");
+        assert!(holds(&past, 4) && holds(&past, 5));
+    }
+
     /// A member at a fence whose drop of the frames past it fails drops them
     /// at the next start.
     #[test]
@@ -8905,29 +9058,14 @@ pub(crate) mod successor_tests {
             for certified in [true, false] {
                 let ended = ended_at_base(sealed);
                 ended.head_alone(certified.then_some(ended.ended.generation));
-                ended
-                    ._clock_db
-                    .inner()
-                    .put(
-                        quil_store::encoding::clock_shard_latest_index(&ended.filter),
-                        [0xff; 3],
-                    )
-                    .unwrap();
-                let overlay = quil_forest::ExecutionOverlay::capture(
-                    ended._clock_db.inner(),
-                    quil_forest::OverlayLimits {
-                        max_delta_bytes: 1 << 20,
-                        max_delta_entries: 1_000,
-                        max_record_bytes: 64 << 10,
-                        max_read_bytes: 8 << 20,
-                        max_read_operations: 10_000,
-                        max_cursors: 16,
-                    },
-                )
-                .unwrap();
-                // Unlike the store's own reads, its reads refuse such a number.
-                let clock = quil_store::OverlayClockStore::new(Arc::new(overlay));
-                let outcome = fence_rewind(&ended.global, &ended.shard, &clock, &ended.successor);
+                // A damaged number is answered from the frames; a failed read
+                // is not.
+                let _unreadable = quil_store::testing::UnreadableValue::new(
+                    &ended._clock_db.inner(),
+                    &quil_store::encoding::clock_shard_latest_index(&ended.filter),
+                );
+                let outcome =
+                    fence_rewind(&ended.global, &ended.shard, &ended.clock, &ended.successor);
                 if certified {
                     assert!(
                         matches!(&outcome, Ok(outcome) if outcome.reanchor().is_some()),

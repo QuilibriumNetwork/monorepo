@@ -1796,7 +1796,9 @@ impl RocksClockStore {
                 error
             }
         };
-        let highest = self.highest_shard_frame_number(filter)?;
+        let highest = self
+            .highest_shard_frame_number(filter)
+            .inspect_err(|error| self.report_unreadable_shard_head(filter, &damage, error))?;
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -1810,6 +1812,38 @@ impl RocksClockStore {
             );
         });
         Ok((highest, false))
+    }
+
+    /// Tell the operator, once a shard, that a damaged block hides `filter`'s
+    /// head from its latest-frame index and from its frames. The block is not
+    /// passed over: it may hold the highest finalized frame, which a head
+    /// taken from below it would undo. Only a sound store ends the refusals.
+    fn report_unreadable_shard_head(&self, filter: &[u8], damage: &str, error: &QuilError) {
+        static SAID: std::sync::Mutex<std::collections::BTreeSet<Vec<u8>>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let QuilError::Store(frames) = error else {
+            return;
+        };
+        if !self.db.read_damage(frames) {
+            return;
+        }
+        let mut said = SAID
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !said.insert(filter.to_vec()) {
+            return;
+        }
+        drop(said);
+        tracing::error!(
+            filter = hex::encode(filter),
+            index = damage,
+            frames,
+            scope = "this node",
+            action = quil_forest::storage_health::damaged_state_next_step(self.db.store_role()),
+            "a shard's latest-frame index and its frames are both damaged: its reads and \
+             commits are refused, as a lower head could undo a finalized frame (said once \
+             per shard)"
+        );
     }
 
     /// The number `filter`'s latest-frame index takes once frame `number` is
@@ -2286,6 +2320,73 @@ mod tests {
                 "UNHEALED-INDEX: frame {number} rewrites it"
             );
         }
+    }
+
+    /// Where the index and the block of the highest frame are both damaged,
+    /// the shard has no head this node can tell: every read and commit is
+    /// refused rather than a lower one taken, and the operator is told once.
+    #[test]
+    fn a_shard_whose_highest_frame_is_damaged_too_takes_no_lower_head() {
+        use store::ClockStore;
+        let s = test_db();
+        let filter = [3u8; 32];
+        for number in [4, 9] {
+            let key = encoding::clock_shard_frame_key(&filter, number);
+            s.db.put(key, b"frame").unwrap();
+        }
+        crate::testing::damage_value(&s.db, &encoding::clock_shard_frame_key(&filter, 9));
+        let index = encoding::clock_shard_latest_index(&filter);
+        s.db.put(&index, [0; 7]).unwrap();
+        let logged = ErrorLines::default();
+        tracing::subscriber::with_default(logged.clone(), || {
+            for _ in 0..2 {
+                let read = s.get_latest_shard_clock_frame_number(&filter);
+                assert!(
+                    matches!(read, Err(QuilError::Store(_))),
+                    "LOWERED-SHARD-HEAD: {read:?}"
+                );
+                let txn = s.new_transaction(false).unwrap();
+                let commit = s.commit_shard_clock_frame(&filter, 4, &[4; 32], txn.as_ref(), false);
+                assert!(commit.is_err(), "LOWERED-SHARD-HEAD: a commit of frame 4");
+            }
+        });
+        let lines = logged.0.lock().unwrap();
+        assert_eq!(lines.len(), 1, "UNTOLD-SHARD-DAMAGE: {lines:?}");
+        assert!(lines[0].contains("action="), "{lines:?}");
+        assert!(lines[0].contains("start the node"), "{lines:?}");
+    }
+
+    /// The `error!` lines logged under it, each as its fields.
+    #[derive(Clone, Default)]
+    struct ErrorLines(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for ErrorLines {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::ERROR
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write as _;
+                    let _ = write!(self.0, "{field}={value:?} ");
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
     }
 
     /// The latest-frame index in a damaged block, which no retry reads, is

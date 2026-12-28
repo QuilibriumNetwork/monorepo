@@ -218,7 +218,9 @@ mod consensus_parent {
         let restarted = seam(leader.clone(), clock.clone());
         let store = BlockStore::new();
         assert_eq!(
-            restarted.recover_pending(&store).unwrap(),
+            restarted
+                .recover_pending(clock.get_latest_global_clock_frame().ok(), &store)
+                .unwrap(),
             vec![(19, candidate, bytes.clone())]
         );
         assert_eq!(
@@ -274,8 +276,9 @@ mod consensus_parent {
             .put_global_clock_frame_candidate(&frame, txn.as_ref())
             .unwrap();
         let store = BlockStore::new();
+        let head = clock.get_latest_global_clock_frame().ok();
         let recovered = seam(Arc::new(RecordingLeader::default()), clock)
-            .recover_pending(&store)
+            .recover_pending(head, &store)
             .unwrap();
         assert!(recovered.is_empty());
         let digest = digest_from_identity(
@@ -304,10 +307,10 @@ mod consensus_parent {
                 }),
                 requests,
             };
-            clock.seed_frame(head);
+            clock.seed_frame(head.clone());
             let store = BlockStore::new();
             let recovered = seam(Arc::new(RecordingLeader::default()), clock)
-                .recover_pending(&store)
+                .recover_pending(Some(head), &store)
                 .map(|recovered| recovered.len());
             let digest =
                 digest_from_identity(quil_crypto::poseidon::hash_bytes_to_32(&[4; 516]).unwrap());
@@ -359,8 +362,9 @@ mod consensus_parent {
                 .unwrap();
         }
         // Activation proceeds with the lowest heights; the rest are fetched later.
+        let head = clock.get_latest_global_clock_frame().ok();
         let recovered = seam(Arc::new(RecordingLeader::default()), clock)
-            .recover_pending(&BlockStore::new())
+            .recover_pending(head, &BlockStore::new())
             .unwrap();
         assert_eq!(
             recovered.iter().map(|(n, _, _)| *n).collect::<Vec<_>>(),
