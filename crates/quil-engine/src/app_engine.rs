@@ -28366,11 +28366,90 @@ mod tests {
         );
     }
 
+    /// A seal whose sector's cap on disk is damaged, its rebuild waiting for
+    /// memory until the window closes, is dropped as any other seal that
+    /// gave up its wait: warned once, by the wait's end, with no line that
+    /// promises another attempt, and its epoch's seal line names the closed
+    /// window.
+    #[tokio::test]
+    async fn a_damaged_cap_waiting_for_memory_past_its_window_is_warned_of_once() {
+        use crate::storage_snapshot::tests::{damaged_cap_seat, persistent_gates};
+        let warnings = capture_warnings();
+        // The settlement the engine is built with, not used here, is of a
+        // part before persistent storage.
+        quil_types::consensus::set_persistent_storage_epoch_for_thread(Some(1502));
+        let (mut engine, _published, (from, until)) = engine_owing_a_settlement(1500, true, false);
+        persistent_gates(true);
+        let dir = tempfile::tempdir().unwrap();
+        let app: [u8; 32] = engine.filter.clone().try_into().unwrap();
+        let (db, mut slot, sector) = damaged_cap_seat(dir.path(), &[1; 32], app);
+        slot.registered_at = from - 10;
+        engine.kv_db = Some(db);
+        engine.hypergraph = Some(crate::storage_snapshot::tests::test_crdt());
+        let registry = Arc::new(crate::test_support::TestProverRegistry::new());
+        registry.set_storage_seat_slot(&[1; 32], &engine.filter, slot);
+        engine.prover_registry = registry;
+        crate::storage_jobs::set_available_for_test(Some(1 << 20));
+        let memory = crate::storage_jobs::reserve(u64::MAX / 4);
+        at_global_frame(&mut engine, from + 1);
+        let admission = crate::storage_jobs::admission();
+        // The memory's holder and the cap's rebuild.
+        assert!(admission.waits_of_for_tests(2), "setup: the rebuild waits");
+        crate::storage_snapshot::note_global_frame(until);
+        let lane = engine.filter.clone();
+        assert!(
+            !admission.still_waits_for_tests(&|| crate::storage_jobs::lane_state(&lane).is_none()),
+            "setup: the rebuild still waits for memory after its seal's window closed"
+        );
+        seat_lanes_idle(&engine);
+        conclude_seal(&mut engine, until);
+        drop(memory);
+        crate::storage_jobs::set_available_for_test(None);
+        persistent_gates(false);
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        let lines = seal_lines_of(&warnings, 1502);
+        let logged = String::from_utf8_lossy(&warnings.lock().unwrap()).into_owned();
+        let count = |what: &str| logged.lines().filter(|line| line.contains(what)).count();
+        assert_eq!(
+            std::fs::read(sector.join("cap")).unwrap(),
+            b"torn",
+            "setup: the cap was rebuilt"
+        );
+        assert_eq!(
+            count(crate::storage_snapshot::tests::WAIT_ENDED),
+            1,
+            "setup: the rebuild's wait did not end with its window, warned once: {logged}"
+        );
+        assert_eq!(
+            (
+                count("storage seal part not prepared"),
+                count("storage snapshot job failed"),
+                count("tried again"),
+            ),
+            (0, 0, 0),
+            "CAP-WAIT-TWICE: a damaged cap's rebuild that gave up its wait for memory was logged \
+             as a failure to try again: {logged}"
+        );
+        assert!(
+            lines.len() == 1
+                && lines[0].contains("outcome=refused")
+                && lines[0].contains("reason=\"queued past its window\""),
+            "CAP-WAIT-REASON: the seal line does not name the closed window: {lines:?}"
+        );
+    }
+
     /// Past epoch 7's first frame (`until`, where the seal's window ends)
-    /// and through the seal line's hold (`seal_report::CONCLUDE_HOLD`):
-    /// the seat's epoch-7 seal line is logged.
+    /// and through the seal line's hold: the seat's epoch-7 seal line is
+    /// logged ([`conclude_seal`]).
     fn conclude_epoch_7(engine: &mut AppConsensusEngine, until: u64) {
         assert_eq!(until, quil_types::consensus::epoch_start_frame(7));
+        conclude_seal(engine, until);
+    }
+
+    /// Past the first frame, `until`, of a seal's epoch, where its window
+    /// ends, and through the seal line's hold
+    /// (`seal_report::CONCLUDE_HOLD`): the seat's seal line is logged.
+    fn conclude_seal(engine: &mut AppConsensusEngine, until: u64) {
         at_global_frame(engine, until + 1);
         skew_seal_clock(crate::seal_report::CONCLUDE_HOLD);
         at_global_frame(engine, until + 2);
@@ -28988,9 +29067,15 @@ mod tests {
 
     /// The seal lines logged for epoch 7.
     fn seal_lines(logs: &std::sync::Mutex<Vec<u8>>) -> Vec<String> {
+        seal_lines_of(logs, 7)
+    }
+
+    /// The seal lines logged for `epoch`.
+    fn seal_lines_of(logs: &std::sync::Mutex<Vec<u8>>, epoch: u64) -> Vec<String> {
+        let named = format!("seal=epoch={epoch} ");
         String::from_utf8_lossy(&logs.lock().unwrap())
             .lines()
-            .filter(|line| line.contains("seal=epoch=7 "))
+            .filter(|line| line.contains(&named))
             .map(str::to_string)
             .collect()
     }
