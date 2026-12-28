@@ -11,7 +11,10 @@
 //! notarizing and those no vote of which reached this node, against the
 //! quorum, and this member's own refused proposals and declined turns since
 //! the last finalization, by reason. Nullify votes carry no reason, so the
-//! other members' reasons are not known here.
+//! other members' reasons are not known here. It also names the leaders of
+//! the last views, each with what its turn drew, and when each member without
+//! a vote last voted: a leader that is down costs its views, and a member
+//! that voted a minute ago is not one that never did.
 //!
 //! Logging state only: nothing here feeds consensus. It reads the tallies
 //! the session's [`quil_cw_consensus::adapters::Liveness`] already keeps,
@@ -35,6 +38,8 @@ pub(crate) const STALL_REPEAT: Duration = Duration::from_secs(300);
 const SCAN_VIEWS: u64 = 16;
 /// Member indices listed per vote class; the rest are counted.
 const LISTED: usize = 64;
+/// Views whose leaders one line names.
+const LEADERS_LISTED: u64 = 8;
 
 /// One look at the running session host.
 #[derive(Clone, Copy, Debug)]
@@ -288,7 +293,7 @@ fn no_proposal_action(bodies_arrived: usize) -> &'static str {
          direct delivery; ends when a view finalizes (logged)"
     } else {
         "its leaders did not propose, or their proposals did not reach this node (neither a leader's vote nor a body \
-         arrived in these views); own_declined and last_declined say why this node skipped its own turns ('leader not \
+         arrived in these views; recent_leaders names them); own_declined and last_declined say why this node skipped its own turns ('leader not \
          ready to build on the parent' waits for the parent frame or for the GLOBAL head to advance); check that \
          GLOBAL advances; ends when a view finalizes (logged)"
     }
@@ -385,6 +390,70 @@ pub(crate) fn indices(members: &[u32]) -> String {
         listed.push_str(&format!(",+{}", members.len() - LISTED));
     }
     listed
+}
+
+/// The leaders of the stall's last [`LEADERS_LISTED`] views up to `view`,
+/// oldest first, each as `label` names it, with what its turn drew here:
+/// `signers` are the views' votes, `bodies` the views a proposal's body
+/// arrived for. A leader's own notarize vote is no answer to its proposal.
+/// `none` when no view of the stall was seen.
+pub(crate) fn recent_leaders(
+    since_view: u64,
+    view: u64,
+    signers: &BTreeMap<u64, ViewSigners>,
+    bodies: &BTreeSet<u64>,
+    leader: impl Fn(u64) -> Option<u32>,
+    label: impl Fn(u32) -> String,
+) -> String {
+    let first = (since_view + 1).max(view.saturating_sub(LEADERS_LISTED - 1));
+    let turns: Vec<String> = (first..=view)
+        .filter_map(|at| {
+            let leader = leader(at)?;
+            let votes: BTreeSet<u32> = signers.get(&at).map_or_else(BTreeSet::new, |signers| {
+                signers.notarize.union(&signers.finalize).copied().collect()
+            });
+            let others = votes.iter().filter(|&&member| member != leader).count();
+            let drew = if others > 0 {
+                format!("proposed, {} votes", votes.len())
+            } else if !votes.is_empty() {
+                "proposed, no vote but its own".to_string()
+            } else if bodies.contains(&at) {
+                "proposed, no vote".to_string()
+            } else {
+                "no proposal seen".to_string()
+            };
+            Some(format!("view {at}: {} {drew}", label(leader)))
+        })
+        .collect();
+    if turns.is_empty() {
+        "none".to_string()
+    } else {
+        turns.join("; ")
+    }
+}
+
+/// When each of the first [`LISTED`] of `members` last voted, `since` ago:
+/// `6 412 s ago; 9,11 not since this process started`, then `+N` for the
+/// rest. Those never seen voting come last, together.
+pub(crate) fn last_votes(members: &[u32], since: impl Fn(u32) -> Option<Duration>) -> String {
+    let mut listed = Vec::new();
+    let mut never = Vec::new();
+    for &member in members.iter().take(LISTED) {
+        match since(member) {
+            Some(since) => listed.push(format!("{member} {} s ago", since.as_secs())),
+            None => never.push(member),
+        }
+    }
+    if !never.is_empty() {
+        listed.push(format!(
+            "{} not since this process started",
+            indices(&never)
+        ));
+    }
+    if members.len() > LISTED {
+        listed.push(format!("+{}", members.len() - LISTED));
+    }
+    listed.join("; ")
 }
 
 /// The first [`SILENT_LISTED`] of `members`, each as `label` names it,
@@ -827,7 +896,7 @@ mod tests {
     fn a_stall_without_votes_says_whether_proposal_bodies_arrived() {
         let delivery = crate::app_body_delivery::BodyDelivery::default();
         let now = Instant::now();
-        let action = || no_proposal_action(delivery.bodies_in(scanned_views(10, 1_000)));
+        let action = || no_proposal_action(delivery.bodies_in(scanned_views(10, 1_000)).len());
         delivery.body_arrived(now, 984, false, None);
         assert!(
             action().starts_with("its leaders did not propose"),
@@ -838,6 +907,59 @@ mod tests {
             action().starts_with("leaders proposed"),
             "a proposal body arrived in these views"
         );
+    }
+
+    /// Each of the last eight views of a stall names its leader and what its
+    /// turn drew; views before the stall, and older ones, are left out.
+    #[test]
+    fn the_last_views_leaders_are_named_with_what_their_turns_drew() {
+        // Member `view % 4` leads.
+        let leaders = |since_view: u64, at: u64| {
+            let signers = BTreeMap::from([
+                (101, view(&[1], &[0, 2, 3], &[])),
+                (102, view(&[], &[0, 1, 3], &[])),
+                (104, view(&[0, 2], &[1], &[3])),
+            ]);
+            recent_leaders(
+                since_view,
+                at,
+                &signers,
+                &[102].into(),
+                |at| Some((at % 4) as u32),
+                |member| format!("m{member}"),
+            )
+        };
+        assert_eq!(
+            leaders(100, 104),
+            "view 101: m1 proposed, no vote but its own; view 102: m2 proposed, no vote; \
+             view 103: m3 no proposal seen; view 104: m0 proposed, 3 votes"
+        );
+        let views = |line: &str| line.matches("view ").count();
+        assert_eq!(views(&leaders(10, 1_000)), 8);
+        assert!(leaders(10, 1_000).starts_with("view 993: "));
+        assert_eq!(leaders(104, 104), "none", "no view of the stall was seen");
+    }
+
+    /// Members without a vote are named with the age of their last one, or
+    /// as not seen voting since this process started; past 64 they are
+    /// counted.
+    #[test]
+    fn silent_members_are_named_with_their_last_votes() {
+        let since = |member: u32| {
+            [(2, 412), (5, 3)]
+                .into_iter()
+                .find(|(at, _)| *at == member)
+                .map(|(_, secs)| Duration::from_secs(secs))
+        };
+        assert_eq!(
+            last_votes(&[1, 2, 4, 5], since),
+            "2 412 s ago; 5 3 s ago; 1,4 not since this process started"
+        );
+        assert_eq!(last_votes(&[], since), "");
+        let many: Vec<u32> = (0..70).collect();
+        let line = last_votes(&many, |_| Some(Duration::from_secs(9)));
+        assert_eq!(line.matches(" s ago").count(), LISTED);
+        assert!(line.ends_with("63 9 s ago; +6"), "{line}");
     }
 
     /// A stall line's context renders each cause field, `none` or

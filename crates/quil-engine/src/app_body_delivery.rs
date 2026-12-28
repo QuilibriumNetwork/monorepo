@@ -349,15 +349,18 @@ impl BodyDelivery {
         }
     }
 
-    /// How many of `views` a body arrived for from a peer, by the view its
+    /// Those of `views` a body arrived for from a peer, by the view its
     /// header names, since the running host started.
-    pub(crate) fn bodies_in(&self, views: std::ops::RangeInclusive<u64>) -> usize {
+    pub(crate) fn bodies_in(
+        &self,
+        views: std::ops::RangeInclusive<u64>,
+    ) -> std::collections::BTreeSet<u64> {
         self.inner()
             .body_views
             .iter()
             .filter(|view| views.contains(*view))
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
+            .copied()
+            .collect()
     }
 
     /// The late bodies of the window ending `now`.
@@ -1040,13 +1043,13 @@ mod tests {
         for view in [3, 5, 5, 6, 40] {
             delivery.body_arrived(now, view, false, None);
         }
-        assert_eq!(delivery.bodies_in(5..=20), 2, "views 5 and 6");
+        assert_eq!(delivery.bodies_in(5..=20), [5, 6].into());
         delivery.host_started(now);
-        assert_eq!(delivery.bodies_in(0..=100), 0);
+        assert!(delivery.bodies_in(0..=100).is_empty());
         for view in 0..1000 {
             delivery.body_arrived(now, view, false, None);
         }
-        assert_eq!(delivery.bodies_in(0..=1000), MAX_BODY_VIEWS);
+        assert_eq!(delivery.bodies_in(0..=1000).len(), MAX_BODY_VIEWS);
     }
 
     #[tokio::test(start_paused = true)]

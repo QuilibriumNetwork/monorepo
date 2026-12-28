@@ -2149,9 +2149,10 @@ pub const SENIORITY_PER_ACTIVE_FRAME: u64 = 10;
 /// active frame, keyed for idempotency on a `LastSeniorityFrameNumber` field of
 /// the prover vertex.
 ///
-/// Seniority is CONSENSUS state (it feeds the `Σseniority·2/3` voting threshold
-/// and the committed prover-tree root), so this mutation must be deterministic
-/// and applied identically on every node. It is:
+/// Seniority is CONSENSUS state (it is part of the committed prover-tree root
+/// and ranks a committee's members into reward rings; votes weigh the same
+/// whatever the seniority), so this mutation must be deterministic and applied
+/// identically on every node. It is:
 ///   * per-prover / per-frame idempotent — `frame_number <= last` short-circuits,
 ///     so multiple allocations of the same prover in one frame, and any
 ///     re-materialization of a frame, accrue at most once;
