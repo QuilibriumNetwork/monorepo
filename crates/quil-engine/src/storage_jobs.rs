@@ -101,6 +101,11 @@ use quil_execution::manager::FrameCheck;
 #[cfg(any(target_os = "macos", test))]
 mod macos_memory;
 
+mod memory_use;
+
+#[cfg(test)]
+mod epoch_memory_tests;
+
 #[cfg(test)]
 mod frame_verifier_tests;
 #[cfg(test)]
@@ -1379,9 +1384,18 @@ pub struct AheadOrder {
     pub leaf: u64,
 }
 
+static ADMISSION: OnceLock<Admission> = OnceLock::new();
+
+/// GLOBAL's `epoch` ended: log what this process's storage jobs did with
+/// their memory in it ([`memory_use`]), if any asked for some yet.
+pub(crate) fn epoch_ended(epoch: u64) {
+    if let Some(admission) = ADMISSION.get() {
+        admission.epoch_ended(epoch);
+    }
+}
+
 /// The node's admission of storage jobs to memory.
 pub(crate) fn admission() -> &'static Admission {
-    static ADMISSION: OnceLock<Admission> = OnceLock::new();
     ADMISSION.get_or_init(|| {
         let slots = job_slots();
         let mut admission = Admission::new(slots, Box::new(available_memory));
@@ -1459,6 +1473,16 @@ impl Urgency {
     /// A proof verification's child, whether a frame waits on it or not.
     fn verification(self) -> bool {
         matches!(self, Self::Verification | Self::FrameVerification)
+    }
+
+    /// What names a reservation of work no lane's job runs.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Due => "due",
+            Self::Verification => "verification",
+            Self::FrameVerification => "frame_verification",
+            Self::Ahead => "ahead",
+        }
     }
 }
 
@@ -1749,6 +1773,8 @@ pub struct Reservation {
     /// Whether it labels a leaf now ([`Self::labelling_now`]).
     labelling: bool,
     verification: bool,
+    /// Its job's label, or its urgency's ([`Urgency::label`]).
+    label: &'static str,
 }
 
 impl Reservation {
@@ -1767,6 +1793,9 @@ impl Reservation {
                 .saturating_add(bytes);
         }
         self.bytes = bytes;
+        let reserved = state.reserved;
+        state.memory_use.held(reserved);
+        state.memory_use.sized(bytes, self.label);
         if let Some(yielding) = state.yielding.get_mut(&self.ticket) {
             yielding.bytes = bytes;
         }
@@ -2008,6 +2037,8 @@ struct State {
     reserved: u64,
     /// Reservations held.
     holders: usize,
+    /// What the reservations did in the GLOBAL epoch under way.
+    memory_use: memory_use::MemoryUse,
     /// The reservations waiting, in the order looked at
     /// ([`Admission::admit_waiting`], [`Waiting::place`]).
     waiting: VecDeque<Waiting>,
@@ -2086,6 +2117,10 @@ struct HeldBack {
 #[derive(Debug, Clone, Copy)]
 struct Waiting {
     ticket: u64,
+    /// Its job's label, or its urgency's, and when it was asked for: what a
+    /// wait an epoch ends in counts as ([`Admission::epoch_ended`]).
+    label: &'static str,
+    asked: Instant,
     urgency: Urgency,
     bytes: u64,
     /// Its place in line, first lowest: work due now smallest first, those
@@ -2502,6 +2537,32 @@ impl Admission {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Log what the reservations did in GLOBAL's `epoch`, which ended: a
+    /// wait still under way counts as long as it lasted, and one across
+    /// epochs in each of them.
+    fn epoch_ended(&self, epoch: u64) {
+        let mut state = self.state();
+        let State {
+            memory_use,
+            waiting,
+            ..
+        } = &mut *state;
+        for waiting in waiting.iter() {
+            memory_use.waited(waiting.asked.elapsed(), waiting.label);
+        }
+        let now = memory_use::Now {
+            reserved: state.reserved,
+            holders: state.holders,
+            waiting: state.waiting.len(),
+            share: state.last_look.map(|look| look.share),
+        };
+        let ended = state.memory_use.end_epoch(now);
+        drop(state);
+        if let Some(ended) = ended {
+            ended.log(epoch, now);
+        }
+    }
+
     /// Bytes the reservations held come to now.
     pub fn held_bytes(&self) -> u64 {
         self.state().reserved
@@ -2753,6 +2814,9 @@ impl Admission {
         let alone_from_frame = near.filter(|_| self.strict_due).and_then(|near| near.from);
         // Not under the lock, as `expired`.
         let mut is_near = near.is_some_and(|near| (near.reached)());
+        let job = job_name();
+        let label = job.as_ref().map_or(urgency.label(), |job| job.label);
+        let started = Instant::now();
         let mut state = self.state();
         self.verifier_wait_lapsed(&mut state, Instant::now());
         let ticket = state.next_ticket;
@@ -2788,6 +2852,8 @@ impl Admission {
             position,
             Waiting {
                 ticket,
+                label,
+                asked: started,
                 urgency,
                 bytes,
                 place,
@@ -2799,9 +2865,7 @@ impl Admission {
         );
         state.stale = true;
         let entered = state.looks_taken;
-        let started = Instant::now();
         let mut waited = false;
-        let job = job_name();
         // A seal's job notes its waits for memory for the seal's line.
         let seal = job
             .as_ref()
@@ -2823,7 +2887,7 @@ impl Admission {
                 let gone = expired();
                 state = self.state();
                 if gone {
-                    self.leave(state, ticket, urgency, bytes, started, None);
+                    self.leave(state, ticket, urgency, label, bytes, started, None);
                     return None;
                 }
             }
@@ -2947,7 +3011,7 @@ impl Admission {
                 }
             }
             if gone {
-                self.leave(state, ticket, urgency, bytes, started, near_wait);
+                self.leave(state, ticket, urgency, label, bytes, started, near_wait);
                 return None;
             }
             // Near its window's end, what refuses it is logged instead.
@@ -2983,6 +3047,9 @@ impl Admission {
         drop(seal_wait);
         let jobs = state.holders;
         let look = state.last_look;
+        state
+            .memory_use
+            .granted(bytes, label, started.elapsed(), urgency.verification());
         if urgency.verification() {
             state
                 .verifier_starved
@@ -3021,6 +3088,7 @@ impl Admission {
             ticket,
             labelling: false,
             verification: urgency.verification(),
+            label,
         })
     }
 
@@ -3259,6 +3327,9 @@ impl Admission {
             skipped.push((waiting.ticket, rank));
             index += 1;
         }
+        // A pass only adds to what is held: its end is its most.
+        let reserved = state.reserved;
+        state.memory_use.held(reserved);
         // Not looked at: every slot is held.
         state.refused = None;
         for unseen in index..state.waiting.len() {
@@ -3732,11 +3803,16 @@ impl Admission {
     /// while it waited ([`reserve_until`]). Granted meanwhile but not taken
     /// up, its memory is given back. `near_wait` is its refusal near its
     /// window's end, ended here.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one private helper of `reserve_classed`, given what it knows of the wait"
+    )]
     fn leave(
         &self,
         mut state: MutexGuard<'_, State>,
         ticket: u64,
         urgency: Urgency,
+        label: &'static str,
         bytes: u64,
         started: Instant,
         near_wait: Option<NearWait>,
@@ -3763,6 +3839,9 @@ impl Admission {
                 state.alone = None;
             }
         }
+        state
+            .memory_use
+            .left(label, started.elapsed(), urgency.verification());
         state.passed.remove(&ticket);
         state.near_refused.remove(&ticket);
         state.stale = true;
@@ -5916,6 +5995,8 @@ mod tests {
         for (ticket, (urgency, bytes)) in (1..).zip(held) {
             state.waiting.push_back(Waiting {
                 ticket,
+                label: urgency.label(),
+                asked: Instant::now(),
                 urgency,
                 bytes,
                 place: (0, bytes, ticket, 0, 0),
@@ -5961,6 +6042,8 @@ mod tests {
         let since = Instant::now();
         let asking = Waiting {
             ticket: u64::MAX,
+            label: Urgency::Verification.label(),
+            asked: since,
             urgency: Urgency::Verification,
             bytes: 3 * GIB,
             place: (0, 3 * GIB, u64::MAX, 0, 0),
