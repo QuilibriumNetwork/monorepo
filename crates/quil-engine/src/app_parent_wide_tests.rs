@@ -4,11 +4,12 @@
 //! and verdicts are process-wide: nextest gives each test its own process.
 use super::super::super::cited_frame_fetch_tests as cf;
 use super::*;
-use quil_execution::token_intrinsic::{dispatch::TokenPolicy, PROOF_WORKER_BUSY};
+use quil_execution::token_intrinsic::dispatch::TokenPolicy;
 use quil_forest::{
     advance_execution_clock, set_execution_free_bytes, ExecutionViewAdmission,
     MIN_HELD_VIEW_FREE_BYTES,
 };
+use quil_lattice_ct::confidential::relation::backend::worker_client::WorkerVerifier;
 use quil_types::proto::global::MessageBundle;
 use std::sync::Mutex;
 
@@ -162,6 +163,11 @@ fn token_bundle(operation: Vec<u8>) -> MessageBundle {
 /// holds `cited` and the anchors of a full chain, and verifies proofs with
 /// `worker`.
 fn token_rig(cited: Option<&GlobalFrame>, worker: std::path::PathBuf, wall: Duration) -> Rig {
+    token_rig_over(cited, WorkerVerifier::new(worker, 1, wall).unwrap())
+}
+
+/// [`token_rig`] over a configured `verifier`.
+fn token_rig_over(cited: Option<&GlobalFrame>, verifier: WorkerVerifier) -> Rig {
     let mut rig = rig();
     let txn = rig.clock.new_transaction(false).unwrap();
     if let Some(frame) = cited {
@@ -175,11 +181,6 @@ fn token_rig(cited: Option<&GlobalFrame>, worker: std::path::PathBuf, wall: Dura
             .unwrap();
     }
     txn.commit().unwrap();
-    let verifier =
-        quil_lattice_ct::confidential::relation::backend::worker_client::WorkerVerifier::new(
-            worker, 1, wall,
-        )
-        .unwrap();
     let manager = Arc::try_unwrap(rig.manager).ok().unwrap();
     rig.manager = Arc::new(
         manager
@@ -898,6 +899,9 @@ struct LegacyCoin {
     tree: Vec<u8>,
 }
 
+/// The lock file of a rig's one proof worker slot, in the worker's directory.
+const SLOTS: &str = "slots";
+
 /// `count` shields, the coins they spend, which the rig does not hold yet, and
 /// the directory of the rig's proof worker, which answers each run with the
 /// next of `exits` and every later one with the last.
@@ -935,7 +939,11 @@ fn shield_requests_paying(
     std::fs::write(&script, text).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     // Twice this is how long verifications may hold the view.
-    let rig = token_rig(None, script, secs(30));
+    let verifier = WorkerVerifier::new(script, 1, secs(30))
+        .unwrap()
+        .with_shared_admission(dir.path().join(SLOTS))
+        .unwrap();
+    let rig = token_rig_over(None, verifier);
     let network = TokenPolicy::for_network(0).network;
     let application = quil_execution::domains::QUIL_TOKEN;
     let private = [23; 57];
@@ -1065,6 +1073,14 @@ impl Shields {
     fn runs(&self) -> usize {
         runs(self.dir.path())
     }
+
+    /// Take the proof worker's only slot, as another process of the node
+    /// does; free again once dropped.
+    fn take_slot(&self) -> std::fs::File {
+        let slot = std::fs::File::open(self.dir.path().join(SLOTS)).unwrap();
+        slot.try_lock().unwrap();
+        slot
+    }
 }
 
 #[test]
@@ -1155,16 +1171,88 @@ fn a_proof_holds_no_view_on_a_volume_short_of_space() {
     assert_eq!(shields.runs(), 1);
 }
 
-/// Verifications that give no verdict end the call as busy, for the next one
-/// to go on, instead of executing the chain again for nothing.
+/// Verifications that give no verdict end the call instead of executing the
+/// chain again for nothing. When the worker crashed on each, the error is the
+/// crash.
 #[test]
 fn verifications_without_a_verdict_do_not_repeat_the_execution() {
     let mut shields = shields(10, &[1]);
     let steps = shields.coins_made_by_the_chain(|_| ());
     let refused = shields.prepare().err().expect("no proof has a verdict");
-    assert!(refused.to_string().contains(PROOF_WORKER_BUSY), "{refused}");
+    assert_eq!(refused.to_string(), CRASHED);
     assert_eq!(count(&steps, Step::Capture), 1);
     assert_eq!(count(&steps, Step::Residual), 1);
+}
+
+const CRASHED: &str = "execution unavailable: token proof worker: Process(UnexpectedExit(Some(1)))";
+
+/// When the worker had no free slot, they end it as busy, and the next call
+/// goes on.
+#[test]
+fn verifications_refused_by_a_busy_worker_end_the_call_as_busy() {
+    let mut shields = shields(10, &[80]);
+    let steps = shields.coins_made_by_the_chain(|_| ());
+    let slot = shields.take_slot();
+    let refused = shields.prepare().err().expect("no proof has a verdict");
+    assert!(
+        quil_execution::token_intrinsic::is_proof_worker_busy(&refused),
+        "not busy: {refused}"
+    );
+    assert_eq!(count(&steps, Step::Residual), 1);
+    assert_eq!(shields.runs(), 0);
+    drop(slot);
+    shields.prepare().unwrap();
+    assert_eq!(shields.runs(), 10);
+}
+
+/// The vote over a chain whose proofs the worker answers with `exits`; with
+/// `taken`, another process holds its slot. `None`: it waits.
+fn vote_over_ten_shields(exits: &[u8], taken: bool) -> Option<bool> {
+    use quil_cw_consensus::adapters::{GlobalProposer as _, ProposalContext};
+    let mut shields = shields(10, exits);
+    shields.coins_made_by_the_chain(|_| ());
+    let rig = &shields.chain;
+    let voter = seam(
+        rig,
+        leader(rig, rig.clock.clone()),
+        shields.executor.clone(),
+        Arc::new(Sent::default()),
+    );
+    // Never checked: no vote gets past the parent.
+    let child = AppShardFrame {
+        header: Some(FrameHeader {
+            address: rig.filter.clone(),
+            frame_number: 2,
+            rank: RANK + 1,
+            output: vec![7; 32],
+            parent_selector: shields.selected.as_ref().to_vec(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let context = ProposalContext {
+        epoch: 0,
+        view: RANK + 1,
+        parent_view: RANK,
+        parent: shields.selected,
+        leader: None,
+    };
+    let _slot = taken.then(|| shields.take_slot());
+    let digest = app_frame_digest(&child).unwrap();
+    voter
+        .verify_or_defer(context, digest, Some(prost::Message::encode_to_vec(&child)))
+        .ok()
+}
+
+/// A crashing worker refuses the vote at once, as any failed execution does.
+#[test]
+fn a_vote_is_refused_when_the_proof_worker_crashes() {
+    assert_eq!(vote_over_ten_shields(&[1], false), Some(false));
+}
+
+#[test]
+fn a_vote_waits_when_another_process_holds_the_proof_worker() {
+    assert_eq!(vote_over_ten_shields(&[80], true), None);
 }
 
 /// An execution that left proofs goes no further: later frames may consume

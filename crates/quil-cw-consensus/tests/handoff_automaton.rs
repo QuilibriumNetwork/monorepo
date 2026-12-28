@@ -1866,6 +1866,117 @@ fn a_re_seal_vote_waits_for_another_private_execution() {
     assert_voted_once_free(vote, digest);
 }
 
+/// [`above_the_seal`] of a member whose tip read fails while `tip_fails` and
+/// whose checkpoint read while `checkpoint_fails`; its probe names a GLOBAL
+/// state sync while `syncing`.
+fn above_the_seal_in_a_sync(
+    session: &Session,
+    [tip_fails, checkpoint_fails, syncing]: [Running; 3],
+    (tip, data, seal): (AuthorizedParent, AuthorizedParent, Seal),
+) -> HandoffProposer {
+    let blocks = BlockStore::new();
+    blocks.seal(Digest(seal.digest()), seal.encode());
+    let tip = read_after(tip_fails, QuilError::ExecutionUnavailable, tip);
+    let checkpoint = read_after(checkpoint_fails, QuilError::ExecutionUnavailable, data);
+    HandoffProposer::new(Arc::new(DataProposer), session.clone(), tip.clone())
+        .unwrap()
+        .with_seal_parents(blocks, tip)
+        .with_private_checkpoint_reader(Some(Arc::new(move |context, _| checkpoint(context))))
+        .with_behind_probe(Some(Arc::new(move || {
+            syncing().then(|| "global state sync in progress".to_string())
+        })))
+}
+
+/// The view after the one that sealed.
+fn above(session: &Session, seal: &Seal) -> ProposalContext {
+    ProposalContext {
+        epoch: session.generation,
+        view: 8,
+        parent_view: 6,
+        parent: Digest(seal.digest()),
+        leader: None,
+    }
+}
+
+fn always(value: bool) -> Running {
+    Arc::new(move || value)
+}
+
+/// A vote on a re-seal waits for a GLOBAL state sync that withholds the tip,
+/// as any other vote does, and is checked in full once it landed.
+#[test]
+fn a_re_seal_vote_waits_for_a_global_state_sync_then_is_checked() {
+    let (session, _) = session();
+    let parts = sealed_private_checkpoint(&session);
+    let (digest, bytes) = re_seal(&parts.2, 8);
+    let above = above(&session, &parts.2);
+    let on = Arc::new(AtomicBool::new(true));
+    let syncing: Running = {
+        let on = on.clone();
+        Arc::new(move || on.load(Ordering::SeqCst))
+    };
+    let runs = [syncing.clone(), always(false), syncing];
+    let member = above_the_seal_in_a_sync(&session, runs, parts);
+    let ask = |context, digest, bytes: &[u8]| {
+        member.verify_or_defer(context, digest, Some(bytes.to_vec()))
+    };
+    for _ in 0..3 {
+        assert!(
+            ask(above, digest, &bytes).is_err(),
+            "a re-seal withheld by a GLOBAL state sync was refused at once"
+        );
+    }
+    // Another refusal is not waited for.
+    let other_epoch = ProposalContext {
+        epoch: session.generation + 1,
+        ..above
+    };
+    assert_eq!(ask(other_epoch, digest, &bytes), Ok(false));
+    on.store(false, Ordering::SeqCst);
+    assert_eq!(ask(above, digest, &bytes), Ok(true));
+    let (data, body) = DataProposer.propose(8, above.parent).unwrap();
+    assert_eq!(ask(above, data, &body), Ok(false), "checked in full");
+}
+
+/// A sync that outlasts the vote's patience ends it without a yes.
+#[test]
+fn a_re_seal_vote_ends_with_its_patience_for_a_global_state_sync() {
+    let (session, _) = session();
+    let parts = sealed_private_checkpoint(&session);
+    let (digest, bytes) = re_seal(&parts.2, 8);
+    let parent = (6, Digest(parts.2.digest()));
+    let vote = step_behind_an_execution(8, parent, Some((digest, bytes)), |syncing| {
+        above_the_seal_in_a_sync(&session, [syncing.clone(), always(false), syncing], parts)
+    });
+    assert_eq!(vote.accepted, None, "voted during the sync");
+    assert!(
+        (VERIFY_PATIENCE..OTHER_EXECUTION).contains(&vote.waited),
+        "waited {:?}",
+        vote.waited
+    );
+    let decided = vote.liveness.decisions();
+    assert_eq!(decided.refused.get("parent unavailable"), Some(&1));
+}
+
+/// A tip that cannot be read without a sync refuses the re-seal at once; so
+/// does a checkpoint that cannot be executed, a sync or not.
+#[test]
+fn a_re_seal_vote_is_refused_when_a_sync_withholds_nothing() {
+    let (session, _) = session();
+    for (tip_fails, checkpoint_fails, syncing) in [(true, false, false), (false, true, true)] {
+        let parts = sealed_private_checkpoint(&session);
+        let (digest, bytes) = re_seal(&parts.2, 8);
+        let above = above(&session, &parts.2);
+        let runs = [tip_fails, checkpoint_fails, syncing].map(always);
+        let member = above_the_seal_in_a_sync(&session, runs, parts);
+        assert_eq!(
+            member.verify_or_defer(above, digest, Some(bytes)),
+            Ok(false),
+            "waited for a sync that withholds nothing; syncing: {syncing}"
+        );
+    }
+}
+
 /// So is a vote on data whose parent is executed privately.
 #[test]
 fn a_vote_whose_private_parent_waits_for_another_execution_is_given() {

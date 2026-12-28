@@ -1498,9 +1498,9 @@ impl AppSeamProposer {
     /// state is then another frame's, the parent's pre-state among them, and
     /// a second frame at the parent's number passes against it. `Err` waits as
     /// long as the view: while the parent is executing here, while another
-    /// parent's private execution runs, and when this one's was stopped. The
-    /// last wait, for this member's proof verifications, is bounded
-    /// ([`Self::verify_with`]).
+    /// parent's private execution runs, and when this one's was stopped or got
+    /// no answer on a proof. The last wait, for this member's proof
+    /// verifications, is bounded ([`Self::verify_with`]).
     fn check_proposal(
         &self,
         context: ProposalContext,
@@ -1555,6 +1555,7 @@ impl AppSeamProposer {
         // ask then checks against it.
         let waits = execution_wait(&error).or_else(|| {
             (error.is_parent_executing()
+                || quil_execution::token_intrinsic::proof_unanswered(&error)
                 || parents
                     .is_canonical_parent(context.parent)
                     .unwrap_or_default())

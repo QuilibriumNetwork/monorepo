@@ -1663,18 +1663,22 @@ pub(crate) fn verify_in_worker(
         keep_verdict(key, accepted, false);
         accepted
     } else {
-        let (accepted, _) = request.verdict().map_err(|error| match error {
-            NoVerdict::Denied(_) => residual_error(1),
-            NoVerdict::Failed(error) => {
-                QuilError::ExecutionUnavailable(format!("token proof worker: {error:?}"))
-            }
-        })?;
-        accepted
+        request.verdict().map_err(no_verdict_error)?.0
     };
     if !accepted {
         return Err(invalid("invalid amount proof"));
     }
     Ok(())
+}
+
+/// The execution error of a verification without a verdict.
+fn no_verdict_error(error: NoVerdict<ClientError>) -> QuilError {
+    match error {
+        NoVerdict::Denied(_) => residual_error(1),
+        NoVerdict::Failed(error) => {
+            QuilError::ExecutionUnavailable(format!("token proof worker: {error:?}"))
+        }
+    }
 }
 
 /// Everything one worker verification depends on.
@@ -1746,7 +1750,8 @@ impl VerdictRequest<'_> {
                         budget,
                     }
                     .verdict()
-                    .is_ok()
+                    .map(|_| ())
+                    .map_err(no_verdict_error)
                 }),
             },
             denied,

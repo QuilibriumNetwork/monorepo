@@ -188,6 +188,35 @@ fn a_stopped_owner_verifies_nothing_more() {
     assert_eq!(rig.runs(), 0);
 }
 
+/// Of verifications without a verdict, one that merely got no answer is the
+/// error told, in whatever order they end: the owner may be asked again.
+#[test]
+fn an_unanswered_verification_is_told_before_a_crash() {
+    use crate::token_intrinsic::PROOF_WORKER_TIMEOUT;
+    const CRASHED: &str = "token proof worker: Process(UnexpectedExit(Some(1)))";
+    let rig = rig(600, 30);
+    for (errors, told) in [
+        ([CRASHED, PROOF_WORKER_TIMEOUT], PROOF_WORKER_TIMEOUT),
+        ([PROOF_WORKER_TIMEOUT, CRASHED], PROOF_WORKER_TIMEOUT),
+        ([CRASHED, CRASHED], CRASHED),
+    ] {
+        let overlay = rig.capture();
+        let scope = under(&overlay, &VerdictPin::new(), 10);
+        for (key, error) in errors.into_iter().enumerate() {
+            let operation = ResidualOperation {
+                key: [key as u8; 32],
+                lanes: 1,
+                verify: Box::new(move || Err(QuilError::ExecutionUnavailable(error.into()))),
+            };
+            scope.leave(operation, HoldDenied::Window);
+        }
+        let done = scope.verify_residual(&|| false);
+        assert_eq!((done.operations, done.verified), (2, 0));
+        let failure = done.failure.expect("no verdict").to_string();
+        assert!(failure.ends_with(told), "{errors:?}: {failure}");
+    }
+}
+
 #[test]
 fn no_verification_holds_a_view_on_a_full_volume() {
     let rig = rig(600, 30);

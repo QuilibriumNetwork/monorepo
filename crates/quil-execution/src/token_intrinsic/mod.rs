@@ -125,6 +125,12 @@ pub fn is_proof_worker_timeout(error: &quil_types::error::QuilError) -> bool {
     matches!(error, quil_types::error::QuilError::ExecutionUnavailable(message) if message == PROOF_WORKER_TIMEOUT)
 }
 
+/// Whether `error` is a proof check that gave no verdict: no proof worker was
+/// free, or the check overran its deadline.
+pub fn proof_unanswered(error: &quil_types::error::QuilError) -> bool {
+    is_proof_worker_busy(error) || is_proof_worker_timeout(error)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test only: the index, among the token requests this thread runs next,
