@@ -234,16 +234,7 @@ pub(super) fn two_shard_rig() -> Rig {
         transfer::parameter_context,
     };
     let rig = rig(half(false), Proofs::Accepting);
-    rig.registry.set_summaries(
-        [half(false), half(true)]
-            .into_iter()
-            .map(|filter| quil_types::consensus::ProverShardSummary {
-                filter,
-                status_counts: [(quil_types::consensus::ProverStatus::Active, 1)].into(),
-                total_size: 0,
-            })
-            .collect(),
-    );
+    list_shards(&rig, vec![half(false), half(true)]);
     let application = quil_execution::domains::QUIL_TOKEN;
     let crdt = rig.engine.execution_engine.as_ref().unwrap().crdt();
     let state = quil_execution::hypergraph_state::HypergraphState::new(crdt);
@@ -352,6 +343,370 @@ pub(super) fn verify_all(rig: &Rig, bundles: &[Vec<u8>]) {
     while !exec.unverified_confidential_operations(&pairs).is_empty() {
         exec.preverify_bundles(&pairs);
     }
+}
+
+/// `count` bundles of one junk transfer naming a root nobody published, so
+/// the rig's shard proposes and carries none and each leaves by age: of the
+/// other shard's when `elsewhere`, else of its own.
+fn leaving_by_age(elsewhere: bool, count: usize) -> Vec<Vec<u8>> {
+    (0..)
+        .map(|n| bundle(vec![junk_transfer(UNKNOWN_ROOT, n, 40)]))
+        .filter(|data| routed_away(data) == elsewhere)
+        .take(count)
+        .collect()
+}
+
+/// The one line about `bundles`, verified and `waited` long here, leaving by
+/// age over the turns of `ranks`.
+fn line_of_leaving(
+    rig: &mut Rig,
+    bundles: &[Vec<u8>],
+    waited: std::time::Duration,
+    ranks: std::ops::RangeInclusive<u64>,
+) -> String {
+    deliver(rig, bundles, b"relay");
+    verify_all(rig, bundles);
+    backdate(rig, waited);
+    line_over(rig, bundles, ranks)
+}
+
+fn line_over(rig: &Rig, bundles: &[Vec<u8>], ranks: std::ops::RangeInclusive<u64>) -> String {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _guard = logs.install();
+    for rank in ranks {
+        turn(&rig.leader, rank);
+    }
+    assert!(
+        bundles.iter().all(|data| !holds(rig, data)),
+        "setup: they left by age"
+    );
+    let mut lines = aged_lines(&logs);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    lines.remove(0)
+}
+
+fn name(data: &[u8]) -> String {
+    hex::encode(&routing_key(&canonical_app_message(data))[..4])
+}
+
+/// The line warns of exactly `named`, with `elsewhere` more counted apart.
+fn assert_warns(line: &str, named: &[Vec<u8>], elsewhere: usize) {
+    assert!(line.contains("WARN"), "OWN BUNDLE LOST QUIETLY: {line}");
+    assert!(
+        line.contains(&format!(" verified={} ", named.len())),
+        "{line}"
+    );
+    assert!(
+        line.contains(&format!("verified_elsewhere={elsewhere} ")),
+        "{line}"
+    );
+    for data in named {
+        assert!(line.contains(&name(data)), "{line}");
+    }
+    assert!(
+        line.contains("only after the wallet shows its coins unspent and no pending operation"),
+        "{line}"
+    );
+}
+
+/// The line is routine: `bundles` counted as another shard's, unnamed.
+fn assert_only_counted(line: &str, bundles: &[Vec<u8>]) {
+    assert!(
+        line.contains("INFO"),
+        "ANOTHER SHARD'S BUNDLE WARNED: {line}"
+    );
+    assert!(line.contains(" verified=0 "), "{line}");
+    assert!(
+        line.contains(&format!("verified_elsewhere={} ", bundles.len())),
+        "{line}"
+    );
+    assert!(line.contains("another shard is designated"), "{line}");
+    for data in bundles {
+        assert!(!line.contains(&name(data)), "{line}");
+    }
+}
+
+const FRESH: std::time::Duration = std::time::Duration::ZERO;
+
+/// The shard a bundle is routed to first loses it by age: a warning, with
+/// what to check before sending again.
+#[tokio::test]
+async fn a_designated_shards_bundle_leaving_by_age_warns() {
+    let mut rig = two_shard_rig();
+    let own = leaving_by_age(false, 1);
+    let line = line_of_leaving(&mut rig, &own, FRESH, 1..=12);
+    assert_warns(&line, &own, 0);
+}
+
+/// Every shard of the application holds a copy of a bundle: one whose turn
+/// here has not come leaves with no warning, named nowhere.
+#[tokio::test]
+async fn another_shards_bundle_leaving_before_its_turn_is_only_counted() {
+    let mut rig = two_shard_rig();
+    let other = leaving_by_age(true, 1);
+    let line = line_of_leaving(&mut rig, &other, FRESH, 1..=12);
+    assert_only_counted(&line, &other);
+}
+
+/// Past the fallback this shard is admitted to propose it, so it warns.
+#[tokio::test]
+async fn another_shards_bundle_leaving_after_its_turn_came_warns() {
+    let mut rig = two_shard_rig();
+    let other = leaving_by_age(true, 1);
+    let line = line_of_leaving(&mut rig, &other, ROUTED_FALLBACK, 1..=12);
+    assert_warns(&line, &other, 0);
+}
+
+/// Of a mix the warning names this shard's alone and counts the others apart.
+#[tokio::test]
+async fn a_warning_names_only_this_shards_bundles() {
+    let mut rig = two_shard_rig();
+    let own = leaving_by_age(false, 2);
+    let others = leaving_by_age(true, 3);
+    let mix = [others.clone(), own.clone()].concat();
+    let line = line_of_leaving(&mut rig, &mix, FRESH, 1..=12);
+    assert_warns(&line, &own, 3);
+    for data in &others {
+        assert!(!line.contains(&name(data)), "OTHERS NAMED: {line}");
+    }
+}
+
+/// Record in the rig's GLOBAL state that GLOBAL committed each of `bundles`,
+/// all [`leaving_by_age`]'s, so of one operation each.
+fn decide_globally(rig: &Rig, bundles: &[Vec<u8>]) {
+    use quil_execution::{
+        message_envelope::CanonicalMessageBundle, token_intrinsic::global_commit,
+    };
+    let crdt = rig.engine.execution_engine.as_ref().unwrap().crdt();
+    let state = quil_execution::hypergraph_state::HypergraphState::new(crdt.clone());
+    let application = quil_execution::domains::QUIL_TOKEN;
+    for data in bundles {
+        let canon = canonical_app_message(data);
+        let decoded = CanonicalMessageBundle::from_canonical_bytes(&canon).unwrap();
+        let request = decoded.requests[0].as_ref().unwrap();
+        let tx_id = global_commit::tx_id(&request.inner_bytes);
+        let mut output = tx_id;
+        output[0] = 0b0000_0100;
+        let outcome = global_commit::commit_entry(
+            &state,
+            100,
+            &application,
+            &global_commit::SpendEntry {
+                kind: quil_execution::token_engine::TYPE_LATTICE_TRANSACTION,
+                tx_id,
+                source_frame: 5,
+                context: [8; 32],
+                root_digest: None,
+                consumptions: vec![tx_id],
+                outputs: vec![output],
+                escrow_create: None,
+                escrow_claim: None,
+                fee: 2,
+                settlement: None,
+            },
+            quil_types::execution::ShardPath::WHOLE,
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, global_commit::Outcome::Committed { .. }),
+            "setup: {outcome:?}"
+        );
+    }
+    state.commit().unwrap();
+    state.abort();
+    assert!(
+        bundles.iter().all(|data| {
+            quil_execution::ExecutionEngineManager::decided_globally(
+                crdt.clone(),
+                &application,
+                &canonical_app_message(data),
+            )
+        }),
+        "setup: GLOBAL decided them"
+    );
+}
+
+/// The one line of `bundles`, whose turn here came and of which GLOBAL
+/// decided `decided` before it: a turn before the last one would drop those
+/// without a line.
+fn line_after_deciding(rig: &mut Rig, bundles: &[Vec<u8>], decided: &[Vec<u8>]) -> String {
+    deliver(rig, bundles, b"relay");
+    verify_all(rig, bundles);
+    backdate(rig, ROUTED_FALLBACK);
+    decide_globally(rig, decided);
+    line_over(rig, bundles, 12..=12)
+}
+
+/// GLOBAL decided it from another shard's frame: this copy leaving loses
+/// nothing, also once its turn here came.
+#[tokio::test]
+async fn a_bundle_global_decided_leaving_by_age_is_only_counted() {
+    let mut rig = two_shard_rig();
+    let bundles = [leaving_by_age(true, 1), leaving_by_age(false, 1)].concat();
+    let line = line_after_deciding(&mut rig, &bundles, &bundles);
+    assert!(line.contains("INFO"), "DECIDED BUNDLE WARNED: {line}");
+    assert!(
+        line.contains(" verified=0 decided=2 verified_elsewhere=0 "),
+        "{line}"
+    );
+    assert!(line.contains("GLOBAL already decided"), "{line}");
+    for data in &bundles {
+        assert!(!line.contains(&name(data)), "{line}");
+    }
+}
+
+/// GLOBAL state is held here and decided another bundle, not this one.
+#[tokio::test]
+async fn a_bundle_global_has_not_decided_warns_after_its_turn_came() {
+    let mut rig = two_shard_rig();
+    let [other, unrelated] = [0, 1].map(|i| vec![leaving_by_age(true, 2).remove(i)]);
+    decide_globally(&rig, &unrelated);
+    let line = line_after_deciding(&mut rig, &other, &[]);
+    assert_warns(&line, &other, 0);
+    assert!(line.contains(" decided=0 "), "{line}");
+}
+
+/// Without GLOBAL state nothing says a bundle is decided, so it warns.
+#[tokio::test]
+async fn without_global_state_a_decided_bundle_warns() {
+    let mut rig = two_shard_rig();
+    rig.leader.global_hypergraph = None;
+    let other = leaving_by_age(true, 1);
+    let line = line_after_deciding(&mut rig, &other, &other);
+    assert_warns(&line, &other, 0);
+    assert!(line.contains(" decided=0 "), "{line}");
+}
+
+/// Of a mix the warning names only what GLOBAL has not decided.
+#[tokio::test]
+async fn a_warning_names_only_bundles_global_has_not_decided() {
+    let mut rig = two_shard_rig();
+    let mix = leaving_by_age(true, 5);
+    let (decided, open) = mix.split_at(3);
+    let line = line_after_deciding(&mut rig, &mix, decided);
+    assert_warns(&line, open, 0);
+    assert!(line.contains(" decided=3 "), "{line}");
+    for data in decided {
+        assert!(!line.contains(&name(data)), "DECIDED NAMED: {line}");
+    }
+}
+
+/// A shield is the shard's that holds its source coin, however long another
+/// has held a copy. An arriving one is not collected here, so the copy is put
+/// in the mempool itself.
+#[tokio::test]
+async fn a_shield_leaving_a_shard_without_its_source_is_only_counted() {
+    let holder = two_shard_rig();
+    let rig = rig(half(true), Proofs::Accepting);
+    list_shards(&rig, vec![half(false), half(true)]);
+    let shield = vec![canonical_app_message(&bundle(vec![formed_shield_with(
+        &holder,
+        2,
+        b"ELSEWHERE",
+    )]))];
+    assert!(rig
+        .collector
+        .add_message_newest_by(shield[0].clone(), b"relay"));
+    stamp_arrival(
+        &rig.leader.routing_seen,
+        &shield[0],
+        std::time::Instant::now(),
+        &|_| true,
+    );
+    // The verdict is the process's: only the holder has the proof checked.
+    verify_all(&holder, &shield);
+    let exec = rig.engine.execution_engine.as_ref().unwrap();
+    assert!(
+        exec.verified_to_execute(&quil_execution::domains::QUIL_TOKEN, &shield[0]),
+        "setup: the shield counts as verified here"
+    );
+    backdate(&rig, hours(1));
+    let line = line_over(&rig, &shield, 1..=12);
+    assert_only_counted(&line, &shield);
+}
+
+/// List `shards` as the application's live ones.
+fn list_shards(rig: &Rig, shards: Vec<Vec<u8>>) {
+    rig.registry.set_summaries(
+        shards
+            .into_iter()
+            .map(|filter| quil_types::consensus::ProverShardSummary {
+                filter,
+                status_counts: [(quil_types::consensus::ProverStatus::Active, 1)].into(),
+                total_size: 0,
+            })
+            .collect(),
+    );
+}
+
+/// A shard missing from the live list is admitted once the fallback passed.
+#[tokio::test]
+async fn an_unlisted_shards_bundle_is_only_counted_before_the_fallback() {
+    let mut rig = two_shard_rig();
+    list_shards(&rig, vec![half(true)]);
+    let bundles = leaving_by_age(false, 1);
+    let line = line_of_leaving(&mut rig, &bundles, FRESH, 1..=12);
+    assert_only_counted(&line, &bundles);
+}
+
+#[tokio::test]
+async fn an_unlisted_shards_bundle_warns_past_the_fallback() {
+    let mut rig = two_shard_rig();
+    list_shards(&rig, vec![half(true)]);
+    let bundles = leaving_by_age(false, 1);
+    let line = line_of_leaving(&mut rig, &bundles, ROUTED_FALLBACK, 1..=12);
+    assert_warns(&line, &bundles, 0);
+}
+
+/// With no live shard list every bundle is this shard's.
+#[tokio::test]
+async fn without_a_shard_list_every_verified_bundle_warns() {
+    let mut rig = two_shard_rig();
+    list_shards(&rig, Vec::new());
+    let bundles = leaving_by_age(true, 1);
+    let line = line_of_leaving(&mut rig, &bundles, FRESH, 1..=12);
+    assert_warns(&line, &bundles, 0);
+}
+
+/// While the session closes nothing is collected, so nothing leaves; the
+/// first turn that collects again reports the bundle.
+#[tokio::test]
+async fn a_bundle_held_through_a_closing_session_still_warns() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut rig = two_shard_rig();
+    let own = leaving_by_age(false, 1);
+    deliver(&mut rig, &own, b"relay");
+    verify_all(&rig, &own);
+    rig.leader.session_closing.store(true, SeqCst);
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    {
+        let _guard = logs.install();
+        for rank in 1..=20 {
+            turn(&rig.leader, rank);
+        }
+    }
+    assert!(holds(&rig, &own[0]), "nothing leaves while it closes");
+    assert!(aged_lines(&logs).is_empty(), "{:?}", aged_lines(&logs));
+    rig.leader.session_closing.store(false, SeqCst);
+    let line = line_over(&rig, &own, 21..=21);
+    assert_warns(&line, &own, 0);
+}
+
+/// A wait spent halted, when no shard proposed, is no turn: a bundle that
+/// arrived then and was collected by no turn before it left is another
+/// shard's still.
+#[tokio::test]
+async fn a_wait_spent_halted_does_not_make_a_bundle_this_shards() {
+    let mut rig = two_shard_rig();
+    let other = leaving_by_age(true, 1);
+    deliver(&mut rig, &other, b"relay");
+    verify_all(&rig, &other);
+    backdate(&rig, hours(1));
+    for entry in rig.leader.routing_seen.lock().unwrap().values_mut() {
+        entry.halted = true;
+    }
+    let line = line_over(&rig, &other, 1..=12);
+    assert_only_counted(&line, &other);
 }
 
 /// What an outsider's junk reaches: a well-formed transfer whose proof is

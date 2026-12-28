@@ -2182,7 +2182,7 @@ fn submission_undelivered(domain: &[u8], reason: String) -> quil_rpc::SubmitRefu
             attempts,
             ongoing_secs,
             scope = "this node's peers or the network",
-            action = "the sender may resend it; check this node's peer count (`qclient node doctor`) and whether the application's shards have provers",
+            action = "the sender may send the same signed bytes again, but makes a new submission only after its wallet shows the coins unspent and no pending operation, as one that picks other coins can pay twice; check this node's peer count (`qclient node doctor`) and whether the application's shards have provers",
             "submission not delivered: this node reached no prover of its application"
         );
     }

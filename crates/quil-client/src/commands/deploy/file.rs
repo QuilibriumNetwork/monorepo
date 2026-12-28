@@ -264,8 +264,9 @@ fn stopped(
 ) -> anyhow::Error {
     anyhow::anyhow!(
         "stopped at {name}: {error:#}\n{stored} of {count} chunks ({:.1} MB) are stored. Run the \
-         same command again: it reads each chunk back and pays only for what the network does \
-         not hold",
+         same command again once the wallet shows no pending operation, as a write still on its \
+         way would be paid for twice: it reads each chunk back and pays only for what the network \
+         does not hold",
         megabytes(bytes)
     )
 }
