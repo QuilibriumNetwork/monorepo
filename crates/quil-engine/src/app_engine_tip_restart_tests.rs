@@ -122,8 +122,14 @@ fn lose_its_blob(past: &PastFence) {
     txn.commit().unwrap();
 }
 
-/// Download what [`lose_its_blob`] dropped, as a shard sync does.
+/// [`download_into`] the shard `past` built.
 fn download_its_blob(past: &PastFence) {
+    download_into(&past.shard);
+}
+
+/// Bring `shard`'s vertices to the state the tip names, its one record, as
+/// a shard sync does: also what [`lose_its_blob`] dropped.
+fn download_into(shard: &quil_hypergraph::HypergraphCrdt) {
     let source_db = quil_store::RocksDb::open_in_memory().unwrap();
     let forest =
         quil_forest::Forest::with_namespace(source_db.inner(), quil_store::FOREST_NAMESPACE);
@@ -144,14 +150,13 @@ fn download_its_blob(past: &PastFence) {
     source.commit(1).unwrap();
     let (version, _) = source.serve_forest_head(&APP, 0).unwrap();
     let reader = forest.shard_phase_reader(&APP, quil_forest::PHASES[0]);
-    let mut plan = past
-        .shard
+    let mut plan = shard
         .prepare_phase_sync(&reader, version, &APP, 0, &[], None, None)
         .unwrap();
-    past.shard
+    shard
         .apply_sync_chunk(&mut plan, &[b"one".to_vec()])
         .unwrap();
-    past.shard.finish_phase_sync(&plan).unwrap();
+    shard.finish_phase_sync(&plan).unwrap();
 }
 
 /// Store `below` under `past`'s tip in place of frame 3. A tip that does not
@@ -855,6 +860,7 @@ async fn a_restarted_worker_keeps_its_state_beside_a_differing_master_store() {
 
 /// A worker's store and clock as a first start finds them: nothing held.
 struct Fresh {
+    db: quil_store::RocksDb,
     clock: Arc<dyn ClockStore>,
     own: Arc<quil_hypergraph::HypergraphCrdt>,
 }
@@ -873,6 +879,7 @@ impl Fresh {
         Self {
             clock: Arc::new(quil_store::RocksClockStore::new(db.inner())),
             own,
+            db,
         }
     }
 
@@ -984,7 +991,8 @@ async fn a_shard_with_committed_frames_is_not_seeded_from_the_main_store() {
 }
 
 /// While GLOBAL's view cannot tell whether it committed frames of the shard,
-/// nothing is seeded. The seed is made before a later consensus start.
+/// nothing is seeded, which is said once and is no failure. The seed is made
+/// before a later consensus start.
 #[tokio::test]
 async fn a_seed_waits_for_globals_view() {
     let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
@@ -993,8 +1001,12 @@ async fn a_seed_waits_for_globals_view() {
     let (global, state) = crate::app_handoff::successor_tests::global_state();
     let master = master_store(&[(1, b"genesis")]);
     let (mut engine, _base) = fresh.engine(APP.to_vec(), Some(global.clone()), &master);
+    let logs = CapturedLogs::default();
+    let _guard = logs.install();
+    engine.seed_from_storage_source();
     engine.seed_from_storage_source();
     assert_eq!(fresh.held(1), None, "SEEDED-WITHOUT-GLOBALS-VIEW");
+    waits_quietly(&logs, "GLOBAL-WAIT-REPORTED-AS-FAILURE");
     // GLOBAL's first frame is in: the shard has none.
     crate::app_handoff::successor_tests::commit(&global, &state, 1);
     let _ = start(&mut engine).await;
@@ -1003,6 +1015,237 @@ async fn a_seed_waits_for_globals_view() {
         Some(b"genesis".to_vec()),
         "WAITING-SEED-NOT-MADE"
     );
+    stop(engine).await;
+}
+
+/// The seed's wait was logged once, at info, and as no failure.
+fn waits_quietly(logs: &CapturedLogs, case: &str) {
+    let waits = logs.lines_with("this shard's seed waits");
+    let failures = logs.lines_with(OWN_STORE_SYNC);
+    assert!(
+        waits.len() == 1 && waits[0].contains("INFO") && failures.is_empty(),
+        "{case}: {waits:?} {failures:?}"
+    );
+}
+
+/// The same for a half of a managed application that has no session yet:
+/// GLOBAL does not say which shards its state comes from.
+#[tokio::test]
+async fn a_seed_waits_for_its_shards_first_session() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let fresh = Fresh::new();
+    fresh.global_at(cutover() + 1);
+    let master = master_store(&[(1, b"genesis")]);
+    let (mut engine, _base) = fresh.engine(half(false), Some(past.global.clone()), &master);
+    let logs = CapturedLogs::default();
+    let _guard = logs.install();
+    engine.seed_from_storage_source();
+    engine.seed_from_storage_source();
+    assert_eq!(fresh.held(1), None, "SEEDED-WITHOUT-A-SESSION");
+    waits_quietly(&logs, "SESSION-WAIT-REPORTED-AS-FAILURE");
+}
+
+/// A worker's own store that cannot be read is a failure of this node, not a
+/// wait: it is warned about with the shard and the reason, and its end is
+/// logged once the store is read again and seeded.
+#[tokio::test]
+async fn a_seed_into_a_damaged_store_is_reported_as_a_failure() {
+    let master = master_store(&[(1, b"genesis")]);
+    let filter = APP.to_vec();
+    let shard = hex::encode(&filter);
+    for reason in [
+        "malformed materialized frame cursor",
+        "persisted phase head has no root",
+    ] {
+        let fresh = Fresh::new();
+        fresh.global_at(cutover() + 1);
+        let (key, damage) = if reason.contains("cursor") {
+            let cursor = quil_store::encoding::consensus_materialized_cursor_key(&filter);
+            (cursor, b"bad".to_vec())
+        } else {
+            // A head no root was written at.
+            quil_forest::Forest::with_namespace(fresh.db.inner(), quil_store::FOREST_NAMESPACE)
+                .head_version_put(&APP, quil_forest::PHASES[0], 99)
+                .unwrap()
+        };
+        fresh.db.inner().put(&key, damage).unwrap();
+        let (mut engine, _base) = fresh.engine(filter.clone(), None, &master);
+        let logs = CapturedLogs::default();
+        let guard = logs.install();
+        engine.seed_from_storage_source();
+        engine.seed_from_storage_source();
+        let failures = logs.lines_with(&format!("{OWN_STORE_SYNC} failed; retrying"));
+        assert!(
+            failures.len() == 1
+                && ["WARN", shard.as_str(), reason]
+                    .iter()
+                    .all(|part| failures[0].contains(part)),
+            "DAMAGED-STORE-NOT-REPORTED: {reason}: {failures:?}"
+        );
+        let waits = logs.lines_with("this shard's seed waits");
+        assert!(waits.is_empty(), "DAMAGED-STORE-WAITS: {waits:?}");
+
+        fresh.db.inner().delete(&key).unwrap();
+        engine.seed_from_storage_source();
+        let ends = logs.lines_with(&format!("{OWN_STORE_SYNC} succeeded after failures"));
+        assert_eq!(
+            (ends.len(), fresh.held(1)),
+            (1, Some(b"genesis".to_vec())),
+            "REPAIRED-STORE-NOT-SEEDED: {reason}"
+        );
+        drop(guard);
+    }
+}
+
+/// An archive holding the state `past`'s tip names, and its frames.
+struct TipArchive<'a> {
+    past: &'a PastFence,
+    own: Arc<quil_hypergraph::HypergraphCrdt>,
+}
+
+#[async_trait::async_trait]
+impl crate::prover_tree_syncer::ProverTreeSyncer for TipArchive<'_> {
+    async fn sync_prover_tree(&self, _: &[Vec<u8>]) -> Result<bool> {
+        unreachable!("a shard recovery syncs no prover tree")
+    }
+    async fn get_app_shard_frame(
+        &self,
+        _: &[u8],
+        number: u64,
+    ) -> Result<Option<quil_types::proto::global::AppShardFrame>> {
+        let number = if number == 0 { 4 } else { number };
+        Ok((3..=4).contains(&number).then(|| frame(self.past, number)))
+    }
+    async fn sync_shard_tree(&self, filter: &[u8], roots: &[Vec<u8>]) -> Result<bool> {
+        download_into(&self.own);
+        let held = self.own.capture_committed_shard(filter)?.roots;
+        Ok(held.map(|root| root.to_vec()).as_slice() == roots)
+    }
+}
+
+/// A worker's engine as its shard recovery reaches it.
+struct Recovering(tokio::sync::Mutex<AppConsensusEngine>);
+
+#[async_trait::async_trait]
+impl crate::prover_tree_syncer::ShardRecoveryTarget for Recovering {
+    fn materialized(&self) -> u64 {
+        self.0.try_lock().unwrap().last_materialized_frame
+    }
+    async fn replay(
+        &self,
+        frame: quil_types::proto::global::AppShardFrame,
+        descendants: Vec<quil_types::proto::global::AppShardFrame>,
+    ) -> Result<u64> {
+        let mut engine = self.0.lock().await;
+        engine.replay_archive_frame(frame, descendants).await
+    }
+    async fn validate(
+        &self,
+        anchor: quil_types::proto::global::AppShardFrame,
+        predecessor: Option<quil_types::proto::global::AppShardFrame>,
+    ) -> Result<bool> {
+        let mut engine = self.0.lock().await;
+        engine
+            .validate_archive_sync_anchor(&anchor, predecessor.as_ref(), None)
+            .await
+            .map(|_| true)
+    }
+    async fn install(
+        &self,
+        anchor: quil_types::proto::global::AppShardFrame,
+        predecessor: Option<quil_types::proto::global::AppShardFrame>,
+    ) -> Result<()> {
+        let mut engine = self.0.lock().await;
+        if engine.install_archive_bootstrap(anchor, predecessor).await {
+            return Ok(());
+        }
+        Err(QuilError::Internal(
+            "the checkpoint was not installed".into(),
+        ))
+    }
+    fn inherited(&self) {
+        panic!("the archive serves the shard's frames: nothing is inherited unanchored")
+    }
+}
+
+/// A node offline for long reads its old GLOBAL view: it names no frame of
+/// the shard, and the worker's empty store is seeded with the main store's
+/// older value of a record the shard still has. The committee's proposals
+/// then disagree with that state: the gate shuts, the shard's state is asked
+/// for, and the recovery leaves the state the committed frame names. Its sync
+/// removes no record, so one the shard lacks is not covered here.
+#[tokio::test]
+async fn a_seed_under_an_old_global_view_is_replaced_by_the_heal() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let fresh = Fresh::new();
+    fresh.global_at(cutover() + 1);
+    let (old, state) = crate::app_handoff::successor_tests::global_state();
+    crate::app_handoff::successor_tests::commit(&old, &state, 1);
+    let master = master_store(&[(1, b"older")]);
+    let (mut engine, _base) = super::anchor_wait_tests::engine_on(
+        fresh.clock.clone(),
+        past.filter.clone(),
+        Some(old),
+        Some(fresh.own.clone()),
+        5,
+    );
+    engine.received_full_frames.clear();
+    engine.anchor_waits.clear();
+    engine.hypergraph = Some(fresh.own.clone());
+    engine.storage_source_hypergraph = Some(master);
+    let (events, mut requested) = mpsc::unbounded_channel();
+    engine.event_tx = events;
+    let mut asked = || {
+        std::iter::from_fn(|| requested.try_recv().ok())
+            .filter(|event| matches!(event, AppEngineEvent::ShardDataBootstrapRequested { .. }))
+            .count()
+    };
+    engine.seed_from_storage_source();
+    engine.request_data_bootstrap_if_unstaged();
+    assert_eq!(
+        (fresh.held(1), ready(&engine), asked()),
+        (Some(b"older".to_vec()), true, 0),
+        "old_view_setup: seeded and taken as staged"
+    );
+
+    engine.global_hypergraph = Some(past.global.clone());
+    engine.pre_state_mismatches.store(
+        PRE_STATE_MISMATCH_BOOTSTRAP,
+        std::sync::atomic::Ordering::Release,
+    );
+    engine.heal_disagreeing_pre_state();
+    assert_eq!(
+        (ready(&engine), asked()),
+        (false, 1),
+        "OLD-VIEW-SEED-KEPT: gate open, state asked for"
+    );
+
+    let archive = TipArchive {
+        past: &past,
+        own: fresh.own.clone(),
+    };
+    let lineage = fresh.clock.get_latest_shard_clock_frame(&past.filter).ok();
+    let worker = Recovering(tokio::sync::Mutex::new(engine));
+    let recovered = crate::prover_tree_syncer::recover_shard_from_latest(
+        &archive,
+        &past.filter,
+        lineage,
+        &worker,
+        &[],
+        None,
+    )
+    .await;
+    let engine = worker.0.into_inner();
+    let held = fresh.own.capture_committed_shard(&past.filter).unwrap();
+    assert_eq!(
+        (held.roots, fresh.held(1)),
+        (past.fenced_roots, Some(b"one".to_vec())),
+        "OLD-VIEW-SEED-NOT-REPLACED: {recovered:?}"
+    );
+    assert_eq!(engine.last_materialized_frame, 4, "{recovered:?}");
+    assert!(ready(&engine), "OLD-VIEW-SEED-GATE-SHUT: {recovered:?}");
     stop(engine).await;
 }
 

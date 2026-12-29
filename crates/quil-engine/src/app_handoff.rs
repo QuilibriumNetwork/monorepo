@@ -2673,6 +2673,18 @@ pub fn committed_tip_record_in(
     }))
 }
 
+/// Why [`frames_committed`] cannot answer for a shard without a session.
+const ORIGINS_UNNAMED: &str =
+    "the shard has no session yet to name the shards its state comes from";
+
+/// Whether `error` is [`frames_committed`]'s wait for GLOBAL to say: its
+/// state is not here yet, or names no session of the shard. A store that
+/// cannot be read is no wait.
+pub fn frames_not_known_yet(error: &QuilError) -> bool {
+    handoff::global_state_not_ready(error)
+        || matches!(error, QuilError::ExecutionUnavailable(m) if m == ORIGINS_UNNAMED)
+}
+
 /// Whether GLOBAL committed a frame of `filter`, or of a shard its state
 /// comes from: a split or merge starts a new filter at frame 0 over the
 /// frames of the shards it replaces. An error while that is not known: no
@@ -2684,9 +2696,7 @@ pub fn frames_committed(global: &Arc<HypergraphCrdt>, filter: &[u8]) -> Result<b
             return Ok(true);
         }
         if handoff::manages_application(&view, filter)? {
-            return Err(QuilError::ExecutionUnavailable(
-                "the shard has no session yet to name the shards its state comes from".into(),
-            ));
+            return Err(QuilError::ExecutionUnavailable(ORIGINS_UNNAMED.into()));
         }
         return Ok(false);
     };

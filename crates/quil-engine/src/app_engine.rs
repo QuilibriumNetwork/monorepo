@@ -10268,7 +10268,8 @@ impl AppConsensusEngine {
                 filter = hex::encode(&self.filter),
                 "startup: GLOBAL committed frames of this shard; not seeding it from the main store"
             ),
-            Err(reason @ QuilError::ExecutionUnavailable(_)) => {
+            // Its own store refused is a failure, noted below.
+            Err(reason) if crate::app_handoff::frames_not_known_yet(reason) => {
                 self.seed_due = true;
                 if first {
                     info!(
