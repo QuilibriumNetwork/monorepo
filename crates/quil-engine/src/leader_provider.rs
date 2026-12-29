@@ -1311,6 +1311,34 @@ impl GlobalLeaderProvider {
             .store(keep, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Whether a proposal of `frame_number` in view `rank`, on a parent this
+    /// archive does not own, would leave out a pending message for that. Not
+    /// counted are the messages its ancestors `carried`.
+    pub(crate) fn would_hold_a_reader(
+        &self,
+        rank: u64,
+        frame_number: u64,
+        carried: &[Vec<u8>],
+    ) -> bool {
+        #[cfg(test)]
+        if self.keeps_readers.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        let Some(validator) = self.message_validator.as_ref() else {
+            return false;
+        };
+        let network = validator.pricing_network();
+        self.message_collector
+            .any_pending_for(rank, frame_number, carried, |raw| {
+                crate::reader_rule::reads_application_state(
+                    raw,
+                    frame_number,
+                    network,
+                    &*self.prover_registry,
+                )
+            })
+    }
+
     /// How many messages the last proposal left pending because this archive
     /// does not own its parent.
     pub(crate) fn held_readers(&self) -> usize {

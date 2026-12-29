@@ -169,10 +169,9 @@ struct Plan {
     /// leader's rule ([`crate::reader_rule`]).
     faulty_leaders: bool,
     /// Gossip brings each header to every archive, not only to the leader of
-    /// its frame, so that one left out is there for a later leader. From
-    /// frame 5 on a leader proposes once it published the parent, as leaders
-    /// at the network's pace mostly do: this fleet has no pace, and one that
-    /// proposes the moment its parent certifies never owns it.
+    /// its frame, so that one left out is there for a later leader. This
+    /// fleet has no pace: every leader is asked for its proposal the moment
+    /// its parent certifies, before that parent can be final.
     gossiped: bool,
     /// A rule no code has yet: an archive votes for a reader only once
     /// it published the parent, and only a faulty first leader proposes one.
@@ -554,9 +553,6 @@ impl GlobalProposer for RigProposer {
         self.shared.view.fetch_max(context.view, Ordering::SeqCst);
         if let Some(parent) = self.parent(context) {
             let number = number_of(&parent);
-            if self.plan.gossiped && number >= 4 && self.member.cursor() < number {
-                return Err(Duration::from_millis(20).into());
-            }
             let withheld = self.plan.reader_rule
                 && self.member.cursor() < number
                 && context.view > context.parent_view + 1;
@@ -1318,6 +1314,25 @@ fn the_leader_rule_prevents_that_halt() {
         assert_eq!(outcome.lost_views(), 0, "{outcome:?}");
         assert_eq!(outcome.carried(), [1, 1], "NEVER LANDED: {outcome:?}");
     }
+}
+
+/// Every parent certifies too late for any pacing, view after view, and each
+/// becomes final soon after: the leaders wait for that, and headers land.
+#[test]
+fn headers_keep_landing_when_no_view_has_any_pace() {
+    let plan = Plan {
+        gossiped: true,
+        goal: 14,
+        ..Plan::readers(14, Faults::default())
+    };
+    let outcome = went_on("no pace", plan);
+    let carried = outcome.carried().len();
+    assert!(
+        carried >= 12,
+        "NO HEADER LANDS: {carried} of 14 frames carry one: {outcome:?}"
+    );
+    assert_eq!(outcome.parted(), [0; 0], "{outcome:?}");
+    assert_eq!(outcome.lost_views(), 0, "{outcome:?}");
 }
 
 /// The same faults, and an archive votes for a reader only once it published

@@ -478,7 +478,7 @@ fn a_restarted_archive_waits_for_its_stored_certified_frame() {
         let archive = Archive::of(&network);
         assert_eq!(
             archive.rig.executor.sequenced_publication_wait(1).unwrap(),
-            Some((0, 1)),
+            publishing(0, 1),
             "DURABLE-NOT-NOTED: the archive does not know that frame 1 is final"
         );
         assert!(archive.propose_on(&network.ancestor).is_none());

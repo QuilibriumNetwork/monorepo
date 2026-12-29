@@ -54,7 +54,7 @@ mod selected_parent;
 pub use selected_parent::{
     GlobalFinalizationAttempt, GlobalParentExecutor, GlobalParentLimits, MAX_GLOBAL_FRAME_BYTES,
 };
-pub(crate) use selected_parent::{ParentStateDifference, RoutedBundles};
+pub(crate) use selected_parent::{ParentStateDifference, PublicationWait, RoutedBundles};
 
 /// Concrete prover registry handle exposing the `evict_inactive_provers`
 /// helper that the trait can't carry (the trait has no `HypergraphState`

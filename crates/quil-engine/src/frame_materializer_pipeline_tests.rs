@@ -75,6 +75,18 @@ fn sequenced(
     SequencedIngest::new(ingest)
 }
 
+/// The wait for the frames above `published` through `finalized` to publish.
+fn publishing(
+    published: u64,
+    finalized: u64,
+) -> Option<crate::frame_materializer::PublicationWait> {
+    Some(crate::frame_materializer::PublicationWait {
+        published,
+        finalized,
+        settling: false,
+    })
+}
+
 fn certified_deploy(rig: &Rig) -> GlobalFrame {
     certified(rig, rig.deploy())
 }
@@ -1316,7 +1328,18 @@ fn rewarding_fixture(
     shard: &quil_crypto::FalconSigner,
     extra: bool,
 ) -> Fixture {
-    let fixture = Fixture::seeded(Some(global.public_key()), |crdt| {
+    let stubs = quil_execution::testing::NoopExecutionCrypto::new();
+    rewarding_fixture_checking(global, shard, extra, stubs.key_manager)
+}
+
+/// [`rewarding_fixture`], its engines checking signatures with `key_manager`.
+fn rewarding_fixture_checking(
+    global: &quil_crypto::FalconSigner,
+    shard: &quil_crypto::FalconSigner,
+    extra: bool,
+    key_manager: Arc<dyn quil_types::crypto::KeyManager>,
+) -> Fixture {
+    let fixture = Fixture::seeded_checking(Some(global.public_key()), key_manager, |crdt| {
         crate::genesis::seed_active_prover_on_filter(
             crdt,
             shard.public_key(),
@@ -2826,7 +2849,7 @@ fn a_restarted_archive_waits_for_a_frame_its_durable_descendant_finalized() {
     assert_eq!(pipeline.queued(), 0, "nothing was queued in this process");
     assert_eq!(
         rig.executor.sequenced_publication_wait(1).unwrap(),
-        Some((0, 2)),
+        publishing(0, 2),
         "IMPLIED-NOT-NOTED: the archive does not know that frame 2 is final"
     );
     assert!(vote_on(&seam, context, &child).is_err(), "the vote waits");

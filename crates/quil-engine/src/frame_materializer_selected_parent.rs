@@ -572,6 +572,19 @@ pub(crate) struct MissedOperation {
     pub(crate) operation: [u8; 32],
 }
 
+/// What a private execution on a parent waits for
+/// ([`GlobalParentExecutor::sequenced_publication_wait`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PublicationWait {
+    /// The highest frame published here.
+    pub published: u64,
+    /// The highest frame known final here, at least `published`.
+    pub finalized: u64,
+    /// The published frame's own headers have yet to move their shards.
+    /// Otherwise the frames above it through `finalized` wait to publish.
+    pub settling: bool,
+}
+
 /// One active preparation/proposal per GLOBAL host. The lease owns the private
 /// branch; rejecting, returning, or unwinding releases it and its pinned view.
 pub struct GlobalParentExecutor {
@@ -1975,7 +1988,7 @@ impl GlobalParentExecutor {
         }
     }
 
-    /// `Some((published, finalized))` while executing the parent `number`
+    /// `Some` while executing the parent `number`
     /// privately would miss application frames: it is above the published
     /// frame, and finalized frames wait to publish here: noted ones, one whose
     /// last ingest did not complete ([`Self::application_changed`] would
@@ -2002,9 +2015,12 @@ impl GlobalParentExecutor {
     ///
     /// Also while the published frame's own headers have yet to move their
     /// shards ([`IngestMarks::settled`]): its canonical child executes after
-    /// that, so a private execution before it can part from it. Then
-    /// `finalized` is `published`, unless later frames wait too.
-    pub(crate) fn sequenced_publication_wait(&self, number: u64) -> Result<Option<(u64, u64)>> {
+    /// that, so a private execution before it can part from it. Later frames
+    /// may wait to publish too; settling is what holds them all.
+    pub(crate) fn sequenced_publication_wait(
+        &self,
+        number: u64,
+    ) -> Result<Option<PublicationWait>> {
         if !self.sequences_with_ingest() {
             return Ok(None);
         }
@@ -2014,7 +2030,11 @@ impl GlobalParentExecutor {
         }
         if let Some(settling) = self.unsettled(published) {
             let finalized = self.finalized.load(Ordering::Acquire);
-            return Ok(Some((settling, finalized.max(settling))));
+            return Ok(Some(PublicationWait {
+                published: settling,
+                finalized: finalized.max(settling),
+                settling: true,
+            }));
         }
         let mut finalized = self.finalized.load(Ordering::Acquire);
         if let Some(marks) = self.ingest.get() {
@@ -2027,7 +2047,11 @@ impl GlobalParentExecutor {
         if finalized <= published {
             finalized = self.canonical_head()?;
         }
-        Ok((finalized > published).then_some((published, finalized)))
+        Ok((finalized > published).then_some(PublicationWait {
+            published,
+            finalized,
+            settling: false,
+        }))
     }
 
     /// `published` while its own headers have yet to move their shards here
@@ -2037,16 +2061,72 @@ impl GlobalParentExecutor {
         marks.unsettled(published).then_some(published)
     }
 
-    /// `Some((number, number))` while a proposal on published frame `number`
+    /// `Some` while a proposal on published frame `number`
     /// waits for that frame to settle: proving it executes its messages on
     /// that state. A vote on such a proposal executes nothing and does not
     /// wait.
-    pub(crate) fn proposal_settle_wait(&self, number: u64) -> Option<(u64, u64)> {
+    pub(crate) fn proposal_settle_wait(&self, number: u64) -> Option<PublicationWait> {
         let published = self.source.last_materialized_frame();
         (number == published)
             .then(|| self.unsettled(published))
             .flatten()
-            .map(|settling| (settling, settling))
+            .map(|settling| PublicationWait {
+                published: settling,
+                finalized: settling,
+                settling: true,
+            })
+    }
+
+    /// Whether the leader of `context`, on the parent `number` that this
+    /// archive has not published, would leave out a message that reads
+    /// application state ([`GlobalLeaderProvider::would_hold_a_reader`]).
+    /// Takes no execution lease and executes nothing. False when an
+    /// unpublished ancestor cannot be read: preparing on it says why.
+    pub(crate) fn would_hold_a_reader(
+        &self,
+        context: ProposalContext,
+        number: u64,
+        blocks: &BlockStore,
+        verifier: &GlobalFrameVerifier,
+    ) -> bool {
+        let published = self.source.last_materialized_frame();
+        if !self.within_window(published, number) {
+            return false;
+        }
+        // What those ancestors carry stays in the mempool until they
+        // finalize. No proposal on them carries it again, so it is not held.
+        let mut carried = Vec::new();
+        let (mut wanted, mut child_view) = (context.parent, context.view);
+        for height in (published + 1..=number).rev() {
+            let Ok(frame) = self.resolve(
+                self.source.clock_store.as_ref(),
+                blocks,
+                height,
+                wanted,
+                (height == number).then_some(context.parent_view),
+                child_view,
+                verifier,
+            ) else {
+                return false;
+            };
+            carried.extend(frame.requests.iter().filter_map(|bundle| {
+                crate::consensus_wire::proto_message_bundle_to_canonical_bytes_at(
+                    bundle,
+                    Some(height),
+                )
+                .ok()
+            }));
+            let Some((parent, view)) = frame
+                .header
+                .as_ref()
+                .and_then(|h| Some((h.parent_selector.as_slice().try_into().ok()?, h.rank)))
+            else {
+                return false;
+            };
+            (wanted, child_view) = (digest_from_identity(parent), view);
+        }
+        self.leader
+            .would_hold_a_reader(context.view, number + 1, &carried)
     }
 
     /// The finalized frame this node's execution waits at for a proof check.

@@ -7897,6 +7897,72 @@ impl MessageCollector {
         self.snapshot_within(rank, max_bytes, max_items, frame, consumed, &none)
     }
 
+    /// Whether a GLOBAL proposal of `frame` in view `rank` could carry a
+    /// shard proof, or another message `reads` accepts, that its ancestors
+    /// have not `carried`. Changes no state and counts nothing, unlike
+    /// [`Self::snapshot_for_proposal`]. Storage epoch proofs and capacity
+    /// messages are not asked about: GLOBAL executes those itself.
+    pub(crate) fn any_pending_for(
+        &self,
+        rank: u64,
+        frame: u64,
+        carried: &[Vec<u8>],
+        mut reads: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
+        let keys: HashSet<[u8; 32]> = carried.iter().map(|m| message_key(m)).collect();
+        // Another copy of a shard frame an ancestor carries lands no more
+        // than that one does.
+        let mut landed: HashMap<Vec<u8>, u64> = HashMap::new();
+        for (address, number) in carried.iter().flat_map(|m| extract_shard_frame_keys(m)) {
+            let highest = landed.entry(address).or_default();
+            *highest = number.max(*highest);
+        }
+        let lands = |address: &[u8], number: u64| {
+            landed.get(address).is_none_or(|highest| number > *highest)
+        };
+        let mut others = Vec::new();
+        {
+            let (Ok(buffers), Ok(finalized)) = (self.buffers.read(), self.finalized.read()) else {
+                return false;
+            };
+            let set_aside = self.still_set_aside(&buffers);
+            for (_, m) in buffers
+                .iter()
+                .filter(|(held, _)| **held <= rank)
+                .flat_map(|(_, buffer)| buffer.iter())
+            {
+                if finalized.contains(&m.hash)
+                    || keys.contains(&m.hash)
+                    || set_aside.contains(&m.hash)
+                {
+                    continue;
+                }
+                match &m.shard {
+                    Some(shard) => {
+                        if anchor_in_lockstep(shard.anchor, frame)
+                            && lands(&shard.address, shard.frame)
+                        {
+                            return true;
+                        }
+                    }
+                    None if m.proof => {
+                        if bundle_shard_frames_in_lockstep(&m.data, frame)
+                            && extract_shard_frame_keys(&m.data)
+                                .iter()
+                                .any(|(address, number)| lands(address, *number))
+                        {
+                            return true;
+                        }
+                    }
+                    None if m.held_seal() || m.class == Class::Capacity => {}
+                    None => others.push(m.data.clone()),
+                }
+            }
+        }
+        // Asked without the buffers' locks: `reads` takes the registry's.
+        others.iter().any(|raw| reads(raw))
+    }
+
     /// [`Self::snapshot_for_proposal`], leaving out every message GLOBAL
     /// refuses for the seat parts `applied` holds ([`AppliedParts::refuses`]),
     /// counted on the proposal line (`pool_applied_skipped`).
