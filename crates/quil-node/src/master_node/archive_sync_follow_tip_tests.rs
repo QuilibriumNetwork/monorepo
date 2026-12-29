@@ -28,6 +28,8 @@ use super::{
     fh_r2_tests::{executed_tip, malformed_report, named, report, reporting, FollowTip},
 };
 
+#[path = "archive_sync_parent_pairs_tests.rs"]
+mod parent_pairs;
 #[path = "archive_sync_seal_overtakes_tests.rs"]
 mod seal_overtakes;
 

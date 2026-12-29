@@ -25,7 +25,7 @@ use quil_execution::global_intrinsic::handoff::{self, CommittedView};
 use quil_types::proto::global::AppShardFrame;
 use tracing::{error, info, warn};
 
-use super::{frame_identity, ArchiveAppShardIngest, CommittedOnce};
+use super::{frame_identity, ArchiveAppShardIngest, CommittedOnce, CursorId};
 use crate::app_handoff::Sealed;
 
 /// How long a link GLOBAL's records do not settle because the view read is
@@ -1063,27 +1063,34 @@ impl ArchiveAppShardIngest {
             return;
         }
         self.links.cursor_known(address, Some(identity));
-        self.held_bodies.set_cursor_id(address, Some(identity));
+        self.held_bodies.set_cursor_id(address, identity);
     }
 
     /// The identity of the frame materialized at `address`'s cursor `c`, or
     /// GLOBAL sequenced there since ([`Self::cursor_sequenced`]),
     /// read from the store once after a restart; `None` once released.
     pub(super) fn cursor_identity(&mut self, address: &[u8], c: u64) -> Option<[u8; 32]> {
+        self.read_cursor_id(address, c).known()
+    }
+
+    /// [`Self::cursor_identity`] for voters, who do not count a header over
+    /// a cursor frame whose stored header cannot be read.
+    pub(super) fn read_cursor_id(&mut self, address: &[u8], c: u64) -> CursorId {
         match self.links.cursor_pair(address) {
-            CursorPair::Released => None,
-            CursorPair::Known(stored) => Some(stored),
-            CursorPair::Unknown => {
-                let stored = self
-                    .clock_store
-                    .get_shard_clock_frame_header(address, c)
-                    .ok()
-                    .as_ref()
-                    .and_then(frame_identity)?;
-                self.links.shard(address).cursor = CursorPair::Known(stored);
-                Some(stored)
-            }
+            CursorPair::Released => return CursorId::Free,
+            CursorPair::Known(stored) => return CursorId::Known(stored),
+            CursorPair::Unknown => {}
         }
+        let header = match self.clock_store.get_shard_clock_frame_header(address, c) {
+            Ok(header) => header,
+            Err(quil_types::error::QuilError::NotFound(_)) => return CursorId::Free,
+            Err(_) => return CursorId::Unread,
+        };
+        let Some(stored) = frame_identity(&header) else {
+            return CursorId::Free;
+        };
+        self.links.shard(address).cursor = CursorPair::Known(stored);
+        CursorId::Known(stored)
     }
 
     /// Classify the links where a copy held above `address`'s `cursor`
