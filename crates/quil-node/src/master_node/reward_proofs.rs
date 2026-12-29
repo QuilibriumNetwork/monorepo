@@ -9,11 +9,18 @@
 //! latter existed a standalone worker's finalized frames were never submitted,
 //! so a shard staffed only by standalone workers was never credited.
 
+use std::sync::Arc;
+
+use quil_engine::current_frame::CurrentFrame;
+use quil_engine::halt_state::HaltState;
+use quil_engine::prover_message_transport::ProverMessageTransport;
+use quil_engine::storage_epoch_batch;
 use quil_execution::global_intrinsic::frame_header::{FrameHeader, TYPE_FRAME_HEADER};
 use quil_execution::global_intrinsic::handoff::{
     presence::PresenceReport, presence_report_frame, TYPE_COMMITTEE_HANDOFF, TYPE_PRESENCE_REPORT,
 };
 use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+use quil_rpc::global_service::WorkerProverSubmitter;
 
 /// What a worker may submit to GLOBAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +138,103 @@ pub(crate) fn worker_submission(request: &[u8]) -> Option<WorkerSubmission> {
         TYPE_PRESENCE_REPORT => Some(WorkerSubmission::PresenceReport),
         _ => None,
     }
+}
+
+/// What the node's `SubmitWorkerProverMessage` does with a standalone
+/// worker's request: it goes out as a one-request bundle through
+/// `transport`, exactly as a thread worker's does, unless a coverage halt
+/// (`halt`) holds it. `frames` is the GLOBAL frame a followed request is
+/// registered at, and `member` this node's own prover address.
+pub(crate) fn worker_prover_submitter(
+    transport: Arc<dyn ProverMessageTransport>,
+    halt: Arc<HaltState>,
+    frames: Arc<CurrentFrame>,
+    _member: [u8; 32],
+) -> WorkerProverSubmitter {
+    Arc::new(move |core_id: u32, request: Vec<u8>| {
+        let (transport, halt, frames) = (transport.clone(), halt.clone(), frames.clone());
+        Box::pin(async move {
+            // A storage seat part is proved here with the member's other
+            // seats (`storage_epoch_batch`); the proof goes out like any
+            // other submission, unless a coverage halt holds it.
+            if storage_epoch_batch::is_seat_message(&request) {
+                let message = storage_epoch_batch::SeatMessage::from_bytes(&request)
+                    .map_err(|error| error.to_string())?;
+                // Called from a storage job's thread, outside the runtime.
+                let runtime = tokio::runtime::Handle::current();
+                let publish: storage_epoch_batch::Publish = Arc::new(move |proof: Vec<u8>| {
+                    if halt.any_halted() {
+                        tracing::debug!(
+                            "holding back a storage epoch proof — coverage halt active"
+                        );
+                        storage_epoch_batch::note_withheld(&proof);
+                        return;
+                    }
+                    let Ok(bundle) = prover_bundle(proof) else {
+                        return;
+                    };
+                    let transport = transport.clone();
+                    runtime.spawn(async move {
+                        if let Err(error) = transport.publish_prover_bundle(bundle).await {
+                            tracing::warn!(%error, "storage epoch proof: transport submission failed");
+                        }
+                    });
+                });
+                storage_epoch_batch::deliver(message, publish);
+                return Ok(true);
+            }
+            let kind = worker_submission(&request).ok_or_else(|| {
+                "not a frame header, committee-handoff submission or presence report".to_string()
+            })?;
+            if !kind.active() {
+                return Err("presence reports are not active on this node".to_string());
+            }
+            if halt.any_halted() {
+                tracing::debug!(
+                    core_id,
+                    "holding back a standalone worker's GLOBAL submission — coverage halt active"
+                );
+                return Ok(false);
+            }
+            if kind == WorkerSubmission::FrameHeader {
+                log_reward_proof(core_id, "standalone", &request);
+            }
+            let copy = request.clone();
+            let bundle = prover_bundle(request)?;
+            let tracked = track_worker_request(&copy, Some(frames.effective()));
+            let is_reward_proof = kind == WorkerSubmission::FrameHeader;
+            let failed = move |error: &dyn std::fmt::Display| {
+                unpublished(&copy, tracked);
+                let (kind, filter) = describe_request(&copy);
+                if is_reward_proof {
+                    // The transport counts what became of it in the
+                    // interval's summary, a warn if it was dropped.
+                    tracing::debug!(core_id, kind, filter = %filter, error = %error,
+                        "standalone worker submission: transport submission failed");
+                    return;
+                }
+                tracing::warn!(core_id, kind, filter = %filter, error = %error,
+                    "standalone worker submission: transport submission failed");
+            };
+            if kind == WorkerSubmission::PresenceReport {
+                // Published before answering, so that the worker learns
+                // whether its report went out, and keeps its budget if not.
+                return match transport.publish_prover_bundle(bundle).await {
+                    Ok(()) => Ok(true),
+                    Err(error) => {
+                        failed(&error);
+                        Err(format!("presence report not published: {error}"))
+                    }
+                };
+            }
+            tokio::spawn(async move {
+                if let Err(error) = transport.publish_prover_bundle(bundle).await {
+                    failed(&error);
+                }
+            });
+            Ok(true)
+        })
+    })
 }
 
 /// How often the reward proofs submitted are summarised.
