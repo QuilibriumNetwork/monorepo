@@ -5101,13 +5101,14 @@ impl ReportedCoins {
     }
 }
 
-/// Serves a store's coin scan in pages of two, and records every coin a
-/// `GetCoinWitnesses` request names, answering it from the whole tree.
+/// Serves a store's coin scan in pages of `page_coins`, and records every
+/// coin a `GetCoinWitnesses` request names, answering it from the whole tree.
 struct RecordingCoins {
     network: [u8; 32],
     application: [u8; 32],
     root: Vec<u8>,
     coins: Vec<([u8; 32], Output, u64, u64)>,
+    page_coins: usize,
     tree: quil_lattice_ct::confidential::sharded_tree::ShardedCoinTree,
     named: Mutex<Vec<[u8; 32]>>,
     /// Scan pages served.
@@ -5121,6 +5122,7 @@ impl RecordingCoins {
             application: wallet.application,
             root: fixture.root.encode().unwrap().to_vec(),
             coins: fixture.coins.clone(),
+            page_coins: 2,
             tree: fixture.whole_tree(),
             named: Mutex::new(Vec::new()),
             pages: std::sync::atomic::AtomicUsize::new(0),
@@ -5140,7 +5142,7 @@ impl quil_types::store::CoinWitnessProvider for RecordingCoins {
         let start = self
             .coins
             .partition_point(|(address, ..)| after.is_some_and(|old| address <= old));
-        let page = &self.coins[start..(start + 2).min(self.coins.len())];
+        let page = &self.coins[start..(start + self.page_coins).min(self.coins.len())];
         Ok(Some(quil_types::store::CoinPageData {
             change_cursor: Vec::new(),
             network: self.network,
@@ -9294,6 +9296,87 @@ async fn omit_own_node_behind_unchecked() {
             .iter()
             .any(|line| line.starts_with("unchecked: 1 listed coin(s) newer than")),
         "OMIT-BEHIND-UNSAID: a coin newer than the own node went unsaid: {lines:?}"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// Every coin of every page is judged: over a listing of more than one full
+/// page, each held, contradicting and newer coin shows in the scan's counts,
+/// so one that went unchecked changes them.
+#[tokio::test]
+async fn every_listed_coin_is_checked() {
+    use quil_execution::token_intrinsic::{coin_blocks, state};
+    let wallet = witness_wallet();
+    let stranger = witness_wallet();
+    let (fixture, _, _) = ReportedCoins::new(&wallet, 4, &[], true);
+    let mut provider = RecordingCoins::new(&wallet, &fixture);
+    provider.page_coins = 8;
+    // Only the coins placed below: a block's first coin alone in it leaves
+    // the counts as they are when it goes unchecked.
+    provider.coins.clear();
+    // The held places of each block.
+    let mut held = std::collections::BTreeMap::<u64, Vec<u64>>::new();
+    let (mut contradicting, mut newer) = (0, 0);
+    for n in 0..SCAN_PAGE_ENTRIES as u64 + 8 {
+        let output = quil_lattice_ct::confidential::memo::create_output(
+            &wallet.context,
+            stranger.address(),
+            5,
+        )
+        .unwrap()
+        .output;
+        let identity = state::coin_identity(&wallet.context, 5, &output).unwrap().0;
+        let width = coin_blocks::INITIAL_BLOCK_BITS;
+        let block = coin_blocks::block_for_address(width, &identity).unwrap();
+        // Places two apart, below the block's sequence but for newer coins.
+        let seq = [1000, 3000, 6000][n as usize % 3] + 2 * n;
+        let position = coin_blocks::position(width, block, seq).unwrap();
+        let address = state::create_coin(&wallet.context, 5, &output, position)
+            .unwrap()
+            .0;
+        let deliver = |address: &[u8; 32]| {
+            record_delivery(
+                &fixture.store,
+                &wallet.application,
+                false,
+                block,
+                seq,
+                address,
+                5,
+            )
+        };
+        match n % 3 {
+            0 => {
+                deliver(&address);
+                held.entry(block).or_default().push(seq);
+            }
+            1 => {
+                deliver(&[7; 32]);
+                contradicting += 1;
+            }
+            _ => newer += 1,
+        }
+        record_sequence(&fixture.store, &wallet.application, false, block, 5000);
+        provider.coins.push((address, output, position, 5));
+    }
+    provider.coins.sort_by_key(|(address, ..)| *address);
+    let omitted: u64 = held
+        .values()
+        .map(|seqs| seqs.iter().max().unwrap() + 1 - seqs.len() as u64)
+        .sum();
+    let (client, stop, serving) = witness_client(&fixture, Arc::new(provider)).await;
+    let (result, report, lines) = scan_with_lines(&wallet, &client, 64).await;
+    result.unwrap().expect("the application has a root");
+    assert!(report.pages > 1, "the listing spans pages");
+    let found = listing_lines(&lines, "coin");
+    let warning = format!(
+        "omits at least {omitted} coin(s) and lists {contradicting} coin(s) GLOBAL does not hold"
+    );
+    let note = format!("unchecked: {newer} listed coin(s) newer than");
+    assert!(
+        found.len() == 2 && found[0].contains(&warning) && found[1].starts_with(&note),
+        "EVERY-COIN: a listed coin went unchecked: want {warning:?}, {note:?}, got {found:?}"
     );
     stop.send(()).unwrap();
     serving.await.unwrap();
