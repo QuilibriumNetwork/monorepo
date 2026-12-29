@@ -178,13 +178,18 @@ async fn abandon_a_scan(pacer: &Arc<ScanPacer>) {
     turn.served(page, |_| Some(SCAN_MAX_AGE));
 }
 
+/// Whether the pacer still keeps a scan of `snapshot`.
+fn holds(pacer: &ScanPacer, snapshot: Id) -> bool {
+    (pacer.state.lock().accounts.values())
+        .flat_map(|account| &account.scans)
+        .any(|scan| scan.snapshot == snapshot)
+}
+
 /// Ask for the abandoned scan's next page; `kept` is whether the pacer still
 /// holds that scan.
 async fn ask_for_a_stale_page(pacer: &Arc<ScanPacer>, kept: bool) {
-    let holds = (pacer.state.lock().accounts.values())
-        .flat_map(|account| &account.scans)
-        .any(|scan| scan.snapshot == ABANDONED);
-    assert_eq!(holds, kept, "premise: whether the scan is pruned");
+    let held = holds(pacer, ABANDONED);
+    assert_eq!(held, kept, "premise: whether the scan is pruned");
     let turn = pacer.turn(visitor(1), &page_after(8, ABANDONED, 8)).await;
     turn.answered(&Err(Status::unavailable("expired")), |_| None);
 }
@@ -252,6 +257,93 @@ async fn idle_time_before_a_stale_page_is_not_counted_as_refill() {
 #[tokio::test(start_paused = true)]
 async fn idle_time_before_an_unpruned_scans_page_is_not_counted_as_refill() {
     scheduled_scans_are_counted_as_paced(Stale::Unpruned).await;
+}
+
+/// A caller far behind after two scans goes on with an older one that is not
+/// late, a coin a page, each taking `takes` and followed by `gap`. That time
+/// goes into the waits as idle time does, so counting reports the delay pacing
+/// makes for the scan after it. `paceable` is whether the pacer learns when
+/// the older scan's snapshot is released, without which it sets no wait.
+async fn an_older_scans_pages_use_up_the_waits(paceable: bool, takes: Duration, gap: Duration) {
+    const COINS: u64 = 2_000;
+    // A scan's bytes take 1,900 s to refill, and the burst holds one scan.
+    const BYTES: u64 = COINS * COIN_BYTES;
+    const OLDER: Id = [10; 32];
+    const LAST_START: Duration = Duration::from_secs(2_000);
+    let mut delays = Vec::new();
+    for mode in [ScanPacing::Count, ScanPacing::On] {
+        let pacer = ScanPacer::new(mode, BYTES, BYTES * 3_600 / 1_900).unwrap();
+        let began = Instant::now();
+        let older = |read: u64| {
+            let pacer = pacer.clone();
+            async move {
+                let turn = pacer.turn(visitor(1), &page_after(read, OLDER, 1)).await;
+                tokio::time::sleep(takes).await;
+                let page = Page {
+                    snapshot: OLDER,
+                    cursor: Some(id(read + 1)),
+                    coins: 1,
+                    total: Some(COINS),
+                    bytes: COIN_BYTES,
+                    has_more: true,
+                };
+                turn.served(page, |_| paceable.then(|| SCAN_MAX_AGE - began.elapsed()));
+            }
+        };
+        let whole = || {
+            let takes = |_| Duration::from_millis(350);
+            scan(&pacer, visitor(1), SNAPSHOT, COINS, 8, takes)
+        };
+        older(0).await;
+        for _ in 0..2 {
+            assert!(whole().await.is_some(), "premise: the scan ends");
+        }
+        let behind = pacer.take(&Traffic::new()).unwrap().delay;
+        assert!(
+            behind > Duration::from_secs(1_000) && began.elapsed() + SCAN_IDLE < LAST_START,
+            "premise: far behind, by {behind:?}, with time to make up for it"
+        );
+        let mut read = 1;
+        while began.elapsed() + takes + gap + MAX_PAUSE < LAST_START {
+            older(read).await;
+            tokio::time::sleep(gap).await;
+            read += 1;
+        }
+        if !pacer.waits {
+            assert!(holds(&pacer, OLDER), "premise: the older scan is known");
+        }
+        tokio::time::sleep_until(began + LAST_START).await;
+        pacer.take(&Traffic::new());
+        assert!(whole().await.is_some(), "premise: the last scan ends");
+        delays.push(pacer.take(&Traffic::new()).unwrap().delay.as_secs());
+    }
+    let (counted, paced) = (delays[0], delays[1]);
+    assert!(
+        paced > 200,
+        "premise: pacing delayed the last scan {paced} s"
+    );
+    assert!(
+        counted.abs_diff(paced) <= 10,
+        "an older scan's pages kept the waits: counted {counted} s, paced {paced} s"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn time_between_an_older_scans_pages_is_not_counted_as_refill() {
+    let (takes, gap) = (Duration::from_millis(350), Duration::from_secs(60));
+    an_older_scans_pages_use_up_the_waits(true, takes, gap).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn time_between_pages_without_a_wait_is_not_counted_as_refill() {
+    let (takes, gap) = (Duration::from_millis(350), Duration::from_secs(60));
+    an_older_scans_pages_use_up_the_waits(false, takes, gap).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn time_an_older_scans_pages_take_is_not_counted_as_refill() {
+    let takes = Duration::from_secs(5);
+    an_older_scans_pages_use_up_the_waits(false, takes, Duration::ZERO).await;
 }
 
 struct NoFrames;
