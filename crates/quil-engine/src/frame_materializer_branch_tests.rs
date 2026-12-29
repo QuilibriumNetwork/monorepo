@@ -17,6 +17,9 @@ mod uncitable_citation_tests;
 #[path = "frame_materializer_layout_tests.rs"]
 mod layout_tests;
 
+#[path = "frame_materializer_stage_tests.rs"]
+mod stage_tests;
+
 fn limits() -> MaterializerBranchLimits {
     MaterializerBranchLimits {
         execution: ExecutionBranchLimits {
@@ -792,7 +795,6 @@ fn a_busy_proof_worker_delays_a_finalized_frame_without_failing_it() {
         .unwrap();
     let mut input = frame(1, root);
     input.requests[0] = paid.bundle(&fixture.source.hypergraph, genesis);
-    std::env::set_var("QUIL_MAT_STAGE_TIMING", "1");
     let (result, log) = materialize_logged(&fixture, &input);
     println!("REACH busy proof worker");
     let result = result.unwrap_or_else(|error| {
@@ -810,11 +812,16 @@ fn a_busy_proof_worker_delays_a_finalized_frame_without_failing_it() {
     );
     let end = log.find(ends[0]).unwrap();
     let executed_all = log
-        .find("MAT stage: process_message loop done")
+        .find("GLOBAL frame stage entered stage=\"request outcomes record\"")
         .expect("harness: the line that follows the frame's messages");
     assert!(
         end < executed_all,
         "busy_wait_ends_after_the_messages: the end line follows the frame's messages:\n{log}"
+    );
+    let messages = crate::frame_stages::tests::last_time(crate::frame_stages::Stage::Messages);
+    assert!(
+        messages >= 4 * PROOF_WORKER_BUSY_FIRST_WAIT,
+        "STAGE-BOUNDS: four waits among the messages, whose stage took {messages:?}"
     );
     assert_eq!(
         (result.processed, result.skipped),

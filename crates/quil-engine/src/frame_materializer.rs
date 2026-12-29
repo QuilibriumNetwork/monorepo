@@ -23,6 +23,7 @@ use quil_types::store::{ClockStore, HypergraphStore};
 
 use crate::bounded_warn::Report;
 use crate::current_frame::CurrentFrame;
+use crate::frame_stages::{FrameStages, Stage};
 use crate::rewards::fee_multiplier_for_cost;
 
 #[path = "frame_materializer_branch.rs"]
@@ -115,55 +116,60 @@ fn keep_committed_prover_rows(hypergraph: &quil_hypergraph::HypergraphCrdt) -> R
         );
         return RowsSetup::Unwatched;
     }
-    // Stage timing also names, by its stack, a writer that drops them.
+    // The switch of the sequenced ingest's timing (archive_sync) also names,
+    // by its stack, a writer that drops them.
     if std::env::var("QUIL_MAT_STAGE_TIMING").is_ok() {
         quil_forest::trace_uncaptured_watched_writes(true);
     }
     RowsSetup::Kept
 }
 
-/// The parts of a GLOBAL frame's CRDT commit (`QUIL_MAT_STAGE_TIMING`).
-fn log_commit_parts(frame_number: u64, parts: &quil_hypergraph::CommitTiming) {
+/// The parts of a GLOBAL frame's CRDT commits: phase trees of the prover shard
+/// and of the others, level-1 buckets, records and sizes, the write,
+/// publication. `prover_shard_ms` is `root_read_ms`, `tree_insert_ms` with
+/// `tree_read_ms` inside it, `size_sums_ms`, `node_puts_ms`, `vertex_save_ms`
+/// and `prover_unnamed_ms`.
+pub(crate) fn commit_parts(parts: &quil_hypergraph::CommitTiming) -> String {
     let ms = |d: std::time::Duration| d.as_millis() as u64;
     let (slowest_shard, slowest_shard_ms) = parts
         .slowest_shard
         .as_ref()
-        .map_or((String::new(), 0), |(shard, took)| {
-            (shard.clone(), ms(*took))
-        });
+        .map_or(("none", 0), |(shard, took)| (shard.as_str(), ms(*took)));
     let prover = &parts.prover_parts;
     let tree = &prover.tree;
-    info!(
-        frame = frame_number,
-        commits = parts.commits,
-        total_ms = ms(parts.total()),
-        lock_wait_ms = ms(parts.lock_wait),
-        setup_ms = ms(parts.setup),
-        prover_shard_ms = ms(parts.prover_shard),
-        prover_deltas = parts.prover_deltas,
-        prover_leaves = prover_leaf_kinds(&prover.leaves),
-        root_read_ms = ms(prover.root_reads),
-        tree_insert_ms = ms(tree.insert),
-        tree_read_ms = ms(tree.node_read),
-        tree_reads = tree.node_reads,
-        size_sums_ms = ms(tree.size_sums),
-        size_sum_reads = tree.size_sum_reads,
-        size_sum_fallbacks = tree.size_sum_fallbacks,
-        value_seeks = tree.value_seeks,
-        node_puts_ms = ms(tree.node_puts),
-        vertex_save_ms = ms(prover.vertex_saves),
-        prover_unnamed_ms = ms(parts.prover_unnamed()),
-        other_shards_ms = ms(parts.other_shards),
-        other_shards = parts.other_shard_count,
-        other_deltas = parts.other_deltas,
-        slowest_shard,
-        slowest_shard_ms,
-        buckets_ms = ms(parts.buckets),
-        records_ms = ms(parts.records),
-        write_ms = ms(parts.write),
-        after_ms = ms(parts.after),
-        "MAT stage: commit parts (the commit's time by part: phase trees of the prover shard and of the others, level-1 buckets, records and sizes, the write, publication; prover_shard_ms is root_read_ms, tree_insert_ms with tree_read_ms inside it, size_sums_ms, node_puts_ms, vertex_save_ms and prover_unnamed_ms)"
-    );
+    format!(
+        "commits={} commit_ms={} lock_wait_ms={} setup_ms={} prover_shard_ms={} prover_deltas={} \
+         prover_leaves={:?} root_read_ms={} tree_insert_ms={} tree_read_ms={} tree_reads={} \
+         size_sums_ms={} size_sum_reads={} size_sum_fallbacks={} value_seeks={} node_puts_ms={} \
+         vertex_save_ms={} prover_unnamed_ms={} other_shards_ms={} other_shards={} \
+         other_deltas={} slowest_shard={slowest_shard} slowest_shard_ms={slowest_shard_ms} \
+         buckets_ms={} records_ms={} write_ms={} after_ms={}",
+        parts.commits,
+        ms(parts.total()),
+        ms(parts.lock_wait),
+        ms(parts.setup),
+        ms(parts.prover_shard),
+        parts.prover_deltas,
+        prover_leaf_kinds(&prover.leaves),
+        ms(prover.root_reads),
+        ms(tree.insert),
+        ms(tree.node_read),
+        tree.node_reads,
+        ms(tree.size_sums),
+        tree.size_sum_reads,
+        tree.size_sum_fallbacks,
+        tree.value_seeks,
+        ms(tree.node_puts),
+        ms(prover.vertex_saves),
+        ms(parts.prover_unnamed()),
+        ms(parts.other_shards),
+        parts.other_shard_count,
+        parts.other_deltas,
+        ms(parts.buckets),
+        ms(parts.records),
+        ms(parts.write),
+        ms(parts.after),
+    )
 }
 
 /// The changed prover-shard leaves by kind of record, most first.
@@ -1084,6 +1090,7 @@ impl FrameMaterializer {
             )));
         }
 
+        let mut stages = FrameStages::start(frame_number, self.execution_role);
         self.prepare_layouts(frame_number)?;
 
         // Time the full materialization (verify + apply + commit) — records on
@@ -1097,23 +1104,20 @@ impl FrameMaterializer {
             }
         }
         let _materialize_timer = MatTimer(std::time::Instant::now());
-        // Opt-in per-stage materialize timing (set QUIL_MAT_STAGE_TIMING=1 on one
-        // archive to capture where the per-frame floor goes). `mat_start` brackets
-        // the whole function; each stage logs its CUMULATIVE elapsed so per-stage
-        // deltas are the differences between consecutive lines.
-        let mat_stage_timing = std::env::var("QUIL_MAT_STAGE_TIMING").is_ok();
-        let mat_start = std::time::Instant::now();
 
         // Serialize this ENTIRE materialize (pre-apply verify + apply +
         // commit + root capture) against the prover-tree sync and any other
         // forest writer. Nothing may advance the forest mid-materialize, so the
         // verify below reads a stable N-1 forest and cannot fork the prover root.
         let rows_before = self.hypergraph.committed_row_stats();
+        stages.enter(Stage::CheckpointStart);
         let execution_checkpoint = self.begin_execution_checkpoint(frame)?;
         if self.global_maintenance.is_none() && !self.tentative_execution {
             self.apply_legacy_maintenance(frame_number);
         }
+        stages.enter(Stage::ForestLock);
         let forest_guard = self.hypergraph.lock_forest_writes();
+        stages.enter(Stage::Maintenance);
         if self.tentative_execution {
             let parent = self.hypergraph.current_forest_phase_root(&[0xff; 32], 0)?;
             if header.prover_tree_commitment.as_slice() != parent {
@@ -1139,13 +1143,6 @@ impl FrameMaterializer {
             }
         }
         let _preverified = ClearPreverified(self.frame_prover.as_ref());
-        if mat_stage_timing {
-            info!(
-                frame = frame_number,
-                ms = mat_start.elapsed().as_millis() as u64,
-                "MAT stage: forest lock acquired (this delta = lock-wait)"
-            );
-        }
 
         // ── 2.1.0.25 frozen-era recovery (see FROZEN_ERA_RECOVERY_* doc) ──
         // Deterministic no-op for the frozen era: fail every request WITHOUT
@@ -1201,6 +1198,7 @@ impl FrameMaterializer {
                 self.hypergraph
                     .record_prover_root(frame_number, frozen_root);
             }
+            stages.enter(Stage::Commit);
             // Advance the durable cursor. No CRDT mutation was staged (no
             // execution), so this only moves the cursor — the forest is untouched.
             if let Err(e) = self
@@ -1236,6 +1234,7 @@ impl FrameMaterializer {
             });
         }
 
+        stages.enter(Stage::ParentRoot);
         // 2. Compute local prover root and verify against frame.
         //
         // Read the LIVE forest root (state through the PARENT frame N-1, which
@@ -1362,6 +1361,7 @@ impl FrameMaterializer {
         use quil_types::store::{RequestOutcome, RequestStatus};
         let mut outcomes: Vec<RequestOutcome> = Vec::with_capacity(frame.requests.len());
 
+        stages.enter(Stage::HeaderChecks);
         // Batch-verify this frame's shard-`FrameHeader` BLS aggregate
         // signatures up front — one multi-pairing + one final
         // exponentiation for all N, instead of one pairing-verify per
@@ -1473,12 +1473,14 @@ impl FrameMaterializer {
             }
         };
 
+        stages.enter(Stage::ProofPreverify);
         // Concurrent proof pre-verification for confidential token bundles
         // on the global route; the sequential loop below reuses the verdicts.
         // What this frame's commit refuses from GLOBAL state alone is left
         // out: the venue refuses it before the proof.
         self.execution_manager
             .preverify_global_bundles(frame_number, &self.routed_global_bundles(frame)?);
+        stages.enter(Stage::Messages);
         // Where message execution goes: per message type (messages,
         // validate and process time, slowest) and the execution sections the
         // intrinsics mark, for overrun warnings and the interval summary.
@@ -1780,6 +1782,7 @@ impl FrameMaterializer {
         drop(archive_reads);
         let (sections, activity) = sections.finish_with_activity();
         let executed = execution_started.elapsed();
+        stages.enter(Stage::Outcomes);
         let reads = reads.finish();
         if executed >= crate::stage_clock::SLOW_EXECUTION {
             crate::stage_clock::note_slow("GLOBAL message execution", executed);
@@ -1849,13 +1852,7 @@ impl FrameMaterializer {
         // which stalls in the field (header flow to the global chain pauses), so
         // the flip was never triggered at the due frame. Its reassignment writes
         // ride the same `commit_frame_with_global_cursor` batch below.
-        if mat_stage_timing {
-            info!(
-                frame = frame_number,
-                ms = mat_start.elapsed().as_millis() as u64,
-                "MAT stage: process_message loop done (delta from lock = request execution only)"
-            );
-        }
+        stages.enter(Stage::ShardChanges);
         // Global-venue fees → the global frame's prover. Deterministic (every
         // node executes the same bundles) and guarded per frame, so it rides
         // the same commit batch as the frame's other reward mutations.
@@ -1884,10 +1881,7 @@ impl FrameMaterializer {
             error!(frame = frame_number, error = %e, "apply_due_shard_changes failed — aborting materialize");
             return Err(e);
         }
-        if mat_stage_timing {
-            info!(frame = frame_number, ms = mat_start.elapsed().as_millis() as u64,
-                "MAT stage: apply_due_shard_changes done (delta = split/merge reassign + grid flip)");
-        }
+        stages.enter(Stage::Commit);
         // The epoch boundary pass starts with no stage done: its marker lands
         // in this frame's state batch, with the cursor, so a restart before
         // the pass finds every stage owed, and a damaged earlier marker is
@@ -1901,8 +1895,6 @@ impl FrameMaterializer {
             );
             state.commit()?;
         }
-        // Only this commit's parts: the sum is this thread's.
-        let _ = quil_hypergraph::take_commit_timing();
         if let Err(e) = self
             .execution_manager
             .commit_frame_with_global_cursor(frame_number)
@@ -1910,14 +1902,7 @@ impl FrameMaterializer {
             error!(frame = frame_number, error = %e, "CRDT commit_frame failed — aborting materialize");
             return Err(e);
         }
-        if mat_stage_timing {
-            info!(
-                frame = frame_number,
-                ms = mat_start.elapsed().as_millis() as u64,
-                "MAT stage: commit_frame_with_global_cursor done (delta = the main CRDT commit)"
-            );
-            log_commit_parts(frame_number, &quil_hypergraph::take_commit_timing());
-        }
+        stages.enter(Stage::LayoutRefresh);
         // Quote the actual pricing inputs only when this frame's routing rule
         // permits global QUIL execution. Covered applications require their
         // own executor's snapshot, not the archive's world size.
@@ -1997,6 +1982,7 @@ impl FrameMaterializer {
                 "MAT stage: shard grid changed — re-partitioned CRDT prefixes + size buckets"
             );
         }
+        stages.enter(Stage::EpochPass);
         // The epoch census and penalties need the registry as of this commit.
         // Archives can usually bring it current from just the changed rows.
         //
@@ -2248,12 +2234,10 @@ impl FrameMaterializer {
 
         // 7-9. Everything after the registry pass, shared with the recovery
         // of an unfinished execution.
-        let post_root = self.complete_frame(
-            frame_number,
-            Some(frame),
-            mat_stage_timing.then_some(mat_start),
-            || self.finish_execution_checkpoint(execution_checkpoint),
-        )?;
+        let post_root =
+            self.complete_frame(frame_number, Some(frame), Some(&mut stages), || {
+                self.finish_execution_checkpoint(execution_checkpoint)
+            })?;
 
         // Prover-shard reads the kept rows answered (`row_hits`) or left to
         // the store (`row_misses`) since this frame began, on any thread;
@@ -2326,10 +2310,9 @@ impl FrameMaterializer {
             cycle_unpublished = cycle.unpublished,
             "frame materialized"
         );
-        if mat_stage_timing {
-            if let Some(write) = &emptied_by {
-                log_rows_emptied_by(frame_number, write);
-            }
+        // Its stack is recorded only under the switch.
+        if let Some(write) = &emptied_by {
+            log_rows_emptied_by(frame_number, write);
         }
         // A branch executes a frame once per proposal, vote and finalization;
         // its publication logs the tally that counts.
@@ -2370,28 +2353,25 @@ impl FrameMaterializer {
     /// reaches [`Self::materialize`] and
     /// [`Self::recover_unfinished_execution`] alike; an atomic publication
     /// adopts what a branch recorded here. Returns the post-state prover
-    /// root. `timed` logs each step's time since it.
+    /// root. `stages` takes each step's time.
     fn complete_frame(
         &self,
         frame_number: u64,
         frame: Option<&quil_types::proto::global::GlobalFrame>,
-        timed: Option<std::time::Instant>,
+        mut stages: Option<&mut FrameStages>,
         settle: impl FnOnce() -> Result<()>,
     ) -> Result<Vec<u8>> {
-        let stage = |done: &str| {
-            if let Some(start) = timed {
-                info!(
-                    frame = frame_number,
-                    ms = start.elapsed().as_millis() as u64,
-                    "MAT stage: {done}"
-                );
+        let mut enter = |stage| {
+            if let Some(stages) = stages.as_deref_mut() {
+                stages.enter(stage);
             }
         };
+        enter(Stage::AltShards);
         if let Some(frame) = frame {
             let persisted = self.persist_alt_shard_updates(frame_number, frame);
             self.settle_duty(ALT_SHARD_UPDATES, frame_number, persisted)?;
         }
-        stage("eviction + persist_alt done (delta = eviction scan + alt-shard)");
+        enter(Stage::RootCommit);
 
         let post_root = if self.tentative_execution {
             self.hypergraph.commit(frame_number + 1)?;
@@ -2401,15 +2381,15 @@ impl FrameMaterializer {
         } else {
             self.compute_local_prover_root(frame_number + 1)
         };
-        stage("compute_local_prover_root done (delta = the SECOND full commit(N+1))");
+        enter(Stage::SealedRoots);
 
         // Before `settle`: a crash until then completes the frame again.
         let indexed = self.index_sealed_roots(frame_number, frame);
         self.settle_duty(SEALED_ROOTS, frame_number, indexed)?;
-        stage("sealed roots indexed (delta = the lookup of each sealed state applied since)");
 
+        enter(Stage::CheckpointEnd);
         settle()?;
-        stage("execution checkpoint done (delta = its state hash and receipt write)");
+        enter(Stage::RootRecord);
 
         self.last_materialized_frame
             .fetch_max(frame_number, Ordering::SeqCst);
@@ -2431,7 +2411,7 @@ impl FrameMaterializer {
             self.read_local_prover_root()
         };
         self.hypergraph.record_prover_root(frame_number, recorded);
-        stage("prover root recorded (delta = the live prover root read)");
+        enter(Stage::RegistryCatchUp);
 
         // Take in the rows this frame wrote, so the next capture (a proposal,
         // a vote or an atomic attempt) copies the registry instead of reading
@@ -2439,7 +2419,7 @@ impl FrameMaterializer {
         if !self.tentative_execution {
             self.catch_up_registry(frame_number);
         }
-        stage("registry caught up (delta = the rows this frame wrote, re-read or kept)");
+        enter(Stage::Report);
         Ok(post_root)
     }
 
@@ -4621,7 +4601,7 @@ pub(crate) mod tests {
             },
             ..Default::default()
         };
-        let log = logged(|| log_commit_parts(5, &parts));
+        let log = commit_parts(&parts);
         for field in [
             "prover_shard_ms=100 ",
             "prover_leaves=\"allocation:ProverAllocation 9, other 7, prover:Prover 2, removal 1\"",
