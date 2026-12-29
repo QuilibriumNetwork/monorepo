@@ -391,3 +391,246 @@ async fn the_record_of_a_shard_far_above_its_cursor_is_bounded() {
         assert_eq!(record(&held), (copies, 1), "one run links the chain");
     }
 }
+
+/// While a check reads GLOBAL's records for the link its header names,
+/// ingest moves the cursor and publishes: the voter counts the frames from
+/// the cursor its answer was found over, not from the one before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_answers_over_the_run_it_read_last() {
+    use quil_types::consensus::{self, CommitteeHandoffPolicy, LegacyHistory};
+    struct NoPolicy;
+    impl Drop for NoPolicy {
+        fn drop(&mut self) {
+            consensus::set_committee_handoff_policy(None);
+        }
+    }
+    let _restore = NoPolicy;
+    consensus::set_committee_handoff_policy(Some(CommitteeHandoffPolicy {
+        activation_frame: 0,
+        chain_id: [7; 32],
+        legacy_history: LegacyHistory::Migrate,
+        membership_boundary_frame: 0,
+        first_session_boundary_frame: 0,
+    }));
+    let (moved, top) = (10, 20);
+    let mut held = Held::at_cursor(top + 1, &[moved, top]);
+    for number in CURSOR + 1..=top {
+        held.admit(number);
+    }
+    // A session's first header, empty: nobody holds a body naming its link.
+    let need = ShardBodyNeed {
+        empty: true,
+        ..header_need(held.frame(top + 1).header.as_ref().unwrap(), true)
+    };
+    let bodies = held.ingest.held_bodies();
+    assert_eq!(
+        bodies.held_for_vote(&need),
+        Some(top + 1 - CURSOR),
+        "premise: counted from the first cursor"
+    );
+    let publish = {
+        let (bodies, filter) = (bodies.clone(), held.filter.clone());
+        let global = held.global.clone();
+        let cursor = (moved, CursorId::Known(identity_of(held.frame(moved))));
+        move || {
+            // The records were read again, so the opening at the new cursor
+            // is not published yet, and the check asks the records for it.
+            bodies.note_sequencing(&global, 1, true);
+            bodies.publish(&filter, cursor, top, None, Vec::new());
+        }
+    };
+    bodies.lock().before_reread = Some(Box::new(publish));
+    let voted = bodies.held_for_vote(&need);
+    assert!(
+        bodies.lock().before_reread.is_none(),
+        "premise: the record was read twice"
+    );
+    assert_eq!(
+        voted,
+        Some(top + 1 - moved),
+        "stale_run_counted: frames above the cursor published during the check"
+    );
+}
+
+/// Certified headers of frames held far below the shard's head, inside a
+/// folded run: a voter does not know them until it asks, then counts each,
+/// several of one shard at once, and still the head. Another frame's header
+/// there is told apart, and a replaced copy is seen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_inside_a_folded_run_is_counted_once_a_vote_asks() {
+    let inside = [CURSOR + PAST, CURSOR + 2 * PAST];
+    let mut held = Held::at_cursor(CURSOR + FAR, &[]);
+    held.admit_all();
+    let top = held.top();
+    let runs = |held: &Held| held.ingest.held_bodies().lock().folded[&held.filter].len();
+    for at in inside {
+        assert_eq!(
+            held.counts(at),
+            (None, None, Some(HeldMismatch::Unknown(at))),
+            "premise: inside a run"
+        );
+        let asked = held.ingest.ask_for_vote(&held.filter, at, false).unwrap();
+        assert_eq!(asked, 0, "every body is held");
+    }
+    for at in [inside[0], inside[1], top] {
+        assert_eq!(
+            held.counts(at),
+            counted(at - CURSOR),
+            "asked_header_unknown: the header of {at}, held inside a folded run"
+        );
+    }
+    assert_eq!(runs(&held), 1, "the run stays whole");
+    let at = inside[0];
+    let sibling = sibling_of(held.frame(at), 0xA0);
+    assert_eq!(
+        counts(&held.ingest, &sibling),
+        differs(at),
+        "another_frame_counted: the header of another frame {at}"
+    );
+    held.ingest.admit(&held.filter, sibling, true);
+    assert_eq!(
+        [held.counts(at), held.counts(inside[1]), held.counts(top)],
+        [differs(at); 3],
+        "replaced_copy_unseen: another frame is held at {at}"
+    );
+}
+
+/// The same over another frame than the one GLOBAL committed at the cursor:
+/// asked for or not, no header of the chain is counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_inside_a_run_over_another_cursor_frame_is_declined() {
+    let at = CURSOR + PAST;
+    let mut held = Held::at_cursor(CURSOR + FAR, &[]);
+    named_parent(&mut held.frames[CURSOR as usize], &[0x57; 32]);
+    held.admit_all();
+    held.ingest.ask_for_vote(&held.filter, at, false).unwrap();
+    assert_eq!(
+        held.counts(at),
+        differs(CURSOR + 1),
+        "unlinked_chain_counted: the header of {at}, asked for inside a run"
+    );
+}
+
+/// No frame arrives for the shard and no vote asks: a header the leader
+/// could not tell of is looked into on the retry pass, and proposed once
+/// the record is whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_shard_a_leader_cannot_tell_of_is_looked_into() {
+    let mut held = Held::at_cursor(CURSOR + PAST + 10, &[]);
+    held.admit_all();
+    let (top, filter) = (held.top(), held.filter.clone());
+    held.ingest.held_bodies().lock().folded.clear();
+    let bodies = held.ingest.held_bodies();
+    let need = header_need(held.frame(top).header.as_ref().unwrap(), false);
+    assert_eq!(
+        bodies.frames_held_for(&need),
+        None,
+        "premise: off the record"
+    );
+    held.ingest.look_into_wanted();
+    assert_eq!(
+        bodies.frames_held_for(&need),
+        Some(top - CURSOR),
+        "idle_shard_unwanted: the header stays held back"
+    );
+    assert!(
+        !bodies.lock().wanted.contains_key(&filter),
+        "a header that can be proposed is wanted no more"
+    );
+}
+
+/// At the bound of folded runs nothing is read back, as that would only
+/// forget another run. Once the cursor passes runs it is, and the header
+/// above them is counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_back_resumes_once_the_cursor_passes_runs() {
+    let first = CURSOR + MAX_BUFFERED_FRAMES_PER_SHARD as u64 + 1;
+    // Frames that link to nothing, a run each, more than are remembered;
+    // the shard's chain goes on above them.
+    let apart = first + MAX_FOLDED_RUNS_PER_SHARD as u64 + 10;
+    let top = apart + (MAX_HELD_COPIES_PER_SHARD + MAX_COPIES_READ_PER_PUBLISH) as u64 + 40;
+    let mut held = Held::at_cursor(top, &[]);
+    for number in CURSOR + 1..=apart {
+        named_parent(&mut held.frames[number as usize - 1], &[0x57; 32]);
+    }
+    for number in CURSOR + 1..=top {
+        let frame = held.frame(number).clone();
+        held.ingest.admit_frames(&held.filter, frame, true);
+    }
+    let (bodies, filter) = (held.ingest.held_bodies(), held.filter.clone());
+    let publish = |held: &mut Held| {
+        held.ingest
+            .holds_bodies_through(&held.filter, top, false)
+            .unwrap()
+    };
+    let lowest_lost = first + MAX_FOLDED_RUNS_PER_SHARD as u64;
+    let on_record = |number| {
+        let inner = bodies.lock();
+        inner.held_copies(&filter).at(number).is_some()
+    };
+    for _ in 0..3 {
+        assert!(publish(&mut held), "premise: every body is held");
+    }
+    assert!(
+        on_record(lowest_lost - 1) && !on_record(lowest_lost),
+        "premise: at the bound, the farthest runs are forgotten and not read back"
+    );
+    // Past one run: one more fits.
+    assert!(held
+        .ingest
+        .materialize_through(&held.filter, first)
+        .unwrap());
+    publish(&mut held);
+    assert!(
+        on_record(lowest_lost),
+        "reads_not_resumed: frame {lowest_lost} after the cursor passed a run"
+    );
+    assert!(held
+        .ingest
+        .materialize_through(&held.filter, apart)
+        .unwrap());
+    let lost = top - apart - MAX_HELD_COPIES_PER_SHARD as u64;
+    let publishes = lost.div_ceil(MAX_COPIES_READ_PER_PUBLISH as u64) + 1;
+    for _ in 0..publishes {
+        publish(&mut held);
+    }
+    assert_eq!(
+        held.counts(top),
+        counted(top - apart),
+        "reads_not_resumed: the head's header after the cursor passed every run, {publishes} publishes"
+    );
+}
+
+/// The cursor moves into a folded run: what is left of it still links the
+/// head to the cursor, at once, and no copy is read back for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cursor_inside_a_folded_run_keeps_the_run_above_it() {
+    let mut held = Held::at_cursor(CURSOR + FAR, &[]);
+    held.admit_all();
+    let (top, filter) = (held.top(), held.filter.clone());
+    let cursor = CURSOR + PAST;
+    let bodies = held.ingest.held_bodies();
+    let run = |number| bodies.lock().folded[&filter].holding(number);
+    let last = top - MAX_HELD_COPIES_PER_SHARD as u64;
+    assert_eq!(
+        run(cursor).map(|(last, run)| (run.first < cursor, last)),
+        Some((true, last)),
+        "premise: the cursor's next place is inside the run"
+    );
+    assert!(held.ingest.materialize_through(&filter, cursor).unwrap());
+    assert_eq!(
+        held.counts(top),
+        counted(top - cursor),
+        "cut_run_lost: the head's header right after the cursor moved into the run"
+    );
+    assert_eq!(
+        run(cursor + 1).map(|(last, run)| (run.first, last)),
+        Some((cursor + 1, last))
+    );
+    assert!(run(cursor).is_none());
+    assert_eq!(
+        bodies.unrecorded(&filter, cursor, top),
+        Vec::<u64>::new(),
+        "every copy above the cursor is on record"
+    );
+}
