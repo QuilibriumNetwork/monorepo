@@ -10,7 +10,7 @@
 //! changes a firewall.
 
 use std::io::Write as _;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use clap::Args;
 use serde::Serialize;
@@ -202,6 +202,10 @@ pub(crate) fn diagnose(obs: &Observation) -> Diagnosis {
         ipv6_note,
     } = reachability::assess(report);
     let stream = Endpoint::parse(&obs.stream_listen);
+    // The node's stream listener on `::` takes IPv4 peers too.
+    let stream_takes = |s: &Endpoint, family: Family| {
+        s.family() == family || s.ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
     let reports: Vec<FamilyReport> = families
         .into_iter()
         .map(|checked| {
@@ -224,7 +228,7 @@ pub(crate) fn diagnose(obs: &Observation) -> Diagnosis {
                             })
                         })
                         .collect();
-                    if let Some(stream) = stream.filter(|s| s.family() == family) {
+                    if let Some(stream) = stream.filter(|s| stream_takes(s, family)) {
                         let port = Port {
                             port: stream.port,
                             protocol: "tcp",
