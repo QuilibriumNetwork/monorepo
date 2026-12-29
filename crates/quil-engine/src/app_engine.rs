@@ -17639,7 +17639,11 @@ pub(crate) fn build_requests_root_check(
                             "cw app verify: fee_total does not match the locally \
                              materialized previous frame — nullify",
                         );
-                        return Err(("fee total differs", format!("frame {n}, declared {declared}, local {other:?}")));
+                        let reason = match other {
+                            Some(_) => "fee total differs",
+                            None => crate::cw_app_seams::FEE_TOTAL_NOT_HELD,
+                        };
+                        return Err((reason, format!("frame {n}, declared {declared}, local {other:?}")));
                     }
                 }
                 // (d) Settlement relay window: exactly the entries this
@@ -17656,7 +17660,11 @@ pub(crate) fn build_requests_root_check(
                             "cw app verify: settlement relay does not match the locally \
                              materialized window — nullify",
                         );
-                        return Err(("settlement relay differs", format!("frame {n}")));
+                        let reason = match other {
+                            Some(_) => "settlement relay differs",
+                            None => crate::cw_app_seams::SETTLEMENTS_NOT_HELD,
+                        };
+                        return Err((reason, format!("frame {n}")));
                     }
                 }
                 // (e) Accumulator report: exactly what this member's own
@@ -17674,7 +17682,11 @@ pub(crate) fn build_requests_root_check(
                             "cw app verify: accumulator report does not match the locally \
                              materialized shard state — nullify",
                         );
-                        return Err(("accumulator report differs", format!("frame {n}")));
+                        let reason = match other {
+                            Some(_) => "accumulator report differs",
+                            None => crate::cw_app_seams::ACCUMULATOR_NOT_HELD,
+                        };
+                        return Err((reason, format!("frame {n}")));
                     }
                 }
                 // (f) Spend relay: exactly the entries this member
@@ -17691,7 +17703,11 @@ pub(crate) fn build_requests_root_check(
                             "cw app verify: spend relay does not match the locally \
                              materialized window — nullify",
                         );
-                        return Err(("spend relay differs", format!("frame {n}")));
+                        let reason = match other {
+                            Some(_) => "spend relay differs",
+                            None => crate::cw_app_seams::SPENDS_NOT_HELD,
+                        };
+                        return Err((reason, format!("frame {n}")));
                     }
                 }
             }

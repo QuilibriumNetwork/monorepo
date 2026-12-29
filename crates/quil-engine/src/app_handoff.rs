@@ -20,7 +20,7 @@ use quil_cw_consensus::handoff::{Checkpoint, Seal, Session};
 use quil_execution::global_intrinsic::handoff::{
     self, schedule, CertificateSubmission, CommittedView, Status,
 };
-use quil_execution::token_intrinsic::proof_unanswered;
+use quil_execution::token_intrinsic::{is_proof_worker_failed, proof_unanswered};
 use quil_forest::subtree_proof::holds_shard_roots;
 use quil_hypergraph::HypergraphCrdt;
 use quil_types::error::{QuilError, Result};
@@ -477,9 +477,9 @@ impl ParentSource {
                 )
             });
             read.map_err(|error| {
-                waits_when(error, |error| {
+                named_crash(waits_when(error, |error| {
                     proof_unanswered(error) || handoff::global_sync_in_progress(error)
-                })
+                }))
             })
         })
     }
@@ -803,7 +803,7 @@ impl ParentSource {
                     .as_slice()
                     .try_into()
                     .map(u64::from_be_bytes)
-                    .map_err(|_| unavailable("malformed materialized cursor"))
+                    .map_err(|_| QuilError::Store("malformed materialized cursor".into()))
             })
             .transpose()?;
         let cursor = match recorded {
@@ -829,9 +829,11 @@ impl ParentSource {
                         .get_shard_clock_frame(&self.session.filter, cursor, false)?;
                 let header = frame
                     .header
-                    .ok_or_else(|| unavailable("materialized frame has no header"))?;
+                    .ok_or_else(|| QuilError::Store("materialized frame has no header".into()))?;
                 if header.frame_number != cursor || header.address != self.session.filter {
-                    return Err(unavailable("materialized frame record is inconsistent"));
+                    return Err(QuilError::Store(
+                        "materialized frame record is inconsistent".into(),
+                    ));
                 }
                 (
                     header.rank,
@@ -878,7 +880,8 @@ impl ParentSource {
 impl ParentSource {
     /// The session's read of a selected parent that is not materialized here:
     /// `parents` executes it privately, then [`Self::read_private`]. A proof
-    /// without an answer reads as in [`Self::checkpoint_reader`].
+    /// without an answer reads as in [`Self::checkpoint_reader`], and one whose
+    /// proof worker crashed as [`QuilError::ProofWorkerFailed`].
     pub(crate) fn execute_private(
         &self,
         parents: &crate::app_engine::AppParentExecutor,
@@ -886,7 +889,7 @@ impl ParentSource {
     ) -> Result<AuthorizedParent> {
         let parent = parents
             .prepare(context.parent, context.parent_view)
-            .map_err(|error| waits_when(error, proof_unanswered))?;
+            .map_err(|error| named_crash(waits_when(error, proof_unanswered)))?;
         self.read_private(context, &parent)
     }
 
@@ -982,6 +985,16 @@ fn waits_when(error: QuilError, passes: impl Fn(&QuilError) -> bool) -> QuilErro
     let passes = passes(&error);
     match error {
         QuilError::ExecutionUnavailable(why) if passes => QuilError::ParentExecuting(why),
+        error => error,
+    }
+}
+
+/// The error of a private execution, as [`QuilError::ProofWorkerFailed`] when
+/// the proof worker crashed or could not run: no wait ends that.
+pub(crate) fn named_crash(error: QuilError) -> QuilError {
+    let crashed = is_proof_worker_failed(&error);
+    match error {
+        QuilError::ExecutionUnavailable(why) if crashed => QuilError::ProofWorkerFailed(why),
         error => error,
     }
 }

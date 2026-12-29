@@ -44,6 +44,19 @@ pub enum QuilError {
     #[error("execution unavailable: {0}")]
     ParentExecuting(String),
 
+    /// The private execution of a selected parent, or of a seal's checkpoint,
+    /// failed because this node's proof worker crashed or could not run:
+    /// execution unavailable like [`Self::ExecutionUnavailable`], but no wait
+    /// ends it. A busy or timed-out worker is [`Self::ParentExecuting`].
+    #[error("execution unavailable: {0}")]
+    ProofWorkerFailed(String),
+
+    /// A selected parent this node read fails this node's own checks of it:
+    /// execution unavailable like [`Self::ExecutionUnavailable`], but checked
+    /// again it fails again.
+    #[error("execution unavailable: {0}")]
+    SelectedParentInvalid(String),
+
     /// Storage work done ahead of when it is needed stopped before its end
     /// when told to, keeping what it did: to give its memory back to more
     /// urgent work, or as its caller stops. Not a failure: it goes on from
@@ -193,6 +206,8 @@ impl QuilError {
                 | Self::StorageSnapshotPending(_)
                 | Self::PrivateExecutionBusy(_)
                 | Self::ParentExecuting(_)
+                | Self::ProofWorkerFailed(_)
+                | Self::SelectedParentInvalid(_)
                 | Self::StorageWorkStopped(_)
                 | Self::StorageWaiting(_)
         )

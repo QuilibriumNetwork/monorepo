@@ -32,7 +32,8 @@ use quil_cw_consensus::{
     handoff::{
         automaton::{
             AuthorizedParent, BehindProbe, ClosingAbsence, ClosingProbe, HandoffProposer,
-            ParentReader, CLOSING_REQUEST_WAIT,
+            ParentReader, CHECKPOINT_PROOF_WORKER_FAILED, CLOSING_REQUEST_WAIT,
+            PARENT_FAILS_CHECKS, PARENT_PROOF_WORKER_FAILED, PARENT_STORE_FAULT,
         },
         reseal_wait::{ResealWait, Uncarried, RESEAL_WAIT_POLL},
         verify_seal, Checkpoint, Seal, Session,
@@ -1974,6 +1975,93 @@ fn a_re_seal_vote_is_refused_when_a_sync_withholds_nothing() {
             Ok(false),
             "waited for a sync that withholds nothing; syncing: {syncing}"
         );
+    }
+}
+
+/// The kind of error a read fails with.
+type ReadError = fn(String) -> QuilError;
+
+/// Why `member` counts a refused re-seal at `above`, asked once.
+fn re_seal_refusal(
+    member: HandoffProposer,
+    above: ProposalContext,
+    (digest, bytes): (Digest, Vec<u8>),
+) -> (std::result::Result<bool, Deferral>, Vec<&'static str>) {
+    let liveness = Arc::new(Liveness::default());
+    let member = member.with_liveness(Some(liveness.clone()));
+    let vote = member.verify_or_defer(above, digest, Some(bytes));
+    liveness.settle(Step::Verify, above.view, false);
+    (vote, liveness.decisions().refused.into_keys().collect())
+}
+
+/// A tip withheld by a lasting fault is answered as any unreadable tip is, a
+/// GLOBAL state sync waited for included, and named for what it is. Controls:
+/// `QUIL_MUTATION_FAULT_ENDS_SYNC_WAIT`, `QUIL_MUTATION_SYNC_HIDES_FAULT`.
+#[test]
+fn a_re_seal_vote_names_the_lasting_fault_that_withholds_the_tip() {
+    let (session, _) = session();
+    let faults: [(ReadError, &str); 3] = [
+        (QuilError::ProofWorkerFailed, PARENT_PROOF_WORKER_FAILED),
+        (QuilError::Store, PARENT_STORE_FAULT),
+        (QuilError::SelectedParentInvalid, PARENT_FAILS_CHECKS),
+    ];
+    for (error, reason) in faults {
+        for syncing in [false, true] {
+            let (tip, data, seal) = sealed_private_checkpoint(&session);
+            let proposal = re_seal(&seal, 8);
+            let above = above(&session, &seal);
+            let blocks = BlockStore::new();
+            blocks.seal(Digest(seal.digest()), seal.encode());
+            let tip = read_after(always(true), error, tip);
+            let member = HandoffProposer::new(Arc::new(DataProposer), session.clone(), tip.clone())
+                .unwrap()
+                .with_seal_parents(blocks, tip)
+                .with_private_checkpoint_reader(Some(Arc::new(move |_, _| Ok(data.clone()))))
+                .with_behind_probe(Some(Arc::new(move || {
+                    syncing.then(|| "global state sync in progress".to_string())
+                })));
+            let (vote, reasons) = re_seal_refusal(member, above, proposal);
+            if syncing {
+                assert!(vote.is_err(), "{reason}: the vote waited for no sync");
+            } else {
+                assert_eq!(vote, Ok(false), "{reason}");
+            }
+            assert_eq!(reasons, [reason], "syncing: {syncing}");
+        }
+    }
+}
+
+/// A crash on the checkpoint of a re-seal refuses it at once, a sync or not,
+/// and is named; another failed checkpoint keeps its reason. Control:
+/// `QUIL_MUTATION_CHECKPOINT_CRASH_UNNAMED`.
+#[test]
+fn a_re_seal_vote_names_the_proof_worker_that_crashed_on_its_checkpoint() {
+    let (session, _) = session();
+    let failures: [(ReadError, &str); 2] = [
+        (QuilError::ProofWorkerFailed, CHECKPOINT_PROOF_WORKER_FAILED),
+        (
+            QuilError::ExecutionUnavailable,
+            "seal checkpoint unavailable",
+        ),
+    ];
+    for (error, reason) in failures {
+        let (tip, data, seal) = sealed_private_checkpoint(&session);
+        let proposal = re_seal(&seal, 8);
+        let above = above(&session, &seal);
+        let blocks = BlockStore::new();
+        blocks.seal(Digest(seal.digest()), seal.encode());
+        let tip = read_after(always(false), QuilError::ExecutionUnavailable, tip);
+        let checkpoint = read_after(always(true), error, data);
+        let member = HandoffProposer::new(Arc::new(DataProposer), session.clone(), tip.clone())
+            .unwrap()
+            .with_seal_parents(blocks, tip)
+            .with_private_checkpoint_reader(Some(Arc::new(move |context, _| checkpoint(context))))
+            .with_behind_probe(Some(Arc::new(|| {
+                Some("global state sync in progress".to_string())
+            })));
+        let (vote, reasons) = re_seal_refusal(member, above, proposal);
+        assert_eq!(vote, Ok(false), "{reason}");
+        assert_eq!(reasons, [reason]);
     }
 }
 

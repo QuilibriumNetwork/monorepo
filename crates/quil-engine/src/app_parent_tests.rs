@@ -357,7 +357,7 @@ fn proposal_output(header: &FrameHeader) -> Vec<u8> {
         header.fee_multiplier_vote,
         header.timestamp,
         &header.storage_attestation_root,
-        0,
+        quil_execution::global_intrinsic::frame_header::fee_total_from_bytes(&header.fee_total),
         &header.settlements,
         &header.accumulator,
         &header.spends,
@@ -4972,6 +4972,15 @@ struct Unproven {
 
 impl Unproven {
     fn new(session: bool, error: fn() -> QuilError) -> Self {
+        Self::noting(session, error, None)
+    }
+
+    /// [`Self::new`], whose voter notes its refusals in `liveness`.
+    fn noting(
+        session: bool,
+        error: fn() -> QuilError,
+        liveness: Option<Arc<quil_cw_consensus::adapters::Liveness>>,
+    ) -> Self {
         let frames = committed_number();
         let member = frames.member();
         offer(&member, &frames.parent);
@@ -4989,9 +4998,9 @@ impl Unproven {
         let (parents, plain) = voter_over(&member, validate);
         Self {
             voter: if session {
-                Box::new(session_voter(&member, parents, plain))
+                Box::new(session_voter(&member, parents, plain).with_liveness(liveness))
             } else {
-                Box::new(plain)
+                Box::new(plain.with_liveness(liveness))
             },
             epoch: session.into(),
             frames,
@@ -5073,6 +5082,449 @@ fn a_vote_is_refused_after_another_failure(session: bool) {
             error()
         );
     }
+}
+
+/// A vote refused for a lasting fault names it, and its stall is no wait; one
+/// refused for want of something that may still arrive keeps the wait's text.
+fn a_refused_vote_names_a_lasting_fault(session: bool) {
+    use quil_cw_consensus::handoff::automaton::{
+        PARENT_FAILS_CHECKS, PARENT_PROOF_WORKER_FAILED, PARENT_STORE_FAULT,
+    };
+    type Fault = (fn() -> QuilError, &'static str, &'static str);
+    let faults: [Fault; 4] = [
+        (
+            || proof_worker("token proof worker: Process(UnexpectedExit(None))"),
+            PARENT_PROOF_WORKER_FAILED,
+            "this node's proof worker crashed",
+        ),
+        (
+            || QuilError::Store("injected read failure".into()),
+            PARENT_STORE_FAULT,
+            "check the disk",
+        ),
+        (
+            || QuilError::SelectedParentInvalid("injected refusal".into()),
+            PARENT_FAILS_CHECKS,
+            "fails this node's own checks",
+        ),
+        (
+            || QuilError::Crypto("injected refusal".into()),
+            PARENT_FAILS_CHECKS,
+            "fails this node's own checks",
+        ),
+    ];
+    for (error, reason, says) in faults {
+        let (refused, action) = refusal_of(session, error);
+        assert_eq!(refused, reason, "for {}", error());
+        assert!(action.contains(says), "{action}");
+        assert!(!action.contains("ends by itself"), "{action}");
+    }
+    if session {
+        let (_, action) = refusal_of(session, || unavailable("a frame is missing here"));
+        assert!(action.contains("ends by itself"), "{action}");
+    }
+}
+
+/// Why a vote over a parent whose execution fails with `error` counts as
+/// refused, and the action of the stall it causes.
+fn refusal_of(session: bool, error: fn() -> QuilError) -> (&'static str, &'static str) {
+    use quil_cw_consensus::adapters::{Liveness, Step};
+    let liveness = Arc::new(Liveness::default());
+    let member = Unproven::noting(session, error, Some(liveness.clone()));
+    assert_eq!(member.ask(&member.frames.child), Some(false), "{}", error());
+    let view = member.frames.context(member.epoch).view;
+    liveness.settle(Step::Verify, view, false);
+    wide::only_refusal(&liveness.decisions())
+}
+
+/// The stall of a session member whose proof worker crashed says so, and never
+/// that a wait ends it. Control: `QUIL_MUTATION_CRASH_READS_AS_WAIT`.
+#[test]
+fn a_session_vote_refused_by_a_crashed_proof_worker_is_no_wait() {
+    let crash = || proof_worker("token proof worker: Process(UnexpectedExit(None))");
+    let (_, action) = refusal_of(true, crash);
+    assert!(!action.contains("ends by itself"), "a wait: {action}");
+    assert!(action.contains("proof worker crashed"), "{action}");
+}
+
+/// Control: `QUIL_MUTATION_STORE_FAULT_READS_AS_WAIT`.
+#[test]
+fn a_session_vote_names_the_lasting_fault_it_is_refused_for() {
+    a_refused_vote_names_a_lasting_fault(true);
+}
+
+/// Control: `QUIL_MUTATION_PLAIN_VOTE_NAMES_NO_FAULT`.
+#[test]
+fn a_vote_without_a_session_names_the_lasting_fault_it_is_refused_for() {
+    a_refused_vote_names_a_lasting_fault(false);
+}
+
+/// A parent that this node's own checks refuse is a lasting fault, by the
+/// validation as by the check of its contents; one checked before this node
+/// is there waits. Control: `QUIL_MUTATION_FAILED_CHECK_READS_AS_WAIT`.
+#[test]
+fn a_parent_failing_the_checks_is_told_from_one_not_checkable_yet() {
+    use quil_cw_consensus::handoff::automaton::PARENT_FAILS_CHECKS;
+    let frames = committed_number();
+    let member = frames.member();
+    offer(&member, &frames.parent);
+    let (parents, _) = voter_over(&member, Arc::new(|_: &AppShardFrame| Ok(false)));
+    let refused = parents
+        .prepare(frames.parent_digest, RANK + 1)
+        .err()
+        .expect("the validation refuses it");
+    assert_eq!(parent_fault(&refused), Some(PARENT_FAILS_CHECKS));
+    for reason in [
+        "pre-state root differs",
+        "requests root differs from the body",
+    ] {
+        let error = parent_check_failed(reason, "");
+        assert_eq!(parent_fault(&error), Some(PARENT_FAILS_CHECKS), "{reason}");
+    }
+    for reason in CHECK_WAITS {
+        let error = parent_check_failed(reason, "");
+        assert_eq!(parent_fault(&error), None, "{reason}");
+    }
+}
+
+/// A damaged record of the materialized tip is a fault of the store, which no
+/// wait repairs. Control: `QUIL_MUTATION_DAMAGED_RECORD_WAITS`.
+#[test]
+fn a_damaged_record_of_the_tip_is_a_store_fault() {
+    use quil_cw_consensus::handoff::automaton::PARENT_STORE_FAULT;
+    let frames = committed_number();
+    let member = frames.member();
+    offer(&member, &frames.parent);
+    let (parents, _) = voter_over(&member, valid());
+    // Frame 2 lies where frame 1, the tip, is stored.
+    member
+        .db
+        .inner()
+        .put(
+            quil_store::encoding::clock_shard_frame_key(&member.filter, 1),
+            prost::Message::encode_to_vec(&frames.parent),
+        )
+        .unwrap();
+    let refused = parents
+        .prepare(frames.parent_digest, RANK + 1)
+        .err()
+        .expect("the tip's record is another frame");
+    assert!(refused.to_string().contains("inconsistent"), "{refused}");
+    assert_eq!(
+        parent_fault(&refused),
+        Some(PARENT_STORE_FAULT),
+        "{refused}"
+    );
+}
+
+/// The plain voter, which reads the tip itself, names that fault too. Control:
+/// `QUIL_MUTATION_TIP_FAULT_UNNAMED`.
+#[test]
+fn a_vote_without_a_session_names_the_damaged_record_of_the_tip() {
+    use quil_cw_consensus::adapters::{Liveness, Step};
+    let frames = committed_number();
+    let member = frames.member();
+    offer(&member, &frames.parent);
+    member
+        .db
+        .inner()
+        .put(
+            quil_store::encoding::clock_shard_frame_key(&member.filter, 1),
+            prost::Message::encode_to_vec(&frames.parent),
+        )
+        .unwrap();
+    let liveness = Arc::new(Liveness::default());
+    let voter = voter_over(&member, valid())
+        .1
+        .with_liveness(Some(liveness.clone()));
+    assert_eq!(frames.ask(&voter, 0, &frames.child), Some(false));
+    liveness.settle(Step::Verify, frames.context(0).view, false);
+    let (reason, action) = wide::only_refusal(&liveness.decisions());
+    assert_eq!(
+        reason,
+        quil_cw_consensus::handoff::automaton::PARENT_STORE_FAULT,
+        "the damaged tip"
+    );
+    assert!(action.contains("check the disk"), "{action}");
+    assert!(!action.contains("ends by itself"), "{action}");
+}
+
+/// By the real proposal validation, a parent anchored at a GLOBAL frame this
+/// node does not hold waits for the frame, and one stamped ahead of this node's
+/// clock for the time; one whose output is wrong is a lasting fault. Control:
+/// `QUIL_MUTATION_ANCHOR_IS_A_FAULT`.
+#[test]
+fn a_parent_anchored_at_an_unheld_global_frame_is_a_wait() {
+    use quil_cw_consensus::handoff::automaton::PARENT_FAILS_CHECKS;
+    const ANCHOR: u64 = 3;
+    let frames = committed_number();
+    let member = frames.member();
+    let validator = BlsAppFrameValidator::new(
+        Arc::new(crate::test_support::TestProverRegistry::default()),
+        Arc::new(quil_crypto::FalconKeyConstructor),
+        Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+    )
+    .with_clock_store(member.clock.clone());
+    let (parents, _) = voter_over(
+        &member,
+        Arc::new(move |frame: &AppShardFrame| validator.validate_notarized_parent(frame)),
+    );
+    let refused = |timestamp: i64, beacon: u8| {
+        let mut frame = frames.parent.clone();
+        let header = frame.header.as_mut().unwrap();
+        header.global_frame_number = ANCHOR;
+        header.timestamp = timestamp;
+        header.output = quil_crypto::porep::deterministic_app_frame_output(
+            &header.parent_selector,
+            &header.requests_root,
+            &header.state_roots,
+            &quil_crypto::porep::derive_storage_beacon(ANCHOR, &[beacon; 516]),
+            header.frame_number,
+            header.rank,
+            &header.prover,
+            header.difficulty,
+            header.fee_multiplier_vote,
+            header.timestamp,
+            &header.storage_attestation_root,
+            0,
+            &header.settlements,
+            &header.accumulator,
+            &header.spends,
+        );
+        let error = parents
+            .prepare(offer(&member, &frame), RANK + 1)
+            .err()
+            .expect("the validation refuses it");
+        (parent_fault(&error), error.to_string())
+    };
+    let (fault, text) = refused(1, ANCHOR as u8);
+    assert!(
+        text.contains("anchored global frame 3 unavailable"),
+        "{text}"
+    );
+    assert_eq!(fault, None, "an unheld anchor: {text}");
+    hold_global_frames(&member, ANCHOR);
+    let (fault, text) = refused(i64::MAX, ANCHOR as u8);
+    assert!(text.contains("too far in the future"), "{text}");
+    assert_eq!(fault, None, "{text}");
+    let (fault, text) = refused(1, ANCHOR as u8 + 1);
+    assert!(text.contains("does not match header"), "{text}");
+    assert_eq!(fault, Some(PARENT_FAILS_CHECKS), "{text}");
+    // The storage attestation reads the frame again.
+    let error = parent_validation_failed(QuilError::Crypto(
+        "storage attestation: global frame 3 unavailable: not found".into(),
+    ));
+    assert_eq!(parent_fault(&error), None, "{error}");
+}
+
+/// A frame whose header declares of the frame below it what this node holds no
+/// record of (`key`) is refused as `not_held`, a wait for its child; one
+/// that declares another value (`declare`) is refused as `differs`, a lasting
+/// fault.
+fn a_record_not_held_is_told_from_one_that_differs(
+    (not_held, differs): (&'static str, &'static str),
+    key: fn(&[u8], u64) -> Vec<u8>,
+    declare: fn(&mut FrameHeader),
+) {
+    use quil_cw_consensus::adapters::{GlobalProposer as _, Liveness, ProposalContext, Step};
+    use quil_cw_consensus::handoff::automaton::PARENT_FAILS_CHECKS;
+    let frames = committed_number();
+    let member = frames.member();
+    let context = ProposalContext {
+        epoch: 0,
+        view: RANK + 1,
+        parent_view: RANK,
+        parent: app_frame_digest(&frames.tip).unwrap(),
+        leader: None,
+    };
+    // The vote on `frame`, why it is refused, and how its child names that.
+    let judged = |frame: &AppShardFrame| {
+        let digest = offer(&member, frame);
+        let (parents, voter) = voter_over(&member, valid());
+        let liveness = Arc::new(Liveness::default());
+        let vote = voter
+            .with_liveness(Some(liveness.clone()))
+            .verify_or_defer(context, digest, Some(prost::Message::encode_to_vec(frame)))
+            .ok();
+        let reason = (vote != Some(true)).then(|| {
+            liveness.settle(Step::Verify, context.view, false);
+            wide::only_refusal(&liveness.decisions()).0
+        });
+        let fault = parents
+            .prepare(digest, RANK + 1)
+            .err()
+            .map(|error| parent_fault(&error));
+        (vote, reason, fault)
+    };
+    assert_eq!(judged(&frames.parent), (Some(true), None, None));
+    let mut other = frames.parent.clone();
+    let header = other.header.as_mut().unwrap();
+    declare(header);
+    header.timestamp = 1;
+    header.output = proposal_output(header);
+    assert_eq!(
+        judged(&other),
+        (Some(false), Some(differs), Some(Some(PARENT_FAILS_CHECKS)))
+    );
+    // The other records are read from the store again.
+    member.outflows.lock().unwrap().remove(&1);
+    let key = key(&member.filter, 1);
+    assert!(member.db.inner().get(&key).unwrap().is_some(), "setup");
+    member.db.inner().delete(&key).unwrap();
+    assert_eq!(
+        judged(&frames.parent),
+        (Some(false), Some(not_held), Some(None)),
+        "a record this node does not hold"
+    );
+}
+
+/// Control: `QUIL_MUTATION_FEE_TOTAL_READS_AS_DIFFERS`.
+#[test]
+fn a_fee_total_not_held_is_a_wait() {
+    a_record_not_held_is_told_from_one_that_differs(
+        (crate::cw_app_seams::FEE_TOTAL_NOT_HELD, "fee total differs"),
+        quil_store::encoding::clock_shard_frame_fee_total_key,
+        |header| header.fee_total = 7u128.to_be_bytes().to_vec(),
+    );
+}
+
+/// Control: `QUIL_MUTATION_SETTLEMENTS_READ_AS_DIFFER`.
+#[test]
+fn a_settlement_relay_not_held_is_a_wait() {
+    a_record_not_held_is_told_from_one_that_differs(
+        (
+            crate::cw_app_seams::SETTLEMENTS_NOT_HELD,
+            "settlement relay differs",
+        ),
+        quil_store::encoding::clock_shard_frame_settlements_key,
+        |header| header.settlements = vec![1],
+    );
+}
+
+/// Control: `QUIL_MUTATION_ACCUMULATOR_READS_AS_DIFFERS`.
+#[test]
+fn an_accumulator_report_not_held_is_a_wait() {
+    a_record_not_held_is_told_from_one_that_differs(
+        (
+            crate::cw_app_seams::ACCUMULATOR_NOT_HELD,
+            "accumulator report differs",
+        ),
+        quil_store::encoding::clock_shard_frame_accumulator_key,
+        |header| header.accumulator = vec![1],
+    );
+}
+
+/// Control: `QUIL_MUTATION_SPENDS_READ_AS_DIFFER`.
+#[test]
+fn a_spend_relay_not_held_is_a_wait() {
+    a_record_not_held_is_told_from_one_that_differs(
+        (crate::cw_app_seams::SPENDS_NOT_HELD, "spend relay differs"),
+        quil_store::encoding::clock_shard_frame_spends_key,
+        |header| header.spends = vec![1],
+    );
+}
+
+/// The error of a parent under whose digest two bodies are held, in the order
+/// of `waits`: one that waits for a frame, and one that fails the validation.
+fn error_of_two_bodies(waits: [bool; 2]) -> QuilError {
+    let frames = committed_number();
+    let member = frames.member();
+    let (parents, _) = voter_over(
+        &member,
+        Arc::new(
+            |frame: &AppShardFrame| match frame.header.as_ref().unwrap().difficulty {
+                1 => Err(unavailable("a frame is missing here")),
+                _ => Err(QuilError::Crypto("a forged body".into())),
+            },
+        ),
+    );
+    for wait in waits {
+        // The digest covers the output alone.
+        let mut body = frames.parent.clone();
+        body.header.as_mut().unwrap().difficulty = if wait { 1 } else { 2 };
+        assert_eq!(app_frame_digest(&body), Some(frames.parent_digest));
+        member.blocks.put_from(
+            frames.parent_digest,
+            prost::Message::encode_to_vec(&body),
+            &[wait.into()],
+        );
+    }
+    let held = member.blocks.candidates(&frames.parent_digest);
+    assert_eq!(held.len(), 2, "setup: both bodies are held");
+    parents
+        .prepare(frames.parent_digest, RANK + 1)
+        .err()
+        .expect("neither body executes")
+}
+
+/// Control: `QUIL_MUTATION_FIRST_ERROR_WINS`.
+#[test]
+fn a_body_that_waits_goes_before_a_refused_one_that_came_first() {
+    let error = error_of_two_bodies([false, true]);
+    assert_eq!(parent_fault(&error), None, "the refused body won: {error}");
+}
+
+/// Control: `QUIL_MUTATION_LAST_ERROR_WINS`.
+#[test]
+fn a_body_that_waits_goes_before_a_refused_one_that_came_last() {
+    let error = error_of_two_bodies([true, false]);
+    assert_eq!(parent_fault(&error), None, "the refused body won: {error}");
+}
+
+/// Nor does a member's body refused at execution, under a deeper frame's
+/// digest, hide that the leader's body beside it waits. Control:
+/// `QUIL_MUTATION_ALTERNATE_WAIT_DROPPED`.
+#[test]
+fn a_wait_of_the_body_beside_a_refused_one_is_kept() {
+    let rig = rig();
+    let missing = Arc::new(AtomicBool::new(false));
+    let validate: ProposalValidation = {
+        let missing = missing.clone();
+        Arc::new(move |frame: &AppShardFrame| {
+            if missing.load(Ordering::SeqCst)
+                && frame.header.as_ref().unwrap().frame_number == 2
+                && frame.requests.is_empty()
+            {
+                return Err(unavailable("a frame is missing here"));
+            }
+            Ok(true)
+        })
+    };
+    let executor = executor_with(
+        &rig,
+        rig.clock.clone(),
+        validate,
+        Arc::new(|_: &AppShardFrame| Ok(())),
+    );
+    let (first, first_digest) = parent(&rig, 0);
+    offer(&rig, &first);
+    let leaders = child_of(
+        &rig,
+        &executor.prepare(first_digest, RANK).unwrap(),
+        first_digest,
+    );
+    let digest = app_frame_digest(&leaders).unwrap();
+    let mut forged = leaders.clone();
+    forged.requests = vec![super::super::cited_frame_fetch_tests::mint_claim_bundle(5)];
+    for (body, member) in [(&forged, b"member"), (&leaders, b"leader")] {
+        rig.blocks
+            .put_from(digest, prost::Message::encode_to_vec(body), member);
+    }
+    missing.store(true, Ordering::SeqCst);
+    let error = executor
+        .prepare(digest, RANK + 1)
+        .err()
+        .expect("no body executes");
+    assert_eq!(parent_fault(&error), None, "the wait was dropped: {error}");
+    assert!(
+        error.to_string().contains("a frame is missing here"),
+        "{error}"
+    );
+    missing.store(false, Ordering::SeqCst);
+    assert!(
+        executor.prepare(digest, RANK + 1).is_ok(),
+        "the leader's body executes once the frame is there"
+    );
 }
 
 #[test]
