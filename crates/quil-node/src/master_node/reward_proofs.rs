@@ -1,8 +1,8 @@
 //! The node's GLOBAL submissions for its app-shard workers: certified shard
 //! frame headers (the reward proofs GLOBAL credits a shard's provers from),
-//! committee-handoff submissions and presence reports, each sent as a
-//! one-request bundle through the prover-message transport (gRPC to the
-//! archives).
+//! committee-handoff submissions, presence reports and storage sectors'
+//! precommits and certificates, each sent as a one-request bundle through the
+//! prover-message transport (gRPC to the archives).
 //!
 //! Thread workers hand them over in process; standalone workers through
 //! `GlobalService.SubmitWorkerProverMessage` on their own master. Before the
@@ -15,10 +15,12 @@ use quil_engine::current_frame::CurrentFrame;
 use quil_engine::halt_state::HaltState;
 use quil_engine::prover_message_transport::ProverMessageTransport;
 use quil_engine::storage_epoch_batch;
+use quil_engine::worker_request::{capacity, describe};
 use quil_execution::global_intrinsic::frame_header::{FrameHeader, TYPE_FRAME_HEADER};
 use quil_execution::global_intrinsic::handoff::{
-    presence::PresenceReport, presence_report_frame, TYPE_COMMITTEE_HANDOFF, TYPE_PRESENCE_REPORT,
+    presence_report_frame, TYPE_COMMITTEE_HANDOFF, TYPE_PRESENCE_REPORT,
 };
+use quil_execution::global_intrinsic::storage_epoch_proof::TYPE_STORAGE_EPOCH_PROOF;
 use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
 use quil_rpc::global_service::WorkerProverSubmitter;
 
@@ -31,6 +33,8 @@ pub(crate) enum WorkerSubmission {
     CommitteeHandoff,
     /// A stalled session's notarize votes, as evidence of its members' presence.
     PresenceReport,
+    /// A storage sector's precommit or certificate.
+    Capacity,
 }
 
 impl WorkerSubmission {
@@ -48,35 +52,6 @@ impl WorkerSubmission {
     /// whatever a worker sends.
     pub(crate) fn active(self) -> bool {
         self != Self::PresenceReport || presence_report_frame() != u64::MAX
-    }
-
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::FrameHeader => "reward_proof",
-            Self::CommitteeHandoff => "committee_handoff",
-            Self::PresenceReport => "presence_report",
-        }
-    }
-}
-
-/// The kind and full shard filter of a worker's request, for its log lines;
-/// a committee-handoff submission names no filter.
-pub(crate) fn describe_request(request: &[u8]) -> (&'static str, String) {
-    match worker_submission(request) {
-        Some(WorkerSubmission::FrameHeader) => (
-            "reward_proof",
-            FrameHeader::from_canonical_bytes(request)
-                .map(|h| hex::encode(h.address))
-                .unwrap_or_default(),
-        ),
-        Some(WorkerSubmission::PresenceReport) => (
-            "presence_report",
-            PresenceReport::from_canonical_bytes(request)
-                .map(|r| hex::encode(r.filter))
-                .unwrap_or_default(),
-        ),
-        Some(kind) => (kind.name(), String::new()),
-        None => ("other", String::new()),
     }
 }
 
@@ -108,7 +83,7 @@ pub(crate) fn track_worker_request(request: &[u8], frame: Option<u64>) -> bool {
                 )
                 .is_ok()
         {
-            let (kind, filter) = describe_request(request);
+            let (kind, filter) = describe(request);
             tracing::warn!(kind, filter = %filter, scope = "local", action = "check",
                 "worker submission published without inclusion tracking: this node's latest GLOBAL frame could not \
                  be read; check its clock store (repeated at most every ten minutes)");
@@ -129,15 +104,45 @@ pub(crate) fn unpublished(request: &[u8], tracked: bool) {
     quil_engine::presence_reports::publication_failed(request);
 }
 
-/// The kind of a worker's canonical GLOBAL request, by its type prefix.
+/// The kind of a worker's canonical GLOBAL request, by its type prefix; a
+/// storage epoch proof only if it is a sector's precommit or certificate.
 pub(crate) fn worker_submission(request: &[u8]) -> Option<WorkerSubmission> {
     let prefix = u32::from_be_bytes(request.get(..4)?.try_into().ok()?);
     match prefix {
         TYPE_FRAME_HEADER => Some(WorkerSubmission::FrameHeader),
         TYPE_COMMITTEE_HANDOFF => Some(WorkerSubmission::CommitteeHandoff),
         TYPE_PRESENCE_REPORT => Some(WorkerSubmission::PresenceReport),
+        TYPE_STORAGE_EPOCH_PROOF => capacity(request)?
+            .is_ok()
+            .then_some(WorkerSubmission::Capacity),
         _ => None,
     }
+}
+
+/// The kind of a standalone worker's request this node, of prover address
+/// `member`, sends on, or why it refuses it. A sector message must name this
+/// member; any other storage epoch proof the node makes itself, from its
+/// workers' seat parts.
+fn taken_from_worker(request: &[u8], member: &[u8; 32]) -> Result<WorkerSubmission, String> {
+    match capacity(request) {
+        Some(Ok(message)) if message.member != *member => {
+            return Err("the sector message names another member than this node's".to_string());
+        }
+        Some(Err(error)) => {
+            return Err(format!(
+                "a storage epoch proof that is no sector precommit or certificate ({error}): the node makes its own"
+            ));
+        }
+        _ => {}
+    }
+    let kind = worker_submission(request).ok_or_else(|| {
+        "not a frame header, committee-handoff submission, presence report, or sector precommit or certificate"
+            .to_string()
+    })?;
+    if !kind.active() {
+        return Err("presence reports are not active on this node".to_string());
+    }
+    Ok(kind)
 }
 
 /// What the node's `SubmitWorkerProverMessage` does with a standalone
@@ -149,7 +154,7 @@ pub(crate) fn worker_prover_submitter(
     transport: Arc<dyn ProverMessageTransport>,
     halt: Arc<HaltState>,
     frames: Arc<CurrentFrame>,
-    _member: [u8; 32],
+    member: [u8; 32],
 ) -> WorkerProverSubmitter {
     Arc::new(move |core_id: u32, request: Vec<u8>| {
         let (transport, halt, frames) = (transport.clone(), halt.clone(), frames.clone());
@@ -183,12 +188,7 @@ pub(crate) fn worker_prover_submitter(
                 storage_epoch_batch::deliver(message, publish);
                 return Ok(true);
             }
-            let kind = worker_submission(&request).ok_or_else(|| {
-                "not a frame header, committee-handoff submission or presence report".to_string()
-            })?;
-            if !kind.active() {
-                return Err("presence reports are not active on this node".to_string());
-            }
+            let kind = taken_from_worker(&request, &member)?;
             if halt.any_halted() {
                 tracing::debug!(
                     core_id,
@@ -202,13 +202,16 @@ pub(crate) fn worker_prover_submitter(
             let copy = request.clone();
             let bundle = prover_bundle(request)?;
             let tracked = track_worker_request(&copy, Some(frames.effective()));
-            let is_reward_proof = kind == WorkerSubmission::FrameHeader;
+            let counted = matches!(
+                kind,
+                WorkerSubmission::FrameHeader | WorkerSubmission::Capacity
+            );
             let failed = move |error: &dyn std::fmt::Display| {
                 unpublished(&copy, tracked);
-                let (kind, filter) = describe_request(&copy);
-                if is_reward_proof {
+                let (kind, filter) = describe(&copy);
+                if counted {
                     // The transport counts what became of it in the
-                    // interval's summary, a warn if it was dropped.
+                    // interval's summary, and warns of a refusal or drop.
                     tracing::debug!(core_id, kind, filter = %filter, error = %error,
                         "standalone worker submission: transport submission failed");
                     return;
@@ -676,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn only_frame_headers_handoff_submissions_and_presence_reports_are_worker_submissions() {
+    fn a_workers_request_is_a_submission_only_of_a_kind_the_node_sends_on() {
         let header = FrameHeader {
             address: vec![7; 32],
             frame_number: 9,
@@ -731,6 +734,14 @@ mod tests {
             "a worker submits no lifecycle ops"
         );
         assert_eq!(worker_submission(&[0x03]), None);
+        let sector = precommit(1);
+        assert_eq!(worker_submission(&sector), Some(WorkerSubmission::Capacity));
+        assert!(WorkerSubmission::Capacity.active() && !WorkerSubmission::Capacity.tracked());
+        assert_eq!(
+            worker_submission(&sector[..sector.len() - 1]),
+            None,
+            "a storage epoch proof that is no sector message"
+        );
 
         let bundle =
             CanonicalMessageBundle::from_canonical_bytes(&prover_bundle(header.clone()).unwrap())
@@ -739,5 +750,114 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].inner_type_prefix, TYPE_FRAME_HEADER);
         assert_eq!(requests[0].inner_bytes, header);
+    }
+
+    /// A transport noting the bundles handed to it.
+    #[derive(Default)]
+    struct Sent(std::sync::Mutex<Vec<Vec<u8>>>);
+
+    #[async_trait::async_trait]
+    impl ProverMessageTransport for Sent {
+        async fn latest_global_frame_header(
+            &self,
+        ) -> quil_types::error::Result<quil_types::proto::global::GlobalFrameHeader> {
+            Ok(Default::default())
+        }
+
+        async fn publish_prover_bundle(&self, bundle: Vec<u8>) -> quil_types::error::Result<()> {
+            self.0.lock().unwrap().push(bundle);
+            Ok(())
+        }
+    }
+
+    /// A sector's precommit of `member`.
+    fn precommit(member: u8) -> Vec<u8> {
+        quil_execution::global_intrinsic::persistent_storage::CapacityMessage {
+            member: [member; 32],
+            epoch: 1500,
+            certificate: quil_crypto::persistent_storage::Certificate {
+                profile: quil_types::consensus::StorageSealProfile::Eleven,
+                sector: [3; 32],
+                n: 32,
+                columns: [0; 32],
+                labels: [0; 32],
+            },
+            signed_at: 0,
+            signature: vec![1; 666],
+            proof: Vec::new(),
+        }
+        .envelope()
+        .to_canonical_bytes()
+    }
+
+    /// The submitter of the node of member `[1; 32]`, and what it sends.
+    fn submitter(halt: Arc<HaltState>) -> (WorkerProverSubmitter, Arc<Sent>) {
+        let sent = Arc::new(Sent::default());
+        let submit = worker_prover_submitter(sent.clone(), halt, CurrentFrame::new(), [1; 32]);
+        (submit, sent)
+    }
+
+    /// A sector message naming another member is refused, and the reason
+    /// says so.
+    #[tokio::test]
+    async fn another_members_sector_message_is_refused() {
+        let (submit, sent) = submitter(Arc::new(HaltState::new()));
+        let refused = submit(4, precommit(2)).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|why| why.contains("another member")),
+            "sector_member: {refused:?}"
+        );
+        assert!(
+            sent.0.lock().unwrap().is_empty(),
+            "sector_member: it was sent"
+        );
+    }
+
+    /// Any other storage epoch proof stays refused: the node makes its
+    /// member's itself. The reason says what it is not.
+    #[tokio::test]
+    async fn a_workers_other_storage_epoch_proof_is_refused() {
+        use quil_execution::global_intrinsic::storage_epoch_proof::{SeatProof, StorageEpochProof};
+        let (submit, sent) = submitter(Arc::new(HaltState::new()));
+        let proof = StorageEpochProof {
+            member: [1; 32],
+            seats: vec![SeatProof {
+                shard_filter: vec![8; 35],
+                epoch: 1500,
+                seals: true,
+                ..Default::default()
+            }],
+            proof: vec![0x5a; 64],
+        };
+        let refused = submit(4, proof.to_canonical_bytes()).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|why| why.contains("no sector precommit or certificate")),
+            "other_epoch_proof: {refused:?}"
+        );
+        assert!(
+            sent.0.lock().unwrap().is_empty(),
+            "other_epoch_proof: it was sent"
+        );
+    }
+
+    /// A coverage halt holds a sector message as it does the others: the
+    /// worker is told so, and nothing is sent.
+    #[tokio::test]
+    async fn a_coverage_halt_holds_a_workers_sector_message() {
+        let halt = Arc::new(HaltState::new());
+        halt.mark_halted(vec![8; 35]);
+        let (submit, sent) = submitter(halt);
+        assert_eq!(submit(4, precommit(1)).await, Ok(false), "sector_halt");
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            sent.0.lock().unwrap().is_empty(),
+            "sector_halt: it was sent"
+        );
     }
 }

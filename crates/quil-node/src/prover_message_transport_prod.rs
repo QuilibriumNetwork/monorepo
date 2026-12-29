@@ -4953,6 +4953,114 @@ mod tests {
         );
     }
 
+    /// Hand `messages` of member `[1; 32]`, counted as `kind`, to the
+    /// node's submitter as a standalone worker does. Each must reach an
+    /// archive as the one-request bundle a thread worker's message goes out
+    /// in, and be counted in the transport's delivery summary.
+    async fn standalone_worker_sends(messages: Vec<Vec<u8>>, kind: &str) {
+        use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+        let (taken, mut archive) = tokio::sync::mpsc::unbounded_channel();
+        let handler: quil_rpc::SubmitHandler = Arc::new(
+            move |request: tonic::Request<
+                quil_types::proto::global::SubmitGlobalMessageRequest,
+            >| {
+                let _ = taken.send(request.into_inner().data);
+                Box::pin(async { Ok(()) })
+            },
+        );
+        let (_, view) = settled_view();
+        let transport = Arc::new(transport_to(Some(archive_answering(handler).await), view).await);
+        let submit = crate::master_node::reward_proofs::worker_prover_submitter(
+            transport.clone(),
+            Arc::new(quil_engine::halt_state::HaltState::new()),
+            quil_engine::current_frame::CurrentFrame::new(),
+            [1; 32],
+        );
+        for message in &messages {
+            assert_eq!(
+                submit(4, message.clone()).await,
+                Ok(true),
+                "standalone_sector: the node refused its own worker's {kind}"
+            );
+            let bundle = tokio::time::timeout(Duration::from_secs(60), archive.recv())
+                .await
+                .expect("standalone_sector: no archive got the message")
+                .unwrap();
+            assert_eq!(
+                CanonicalMessageBundle::from_canonical_bytes(&bundle)
+                    .unwrap()
+                    .requests,
+                vec![Some(
+                    CanonicalMessageRequest::wrap(message.clone()).unwrap()
+                )],
+                "standalone_sector: not the bundle a thread worker sends"
+            );
+        }
+        let wanted = SendCounts {
+            attempted: messages.len() as u64,
+            delivered: messages.len() as u64,
+            ..SendCounts::default()
+        };
+        for _ in 0..6000 {
+            if sent_counts(&transport, kind) == wanted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            sent_counts(&transport, kind),
+            wanted,
+            "standalone_sector: not counted as a thread worker's {kind}"
+        );
+    }
+
+    /// A standalone worker's sector precommit, in both its envelope forms,
+    /// goes out as a thread worker's does.
+    #[tokio::test]
+    async fn a_standalone_workers_sector_precommit_goes_out_as_a_thread_workers() {
+        use quil_types::consensus::StorageSealProfile::{Eleven, Three};
+        let messages = [(Eleven, b"PSC1"), (Three, b"PSC3")]
+            .map(|(profile, form)| capacity_request([1; 32], profile, false, form));
+        standalone_worker_sends(messages.to_vec(), "capacity precommit").await;
+    }
+
+    /// A standalone worker's sector certificate, in both its envelope
+    /// forms, goes out as a thread worker's does.
+    #[tokio::test]
+    async fn a_standalone_workers_sector_certificate_goes_out_as_a_thread_workers() {
+        use quil_types::consensus::StorageSealProfile::{Eleven, Three};
+        let messages = [(Eleven, b"PSC2"), (Three, b"PSC4")]
+            .map(|(profile, form)| capacity_request([1; 32], profile, true, form));
+        standalone_worker_sends(messages.to_vec(), "capacity certificate").await;
+    }
+
+    /// The canonical capacity message of `member`, in envelope form `form`:
+    /// a certificate if `proof`, else a precommit.
+    fn capacity_request(
+        member: [u8; 32],
+        profile: quil_types::consensus::StorageSealProfile,
+        proof: bool,
+        form: &[u8; 4],
+    ) -> Vec<u8> {
+        let message = quil_execution::global_intrinsic::persistent_storage::CapacityMessage {
+            member,
+            epoch: 1500,
+            certificate: quil_crypto::persistent_storage::Certificate {
+                profile,
+                sector: [3; 32],
+                n: 32,
+                columns: [0; 32],
+                labels: [0; 32],
+            },
+            signed_at: 0,
+            signature: if proof { Vec::new() } else { vec![1; 666] },
+            proof: if proof { vec![0x5a; 64] } else { Vec::new() },
+        };
+        let envelope = message.envelope();
+        assert!(envelope.proof.starts_with(form), "premise: its form");
+        envelope.to_canonical_bytes()
+    }
+
     /// A proof queued while no archive is known is no failed duty; a
     /// message nothing sends again has no delivery path, and warns.
     #[tokio::test]

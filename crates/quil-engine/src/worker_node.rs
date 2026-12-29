@@ -442,14 +442,14 @@ pub(crate) struct MasterRelay {
 }
 
 /// What became of a GLOBAL submission handed to the master.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MasterSubmission {
     /// Queued for the archives.
     Queued,
     /// Held back by the master's coverage halt.
     Held,
-    /// The master refused it as not a worker submission.
-    Refused,
+    /// The master refused it, for this reason.
+    Refused(String),
     /// Not delivered: no master channel, a master without the call, or a
     /// failure.
     Unavailable,
@@ -640,8 +640,8 @@ impl MasterRelay {
         }
     }
 
-    /// Hand one canonical GLOBAL request (a certified shard frame header or a
-    /// committee-handoff submission) to the master to send on.
+    /// Hand one canonical GLOBAL request ([`crate::worker_request`]) to the
+    /// master to send on.
     pub(crate) async fn submit(&self, core_id: u32, request: Vec<u8>) -> MasterSubmission {
         if Self::recently(&self.submit_unsupported) {
             return MasterSubmission::Unavailable;
@@ -660,7 +660,7 @@ impl MasterRelay {
             Ok(Ok(response)) if response.get_ref().accepted => MasterSubmission::Queued,
             Ok(Ok(_)) => MasterSubmission::Held,
             Ok(Err(status)) if status.code() == tonic::Code::InvalidArgument => {
-                MasterSubmission::Refused
+                MasterSubmission::Refused(status.message().to_owned())
             }
             Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
                 *self.submit_unsupported.lock().unwrap() = Some(std::time::Instant::now());
@@ -780,11 +780,18 @@ fn worker_global_submissions(
                 return;
             }
             if outcome != MasterSubmission::Unavailable {
-                if outcome == MasterSubmission::Refused {
-                    warn!(
-                        core_id,
-                        handoff, "master refused this worker's GLOBAL submission"
-                    );
+                if let MasterSubmission::Refused(reason) = outcome {
+                    // Sent again and refused again until its cause is gone:
+                    // bounded for each kind and shard.
+                    let (kind, filter) = crate::worker_request::describe(&canonical);
+                    if let Some(attempts) = bounded_warn::due(
+                        "master refused a worker's GLOBAL submission",
+                        filter.as_bytes(),
+                        kind.as_bytes(),
+                    ) {
+                        warn!(core_id, kind, filter = %filter, reason = %reason, attempts,
+                            "master refused this worker's GLOBAL submission (attempts: since the last line)");
+                    }
                 }
                 return;
             }
@@ -795,7 +802,18 @@ fn worker_global_submissions(
                 return;
             }
             if !handoff {
-                if relay.warn_proof_lost() {
+                let (kind, filter) = crate::worker_request::describe(&canonical);
+                if kind != "reward_proof" {
+                    if let Some(attempts) = bounded_warn::due(
+                        "no master took a worker's GLOBAL submission",
+                        filter.as_bytes(),
+                        kind.as_bytes(),
+                    ) {
+                        warn!(core_id, kind, filter = %filter, attempts,
+                            "GLOBAL submission not sent: the master did not take it (unreachable, or an older build \
+                             without SubmitWorkerProverMessage); its sender tries again (attempts: since the last line)");
+                    }
+                } else if relay.warn_proof_lost() {
                     warn!(core_id,
                         "reward proof not submitted: the master did not take it (unreachable, or an older build without SubmitWorkerProverMessage)");
                 }
@@ -3463,6 +3481,205 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A master refusing every submission with `REFUSAL`; it counts them.
+    #[derive(Clone, Default)]
+    struct RefusingMaster(Arc<std::sync::atomic::AtomicUsize>);
+
+    const REFUSAL: &str = "not one of this node's";
+
+    impl tonic::server::NamedService for RefusingMaster {
+        const NAME: &'static str = "quilibrium.node.global.pb.GlobalService";
+    }
+
+    impl tonic::codegen::Service<http::Request<tonic::body::BoxBody>> for RefusingMaster {
+        type Response = http::Response<tonic::body::BoxBody>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: http::Request<tonic::body::BoxBody>) -> Self::Future {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(tonic::Status::invalid_argument(REFUSAL).into_http()) })
+        }
+    }
+
+    impl RefusingMaster {
+        /// A worker's relay and submission hook whose master is this one.
+        async fn worker(&self) -> (Arc<MasterRelay>, Arc<dyn Fn(Vec<u8>) + Send + Sync>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let master = format!("http://{}", listener.local_addr().unwrap());
+            let incoming =
+                tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+            tokio::spawn(
+                Server::builder()
+                    .add_service(self.clone())
+                    .serve_with_incoming(incoming),
+            );
+            let factory: MasterChannelFactory = Arc::new(move || {
+                let master = master.clone();
+                Box::pin(async move {
+                    let endpoint = tonic::transport::Endpoint::from_shared(master)
+                        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+                    Ok(endpoint.connect_lazy())
+                })
+            });
+            let relay = Arc::new(MasterRelay::new(Some(factory)));
+            let submit = worker_global_submissions(
+                relay.clone(),
+                None,
+                4,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            (relay, submit)
+        }
+    }
+
+    /// The log lines saying `text`, once there are `count` or more.
+    async fn lines_saying(
+        logs: &crate::outage::test_logs::CapturedLogs,
+        text: &str,
+        count: usize,
+    ) -> Vec<String> {
+        for _ in 0..6000 {
+            if logs.lines_with(text).len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        logs.lines_with(text)
+    }
+
+    /// A sector's precommit, as a worker's storage job publishes it.
+    fn sector_precommit() -> Vec<u8> {
+        quil_execution::global_intrinsic::persistent_storage::CapacityMessage {
+            member: [1; 32],
+            epoch: 1500,
+            certificate: quil_crypto::persistent_storage::Certificate {
+                profile: quil_types::consensus::StorageSealProfile::Eleven,
+                sector: [3; 32],
+                n: 32,
+                columns: [0; 32],
+                labels: [0; 32],
+            },
+            signed_at: 0,
+            signature: vec![1; 666],
+            proof: Vec::new(),
+        }
+        .envelope()
+        .to_canonical_bytes()
+    }
+
+    fn shard_header(shard: u8) -> Vec<u8> {
+        quil_execution::global_intrinsic::frame_header::FrameHeader {
+            address: vec![shard; 32],
+            frame_number: 12,
+            ..Default::default()
+        }
+        .to_canonical_bytes()
+        .unwrap()
+    }
+
+    /// A submission the master refuses is warned of by its kind, its shard
+    /// filter if it names one, and the master's reason.
+    #[tokio::test]
+    async fn a_refused_submission_is_named_with_the_masters_reason() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _guard = logs.install();
+        let (_relay, submit) = RefusingMaster::default().worker().await;
+        submit(sector_precommit());
+        submit(shard_header(9));
+        let refused = lines_saying(&logs, "master refused this worker's", 2).await;
+        let filter = format!("filter={}", hex::encode([9u8; 32]));
+        assert!(
+            refused.len() == 2 && refused.iter().all(|line| line.contains(REFUSAL)),
+            "refusal_named: {refused:?}"
+        );
+        assert!(
+            refused
+                .iter()
+                .any(|line| line.contains("kind=\"capacity_precommit\"")),
+            "refusal_named: {refused:?}"
+        );
+        assert!(
+            refused
+                .iter()
+                .any(|line| line.contains("kind=\"reward_proof\"") && line.contains(&filter)),
+            "refusal_named: {refused:?}"
+        );
+    }
+
+    /// A sector message refused at every resend warns once in an interval,
+    /// and hides no other shard's refusal.
+    #[tokio::test]
+    async fn a_submission_refused_at_every_resend_warns_once() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _guard = logs.install();
+        let master = RefusingMaster::default();
+        let (relay, submit) = master.worker().await;
+        for sent in 1..=6 {
+            let message = if sent <= 5 {
+                sector_precommit()
+            } else {
+                shard_header(9)
+            };
+            submit(message);
+            for _ in 0..6000 {
+                if master.0.load(std::sync::atomic::Ordering::SeqCst) >= sent {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        // A refusal is logged after the master counts it, by a task that holds
+        // the relay to its end: then only the test and the hook hold it.
+        for _ in 0..6000 {
+            if Arc::strong_count(&relay) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&relay),
+            2,
+            "premise: each submission ended"
+        );
+        let refused = lines_saying(&logs, "master refused this worker's", 2).await;
+        assert_eq!(
+            master.0.load(std::sync::atomic::Ordering::SeqCst),
+            6,
+            "premise: each was handed to the master"
+        );
+        assert_eq!(refused.len(), 2, "refusal_bounded: {refused:?}");
+    }
+
+    /// A sector message no master takes is named, not called a lost reward
+    /// proof.
+    #[tokio::test]
+    async fn a_sector_message_without_a_master_is_not_called_a_reward_proof() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _guard = logs.install();
+        let submit = worker_global_submissions(
+            Arc::new(MasterRelay::new(None)),
+            None,
+            4,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        submit(sector_precommit());
+        let warned = lines_saying(&logs, " WARN ", 1).await;
+        assert!(
+            warned.len() == 1
+                && warned[0].contains("kind=\"capacity_precommit\"")
+                && !warned[0].contains("reward proof"),
+            "unsent_named: {warned:?}"
+        );
     }
 
     /// Without a master to take them, a reward proof is not gossiped (regular

@@ -949,8 +949,7 @@ pub(crate) fn init(
                 // for shard work that shouldn't have produced
                 // anything during the halt window.
                 use super::reward_proofs::{
-                    describe_request, track_worker_request, unpublished, worker_submission,
-                    WorkerSubmission,
+                    track_worker_request, unpublished, worker_submission, WorkerSubmission,
                 };
                 let kind = worker_submission(&header_canonical_bytes);
                 if coverage_halt.any_halted() {
@@ -977,7 +976,7 @@ pub(crate) fn init(
                 let request = header_canonical_bytes.clone();
                 let failed = move |reason: &str, error: &dyn std::fmt::Display| {
                     unpublished(&request, tracked);
-                    let (kind, filter) = describe_request(&request);
+                    let (kind, filter) = quil_engine::worker_request::describe(&request);
                     if reason == TRANSPORT_FAILED {
                         // The transport logs each failure at its level (a
                         // retry at info, a drop as a warn) and counts it in

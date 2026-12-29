@@ -2820,10 +2820,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
             ) as quil_rpc::global_service::ShardDirectRelay
         })
         // A standalone worker's finalized shard frame headers (reward proofs),
-        // closing seals and presence reports, sent on through this node's archive
-        // transport exactly as its thread workers' are. A standalone worker has no
-        // transport of its own, and GLOBAL_PROVER gossip needs a subscription
-        // regular nodes do not hold. Its presence reports, relayed only while the
+        // closing seals, presence reports and its sectors' precommits and
+        // certificates, sent on through this node's archive transport exactly as
+        // its thread workers' are. A standalone worker has no transport of its
+        // own, and GLOBAL_PROVER gossip needs a subscription regular nodes do
+        // not hold. Its presence reports, relayed only while the
         // presence report frame is set, are registered with the own-operation
         // tracker here, which logs whether a GLOBAL frame includes them, as it
         // does for a thread worker's.
