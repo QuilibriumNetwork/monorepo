@@ -3,6 +3,7 @@
 use super::{
     worker_process::{run_worker, run_worker_clocked, WorkerClock, WorkerError, READINESS_REQUEST},
     worker_request::{RequestError, WorkerRequest},
+    worker_starts::WorkerStarts,
 };
 use std::{
     collections::HashMap,
@@ -236,8 +237,8 @@ pub struct WorkerVerifier {
     admission_wait: Duration,
     /// Resident-memory cap enforced on each child by this process.
     max_resident_bytes: Option<u64>,
-    /// Argument placed before the worker arguments, for an executable that is
-    /// the worker only in a mode (a node running itself as its worker).
+    /// Argument placed before the worker arguments by a process that runs
+    /// itself as its worker (see [`Self::with_worker_mode_arg`]).
     worker_mode_arg: Option<&'static str>,
     /// A background verification (see [`Self::background`]).
     background: bool,
@@ -246,6 +247,7 @@ pub struct WorkerVerifier {
     /// Slots a frame's verification budget counts; `None`: all of them.
     budget_slots: Option<usize>,
     memory_admission: Option<Arc<MemoryAdmission>>,
+    starts: Arc<WorkerStarts>,
 }
 
 /// Node-wide admission: one lock file per slot (`<path>` for slot 0, then
@@ -329,6 +331,7 @@ impl WorkerVerifier {
             frame: FrameCheck::No,
             budget_slots: None,
             memory_admission: None,
+            starts: Arc::default(),
         })
     }
 
@@ -354,7 +357,11 @@ impl WorkerVerifier {
         clone
     }
 
-    /// Start the executable with `arg` first, selecting its worker mode.
+    /// The executable is this process's own; start it with `arg` first, which
+    /// selects its worker mode. On Linux the worker then runs the image this
+    /// process runs, whatever became of the file since: an update may unlink
+    /// or replace it, and the worker must be the same build as its parent.
+    /// Elsewhere the file at the path is started.
     pub fn with_worker_mode_arg(mut self, arg: &'static str) -> Self {
         self.worker_mode_arg = Some(arg);
         self
@@ -421,7 +428,24 @@ impl WorkerVerifier {
     pub fn for_lane(&self, lane: u32) -> Self {
         let mut clone = self.clone();
         clone.lane = lane;
+        clone.starts = Arc::default();
         clone
+    }
+
+    /// How the workers of this lane start; its clones share it.
+    pub fn starts(&self) -> &WorkerStarts {
+        &self.starts
+    }
+
+    /// The configured executable.
+    pub fn executable(&self) -> &std::path::Path {
+        &self.executable
+    }
+
+    /// Whether workers run this process's own image rather than the file at
+    /// [`Self::executable`] (see [`Self::with_worker_mode_arg`]).
+    pub fn runs_own_image(&self) -> bool {
+        cfg!(target_os = "linux") && self.worker_mode_arg.is_some()
     }
 
     /// Let `verify` wait up to `wait` (at most 60 s) for a slot instead of
@@ -544,8 +568,22 @@ impl WorkerVerifier {
         }
     }
 
+    /// The worker's program, without arguments.
+    fn program(&self) -> Command {
+        #[cfg(target_os = "linux")]
+        if self.runs_own_image() {
+            use std::os::unix::process::CommandExt;
+            // Resolved by the child, which still has its parent's image. The
+            // path stays its name in process listings.
+            let mut command = Command::new("/proc/self/exe");
+            command.arg0(&self.executable);
+            return command;
+        }
+        Command::new(&self.executable)
+    }
+
     fn command(&self) -> Command {
-        let mut command = Command::new(&self.executable);
+        let mut command = self.program();
         command.args(self.worker_mode_arg);
         // The worker otherwise reads a node running as PID 1 as init.
         command.env(
@@ -1021,6 +1059,89 @@ mod tests {
         assert!(verifier.command().get_envs().any(|(key, value)| key
             == OsStr::new(PARENT_PID_ENV)
             && value == Some(OsStr::new(&pid))));
+    }
+
+    /// Exit code of a test binary started with arguments it does not know, as
+    /// a worker's are: this build ran.
+    #[cfg(target_os = "linux")]
+    const THIS_BUILD: Option<i32> = Some(101);
+
+    /// Runs from a copy of the test binary. Its workers must be this build
+    /// before and after the file it started from is gone or another program.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "subprocess fixture invoked by the own-image tests"]
+    fn own_image_child() {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(change) = std::env::var("QUIL_OWN_IMAGE_CHANGE") else {
+            return;
+        };
+        let exe = std::env::current_exe().unwrap();
+        let verifier = WorkerVerifier::new(exe.clone(), 5, Duration::from_secs(60))
+            .unwrap()
+            .with_worker_mode_arg("worker-mode");
+        let start = || {
+            run_worker(
+                verifier.command(),
+                READINESS_REQUEST,
+                Duration::from_secs(600),
+            )
+        };
+        let before = start();
+        assert!(
+            matches!(before, Err(WorkerError::UnexpectedExit(THIS_BUILD))),
+            "harness: the unchanged file gave {before:?}"
+        );
+        if change == "replace" {
+            let other = exe.with_extension("other");
+            std::fs::write(&other, "#!/bin/sh\ncat > /dev/null\nexit 80\n").unwrap();
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&other, &exe).unwrap();
+        } else {
+            std::fs::remove_file(&exe).unwrap();
+        }
+        let after = start();
+        assert!(
+            matches!(after, Err(WorkerError::UnexpectedExit(THIS_BUILD))),
+            "NOT-THIS-BUILD after {change}: the worker gave {after:?}"
+        );
+    }
+
+    /// Run [`own_image_child`] from a copy of this binary it may change.
+    #[cfg(target_os = "linux")]
+    fn own_image_after(change: &str) {
+        let directory =
+            std::env::temp_dir().join(format!("quil-own-image-{change}-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let exe = directory.join("node");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let output = Command::new(&exe)
+            .args([
+                "--exact",
+                "confidential::relation::backend::worker_client::tests::own_image_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("QUIL_OWN_IMAGE_CHANGE", change)
+            .output();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let output = output.unwrap();
+        let text =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "harness: no fixture ran: {text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_worker_starts_after_its_parents_file_is_unlinked() {
+        own_image_after("unlink");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_worker_is_its_parents_build_after_the_file_is_replaced() {
+        own_image_after("replace");
     }
 
     #[cfg(unix)]

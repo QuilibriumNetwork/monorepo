@@ -15,6 +15,7 @@ pub mod worker_limits;
 /// Process lifecycle boundary for a trusted, separately executed verifier.
 pub mod worker_process;
 pub mod worker_request;
+pub mod worker_starts;
 
 /// Public handles for one quadratic selection row over the backend ring:
 /// Σ_k w_k · (s·(one_k − zero_k) + zero_k − selected_k) = 0, with s a scalar

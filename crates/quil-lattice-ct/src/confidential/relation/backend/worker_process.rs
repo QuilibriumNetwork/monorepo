@@ -25,6 +25,8 @@ pub enum WorkerError {
     InvalidLimits,
     Allocation,
     Io(std::io::Error),
+    /// The worker did not start: no process, or no thread to feed it.
+    Start(std::io::Error),
     Timeout,
     UnexpectedExit(Option<i32>),
     WriterPanicked,
@@ -302,7 +304,7 @@ pub fn run_worker_clocked(
             .stdout(Stdio::null())
             .stderr(Stdio::null()),
     )
-    .map_err(WorkerError::Io)?;
+    .map_err(WorkerError::Start)?;
     let started = Instant::now();
     let mut child = ChildGuard(child);
     let mut stdin = child.0.stdin.take().expect("piped worker stdin");
@@ -310,7 +312,7 @@ pub fn run_worker_clocked(
     let writer = std::thread::Builder::new()
         .name("proof-worker-input".into())
         .spawn(move || stdin.write_all(&input))
-        .map_err(WorkerError::Io)?;
+        .map_err(WorkerError::Start)?;
     let mut next_sample = Instant::now();
     let outcome = loop {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
