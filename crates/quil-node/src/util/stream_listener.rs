@@ -14,6 +14,7 @@ use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 
 use tokio::net::{TcpListener, TcpSocket};
+use tokio::sync::watch;
 use tracing::warn;
 
 /// The backlog of the `::` socket.
@@ -76,10 +77,28 @@ pub(crate) fn takes_both_families(addr: SocketAddr) -> bool {
     addr.is_ipv6() && addr.ip().is_unspecified()
 }
 
-/// The stream listen multiaddr that decides which addresses PeerInfo
-/// announces for a listener bound at `bound`: the configured one.
-pub(crate) fn served_multiaddr(configured: &str, _bound: SocketAddr) -> String {
-    configured.to_string()
+/// [`bind_planned`], then the multiaddr the listener serves
+/// ([`served_multiaddr`]) to `served`, for PeerInfo to announce the families
+/// it really took.
+pub(crate) async fn bind_served(
+    plan: (SocketAddr, Option<SocketAddr>),
+    configured: &str,
+    served: &watch::Sender<String>,
+) -> io::Result<TcpListener> {
+    let listener = bind_planned(plan).await?;
+    served.send_replace(served_multiaddr(configured, listener.local_addr()?));
+    Ok(listener)
+}
+
+/// The stream listen multiaddr that names the families a listener bound at
+/// `bound` takes: `/ip6/::` for both, which a default config takes though
+/// `configured` names IPv4, else `configured`.
+pub(crate) fn served_multiaddr(configured: &str, bound: SocketAddr) -> String {
+    if takes_both_families(bound) {
+        format!("/ip6/::/tcp/{}", bound.port())
+    } else {
+        configured.to_string()
+    }
 }
 
 /// Whether the p2p listeners at `listens` take IPv6 while the peer gRPC
@@ -207,6 +226,42 @@ mod tests {
         assert!(bound.is_ipv4(), "{bound}");
         assert!(reaches(&listener, on(Ipv4Addr::LOCALHOST, bound.port())).await);
         assert!(bind_planned((unbindable, None)).await.is_err());
+    }
+
+    /// What the publisher hears is the address that bound: the configured
+    /// one after a fallback to IPv4, both families for `::`.
+    #[tokio::test]
+    async fn the_served_multiaddr_names_the_families_that_bound() {
+        const CONFIGURED: &str = "/ip4/0.0.0.0/tcp/8340";
+        let v4 = on(Ipv4Addr::LOCALHOST, 0);
+        let (served, heard) = watch::channel(String::new());
+        // `::` on a port an IPv4 listener holds does not bind, nor does it on
+        // a host without IPv6.
+        let held = bind(on(Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+        let taken = on(Ipv6Addr::UNSPECIFIED, held.local_addr().unwrap().port());
+        bind_served((taken, Some(v4)), CONFIGURED, &served)
+            .await
+            .unwrap();
+        assert_eq!(
+            *heard.borrow(),
+            CONFIGURED,
+            "the IPv4 fallback is announced as taking IPv6"
+        );
+        if ipv6_loopback("the_served_multiaddr_names_the_families_that_bound") {
+            let both = bind_served(
+                (on(Ipv6Addr::UNSPECIFIED, 0), Some(v4)),
+                CONFIGURED,
+                &served,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                *heard.borrow(),
+                format!("/ip6/::/tcp/{}", both.local_addr().unwrap().port())
+            );
+        }
+        bind_served((v4, None), CONFIGURED, &served).await.unwrap();
+        assert_eq!(*heard.borrow(), CONFIGURED);
     }
 
     #[tokio::test]

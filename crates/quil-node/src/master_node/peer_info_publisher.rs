@@ -16,7 +16,9 @@ pub(crate) struct PeerInfoPublisherArgs {
     pub peer_priv_key_hex: String,
     pub announce_listen_multiaddr: String,
     pub announce_stream_listen_multiaddr: String,
-    pub stream_listen_multiaddr: String,
+    /// The multiaddr the peer gRPC listener serves: the configured one until
+    /// it is bound, then one of the address families it took.
+    pub stream_served: watch::Receiver<String>,
     pub listen_fallback: String,
     pub current_frame: Arc<quil_engine::current_frame::CurrentFrame>,
     pub last_global_head_frame: Arc<std::sync::atomic::AtomicU64>,
@@ -416,6 +418,22 @@ async fn announce_change_due(
     }
 }
 
+/// Resolve once the stream addresses `select` names for the multiaddr the
+/// peer gRPC listener serves differ from `published`: a listener bound after
+/// the first publish may take a family that publish left out. Never resolves
+/// once the listener can no longer change them.
+async fn stream_change_due(
+    served: &mut watch::Receiver<String>,
+    select: impl Fn(&str) -> Vec<String>,
+    published: &[String],
+) {
+    while select(&served.borrow_and_update()) == published {
+        if served.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
 /// A change of the node's confirmed-address condition worth an operator line.
 #[derive(Debug, PartialEq, Eq)]
 enum ReachabilityNotice {
@@ -528,7 +546,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: PeerInfoPublisher
         peer_priv_key_hex,
         announce_listen_multiaddr: pi_announce,
         announce_stream_listen_multiaddr: pi_announce_stream,
-        stream_listen_multiaddr: pi_stream_listen,
+        stream_served: mut pi_stream_served,
         listen_fallback: pi_listen_fallback,
         current_frame: pi_current_frame,
         last_global_head_frame: pi_last_head,
@@ -639,7 +657,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: PeerInfoPublisher
             |addr: &str| port_of(addr).map_or_else(|| "unknown".to_string(), |p| p.to_string());
         let p2p_port = port(&pi_listen_fallback);
         let p2p_protocol = p2p_protocol(&pi_listen_fallback);
-        let stream_port = port(&pi_stream_listen);
+        let stream_port = port(&pi_stream_served.borrow());
         sup.run_until_cancelled("external-addr-monitor", move |_token| async move {
             monitor_unconfirmed(rx, UNCONFIRMED_WARN_AFTER, UNCONFIRMED_WARN_REPEAT, |notice| {
                 match notice {
@@ -717,6 +735,10 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: PeerInfoPublisher
         // What that publish carried, for the change line.
         let mut published_carried: Option<String> = None;
         let mut last_change_publish: Option<tokio::time::Instant> = None;
+        // The confirmed addresses that publish used and the stream addresses
+        // it selected from them.
+        let mut published_from: Vec<String> = Vec::new();
+        let mut published_stream: Vec<String> = Vec::new();
         let started = tokio::time::Instant::now();
         if !wait_for_first_address(&mut addr_rx, select_addr, FIRST_PUBLISH_ADDRESS_WAIT).await {
             info!(
@@ -733,9 +755,11 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: PeerInfoPublisher
             // pairs. Between ticks, a settled change of the announce address
             // (the first confirmation after startup, a new IP, AutoNAT
             // finding the node private) publishes early.
-            let change_triggered = tokio::select! {
+            // An address change publishes PeerInfo alone; one of the announce
+            // address also starts the minimum gap to the next.
+            let (change_triggered, starts_gap) = tokio::select! {
                 biased;
-                _ = interval.tick() => false,
+                _ = interval.tick() => (false, false),
                 _ = announce_change_due(
                     &mut addr_rx,
                     select_addr,
@@ -743,7 +767,25 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: PeerInfoPublisher
                     last_change_publish,
                     ANNOUNCE_CHANGE_SETTLE,
                     ANNOUNCE_CHANGE_MIN_GAP,
-                ), if published_addr.is_some() => true,
+                ), if published_addr.is_some() => (true, true),
+                _ = stream_change_due(
+                    &mut pi_stream_served,
+                    |served| select_stream_addrs(
+                        &pi_announce_stream,
+                        served,
+                        published_addr.as_deref().unwrap_or_default(),
+                        &published_from,
+                    ),
+                    &published_stream,
+                ), if published_addr.is_some() => {
+                    info!(
+                        served = %*pi_stream_served.borrow(),
+                        published = ?published_stream,
+                        "the peer gRPC listener took other address families than PeerInfo \
+                         announces; publishing its stream addresses"
+                    );
+                    (true, false)
+                }
             };
 
             // Nobody subscribed yet means the publish would be rejected and
@@ -759,7 +801,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: PeerInfoPublisher
                 select_pubsub_addr(&pi_announce, &ext.addrs, &pi_listen_fallback);
             let stream_addrs = select_stream_addrs(
                 &pi_announce_stream,
-                &pi_stream_listen,
+                &pi_stream_served.borrow(),
                 &pubsub_addr,
                 &ext.addrs,
             );
@@ -799,10 +841,12 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: PeerInfoPublisher
                     "PeerInfo announce address changed"
                 );
             }
-            if change_triggered {
+            if starts_gap {
                 last_change_publish = Some(tokio::time::Instant::now());
             }
             published_addr = Some(pubsub_addr.clone());
+            published_from = ext.addrs.clone();
+            published_stream = stream_addrs.clone();
             published_carried = Some(carried);
 
             let master_addrs = AnnouncedAddrs {
@@ -1452,6 +1496,44 @@ mod tests {
             announce_change_due(&mut rx, selected, TCP_A, None, SETTLE, GAP).await;
             assert_eq!(started.elapsed(), Duration::from_secs(20) + SETTLE);
             assert_eq!(selected(&rx.borrow()), "");
+        }
+
+        /// A default listener bound after the first publish publishes the
+        /// IPv6 stream address then, not at the next 30-minute tick; the
+        /// IPv4 fallback, or a listener that never binds, publishes nothing.
+        #[tokio::test(start_paused = true)]
+        async fn a_listener_bound_on_both_families_publishes_its_stream_address() {
+            const CONFIGURED: &str = "/ip4/0.0.0.0/tcp/8340";
+            let select = |served: &str| select_stream_addrs("", served, QUIC6, &[]);
+            let (tx, mut rx) = watch::channel(CONFIGURED.to_string());
+            let published = select(CONFIGURED);
+            assert_eq!(published, Vec::<String>::new());
+            let wait = Duration::from_secs(3_000);
+
+            tx.send_replace(CONFIGURED.to_string());
+            assert!(
+                tokio::time::timeout(wait, stream_change_due(&mut rx, select, &published))
+                    .await
+                    .is_err(),
+                "the IPv4 fallback published again"
+            );
+
+            tx.send_replace("/ip6/::/tcp/8340".to_string());
+            drop(tx);
+            assert!(
+                tokio::time::timeout(wait, stream_change_due(&mut rx, select, &published))
+                    .await
+                    .is_ok(),
+                "the bound listener's IPv6 stream address waits for the next tick"
+            );
+            let published = select(&rx.borrow());
+            assert_eq!(published, strings(&["/ip6/2001:db8::7/tcp/8340"]));
+            assert!(
+                tokio::time::timeout(wait, stream_change_due(&mut rx, select, &published))
+                    .await
+                    .is_err(),
+                "an unchanged stream address published again"
+            );
         }
 
         type Notices = Arc<Mutex<Vec<(u64, ReachabilityNotice)>>>;

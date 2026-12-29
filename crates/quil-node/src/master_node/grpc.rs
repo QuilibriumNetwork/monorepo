@@ -249,6 +249,8 @@ pub(crate) struct GrpcArgs {
     pub p2p_handle: quil_p2p::node::P2PHandle,
     /// The master's addresses of the last published PeerInfo.
     pub announced_addrs: tokio::sync::watch::Receiver<super::peer_info_publisher::AnnouncedAddrs>,
+    /// Receives the multiaddr the peer gRPC listener serves once it is bound.
+    pub stream_served: tokio::sync::watch::Sender<String>,
     pub file_key_manager: Arc<quil_keys::FileKeyManager>,
     pub mtls_seed: Option<[u8; 57]>,
     pub crdt: Arc<quil_hypergraph::HypergraphCrdt>,
@@ -2378,6 +2380,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         peer_id,
         p2p_handle,
         announced_addrs,
+        stream_served,
         file_key_manager,
         mtls_seed,
         crdt,
@@ -4493,8 +4496,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 listen = %listens.join(","),
                 stream_listen = %config.p2p.stream_listen_multiaddr,
                 "the p2p listener takes IPv6 but the peer gRPC listener IPv4 only, so PeerInfo \
-                 carries no stream address and peers cannot reach this node's stream port; set \
-                 p2p.streamListenMultiaddr to /ip6/::/tcp/8340, or \
+                 carries no IPv6 stream address and peers cannot reach this node's stream port \
+                 over IPv6; set p2p.streamListenMultiaddr to /ip6/::/tcp/8340, or \
                  p2p.announceStreamListenMultiaddr"
             );
         }
@@ -5001,6 +5004,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
             );
             Arc::new(budget.with_answers_enforced(config.p2p.stream_enforce_answer_budget))
         };
+        let stream_configured = config.p2p.stream_listen_multiaddr.clone();
         sup.spawn("peer-grpc-server", move |peer_grpc_token| async move {
             // The peer-facing gRPC server (:8340) runs on its OWN dedicated
             // multi-threaded runtime. The main runtime carries consensus,
@@ -5038,9 +5042,13 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
                 let res = rt.block_on(async move {
             info!(addr = %addr, "starting peer gRPC (mTLS) on dedicated runtime");
             crate::runtime_heartbeat::watch("peer-grpc");
-            let listener = crate::util::stream_listener::bind_planned(stream_plan).await.map_err(|e| {
-                anyhow::anyhow!("binding the peer gRPC listener on {addr} failed: {e}")
-            })?;
+            let listener = crate::util::stream_listener::bind_served(
+                stream_plan,
+                &stream_configured,
+                &stream_served,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("binding the peer gRPC listener on {addr} failed: {e}"))?;
             let bound = listener.local_addr().map_err(anyhow::Error::from)?;
             info!(
                 addr = %bound,
