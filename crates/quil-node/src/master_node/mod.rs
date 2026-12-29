@@ -691,6 +691,10 @@ pub(crate) async fn start(
     let (announced_tx, announced_rx) =
         tokio::sync::watch::channel(peer_info_publisher::AnnouncedAddrs::default());
     let own_peer_info: quil_explorer::OwnPeerInfo = Arc::new(parking_lot::RwLock::new(None));
+    // The multiaddr the peer gRPC listener serves: the configured one until
+    // it binds, below, and tells which address families it took.
+    let (stream_served_tx, stream_served_rx) =
+        tokio::sync::watch::channel(config.p2p.stream_listen_multiaddr.clone());
     peer_info_publisher::spawn(
         &mut sup,
         peer_info_publisher::PeerInfoPublisherArgs {
@@ -699,7 +703,7 @@ pub(crate) async fn start(
             peer_priv_key_hex: config.p2p.peer_priv_key.clone(),
             announce_listen_multiaddr: config.p2p.announce_listen_multiaddr.clone(),
             announce_stream_listen_multiaddr: config.p2p.announce_stream_listen_multiaddr.clone(),
-            stream_listen_multiaddr: config.p2p.stream_listen_multiaddr.clone(),
+            stream_served: stream_served_rx,
             listen_fallback: listen_addr.clone(),
             current_frame: current_frame.clone(),
             last_global_head_frame: last_global_head_frame.clone(),
@@ -2164,6 +2168,7 @@ pub(crate) async fn start(
         &mut sup,
         grpc::GrpcArgs {
             announced_addrs: announced_rx,
+            stream_served: stream_served_tx,
             frame_observations_path: std::path::Path::new(config_dir)
                 .join("frame-observations.bin"),
             diagnostics_spool: std::path::Path::new(config_dir)

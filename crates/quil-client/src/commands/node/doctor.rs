@@ -10,7 +10,7 @@
 //! changes a firewall.
 
 use std::io::Write as _;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use clap::Args;
 use serde::Serialize;
@@ -202,6 +202,10 @@ pub(crate) fn diagnose(obs: &Observation) -> Diagnosis {
         ipv6_note,
     } = reachability::assess(report);
     let stream = Endpoint::parse(&obs.stream_listen);
+    // The node's stream listener on `::` takes IPv4 peers too.
+    let stream_takes = |s: &Endpoint, family: Family| {
+        s.family() == family || s.ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
     let reports: Vec<FamilyReport> = families
         .into_iter()
         .map(|checked| {
@@ -224,7 +228,7 @@ pub(crate) fn diagnose(obs: &Observation) -> Diagnosis {
                             })
                         })
                         .collect();
-                    if let Some(stream) = stream.filter(|s| s.family() == family) {
+                    if let Some(stream) = stream.filter(|s| stream_takes(s, family)) {
                         let port = Port {
                             port: stream.port,
                             protocol: "tcp",
@@ -680,6 +684,29 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("100.64.0.0/10"), "{text}");
+    }
+
+    /// A stream listener named `/ip6/::` takes IPv4 peers too, so the IPv4
+    /// advice names its port; one on a specific IPv6 address takes none.
+    #[test]
+    fn the_ipv4_advice_names_the_port_of_a_stream_listener_on_both_families() {
+        let mut obs = observation(
+            &["/ip4/127.0.0.1/tcp/8336", "/ip4/192.168.1.20/tcp/8336"],
+            "private",
+            &[],
+        );
+        obs.stream_listen = "/ip6/::/tcp/8340".to_string();
+        let text = render(&diagnose(&obs));
+        assert!(
+            text.contains("Forward 8336/tcp, 8340/tcp on the router to 192.168.1.20"),
+            "the IPv4 advice leaves out the port of a stream listener on both families: {text}"
+        );
+        obs.stream_listen = "/ip6/2001:db8::7/tcp/8340".to_string();
+        let text = render(&diagnose(&obs));
+        assert!(
+            text.contains("Forward 8336/tcp on the router to 192.168.1.20"),
+            "{text}"
+        );
     }
 
     #[test]
