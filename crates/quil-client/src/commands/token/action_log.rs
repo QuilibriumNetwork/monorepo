@@ -1243,4 +1243,18 @@ mod tests {
             WRITERS * ROUNDS
         );
     }
+
+    /// Where no lock can be had, an action is still logged, with one warning.
+    #[test]
+    fn an_action_is_logged_without_a_lock() {
+        crate::file_lock::seam::writes_without_lock(FILE, || {
+            let config = tempfile::tempdir().unwrap();
+            let log = ActionLog::new(config.path());
+            for kind in ["one", "two"] {
+                log.append(kind, "start", serde_json::json!({})).unwrap();
+            }
+            let kept = std::fs::read_to_string(log.path()).unwrap();
+            assert_eq!(kept.lines().count(), 2, "{kept}");
+        });
+    }
 }

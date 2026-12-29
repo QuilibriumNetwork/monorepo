@@ -318,22 +318,43 @@ pub fn restore_defaults(m: &mut Model) {
 /// missing or not a YAML mapping at all.
 pub fn read(path: &Path) -> Mapping {
     std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_yaml::from_str::<Value>(&text).ok())
-        .and_then(|value| match value {
-            Value::Mapping(map) => Some(map),
-            _ => None,
-        })
+        .map(|text| parse(&text))
         .unwrap_or_default()
 }
 
-/// Write `map` to `path` atomically, so a crash never leaves half a file.
-fn write(path: &Path, map: &Mapping) -> anyhow::Result<()> {
+fn parse(text: &str) -> Mapping {
+    match serde_yaml::from_str(text) {
+        Ok(Value::Mapping(map)) => map,
+        _ => Mapping::new(),
+    }
+}
+
+/// How long a write waits for another node manager's: the view stands still
+/// meanwhile, and a write that did not happen is tried again at once.
+const WRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Write the settings of `current` that differ from `saved` to the file at
+/// `path`, over what it holds now, so what another node manager set there
+/// stays, its lock held from the read to the write; atomically, so a crash
+/// never leaves half a file. Returns the warning to show when no lock can
+/// be had.
+fn write(path: &Path, saved: &Mapping, current: &Mapping) -> anyhow::Result<Option<String>> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    quil_config::atomic_write(path, serde_yaml::to_string(map)?.as_bytes(), 0o644)?;
-    Ok(())
+    let (_lock, warning) = crate::file_lock::lock_beside_quietly(path, WRITE_WAIT)?;
+    let mut map = match std::fs::read(path) {
+        Ok(text) => parse(&String::from_utf8_lossy(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Mapping::new(),
+        Err(e) => return Err(e.into()),
+    };
+    for (key, value) in current {
+        if saved.get(key) != Some(value) || (key == "version" && !map.contains_key(key)) {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    quil_config::atomic_write(path, serde_yaml::to_string(&map)?.as_bytes(), 0o644)?;
+    Ok(warning)
 }
 
 /// The interactive view's settings file: written whenever a kept setting
@@ -358,23 +379,24 @@ impl Store {
         }
     }
 
-    /// Save the model's settings when they changed; returns the error of a
-    /// failed write the first time it fails.
+    /// Save the settings this view changed since it last did; returns the
+    /// status line to show: the error of a failed write the first time it
+    /// fails, or that the file was written without a lock.
     pub fn sync(&mut self, m: &Model) -> Option<String> {
         let current = capture(m);
         if current == self.saved {
             return None;
         }
         let path = self.path.as_ref()?;
-        match write(path, &current) {
-            Ok(()) => {
+        match write(path, &self.saved, &current) {
+            Ok(warning) => {
                 self.saved = current;
                 self.failed = false;
-                None
+                warning.map(|warning| format!("View settings: {warning}"))
             }
             Err(error) if !self.failed => {
                 self.failed = true;
-                Some(format!("{error:#}"))
+                Some(format!("View settings: not saved ({error:#})."))
             }
             Err(_) => None,
         }
@@ -614,6 +636,68 @@ mod settings_tests {
         let mut m = changed();
         restore_defaults(&mut m);
         assert_eq!(capture(&m), capture(&Model::new()));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A/B reproducer: a node manager wrote every setting as it held them
+    /// since its start, so another manager's change was lost.
+    #[test]
+    fn two_managers_keep_each_others_settings() {
+        let path = scratch("two-managers");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "version: 9\nfutureSetting: 3\nkeyRows: true\n").unwrap();
+        let (mut one, mut two) = (Model::new(), Model::new());
+        let mut first = Store::open(Some(path.clone()), &mut one);
+        let mut second = Store::open(Some(path.clone()), &mut two);
+        one.refresh_seconds = 60;
+        assert_eq!(first.sync(&one), None);
+        two.show_key_rows = false;
+        assert_eq!(second.sync(&two), None);
+        one.color_coding = false;
+        assert_eq!(first.sync(&one), None);
+        let mut m = Model::new();
+        Store::open(Some(path.clone()), &mut m);
+        assert_eq!(
+            (m.refresh_seconds, m.show_key_rows, m.color_coding),
+            (60, false, false),
+            "one manager's write lost the other's setting"
+        );
+        let kept = read(&path);
+        for (key, value) in [("version", 9), ("futureSetting", 3)] {
+            assert_eq!(get(&kept, key), Some(&Value::from(value)), "{key}");
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A write held off by another manager is said once and made when its
+    /// lock is free; one without a lock is made and says so in the status.
+    #[test]
+    fn a_held_settings_lock_is_said_and_a_missing_one_costs_no_write() {
+        let path = scratch("held");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut m = Model::new();
+        let mut store = Store::open(Some(path.clone()), &mut m);
+        m.refresh_seconds = 60;
+        let held = crate::file_lock::lock_beside(&path, WRITE_WAIT).unwrap();
+        let said = store.sync(&m).expect("a write held off was not said");
+        assert!(
+            said.contains("not saved") && said.contains("still held"),
+            "{said}"
+        );
+        assert_eq!(store.sync(&m), None, "said once");
+        assert!(!path.exists());
+        drop(held);
+        assert_eq!(store.sync(&m), None);
+        m.color_coding = false;
+        let (status, lines) =
+            crate::file_lock::seam::refused(crate::file_lock::seam::Refusal::Unsupported, || {
+                store.sync(&m)
+            });
+        assert!(status.is_some_and(|status| status.contains("without a lock")));
+        assert_eq!(lines, Vec::<String>::new(), "printed over the view");
+        let mut kept = Model::new();
+        Store::open(Some(path.clone()), &mut kept);
+        assert_eq!((kept.refresh_seconds, kept.color_coding), (60, false));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

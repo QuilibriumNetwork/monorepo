@@ -135,7 +135,7 @@ fn update_at(
 
 /// The lock on the client config at `path`, its directory created (0755) if
 /// missing.
-fn lock(path: &Path) -> anyhow::Result<std::fs::File> {
+fn lock(path: &Path) -> anyhow::Result<crate::file_lock::FileLock> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -293,5 +293,22 @@ mod tests {
         assert_eq!(lost, 0, "concurrent updates lost client settings");
         assert!(update_at(&path, |_| anyhow::bail!("refused")).is_err());
         assert_eq!(read(&path).unwrap().custom_rpc, "round-29");
+    }
+
+    /// Where no lock can be had, a setting is still written, with one warning.
+    #[test]
+    fn a_setting_is_written_without_a_lock() {
+        crate::file_lock::seam::writes_without_lock("qclient-config.yaml", || {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("qclient-config.yaml");
+            for wanted in ["one", "two"] {
+                update_at(&path, |cfg| {
+                    cfg.custom_rpc = wanted.into();
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(read(&path).unwrap().custom_rpc, wanted);
+            }
+        });
     }
 }

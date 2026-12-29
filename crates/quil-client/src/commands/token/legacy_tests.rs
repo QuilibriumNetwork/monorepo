@@ -938,6 +938,24 @@ fn concurrent_batches_lose_no_shield_journal_entry() {
     assert_eq!(lost, 0, "concurrent batches lost shield journal entries");
 }
 
+/// Where no lock can be had, a sent batch's coins are still recorded, with one
+/// warning.
+#[cfg(feature = "native-proof")]
+#[test]
+fn a_batch_is_recorded_without_a_lock() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    crate::file_lock::seam::writes_without_lock(SHIELD_JOURNAL, || {
+        let dir = tempfile::tempdir().unwrap();
+        for coin in [[1u8; 32], [2u8; 32]] {
+            record_shielded(dir.path(), now, [coin]).unwrap();
+        }
+        assert_eq!(recently_shielded(dir.path()).len(), 2);
+    });
+}
+
 /// The shield journal's lock, held by another qclient, is given up on by its
 /// name, and a batch waiting for it is recorded once it is released.
 #[cfg(feature = "native-proof")]

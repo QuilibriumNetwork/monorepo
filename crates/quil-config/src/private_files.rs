@@ -328,6 +328,16 @@ fn owner_refused(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EPERM | libc::EINVAL))
 }
 
+/// Whether `error`, of a hard link in one directory, says that its file
+/// system has none.
+#[cfg(unix)]
+fn links_unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS)
+    )
+}
+
 /// Warn that the new entry at `path` in another user's directory stays this
 /// user's, with `effect`, what that user is then refused.
 #[cfg(unix)]
@@ -406,12 +416,7 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// every step in it, so one swapped in on the way has no say. On failure the
 /// temporary file is removed.
 pub fn atomic_write(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
-    #[cfg(unix)]
-    check_links(path)?;
-    let target = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path)?,
-        _ => path.to_path_buf(),
-    };
+    let target = write_target(path)?;
     #[cfg(unix)]
     {
         replace_in_its_dir(&target, contents, mode)
@@ -434,6 +439,17 @@ pub fn atomic_write(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
             let _ = std::fs::remove_file(&tmp);
         }
         written
+    }
+}
+
+/// The file [`atomic_write`] replaces for `path`: `path` itself, or what a
+/// symbolic link there names. Fails where it refuses the link.
+pub fn write_target(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    check_links(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path),
+        _ => Ok(path.to_path_buf()),
     }
 }
 
@@ -677,6 +693,31 @@ pub enum PrivateCreate {
     Lock,
 }
 
+/// Why no lock can be had on a file here, however long one waits: its file
+/// system has none, or this process may not give the lock its owner.
+#[derive(Debug)]
+pub struct LockUnavailable(String);
+
+impl LockUnavailable {
+    /// An error of `kind` saying `why`, which [`Self::is`] knows.
+    pub fn error(kind: io::ErrorKind, why: String) -> io::Error {
+        io::Error::new(kind, Self(why))
+    }
+
+    /// Whether `error` says so.
+    pub fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+impl std::fmt::Display for LockUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LockUnavailable {}
+
 /// Open the regular file at `path` for `how`, created owner-only (mode
 /// 0600 less the umask) when missing. The open follows no link in its
 /// place: a user who may write the directory and plants one there, also
@@ -783,15 +824,24 @@ fn create_owned(
             PrivateCreate::Lock => set_owner(&file, path, (uid, gid)),
         }
         .map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "give the new file its directory's owner (uid {uid} gid {gid}): {e}; \
-                     nothing was created"
-                ),
-            )
+            let why = format!(
+                "give the new file its directory's owner (uid {uid} gid {gid}): {e}; \
+                 nothing was created"
+            );
+            if how == PrivateCreate::Lock && owner_refused(&e) {
+                LockUnavailable::error(e.kind(), why)
+            } else {
+                io::Error::new(e.kind(), why)
+            }
         })?;
-        link_in(dir, &tmp, name)
+        link_in(dir, &tmp, name).map_err(|e| {
+            if how == PrivateCreate::Lock && links_unsupported(&e) {
+                let why = format!("its file system refuses the hard link that places it: {e}");
+                LockUnavailable::error(e.kind(), why)
+            } else {
+                e
+            }
+        })
     })();
     let _ = unlink_in(dir, &tmp);
     placed.map(|()| file)
@@ -1182,6 +1232,38 @@ mod tests {
         assert!(left.is_empty(), "a failed create left {left:?}");
         drop(open_private_create(&path, PrivateCreate::Lock).unwrap());
         assert_eq!(owner(&path), (NOBODY, NOBODY));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lock refused its directory's owner says so by type, whoever runs
+    /// it, so its caller can write without it; any other failure does not.
+    #[test]
+    fn a_lock_refused_its_owner_is_unavailable_by_type() {
+        let dir = tempdir("lock-unavailable");
+        let path = dir.join("config.yml.lock");
+        let create = |errno: i32| {
+            OWNER_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |_: &Path| {
+                    Err(io::Error::from_raw_os_error(errno))
+                }))
+            });
+            let (parent, name) = open_parent(&path).unwrap();
+            let flags = libc::O_WRONLY | libc::O_NOFOLLOW;
+            let created = create_owned(&parent, &name, &path, flags, PrivateCreate::Lock, my_ids());
+            OWNER_HOOK.with(|hook| *hook.borrow_mut() = None);
+            created.expect_err("the injected refusal fails the create")
+        };
+        for errno in [libc::EPERM, libc::EINVAL] {
+            let error = create(errno);
+            assert!(LockUnavailable::is(&error), "{error}");
+        }
+        let error = create(libc::EIO);
+        assert!(!LockUnavailable::is(&error), "{error}");
+        for (errno, none) in [(libc::EPERM, true), (libc::ENOSPC, false)] {
+            let error = io::Error::from_raw_os_error(errno);
+            assert_eq!(links_unsupported(&error), none, "{error}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

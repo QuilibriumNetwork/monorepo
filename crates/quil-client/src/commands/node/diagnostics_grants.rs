@@ -574,12 +574,53 @@ mod tests {
     /// lost revoke would leave its peer the access.
     #[test]
     fn concurrent_grants_and_revokes_all_hold() {
-        const WRITERS: u64 = 6;
-        const ROUNDS: u64 = 5;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yml");
         std::fs::write(&path, "p2p:\n  network: 1\n").unwrap();
-        update_report(&path, |report| {
+        grants_and_revokes_all_hold([&path, &path]);
+    }
+
+    /// A/B reproducer: each link to one config had its own lock, so two
+    /// commands naming different links lost each other's change.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_grants_through_two_links_all_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shared.yml");
+        std::fs::write(&target, "p2p:\n  network: 1\n").unwrap();
+        let links = ["one", "two"].map(|name| {
+            let link = dir.path().join(name).join("config.yml");
+            std::fs::create_dir(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            link
+        });
+        grants_and_revokes_all_hold([&links[0], &links[1]]);
+    }
+
+    /// Where no lock can be had, a grant is still written, with one warning.
+    #[test]
+    fn a_grant_is_written_without_a_lock() {
+        crate::file_lock::seam::writes_without_lock("config.yml", || {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.yml");
+            std::fs::write(&path, "p2p:\n  network: 1\n").unwrap();
+            for peer in ["one", "two"] {
+                update_report(&path, |report| {
+                    grant(report, peer, NOW + 60);
+                    true
+                })
+                .unwrap();
+            }
+            let (config, _) = read_config(&path).unwrap();
+            assert_eq!(config.diagnostics.health_report.allowed_peers.len(), 2);
+        });
+    }
+
+    /// Grants and revokes through both `paths` to one config, at once.
+    fn grants_and_revokes_all_hold(paths: [&Path; 2]) {
+        const WRITERS: u64 = 6;
+        const ROUNDS: u64 = 5;
+        update_report(paths[0], |report| {
             for w in 0..WRITERS {
                 grant(report, &format!("old-{w}"), NOW + 60);
             }
@@ -589,7 +630,7 @@ mod tests {
         let start = std::sync::Barrier::new(WRITERS as usize);
         std::thread::scope(|scope| {
             for w in 0..WRITERS {
-                let (path, start) = (&path, &start);
+                let (path, start) = (paths[w as usize % 2], &start);
                 scope.spawn(move || {
                     start.wait();
                     for r in 0..ROUNDS {
@@ -604,7 +645,7 @@ mod tests {
                 });
             }
         });
-        let (config, _) = read_config(&path).unwrap();
+        let (config, _) = read_config(paths[0]).unwrap();
         let mut peers = config.diagnostics.health_report.allowed_peers;
         peers.sort();
         let wanted: Vec<String> = (0..WRITERS)

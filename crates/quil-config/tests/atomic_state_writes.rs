@@ -42,7 +42,7 @@ const WRITERS: &[(&str, &str, &str)] = &[
     ),
     (
         "quil-client/src/commands/token/legacy.rs",
-        "record_journaled",
+        "record_journaled_within",
         "shield-all and token merge journals",
     ),
     (
