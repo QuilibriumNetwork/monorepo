@@ -12,11 +12,11 @@ use std::sync::Arc;
 /// so a replay, which asks for one proof per frame, spreads its proofs over
 /// every known archive instead of queueing them all at the first.
 #[derive(Default)]
-struct Rotation(AtomicUsize);
+pub(crate) struct Rotation(AtomicUsize);
 
 impl Rotation {
     /// The archives to ask for the next proof, in turn, at most three.
-    fn next(&self, endpoints: &[String]) -> Vec<String> {
+    pub(crate) fn next(&self, endpoints: &[String]) -> Vec<String> {
         if endpoints.is_empty() {
             return Vec::new();
         }
@@ -158,6 +158,74 @@ pub fn global_frames_from_master(
             })
         })
     })
+}
+
+/// How long one archive may take to serve a whole GLOBAL frame: three of
+/// them fit in the time a delivery's source frame is given.
+const GLOBAL_REQUESTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(9);
+/// ... of which its answer may take this long, the rest being the dial's.
+const GLOBAL_REQUESTS_ANSWER: std::time::Duration = std::time::Duration::from_secs(7);
+
+/// Whole GLOBAL frames from the archives in `pool`, at most three asked in
+/// turn for each. Unverified: the engine takes from one only operations whose
+/// id it already has.
+pub fn global_requests_from_pool(
+    pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    key: Vec<u8>,
+) -> quil_engine::app_engine::GlobalDeliverySource {
+    let rotation = Arc::new(Rotation::default());
+    Arc::new(move |number| {
+        let (pool, key, rotation) = (pool.clone(), key.clone(), rotation.clone());
+        Box::pin(async move {
+            let endpoints = rotation.next(&pool.archives().await);
+            global_requests_from_endpoints(endpoints, &key, number).await
+        })
+    })
+}
+
+/// The GLOBAL frame `number` from the first of `endpoints` that has its
+/// requests, over the connections this process shares with the archives.
+pub(crate) async fn global_requests_from_endpoints(
+    endpoints: Vec<String>,
+    key: &[u8],
+    number: u64,
+) -> Option<quil_types::proto::global::GlobalFrame> {
+    first_with_requests(endpoints, |endpoint| async move {
+        let mut client = ArchiveClient::shared(&endpoint, key).await.ok()?;
+        let asked = client.get_global_frame(number);
+        let Ok(fetched) = tokio::time::timeout(GLOBAL_REQUESTS_ANSWER, asked).await else {
+            client.deadline_passed(quil_rpc::archive_client::SHARED_SHORT);
+            return None;
+        };
+        client.settle(
+            fetched.as_ref().map(|_| ()),
+            quil_rpc::archive_client::SHARED_SHORT,
+        );
+        fetched.ok()
+    })
+    .await
+}
+
+/// What `ask` returns for the first of `endpoints` that has the frame's
+/// requests: an archive that pruned them refuses or serves the header alone,
+/// and one that hangs is given up after [`GLOBAL_REQUESTS_TIMEOUT`].
+async fn first_with_requests<F, Fut>(
+    endpoints: Vec<String>,
+    ask: F,
+) -> Option<quil_types::proto::global::GlobalFrame>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Option<quil_types::proto::global::GlobalFrame>>,
+{
+    for endpoint in endpoints {
+        let answer = tokio::time::timeout(GLOBAL_REQUESTS_TIMEOUT, ask(endpoint)).await;
+        if let Ok(Some(frame)) = answer {
+            if !quil_store::lacks_its_requests(&frame) {
+                return Some(frame);
+            }
+        }
+    }
+    None
 }
 
 /// One page of a shard's outgoing records from `endpoint`, as the engine's type.
@@ -329,6 +397,44 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(none.contains("no archive is known"), "{none}");
+    }
+
+    /// An archive that hangs, refuses, or serves a GLOBAL frame without its
+    /// requests is passed over, and the wait for one that hangs is bounded.
+    #[tokio::test(start_paused = true)]
+    async fn a_global_frame_comes_from_the_first_archive_that_has_its_requests() {
+        use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader, MessageBundle};
+        let frame = |requests: usize| GlobalFrame {
+            header: Some(GlobalFrameHeader {
+                frame_number: 7,
+                requests_root: vec![1; 32],
+                ..Default::default()
+            }),
+            requests: vec![MessageBundle::default(); requests],
+        };
+        let endpoints: Vec<String> = (1..=4).map(|i| format!("192.0.2.{i}:8340")).collect();
+        let ask = |endpoint: String| async move {
+            match endpoint.as_str() {
+                "192.0.2.1:8340" => std::future::pending().await,
+                "192.0.2.2:8340" => None,
+                "192.0.2.3:8340" => Some(frame(0)),
+                _ => Some(frame(1)),
+            }
+        };
+        let began = tokio::time::Instant::now();
+        let served = first_with_requests(endpoints.clone(), ask).await;
+        assert_eq!(
+            served.map(|frame| frame.requests.len()),
+            Some(1),
+            "no archive with the frame's requests was reached"
+        );
+        assert_eq!(began.elapsed(), GLOBAL_REQUESTS_TIMEOUT);
+        assert!(
+            first_with_requests(endpoints[1..3].to_vec(), ask)
+                .await
+                .is_none(),
+            "a GLOBAL frame without its requests was taken"
+        );
     }
 
     #[test]

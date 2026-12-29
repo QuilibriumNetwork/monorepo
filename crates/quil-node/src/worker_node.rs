@@ -383,6 +383,8 @@ pub(crate) async fn start(
             ));
             worker_node =
                 worker_node.with_outgoing_history_source(prod_syncer.outgoing_history_source());
+            worker_node =
+                worker_node.with_global_delivery_source(prod_syncer.global_delivery_source());
             quil_engine::storage_snapshot::install_remote(prod_syncer.storage_snapshot_remote(
                 crate::prover_tree_syncer_prod::snapshot_scratch_dir(&db_path),
                 tokio::runtime::Handle::current(),

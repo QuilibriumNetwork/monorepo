@@ -136,17 +136,29 @@ fn leader() -> Rig {
     rig
 }
 
-/// Commit to GLOBAL state `count` operations of the leader's shard, each with
-/// one output it is still to deliver, whose operations it holds, and anchor
-/// it at GLOBAL frame 103, which names the root that holds them.
+/// The frame that executed the operations [`commit_deliveries`] commits.
+const SOURCE_FRAME: u64 = 40;
+
+/// [`commit_deliveries`], whose operations the leader holds.
 fn pend_deliveries(rig: &Rig, count: u8) {
-    const SOURCE_FRAME: u64 = 40;
+    for operation in commit_deliveries(rig, count) {
+        rig.leader
+            .delivery_operations
+            .hold_for_test(&QUIL_TOKEN, SOURCE_FRAME, &operation);
+    }
+}
+
+/// Commit to GLOBAL state `count` operations of the leader's shard, each with
+/// one output it is still to deliver, and anchor it at GLOBAL frame 103, which
+/// names the root that holds them. The operations.
+fn commit_deliveries(rig: &Rig, count: u8) -> Vec<Vec<u8>> {
     const COMMITTED: u64 = 100;
     let manager = rig.leader.execution_engine.as_ref().unwrap();
     let crdt = manager.crdt();
     let network =
         quil_lattice_ct::confidential::transfer::network_identifier(manager.pricing_network());
     let state = HypergraphState::new(crdt.clone());
+    let mut operations = Vec::new();
     for n in 0..count {
         let operation = shield(network, n);
         let outputs = delivered_addresses(
@@ -179,9 +191,7 @@ fn pend_deliveries(rig: &Rig, count: u8) {
             matches!(&outcome, global_commit::Outcome::Committed { placements, .. } if placements.len() == 1),
             "setup: output {n} is committed: {outcome:?}"
         );
-        rig.leader
-            .delivery_operations
-            .hold_for_test(&QUIL_TOKEN, SOURCE_FRAME, &operation);
+        operations.push(operation);
     }
     state.commit().unwrap();
     crdt.commit(COMMITTED).unwrap();
@@ -214,6 +224,35 @@ fn pend_deliveries(rig: &Rig, count: u8) {
         .unwrap();
     txn.commit().unwrap();
     assert_eq!(rig.leader.committee_anchor_gfn(), 103, "setup: anchor");
+    operations
+}
+
+/// A leader proposes the outputs of operations that a GLOBAL frame executed
+/// once its store holds that frame with its requests, not its header alone.
+#[tokio::test]
+async fn a_leader_delivers_what_a_global_frame_executed() {
+    let rig = leader();
+    let operations = commit_deliveries(&rig, 2);
+    let mut executed = quil_types::proto::global::GlobalFrame {
+        header: Some(quil_types::proto::global::GlobalFrameHeader {
+            frame_number: SOURCE_FRAME,
+            output: vec![SOURCE_FRAME as u8; 516],
+            requests_root: vec![7; 32],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let store = |frame: &quil_types::proto::global::GlobalFrame| {
+        let store = &rig.leader.global_anchor_store;
+        let txn = store.new_transaction(false).unwrap();
+        store.put_global_clock_frame(frame, txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+    };
+    store(&executed);
+    assert_eq!(proposed(&rig, 1), [0; 0], "LEADER-GLOBAL: header alone");
+    executed.requests = carried(&[bundle(operations)]);
+    store(&executed);
+    assert_eq!(proposed(&rig, 2), [1; 2], "LEADER-GLOBAL: whole frame");
 }
 
 /// The shard's own pending deliveries take the room the collected ones

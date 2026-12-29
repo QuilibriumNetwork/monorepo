@@ -17,6 +17,12 @@
 //! doubles up to [`MAX_RETRY`]. A source frame this node holds without the
 //! operation a delivery needs is asked for again too.
 //!
+//! GLOBAL executes an application's transfer too, when a GLOBAL frame carries
+//! one, and records its outputs under the application's bare address
+//! ([`may_be_global`]). Such a source is read from the GLOBAL frame of its
+//! number: this node's own while it holds the frame's requests, else an
+//! archive's.
+//!
 //! Nothing vouches for a fetched frame, and an honest one may carry no
 //! certificate, so it is never stored: the shard's frame store is its
 //! finalized history. Only the operations it was fetched for are kept, in
@@ -35,12 +41,15 @@ use std::{
 };
 
 use quil_execution::manager::DeliveryCensus;
-use quil_types::{proto::global::AppShardFrame, store::ClockStore};
+use quil_types::{
+    proto::global::{GlobalFrame, MessageBundle},
+    store::ClockStore,
+};
 use tokio::{sync::mpsc, time::Instant};
 use tracing::{info, warn};
 
 use crate::{
-    app_engine::DeliveryFrameSource,
+    app_engine::{DeliveryFrameSource, GlobalDeliverySource},
     outage::{Outage, OutageEvent},
 };
 
@@ -73,6 +82,144 @@ const LOGGED_FILTER_BYTES: usize = 64;
 
 /// A source frame: the executing shard's filter and its frame number.
 pub(crate) type Source = (Vec<u8>, u64);
+/// How the log names a GLOBAL source frame, and an answer that is one.
+const GLOBAL: &str = "GLOBAL";
+
+/// Whether outputs recorded under `filter` may come from a GLOBAL frame: it
+/// is an application's bare address, under which GLOBAL records what it
+/// executes. A shard covering its whole application records its own there
+/// too, so a frame of either kind may hold the operation; its id says.
+fn may_be_global(filter: &[u8]) -> bool {
+    filter.len() == 32
+}
+
+/// A source filter as the log names it. No shard of a split application has
+/// the bare address, so it is GLOBAL's; `own` is the shard that waits, which
+/// has that address only while it covers the whole application.
+fn source_name(own: &[u8], filter: &[u8]) -> String {
+    if !may_be_global(filter) {
+        hex::encode(filter)
+    } else if own == filter {
+        format!("{GLOBAL} or this shard")
+    } else {
+        GLOBAL.into()
+    }
+}
+
+/// The GLOBAL frame `number`, if this node holds its requests: a regular
+/// node keeps those of its newest frames only.
+fn held_global(globals: &dyn ClockStore, filter: &[u8], number: u64) -> Option<GlobalFrame> {
+    if !may_be_global(filter) {
+        return None;
+    }
+    let frame = globals.get_global_clock_frame(number).ok()?;
+    (!quil_store::lacks_its_requests(&frame)).then_some(frame)
+}
+
+/// The ids of the operations this node holds of the source frame `(filter,
+/// number)`, in the shard frames of `shards` and the GLOBAL ones of
+/// `globals`; none when it holds no such frame.
+pub(crate) fn held_operation_ids(
+    shards: &dyn ClockStore,
+    globals: &dyn ClockStore,
+    filter: &[u8],
+    number: u64,
+) -> Option<HashSet<[u8; 32]>> {
+    let shard = shards
+        .get_shard_clock_frame(filter, number, false)
+        .ok()
+        .map(|frame| operation_ids(&frame.requests));
+    let global = held_global(globals, filter, number).map(|frame| operation_ids(&frame.requests));
+    match (shard, global) {
+        (Some(mut shard), Some(global)) => {
+            shard.extend(global);
+            Some(shard)
+        }
+        (shard, global) => shard.or(global),
+    }
+}
+
+/// Where a sweep asks for the source frames this node lacks.
+#[derive(Clone)]
+pub(crate) struct SourceFetch {
+    pub(crate) shard: DeliveryFrameSource,
+    /// Whole GLOBAL frames; without it, a GLOBAL source this node does not
+    /// hold waits.
+    pub(crate) global: Option<GlobalDeliverySource>,
+}
+
+impl From<DeliveryFrameSource> for SourceFetch {
+    fn from(shard: DeliveryFrameSource) -> Self {
+        Self {
+            shard,
+            global: None,
+        }
+    }
+}
+
+/// A place a source frame may be asked for.
+enum Whence {
+    Shard(DeliveryFrameSource),
+    Global(GlobalDeliverySource),
+}
+
+/// What an archive answered with: the filter it names, none for a GLOBAL
+/// frame, its number and its requests.
+struct Answer {
+    filter: Option<Vec<u8>>,
+    number: u64,
+    requests: Vec<MessageBundle>,
+}
+
+impl Answer {
+    /// The answer's filter as the log names it, bounded: an archive chose it.
+    fn name(&self) -> String {
+        self.filter.as_ref().map_or_else(
+            || GLOBAL.into(),
+            |filter| hex::encode(&filter[..filter.len().min(LOGGED_FILTER_BYTES)]),
+        )
+    }
+}
+
+impl Whence {
+    async fn ask(self, (filter, number): Source) -> Option<Answer> {
+        let (filter, number, requests) = match self {
+            Self::Shard(fetch) => {
+                let frame = fetch(filter, number).await?;
+                let (filter, number) = frame.header.map_or((Vec::new(), 0), |header| {
+                    (header.address, header.frame_number)
+                });
+                (Some(filter), number, frame.requests)
+            }
+            Self::Global(fetch) => {
+                let frame = fetch(number).await?;
+                let number = frame.header.map_or(0, |header| header.frame_number);
+                (None, number, frame.requests)
+            }
+        };
+        Some(Answer {
+            filter,
+            number,
+            requests,
+        })
+    }
+}
+
+impl SourceFetch {
+    /// The places `source` may be in, in the order they are asked. A shard's
+    /// frame comes first: an archive without one says so at little cost.
+    fn places(&self, source: &Source) -> Vec<Whence> {
+        let global = self
+            .global
+            .clone()
+            .filter(|_| may_be_global(&source.0))
+            .map(Whence::Global);
+        std::iter::once(Whence::Shard(self.shard.clone()))
+            .chain(global)
+            .collect()
+    }
+}
+
 /// One operation a pending delivery needs: its source frame and its id.
 type Needed = (Source, [u8; 32]);
 /// An operation's type prefix and bytes.
@@ -197,10 +344,12 @@ impl FetchedOperations {
     }
 
     /// The operation `tx_id` of the source frame `(filter, frame_number)`:
-    /// fetched, or from the frame this node finalized there.
+    /// fetched, or from the frame this node finalized there, a shard's in
+    /// `shards` or GLOBAL's in `globals`.
     pub(crate) fn operation(
         &self,
-        clock_store: &dyn ClockStore,
+        shards: &dyn ClockStore,
+        globals: &dyn ClockStore,
         filter: &[u8],
         frame_number: u64,
         tx_id: &[u8; 32],
@@ -212,10 +361,14 @@ impl FetchedOperations {
             .get(&needed)
             .map(|held| held.operation.clone());
         held.or_else(|| {
-            let frame = clock_store
+            let frame = shards
                 .get_shard_clock_frame(filter, frame_number, false)
                 .ok()?;
-            frame_operation(&frame, tx_id)
+            frame_operation(&frame.requests, tx_id)
+        })
+        .or_else(|| {
+            let frame = held_global(globals, filter, frame_number)?;
+            frame_operation(&frame.requests, tx_id)
         })
     }
 
@@ -441,12 +594,13 @@ type BacklogShape = (bool, usize, bool, usize, Option<(u64, u64, Wait)>);
 
 impl Backlog {
     /// The backlog `census` shows, given what this node holds: the operations
-    /// `fetched` earlier, and `held(filter, frame number)`, the canonical
-    /// frame this node stores there.
+    /// `fetched` earlier, and `held(filter, frame number)`, the ids of those
+    /// in the canonical frame this node stores there
+    /// ([`held_operation_ids`]).
     pub(crate) fn of(
         census: DeliveryCensus,
         fetched: &FetchedOperations,
-        held: impl Fn(&[u8], u64) -> Option<AppShardFrame>,
+        held: impl Fn(&[u8], u64) -> Option<HashSet<[u8; 32]>>,
     ) -> Self {
         let mut backlog = Backlog {
             pending: census.pending,
@@ -465,9 +619,9 @@ impl Backlog {
             if fetched.serves(&needed, &(item.escrow, item.address)) {
                 continue;
             }
-            let operations = frames.entry(item.source.clone()).or_insert_with(|| {
-                held(&item.source.0, item.source.1).map(|frame| operation_ids(&frame))
-            });
+            let operations = frames
+                .entry(item.source.clone())
+                .or_insert_with(|| held(&item.source.0, item.source.1));
             let wait = match operations {
                 None => Wait::NotHeld,
                 Some(ids) if !ids.contains(&item.tx_id) => Wait::HeldWithoutOperation,
@@ -530,15 +684,14 @@ impl Backlog {
     }
 }
 
-/// The ids of the token operations `frame` holds.
-fn operation_ids(frame: &AppShardFrame) -> HashSet<[u8; 32]> {
-    token_operations(frame).into_keys().collect()
+/// The ids of the token operations a frame's `requests` hold.
+fn operation_ids(requests: &[MessageBundle]) -> HashSet<[u8; 32]> {
+    token_operations(requests).into_keys().collect()
 }
 
-/// The token operations `frame` holds, by their ids.
-fn token_operations(frame: &AppShardFrame) -> HashMap<[u8; 32], &[u8]> {
-    frame
-        .requests
+/// The token operations a frame's `requests` hold, by their ids.
+fn token_operations(requests: &[MessageBundle]) -> HashMap<[u8; 32], &[u8]> {
+    requests
         .iter()
         .flat_map(|bundle| bundle.requests.iter())
         .filter_map(|request| match request.request.as_ref()? {
@@ -555,10 +708,10 @@ fn token_operations(frame: &AppShardFrame) -> HashMap<[u8; 32], &[u8]> {
         .collect()
 }
 
-/// The token operation `tx_id` in `frame`: its type prefix and bytes.
-fn frame_operation(frame: &AppShardFrame, tx_id: &[u8; 32]) -> Option<(u32, Vec<u8>)> {
-    frame
-        .requests
+/// The token operation `tx_id` in a frame's `requests`: its type prefix and
+/// bytes.
+fn frame_operation(requests: &[MessageBundle], tx_id: &[u8; 32]) -> Option<Operation> {
+    requests
         .iter()
         .flat_map(|bundle| bundle.requests.iter())
         .find_map(|request| match request.request.as_ref()? {
@@ -704,7 +857,7 @@ impl DeliverySources {
         &mut self,
         filter: &[u8],
         collect: Collect,
-        fetch: DeliveryFrameSource,
+        fetch: impl Into<SourceFetch>,
         delivers: Delivers,
     ) {
         let now = Instant::now();
@@ -739,8 +892,9 @@ impl DeliverySources {
         self.sweep = Some(tokio::spawn(quil_types::thread_probe::probed(
             quil_types::thread_probe::Section::DeliverySweep,
             run_sweep(
+                filter.to_vec(),
                 collect,
-                fetch,
+                fetch.into(),
                 delivers,
                 self.operations.clone(),
                 self.unobtained.clone(),
@@ -776,6 +930,7 @@ impl DeliverySources {
             return;
         }
         self.logged = Some((shape, now));
+        let own = filter;
         let filter = hex::encode(filter);
         if backlog.pending == 0 {
             info!(filter = %filter, "this shard has no committed outputs left to deliver");
@@ -788,7 +943,7 @@ impl DeliverySources {
                     head.seq,
                     head.source
                         .as_ref()
-                        .map(|source| hex::encode(&source.0))
+                        .map(|source| source_name(own, &source.0))
                         .unwrap_or_default(),
                     head.source.as_ref().map_or(0, |source| source.1),
                     head.wait.reason(),
@@ -827,25 +982,26 @@ fn report(
         .iter()
         .find_map(|source| unobtained.get(source).map(|waiting| (source, waiting)));
     let event = outage.observe(now.into_std(), first.is_none());
+    let own = filter;
     let filter = hex::encode(filter);
     match (event, first) {
         (Some(OutageEvent::Began), Some(((source_filter, source_frame), waiting))) => warn!(
-            filter = %filter, source_filter = %hex::encode(source_filter), source_frame,
+            filter = %filter, source_filter = %source_name(own, source_filter), source_frame,
             waiting_sources = unobtained.len(), failures = waiting.failures, last_failure = waiting.failure,
             waited_secs = now.duration_since(waiting.since).as_secs(), scope = "network", action = "report",
-            "this shard's deliveries wait for another shard's frame that no archive returned; the outputs \
+            "this shard's deliveries wait for the source frame that no archive returned; the outputs \
              executed in it, and the later deliveries of their blocks, are not proposed until an archive \
              serves it; report this line if it persists"),
         (
             Some(OutageEvent::Continues { secs, .. }),
             Some(((source_filter, source_frame), waiting)),
         ) => warn!(
-            filter = %filter, source_filter = %hex::encode(source_filter), source_frame,
+            filter = %filter, source_filter = %source_name(own, source_filter), source_frame,
             waiting_sources = unobtained.len(), failures = waiting.failures,
             last_failure = waiting.failure, secs, scope = "network", action = "report",
-            "this shard's deliveries still wait for another shard's frame that no archive returned"),
+            "this shard's deliveries still wait for the source frame that no archive returned"),
         (Some(OutageEvent::Ended { secs, .. }), _) => info!(filter = %filter, secs,
-            "this shard's deliveries no longer wait for another shard's frame"),
+            "this shard's deliveries no longer wait for a source frame"),
         _ => {}
     }
 }
@@ -946,8 +1102,9 @@ fn observe_full(full: &mut Outage, filter: &[u8], operations: &FetchedOperations
 /// One sweep: `collect` on a blocking thread, its outcome to the select loop
 /// over `collected`, then the fetch of the due frames' operations.
 async fn run_sweep(
+    filter: Vec<u8>,
     collect: Collect,
-    fetch: DeliveryFrameSource,
+    fetch: SourceFetch,
     delivers: Delivers,
     fetched: FetchedOperations,
     unobtained: Unobtained,
@@ -1007,17 +1164,67 @@ async fn run_sweep(
             .cloned()
             .collect()
     };
-    fetch_due(due, fetch, delivers, &order, &fetched, unobtained).await;
+    fetch_due(&filter, due, fetch, delivers, &order, &fetched, unobtained).await;
     fetched.withhold(&order, &wanted);
 }
 
-/// Fetch `due` in order, each within [`FETCH_DEADLINE`], holding the
-/// operations it was fetched for (read on a blocking thread) and scheduling
-/// the retry of what arrives without them. Ends at the first that has no
-/// room.
+/// Fetch the `operations` of `source` from the places it may be in, each
+/// asked within [`FETCH_DEADLINE`], for those the places before it lacked,
+/// and hold what each has. Else why the last place asked was of no use, and
+/// the filter and number of what it answered with, if it answered.
+async fn obtain(
+    source: &Source,
+    operations: Vec<[u8; 32]>,
+    fetch: &SourceFetch,
+    delivers: &Delivers,
+    order: &Order,
+    fetched: &FetchedOperations,
+) -> Result<(), (&'static str, Option<(String, u64)>)> {
+    let mut wanted = operations;
+    let mut failure = ("no archive returned it in time", None);
+    for place in fetch.places(source) {
+        let asked = tokio::time::timeout(FETCH_DEADLINE, place.ask(source.clone()));
+        let Some(answer) = asked.await.ok().flatten() else {
+            failure = ("no archive returned it in time", None);
+            continue;
+        };
+        let answered = Some((answer.name(), answer.number));
+        let (delivers, asked, missing) = (delivers.clone(), source.clone(), wanted.clone());
+        let taken = tokio::task::spawn_blocking(move || {
+            operations_of(&asked, &missing, &answer, &delivers)
+        })
+        .await;
+        let taken = match taken {
+            Ok(Ok(taken)) => taken,
+            Ok(Err(refused)) => {
+                failure = (refused.reason(), answered);
+                continue;
+            }
+            Err(_) => {
+                failure = ("reading it failed", None);
+                continue;
+            }
+        };
+        wanted.retain(|tx_id| !taken.iter().any(|(taken, ..)| taken == tx_id));
+        // The id fixes the operation, so no other place has one that would.
+        if let Err(refused) = fetched.hold(order, source, taken) {
+            return Err((refused.reason(), answered));
+        }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        failure = (Refused::LacksOperation.reason(), answered);
+    }
+    Err(failure)
+}
+
+/// Fetch `due` in order for the shard `own`, holding the operations each was
+/// fetched for (read on a blocking thread) and scheduling the retry of what
+/// arrives without them. Ends at the first that has no room.
 async fn fetch_due(
+    own: &[u8],
     due: Vec<Wanted>,
-    fetch: DeliveryFrameSource,
+    fetch: SourceFetch,
     delivers: Delivers,
     order: &Order,
     fetched: &FetchedOperations,
@@ -1028,39 +1235,12 @@ async fn fetch_due(
         if !fetched.has_room(order.first(&source, &operations)) {
             break;
         }
-        let answer = tokio::time::timeout(FETCH_DEADLINE, fetch(source.0.clone(), source.1))
-            .await
-            .ok()
-            .flatten();
-        let mut refusal = None;
-        let outcome = match answer {
-            Some(frame) => {
-                let answered = frame.header.as_ref().map_or((Vec::new(), 0), |header| {
-                    let logged = header.address.len().min(LOGGED_FILTER_BYTES);
-                    (header.address[..logged].to_vec(), header.frame_number)
-                });
-                let (delivers, asked) = (delivers.clone(), source.clone());
-                let taken = tokio::task::spawn_blocking(move || {
-                    operations_of(&asked, &operations, &frame, &delivers)
-                })
-                .await;
-                match taken {
-                    Ok(taken) => taken
-                        .and_then(|taken| fetched.hold(order, &source, taken))
-                        .map_err(|refused| {
-                            refusal = Some(answered);
-                            refused.reason()
-                        }),
-                    Err(_) => Err("reading it failed"),
-                }
-            }
-            None => Err("no archive returned it in time"),
-        };
+        let outcome = obtain(&source, operations, &fetch, &delivers, order, fetched).await;
         let now = Instant::now();
         let mut unobtained = unobtained
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (source_filter, source_frame) = (hex::encode(&source.0), source.1);
+        let (source_filter, source_frame) = (source_name(own, &source.0), source.1);
         match outcome {
             Ok(()) => {
                 let earlier = unobtained.remove(&source);
@@ -1073,7 +1253,7 @@ async fn fetch_due(
                     "fetched a delivery's source frame"
                 );
             }
-            Err(failure) => {
+            Err((failure, refusal)) => {
                 let waiting = unobtained.entry(source).or_insert(Waiting {
                     since: now,
                     failures: 0,
@@ -1092,7 +1272,7 @@ async fn fetch_due(
                 {
                     warn!(
                         source_filter = %source_filter, source_frame, reason = failure,
-                        answered_filter = %hex::encode(answered_filter), answered_frame, failures,
+                        answered_filter = %answered_filter, answered_frame, failures,
                         retry_secs = retry.as_secs(), scope = "network", action = "none",
                         "refused an archive's copy of a delivery's source frame; asking again");
                 }
@@ -1108,36 +1288,36 @@ fn retry_after(failures: u32) -> Duration {
         .min(MAX_RETRY)
 }
 
-/// The operations `wanted` of `frame`, fetched as the source frame `source`,
-/// with what each can place, unless it is another frame or lacks one of them.
+/// Those of the operations `wanted` that `answer` has, fetched as the source
+/// frame `source`, with what each can place, unless it is another frame.
 /// Blocks; does not log.
 fn operations_of(
     source: &Source,
     wanted: &[[u8; 32]],
-    frame: &AppShardFrame,
+    answer: &Answer,
     delivers: &Delivers,
 ) -> Result<Vec<Taken>, Refused> {
-    let header = frame.header.as_ref().ok_or(Refused::NotRequested)?;
-    if header.address != source.0 || header.frame_number != source.1 {
+    let elsewhere = answer
+        .filter
+        .as_ref()
+        .is_some_and(|filter| *filter != source.0);
+    if elsewhere || answer.number != source.1 {
         return Err(Refused::NotRequested);
     }
-    let operations = token_operations(frame);
-    wanted
-        .iter()
-        .map(|tx_id| {
-            let bytes = *operations.get(tx_id).ok_or(Refused::LacksOperation)?;
-            let prefix = bytes.first_chunk().ok_or(Refused::LacksOperation)?;
-            let tp = u32::from_be_bytes(*prefix);
-            Ok((*tx_id, (tp, bytes.to_vec()), delivers(source, tp, bytes)))
-        })
-        .collect()
+    let operations = token_operations(&answer.requests);
+    let taken = wanted.iter().filter_map(|tx_id| {
+        let bytes = *operations.get(tx_id)?;
+        let tp = u32::from_be_bytes(*bytes.first_chunk()?);
+        Some((*tx_id, (tp, bytes.to_vec()), delivers(source, tp, bytes)))
+    });
+    Ok(taken.collect())
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use quil_types::proto::global::FrameHeader;
+    use quil_types::proto::global::{AppShardFrame, FrameHeader};
 
     use super::*;
     use crate::outage::test_logs::CapturedLogs;
@@ -1258,14 +1438,14 @@ mod tests {
     async fn read(
         sources: &mut DeliverySources,
         census: &DeliveryCensus,
-        fetch: &DeliveryFrameSource,
+        fetch: &(impl Into<SourceFetch> + Clone),
         delivers: Delivers,
         clock: &Arc<dyn ClockStore>,
     ) {
         let (census, fetched, clock) = (census.clone(), sources.operations(), clock.clone());
         let collect: Collect = Box::new(move || {
             Ok(Backlog::of(census, &fetched, |filter, number| {
-                clock.get_shard_clock_frame(filter, number, false).ok()
+                held_operation_ids(clock.as_ref(), clock.as_ref(), filter, number)
             }))
         });
         sources.sweep(&FILTER, collect, fetch.clone(), delivers);
@@ -1324,9 +1504,13 @@ mod tests {
             "an archive's frame became the shard's stored frame"
         );
         assert_eq!(
-            sources
-                .operations()
-                .operation(clock.as_ref(), &filter, 7, &address(OPERATION)),
+            sources.operations().operation(
+                clock.as_ref(),
+                clock.as_ref(),
+                &filter,
+                7,
+                &address(OPERATION)
+            ),
             Some((0x0512, OPERATION.to_vec())),
             "the fetched operation does not reach the leader"
         );
@@ -1351,11 +1535,16 @@ mod tests {
             blocks_pending: 3,
             ..DeliveryCensus::default()
         };
-        let held = |filter: &[u8], number: u64| match number {
-            7 => Some(frame_with(filter, number, &[OTHER_OPERATION])),
-            8 => Some(frame_with(filter, number, &[OPERATION])),
-            9 => Some(frame_with(filter, number, &[])),
-            _ => None,
+        let held = |filter: &[u8], number: u64| {
+            let operations: &[&[u8]] = match number {
+                7 => &[OTHER_OPERATION],
+                8 => &[OPERATION],
+                9 => &[],
+                _ => return None,
+            };
+            Some(operation_ids(
+                &frame_with(filter, number, operations).requests,
+            ))
         };
         let nothing = FetchedOperations::default();
         let backlog = Backlog::of(census.clone(), &nothing, held);
@@ -1535,9 +1724,13 @@ mod tests {
         assert!(backlog.wanted.is_empty(), "{backlog:?}");
         assert_eq!((backlog.waiting, backlog.head), (0, None));
         assert_eq!(
-            sources
-                .operations()
-                .operation(clock.as_ref(), &SOURCE, 7, &address(OPERATION)),
+            sources.operations().operation(
+                clock.as_ref(),
+                clock.as_ref(),
+                &SOURCE,
+                7,
+                &address(OPERATION)
+            ),
             Some((0x0512, OPERATION.to_vec()))
         );
     }
@@ -1816,9 +2009,13 @@ mod tests {
         read(&mut sources, &census, &fetch, delivering(), &clock).await;
         assert!(asked.lock().unwrap().is_empty());
         assert_eq!(
-            sources
-                .operations()
-                .operation(clock.as_ref(), &FILTER, 7, &address(OPERATION)),
+            sources.operations().operation(
+                clock.as_ref(),
+                clock.as_ref(),
+                &FILTER,
+                7,
+                &address(OPERATION)
+            ),
             Some((0x0512, OPERATION.to_vec())),
             "the shard's stored frame does not serve its delivery"
         );
@@ -2199,5 +2396,239 @@ mod tests {
         let still = logs.lines_with("still slow");
         assert_eq!(still.len(), 1, "{still:?}");
         assert!(still[0].contains("action=\"check\""), "{}", still[0]);
+    }
+
+    /// An application, by the bare address GLOBAL records its outputs under.
+    const APPLICATION: [u8; 32] = [0x44; 32];
+
+    /// GLOBAL frame `number` carrying `operations`.
+    fn global_frame(number: u64, operations: &[&[u8]]) -> GlobalFrame {
+        GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number: number,
+                output: vec![number as u8; 516],
+                requests_root: vec![7; 32],
+                ..Default::default()
+            }),
+            requests: frame_with(&APPLICATION, number, operations).requests,
+        }
+    }
+
+    /// Archives that answer for a GLOBAL frame with `answer`, or never when
+    /// it is none, counting requests, and for a shard's as `shard` does.
+    fn globally(
+        shard: DeliveryFrameSource,
+        calls: &Arc<AtomicUsize>,
+        answer: Option<GlobalFrame>,
+    ) -> SourceFetch {
+        let calls = calls.clone();
+        let global: GlobalDeliverySource = Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let answer = answer.clone();
+            Box::pin(async move {
+                match answer {
+                    Some(frame) => Some(frame),
+                    None => std::future::pending().await,
+                }
+            })
+        });
+        SourceFetch {
+            shard,
+            global: Some(global),
+        }
+    }
+
+    /// The operation of `APPLICATION`'s source frame 7 as the leader reads
+    /// it, from what `sources` fetched and `clock` holds.
+    fn led(sources: &DeliverySources, clock: &Arc<dyn ClockStore>) -> Option<Operation> {
+        let (clock, id) = (clock.as_ref(), address(OPERATION));
+        sources
+            .operations()
+            .operation(clock, clock, &APPLICATION, 7, &id)
+    }
+
+    /// A read whose one delivery waits for `APPLICATION`'s source frame 7.
+    fn waiting_for_global() -> DeliveryCensus {
+        let needed = item((APPLICATION.to_vec(), 7), 300, 4, OPERATION);
+        listing(&[needed], &[(300, 4)])
+    }
+
+    fn store_global(clock: &Arc<dyn ClockStore>, frame: &GlobalFrame) {
+        let txn = clock.new_transaction(false).unwrap();
+        clock.put_global_clock_frame(frame, txn.as_ref()).unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// GLOBAL's own frame, once this node keeps its header only, is asked of
+    /// the archives; its operation reaches the leader, and the store keeps
+    /// the header.
+    #[tokio::test(start_paused = true)]
+    async fn a_global_source_is_fetched_as_a_global_frame() {
+        let logs = CapturedLogs::default();
+        let _logging = logs.install();
+        let (_directory, _db, clock) = clock();
+        let header = global_frame(7, &[]).header.unwrap();
+        clock.put_global_clock_frame_header(&header).unwrap();
+        let (shard, global) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let answer = global_frame(7, &[OTHER_OPERATION, OPERATION]);
+        let fetch = globally(source(shard, None), &global, Some(answer));
+        let mut sources = DeliverySources::default();
+        assert_eq!(led(&sources, &clock), None, "setup");
+        for _ in 0..3 {
+            read(
+                &mut sources,
+                &waiting_for_global(),
+                &fetch,
+                delivering(),
+                &clock,
+            )
+            .await;
+        }
+        assert_eq!(
+            led(&sources, &clock),
+            Some((0x0512, OPERATION.to_vec())),
+            "GLOBAL-FETCH: the operation did not reach the leader"
+        );
+        assert_eq!(global.load(Ordering::SeqCst), 1, "GLOBAL-FETCH: requests");
+        let stored = held_global(clock.as_ref(), &APPLICATION, 7);
+        assert!(stored.is_none(), "GLOBAL-FETCH: it was stored");
+        let lines = logs.lines_with("fetched a delivery's source frame");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        for field in ["filter=\"GLOBAL\"", "frame=7"] {
+            assert!(lines[0].contains(field), "{field}: {}", lines[0]);
+        }
+    }
+
+    /// A GLOBAL frame this node holds whole is asked of no archive.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_global_source_is_read_from_the_store() {
+        let (_directory, _db, clock) = clock();
+        store_global(&clock, &global_frame(7, &[OPERATION]));
+        let (shard, global) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let fetch = globally(source(shard.clone(), None), &global, None);
+        let mut sources = DeliverySources::default();
+        read(
+            &mut sources,
+            &waiting_for_global(),
+            &fetch,
+            delivering(),
+            &clock,
+        )
+        .await;
+        assert_eq!(led(&sources, &clock), Some((0x0512, OPERATION.to_vec())));
+        let asked = [&shard, &global].map(|calls| calls.load(Ordering::SeqCst));
+        assert_eq!(asked, [0, 0], "GLOBAL-HELD: a held frame was asked for");
+    }
+
+    /// A GLOBAL frame no archive returns is waited for within the deadline
+    /// and asked for with backoff, another block's source is fetched
+    /// meanwhile, and the lines name GLOBAL and the frame.
+    #[tokio::test(start_paused = true)]
+    async fn an_unobtainable_global_source_holds_up_no_other_block() {
+        let logs = CapturedLogs::default();
+        let _logging = logs.install();
+        let (_directory, _db, clock) = clock();
+        let mut census = waiting_for_global();
+        census
+            .items
+            .push(item((SOURCE.to_vec(), 8), 301, 0, OPERATION));
+        census.next.push((false, 301, 0));
+        census.pending = 2;
+        census.blocks_pending = 2;
+        let asked = Asked::default();
+        let shard = serving(&asked, vec![frame_with(&SOURCE, 8, &[OPERATION])]);
+        let global = Arc::new(AtomicUsize::new(0));
+        let fetch = globally(shard, &global, None);
+        let mut sources = DeliverySources::default();
+        // Ticks at 0..=100 s: asked at 0 s, given up at 30 s, asked at 50 s.
+        for _ in 0..11 {
+            read(&mut sources, &census, &fetch, delivering(), &clock).await;
+        }
+        assert!(
+            fetched(&sources, 8, OPERATION),
+            "GLOBAL-ABSENT: the other block waits for it"
+        );
+        assert_eq!(global.load(Ordering::SeqCst), 2, "GLOBAL-ABSENT: requests");
+        let reported = logs.lines_with("the source frame that no archive returned");
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        for field in ["source_filter=GLOBAL ", "source_frame=7 "] {
+            assert!(reported[0].contains(field), "{field}: {}", reported[0]);
+        }
+        let backlog = logs.lines_with("has committed outputs to deliver");
+        for field in ["head_source_filter=GLOBAL ", "head_source_frame=7 "] {
+            assert!(backlog[0].contains(field), "{field}: {}", backlog[0]);
+        }
+    }
+
+    /// A GLOBAL frame whose operation was altered, or another GLOBAL frame,
+    /// gives the leader nothing and is reported.
+    #[tokio::test(start_paused = true)]
+    async fn a_useless_copy_of_a_global_source_is_refused() {
+        let mut altered = OPERATION.to_vec();
+        altered[6] ^= 1;
+        for (case, answer, answered, reason) in [
+            (
+                "altered",
+                global_frame(7, &[&altered]),
+                "answered_frame=7",
+                "an archive returned the frame without the operation",
+            ),
+            (
+                "another",
+                global_frame(8, &[OPERATION]),
+                "answered_frame=8",
+                "an archive returned another frame",
+            ),
+        ] {
+            let logs = CapturedLogs::default();
+            let _logging = logs.install();
+            let (_directory, _db, clock) = clock();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shard = source(Arc::new(AtomicUsize::new(0)), None);
+            let fetch = globally(shard, &calls, Some(answer));
+            // Whatever is taken is what the delivery places, so only the
+            // frame's own checks can refuse it.
+            let delivers: Delivers = Arc::new(|_, _, _| vec![(false, address(OPERATION))]);
+            let mut sources = DeliverySources::default();
+            // Asked at 0, 20 and 60 s.
+            for _ in 0..7 {
+                read(
+                    &mut sources,
+                    &waiting_for_global(),
+                    &fetch,
+                    delivers.clone(),
+                    &clock,
+                )
+                .await;
+            }
+            assert!(
+                sources.operations.lock().operations.is_empty(),
+                "GLOBAL-REFUSED: {case}: an operation of a useless copy is held"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 3, "{case}: retries");
+            let lines = logs.lines_with("refused an archive's copy");
+            assert_eq!(lines.len(), 2, "{case}: {lines:?}");
+            for field in [
+                format!("reason=\"{reason}\"").as_str(),
+                "source_filter=GLOBAL ",
+                "source_frame=7 ",
+                "answered_filter=GLOBAL ",
+                answered,
+            ] {
+                assert!(lines[0].contains(field), "{case}: {field}: {}", lines[0]);
+            }
+        }
+    }
+
+    /// A shard that covers its whole application has the address GLOBAL
+    /// records under, so its lines name both.
+    #[test]
+    fn a_source_is_named_by_the_places_it_may_be_in() {
+        assert_eq!(source_name(&FILTER, &SOURCE), hex::encode(SOURCE));
+        assert_eq!(source_name(&FILTER, &APPLICATION), "GLOBAL");
+        assert_eq!(
+            source_name(&APPLICATION, &APPLICATION),
+            "GLOBAL or this shard"
+        );
     }
 }

@@ -1265,6 +1265,12 @@ pub(crate) fn init(
                 });
             Ok(quil_engine::thread_worker::WorkerOwnedDeps {
                 delivery_frame_source,
+                global_delivery_source: falcon_sk_for_builder.clone().map(|key| {
+                    crate::storage_history::global_requests_from_pool(
+                        archive_pool_for_builder.clone(),
+                        key,
+                    )
+                }),
                 storage_history_source: falcon_sk_for_builder.clone().map(|key| {
                     crate::storage_history::from_pool(archive_pool_for_builder.clone(), key)
                 }),

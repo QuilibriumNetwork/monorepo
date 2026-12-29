@@ -243,6 +243,9 @@ pub struct WorkerOwnedDeps {
     /// Fetches certified frames of other shards, for the outputs this shard
     /// owns but did not execute (see `AppEngineDeps::delivery_frame_source`).
     pub delivery_frame_source: Option<crate::app_engine::DeliveryFrameSource>,
+    /// Fetches the GLOBAL frames that executed outputs this shard owns, once
+    /// this node no longer holds their requests.
+    pub global_delivery_source: Option<crate::app_engine::GlobalDeliverySource>,
     pub storage_history_source: Option<crate::storage_history::GlobalVertexProofSource>,
     /// Archive source of a predecessor's outgoing records for successor checks.
     pub outgoing_history_source: Option<crate::app_handoff::OutgoingHistorySource>,
@@ -1070,6 +1073,8 @@ impl ThreadWorkerManager {
                                                         owned.as_ref().and_then(|o| o.historical_committee_source.clone()),
                                                     ).with_global_anchor_source(
                                                         owned.as_ref().and_then(|o| o.global_anchor_source.clone()),
+                                                    ).with_global_delivery_source(
+                                                        owned.as_ref().and_then(|o| o.global_delivery_source.clone()),
                                                     );
 
                                                     // Tell the master a shard engine just came online.
@@ -2182,6 +2187,7 @@ mod tests {
                 shard_syncer: None,
                 unified_cutover_hook: None,
                 delivery_frame_source: None,
+                global_delivery_source: None,
                 storage_history_source: None,
                 outgoing_history_source: None,
                 historical_committee_source: None,

@@ -277,6 +277,7 @@ pub struct WorkerOnlyNode {
     storage_history_source: Option<crate::storage_history::GlobalVertexProofSource>,
     global_anchor_source: Option<crate::global_anchor::GlobalAnchorSource>,
     delivery_frame_source: Option<crate::app_engine::DeliveryFrameSource>,
+    global_delivery_source: Option<crate::app_engine::GlobalDeliverySource>,
     outgoing_history_source: Option<crate::app_handoff::OutgoingHistorySource>,
     /// Cooldown frame to avoid sync-storms: after a sync attempt,
     /// skip further attempts until frame_number >= cooldown_until.
@@ -875,6 +876,7 @@ impl WorkerOnlyNode {
             storage_history_source: None,
             global_anchor_source: None,
             delivery_frame_source: None,
+            global_delivery_source: None,
             outgoing_history_source: None,
             sync_cooldown_until: std::sync::atomic::AtomicU64::new(0),
             latest_prover_tree_anchor: std::sync::Mutex::new(Vec::new()),
@@ -950,6 +952,16 @@ impl WorkerOnlyNode {
         source: crate::app_engine::DeliveryFrameSource,
     ) -> Self {
         self.delivery_frame_source = Some(source);
+        self
+    }
+
+    /// Wire the archive source of the GLOBAL frames that pending deliveries
+    /// read their bytes from.
+    pub fn with_global_delivery_source(
+        mut self,
+        source: crate::app_engine::GlobalDeliverySource,
+    ) -> Self {
+        self.global_delivery_source = Some(source);
         self
     }
 
@@ -1513,6 +1525,7 @@ impl WorkerOnlyNode {
             .with_storage_history_source(self.storage_history_source.clone())
             .with_outgoing_history_source(self.outgoing_history_source.clone())
             .with_global_anchor_source(self.global_anchor_source.clone())
+            .with_global_delivery_source(self.global_delivery_source.clone())
             .with_historical_committee_source(
                 self.config
                     .channel_factory

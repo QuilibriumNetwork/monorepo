@@ -3184,12 +3184,19 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 .unwrap_or_else(|| manager.crdt());
             let clock_store = self.clock_store.clone();
             let fetched = self.delivery_operations.clone();
-            // From the frame of the shard that executed it: this shard's own
-            // on a whole-application shard, another's on a split one, whose
-            // operations a node fetches ahead of time
+            let globals = self.global_anchor_store.clone();
+            // From the frame that executed it: this shard's own on a
+            // whole-application shard, another's on a split one, or GLOBAL's.
+            // A node fetches ahead of time the operations of those it lacks
             // (`crate::delivery_sources`).
             let operation = move |source_filter: &[u8], source_frame: u64, tx_id: &[u8; 32]| {
-                fetched.operation(clock_store.as_ref(), source_filter, source_frame, tx_id)
+                fetched.operation(
+                    clock_store.as_ref(),
+                    globals.as_ref(),
+                    source_filter,
+                    source_frame,
+                    tx_id,
+                )
             };
             match manager.coin_deliveries(
                 global,
@@ -3844,6 +3851,21 @@ impl crate::cw_app_seams::AppConsensusTransport for EngineCwTransport {
     }
 }
 
+/// Fetches one whole GLOBAL frame by its number, for the operations of the
+/// deliveries it is the source of. Nothing vouches for the frame: an
+/// operation's id does for its bytes ([`crate::delivery_sources`]).
+pub type GlobalDeliverySource = Arc<
+    dyn Fn(
+            u64,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Option<quil_types::proto::global::GlobalFrame>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
 /// Dependencies required to construct an AppConsensusEngine.
 /// Fetches one certified app-shard frame by `(filter, frame number)`.
 pub type DeliveryFrameSource = Arc<
@@ -4341,6 +4363,9 @@ pub struct AppConsensusEngine {
     /// Fetches certified frames of shards this node does not hold, so their
     /// committed outputs can be delivered here.
     delivery_frame_source: Option<DeliveryFrameSource>,
+    /// Fetches the GLOBAL frames this node no longer holds whole, for the
+    /// outputs GLOBAL executed that are delivered here.
+    global_delivery_source: Option<GlobalDeliverySource>,
     /// Those fetches, run off the select loop ([`crate::delivery_sources`]).
     delivery_sources: crate::delivery_sources::DeliverySources,
     // NOTE: `global_anchor_store` (added below near `clock_store`) resolves the
@@ -4872,6 +4897,7 @@ impl AppConsensusEngine {
                 ))
             }),
             delivery_frame_source: deps.delivery_frame_source,
+            global_delivery_source: None,
             delivery_sources: Default::default(),
             unified_cutover_hook: deps.unified_cutover_hook,
             execution_engine: deps.execution_engine,
@@ -8390,6 +8416,13 @@ impl AppConsensusEngine {
         self
     }
 
+    /// Wire the archive source of the GLOBAL frames that pending deliveries
+    /// read their bytes from.
+    pub fn with_global_delivery_source(mut self, source: Option<GlobalDeliverySource>) -> Self {
+        self.global_delivery_source = source;
+        self
+    }
+
     pub fn with_global_anchor_source(
         mut self,
         source: Option<crate::global_anchor::GlobalAnchorSource>,
@@ -10333,16 +10366,21 @@ impl AppConsensusEngine {
     /// the operations those deliveries need are kept, in memory. On a
     /// whole-application shard every source is a frame this node already has
     /// and nothing is fetched; on a split one the sources are other shards'
-    /// frames, which only an archive holds. A frame that does not arrive
+    /// frames, which only an archive holds, and GLOBAL's, whose requests this
+    /// node keeps for a while only. A frame that does not arrive
     /// leaves the delivery waiting. Waits for neither the store nor
     /// the network: the sweep's reads and fetches run beside the select loop
     /// ([`crate::delivery_sources`]).
     fn fetch_delivery_sources(&mut self) {
-        let (Some(manager), Some(fetch)) = (
+        let (Some(manager), Some(shard)) = (
             self.execution_engine.clone(),
             self.delivery_frame_source.clone(),
         ) else {
             return;
+        };
+        let fetch = crate::delivery_sources::SourceFetch {
+            shard,
+            global: self.global_delivery_source.clone(),
         };
         let Some(global) = self
             .storage_source_hypergraph
@@ -10353,6 +10391,7 @@ impl AppConsensusEngine {
             return;
         };
         let (filter, clock_store) = (self.filter.clone(), self.clock_store.clone());
+        let globals = self.global_anchor_store.clone();
         let fetched = self.delivery_sources.operations();
         let executed = manager.clone();
         let delivers: crate::delivery_sources::Delivers =
@@ -10363,16 +10402,19 @@ impl AppConsensusEngine {
             let census = manager
                 .pending_delivery_census(global, &filter)
                 .map_err(|error| error.to_string())?;
-            // Already here: the operations fetched earlier, and this shard's
-            // own frames; a held frame without the operation is asked for
-            // again.
+            // Already here: the operations fetched earlier, this shard's own
+            // frames and GLOBAL's newest; a held frame without the operation
+            // is asked for again.
             Ok(crate::delivery_sources::Backlog::of(
                 census,
                 &fetched,
                 |source, frame_number| {
-                    clock_store
-                        .get_shard_clock_frame(source, frame_number, false)
-                        .ok()
+                    crate::delivery_sources::held_operation_ids(
+                        clock_store.as_ref(),
+                        globals.as_ref(),
+                        source,
+                        frame_number,
+                    )
                 },
             ))
         });
