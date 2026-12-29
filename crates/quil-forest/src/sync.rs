@@ -46,6 +46,13 @@ pub enum SubtreeSyncAnchor {
     SubtreeRoot([u8; 32]),
 }
 
+/// A node or value a tree names and its store does not hold: retention
+/// removed it, or it was lost. Never a read that failed, which leaves open
+/// whether it is held.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NotHeld(pub(crate) &'static str);
+
 /// A tree reader that can answer many reads in one round trip. The diff walk
 /// asks for a whole chunk of differing children (and of transferring leaves'
 /// values) at once: a remote source turns each chunk into a few batched
@@ -247,8 +254,7 @@ fn fetch_children<S: BatchTreeReader, T: BatchTreeReader>(
     let mut t_nodes = t_nodes.into_iter();
     let mut pairs = Vec::with_capacity(children.len());
     for (child, s_node) in children.into_iter().zip(s_nodes) {
-        let s_node =
-            s_node.ok_or_else(|| anyhow::anyhow!("sync: source is missing a child node"))?;
+        let s_node = s_node.ok_or(NotHeld("sync: source is missing a child node"))?;
         anyhow::ensure!(
             node_hash(&s_node) == child.hash,
             "sync: child does not hash into its parent"
@@ -273,7 +279,9 @@ fn authenticated_value<R: TreeReader>(
     version: Version,
     leaf: &LeafNode,
 ) -> anyhow::Result<OwnedValue> {
-    let value = reader.get_value(version, leaf.key_hash())?;
+    let value = reader
+        .get_value_option(version, leaf.key_hash())?
+        .ok_or(NotHeld("sync: source is missing a leaf value"))?;
     let reconstructed = LeafNode::new(leaf.key_hash(), ValueHash::with::<sha2::Sha256>(&value));
     anyhow::ensure!(
         reconstructed == *leaf,
@@ -396,8 +404,7 @@ fn walk<S: BatchTreeReader, T: BatchTreeReader>(
             "sync: source answered a different number of values"
         );
         for ((_, leaf), value) in leaves.into_iter().zip(values) {
-            let value =
-                value.ok_or_else(|| anyhow::anyhow!("sync: source is missing a leaf value"))?;
+            let value = value.ok_or(NotHeld("sync: source is missing a leaf value"))?;
             let reconstructed =
                 LeafNode::new(leaf.key_hash(), ValueHash::with::<sha2::Sha256>(&value));
             anyhow::ensure!(
@@ -478,7 +485,9 @@ fn descend_nibbles<R: TreeReader>(
             None => return Ok(None),
         };
         cur_key = cur_key.gen_child_node_key(cver, nibble);
-        cur_node = reader.get_node(&cur_key)?;
+        cur_node = reader
+            .get_node_option(&cur_key)?
+            .ok_or(NotHeld("subtree sync: a node above the subtree is missing"))?;
         // Authenticate: the fetched child must hash to what the (already-trusted)
         // parent committed for it — chaining trust from the pinned root down.
         if node_hash(&cur_node) != chash {

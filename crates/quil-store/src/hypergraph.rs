@@ -3789,6 +3789,7 @@ mod tests {
                     0,
                     &[],
                     Some(SubtreeSyncAnchor::AppRoot(root)),
+                    None,
                 )
                 .unwrap();
             assert_eq!(plan.remaining().len(), 3);
@@ -3850,6 +3851,7 @@ mod tests {
                 0,
                 &[],
                 Some(SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         for key in (1..=3).filter(|key| *key != first) {
@@ -3899,6 +3901,7 @@ mod tests {
                     0,
                     &[],
                     Some(SubtreeSyncAnchor::AppRoot(root)),
+                    None,
                 )
                 .unwrap();
             assert_eq!(repair.remaining().len(), 3);
@@ -3916,6 +3919,7 @@ mod tests {
                     0,
                     &[],
                     Some(SubtreeSyncAnchor::AppRoot(root)),
+                    None,
                 )
                 .unwrap();
             assert_eq!(
@@ -3935,7 +3939,8 @@ mod tests {
                         &app,
                         0,
                         &[],
-                        Some(SubtreeSyncAnchor::AppRoot(root))
+                        Some(SubtreeSyncAnchor::AppRoot(root)),
+                        None
                     )
                     .unwrap()
                     .remaining()
@@ -3964,6 +3969,7 @@ mod tests {
                 1,
                 &[],
                 Some(SubtreeSyncAnchor::AppRoot(removed_root)),
+                None,
             )
             .unwrap();
         assert_eq!(removal.remaining().len(), 1);
@@ -3989,6 +3995,7 @@ mod tests {
                 0,
                 &[],
                 Some(SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         let downloaded = blobs(&stale, 1);
@@ -4012,7 +4019,8 @@ mod tests {
                 &app,
                 0,
                 &[],
-                Some(SubtreeSyncAnchor::AppRoot(root))
+                Some(SubtreeSyncAnchor::AppRoot(root)),
+                None
             )
             .is_err());
         assert_eq!(
@@ -4082,7 +4090,7 @@ mod tests {
                 let before = target.serve_forest_head(&app, phase).unwrap();
                 old_version = before.0;
                 let mut plan = target
-                    .prepare_phase_sync(&reader, version, &app, phase, &[], anchor)
+                    .prepare_phase_sync(&reader, version, &app, phase, &[], anchor, None)
                     .unwrap();
                 assert_eq!(plan.remaining()[0], (extra.data_address, None));
                 assert!(target
@@ -4114,7 +4122,7 @@ mod tests {
                 assert!(read(&target, &extra).unwrap().is_none());
                 assert_eq!(read(&target, &common).unwrap(), Some(b"stale".to_vec()));
                 let mut plan = target
-                    .prepare_phase_sync(&reader, version, &app, phase, &[], anchor)
+                    .prepare_phase_sync(&reader, version, &app, phase, &[], anchor, None)
                     .unwrap();
                 assert_eq!(plan.remaining().len(), 2);
                 let blobs = plan
@@ -4151,7 +4159,7 @@ mod tests {
                 Some(b"noncanonical join".to_vec())
             );
             assert!(target
-                .prepare_phase_sync(&reader, version, &app, phase, &[], anchor)
+                .prepare_phase_sync(&reader, version, &app, phase, &[], anchor, None)
                 .unwrap()
                 .remaining()
                 .is_empty());

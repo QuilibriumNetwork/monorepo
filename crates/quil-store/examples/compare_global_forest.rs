@@ -213,6 +213,7 @@ fn inspect(
         phase_idx,
         &[],
         Some(SubtreeSyncAnchor::AppRoot(source_root)),
+        None,
     ) {
         Ok(plan) => json!({"matches": true, "updates": plan.remaining().len(),
             "deletions": plan.remaining().iter().filter(|(_, value)| value.is_none()).count()}),

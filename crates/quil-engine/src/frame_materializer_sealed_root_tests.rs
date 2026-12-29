@@ -749,7 +749,7 @@ fn a_sealed_state_a_sync_brought_is_indexed_when_carried_again() {
         quil_forest::Forest::with_namespace(source_db.inner(), quil_store::FOREST_NAMESPACE);
     let reader = forest.shard_phase_reader(&app, quil_forest::PHASES[0]);
     let mut plan = crdt
-        .prepare_phase_sync(&reader, version, &app, 0, &[], None)
+        .prepare_phase_sync(&reader, version, &app, 0, &[], None, None)
         .unwrap();
     crdt.apply_sync_chunk(&mut plan, &[1u64.to_be_bytes().to_vec()])
         .unwrap();

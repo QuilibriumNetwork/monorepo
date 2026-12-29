@@ -21,6 +21,7 @@ use quil_execution::global_intrinsic::handoff::{
     self, schedule, CertificateSubmission, CommittedView, Status,
 };
 use quil_execution::token_intrinsic::proof_unanswered;
+use quil_forest::subtree_proof::holds_shard_roots;
 use quil_hypergraph::HypergraphCrdt;
 use quil_types::error::{QuilError, Result};
 use quil_types::store::ClockStore;
@@ -1708,7 +1709,7 @@ fn header_state_roots(header: &quil_types::proto::global::FrameHeader) -> Result
 
 /// A rewind refused because its target state is not retained here: a
 /// member that pruned it, or never held it.
-fn not_retained(error: &QuilError) -> bool {
+pub(crate) fn not_retained(error: &QuilError) -> bool {
     matches!(error, QuilError::ExecutionUnavailable(_))
         && error.to_string().contains("not retained here")
 }
@@ -2013,7 +2014,9 @@ fn rewind_looked_through(
         }
     }
     let roots = header_state_roots(&first)?;
-    if checkpoint.state_roots != [[0; 32]; 4] && roots != checkpoint.state_roots {
+    if checkpoint.state_roots != [[0; 32]; 4]
+        && !holds_shard_roots(&session.filter, &roots, &checkpoint.state_roots)
+    {
         return unrewindable(
             "local frame after the checkpoint starts from state other than the checkpoint's",
             None,
@@ -2168,7 +2171,9 @@ pub fn successor_state_matches_held(
                 }
                 continue;
             }
-            if checkpoint.state_roots != [[0; 32]; 4] && local.roots != checkpoint.state_roots {
+            if checkpoint.state_roots != [[0; 32]; 4]
+                && !holds_shard_roots(&session.filter, &local.roots, &checkpoint.state_roots)
+            {
                 return Err(QuilError::Consensus(
                     "local state differs from the predecessor's fenced checkpoint".into(),
                 ));
@@ -2241,7 +2246,7 @@ pub fn successor_state_matches_held(
             }
         }
         if cursor == checkpoint.frame {
-            if local.roots != checkpoint.state_roots {
+            if !holds_shard_roots(&session.filter, &local.roots, &checkpoint.state_roots) {
                 // This member does not hold the state its predecessor sealed
                 // (it never held the range, or holds another version). As a
                 // recoverable gap it requests the shard sync, which installs
@@ -2343,7 +2348,9 @@ pub fn sealed_state_mismatch(
             ))?
             .and_then(|bytes| bytes.as_slice().try_into().ok().map(u64::from_be_bytes))
             .unwrap_or(0);
-        if cursor == checkpoint.frame && local.roots != checkpoint.state_roots {
+        if cursor == checkpoint.frame
+            && !holds_shard_roots(filter, &local.roots, &checkpoint.state_roots)
+        {
             return Ok(Some(SealedStateMismatch {
                 generation: source.generation,
                 frame: checkpoint.frame,
@@ -2956,7 +2963,8 @@ pub fn inherited_base(
     let anchors = origin_anchors(global, filter)?;
     let mut state_held = !anchors.is_empty();
     for (source, roots) in &anchors {
-        state_held = state_held && shard.capture_committed_shard(source)?.roots == *roots;
+        state_held = state_held
+            && holds_shard_roots(source, &shard.capture_committed_shard(source)?.roots, roots);
     }
     let frame_held = holds_base_frame(clock, &session, &digest).unwrap_or_else(|error| {
         // Not held: the recovery fetches it and stores it anew.
@@ -4836,6 +4844,7 @@ pub(crate) mod successor_tests {
                 0,
                 &[],
                 Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         let blob = |key: &[u8; 32]| {
@@ -8132,8 +8141,18 @@ pub(crate) mod successor_tests {
     }
 
     fn ended_at_base_runs(sealed: bool, runs: u64) -> EndedAtBase {
+        ended_at_base_on(vec![0x02; 32], sealed, runs, |roots| roots)
+    }
+
+    /// [`ended_at_base_runs`] of shard `filter`, whose seal names its roots as
+    /// `seal_roots` gives them.
+    fn ended_at_base_on(
+        filter: Vec<u8>,
+        sealed: bool,
+        runs: u64,
+        seal_roots: fn([[u8; 32]; 4]) -> [[u8; 32]; 4],
+    ) -> EndedAtBase {
         let (global, state) = global_state();
-        let filter = vec![0x02; 32];
         let (source, signers, request) = closing_session(&global, &state, &filter);
         let clock_db = quil_store::RocksDb::open_in_memory().unwrap();
         let clock = quil_store::RocksClockStore::new(clock_db.inner());
@@ -8176,7 +8195,7 @@ pub(crate) mod successor_tests {
                     frame: 3,
                     view: 5,
                     digest,
-                    state_roots: roots,
+                    state_roots: seal_roots(roots),
                     history_root: history,
                 },
             };
@@ -8521,6 +8540,57 @@ pub(crate) mod successor_tests {
         let outcome =
             fence_rewind(&ended.global, &ended.shard, &ended.clock, &ended.successor).unwrap();
         assert!(matches!(outcome, FenceRewind::Rewound(3)), "{outcome:?}");
+        ended.assert_rewound();
+    }
+
+    /// `roots` with the other form of each empty one, which a member holding
+    /// other siblings of the shard reads.
+    fn other_empty_form(roots: [[u8; 32]; 4]) -> [[u8; 32]; 4] {
+        assert!(roots.contains(&[0; 32]), "a phase is empty");
+        roots.map(|root| {
+            if root == [0; 32] {
+                quil_forest::subtree_proof::EMPTY_ROOT
+            } else {
+                root
+            }
+        })
+    }
+
+    /// A shard that is part of an application, holding [`location`] 1 and 2.
+    fn part_filter() -> Vec<u8> {
+        quil_forest::encode_shard_bit_path(&[0x02; 32], &[false; 6])
+    }
+
+    // The checkpoint was sealed by members whose empty phases read in the
+    // other form: this member holds the sealed state.
+    #[test]
+    fn a_seal_naming_the_other_empty_form_is_held() {
+        let ended = ended_at_base_on(part_filter(), true, 1, other_empty_form);
+        assert_eq!(
+            sealed_state_mismatch(&ended.global, &ended.shard, &ended.filter).unwrap(),
+            None,
+            "SEAL-FORM-REFUSED"
+        );
+        successor_state_matches(&ended.global, &ended.shard, &ended.clock, &ended.successor)
+            .expect("SEAL-FORM-UNMATCHED");
+    }
+
+    // The ended session's first frame names the checkpoint's state in the
+    // other empty form: its frames are rewound like any other of it.
+    #[test]
+    fn frames_naming_the_other_empty_form_are_rewound_to_the_checkpoint() {
+        let ended = ended_at_base_on(part_filter(), true, 1, |roots| roots);
+        ended.frames(ended.ended.genesis, |header| {
+            header.state_roots = other_empty_form(ended.roots)
+                .iter()
+                .map(|root| root.to_vec())
+                .collect();
+        });
+        let outcome = ended.outcome();
+        assert!(
+            matches!(outcome, FenceRewind::Rewound(3)),
+            "FORM-NOT-REWOUND: {outcome:?}"
+        );
         ended.assert_rewound();
     }
 

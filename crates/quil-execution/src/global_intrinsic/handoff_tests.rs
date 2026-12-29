@@ -1014,6 +1014,7 @@ fn committed_view_from_before_a_global_sync_is_served_while_it_installs_its_chun
             0,
             &[],
             Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+            None,
         )
         .unwrap();
     assert_eq!(plan.remaining().len(), 3);

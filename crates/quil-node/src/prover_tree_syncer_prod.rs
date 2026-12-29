@@ -16,7 +16,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tracing::{info, warn};
 
-use quil_engine::prover_tree_syncer::{ArchivePicker, ProverTreeSyncer};
+use quil_engine::prover_tree_syncer::{ArchivePicker, ProverTreeSyncer, ShardRewind};
+use quil_forest::subtree_proof::holds_phase_root;
 use quil_rpc::ArchiveClient;
 use quil_types::error::{QuilError, Result};
 
@@ -46,7 +47,7 @@ pub struct ProdProverTreeSyncer {
     pub discover_archives_from_master: bool,
 }
 
-use crate::forest_sync::{is_empty_phase_root, phase_anchor};
+use crate::forest_sync::{is_empty_phase_root, phase_anchor, Removing};
 use crate::sync_spent::root_read;
 
 /// Add the archive endpoints this worker's master discovered to `pool`,
@@ -1457,15 +1458,19 @@ impl ProdProverTreeSyncer {
         addr: &str,
         shard_id: Vec<u8>,
         expected_roots: &[Vec<u8>],
+        removing: Option<&Removing>,
     ) -> Result<bool> {
         let expected =
             std::array::from_fn(|phase| expected_roots.get(phase).map_or(&[][..], Vec::as_slice));
-        Ok(crate::forest_sync::sync_shard_phases_verified(
+        Ok(crate::forest_sync::sync_shard_phases(
             addr,
             &self.falcon_signing_key,
             self.crdt.clone(),
             &shard_id,
             expected,
+            false,
+            None,
+            removing,
         )
         .await?
         .is_some())
@@ -1581,6 +1586,7 @@ impl ProdProverTreeSyncer {
         addr: &str,
         filter: &[u8],
         expected_roots: &[Vec<u8>],
+        removing: Option<&Removing>,
     ) -> Result<bool> {
         let bits = self.crdt.canonical_bits_for_filter(filter).ok_or_else(|| {
             QuilError::InvalidArgument("invalid shard filter for subtree sync".into())
@@ -1600,6 +1606,18 @@ impl ProdProverTreeSyncer {
                 .as_ref()
                 .is_some_and(|root| is_empty_phase_root(root))
             {
+                if let Some(removing) = removing {
+                    crate::forest_sync::empty_subtree_phase(
+                        &self.crdt,
+                        app,
+                        filter,
+                        phase,
+                        bits.clone(),
+                        removing,
+                    )
+                    .await?;
+                    continue;
+                }
                 let (set, phase_name) = crate::forest_sync::phase_strs(phase);
                 let local = self
                     .crdt
@@ -1663,6 +1681,7 @@ impl ProdProverTreeSyncer {
                 source_version,
                 bits.clone(),
                 pinned,
+                removing,
             )
             .await?;
             if pinned.is_some_and(|expected| got != expected) {
@@ -1740,7 +1759,7 @@ impl ProdProverTreeSyncer {
                 // Unreadable/malformed state is not an authenticated empty tree.
                 return false;
             }
-            if local.as_slice() != expected_roots[phase as usize].as_slice() {
+            if !holds_phase_root(filter, &local, &expected_roots[phase as usize]) {
                 return false;
             }
             if !is_empty_phase_root(&local)
@@ -1776,7 +1795,7 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
         let addr = self.resolve_addr().await?;
         info!(archive = %addr, "syncing global prover tree from archive (forest diff)");
         let synced = self
-            .sync_single_shard(&addr, vec![0xffu8; 32], expected_roots)
+            .sync_single_shard(&addr, vec![0xffu8; 32], expected_roots, None)
             .await;
         // As for a shard tree: the next attempt starts at another archive.
         if !matches!(synced, Ok(true))
@@ -1790,41 +1809,39 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
     }
 
     async fn sync_shard_tree(&self, filter: &[u8], expected_roots: &[Vec<u8>]) -> Result<bool> {
-        let attempt = async {
-            // Skip when already caught up (works for single-shard and QUIL
-            // split). An interrupted download listed over such a subtree
-            // ends with it.
-            if self.caught_up_to_anchor(filter, expected_roots)
-                && self.settle_incomplete(filter, expected_roots).await?
-            {
-                return Ok(true);
-            }
-            // Counted in the archive's share, untimed: a tree takes minutes.
-            let (addr, share) = self.shard_source().await?;
-            let synced = self
-                .sync_shard_tree_from(&addr, filter, expected_roots)
-                .await;
-            // A turn handed back at its hold limit is no failure of the
-            // archive.
-            if !matches!(synced, Ok(true))
-                && !synced
-                    .as_ref()
-                    .is_err_and(quil_engine::worker_execution::turn_spent)
-            {
-                // The next attempt starts at another archive when one is
-                // known; what this one installed stays.
-                source_failed(&addr);
-                share.given_up();
-            } else {
-                share.answered();
-            }
-            // A phase pinned empty downloads nothing and so unlists nothing.
-            if matches!(synced, Ok(true)) {
-                self.settle_incomplete(filter, expected_roots).await?;
-            }
-            synced
-        };
-        crate::sync_spent::shard_sync(filter, attempt).await
+        crate::sync_spent::shard_sync(
+            filter,
+            self.sync_shard_tree_removing(filter, expected_roots, None),
+        )
+        .await
+    }
+
+    async fn rewind_shard_tree(
+        &self,
+        filter: &[u8],
+        expected_roots: &[Vec<u8>],
+    ) -> Result<ShardRewind> {
+        if self.caught_up_to_anchor(filter, expected_roots)
+            && self.settle_incomplete(filter, expected_roots).await?
+        {
+            return Ok(ShardRewind::Held { removed: 0 });
+        }
+        quil_engine::prover_tree_syncer::rewind_shard_state(&self.crdt, filter, expected_roots)
+            .await
+    }
+
+    async fn replace_shard_tree(
+        &self,
+        filter: &[u8],
+        expected_roots: &[Vec<u8>],
+    ) -> Result<Option<usize>> {
+        let removing = Removing::to(expected_roots);
+        let synced = crate::sync_spent::shard_sync(
+            filter,
+            self.sync_shard_tree_removing(filter, expected_roots, Some(&removing)),
+        )
+        .await?;
+        Ok(synced.then(|| removing.removed()))
     }
 
     async fn get_app_shard_frame(
@@ -2427,6 +2444,7 @@ impl ProdProverTreeSyncer {
                 version,
                 bits.to_vec(),
                 Some(*root),
+                None,
             )
             .await?;
             if got != *root {
@@ -2447,11 +2465,52 @@ impl ProdProverTreeSyncer {
         })
     }
 
+    /// [`ProverTreeSyncer::sync_shard_tree`]; with `removing`,
+    /// [`ProverTreeSyncer::replace_shard_tree`].
+    async fn sync_shard_tree_removing(
+        &self,
+        filter: &[u8],
+        expected_roots: &[Vec<u8>],
+        removing: Option<&Removing>,
+    ) -> Result<bool> {
+        // Skip when already caught up (works for single-shard and QUIL split).
+        // An interrupted download listed over such a subtree ends with it.
+        if self.caught_up_to_anchor(filter, expected_roots)
+            && self.settle_incomplete(filter, expected_roots).await?
+        {
+            return Ok(true);
+        }
+        // Counted in the archive's share, untimed: a tree takes minutes.
+        let (addr, share) = self.shard_source().await?;
+        let synced = self
+            .sync_shard_tree_from(&addr, filter, expected_roots, removing)
+            .await;
+        // A turn handed back at its hold limit is no failure of the archive.
+        if !matches!(synced, Ok(true))
+            && !synced
+                .as_ref()
+                .is_err_and(quil_engine::worker_execution::turn_spent)
+        {
+            // The next attempt starts at another archive when one is known;
+            // what this one installed stays.
+            source_failed(&addr);
+            share.given_up();
+        } else {
+            share.answered();
+        }
+        // A phase pinned empty downloads nothing and so unlists nothing.
+        if matches!(synced, Ok(true)) {
+            self.settle_incomplete(filter, expected_roots).await?;
+        }
+        synced
+    }
+
     async fn sync_shard_tree_from(
         &self,
         addr: &str,
         filter: &[u8],
         expected_roots: &[Vec<u8>],
+        removing: Option<&Removing>,
     ) -> Result<bool> {
         let n = filter.len().min(32);
         let mut l2 = [0u8; 32];
@@ -2471,11 +2530,13 @@ impl ProdProverTreeSyncer {
             if prefix_bytes.is_empty() {
                 info!(%addr, filter = %hex::encode(filter), "syncing app tree (unified, whole tree)");
                 return self
-                    .sync_single_shard(addr, l2.to_vec(), expected_roots)
+                    .sync_single_shard(addr, l2.to_vec(), expected_roots, removing)
                     .await;
             }
             info!(%addr, filter = %hex::encode(filter), "syncing shard subtree (unified, range diff — only this prefix)");
-            return self.sync_shard_subtree(addr, filter, expected_roots).await;
+            return self
+                .sync_shard_subtree(addr, filter, expected_roots, removing)
+                .await;
         }
         // QUIL splits 64-way: its state lives in sub-shard trees (app‖prefix),
         // verified as a set via the aggregation binding (all 4 phases).
@@ -2484,7 +2545,7 @@ impl ProdProverTreeSyncer {
             return self.sync_split_shard(addr, l2, expected_roots).await;
         }
         info!(%addr, filter = %hex::encode(filter), "syncing app-shard tree (forest diff, single-shard)");
-        self.sync_single_shard(addr, l2.to_vec(), expected_roots)
+        self.sync_single_shard(addr, l2.to_vec(), expected_roots, removing)
             .await
     }
 }
@@ -3141,6 +3202,216 @@ mod archive_routing_tests {
         assert!(
             !crdt.sync_incomplete(&app, &[]).unwrap(),
             "a_download_ends_the_listing_of_an_empty_phase"
+        );
+    }
+
+    /// Trees over a store of their own; `tree_syncer` reads for them.
+    fn versioned_tree() -> (
+        quil_store::RocksDb,
+        Arc<quil_store::RocksHypergraphStore>,
+        Arc<quil_hypergraph::HypergraphCrdt>,
+    ) {
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            store.clone(),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        ));
+        crdt.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        crdt.set_unified_tree(true);
+        (db, store, crdt)
+    }
+
+    fn tree_syncer(
+        archive: String,
+        hg_store: Arc<quil_store::RocksHypergraphStore>,
+        crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
+    ) -> ProdProverTreeSyncer {
+        ProdProverTreeSyncer {
+            master_stream_addr: archive,
+            hg_store,
+            crdt: crdt.clone(),
+            falcon_signing_key: quil_p2p::generate_falcon_signing_key(),
+            archive_pool: None,
+            discover_archives_from_master: false,
+        }
+    }
+
+    fn leaf_at(app: [u8; 32], first: u8, byte: u8) -> quil_hypergraph::Location {
+        let mut data_address = [byte; 32];
+        data_address[0] = first;
+        quil_hypergraph::Location {
+            app_address: app,
+            data_address,
+        }
+    }
+
+    fn pinned_roots(crdt: &quil_hypergraph::HypergraphCrdt, filter: &[u8]) -> Vec<Vec<u8>> {
+        let roots = crdt.capture_committed_shard(filter).unwrap().roots;
+        roots.map(|root| root.to_vec()).to_vec()
+    }
+
+    /// A state retained here is put back with no archive in reach.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_state_retained_here_is_put_back_without_an_archive() {
+        let app = [6u8; 32];
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (_db, store, crdt) = versioned_tree();
+        crdt.add_vertex(&leaf_at(app, 1, 1), b"one").unwrap();
+        crdt.commit(1).unwrap();
+        let roots = pinned_roots(&crdt, &app);
+        crdt.add_vertex(&leaf_at(app, 1, 2), b"two").unwrap();
+        crdt.commit(2).unwrap();
+        let syncer = tree_syncer(closed.local_addr().unwrap().to_string(), store, &crdt);
+        assert!(
+            matches!(
+                syncer.rewind_shard_tree(&app, &roots).await,
+                Ok(ShardRewind::Held { removed: 1 })
+            ),
+            "NOT-PUT-BACK"
+        );
+        assert_eq!(pinned_roots(&crdt, &app), roots, "NOT-PUT-BACK");
+    }
+
+    /// A state never held here comes from an archive over the wire, without
+    /// the leaves past it and with a phase it has empty emptied; the sibling
+    /// shard's leaves stay. A shard's sync alone removes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_archive_replaces_a_prefix_and_leaves_its_sibling() {
+        let app = [6u8; 32];
+        let filter = quil_forest::encode_shard_bit_path(&app, &[false]);
+        let (_source_db, _, source) = versioned_tree();
+        source.add_vertex(&leaf_at(app, 1, 1), b"one").unwrap();
+        source.add_vertex(&leaf_at(app, 1, 4), b"four").unwrap();
+        source.commit(1).unwrap();
+        let roots = pinned_roots(&source, &filter);
+
+        let (_db, store, crdt) = versioned_tree();
+        let (extra, beside) = (leaf_at(app, 1, 2), leaf_at(app, 0x81, 3));
+        for leaf in [&leaf_at(app, 1, 1), &extra, &beside] {
+            crdt.add_vertex(leaf, b"one").unwrap();
+        }
+        crdt.commit(1).unwrap();
+        // The removes of both shards share a tree, which the state has empty
+        // under this one.
+        crdt.remove_vertex(&leaf_at(app, 1, 1)).unwrap();
+        crdt.remove_vertex(&beside).unwrap();
+        crdt.commit(2).unwrap();
+        let other = quil_forest::encode_shard_bit_path(&app, &[true]);
+        let sibling = pinned_roots(&crdt, &other);
+
+        let syncer = tree_syncer(archive_of(source).await, store, &crdt);
+        assert!(
+            !matches!(syncer.sync_shard_tree(&filter, &roots).await, Ok(true)),
+            "REMOVES-UNASKED"
+        );
+        assert!(
+            crdt.get_vertex_data_checked(&extra).unwrap().is_some(),
+            "REMOVES-UNASKED"
+        );
+        let removed = syncer.replace_shard_tree(&filter, &roots).await;
+        assert!(matches!(removed, Ok(Some(2))), "NOT-REPLACED: {removed:?}");
+        assert_eq!(pinned_roots(&crdt, &filter), roots, "NOT-REPLACED");
+        assert_eq!(pinned_roots(&crdt, &other), sibling, "SIBLING-CHANGED");
+        for (byte, blob) in [(1, &b"one"[..]), (4, b"four")] {
+            assert_eq!(
+                crdt.get_vertex_data_checked(&leaf_at(app, 1, byte))
+                    .unwrap()
+                    .as_deref(),
+                Some(blob),
+                "LEAF-DIFFERS"
+            );
+        }
+    }
+
+    /// A shard whose bits end inside a nibble reads as an emptied tree, not
+    /// as zero, once two siblings hold leaves under that nibble. A phase the
+    /// state has empty is emptied there too, and the phases after it follow.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_archive_replaces_part_of_a_nibble_two_siblings_share() {
+        let app = [6u8; 32];
+        // 0x04 to 0x07; the siblings hold 0x00 to 0x03 and 0x08 to 0x0b.
+        let filter =
+            quil_forest::encode_shard_bit_path(&app, &[false, false, false, false, false, true]);
+        let ours = leaf_at(app, 0x04, 1);
+        let edge = leaf_at(app, 0x05, 2);
+        let (_source_db, _, source) = versioned_tree();
+        source.add_vertex(&ours, b"one").unwrap();
+        source.add_hyperedge(&edge, b"edge").unwrap();
+        source.commit(1).unwrap();
+        let roots = pinned_roots(&source, &filter);
+        assert_eq!(roots[1], [0; 32], "premise: no removes in the state");
+
+        let (_db, store, crdt) = versioned_tree();
+        let beside = [leaf_at(app, 0x01, 3), leaf_at(app, 0x09, 4)];
+        for leaf in [&ours, &beside[0], &beside[1]] {
+            crdt.add_vertex(leaf, b"one").unwrap();
+        }
+        crdt.commit(1).unwrap();
+        for leaf in [&ours, &beside[0], &beside[1]] {
+            crdt.remove_vertex(leaf).unwrap();
+        }
+        crdt.commit(2).unwrap();
+        let syncer = tree_syncer(archive_of(source).await, store, &crdt);
+        let replaced = syncer.replace_shard_tree(&filter, &roots).await;
+        assert!(replaced.is_ok(), "NIBBLE-NOT-REPLACED: {replaced:?}");
+        assert_eq!(
+            pinned_roots(&crdt, &filter)[1],
+            b"SPARSE_MERKLE_PLACEHOLDER_HASH__",
+            "premise: the other empty form"
+        );
+        assert!(
+            syncer.caught_up_to_anchor(&filter, &roots),
+            "NIBBLE-NOT-CAUGHT-UP"
+        );
+        assert_eq!(
+            crdt.get_vertex_data_checked(&ours).unwrap().as_deref(),
+            Some(&b"one"[..]),
+            "NIBBLE-NOT-REPLACED"
+        );
+        assert_eq!(
+            crdt.get_hyperedge_data_checked(&edge).unwrap().as_deref(),
+            Some(&b"edge"[..]),
+            "NIBBLE-NOT-REPLACED"
+        );
+        for leaf in &beside {
+            assert_eq!(
+                crdt.get_vertex_data_checked(leaf).unwrap(),
+                None,
+                "NIBBLE-SIBLING-CHANGED"
+            );
+        }
+    }
+
+    /// A phase of a whole application that the state never had is emptied to
+    /// the root of a tree never committed, not to that of an emptied one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_archive_replaces_a_whole_application_with_a_phase_it_never_had() {
+        let app = [6u8; 32];
+        let (_source_db, _, source) = versioned_tree();
+        source.add_vertex(&leaf_at(app, 1, 1), b"one").unwrap();
+        source.commit(1).unwrap();
+        let roots = pinned_roots(&source, &app);
+        assert_eq!(roots[1], [0; 32], "a phase never committed");
+
+        let (_db, store, crdt) = versioned_tree();
+        crdt.add_vertex(&leaf_at(app, 1, 1), b"one").unwrap();
+        crdt.add_vertex(&leaf_at(app, 0x81, 2), b"two").unwrap();
+        crdt.commit(1).unwrap();
+        crdt.remove_vertex(&leaf_at(app, 1, 1)).unwrap();
+        crdt.commit(2).unwrap();
+        let syncer = tree_syncer(archive_of(source).await, store, &crdt);
+        let removed = syncer.replace_shard_tree(&app, &roots).await;
+        assert!(matches!(removed, Ok(Some(2))), "NOT-REPLACED: {removed:?}");
+        assert_eq!(pinned_roots(&crdt, &app), roots, "NOT-REPLACED");
+        assert_eq!(
+            crdt.get_vertex_data_checked(&leaf_at(app, 1, 1)).unwrap(),
+            Some(b"one".to_vec()),
+            "LEAF-DIFFERS"
         );
     }
 

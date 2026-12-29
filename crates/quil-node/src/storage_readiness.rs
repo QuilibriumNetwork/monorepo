@@ -310,6 +310,7 @@ async fn pull(dataset: &Dataset, archive: &str, key: &[u8]) -> anyhow::Result<()
             version,
             bits.clone(),
             Some(*root),
+            None,
         )
         .await?;
         ensure!(

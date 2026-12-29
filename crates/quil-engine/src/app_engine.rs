@@ -19,6 +19,7 @@ use tracing::{debug, error, info, warn};
 use quil_consensus::models::{Identity, State, Unique};
 use quil_execution::global_intrinsic::storage_seat;
 use quil_execution::manager::LongStanding;
+use quil_forest::subtree_proof::holds_phase_root;
 
 use quil_types::consensus::{AppFrameValidator, ProverRegistry};
 use quil_types::crypto::FrameProver;
@@ -9069,7 +9070,7 @@ impl AppConsensusEngine {
             if root.is_empty() {
                 root = vec![0; if hg.has_forest() { 32 } else { 64 }];
             }
-            if root != header.state_roots[i] {
+            if !holds_phase_root(&self.filter, &root, &header.state_roots[i]) {
                 // A lineage replaying onto an empty subtree where the
                 // certified state holds data can never catch up.
                 let empty_local = i == 0
@@ -25177,7 +25178,7 @@ fn first_root_difference(
         .iter()
         .enumerate()
         .find_map(|(i, local)| match declared.get(i) {
-            Some(root) if root == local => None,
+            Some(root) if holds_phase_root(filter, local, root) => None,
             Some(root) => Some((i, short(root), short(local))),
             None => Some((i, String::new(), short(local))),
         })
@@ -38128,6 +38129,28 @@ mod tests {
             "the child's first frame did not materialize"
         );
         assert!(engine.data_ready.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    /// A frame whose empty pre-state is named in the form members with other
+    /// siblings read starts from this worker's empty state: it neither waits
+    /// for a data import nor fails its archive replay.
+    #[tokio::test]
+    async fn a_frame_naming_the_other_empty_form_is_neither_held_nor_refused() {
+        let application = quil_execution::domains::QUIL_TOKEN;
+        let filter = quil_forest::encode_shard_bit_path(&application, &[false, false, false]);
+        let mut engine = sub_shard_worker(&filter).engine;
+        let held = local_state_roots(engine.hypergraph.as_ref().unwrap(), &filter).unwrap();
+        assert_eq!(held, vec![vec![0; 32]; 4]);
+        let named = vec![quil_forest::subtree_proof::EMPTY_ROOT.to_vec(); 4];
+        let hold = engine.hold_for_data_import(1, &named);
+        assert!(hold.is_none(), "FORM-HELD: {hold:?}");
+        let genesis = child_genesis(&filter);
+        engine.commit_shard_clock_head(&genesis, 0).unwrap();
+        let first = archived_frame(&engine, &genesis, 1, &named).await;
+        let replayed = engine
+            .replay_archive_frame_with(first, None, |_| Ok(true))
+            .await;
+        assert!(matches!(replayed, Ok(1)), "FORM-NOT-REPLAYED: {replayed:?}");
     }
 
     /// [`EngineWorker`] whose engine answers whether its recovery installs

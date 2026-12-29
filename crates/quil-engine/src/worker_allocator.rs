@@ -6342,6 +6342,7 @@ mod tests {
                 0,
                 &[],
                 Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         let first = vec![blob(&plan.remaining()[0])];

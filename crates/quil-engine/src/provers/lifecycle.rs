@@ -9542,6 +9542,7 @@ mod proposal_loop_tests {
                 0,
                 &[],
                 Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         let (key, leaf) = plan.remaining()[0].clone();
@@ -18736,6 +18737,7 @@ mod proposal_loop_tests {
                 0,
                 &[],
                 Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         let (key, leaf) = plan.remaining()[0].clone();

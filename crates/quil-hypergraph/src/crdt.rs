@@ -28,6 +28,7 @@ use std::sync::{Arc, RwLock};
 use num_bigint::BigInt;
 use num_traits::Zero;
 
+use quil_forest::subtree_proof::same_root;
 use quil_forest::{
     app_membership_path_dynamic, app_root_from_shard_paths, canonical_shard_bit_paths,
     rollup_phase_roots, Forest, LostRoot, PHASES,
@@ -647,11 +648,14 @@ pub struct ForestSyncPlan {
     base_version: Option<u64>,
     target_root: [u8; 32],
     repair_existing: bool,
-    // None removes a noncanonical GLOBAL add leaf. Its historical blob
-    // versions remain available; the new version stores an absent/empty blob.
+    // None removes a local leaf the source lacks. An add leaf's historical
+    // blob versions remain available; the new version stores an absent/empty
+    // blob. A removes leaf's blob versions are deleted: any blob there hides
+    // its vertex.
     leaves: Vec<([u8; 32], Option<Vec<u8>>)>,
     next: usize,
-    /// A pinned GLOBAL add phase: leaves absent from the source are removed.
+    /// Leaves absent from the source are removed: a pinned GLOBAL add phase,
+    /// or an application shard's sync asked for it.
     removals: bool,
     /// See [`Self::hold_view`].
     hold: bool,
@@ -761,6 +765,43 @@ pub fn sync_phase_advanced(error: &QuilError) -> bool {
 /// Whether `error` reports staged, uncommitted local writes in the way.
 pub fn sync_staged_writes(error: &QuilError) -> bool {
     matches!(error, QuilError::ExecutionUnavailable(m) if m.starts_with(SYNC_STAGED_WRITES))
+}
+
+/// The pinned root of phase `phase_idx` of a sync asked to remove what its
+/// source lacks: `pinned` holds the application shard's four phase roots, and
+/// the sync's `anchor` is this phase's. Anything else is refused, so an
+/// unpinned or half-pinned source never decides what is removed.
+fn removal_root(
+    pinned: &[Vec<u8>],
+    shard_id: &[u8],
+    phase_idx: usize,
+    bit_path: &[bool],
+    anchor: Option<quil_forest::SubtreeSyncAnchor>,
+) -> Result<[u8; 32]> {
+    use quil_forest::SubtreeSyncAnchor::{AppRoot, SubtreeRoot};
+    let roots: Vec<[u8; 32]> = pinned
+        .iter()
+        .filter_map(|root| root.as_slice().try_into().ok())
+        .collect();
+    let anchored = match anchor {
+        Some(SubtreeRoot(root)) => Some(root),
+        Some(AppRoot(root)) if bit_path.is_empty() => Some(root),
+        _ => None,
+    };
+    match roots.get(phase_idx) {
+        Some(root)
+            if pinned.len() == 4
+                && roots.len() == 4
+                && shard_id.len() == 32
+                && shard_id != [0xff; 32]
+                && anchored == Some(*root) =>
+        {
+            Ok(*root)
+        }
+        _ => Err(QuilError::InvalidArgument(
+            "a sync removes leaves only with an application shard's four roots pinned".into(),
+        )),
+    }
 }
 
 /// Tombstones carry the removed blob's size, but store an empty blob. The
@@ -1082,7 +1123,20 @@ fn settle_sync_scopes(
 
 /// Whether `root` is an empty phase's: never written, or an empty tree.
 fn empty_phase_root(root: &[u8; 32]) -> bool {
-    *root == [0; 32] || *root == *b"SPARSE_MERKLE_PLACEHOLDER_HASH__"
+    same_root(root, &[0; 32])
+}
+
+/// Whether a phase's subtree at `bit_path`, read as `root` at `version`, is
+/// what a sync was to reach. A range of a tree is empty in either form
+/// ([`same_root`]). A whole tree reads as zeros only without a version: with
+/// one, its root is lost.
+fn reaches_target(
+    target: &[u8; 32],
+    root: &[u8; 32],
+    bit_path: &[bool],
+    version: Option<u64>,
+) -> bool {
+    root == target || (same_root(target, root) && (!bit_path.is_empty() || version.is_none()))
 }
 
 /// Whether committed snapshot `records` lists any scope of `shard_id` as
@@ -5755,9 +5809,7 @@ impl HypergraphCrdt {
                 let root = forest
                     .app_subtree_root(&app, PHASES[phase_idx], version.unwrap_or(0), bit_path)
                     .map_err(|e| QuilError::Internal(format!("settled root: {e}")))?;
-                if root != roots[phase_idx]
-                    && !(empty_phase_root(&root) && empty_phase_root(&roots[phase_idx]))
-                {
+                if !same_root(&roots[phase_idx], &root) {
                     return Ok(false);
                 }
                 if empty_phase_root(&root) {
@@ -5834,6 +5886,13 @@ impl HypergraphCrdt {
     /// Authenticate and preview a sync before downloading its readable blobs.
     /// Remote reads and reconstruction do not hold the materializer's write
     /// lock. Each later chunk rechecks the local version under that lock.
+    ///
+    /// `removals`: the application shard's four pinned phase roots, for a sync
+    /// that makes this phase exactly the pinned one: local leaves under
+    /// `bit_path` that the source lacks are removed, and with an empty pinned
+    /// root all of them, without reading the source. `None` keeps them, except
+    /// in a pinned GLOBAL add phase.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_phase_sync<S: quil_forest::BatchTreeReader>(
         &self,
         source: &S,
@@ -5842,12 +5901,23 @@ impl HypergraphCrdt {
         phase_idx: usize,
         bit_path: &[bool],
         anchor: Option<quil_forest::SubtreeSyncAnchor>,
+        removals: Option<&[Vec<u8>]>,
     ) -> Result<ForestSyncPlan> {
         if phase_idx >= 4 || shard_id.len() < 32 {
             return Err(QuilError::InvalidArgument(
                 "invalid sync shard or phase".into(),
             ));
         }
+        let pinned = removals
+            .map(|pinned| removal_root(pinned, shard_id, phase_idx, bit_path, anchor))
+            .transpose()?;
+        let emptied = pinned.is_some_and(|root| empty_phase_root(&root));
+        // A pinned GLOBAL add phase removes too; see below.
+        let removals = pinned.is_some()
+            || (phase_idx.is_multiple_of(2)
+                && shard_id == [0xff; 32]
+                && bit_path.is_empty()
+                && anchor.is_some());
         let forest = self.forest.read().unwrap();
         let base_version = self.resolve_phase_version_checked(&forest, shard_id, phase_idx)?;
         let local_root = forest
@@ -5868,16 +5938,6 @@ impl HypergraphCrdt {
         } else {
             forest.shard_phase_reader(shard_id, PHASES[phase_idx])
         };
-        // Regular masters used to replay GLOBAL operations against local shard
-        // metadata that could miss an archive's split/merge freeze. A rejected
-        // join then created local-only prover records and a membership edge,
-        // and a put-only diff could never recover. Under a pinned GLOBAL root,
-        // reconcile those extra adds too. Scope this to GLOBAL add phases: application data and remove
-        // phases retain their existing monotonic-sync contract.
-        let removals = phase_idx.is_multiple_of(2)
-            && shard_id == [0xff; 32]
-            && bit_path.is_empty()
-            && anchor.is_some();
         // The reverse walk descends through remote nodes the forward walk has
         // read; hold them for it. With no reverse walk nothing is held.
         let memo_bytes = if removals {
@@ -5886,30 +5946,54 @@ impl HypergraphCrdt {
             0
         };
         let source = quil_forest::WalkMemo::new(source, memo_bytes);
-        let (leaves, target_root) = quil_forest::diff_leaves_under_prefix(
-            &source,
-            source_version,
-            &target,
-            base_version.unwrap_or(0),
-            bit_path,
-            anchor,
-        )
-        .map_err(|e| QuilError::Internal(format!("sync diff: {e}")))?;
+        let (leaves, target_root) = if emptied {
+            // An emptied tree reads as the placeholder, a part of one in
+            // either form.
+            let root = if bit_path.is_empty() {
+                *b"SPARSE_MERKLE_PLACEHOLDER_HASH__"
+            } else {
+                [0; 32]
+            };
+            (Vec::new(), root)
+        } else {
+            quil_forest::diff_leaves_under_prefix(
+                &source,
+                source_version,
+                &target,
+                base_version.unwrap_or(0),
+                bit_path,
+                anchor,
+            )
+            .map_err(|e| QuilError::Internal(format!("sync diff: {e}")))?
+        };
         let mut updates: std::collections::BTreeMap<_, _> = leaves
             .into_iter()
             .map(|(key, value)| (key.0, Some(value)))
             .collect();
+        // Regular masters used to replay GLOBAL operations against local shard
+        // metadata that could miss an archive's split/merge freeze. A rejected
+        // join then created local-only prover records and a membership edge,
+        // and a put-only diff could never recover. Under a pinned GLOBAL root,
+        // reconcile those extra adds too. GLOBAL remove phases, and application
+        // data whose caller did not ask for it (`removals`), retain their
+        // existing monotonic-sync contract.
         if removals {
             let local = forest.shard_phase_reader(shard_id, PHASES[phase_idx]);
-            let (local_changes, _) = quil_forest::diff_leaves_under_prefix(
-                &local,
-                base_version.unwrap_or(0),
-                &source,
-                source_version,
-                bit_path,
-                None,
-            )
-            .map_err(|e| QuilError::Internal(format!("reverse GLOBAL sync diff: {e}")))?;
+            let version = base_version.unwrap_or(0);
+            let (local_changes, _) = if emptied {
+                let nothing = Forest::in_memory().shard_phase_reader(shard_id, PHASES[phase_idx]);
+                quil_forest::diff_leaves_under_prefix(&local, version, &nothing, 0, bit_path, None)
+            } else {
+                quil_forest::diff_leaves_under_prefix(
+                    &local,
+                    version,
+                    &source,
+                    source_version,
+                    bit_path,
+                    None,
+                )
+            }
+            .map_err(|e| QuilError::Internal(format!("reverse sync diff: {e}")))?;
             for (key, _) in local_changes {
                 // A changed common key occurs in both diffs; keep its source
                 // value. A key occurring only in the reverse diff is absent
@@ -5929,11 +6013,7 @@ impl HypergraphCrdt {
                     bit_path,
                 )
                 .map_err(|e| QuilError::Internal(format!("sync root: {e}")))?;
-            if local != target_root
-                && !(base_version.is_none()
-                    && bit_path.is_empty()
-                    && target_root == *b"SPARSE_MERKLE_PLACEHOLDER_HASH__")
-            {
+            if !reaches_target(&target_root, &local, bit_path, base_version) {
                 return Err(QuilError::Internal(
                     "sync would retain leaves absent from its source".into(),
                 ));
@@ -5942,7 +6022,7 @@ impl HypergraphCrdt {
             let version = base_version
                 .map_or(Some(0), |v| v.checked_add(1))
                 .ok_or_else(|| QuilError::Internal("sync version overflow".into()))?;
-            // Verify the complete result, including GLOBAL removals, without
+            // Verify the complete result, including removals, without
             // building a whole-tree database batch before bounded installation.
             forest
                 .preview_synced_phase(
@@ -6181,11 +6261,24 @@ impl HypergraphCrdt {
             txn.set(&key, &value)?;
         }
         let (set, phase) = PHASE_STR[plan.phase_idx];
-        for ((key, _), blob) in leaves.iter().zip(blobs) {
+        for ((key, leaf), blob) in leaves.iter().zip(blobs) {
             let mut id = app.to_vec();
             id.extend_from_slice(key);
-            // An empty add blob hides an absent GLOBAL record from live reads
-            // and registry decoding without erasing its historical versions.
+            if leaf.is_none() && plan.phase_idx % 2 == 1 {
+                // Any blob of a removes phase, an empty one too, hides its
+                // vertex.
+                self.store.delete_vertex_underlying_versions_from(
+                    txn.as_ref(),
+                    set,
+                    phase,
+                    &shard,
+                    &id,
+                    0,
+                )?;
+                continue;
+            }
+            // An empty add blob hides an absent record from live reads and
+            // registry decoding without erasing its historical versions.
             self.store.save_vertex_underlying_versioned(
                 txn.as_ref(),
                 set,
@@ -6319,11 +6412,7 @@ impl HypergraphCrdt {
                 &plan.bit_path,
             )
             .map_err(|e| QuilError::Internal(format!("synced root: {e}")))?;
-        if root != plan.target_root
-            && !(current.is_none()
-                && plan.bit_path.is_empty()
-                && plan.target_root == *b"SPARSE_MERKLE_PLACEHOLDER_HASH__")
-        {
+        if !reaches_target(&plan.target_root, &root, &plan.bit_path, current) {
             return Err(QuilError::ExecutionUnavailable(
                 "sync root changed before completion; retry".into(),
             ));
@@ -6355,11 +6444,12 @@ impl HypergraphCrdt {
     /// tree record or newer blob version can shadow the restored state: a leaf
     /// changed since is restored from its blob at the old version, an add made
     /// since is hidden by an empty blob, and a removal made since has its blob
-    /// versions above the old version deleted (any removes-phase blob hides
-    /// its vertex). Every phase is checked against its root before anything is
-    /// written. A member whose session GLOBAL fenced below its head rewinds to
-    /// the fence this way.
-    pub fn rewind_app_shard(&self, filter: &[u8], roots: &[[u8; 32]; 4]) -> Result<()> {
+    /// versions above the old version deleted, or all of them where the old
+    /// state had no removals (any removes-phase blob hides its vertex). Every
+    /// phase is checked against its root before anything is written. A member
+    /// whose session GLOBAL fenced below its head rewinds to the fence this
+    /// way. Returns how many leaves it removed.
+    pub fn rewind_app_shard(&self, filter: &[u8], roots: &[[u8; 32]; 4]) -> Result<usize> {
         if !self.unified_tree() || filter.len() < 32 {
             return Err(QuilError::InvalidArgument(
                 "a rewind needs an application shard of a unified tree".into(),
@@ -6373,19 +6463,21 @@ impl HypergraphCrdt {
             l1: crate::addressing::get_bloom_filter_indices(&app, 256, 3),
             l2: app,
         };
-        // An empty target (a phase first written after it) has no version.
-        let empty =
-            |root: &[u8; 32]| *root == [0; 32] || *root == *b"SPARSE_MERKLE_PLACEHOLDER_HASH__";
+        // An empty target has no version. A search for one could name a pruned
+        // version, which reads as empty too, and leave the blob of a removal
+        // made at or before it.
         let targets = (0..4)
-            .map(
-                |phase_idx| match self.resolve_root(filter, phase_idx, roots[phase_idx]) {
+            .map(|phase_idx| {
+                if empty_phase_root(&roots[phase_idx]) {
+                    return Ok(None);
+                }
+                match self.resolve_root_checked(filter, phase_idx, roots[phase_idx])? {
                     Some((version, _)) => Ok(Some(version)),
-                    None if empty(&roots[phase_idx]) => Ok(None),
                     None => Err(QuilError::ExecutionUnavailable(format!(
                         "rewind target of phase {phase_idx} is not retained here"
                     ))),
-                },
-            )
+                }
+            })
             .collect::<Result<Vec<Option<u64>>>>()?;
         let _forest_guard = self.forest_write_lock.lock().unwrap();
         let _guard = self.commit_lock.lock().unwrap();
@@ -6411,6 +6503,7 @@ impl HypergraphCrdt {
         let mut staged = Vec::new();
         let mut wiped = Vec::new();
         let mut without_head = Vec::new();
+        let mut removed = 0usize;
         for (phase_idx, target) in targets.into_iter().enumerate() {
             let Some(head) = self.resolve_phase_version_checked(&forest, &app, phase_idx)? else {
                 without_head.push(phase_idx);
@@ -6425,11 +6518,13 @@ impl HypergraphCrdt {
             let reader = forest.shard_phase_reader(&app, PHASES[phase_idx]);
             let nothing = Forest::in_memory().shard_phase_reader(&app, PHASES[phase_idx]);
             let (set, kind) = PHASE_STR[phase_idx];
-            if target.is_none() && roots[phase_idx] == [0; 32] {
+            if target.is_none() && roots[phase_idx] == [0; 32] && bits.is_empty() {
                 // The whole phase tree postdates the target, which reads it as
                 // never committed: remove it rather than leave an empty tree,
-                // whose root reads differently.
-                self.stage_phase_wipe(&forest, txn.as_ref(), &shard, phase_idx, head)?;
+                // whose root reads differently. A shard narrower than its
+                // application reads as empty either way, and the tree holds
+                // its siblings' leaves: only its own go, below.
+                removed += self.stage_phase_wipe(&forest, txn.as_ref(), &shard, phase_idx, head)?;
                 wiped.push(phase_idx);
                 continue;
             }
@@ -6438,11 +6533,34 @@ impl HypergraphCrdt {
                     let (restore, source_root) = quil_forest::diff_leaves_under_prefix(
                         &reader, target, &reader, head, &bits, None,
                     )
-                    .map_err(|e| QuilError::Internal(format!("rewind diff: {e}")))?;
+                    .map_err(|e| {
+                        // The head was read above, so what is missing is the
+                        // target's: a prune that stopped, or a loss, left its
+                        // root and not every record under it.
+                        if e.is::<quil_forest::NotHeld>() {
+                            QuilError::ExecutionUnavailable(format!(
+                                "rewind target of phase {phase_idx} not retained here in full: {e}"
+                            ))
+                        } else {
+                            QuilError::Internal(format!("rewind diff: {e}"))
+                        }
+                    })?;
                     if source_root != roots[phase_idx] {
-                        return Err(QuilError::Internal(
-                            "rewind target version differs from its root".into(),
-                        ));
+                        // The search above ran without the locks: a prune
+                        // since can have removed the version's tree root, and
+                        // a version without one reads as empty.
+                        let held = forest
+                            .shard_phase_root(&app, PHASES[phase_idx], target)
+                            .map_err(|e| QuilError::Internal(format!("rewind target: {e}")))?;
+                        return Err(if held.is_some() {
+                            QuilError::Internal(
+                                "rewind target version differs from its root".into(),
+                            )
+                        } else {
+                            QuilError::ExecutionUnavailable(format!(
+                                "rewind target of phase {phase_idx} is not retained here any more"
+                            ))
+                        });
                     }
                     let (since, _) = quil_forest::diff_leaves_under_prefix(
                         &reader, head, &reader, target, &bits, None,
@@ -6465,6 +6583,7 @@ impl HypergraphCrdt {
             for (key, _) in since {
                 updates.entry(key.0).or_insert(None);
             }
+            removed += updates.values().filter(|value| value.is_none()).count();
             let version = head
                 .checked_add(1)
                 .ok_or_else(|| QuilError::Internal("rewind version overflow".into()))?;
@@ -6480,7 +6599,7 @@ impl HypergraphCrdt {
                     target.map(|_| roots[phase_idx]),
                 )
                 .map_err(|e| QuilError::Internal(format!("rewind phase {phase_idx}: {e:#}")))?;
-            if target.is_none() && !empty(&phase.root()) {
+            if target.is_none() && !empty_phase_root(&phase.root()) {
                 return Err(QuilError::Internal(format!(
                     "rewind phase {phase_idx} did not empty the shard"
                 )));
@@ -6552,7 +6671,7 @@ impl HypergraphCrdt {
                         );
                     }
                     txn.abort()?;
-                    return Ok(());
+                    return Ok(0);
                 }
             }
         }
@@ -6561,7 +6680,7 @@ impl HypergraphCrdt {
             // A headless phase may still contain migrated nodes. Only physical
             // absence proves it empty. Clear root indices only for whole-phase
             // rewinds.
-            let verified_absent = if empty(&roots[phase_idx]) {
+            let verified_absent = if empty_phase_root(&roots[phase_idx]) {
                 match self.read_shard_phase_root_checked(&forest, &app, phase_idx) {
                     Ok(root) => root == [0; 32],
                     Err(error) if unchanged => {
@@ -6584,7 +6703,7 @@ impl HypergraphCrdt {
                     phase_idx,
                     "cannot verify optional Coin rewind recovery; keeping canonical state and its feed fence unchanged"
                 );
-                return Ok(());
+                return Ok(0);
             } else {
                 unverified = true;
             }
@@ -6609,6 +6728,9 @@ impl HypergraphCrdt {
             txn.abort()?;
         } else {
             self.store.begin_coin_changes_rewind(&coin_scope, roots)?;
+            // Counted again below. Stopped before that, the next start counts
+            // the sizes from the tree.
+            txn.delete(SIZE_BUCKETS_KEY)?;
             txn.commit()?;
             self.invalidate_local_observer_after_sync(&app, 0);
             for (phase_idx, version, phase) in staged {
@@ -6626,10 +6748,14 @@ impl HypergraphCrdt {
         }
         drop(forest);
         self.rebucket_app_locked(&app)?;
+        if self.sizes_warmed.load(Ordering::Acquire) {
+            let record = serialize_buckets(self.sub_meta.read().unwrap().iter());
+            self.write_size_record(&record)?;
+        }
         if finish_scope {
             self.store.set_coin_changes_installing(&coin_scope, false)?;
         }
-        Ok(())
+        Ok(removed)
     }
 
     /// Empty one phase tree of the single-shard tree `shard_id` (a 32-byte
@@ -7580,11 +7706,10 @@ impl HypergraphCrdt {
         if phase_idx >= 4 {
             return Ok(None);
         }
-        if let Some(indexed) = self.indexed_root_version(shard_id, phase_idx, &root) {
-            return Ok(Some(indexed));
-        }
-        if !self.unified_tree() || shard_id.len() <= 32 {
-            return Ok(None);
+        // An index entry that cannot be read leaves the search below to answer.
+        let indexed = self.indexed_root_version_checked(shard_id, phase_idx, &root);
+        if matches!(indexed, Ok(Some(_))) || !self.unified_tree() || shard_id.len() <= 32 {
+            return indexed;
         }
         // Unified shard headers name a SUBTREE of the app tree. The app's
         // root->version index cannot resolve that commitment. Search retained
@@ -7600,7 +7725,7 @@ impl HypergraphCrdt {
         // member joining its next session (2026-10-14).
         const SUBTREE_ROOT_LOOKBACK: usize = 720;
         let Some(bits) = self.canonical_bits_for_filter(shard_id) else {
-            return Ok(None);
+            return indexed;
         };
         let app = &shard_id[..32];
         let forest = self
@@ -7608,14 +7733,14 @@ impl HypergraphCrdt {
             .read()
             .map_err(|_| QuilError::ExecutionUnavailable("forest lock poisoned".into()))?;
         let Some(head) = self.resolve_phase_version_checked(&forest, app, phase_idx)? else {
-            return Ok(None);
+            return indexed;
         };
         #[cfg(any(test, feature = "test-utils"))]
         self.shard_root_searches.fetch_add(1, Ordering::Relaxed);
         // Version is exact; a subtree lookup has no recorded global frame. Its
         // sync caller uses the certified shard header's frame, never this zero,
         // to advance its materialized cursor.
-        forest
+        let found = forest
             .app_subtree_version_of(
                 app,
                 PHASES[phase_idx],
@@ -7624,8 +7749,11 @@ impl HypergraphCrdt {
                 root,
                 SUBTREE_ROOT_LOOKBACK,
             )
-            .map(|found| found.map(|version| (version, 0)))
-            .map_err(|e| QuilError::ExecutionUnavailable(format!("search a shard root: {e}")))
+            .map_err(|e| QuilError::ExecutionUnavailable(format!("search a shard root: {e}")))?;
+        match found {
+            Some(version) => Ok(Some((version, 0))),
+            None => indexed,
+        }
     }
 
     /// Whether this node retains the GLOBAL prover-shard (vertex-adds) tree at
@@ -7649,25 +7777,52 @@ impl HypergraphCrdt {
         phase_idx: usize,
         root: &[u8; 32],
     ) -> Option<(u64, u64)> {
-        let (set, phase) = PHASE_STR.get(phase_idx)?;
-        let (version, frame) = self
-            .store
-            .get_root_version(set, phase, shard_id, root)
+        self.indexed_root_version_checked(shard_id, phase_idx, root)
             .ok()
-            .flatten()?;
-        let forest = self.forest.read().ok()?;
+            .flatten()
+    }
+
+    /// [`Self::indexed_root_version`], where an index entry or its tree's root
+    /// that cannot be read is an error. A version that lacks a node on the way
+    /// to the shard is one held in part, so not held: a prune that stopped left
+    /// it so. If the head lacks that node too, the search in
+    /// [`Self::resolve_root_checked`] fails.
+    fn indexed_root_version_checked(
+        &self,
+        shard_id: &[u8],
+        phase_idx: usize,
+        root: &[u8; 32],
+    ) -> Result<Option<(u64, u64)>> {
+        let Some((set, phase)) = PHASE_STR.get(phase_idx) else {
+            return Ok(None);
+        };
+        let Some((version, frame)) = self.store.get_root_version(set, phase, shard_id, root)?
+        else {
+            return Ok(None);
+        };
+        let forest = self
+            .forest
+            .read()
+            .map_err(|_| QuilError::ExecutionUnavailable("forest lock poisoned".into()))?;
         let found = if self.unified_tree() && shard_id.len() > 32 {
             // A shard of a unified tree has no tree of its own: its entries
             // ([`Self::settle_sealed_shards`]) name versions of its application's.
-            let bits = self.canonical_bits_for_filter(shard_id)?;
+            let Some(bits) = self.canonical_bits_for_filter(shard_id) else {
+                return Ok(None);
+            };
             forest
                 .app_subtree_root(&shard_id[..32], PHASES[phase_idx], version, &bits)
                 .map(Some)
         } else {
             forest.shard_phase_root(shard_id, PHASES[phase_idx], version)
         };
-        match found {
-            Ok(Some(found)) if found == *root => Some((version, frame)),
+        let found = match found {
+            Err(e) if e.is::<quil_forest::NotHeld>() => None,
+            found => found
+                .map_err(|e| QuilError::ExecutionUnavailable(format!("read indexed root: {e}")))?,
+        };
+        Ok(match found {
+            Some(found) if found == *root => Some((version, frame)),
             _ => {
                 tracing::debug!(
                     shard = %hex::encode(shard_id),
@@ -7678,7 +7833,7 @@ impl HypergraphCrdt {
                 );
                 None
             }
-        }
+        })
     }
 
     /// Prove one GLOBAL vertex against a retained root, using the blob from
@@ -9165,7 +9320,7 @@ impl HypergraphCrdt {
 
     /// Whether a shard header's phase root names an empty phase.
     pub fn is_empty_phase_root(root: &[u8]) -> bool {
-        root == [0u8; 32] || root == *b"SPARSE_MERKLE_PLACEHOLDER_HASH__"
+        <&[u8; 32]>::try_from(root).is_ok_and(empty_phase_root)
     }
 
     /// The retained version of each phase of `app`'s unified tree at which
@@ -10399,6 +10554,7 @@ mod sync_value_binding_tests {
                 0,
                 &[],
                 Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         target.apply_sync_chunk(&mut plan, &[blob.to_vec()])
@@ -10765,6 +10921,7 @@ mod phase_wipe_tests {
                     0,
                     &[],
                     Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+                    None,
                 )
                 .unwrap()
         };
@@ -10788,6 +10945,486 @@ mod phase_wipe_tests {
             store.coin_change_resets() > 0,
             "a destructive repair invalidates cursors"
         );
+    }
+
+    /// A sub-shard's bits; [`under`] places a location inside it (`0x04`) or
+    /// in a sibling.
+    const SUB: [bool; 8] = [false, false, false, false, false, true, false, false];
+
+    fn under(app: [u8; 32], first: u8, byte: u8) -> Location {
+        let mut data_address = [byte; 32];
+        data_address[0] = first;
+        Location {
+            app_address: app,
+            data_address,
+        }
+    }
+
+    impl HypergraphCrdt {
+        fn shard_roots(&self, filter: &[u8]) -> [[u8; 32]; 4] {
+            PHASE_STR.map(|(set, phase)| {
+                self.sub_shard_commitment_for_filter(set, phase, filter)
+                    .try_into()
+                    .unwrap_or([0; 32])
+            })
+        }
+    }
+
+    // The removes tree is first written after the target, by the shard and
+    // its sibling in one commit: no version of it reads empty under the shard.
+    #[test]
+    fn a_rewind_of_a_sub_shard_keeps_a_siblings_leaf_in_a_phase_it_empties() {
+        let app = [5; 32];
+        let filter = quil_forest::encode_shard_bit_path(&app, &SUB);
+        let hg = HypergraphCrdt::new(Arc::new(MemStore::new()), Arc::new(StubProver));
+        hg.set_unified_tree(true);
+        let (inside, sibling) = (under(app, 0x04, 1), under(app, 0x81, 1));
+        hg.add_vertex(&inside, b"inside").unwrap();
+        hg.add_vertex(&sibling, b"sibling").unwrap();
+        hg.commit(1).unwrap();
+        let target = hg.shard_roots(&filter);
+        assert_eq!(target[1], [0; 32]);
+        hg.remove_vertex(&inside).unwrap();
+        hg.remove_vertex(&sibling).unwrap();
+        hg.commit(2).unwrap();
+        assert_eq!(hg.resolve_root(&filter, 1, target[1]), None, "unresolved");
+
+        hg.rewind_app_shard(&filter, &target).unwrap();
+        assert_eq!(hg.shard_roots(&filter), target);
+        assert_eq!(hg.get_vertex_data(&inside), Some(b"inside".to_vec()));
+        assert_eq!(
+            hg.get_vertex_data(&sibling),
+            None,
+            "SIBLING-WIPED: a sibling's removal was undone"
+        );
+    }
+
+    /// A rewind finds its target before it takes the locks. A prune that
+    /// removes the target's tree root, or only a node between it and the
+    /// shard, before the rewind has them leaves a state not retained here.
+    #[test]
+    fn a_target_pruned_while_its_rewind_waits_for_the_lock_is_not_retained() {
+        let app = [5; 32];
+        let filter = quil_forest::encode_shard_bit_path(&app, &SUB);
+        let adds = PHASES[0];
+        let (mut rootless, mut cut) = (0, 0);
+        for records in 1.. {
+            let db = quil_store::RocksDb::open_in_memory().unwrap();
+            let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+            let hg = HypergraphCrdt::new(store, Arc::new(StubProver));
+            hg.set_forest(Forest::with_namespace(
+                db.inner(),
+                quil_store::FOREST_NAMESPACE,
+            ));
+            hg.set_unified_tree(true);
+            for leaf in [under(app, 0x04, 1), under(app, 0x04, 2)] {
+                hg.add_vertex(&leaf, &[1; 40]).unwrap();
+            }
+            hg.add_vertex(&under(app, 0x81, 1), &[1; 40]).unwrap();
+            hg.commit(1).unwrap();
+            // The target's root is newer than its nodes above the shard.
+            hg.add_vertex(&under(app, 0x81, 2), &[1; 40]).unwrap();
+            hg.commit(2).unwrap();
+            let target = hg.shard_roots(&filter);
+            let (past, _) = hg.serve_forest_head(&app, 0).unwrap();
+            hg.add_vertex(&under(app, 0x04, 1), &[2; 40]).unwrap();
+            hg.commit(3).unwrap();
+            let (head, _) = hg.serve_forest_head(&app, 0).unwrap();
+
+            let forest = hg.forest.read().unwrap().clone();
+            let (pruned, refused) = std::thread::scope(|scope| {
+                let held = hg.hold_commit_lock();
+                let rewind = scope.spawn(|| hg.rewind_app_shard(&filter, &target));
+                while hg.commit_lock.waiters() == 0 {
+                    assert!(!rewind.is_finished(), "premise: the rewind waits");
+                    std::thread::yield_now();
+                }
+                let pruned = forest
+                    .prune_shard_phase_batch(&app, adds, head, None, records, &|| false)
+                    .unwrap()
+                    .0;
+                drop(held);
+                (pruned, rewind.join().unwrap())
+            });
+            if pruned < records {
+                break;
+            }
+            let rooted = forest.shard_phase_root(&app, adds, past).unwrap();
+            let lost = if rooted.is_none() {
+                rootless += 1;
+                "ROOT"
+            } else if forest.app_subtree_root(&app, adds, past, &SUB).is_err() {
+                cut += 1;
+                "PATH"
+            } else {
+                continue;
+            };
+            assert!(
+                matches!(&refused, Err(QuilError::ExecutionUnavailable(why))
+                    if why.contains("not retained here")),
+                "PRUNED-{lost}-NOT-SAID: {records} records: {refused:?}"
+            );
+        }
+        assert!(rootless > 0, "premise: a target without its tree root");
+        assert!(cut > 0, "premise: a rooted target, a node above it gone");
+    }
+
+    /// A tree of an application, with `leaves` committed in one commit.
+    fn holding(leaves: &[Location]) -> Arc<HypergraphCrdt> {
+        let hg = Arc::new(HypergraphCrdt::new(
+            Arc::new(MemStore::new()),
+            Arc::new(StubProver),
+        ));
+        hg.set_unified_tree(true);
+        for leaf in leaves {
+            hg.add_vertex(leaf, &leaf.data_address).unwrap();
+        }
+        hg.commit(1).unwrap();
+        hg
+    }
+
+    fn serving(source: &Arc<HypergraphCrdt>) -> CrdtTreeReader {
+        CrdtTreeReader {
+            source: source.clone(),
+            shard_id: vec![5; 32],
+            phase: 0,
+        }
+    }
+
+    /// An archive that lists `first`'s leaves in bulk, then answers node by
+    /// node from `then`: its answers do not belong to one tree.
+    struct TwoFaced {
+        first: CrdtTreeReader,
+        then: CrdtTreeReader,
+        listed: AtomicBool,
+    }
+
+    impl TwoFaced {
+        fn now(&self) -> &CrdtTreeReader {
+            if self.listed.load(Ordering::Relaxed) {
+                &self.then
+            } else {
+                &self.first
+            }
+        }
+    }
+
+    impl quil_forest::BatchTreeReader for TwoFaced {
+        fn leaves_under(
+            &self,
+            version: jmt::Version,
+            bit_path: &[bool],
+        ) -> anyhow::Result<Option<Vec<(jmt::KeyHash, jmt::OwnedValue)>>> {
+            let nothing = Forest::in_memory().shard_phase_reader(&[5; 32], PHASES[0]);
+            let (mut leaves, _) = quil_forest::diff_leaves_under_prefix(
+                &self.first,
+                version,
+                &nothing,
+                0,
+                bit_path,
+                None,
+            )?;
+            leaves.sort_by_key(|(key, _)| key.0);
+            self.listed.store(true, Ordering::Relaxed);
+            Ok(Some(leaves))
+        }
+    }
+
+    impl jmt::storage::TreeReader for TwoFaced {
+        fn get_node_option(
+            &self,
+            key: &jmt::storage::NodeKey,
+        ) -> anyhow::Result<Option<jmt::storage::Node>> {
+            self.now().get_node_option(key)
+        }
+        fn get_value_option(
+            &self,
+            version: jmt::Version,
+            key: jmt::KeyHash,
+        ) -> anyhow::Result<Option<jmt::OwnedValue>> {
+            self.now().get_value_option(version, key)
+        }
+        fn get_rightmost_leaf(
+            &self,
+        ) -> anyhow::Result<Option<(jmt::storage::NodeKey, jmt::storage::LeafNode)>> {
+            self.now().get_rightmost_leaf()
+        }
+    }
+
+    // The leaves to add are authenticated; those to remove follow from what
+    // the archive then says it lacks. A listing holds no nodes for that second
+    // walk, so an archive can name a leaf there that its tree lacks: the root
+    // the whole change would give tells, before any of it is written.
+    #[test]
+    fn a_removing_sync_refuses_an_archive_that_names_a_leaf_it_lacks() {
+        use quil_forest::SubtreeSyncAnchor::SubtreeRoot;
+        let app = [5; 32];
+        let filter = quil_forest::encode_shard_bit_path(&app, &SUB);
+        let leaf = |byte| under(app, 0x04, byte);
+        let honest = holding(&[leaf(1), leaf(2)]);
+        let (version, _) = honest.serve_forest_head(&app, 0).unwrap();
+        let roots = honest.shard_roots(&filter);
+        let pinned: Vec<Vec<u8>> = roots.iter().map(|root| root.to_vec()).collect();
+        let anchor = Some(SubtreeRoot(roots[0]));
+        // Its blobs not checked yet, so the archive lists the whole shard.
+        let local = holding(&[leaf(1), leaf(2), leaf(3), leaf(4), under(app, 0x81, 1)]);
+        let held = local.shard_roots(&filter);
+        let before = local.serve_forest_head(&app, 0);
+
+        let archive = TwoFaced {
+            first: serving(&honest),
+            then: serving(&holding(&[leaf(1), leaf(2), leaf(3)])),
+            listed: AtomicBool::new(false),
+        };
+        let refused =
+            local.prepare_phase_sync(&archive, version, &app, 0, &SUB, anchor, Some(&pinned));
+        assert!(archive.listed.into_inner(), "premise: the shard was listed");
+        assert!(refused.is_err(), "NOT-REFUSED: the archive names a leaf");
+        assert_eq!(local.serve_forest_head(&app, 0), before, "WRITTEN");
+
+        assert!(local.settle_synced_subtree(&app, &SUB, &held).unwrap());
+        let archive = serving(&honest);
+        let mut plan = local
+            .prepare_phase_sync(&archive, version, &app, 0, &SUB, anchor, Some(&pinned))
+            .unwrap();
+        assert_eq!(plan.remaining().len(), 2, "an honest one is followed");
+        local
+            .apply_sync_chunk(&mut plan, &[Vec::new(), Vec::new()])
+            .unwrap();
+        local.finish_phase_sync(&plan).unwrap();
+        assert_eq!(local.shard_roots(&filter), roots);
+        assert!(local.get_vertex_data(&under(app, 0x81, 1)).is_some());
+    }
+
+    #[test]
+    fn a_sync_removes_only_with_four_pinned_roots() {
+        use quil_forest::SubtreeSyncAnchor::{AppRoot, SubtreeRoot};
+        let app = [5; 32];
+        let filter = quil_forest::encode_shard_bit_path(&app, &SUB);
+        let leaf = |byte| under(app, 0x04, byte);
+        let archive = holding(&[leaf(1)]);
+        let (version, _) = archive.serve_forest_head(&app, 0).unwrap();
+        let roots = archive.shard_roots(&filter);
+        let pinned: Vec<Vec<u8>> = roots.iter().map(|root| root.to_vec()).collect();
+        let anchor = Some(SubtreeRoot(roots[0]));
+        let local = holding(&[leaf(1), leaf(2)]);
+        let before = local.serve_forest_head(&app, 0);
+        let reader = serving(&archive);
+        let mut short = pinned.clone();
+        short[3].pop();
+        for (case, removals, anchor) in [
+            ("no roots", &[][..], anchor),
+            ("three roots", &pinned[..3], anchor),
+            ("a root unpinned", &short[..], anchor),
+            ("no anchor", &pinned[..], None),
+            ("another anchor", &pinned[..], Some(SubtreeRoot([7; 32]))),
+            (
+                "the application's root",
+                &pinned[..],
+                Some(AppRoot(roots[0])),
+            ),
+        ] {
+            let refused =
+                local.prepare_phase_sync(&reader, version, &app, 0, &SUB, anchor, Some(removals));
+            let error = refused.err().map(|error| error.to_string());
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("only with an application shard's four")),
+                "NOT-REFUSED: {case}: {error:?}"
+            );
+        }
+        // Pinned, and removals not asked for: the local leaf is kept, so the
+        // sync cannot reach the root.
+        let kept = local.prepare_phase_sync(&reader, version, &app, 0, &SUB, anchor, None);
+        assert!(kept.is_err(), "REMOVES-UNASKED");
+        assert_eq!(local.serve_forest_head(&app, 0), before);
+        assert!(local.get_vertex_data(&leaf(2)).is_some());
+    }
+
+    // The target's phase is empty and no archive tree says so: every local
+    // leaf of the shard goes with its blobs, and its sibling's stay.
+    #[test]
+    fn a_removing_sync_of_an_empty_phase_keeps_a_siblings_leaves() {
+        let app = [5; 32];
+        let filter = quil_forest::encode_shard_bit_path(&app, &SUB);
+        let (inside, sibling) = (under(app, 0x04, 1), under(app, 0x81, 1));
+        let hg = holding(&[inside.clone(), sibling.clone()]);
+        let roots = hg.shard_roots(&filter);
+        assert_eq!(roots[1], [0; 32]);
+        hg.remove_vertex(&inside).unwrap();
+        hg.remove_vertex(&sibling).unwrap();
+        hg.commit(2).unwrap();
+        let pinned: Vec<Vec<u8>> = roots.iter().map(|root| root.to_vec()).collect();
+        let nothing = Forest::in_memory().shard_phase_reader(&app, PHASES[1]);
+        let mut plan = hg
+            .prepare_phase_sync(
+                &nothing,
+                0,
+                &app,
+                1,
+                &SUB,
+                Some(quil_forest::SubtreeSyncAnchor::SubtreeRoot([0; 32])),
+                Some(&pinned),
+            )
+            .expect("NOT-PREPARED: more than the shard's own leaf");
+        assert_eq!(plan.remaining().len(), 1, "only the shard's own leaf");
+        hg.apply_sync_chunk(&mut plan, &[Vec::new()]).unwrap();
+        assert_eq!(hg.finish_phase_sync(&plan).unwrap(), [0; 32]);
+        assert_eq!(hg.shard_roots(&filter), roots);
+        assert!(hg.get_vertex_data(&inside).is_some(), "STILL-REMOVED");
+        assert!(hg.get_vertex_data(&sibling).is_none(), "SIBLING-WIPED");
+    }
+
+    /// Bits shared by four first bytes (`0x04` to `0x07`). The other bytes
+    /// below `0x10` are siblings on the same tree node.
+    const PART: [bool; 6] = [false, false, false, false, false, true];
+
+    const NO_LEAVES: [u8; 32] = quil_forest::subtree_proof::EMPTY_ROOT;
+
+    /// A store that removed, of phase 1, one vertex inside [`PART`] and one
+    /// at each of `siblings`, and holds a vertex at `0x01` and `0x09`.
+    fn removed_beside(siblings: &[u8]) -> Arc<HypergraphCrdt> {
+        let app = [5; 32];
+        let hg = holding(&[
+            under(app, 0x04, 1),
+            under(app, 0x01, 1),
+            under(app, 0x09, 1),
+        ]);
+        for first in [&[0x04][..], siblings].concat() {
+            hg.remove_vertex(&under(app, first, 1)).unwrap();
+        }
+        hg.commit(2).unwrap();
+        hg
+    }
+
+    /// The sync that empties phase 1 of `hg` under `bits`.
+    fn emptying(hg: &HypergraphCrdt, bits: &[bool]) -> Result<ForestSyncPlan> {
+        let app = [5; 32];
+        let nothing = Forest::in_memory().shard_phase_reader(&app, PHASES[1]);
+        let empty = vec![vec![0; 32]; 4];
+        hg.prepare_phase_sync(
+            &nothing,
+            0,
+            &app,
+            1,
+            bits,
+            Some(quil_forest::SubtreeSyncAnchor::SubtreeRoot([0; 32])),
+            Some(&empty),
+        )
+    }
+
+    /// Phase 1's root under [`PART`] in `hg`.
+    fn part_root(hg: &HypergraphCrdt) -> [u8; 32] {
+        hg.shard_roots(&quil_forest::encode_shard_bit_path(&[5; 32], &PART))[1]
+    }
+
+    // Previewed, the emptied range reads as zeros: one sibling is left. A
+    // second one committed before the chunk turns it into the placeholder.
+    #[test]
+    fn an_emptied_range_finishes_after_a_sibling_was_added() {
+        let hg = removed_beside(&[0x01]);
+        let mut plan = emptying(&hg, &PART).unwrap();
+        hg.remove_vertex(&under([5; 32], 0x09, 1)).unwrap();
+        hg.commit(3).unwrap();
+        assert_eq!(hg.rebase_phase_sync(&mut plan).unwrap(), 1);
+        hg.apply_sync_chunk(&mut plan, &[Vec::new()])
+            .expect("ADDED-NOT-INSTALLED");
+        assert_eq!(part_root(&hg), NO_LEAVES, "the form changed");
+        hg.finish_phase_sync(&plan).expect("ADDED-NOT-FINISHED");
+        let again = emptying(&hg, &PART).expect("ADDED-NOT-HELD");
+        assert!(again.remaining().is_empty());
+        hg.finish_phase_sync(&again).unwrap();
+    }
+
+    // Installed, the emptied range reads as the placeholder: two siblings
+    // are left. A sync that empties one of them turns it into zeros.
+    #[test]
+    fn an_emptied_range_finishes_after_a_sibling_was_removed() {
+        let hg = removed_beside(&[0x01, 0x09]);
+        let mut plan = emptying(&hg, &PART).expect("REMOVED-NOT-PREPARED");
+        hg.apply_sync_chunk(&mut plan, &[Vec::new()])
+            .expect("REMOVED-NOT-INSTALLED");
+        assert_eq!(part_root(&hg), NO_LEAVES);
+        let sibling = [false, false, false, false, true, false, false, true];
+        let mut other = emptying(&hg, &sibling).unwrap();
+        hg.apply_sync_chunk(&mut other, &[Vec::new()]).unwrap();
+        hg.finish_phase_sync(&other).unwrap();
+        assert_eq!(part_root(&hg), [0; 32], "the form changed");
+        assert_eq!(hg.rebase_phase_sync(&mut plan).unwrap(), 0);
+        hg.finish_phase_sync(&plan).expect("REMOVED-NOT-FINISHED");
+    }
+
+    // Only a pin that is itself empty takes an empty result, in either form,
+    // and a whole tree with a version never reads as zeros.
+    #[test]
+    fn an_empty_result_against_a_pin_with_leaves_is_refused() {
+        for siblings in [&[0x01][..], &[0x01, 0x09]] {
+            let hg = removed_beside(siblings);
+            let held = part_root(&hg);
+            let mut plan = emptying(&hg, &PART).unwrap();
+            let version = plan.base_version.unwrap() + 1;
+            let preview = hg.forest.read().unwrap().preview_synced_phase(
+                &[5; 32],
+                PHASES[1],
+                version,
+                &plan.leaves,
+                &PART,
+                held,
+            );
+            assert!(preview.is_err(), "EMPTY-TAKEN at the preview");
+            let empty = std::mem::replace(&mut plan.target_root, held);
+            assert!(
+                hg.apply_sync_chunk(&mut plan, &[Vec::new()]).is_err(),
+                "EMPTY-TAKEN at the last chunk"
+            );
+            plan.target_root = empty;
+            hg.apply_sync_chunk(&mut plan, &[Vec::new()]).unwrap();
+            plan.target_root = held;
+            assert!(
+                hg.finish_phase_sync(&plan).is_err(),
+                "EMPTY-TAKEN at the finish"
+            );
+        }
+        assert!(!reaches_target(&NO_LEAVES, &[0; 32], &[], Some(1)));
+        assert!(reaches_target(&NO_LEAVES, &[0; 32], &[], None));
+    }
+
+    // A pin that is empty, in either form, takes no result with leaves.
+    #[test]
+    fn a_result_with_leaves_against_an_empty_pin_is_refused() {
+        let app = [5; 32];
+        for pin in [[0; 32], NO_LEAVES] {
+            let hg = removed_beside(&[0x01]);
+            hg.add_vertex(&under(app, 0x05, 1), b"second").unwrap();
+            hg.remove_vertex(&under(app, 0x05, 1)).unwrap();
+            hg.commit(3).unwrap();
+            let mut plan = emptying(&hg, &PART).unwrap();
+            assert_eq!(plan.leaves.len(), 2);
+            plan.target_root = pin;
+            let second = plan.leaves.pop().unwrap();
+            let version = plan.base_version.unwrap() + 1;
+            let preview = hg.forest.read().unwrap().preview_synced_phase(
+                &app,
+                PHASES[1],
+                version,
+                &plan.leaves,
+                &PART,
+                pin,
+            );
+            assert!(preview.is_err(), "LEAVES-TAKEN at the preview");
+            assert!(
+                hg.apply_sync_chunk(&mut plan, &[Vec::new()]).is_err(),
+                "LEAVES-TAKEN at the last chunk"
+            );
+            plan.leaves.push(second);
+            hg.apply_sync_chunk(&mut plan, &[Vec::new()]).unwrap();
+            plan.leaves.pop();
+            assert!(
+                hg.finish_phase_sync(&plan).is_err(),
+                "LEAVES-TAKEN at the finish"
+            );
+        }
     }
 
     #[test]
@@ -11489,6 +12126,7 @@ mod sync_mismatch_log_tests {
                 0,
                 &[],
                 Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         assert_eq!(plan.remaining().len(), 2, "two leaves to install");
@@ -11527,6 +12165,7 @@ mod sync_mismatch_log_tests {
                 0,
                 &[],
                 Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         let first = blobs(&source, &plan, 1);
@@ -11595,7 +12234,7 @@ mod sync_mismatch_log_tests {
         };
         let target = unified();
         let mut plan = target
-            .prepare_phase_sync(&reader, version, &APP, 1, &bits, None)
+            .prepare_phase_sync(&reader, version, &APP, 1, &bits, None, None)
             .unwrap();
         let keys: Vec<u8> = plan.remaining().iter().map(|(key, _)| key[0]).collect();
         assert_eq!(keys, [0xa1, 0xb2], "the two removals under the path");
@@ -11634,7 +12273,7 @@ mod sync_mismatch_log_tests {
         let (source, version, root) = holding(&[0x10, 0x90]);
         let (target, base, reconstructed) = target_with_an_extra_leaf();
         let error = target
-            .prepare_phase_sync(&reader(&source), version, &APP, 0, &[], None)
+            .prepare_phase_sync(&reader(&source), version, &APP, 0, &[], None, None)
             .err()
             .expect("the preview differs");
         let text = "sync phase 0 reconstruction: reconstructed subtree differs from the \
@@ -11810,6 +12449,7 @@ mod synced_size_tests {
                 0,
                 &[],
                 Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         while let Some((key, _)) = plan.remaining().first() {

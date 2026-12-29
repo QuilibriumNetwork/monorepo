@@ -173,6 +173,7 @@ fn atomic_subtree_chunks_preserve_siblings_and_install_readable_data() {
             0,
             &bits,
             Some(SubtreeSyncAnchor::SubtreeRoot(root)),
+            None,
         )
         .unwrap();
     assert_eq!(plan.remaining().len(), 2);
@@ -238,6 +239,7 @@ fn an_interrupted_sync_resumes_from_its_installed_chunks() {
                 0,
                 &bits,
                 Some(SubtreeSyncAnchor::SubtreeRoot(root)),
+                None,
             )
             .unwrap()
     };
@@ -350,6 +352,7 @@ fn anchored_global_sync_reconciles_local_only_records() {
                             phase,
                             &[],
                             Some(SubtreeSyncAnchor::AppRoot(r)),
+                            None,
                         )
                         .unwrap();
                     let blobs: Vec<_> = audit
@@ -368,6 +371,7 @@ fn anchored_global_sync_reconciles_local_only_records() {
                         phase,
                         &[],
                         Some(SubtreeSyncAnchor::AppRoot(root)),
+                        None,
                     )
                     .unwrap();
                 assert!(plan.remaining().iter().any(|(_, value)| value.is_none()));
@@ -393,7 +397,8 @@ fn anchored_global_sync_reconciles_local_only_records() {
                         &GLOBAL_APP,
                         phase,
                         &[],
-                        Some(SubtreeSyncAnchor::AppRoot(root))
+                        Some(SubtreeSyncAnchor::AppRoot(root)),
+                        None
                     )
                     .unwrap()
                     .remaining()
@@ -478,7 +483,7 @@ fn diverged(seed: u64, phase: usize) -> Diverged {
     let target = fresh_crdt();
     let anchor = Some(quil_forest::SubtreeSyncAnchor::AppRoot(root));
     let mut plan = target
-        .prepare_phase_sync(&reader, version, &GLOBAL_APP, phase, &[], anchor)
+        .prepare_phase_sync(&reader, version, &GLOBAL_APP, phase, &[], anchor, None)
         .unwrap();
     let blobs: Vec<Vec<u8>> = plan
         .remaining()
@@ -527,6 +532,7 @@ fn a_global_sync_asks_for_no_remote_node_twice() {
                 phase,
                 &[],
                 Some(anchor),
+                None,
             )
             .unwrap();
         let planned = plan.remaining().len();
@@ -577,7 +583,7 @@ fn a_global_sync_plans_what_two_plain_walks_find() {
             let anchor = quil_forest::SubtreeSyncAnchor::AppRoot(pair.source_root);
             let plan = pair
                 .target
-                .prepare_phase_sync(source, version, &GLOBAL_APP, phase, &[], Some(anchor))
+                .prepare_phase_sync(source, version, &GLOBAL_APP, phase, &[], Some(anchor), None)
                 .unwrap_or_else(|e| panic!("same_plan: phase {phase} seed {seed}: {e}"));
             assert_eq!(
                 plan.remaining(),
@@ -636,11 +642,12 @@ fn global_reconciliation_requires_a_valid_anchor_and_never_prunes_application_da
                     &app,
                     phase,
                     &[],
-                    Some(SubtreeSyncAnchor::AppRoot(wrong))
+                    Some(SubtreeSyncAnchor::AppRoot(wrong)),
+                    None
                 )
                 .is_err());
             assert!(target
-                .prepare_phase_sync(&reader, version, &app, phase, &[], None)
+                .prepare_phase_sync(&reader, version, &app, phase, &[], None, None)
                 .is_err());
             if app != GLOBAL_APP {
                 assert!(target
@@ -650,7 +657,8 @@ fn global_reconciliation_requires_a_valid_anchor_and_never_prunes_application_da
                         &app,
                         phase,
                         &[],
-                        Some(SubtreeSyncAnchor::AppRoot(root))
+                        Some(SubtreeSyncAnchor::AppRoot(root)),
+                        None
                     )
                     .is_err());
             }
@@ -1394,6 +1402,7 @@ fn matching_legacy_roots_repair_missing_empty_and_stale_blobs() {
                     phase,
                     &[],
                     Some(SubtreeSyncAnchor::AppRoot(root)),
+                    None,
                 )
                 .unwrap();
             assert_eq!(
@@ -1444,6 +1453,7 @@ fn matching_legacy_roots_repair_missing_empty_and_stale_blobs() {
                     phase,
                     &[],
                     Some(SubtreeSyncAnchor::AppRoot(root)),
+                    None,
                 )
                 .unwrap();
             assert!(
@@ -1502,6 +1512,7 @@ fn a_local_commit_mid_download_rebases_the_sync() {
                 0,
                 &[],
                 Some(SubtreeSyncAnchor::AppRoot(r)),
+                None,
             )
             .unwrap();
         let blobs: Vec<_> = audit
@@ -1525,6 +1536,7 @@ fn a_local_commit_mid_download_rebases_the_sync() {
             0,
             &[],
             Some(SubtreeSyncAnchor::AppRoot(root)),
+            None,
         )
         .unwrap();
     assert_eq!(plan.remaining().len(), 2);
@@ -1604,6 +1616,7 @@ fn a_rebase_cannot_remove_application_keys() {
             0,
             &[],
             Some(SubtreeSyncAnchor::AppRoot(root)),
+            None,
         )
         .unwrap();
     target.add_vertex(&location(0x60), b"local").unwrap();
@@ -1653,6 +1666,7 @@ fn a_sync_signals_its_completion_at_its_last_chunk() {
             0,
             &bits,
             Some(SubtreeSyncAnchor::SubtreeRoot(root)),
+            None,
         )
         .unwrap();
     assert_eq!(plan.remaining().len(), 3);
@@ -1719,6 +1733,7 @@ fn global_sync_chunks_count_as_installs() {
                 phase,
                 &[],
                 Some(SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         while let Some((key, value)) = plan.remaining().first() {
@@ -1762,6 +1777,7 @@ fn global_sync_chunks_count_as_installs() {
             0,
             &[],
             Some(SubtreeSyncAnchor::AppRoot(root)),
+            None,
         )
         .unwrap();
     let mut app_chunks = 0;
