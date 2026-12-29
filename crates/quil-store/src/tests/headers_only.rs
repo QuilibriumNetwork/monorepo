@@ -2,6 +2,7 @@
 //! ([`RocksClockStore::strip_global_requests`]).
 
 use super::*;
+use crate::{header_is_enough, StoreFrameError};
 
 /// Committee sessions govern every frame, as on a network past its handoff.
 fn handoff_from(activation_frame: u64) {
@@ -42,6 +43,44 @@ fn request_rows(s: &RocksClockStore) -> usize {
     .map(|row| row.unwrap().0)
     .take_while(|key| key.starts_with(&prefix))
     .count()
+}
+
+/// A final header that came alone is the whole record: the store reads it as
+/// a frame it stripped, and starts again at it.
+#[test]
+fn a_store_starts_again_at_a_head_that_came_as_its_header_alone() {
+    handoff_from(0);
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let s = open(dir.path());
+        s.strip_global_requests();
+        s.put_global_frame(&whole(4), None).unwrap();
+        let header = header_alone(5).header.unwrap();
+        header_is_enough(s.put_final_global_header(&header)).unwrap();
+        assert_eq!(s.latest_frame_number().unwrap(), Some(5), "HEADER-HEAD");
+    }
+    let s = open(dir.path());
+    assert_eq!(s.latest_frame_number().unwrap(), Some(5), "HEADER-HEAD");
+    assert_eq!(s.get_global_frame(5).unwrap(), header_alone(5));
+    assert_eq!(s.get_latest_global_frame().unwrap(), header_alone(5));
+}
+
+/// Where a store keeps the bundles, a header alone never moves its head.
+#[test]
+fn a_store_that_keeps_bodies_takes_no_header_for_a_head() {
+    handoff_from(7);
+    let header = header_alone(5).header.unwrap();
+    for strips in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        if strips {
+            s.strip_global_requests();
+        }
+        s.put_global_frame(&whole(4), None).unwrap();
+        let stored = s.put_final_global_header(&header);
+        assert!(matches!(stored, Err(StoreFrameError::HeaderOnly)));
+        assert_eq!(s.latest_frame_number().unwrap(), Some(4), "{strips}");
+    }
 }
 
 /// The lengths of the write-ahead log of the store at `dir` at which one of

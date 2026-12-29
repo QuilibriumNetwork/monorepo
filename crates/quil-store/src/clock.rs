@@ -524,7 +524,9 @@ impl RocksClockStore {
         self.db.strips_global_requests()
     }
 
-    fn strips_at(&self, height: u64) -> bool {
+    /// Whether this store keeps the GLOBAL frame at `height` as its header
+    /// alone: it strips request bundles and committee sessions govern there.
+    pub fn strips_at(&self, height: u64) -> bool {
         strips_requests_at(self.strips_global_requests(), height)
     }
 
@@ -770,6 +772,46 @@ impl RocksClockStore {
         self.put_global_frame(frame, txn.as_any().is::<RocksClockTxn>().then_some(txn))
     }
 
+    /// Store `header`, which its caller authenticated and found final, as the
+    /// whole record of its GLOBAL frame. A store that strips request bundles
+    /// keeps no more than this of a frame that arrives whole, so the header
+    /// alone moves the head as that frame does. Where this store keeps the
+    /// bundles the header is held apart from the record and the answer is
+    /// [`StoreFrameError::HeaderOnly`].
+    #[track_caller]
+    pub fn put_final_global_header(
+        &self,
+        header: &global::GlobalFrameHeader,
+    ) -> std::result::Result<(), StoreFrameError> {
+        let frame = global::GlobalFrame {
+            header: Some(header.clone()),
+            requests: Vec::new(),
+        };
+        let header = Self::storable_header(&frame)?;
+        if !self.strips_at(header.frame_number) {
+            self.put_global_header_apart(header)?;
+            return Err(StoreFrameError::HeaderOnly);
+        }
+        Ok(self.put_global_record(&frame, header.frame_number, &header.encode_to_vec())?)
+    }
+
+    /// Write `frame` as the canonical record of `height` in a commit of its
+    /// own, past a damaged neighbour if the height is new.
+    #[track_caller]
+    fn put_global_record(
+        &self,
+        frame: &global::GlobalFrame,
+        height: u64,
+        header: &[u8],
+    ) -> Result<()> {
+        match self.put_standalone_global_frame(frame, height, header) {
+            Err(QuilError::Store(error)) if self.is_new_beside_damage(height, &error) => {
+                self.replace_global_frame(frame)
+            }
+            stored => stored,
+        }
+    }
+
     /// Store a global frame.
     ///
     /// When called with a caller-supplied `RocksClockTxn`, writes are
@@ -795,13 +837,7 @@ impl RocksClockStore {
         }
         let header_bytes = header.encode_to_vec();
         let Some(t) = txn else {
-            let stored = self.put_standalone_global_frame(frame, frame_number, &header_bytes);
-            return match stored {
-                Err(QuilError::Store(error)) if self.is_new_beside_damage(frame_number, &error) => {
-                    Ok(self.replace_global_frame(frame)?)
-                }
-                stored => Ok(stored?),
-            };
+            return Ok(self.put_global_record(frame, frame_number, &header_bytes)?);
         };
         let header_key = encoding::clock_global_frame_key(frame_number);
 

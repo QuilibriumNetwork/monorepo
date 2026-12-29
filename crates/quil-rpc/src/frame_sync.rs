@@ -345,7 +345,7 @@ impl ArchiveEndpointPool {
         self.blacklist(endpoint).await;
     }
 
-    async fn blacklist(&self, endpoint: &str) {
+    pub(crate) async fn blacklist(&self, endpoint: &str) {
         let mut inner = self.lock();
         // Record the failure so the poller's `next()` round-robin skips this
         // endpoint for frame-polling until the TTL expires. Do NOT remove it
@@ -1002,6 +1002,10 @@ pub struct ArchivePollerConfig {
     /// 2026-11-13). With gossip quiet too, a fill older than
     /// `HEAD_POLL_STALE_AFTER` polls the head again before its last frames.
     pub head_target: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Set where GLOBAL may be followed by header. While this node is off the
+    /// GLOBAL topic the stored headers count as the frames gossip delivered,
+    /// so the head is asked for whole only above them.
+    pub header_follow: Option<Arc<crate::header_follow::HeaderFollow>>,
 }
 
 impl Default for ArchivePollerConfig {
@@ -1018,6 +1022,7 @@ impl Default for ArchivePollerConfig {
             startup_barrier: None,
             far_behind_jump: None,
             head_target: None,
+            header_follow: None,
         }
     }
 }
@@ -1208,9 +1213,20 @@ impl PollerFrameSource for ArchiveClient {
     }
 }
 
+/// The head this node followed by header while it is off the GLOBAL topic, 0
+/// on it: its record is stored, so an archive need not send it whole.
+pub(crate) fn followed_head(config: &ArchivePollerConfig) -> u64 {
+    config
+        .header_follow
+        .as_ref()
+        .filter(|follow| follow.off_topic())
+        .and(config.gossip_freshness.as_ref())
+        .map_or(0, |gossip| gossip.head())
+}
+
 /// The poller's held check: the canonical record holds a fetched frame's
 /// block as `verifier` judges it ([`GlobalFrameVerifier::holds_global_block`]).
-fn verifier_block_held(verifier: Arc<GlobalFrameVerifier>) -> BlockHeld {
+pub(crate) fn verifier_block_held(verifier: Arc<GlobalFrameVerifier>) -> BlockHeld {
     Arc::new(move |clock, frame| verifier.holds_global_block(clock, frame))
 }
 
@@ -1246,7 +1262,10 @@ pub async fn run_archive_poller(
 /// from. A failed read is read again, a warning with it at most once a minute:
 /// taken for a fresh store, every frame would be fetched from the first.
 /// `None` once cancelled.
-async fn stored_head(clock_store: &RocksClockStore, cancel: &CancellationToken) -> Option<u64> {
+pub(crate) async fn stored_head(
+    clock_store: &RocksClockStore,
+    cancel: &CancellationToken,
+) -> Option<u64> {
     const RETRY: Duration = Duration::from_secs(1);
     let mut attempts = 0u64;
     loop {
@@ -1304,6 +1323,10 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
             _ = cancel.cancelled() => return,
             _ = barrier => {}
         }
+    }
+
+    if let Some(follow) = config.header_follow.as_ref() {
+        follow.start();
     }
 
     // Reuse a single client for as long as it works AND it keeps us moving
@@ -1516,7 +1539,8 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
         // path below reads nothing else.
         reconcile.note_tried(&addr);
         let fetch_started = Instant::now();
-        let newer_than = last_frame;
+        let followed_head = followed_head(&config);
+        let newer_than = last_frame.max(followed_head);
         let fetched = following_gossip(
             &config,
             &clock_store,
@@ -1537,6 +1561,9 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
             Ok(Ok(frame)) => {
                 reconcile.end();
                 pool.note_answered(&addr);
+                if let Some(follow) = config.header_follow.as_ref() {
+                    follow.note_filled(&frame);
+                }
                 frame
             }
             Ok(Err(ArchiveClientError::Rpc(s)))
@@ -1744,6 +1771,9 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                 };
                 match fetched {
                     Ok(Ok(frame)) => {
+                        if let Some(follow) = config.header_follow.as_ref() {
+                            follow.note_filled(&frame);
+                        }
                         probe::step(ProbeSection::PollerFillFrame);
                         let processing = Instant::now();
                         // Gate BEFORE persist — genesis-prover allowlist +
@@ -1922,6 +1952,16 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                 );
                 continue;
             }
+        }
+
+        // A head this node followed by header came without its requests: the
+        // stored record is handed on, as for a gossiped frame.
+        if new_number <= followed_head {
+            if let Ok(frame) = clock_store.get_global_frame(new_number) {
+                fire_on_frame(&config, &frame);
+                last_frame = new_number;
+            }
+            continue;
         }
 
         // 3. Process the new head.

@@ -1036,15 +1036,15 @@ pub fn global_committee_verifier(
         .with_global_committee(committee)
 }
 
-/// GLOBAL frame `number` at rank `number`, carrying `signer`'s one-member
-/// finalization of it in epoch 0 at view `view` over parent view
-/// `number - 1`. A view other than `number` is a certificate the gossip
-/// check accepts and execution refuses as its base.
-pub fn global_frame_finalized_at(
+/// `signer`'s one-member finalization of GLOBAL frame `number`, whose VDF
+/// output is `output`, in epoch 0 at view `view` over parent view
+/// `number - 1`.
+pub fn global_finalization(
     signer: &quil_crypto::FalconSigner,
+    output: &[u8],
     number: u64,
     view: u64,
-) -> quil_types::proto::global::GlobalFrame {
+) -> quil_types::proto::keys::Bls48581AggregateSignature {
     use quil_cw_consensus::{
         _consensus::{
             simplex::{
@@ -1061,14 +1061,13 @@ pub fn global_frame_finalized_at(
         falcon_simplex::SimplexFalconScheme,
     };
     use quil_types::crypto::Signer as _;
-    let output = vec![3; 32];
     let key = FalconPrivateKey::from_bytes(signer.private_key(), signer.public_key()).unwrap();
     let participants: Set<_> = vec![key.public_key()].try_into().unwrap();
     let scheme = Generic::<Namespace>::signer(b"global", participants, key).unwrap();
     let proposal = Proposal::new(
         Round::new(Epoch::new(0), View::new(view)),
         View::new(number.saturating_sub(1)),
-        Digest(quil_crypto::poseidon::hash_bytes_to_32(&output).unwrap()),
+        Digest(quil_crypto::poseidon::hash_bytes_to_32(output).unwrap()),
     );
     let vote = scheme
         .sign::<SimplexFalconScheme, Digest>(Subject::Finalize {
@@ -1082,16 +1081,27 @@ pub fn global_frame_finalized_at(
         proposal,
         certificate,
     }));
+    quil_types::proto::keys::Bls48581AggregateSignature {
+        signature,
+        ..Default::default()
+    }
+}
+
+/// GLOBAL frame `number` at rank `number`, carrying `signer`'s one-member
+/// finalization of it in epoch 0 at view `view` over parent view
+/// `number - 1`. A view other than `number` is a certificate the gossip
+/// check accepts and execution refuses as its base.
+pub fn global_frame_finalized_at(
+    signer: &quil_crypto::FalconSigner,
+    number: u64,
+    view: u64,
+) -> quil_types::proto::global::GlobalFrame {
+    let output = vec![3; 32];
     quil_types::proto::global::GlobalFrame {
         header: Some(quil_types::proto::global::GlobalFrameHeader {
             frame_number: number,
             rank: number,
-            public_key_signature_bls48581: Some(
-                quil_types::proto::keys::Bls48581AggregateSignature {
-                    signature,
-                    ..Default::default()
-                },
-            ),
+            public_key_signature_bls48581: Some(global_finalization(signer, &output, number, view)),
             output,
             ..Default::default()
         }),

@@ -22,7 +22,9 @@
 //!   ([`stores_global_headers_only`]; `QUIL_STORE_GLOBAL_REQUESTS=1` keeps
 //!   them). There the first pass deletes and compacts every body stored
 //!   before, and later passes find nothing; `0` leaves those bodies in place
-//!   and does not make the node store new ones.
+//!   and does not make the node store new ones. With
+//!   `QUIL_GLOBAL_HEADER_FOLLOW=1` (off by default) it does not receive them
+//!   either ([`quil_rpc::header_follow`]).
 //! - `QUIL_PRUNE_UNSERVED_SHARD_FRAMES`: on a regular master, every
 //!   `QUIL_PRUNE_INTERVAL_SECS` (first after an hour), delete the stored
 //!   frames of shards no worker or engine of the node serves whose latest

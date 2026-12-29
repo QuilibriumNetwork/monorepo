@@ -1735,6 +1735,23 @@ pub(crate) fn join_header_check(
     })
 }
 
+/// Leaves and joins the GLOBAL frame topic. The seats' certificate shares are
+/// measured from whole frames, so only while this node is on it.
+fn global_frame_topic(p2p: quil_p2p::node::P2PHandle) -> quil_rpc::header_follow::TopicSwitch {
+    const GLOBAL_FRAME: &[u8] = &[0x00, 0x00];
+    Arc::new(move |join| {
+        let p2p = p2p.clone();
+        Box::pin(async move {
+            if join {
+                p2p.subscribe(GLOBAL_FRAME.to_vec()).await;
+            } else {
+                p2p.unsubscribe(GLOBAL_FRAME.to_vec()).await;
+            }
+            super::seat_certificates::measure(join);
+        })
+    })
+}
+
 /// Whether a VALIDATED global frame carries a certificate of its own: a
 /// commonware finalization certificate that verifies against the committee, or,
 /// below the GLOBAL sync authentication frame only, a legacy aggregate
@@ -3247,6 +3264,9 @@ pub(crate) struct ArchiveSyncArgs {
     /// Shared gossip-freshness signal; wired into the poller so it backs off
     /// while the `GLOBAL_FRAME` mesh is carrying the head (non-archive only).
     pub gossip_freshness: Arc<quil_rpc::GossipFreshness>,
+    /// Set when this node follows GLOBAL by header.
+    pub header_follow: Option<Arc<quil_rpc::header_follow::HeaderFollow>>,
+    pub p2p_handle: quil_p2p::node::P2PHandle,
     pub prover_pipeline: Arc<quil_engine::prover_pipeline::ProverPipeline>,
     pub file_key_manager: Arc<quil_keys::FileKeyManager>,
     pub frame_prover: Arc<dyn quil_types::crypto::FrameProver>,
@@ -4754,6 +4774,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
         current_frame,
         last_global_head_frame,
         gossip_freshness,
+        header_follow,
+        p2p_handle,
         prover_pipeline,
         file_key_manager,
         frame_prover,
@@ -4950,6 +4972,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
         let cov_for_poller = coverage_monitor.clone();
         let cf_for_poller = current_frame.clone();
         let lhf_for_poller = last_global_head_frame.clone();
+        let follows_headers = header_follow.is_some();
         let pp_for_poller = prover_pipeline.clone();
         let hg_for_poller = hg_store.clone();
         let crdt_for_poller = crdt.clone();
@@ -5032,6 +5055,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
         };
         let poller_config = quil_rpc::ArchivePollerConfig {
             gossip_freshness: poller_gossip_freshness,
+            header_follow: header_follow.clone(),
             far_behind_jump,
             head_target: Some(head_target),
             // With atomic finalization, a certified frame fetched from a peer
@@ -5075,8 +5099,12 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     }
                     // Frames the poller fetches never pass the gossip receive
                     // path, so match own operations here too.
-                    quil_engine::own_prover_ops::tracker()
-                        .observe_frame(frame_num, &frame.requests);
+                    // A followed header holds none: its requests are read for
+                    // a pending operation by `HeaderFollow`.
+                    if !(follows_headers && quil_store::lacks_its_requests(frame)) {
+                        quil_engine::own_prover_ops::tracker()
+                            .observe_frame(frame_num, &frame.requests);
+                    }
                     super::seat_certificates::observe_frame(frame);
                     cf_for_poller.observe(frame_num);
                     lhf_for_poller.fetch_max(frame_num, std::sync::atomic::Ordering::Relaxed);
@@ -5489,6 +5517,34 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             });
         }
         info!("archive frame poller spawned (with execution pipeline)");
+        if let Some(follow) = header_follow {
+            let config = quil_rpc::header_follow::HeaderFollowConfig {
+                pool: archive_pool.clone(),
+                clock: clock_store.clone(),
+                freshness: gossip_freshness.clone(),
+                verifier: frame_verifier.clone(),
+                check: join_header_check(genesis_prover_addrs.clone(), frame_verifier.clone()),
+                accepted: {
+                    let (current, head) = (current_frame.clone(), last_global_head_frame.clone());
+                    Arc::new(move |number| {
+                        current.observe(number);
+                        head.fetch_max(number, std::sync::atomic::Ordering::Relaxed);
+                    })
+                },
+                topic: global_frame_topic(p2p_handle),
+                ops: quil_engine::own_prover_ops::tracker(),
+            };
+            let key = Arc::new(seed.clone());
+            let connect: quil_rpc::header_follow::ArchiveConnector = Arc::new(move |addr| {
+                let key = key.clone();
+                Box::pin(async move { quil_rpc::ArchiveClient::connect_archive(&addr, &key).await })
+            });
+            // It ends by itself below the committee handoff.
+            sup.spawn_startup_task("global-header-follow", move |cancel| async move {
+                follow.run(config, connect, cancel).await;
+                Ok(())
+            });
+        }
 
         // Periodic incremental HyperSync — refreshes prover registry every ~5 minutes.
         // After initial full sync, subsequent syncs use commitment comparison
@@ -7600,6 +7656,9 @@ mod fh_r2_tests;
 mod follow_tip_tests;
 #[path = "archive_sync_global_materializer.rs"]
 mod global_materializer;
+#[cfg(test)]
+#[path = "archive_sync_header_follow_tests.rs"]
+mod header_follow_tests;
 #[cfg(test)]
 #[path = "archive_sync_reconcile_hold_tests.rs"]
 mod reconcile_hold_tests;

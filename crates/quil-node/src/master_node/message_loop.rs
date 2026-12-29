@@ -80,6 +80,7 @@ pub(crate) struct MessageLoopArgs {
     /// Stamped on every gossip-delivered `GLOBAL_FRAME` so the RPC poller can
     /// back off while the mesh is carrying the head.
     pub gossip_freshness: Arc<quil_rpc::GossipFreshness>,
+    pub header_follow: Option<Arc<quil_rpc::header_follow::HeaderFollow>>,
     pub genesis_archive_peer_ids: std::collections::HashSet<Vec<u8>>,
     pub genesis_prover_addrs: std::collections::HashSet<Vec<u8>>,
     pub alert_pubkey: Vec<u8>,
@@ -2029,6 +2030,7 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
         current_frame: cf_for_recv,
         last_global_head_frame: lhf_for_recv,
         gossip_freshness: gossip_freshness_for_recv,
+        header_follow,
         genesis_archive_peer_ids: genesis_archive_peer_ids_for_recv,
         genesis_prover_addrs: genesis_prover_addrs_for_recv,
         alert_pubkey: alert_pubkey_for_recv,
@@ -3593,6 +3595,9 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                         }
                                         quil_engine::own_prover_ops::tracker().observe_frame(frame_num, &frame.requests);
                                         super::seat_certificates::observe_frame(&frame);
+                                        if let Some(follow) = &header_follow {
+                                            follow.note_whole(&frame);
+                                        }
 
                                         match gossip_frames.submit(frame) {
                                             Some(frame) => {

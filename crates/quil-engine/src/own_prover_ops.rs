@@ -188,6 +188,12 @@ impl OwnProverOps {
         }
     }
 
+    /// Whether an operation is still awaited in a GLOBAL frame: those need the
+    /// frames' requests, not their headers alone.
+    pub fn pending(&self) -> bool {
+        self.0.lock().is_ok_and(|ops| !ops.is_empty())
+    }
+
     /// Match an authenticated GLOBAL frame's bundles.
     pub fn observe_frame(
         &self,

@@ -676,6 +676,11 @@ pub(crate) async fn start(
     // gossip keeps the head fresh (regular nodes then follow the chain over the
     // mesh instead of per-second RPC).
     let gossip_freshness = quil_rpc::GossipFreshness::new();
+    let header_follow = quil_rpc::header_follow::HeaderFollow::new(
+        archive_mode,
+        network,
+        clock_store.strips_global_requests(),
+    );
 
     // Deferred worker-manager handle for per-worker reachability
     // advertisements. The PeerInfo broadcaster spawns here (before
@@ -1681,6 +1686,8 @@ pub(crate) async fn start(
             current_frame: current_frame.clone(),
             last_global_head_frame: last_global_head_frame.clone(),
             gossip_freshness: gossip_freshness.clone(),
+            header_follow: header_follow.clone(),
+            p2p_handle: p2p_handle.clone(),
             prover_pipeline: prover_pipeline.clone(),
             file_key_manager: file_key_manager.clone(),
             frame_prover: frame_prover.clone(),
@@ -2123,6 +2130,7 @@ pub(crate) async fn start(
             activation_waits: activation_waits.clone(),
             last_global_head_frame: last_global_head_frame.clone(),
             gossip_freshness: gossip_freshness.clone(),
+            header_follow,
             genesis_archive_peer_ids: genesis_archive_peer_ids.clone(),
             genesis_prover_addrs: genesis_prover_addrs.clone(),
             alert_pubkey: hex::decode(&config.engine.alert_key).unwrap_or_default(),

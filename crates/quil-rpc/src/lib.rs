@@ -10,6 +10,7 @@ pub mod forest_readers;
 pub mod forest_sync_reader;
 pub mod frame_sync;
 pub mod global_service;
+pub mod header_follow;
 pub mod health_conditions;
 pub mod log_export;
 pub mod machine;
