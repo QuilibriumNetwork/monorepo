@@ -13,6 +13,7 @@ use quil_execution::hypergraph_state::{
 use quil_execution::token_intrinsic::conversions::token_config_from_proto;
 use quil_execution::token_intrinsic::materialize::materialize_token_deploy_init;
 use quil_execution::token_intrinsic::settlement_claim::SettlementClaim;
+use quil_types::crypto::Signer;
 use quil_types::store::HypergraphStore;
 
 use crate::commands::deploy::DeployCommand;
@@ -36,17 +37,22 @@ enum Kind {
 }
 
 impl Kind {
-    /// The domain and metadata vertex of an application deployed with the
-    /// keys of `km`, as the provers write them; a hypergraph or compute one
-    /// stores its owner key only with `store_owner`, a token always.
-    fn deploy(self, km: &quil_keys::FileKeyManager, store_owner: bool) -> ([u8; 32], Vec<u8>) {
+    /// The domain and metadata vertex of an application `owner` deployed with
+    /// the read key of `km`, as the provers write them; a hypergraph or
+    /// compute one stores its owner key only with `store_owner`, a token
+    /// always.
+    fn deploy(
+        self,
+        km: &quil_keys::FileKeyManager,
+        owner: Vec<u8>,
+        store_owner: bool,
+    ) -> ([u8; 32], Vec<u8>) {
         let state = HypergraphState::new(Arc::new(quil_hypergraph::HypergraphCrdt::new(
             Arc::new(quil_hypergraph::testing::MemStore::new()),
             Arc::new(quil_tries::ShaInclusionProver),
         )));
         let prover = quil_tries::ShaInclusionProver;
         let read_public_key = km.public_key_by_id("q-onion-key").unwrap().unwrap();
-        let owner = owner_key(km);
         let domain = match self {
             Kind::Hypergraph => hypergraph::materialize_hypergraph_deploy_init(
                 &state,
@@ -91,17 +97,11 @@ impl Kind {
         (domain, vertex.unwrap().unwrap())
     }
 
-    fn update(self, domain: &[u8]) -> DeployCommand {
+    fn update(self, domain: &[u8], args: Vec<String>) -> DeployCommand {
         let domain = hex::encode(domain);
         match self {
-            Kind::Hypergraph => DeployCommand::HypergraphUpdate {
-                domain,
-                args: Vec::new(),
-            },
-            Kind::Compute => DeployCommand::ComputeUpdate {
-                domain,
-                args: Vec::new(),
-            },
+            Kind::Hypergraph => DeployCommand::HypergraphUpdate { domain, args },
+            Kind::Compute => DeployCommand::ComputeUpdate { domain, args },
             Kind::Token => DeployCommand::TokenUpdate {
                 domain,
                 args: vec!["name=Renamed".into()],
@@ -125,9 +125,34 @@ struct Attempt {
     settlement_spent: bool,
 }
 
-/// Run the update command of `kind` in a home of its own, on an application
-/// deployed while nodes store owner keys (`stored`) or before.
-async fn update(kind: Kind, stored: bool) -> Attempt {
+/// An update command and the application it names.
+#[derive(Debug)]
+struct Case {
+    command: Kind,
+    deployed: Kind,
+    /// Whether it was deployed while nodes store owner keys, or before.
+    stored: bool,
+    /// Whether this client's key owns it.
+    own: bool,
+    /// The content of the schema file the command names, if any.
+    schema: Option<Vec<u8>>,
+}
+
+impl Case {
+    /// This client's update of the keys of its own application.
+    fn of(kind: Kind) -> Self {
+        Self {
+            command: kind,
+            deployed: kind,
+            stored: true,
+            own: true,
+            schema: None,
+        }
+    }
+}
+
+/// Run the update command of `case` in a home of its own.
+async fn update(case: &Case) -> Attempt {
     const AMOUNT: u128 = 1 << 60;
     const RECEIPT: [u8; 32] = [5; 32];
     let home = tempfile::tempdir().unwrap();
@@ -149,7 +174,11 @@ async fn update(kind: Kind, stored: bool) -> Attempt {
     km.ensure_standard_keys().unwrap();
     km.create_falcon_key("q-claimant").unwrap();
 
-    let (domain, vertex) = kind.deploy(&km, stored);
+    let owner = match case.own {
+        true => owner_key(&km),
+        false => quil_crypto::FalconSigner::generate().public_key().to_vec(),
+    };
+    let (domain, vertex) = case.deployed.deploy(&km, owner, case.stored);
     let store = quil_hypergraph::testing::MemStore::new();
     let shard = quil_hypergraph::addressing::shard_key_for_location(
         &quil_hypergraph::addressing::Location {
@@ -219,7 +248,12 @@ async fn update(kind: Kind, stored: bool) -> Attempt {
         network: None,
         yes: true,
     };
-    let command = kind.update(&domain);
+    let args = case.schema.iter().map(|schema| {
+        let path = home.path().join("schema.rdf");
+        std::fs::write(&path, schema).unwrap();
+        format!("rdf={}", path.display())
+    });
+    let command = case.command.update(&domain, args.collect());
     let run = Box::pin(crate::commands::deploy::run(global, &command));
     let after_send = async {
         accepted.notified().await;
@@ -249,60 +283,153 @@ async fn update(kind: Kind, stored: bool) -> Attempt {
             .iter()
             .all(|e| e.used != 0),
     };
-    eprintln!("REACH owner-update kind={kind:?} stored={stored} {attempt:?}");
+    eprintln!(
+        "REACH owner-update {:?} of {:?} stored={} own={} {attempt:?}",
+        case.command, case.deployed, case.stored, case.own
+    );
     attempt
 }
 
-/// A/B reproducer: the network holds no owner key for these applications and
-/// refuses every update of one, and the command paid for the update first.
-async fn refused_before_payment(kind: Kind) {
-    let attempt = update(kind, false).await;
+/// The network would refuse the update of `case`, or it would change
+/// nothing: the command refuses it for `reason` and pays for nothing.
+async fn refused_before_payment(case: Case, reason: &str) {
+    let attempt = update(&case).await;
     assert!(
         attempt.fee_quotes == 0 && attempt.sends == 0 && !attempt.settlement_spent,
-        "PAID-FOR-A-REFUSED-UPDATE: {kind:?}: {attempt:?}"
+        "PAID-FOR-A-REFUSED-UPDATE: {case:?}: {attempt:?}"
     );
     assert!(
-        attempt.outcome.as_ref().is_err_and(|e| {
-            e.contains("the network holds no owner key for the")
-                && e.contains("nothing was sent or paid")
-        }),
-        "{kind:?}: {attempt:?}"
+        attempt
+            .outcome
+            .as_ref()
+            .is_err_and(|e| e.contains(reason) && e.contains("nothing was sent or paid")),
+        "REFUSED-FOR-ANOTHER-REASON: {case:?}: {attempt:?}"
     );
 }
 
-async fn paid_and_sent(kind: Kind, stored: bool) {
-    let attempt = update(kind, stored).await;
+async fn paid_and_sent(case: Case) {
+    let attempt = update(&case).await;
     assert!(
         attempt.outcome.is_ok()
             && attempt.fee_quotes > 0
             && attempt.sends == 1
             && attempt.settlement_spent,
-        "ACCEPTABLE-UPDATE-NOT-SENT: {kind:?}: {attempt:?}"
+        "ACCEPTABLE-UPDATE-NOT-SENT: {case:?}: {attempt:?}"
     );
+}
+
+const KINDS: [Kind; 2] = [Kind::Hypergraph, Kind::Compute];
+
+/// The network holds no owner key for the application and refuses every
+/// update of it.
+async fn ownerless_refused(kind: Kind) {
+    let case = Case {
+        stored: false,
+        ..Case::of(kind)
+    };
+    refused_before_payment(case, "the network holds no owner key for the").await;
 }
 
 #[tokio::test]
 async fn a_hypergraph_update_the_network_refuses_is_not_paid_for() {
-    refused_before_payment(Kind::Hypergraph).await;
+    ownerless_refused(Kind::Hypergraph).await;
 }
 
 #[tokio::test]
 async fn a_compute_update_the_network_refuses_is_not_paid_for() {
-    refused_before_payment(Kind::Compute).await;
+    ownerless_refused(Kind::Compute).await;
+}
+
+#[tokio::test]
+async fn an_update_of_an_application_of_another_kind_is_not_paid_for() {
+    for (command, deployed, reason) in [
+        (
+            Kind::Hypergraph,
+            Kind::Compute,
+            "is no hypergraph application",
+        ),
+        (Kind::Compute, Kind::Hypergraph, "is no compute application"),
+        (Kind::Compute, Kind::Token, "is no compute application"),
+    ] {
+        let case = Case {
+            deployed,
+            ..Case::of(command)
+        };
+        refused_before_payment(case, reason).await;
+    }
+}
+
+/// A/B reproducer: the command paid for an update signed with another key
+/// than the owner's.
+#[tokio::test]
+async fn an_update_by_another_owner_is_not_paid_for() {
+    for kind in KINDS {
+        let case = Case {
+            own: false,
+            ..Case::of(kind)
+        };
+        refused_before_payment(case, "belongs to another owner key").await;
+    }
+}
+
+fn naming(kind: Kind, schema: &[u8]) -> Case {
+    Case {
+        schema: Some(schema.to_vec()),
+        ..Case::of(kind)
+    }
+}
+
+/// A/B reproducer: the command paid for an update to an invalid schema that
+/// adds to the one in force, which only the node's execution refuses.
+#[tokio::test]
+async fn an_update_to_an_invalid_schema_is_not_paid_for() {
+    let schema = [SCHEMA, b"# >\n"].concat();
+    for kind in KINDS {
+        refused_before_payment(naming(kind, &schema), "unmatched '>'").await;
+    }
+}
+
+/// A/B reproducer: the command paid for an update to a valid schema that
+/// drops a class of the one in force.
+#[tokio::test]
+async fn an_update_that_removes_from_the_schema_is_not_paid_for() {
+    let schema = std::str::from_utf8(SCHEMA)
+        .unwrap()
+        .replace(":Note", ":Memo");
+    for kind in KINDS {
+        refused_before_payment(naming(kind, schema.as_bytes()), "was removed").await;
+    }
+}
+
+/// A/B reproducer: the command paid for an update whose `rdf=` file is
+/// empty, which changes no schema.
+#[tokio::test]
+async fn an_update_naming_an_empty_schema_file_is_not_paid_for() {
+    for kind in KINDS {
+        refused_before_payment(naming(kind, b""), "is empty").await;
+    }
 }
 
 #[tokio::test]
 async fn a_hypergraph_update_is_sent_where_the_owner_key_is_stored() {
-    paid_and_sent(Kind::Hypergraph, true).await;
+    paid_and_sent(Case::of(Kind::Hypergraph)).await;
 }
 
 #[tokio::test]
 async fn a_compute_update_is_sent_where_the_owner_key_is_stored() {
-    paid_and_sent(Kind::Compute, true).await;
+    paid_and_sent(Case::of(Kind::Compute)).await;
+}
+
+#[tokio::test]
+async fn an_update_that_adds_to_the_schema_is_sent() {
+    let schema = [SCHEMA, b":Other a rdfs:Class .\n"].concat();
+    for kind in KINDS {
+        paid_and_sent(naming(kind, &schema)).await;
+    }
 }
 
 /// A token stores its owner key at deploy.
 #[tokio::test]
 async fn a_token_update_is_paid_and_sent() {
-    paid_and_sent(Kind::Token, false).await;
+    paid_and_sent(Case::of(Kind::Token)).await;
 }

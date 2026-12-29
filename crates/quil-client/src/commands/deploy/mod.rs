@@ -16,6 +16,7 @@ use clap::Subcommand;
 use tonic::transport::Channel;
 
 use quil_config::Config;
+use quil_execution::owner_key::{UpdateKind, COMPUTE_UPDATE, HYPERGRAPH_UPDATE};
 use quil_keys::FileKeyManager;
 use quil_types::crypto::Signer;
 use quil_types::proto::global::MessageRequest;
@@ -97,9 +98,10 @@ pub enum DeployCommand {
     },
     /// Update a deployed hypergraph's config/schema (owner-signed).
     ///
-    /// Works only where the network holds the application's owner key; one
-    /// deployed without it, or before the network stored owner keys, cannot
-    /// be updated, and the command stops before paying.
+    /// Works only where the network holds the application's owner key and it is
+    /// this client's `q-prover-key`; one deployed without it, or before the
+    /// network stored owner keys, cannot be updated. The command stops before
+    /// paying for an update the network would refuse.
     HypergraphUpdate {
         /// The hypergraph's 32-byte domain (hex or alias).
         #[arg(short = 'd', long)]
@@ -109,9 +111,10 @@ pub enum DeployCommand {
     },
     /// Update a deployed compute intrinsic's config/schema (owner-signed).
     ///
-    /// Works only where the network holds the application's owner key; one
-    /// deployed without it, or before the network stored owner keys, cannot
-    /// be updated, and the command stops before paying.
+    /// Works only where the network holds the application's owner key and it is
+    /// this client's `q-prover-key`; one deployed without it, or before the
+    /// network stored owner keys, cannot be updated. The command stops before
+    /// paying for an update the network would refuse.
     ComputeUpdate {
         /// The compute domain's 32-byte address (hex or alias).
         #[arg(short = 'd', long)]
@@ -497,49 +500,97 @@ pub(super) async fn metadata_vertex(
 /// The configuration subtree of a metadata vertex.
 const CONFIGURATION: [u8; 1] = [16 << 2];
 
-/// Whether `vertex`, the metadata vertex of a hypergraph or compute
-/// application, stores the owner key that verifies its updates, where the
-/// network reads it.
-fn stores_owner_key(vertex: &[u8]) -> bool {
-    tree(vertex)
-        .and_then(|metadata| metadata.get(&CONFIGURATION).and_then(tree))
-        .is_some_and(|configuration| {
-            configuration
-                .get(&quil_execution::owner_key::OWNER_KEY_ENTRY)
-                .is_some_and(|key| key.len() == quil_crypto::FALCON_PUBLIC_KEY_LEN)
-        })
+/// The schema an update's `args` name as `rdf=<path>`; empty when they name
+/// none, which leaves the one in force. An empty file is refused: its update
+/// would be the one without a schema, paid for and changing none.
+fn update_schema(args: &[String]) -> anyhow::Result<Vec<u8>> {
+    check_key_args(args, &["rdf"])?;
+    let mut schema = Vec::new();
+    for (_, path) in args.iter().filter_map(|arg| arg.split_once('=')) {
+        schema =
+            std::fs::read(path).map_err(|e| anyhow::anyhow!("read rdf schema {path:?}: {e}"))?;
+        anyhow::ensure!(
+            !schema.is_empty(),
+            "the rdf schema file {path:?} is empty, so the update would change no schema; name \
+             a schema file, or omit rdf= to update the keys only; nothing was sent or paid"
+        );
+    }
+    Ok(schema)
 }
 
 /// Refuse, before anything is signed or paid, an update of the `kind`
-/// application at `domain` that the network can only refuse: `vertex`, its
-/// metadata vertex, stores no owner key.
-fn ensure_updatable(kind: &str, domain: &[u8], vertex: &[u8]) -> anyhow::Result<()> {
-    if stores_owner_key(vertex) {
+/// application at `domain` that the network can only refuse, by the network's
+/// own checks of `vertex`, its metadata vertex: it is of another kind, holds
+/// no owner key or another than `owner`, which signs the update, or
+/// `rdf_schema`, unless empty, is invalid or does not only add to the schema
+/// in force.
+fn ensure_updatable(
+    kind: &UpdateKind,
+    domain: &[u8],
+    vertex: &[u8],
+    owner: &[u8],
+    rdf_schema: &[u8],
+) -> anyhow::Result<()> {
+    use quil_execution::hypergraph_intrinsic::{
+        dispatch::validate_rdf_schema_bytes, validate_rdf_schema_evolution,
+    };
+    let (name, at) = (kind.name(), hex::encode(domain));
+    let application = kind.stored(vertex).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the application at {at} is no {name} application; use the update command of its \
+             kind; nothing was sent or paid"
+        )
+    })?;
+    let stored = application.owner_public_key().ok_or_else(|| {
+        anyhow::anyhow!(
+            "the network holds no owner key for the {name} application at {at}, so it would \
+             refuse the update; deploy it again with a fresh read key once the network stores \
+             owner keys; nothing was sent or paid"
+        )
+    })?;
+    anyhow::ensure!(
+        stored == owner,
+        "the {name} application at {at} belongs to another owner key than this client's \
+         q-prover-key; run the update with the configuration that holds its owner's key; \
+         nothing was sent or paid"
+    );
+    if rdf_schema.is_empty() {
         return Ok(());
     }
-    anyhow::bail!(
-        "the network holds no owner key for the {kind} application at {}, so it would refuse \
-         the update; nothing was sent or paid",
-        hex::encode(domain)
-    )
+    validate_rdf_schema_bytes(rdf_schema)
+        .and_then(|()| match application.rdf_schema() {
+            Some(prior) => validate_rdf_schema_evolution(prior, rdf_schema),
+            None => Ok(()),
+        })
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "the network would refuse this rdf schema for the {name} application at {at} \
+                 ({e}); give a valid schema that only adds to the one in force; nothing was \
+                 sent or paid"
+            )
+        })
 }
 
 /// What the deploy of a `kind` application adds to its output when its
 /// metadata vertex, as `read` after the deploy, stores no owner key. A failed
 /// read shows nothing, so it adds nothing.
-fn owner_key_note(kind: &str, read: anyhow::Result<Vec<u8>>) -> Option<String> {
+fn owner_key_note(kind: &UpdateKind, read: anyhow::Result<Vec<u8>>) -> Option<String> {
     let vertex = read.ok()?;
-    (!stores_owner_key(&vertex)).then(|| {
+    let updatable = kind
+        .stored(&vertex)
+        .is_some_and(|application| application.owner_public_key().is_some());
+    (!updatable).then(|| {
         format!(
-            "Note: the network holds no owner key for this {kind} application, so it cannot \
-             be updated later."
+            "Note: the network holds no owner key for this {} application, so it cannot be \
+             updated later.",
+            kind.name()
         )
     })
 }
 
 /// What a hypergraph or compute update sets and the command compares with
-/// the metadata vertex. It does not compare the owner key the update also
-/// sets.
+/// the metadata vertex. The owner key it also sets is the one in force
+/// ([`ensure_updatable`]).
 struct KeysAndSchema {
     read_key: Vec<u8>,
     write_key: Vec<u8>,
@@ -569,7 +620,7 @@ impl KeysAndSchema {
     /// Submit with `send` the update that sets them on the `kind` application
     /// at `domain`, whose metadata vertex was `vertex` when read, and return
     /// the line to print. When the vertex held them already the update is
-    /// still sent, as it may change the owner key, and no read confirms it.
+    /// still sent, and no read confirms it.
     async fn confirm_update(
         &self,
         client: &NodeServiceClient<Channel>,
@@ -585,7 +636,7 @@ impl KeysAndSchema {
             return Ok(format!(
                 "Sent, not confirmed: {what}. The network held its read key, write key and \
                  schema before it, so finding them there does not show whether it took \
-                 effect. {OWNER_UNREAD}"
+                 effect."
             ));
         }
         let address = metadata_address(domain);
@@ -595,10 +646,7 @@ impl KeysAndSchema {
             before: Some(vertex),
             later: "Running the command again pays again.",
         };
-        let confirmed =
-            crate::outcome::confirm_effect(client, effect, |held| self.held_in(held), send, pace)
-                .await?;
-        Ok(format!("{confirmed}. {OWNER_UNREAD}"))
+        crate::outcome::confirm_effect(client, effect, |held| self.held_in(held), send, pace).await
     }
 }
 
@@ -607,11 +655,6 @@ fn tree(bytes: &[u8]) -> Option<quil_tries::VectorCommitmentTree> {
     let root = quil_tries::deserialize_go_tree(bytes).ok()?;
     Some(quil_tries::VectorCommitmentTree { root })
 }
-
-/// What a hypergraph or compute update adds to its outcome.
-const OWNER_UNREAD: &str = "The owner key is not confirmed: this command did not compare it with \
-                            the one the network holds. The next update signed with it shows \
-                            whether it is in force.";
 
 #[cfg(test)]
 mod tests {
@@ -893,7 +936,6 @@ mod tests {
                 assert!(
                     outcome.as_ref().is_ok_and(|text| {
                         text.starts_with("Confirmed, read back from the network: app update of ")
-                            && text.contains("The owner key is not confirmed")
                     }),
                     "landed_update_unconfirmed: {kind:?}: {outcome:?}"
                 );
@@ -924,8 +966,8 @@ mod tests {
         }
     }
 
-    /// Such an update may change the owner key, which the command does not
-    /// compare: it is sent, and not called confirmed.
+    /// No read can tell whether such an update took effect: it is sent, and
+    /// not called confirmed.
     #[tokio::test]
     async fn an_update_whose_readable_fields_are_held_is_sent_unconfirmed() {
         for kind in [Kind::Hypergraph, Kind::Compute] {
@@ -954,18 +996,21 @@ mod tests {
     /// back holds no owner key, and says nothing when the read failed.
     #[test]
     fn a_deploy_says_when_no_later_update_is_possible() {
-        for (kind, name) in [(Kind::Hypergraph, "hypergraph"), (Kind::Compute, "compute")] {
+        for (kind, updates) in [
+            (Kind::Hypergraph, &HYPERGRAPH_UPDATE),
+            (Kind::Compute, &COMPUTE_UPDATE),
+        ] {
             let state = network();
             let domain = kind.deploy(&state, &keys(1, SCHEMA));
             let metadata = quil_execution::hypergraph_state::HYPERGRAPH_METADATA_ADDRESS;
             let vertex = held(&state, &domain, &metadata);
-            let note = owner_key_note(name, Ok(vertex.clone()));
+            let note = owner_key_note(updates, Ok(vertex.clone()));
             assert!(
                 note.as_ref()
                     .is_some_and(|n| n.contains("cannot be updated later")),
                 "DEPLOY-PROMISES-UPDATES: {kind:?}: {note:?}"
             );
-            let unread = owner_key_note(name, Err(anyhow::anyhow!("node busy")));
+            let unread = owner_key_note(updates, Err(anyhow::anyhow!("node busy")));
             assert_eq!(unread, None, "NOTE-WITHOUT-A-READ: {kind:?}");
             let set = |outer: &[u8], key: [u8; 1], value: &[u8]| {
                 let mut outer = tree(outer).unwrap();
@@ -978,11 +1023,13 @@ mod tests {
             for (len, stored) in [(897, true), (896, false), (57, false)] {
                 let with_key = set(configuration, [2 << 2], &vec![9; len]);
                 let vertex = set(&vertex, CONFIGURATION, &with_key);
-                assert_eq!(stores_owner_key(&vertex), stored, "{kind:?}: {len}");
-                assert_eq!(owner_key_note(name, Ok(vertex)).is_none(), stored);
+                let note = owner_key_note(updates, Ok(vertex));
+                assert_eq!(note.is_none(), stored, "{kind:?}: {len}");
+            }
+            for unreadable in ["", "no tree"] {
+                assert!(owner_key_note(updates, Ok(unreadable.into())).is_some());
             }
         }
-        assert!(!stores_owner_key(b"") && !stores_owner_key(b"no tree"));
     }
 
     /// A deploy context with an empty keystore and no node: a command fails

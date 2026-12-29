@@ -66,7 +66,7 @@ pub async fn run(dc: &DeployCtx, args: &[String]) -> anyhow::Result<()> {
     println!("Domain: {}", hex::encode(domain));
     // The deploy is confirmed: a failed read here must not fail it.
     let read = super::metadata_vertex(&mut client, &domain).await;
-    if let Some(note) = super::owner_key_note("hypergraph", read) {
+    if let Some(note) = super::owner_key_note(&super::HYPERGRAPH_UPDATE, read) {
         println!("{note}");
     }
     Ok(())

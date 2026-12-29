@@ -258,6 +258,18 @@ pub struct UpdateKind {
     tag: &'static [u8],
 }
 
+impl UpdateKind {
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// The application whose metadata vertex is `vertex`, as
+    /// [`verify_update`] reads it; `None` when it is not one of this kind.
+    pub fn stored(&self, vertex: &[u8]) -> Option<StoredApplication> {
+        StoredApplication::decode(vertex, &(self.type_domain)())
+    }
+}
+
 pub const HYPERGRAPH_UPDATE: UpdateKind = UpdateKind {
     name: "hypergraph",
     type_domain: crate::hypergraph_intrinsic::hypergraph_base_domain,

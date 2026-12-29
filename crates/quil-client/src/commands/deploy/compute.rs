@@ -110,7 +110,7 @@ async fn deploy_new_compute_intrinsic(
     println!("Domain: {}", hex::encode(domain));
     // The deploy is confirmed: a failed read here must not fail it.
     let read = super::metadata_vertex(&mut client, &domain).await;
-    if let Some(note) = super::owner_key_note("compute", read) {
+    if let Some(note) = super::owner_key_note(&super::COMPUTE_UPDATE, read) {
         println!("{note}");
     }
     Ok(())

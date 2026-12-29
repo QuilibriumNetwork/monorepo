@@ -11,10 +11,11 @@
 //! current PQ key material, matching the sibling `hypergraph-update`.
 //!
 //! Where the application's metadata vertex stores no owner key the network
-//! refuses every update, so the command stops before paying.
+//! refuses every update. The command makes the network's checks of that
+//! vertex first and stops before paying (`ensure_updatable`).
 //!
 //! Config-only updates (key rotation) omit `rdf=`; a schema evolution supplies
-//! `rdf=<file>`.
+//! `rdf=<file>`, which may only add to the schema in force.
 
 use quil_execution::compute_intrinsic::conversions::compute_update_from_proto;
 use quil_keys::FileKeyManager;
@@ -79,17 +80,7 @@ pub async fn run(dc: &DeployCtx, domain_arg: &str, args: &[String]) -> anyhow::R
     let domain = dc.resolve_address(domain_arg, 32)?;
 
     // Optional `rdf=<path>` schema replacement; absent → config-only update.
-    let mut rdf_schema: Vec<u8> = Vec::new();
-    for arg in args {
-        if let Some((k, v)) = arg.split_once('=') {
-            if k.eq_ignore_ascii_case("rdf") {
-                rdf_schema =
-                    std::fs::read(v).map_err(|e| anyhow::anyhow!("read rdf schema {v:?}: {e}"))?;
-            } else {
-                anyhow::bail!("unknown compute-update arg: {k} (only rdf=<path>)");
-            }
-        }
-    }
+    let rdf_schema = super::update_schema(args)?;
 
     // Config carries the current (post-PQ) key material.
     let keys = dc.deploy_keys()?;
@@ -101,7 +92,8 @@ pub async fn run(dc: &DeployCtx, domain_arg: &str, args: &[String]) -> anyhow::R
 
     let mut client = dc.connect().await?;
     let vertex = super::metadata_vertex(&mut client, &domain).await?;
-    super::ensure_updatable("compute", &domain, &vertex)?;
+    let owner = &cfg.owner_public_key;
+    super::ensure_updatable(&super::COMPUTE_UPDATE, &domain, &vertex, owner, &rdf_schema)?;
     let sets = super::KeysAndSchema {
         read_key: cfg.read_public_key.clone(),
         write_key: cfg.write_public_key.clone(),
