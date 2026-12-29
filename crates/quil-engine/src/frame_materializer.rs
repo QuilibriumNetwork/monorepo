@@ -1113,6 +1113,7 @@ impl FrameMaterializer {
         stages.enter(Stage::CheckpointStart);
         let execution_checkpoint = self.begin_execution_checkpoint(frame)?;
         if self.global_maintenance.is_none() && !self.tentative_execution {
+            stages.enter(Stage::Maintenance);
             self.apply_legacy_maintenance(frame_number);
         }
         stages.enter(Stage::ForestLock);
@@ -1214,17 +1215,19 @@ impl FrameMaterializer {
             }
             self.last_materialized_frame
                 .store(frame_number, Ordering::SeqCst);
+            let local_prover_root = if self.tentative_execution {
+                self.hypergraph
+                    .current_forest_phase_root(&[0xff; 32], 0)?
+                    .to_vec()
+            } else {
+                Vec::new()
+            };
+            stages.completed();
             return Ok(MaterializeResult {
                 processed: 0,
                 skipped: outcomes.len(),
                 prover_root_matched: true,
-                local_prover_root: if self.tentative_execution {
-                    self.hypergraph
-                        .current_forest_phase_root(&[0xff; 32], 0)?
-                        .to_vec()
-                } else {
-                    Vec::new()
-                },
+                local_prover_root,
                 finalized_bundles: Vec::new(),
                 skipped_bundles: Vec::new(),
                 seat_parts: Vec::new(),
@@ -2329,6 +2332,7 @@ impl FrameMaterializer {
                 None
             }
         };
+        stages.completed();
 
         Ok(MaterializeResult {
             processed,

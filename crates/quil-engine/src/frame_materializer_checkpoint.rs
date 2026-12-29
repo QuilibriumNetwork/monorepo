@@ -395,9 +395,13 @@ impl FrameMaterializer {
                     .fetch_max(cursor, Ordering::SeqCst);
             }
             UnfinishedExecution::Applied(_) => {
+                let mut stages = FrameStages::start_recovery(frame);
                 self.boundary_pass_after_restart(frame)?;
+                // The body is read for its alt shard records alone.
+                stages.enter(Stage::AltShards);
                 let input = self.unfinished_input(&marked);
-                self.complete_frame(frame, input.as_ref(), None, settle)?;
+                self.complete_frame(frame, input.as_ref(), Some(&mut stages), settle)?;
+                stages.completed();
             }
         }
         warn!(
