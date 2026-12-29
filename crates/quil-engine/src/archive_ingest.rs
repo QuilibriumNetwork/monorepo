@@ -39,9 +39,11 @@ use crate::frame_validator::{has_certificate, BlsAppFrameValidator};
 use crate::leader_provider::ShardBodyNeed;
 use crate::missing_frames::{self, Outcome};
 
+mod folded;
 mod held_frames;
 mod session_links;
 
+use folded::{Around, FoldedRuns, MAX_FOLDED_RUNS_PER_SHARD};
 use held_frames::HeldFrames;
 use session_links::{Link, Links, Published, Verdict, ViewError};
 
@@ -268,12 +270,15 @@ const MAX_STORED_RUNS_PER_SHARD: usize = 1024;
 /// them ([`HeldBodies::frames_held`]), one per shard.
 const MAX_WANTED_SHARDS: usize = 4096;
 /// Held copies outside the buffer whose identity [`HeldBodies`] remembers
-/// per shard, the highest, about 80 bytes each, where GLOBAL carries a
-/// shard's recent header; every buffered copy is remembered besides, as
-/// sequenced ingest checks the chain the carried headers name down the
-/// buffer. A header whose chain reaches a copy forgotten below is not
-/// proposed or voted for.
+/// one by one per shard, the highest, about 80 bytes each, where GLOBAL
+/// carries a shard's recent header; every buffered copy, and every one held
+/// as the frame GLOBAL committed, is remembered besides. The copies below
+/// them are folded into runs whose frames link ([`folded`]), so a header's
+/// chain is followed down to the cursor however far above it the header is.
 const MAX_HELD_COPIES_PER_SHARD: usize = 2 * MAX_BUFFERED_FRAMES_PER_SHARD;
+/// Stored headers read each time a shard is published for held copies
+/// [`HeldBodies`] has no record of ([`HeldBodies::unrecorded`]).
+const MAX_COPIES_READ_PER_PUBLISH: usize = 256;
 /// Frames of one shard asked for at once while a GLOBAL frame waits on it.
 /// Asked one at a time, each only once the one before it arrived, an archive
 /// behind by thousands of frames per shard recovered about one frame a second:
@@ -1648,7 +1653,8 @@ impl ArchiveAppShardIngest {
                 self.unhold(&address, number);
                 // Voters may have counted the evicted one as the copy there.
                 if let Some(copy) = self.held_copy(&address, number) {
-                    self.held_bodies.renote_copy(&address, number, copy);
+                    let around = self.around(&address, number);
+                    self.held_bodies.renote_copy(&address, number, copy, around);
                 }
             }
             return;
@@ -1701,7 +1707,9 @@ impl ArchiveAppShardIngest {
                 None => self.forget_stored(address, number),
             }
             if number > cursor {
-                self.held_bodies.note_copy(address, number, &frame, false);
+                let around = self.around(address, number);
+                self.held_bodies
+                    .note_copy(address, number, &frame, false, around);
             }
             self.buffered
                 .entry(address.to_vec())
@@ -1819,7 +1827,8 @@ impl ArchiveAppShardIngest {
     fn unhold(&mut self, address: &[u8], number: u64) {
         let holds = self.holds_body(address, number, &self.committed_once());
         if !holds {
-            self.held_bodies.forget_copy(address, number);
+            let around = self.around(address, number);
+            self.held_bodies.forget_copy(address, number, around);
         }
         if holds
             || self
@@ -1917,7 +1926,9 @@ impl ArchiveAppShardIngest {
         numbers.retain(|&number| number > cursor && number <= through);
         for number in numbers {
             if let Some(frame) = self.committed_held(address, number, committed) {
-                self.held_bodies.note_copy(address, number, &frame, true);
+                let around = self.around(address, number);
+                self.held_bodies
+                    .note_copy(address, number, &frame, true, around);
             }
         }
         through
@@ -1931,14 +1942,24 @@ impl ArchiveAppShardIngest {
     /// ([`Self::drop_unnamed_below_committed`]).
     fn held_through_committed(&mut self, address: &[u8], cursor: u64) -> u64 {
         let committed = self.committed_once();
-        let taken = self.buffer_held_below_committed(address, cursor.saturating_add(1), &committed);
+        self.buffer_held_below_committed(address, cursor.saturating_add(1), &committed);
         self.drop_unnamed_below_committed(address, cursor, &committed);
-        let through = self.held_through(address, cursor, &committed);
-        if taken > 0 {
-            let cursor_id = self.cursor_identity(address, cursor);
-            self.classify_held_links(address, cursor, cursor_id);
+        self.held_through(address, cursor, &committed)
+    }
+
+    /// The copies held next to frame `number` of `address` in the folded run
+    /// holding it, if any: what is left of the run once the copy at `number`
+    /// changes. Read from the store before the record is taken.
+    fn around(&self, address: &[u8], number: u64) -> Around {
+        let (below, above) = self.held_bodies.folded_around(address, number);
+        let copy = |next: bool, at: Option<u64>| {
+            at.filter(|_| next)
+                .and_then(|at| self.held_copy(address, at))
+        };
+        Around {
+            below: copy(below, number.checked_sub(1)),
+            above: copy(above, number.checked_add(1)),
         }
-        through
     }
 
     /// Publish what this ingest holds of `address` ([`HeldBodies`]).
@@ -1947,10 +1968,30 @@ impl ArchiveAppShardIngest {
             return;
         };
         let through = self.held_through(address, cursor, &self.committed_once());
-        self.held_bodies.publish(address, cursor, through);
-        let cursor_id = self.cursor_identity(address, cursor);
-        self.held_bodies.set_cursor_id(address, cursor_id);
-        self.classify_held_links(address, cursor, cursor_id);
+        self.publish_run(address, cursor, through);
+    }
+
+    /// Publish that every body of `address` above `cursor` through `through`
+    /// is held, with the frame at the cursor and every held copy's link: a
+    /// voter follows a header's chain down them ([`other_copy_in`]), and one
+    /// without a record declines the header. Copies without one are read
+    /// back here, [`MAX_COPIES_READ_PER_PUBLISH`] at a time.
+    fn publish_run(&mut self, address: &[u8], cursor: u64, through: u64) {
+        let (_, above) = self.held_bodies.folded_around(address, cursor);
+        let above = cursor
+            .checked_add(1)
+            .filter(|_| above)
+            .and_then(|above| self.held_copy(address, above));
+        let unrecorded = self
+            .held_bodies
+            .unrecorded(address, cursor, through)
+            .into_iter()
+            .filter_map(|number| Some((number, self.held_copy(address, number)?)))
+            .collect();
+        let cursor_id = self.read_cursor_id(address, cursor);
+        self.held_bodies
+            .publish(address, (cursor, cursor_id), through, above, unrecorded);
+        self.classify_held_links(address, cursor, cursor_id.known());
     }
 
     /// Serve the frame held without a certificate at `address`'s committed
@@ -4049,6 +4090,7 @@ impl ArchiveAppShardIngest {
                         return Visit {
                             copy,
                             named,
+                            down_to: number,
                             stop: true,
                         };
                     }
@@ -4061,6 +4103,7 @@ impl ArchiveAppShardIngest {
                                 return Visit {
                                     copy,
                                     named,
+                                    down_to: number,
                                     stop: true,
                                 };
                             }
@@ -4084,6 +4127,7 @@ impl ArchiveAppShardIngest {
                         return Visit {
                             copy,
                             named,
+                            down_to: number,
                             stop: true,
                         };
                     }
@@ -4101,6 +4145,7 @@ impl ArchiveAppShardIngest {
                 return Visit {
                     copy,
                     named,
+                    down_to: number,
                     stop: true,
                 };
             }
@@ -4124,6 +4169,7 @@ impl ArchiveAppShardIngest {
                     return Visit {
                         copy,
                         named,
+                        down_to: number,
                         stop: true,
                     };
                 }
@@ -4177,6 +4223,7 @@ impl ArchiveAppShardIngest {
             Visit {
                 copy,
                 named,
+                down_to: number,
                 stop: false,
             }
         });
@@ -4407,7 +4454,7 @@ impl ArchiveAppShardIngest {
     ) -> quil_types::error::Result<bool> {
         let last = self.materialized_height(address)?;
         let held = self.held_through_committed(address, last);
-        self.held_bodies.publish(address, last, held);
+        self.publish_run(address, last, held);
         if through <= held || (empty && through == held + 1) {
             if let Some((waited_secs, from)) = self.held_back_lines.end(address) {
                 info!(address = %hex::encode(address), missing_from = from, cursor = last, through,
@@ -4502,7 +4549,7 @@ impl ArchiveAppShardIngest {
     ) -> quil_types::error::Result<usize> {
         let last = self.materialized_height(address)?;
         let held = self.held_through_committed(address, last);
-        self.held_bodies.publish(address, last, held);
+        self.publish_run(address, last, held);
         if through <= held || (empty && through == held + 1) {
             return Ok(0);
         }
@@ -5397,16 +5444,20 @@ struct HeldBodiesInner {
     /// Per shard, the copies held above the cursor by frame
     /// ([`HeldBodies::note_copy`]).
     copies: HashMap<Vec<u8>, BTreeMap<u64, HeldCopy>>,
+    /// Per shard, the copies held above the cursor that `copies` no longer
+    /// has one by one ([`MAX_HELD_COPIES_PER_SHARD`]). A frame is in one of
+    /// the two or, its copy unread, in neither ([`HeldBodies::unrecorded`]).
+    folded: HashMap<Vec<u8>, FoldedRuns>,
     /// Per shard, links across session boundaries sequenced ingest
     /// classified, by the frame below and the parent named there
     /// ([`session_links`]).
     links: HashMap<Vec<u8>, ShardPublished>,
-    /// The identity of each shard's cursor frame, once read.
-    cursor_ids: HashMap<Vec<u8>, [u8; 32]>,
+    /// Each shard's cursor frame.
+    cursor_ids: HashMap<Vec<u8>, CursorId>,
     /// GLOBAL state: a published opener verdict counts only while its
     /// sync-install count is the one the verdict was read under
     /// ([`Published::sibling_for_vote`]), and its records settle a header's
-    /// own link no held copy names ([`HeldBodies::mismatch`]).
+    /// own link no held copy names ([`HeldBodies::check`]).
     global: Option<Arc<quil_hypergraph::HypergraphCrdt>>,
     /// The GLOBAL frame sequencing last ran for.
     sequenced: u64,
@@ -5427,6 +5478,29 @@ struct HeldCopy {
     buffered: bool,
 }
 
+/// What this archive knows of the frame at a shard's cursor, which the
+/// lowest parent a header's chain names must be.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CursorId {
+    Known([u8; 32]),
+    /// None is stored, or sequencing goes on over another
+    /// ([`session_links::CursorPair::Released`]): any parent stands.
+    Free,
+    /// Its stored header could not be read: whether a chain links to it is
+    /// not known.
+    #[default]
+    Unread,
+}
+
+impl CursorId {
+    fn known(self) -> Option<[u8; 32]> {
+        match self {
+            Self::Known(identity) => Some(identity),
+            Self::Free | Self::Unread => None,
+        }
+    }
+}
+
 /// A shard's cursor, the highest frame through which every body above it is
 /// held, and whether a header past the frame buffer was refused since one
 /// was last proposable.
@@ -5435,6 +5509,14 @@ struct HeldRun {
     cursor: u64,
     through: u64,
     refused: bool,
+}
+
+impl HeldRun {
+    /// Whether every body a header at `through` needs is held; `empty`: its
+    /// own is provably empty.
+    fn holds(&self, through: u64, empty: bool) -> bool {
+        through <= self.through || (empty && through == self.through + 1)
+    }
 }
 
 impl HeldBodies {
@@ -5447,8 +5529,10 @@ impl HeldBodies {
         held
     }
 
-    /// [`other_copy_in`] for `need`. Sequenced ingest classifies the links
-    /// held copies name; the one `need`'s own header names above the cursor,
+    /// [`other_copy_in`] for `need`: the shard's run while the chain `need`
+    /// names is the one held, `None` for a shard without one. Sequenced
+    /// ingest classifies the links held copies name; the one `need`'s own
+    /// header names above the cursor,
     /// whose frame may be empty and its body held by nobody, is read here
     /// when that alone is missing, as ingest reads it once GLOBAL carries the
     /// header. Only an opening it finds counts, for this answer alone;
@@ -5462,32 +5546,38 @@ impl HeldBodies {
     ///
     /// The records are read without the lock, and only for a copy held below
     /// the header, so no other user of the record waits.
-    fn mismatch(&self, need: &ShardBodyNeed) -> Option<HeldMismatch> {
+    fn check(&self, need: &ShardBodyNeed) -> Option<Result<HeldRun, HeldMismatch>> {
         let below = need.frame_number.checked_sub(1);
-        let (mut found, own, global) = {
+        let (run, mut found, own, global) = {
             let inner = self.lock();
-            let run = inner.runs.get(&need.address)?;
-            let copies = inner.copies.get(&need.address);
+            let run = *inner.runs.get(&need.address)?;
+            let copies = inner.held_copies(&need.address);
             let links = inner.vote_links(need);
-            let found = other_copy_in(run, copies, &links, need)?;
+            let Some(found) = other_copy_in(&run, copies, &links, need) else {
+                return Some(Ok(run));
+            };
             let own = below.zip(need.parent).filter(|&(below, parent)| {
                 found == Mismatch::Held(HeldMismatch::Unknown(below))
-                    && copies.is_some_and(|copies| copies.contains_key(&below))
+                    && copies.at(below).is_some()
                     && links.unpublished(below, parent)
             });
-            (found, own, inner.global.clone())
+            (run, found, own, inner.global.clone())
         };
         if let (Some((below, parent)), Some(global)) = (own, global.as_ref()) {
             if let Some(link) = session_links::opening(global, &need.address, below, parent) {
                 let inner = self.lock();
-                let run = inner.runs.get(&need.address)?;
+                let run = *inner.runs.get(&need.address)?;
                 let mut links = inner.vote_links(need);
                 links.own = Some(((below, parent), link));
-                found = other_copy_in(run, inner.copies.get(&need.address), &links, need)?;
+                let copies = inner.held_copies(&need.address);
+                match other_copy_in(&run, copies, &links, need) {
+                    Some(other) => found = other,
+                    None => return Some(Ok(run)),
+                }
             }
         }
         let (cursor, stored, named) = match found {
-            Mismatch::Held(held) => return Some(held),
+            Mismatch::Held(held) => return Some(Err(held)),
             Mismatch::Cursor {
                 cursor,
                 stored,
@@ -5496,7 +5586,7 @@ impl HeldBodies {
         };
         let above = cursor + 1;
         let Some(global) = global else {
-            return Some(HeldMismatch::Unknown(above));
+            return Some(Err(HeldMismatch::Unknown(above)));
         };
         let committed = CommittedOnce::over(global);
         #[cfg(test)]
@@ -5505,18 +5595,19 @@ impl HeldBodies {
             ..committed
         };
         let sequenced = self.lock().sequenced;
-        match session_links::vote_at_cursor(
+        let passes = session_links::vote_at_cursor(
             &committed,
             &need.address,
             cursor,
             stored,
             named,
             sequenced,
-        ) {
-            Some(true) => None,
-            Some(false) => Some(HeldMismatch::Other(above)),
-            None => Some(HeldMismatch::Unknown(above)),
-        }
+        );
+        Some(match passes {
+            Some(true) => Ok(run),
+            Some(false) => Err(HeldMismatch::Other(above)),
+            None => Err(HeldMismatch::Unknown(above)),
+        })
     }
 
     /// The record, also after a holder panicked.
@@ -5533,7 +5624,7 @@ impl HeldBodies {
         let mut guard = self.lock();
         let inner = &mut *guard;
         if let Some(run) = inner.runs.get_mut(address) {
-            if through <= run.through || (empty && through == run.through + 1) {
+            if run.holds(through, empty) {
                 let frames = through.saturating_sub(run.cursor);
                 if std::mem::take(&mut run.refused) {
                     // Held past the frame buffer: read back from the store.
@@ -5572,10 +5663,14 @@ impl HeldBodies {
     /// not propose a header whose frame, or a parent below it, this archive
     /// holds as another frame, as its own voter would decline it.
     pub fn frames_held_for(&self, need: &ShardBodyNeed) -> Option<u64> {
-        if self.other_copy(need).is_some() {
+        let checked = self.check(need);
+        if matches!(checked, Some(Err(_))) {
             return None;
         }
+        // Only the run checked counts: one published since was not.
+        let held = matches!(checked, Some(Ok(run)) if run.holds(need.frame_number, need.empty));
         self.frames_held(&need.address, need.frame_number, need.empty)
+            .filter(|_| held)
     }
 
     /// [`Self::frames_held`] for a GLOBAL voter: the same answer, recording
@@ -5594,14 +5689,13 @@ impl HeldBodies {
     /// that number voted, and a frame finalized that no archive could
     /// execute.
     pub fn held_for_vote(&self, need: &ShardBodyNeed) -> Option<u64> {
-        let run = *self.lock().runs.get(&need.address)?;
         let through = need.frame_number;
-        if !(through <= run.through || (need.empty && through == run.through + 1)) {
+        let holds = |run: &HeldRun| run.holds(through, need.empty);
+        if !self.lock().runs.get(&need.address).is_some_and(holds) {
             return None;
         }
-        self.mismatch(need)
-            .is_none()
-            .then(|| through.saturating_sub(run.cursor))
+        let run = self.check(need)?.ok().filter(holds)?;
+        Some(through.saturating_sub(run.cursor))
     }
 
     /// The first frame, from `need`'s down, at which this archive holds a
@@ -5609,7 +5703,7 @@ impl HeldBodies {
     /// the parent the buffered chain names: the frames sequenced ingest
     /// would drop and wait for ([`ArchiveAppShardIngest::carried_chain`]).
     pub fn other_copy(&self, need: &ShardBodyNeed) -> Option<HeldMismatch> {
-        self.mismatch(need)
+        self.check(need)?.err()
     }
 
     /// Remember the identity of `frame`, held at `number` of `address` above
@@ -5617,49 +5711,33 @@ impl HeldBodies {
     /// which sequenced ingest takes as the copy at its number
     /// ([`ArchiveAppShardIngest::committed_held`]); otherwise it is buffered
     /// ([`Self::unbuffer_copy`]). Past [`MAX_HELD_COPIES_PER_SHARD`] copies
-    /// outside the buffer the lowest of them is forgotten.
-    fn note_copy(&self, address: &[u8], number: u64, frame: &AppShardFrame, committed: bool) {
+    /// outside the buffer the lowest of them is folded; `around`: the copies
+    /// next to it in the folded run it leaves.
+    fn note_copy(
+        &self,
+        address: &[u8],
+        number: u64,
+        frame: &AppShardFrame,
+        committed: bool,
+        around: Around,
+    ) {
         let Some(header) = frame.header.as_ref() else {
             return;
         };
-        let mut inner = self.lock();
-        let Some(identity) = frame_identity(header) else {
-            if let Some(copies) = inner.copies.get_mut(address) {
-                copies.remove(&number);
-            }
-            return;
-        };
-        let copies = inner.copies.entry(address.to_vec()).or_default();
-        copies.insert(
-            number,
-            HeldCopy {
-                identity,
-                parent: <[u8; 32]>::try_from(header.parent_selector.as_slice()).ok(),
-                committed,
-                buffered: !committed,
-            },
-        );
-        bound_copies(copies);
+        let copy = frame_identity(header).map(|identity| HeldCopy {
+            identity,
+            parent: <[u8; 32]>::try_from(header.parent_selector.as_slice()).ok(),
+            committed,
+            buffered: !committed,
+        });
+        self.lock().replace_copy(address, number, copy, around);
     }
 
     /// Remember `copy` as the one held at `number` of `address`, in place of
     /// a frame no longer held there.
-    fn renote_copy(&self, address: &[u8], number: u64, copy: ChainCopy) {
-        let Some(identity) = copy.identity else {
-            return;
-        };
-        let mut inner = self.lock();
-        let copies = inner.copies.entry(address.to_vec()).or_default();
-        copies.insert(
-            number,
-            HeldCopy {
-                identity,
-                parent: copy.parent,
-                committed: false,
-                buffered: copy.buffered,
-            },
-        );
-        bound_copies(copies);
+    fn renote_copy(&self, address: &[u8], number: u64, copy: ChainCopy, around: Around) {
+        let copy = HeldCopy::uncommitted(copy);
+        self.lock().replace_copy(address, number, copy, around);
     }
 
     /// Frame `number` of `address` left the buffer; its copy, if still held,
@@ -5670,19 +5748,58 @@ impl HeldBodies {
             if let Some(copy) = copies.get_mut(&number) {
                 copy.buffered = false;
             }
-            bound_copies(copies);
+            inner.fold_copies(address);
         }
     }
 
     /// Frame `number` of `address` is no longer held.
-    fn forget_copy(&self, address: &[u8], number: u64) {
-        let mut inner = self.lock();
-        if let Some(copies) = inner.copies.get_mut(address) {
-            copies.remove(&number);
-            if copies.is_empty() {
-                inner.copies.remove(address);
-            }
+    fn forget_copy(&self, address: &[u8], number: u64, around: Around) {
+        self.lock().replace_copy(address, number, None, around);
+    }
+
+    /// Whether a folded run of `address` holds frame `number` and the one
+    /// right below it, and `number` and the one right above it.
+    fn folded_around(&self, address: &[u8], number: u64) -> (bool, bool) {
+        self.lock()
+            .folded
+            .get(address)
+            .and_then(|folded| folded.holding(number))
+            .map_or((false, false), |(last, run)| {
+                (run.first < number, last > number)
+            })
+    }
+
+    /// The lowest frames of `address` above `cursor` through `through`, held,
+    /// whose copy is not on record: it could not be read when the run holding
+    /// it was split, or was forgotten past [`MAX_FOLDED_RUNS_PER_SHARD`]. None
+    /// at that bound, where reading one back only forgets another.
+    fn unrecorded(&self, address: &[u8], cursor: u64, through: u64) -> Vec<u64> {
+        let inner = self.lock();
+        let held = inner.held_copies(address);
+        let mut unrecorded = Vec::new();
+        if held
+            .folded
+            .is_some_and(|folded| folded.len() >= MAX_FOLDED_RUNS_PER_SHARD)
+        {
+            return unrecorded;
         }
+        let mut next = cursor.saturating_add(1);
+        while next <= through && unrecorded.len() < MAX_COPIES_READ_PER_PUBLISH {
+            let last = match held.folded.and_then(|folded| folded.holding(next)) {
+                Some((last, _)) => last,
+                None => {
+                    if !held.copies.is_some_and(|copies| copies.contains_key(&next)) {
+                        unrecorded.push(next);
+                    }
+                    next
+                }
+            };
+            let Some(above) = last.checked_add(1) else {
+                break;
+            };
+            next = above;
+        }
+        unrecorded
     }
 
     /// `address`'s frames ran past [`MAX_STORED_BODIES_PER_SHARD`] above its
@@ -5708,14 +5825,31 @@ impl HeldBodies {
         self.lock().runs.get(address).map(|run| run.cursor)
     }
 
-    fn publish(&self, address: &[u8], cursor: u64, through: u64) {
+    /// `above`: the copy right above the cursor, where a folded run holds
+    /// both; `unrecorded`: held copies read back ([`Self::unrecorded`]).
+    fn publish(
+        &self,
+        address: &[u8],
+        (cursor, cursor_id): (u64, CursorId),
+        through: u64,
+        above: Option<ChainCopy>,
+        unrecorded: Vec<(u64, ChainCopy)>,
+    ) {
         let mut inner = self.lock();
         if let Some(copies) = inner.copies.get_mut(address) {
             *copies = copies.split_off(&cursor.saturating_add(1));
-            if copies.is_empty() {
-                inner.copies.remove(address);
+        }
+        if let Some(folded) = inner.folded.get_mut(address) {
+            folded.cut(cursor, above);
+        }
+        if !unrecorded.is_empty() {
+            let copies = inner.copies.entry(address.to_vec()).or_default();
+            for (number, copy) in unrecorded {
+                copies.extend(HeldCopy::uncommitted(copy).map(|copy| (number, copy)));
             }
         }
+        inner.fold_copies(address);
+        inner.cursor_ids.insert(address.to_vec(), cursor_id);
         if let Some(links) = inner.links.get_mut(address) {
             *links = links.split_off(&(cursor, [0; 32]));
             if links.is_empty() {
@@ -5789,36 +5923,31 @@ impl HeldBodies {
         cursor_id: Option<[u8; 32]>,
     ) -> Vec<(u64, [u8; 32])> {
         let inner = self.lock();
-        let Some(copies) = inner.copies.get(address) else {
-            return Vec::new();
-        };
-        copies
-            .iter()
-            .filter_map(|(&number, copy)| {
+        let held = inner.held_copies(address);
+        let folded = held.folded.into_iter().flat_map(FoldedRuns::iter);
+        let copies = held.copies.into_iter().flatten();
+        folded
+            .map(|run| (run.first, run.parent))
+            .chain(copies.map(|(&number, copy)| (number, copy.parent)))
+            .filter_map(|(number, parent)| {
                 let below = number
                     .checked_sub(1)
                     .filter(|&below| below >= cursor && below > 0)?;
-                let parent = copy.parent?;
-                let held = if below == cursor {
+                let parent = parent?;
+                let stands = if below == cursor {
                     cursor_id
                 } else {
-                    copies.get(&below).map(|copy| copy.identity)
+                    held.at(below).map(|copy| copy.identity)
                 }?;
-                (held != parent).then_some((below, parent))
+                (stands != parent).then_some((below, parent))
             })
             .collect()
     }
 
-    fn set_cursor_id(&self, address: &[u8], identity: Option<[u8; 32]>) {
-        let mut inner = self.lock();
-        match identity {
-            Some(identity) => {
-                inner.cursor_ids.insert(address.to_vec(), identity);
-            }
-            None => {
-                inner.cursor_ids.remove(address);
-            }
-        }
+    fn set_cursor_id(&self, address: &[u8], identity: [u8; 32]) {
+        self.lock()
+            .cursor_ids
+            .insert(address.to_vec(), CursorId::Known(identity));
     }
 
     fn take_wanted(&self) -> HashMap<Vec<u8>, (u64, bool)> {
@@ -5831,6 +5960,7 @@ impl HeldBodies {
         inner.wanted.clear();
         inner.beyond_bound.clear();
         inner.copies.clear();
+        inner.folded.clear();
         inner.links.clear();
         inner.cursor_ids.clear();
     }
@@ -5842,8 +5972,8 @@ impl HeldBodies {
 pub enum HeldMismatch {
     /// The copy held at this frame is another frame than the one named.
     Other(u64),
-    /// A copy is held at this frame, whose identity is no longer
-    /// remembered ([`MAX_HELD_COPIES_PER_SHARD`]).
+    /// Whether the copy held at this frame, or below it, is the one named is
+    /// not known: its identity is not on record or its link not settled.
     Unknown(u64),
 }
 
@@ -5862,10 +5992,55 @@ enum Mismatch {
     },
 }
 
+/// One shard's held copies on record ([`HeldBodiesInner`]).
+#[derive(Clone, Copy)]
+struct HeldCopies<'a> {
+    copies: Option<&'a BTreeMap<u64, HeldCopy>>,
+    folded: Option<&'a FoldedRuns>,
+}
+
+/// A held copy, or a folded run entered at its last frame: that frame's
+/// identity, and the lowest frame reached from it by links already checked,
+/// with the parent that one names.
+#[derive(Clone, Copy)]
+struct Linked {
+    identity: [u8; 32],
+    committed: bool,
+    buffered: bool,
+    first: u64,
+    parent: Option<[u8; 32]>,
+}
+
+impl HeldCopies<'_> {
+    /// What is on record at frame `number`; `None` inside a folded run,
+    /// whose frames have no identity of their own on record.
+    fn at(&self, number: u64) -> Option<Linked> {
+        if let Some(copy) = self.copies.and_then(|copies| copies.get(&number)) {
+            return Some(Linked {
+                identity: copy.identity,
+                committed: copy.committed,
+                buffered: copy.buffered,
+                first: number,
+                parent: copy.parent,
+            });
+        }
+        let run = self.folded.and_then(|folded| folded.ending_at(number))?;
+        Some(Linked {
+            identity: run.identity,
+            committed: false,
+            buffered: false,
+            first: run.first,
+            parent: run.parent,
+        })
+    }
+}
+
 /// [`HeldBodies::other_copy`] over one shard's run and remembered copies,
 /// at the frames sequenced ingest checks ([`walk_carried_chain`]). A copy
 /// of another identity there is a mismatch, as is a held copy whose
-/// identity is no longer remembered above every copy outside the buffer;
+/// identity is not on record, or one above the cursor's successor that
+/// names no parent: the check ends without one only where the chain links
+/// to the frame at the cursor or a session opens;
 /// the frame GLOBAL committed is the copy at its number and names its
 /// parent, as for sequenced ingest, also below a link not classified yet.
 ///
@@ -5877,34 +6052,26 @@ enum Mismatch {
 /// wait there.
 fn other_copy_in(
     run: &HeldRun,
-    copies: Option<&BTreeMap<u64, HeldCopy>>,
+    copies: HeldCopies<'_>,
     links: &VoteLinks<'_>,
     need: &ShardBodyNeed,
 ) -> Option<Mismatch> {
     let headers = BTreeMap::from([(need.frame_number, (need.selector, need.parent))]);
     let mut mismatch = None;
-    // Past a copy outside the buffer, a copy no longer remembered ends the
-    // check rather than declining: the bound forgets the lowest such copies
-    // first, and a shard held that far above the cursor (after GLOBAL
-    // paused, say) would be declined until GLOBAL carried it, which no
-    // longer happens once its voters decline.
-    let mut past_unbuffered = false;
     let at_cursor = walk_carried_chain(run.cursor, &headers, |number, named, has_header| {
         let pass = Visit {
             copy: None,
             named,
+            down_to: number,
             stop: false,
         };
         if number > run.through {
             return pass;
         }
-        let Some(copy) = copies.and_then(|copies| copies.get(&number)) else {
-            if !past_unbuffered {
-                mismatch = Some(HeldMismatch::Unknown(number));
-            }
+        let Some(copy) = copies.at(number) else {
+            mismatch = Some(HeldMismatch::Unknown(number));
             return Visit { stop: true, ..pass };
         };
-        past_unbuffered |= !copy.buffered;
         let mut named = named;
         if copy.identity != named {
             let mut at = |verdict| {
@@ -5922,6 +6089,13 @@ fn other_copy_in(
                 LinkRead::Unsettled => return at(HeldMismatch::Unknown(number)),
             }
         }
+        // Nothing names the frames below: sequenced ingest waits there. A
+        // header names its own frame's parent.
+        let own = has_header && copy.first == number;
+        if copy.parent.is_none() && !own && copy.first > run.cursor + 1 {
+            mismatch = Some(HeldMismatch::Unknown(copy.first));
+            return Visit { stop: true, ..pass };
+        }
         Visit {
             copy: Some(ChainCopy {
                 identity: Some(copy.identity),
@@ -5929,6 +6103,7 @@ fn other_copy_in(
                 buffered: copy.buffered,
             }),
             named,
+            down_to: copy.first,
             stop: false,
         }
     });
@@ -5938,10 +6113,15 @@ fn other_copy_in(
     // The frame the chain names at the cursor is the one this archive
     // materialized there, or the one its predecessor sealed below a
     // session's first frame; else the caller asks GLOBAL's records.
-    let (Some(named), Some(stored)) = (at_cursor, links.cursor_id) else {
-        return None;
+    let named = at_cursor.filter(|_| run.cursor > 0)?;
+    let stored = match links.cursor_id {
+        CursorId::Known(stored) => stored,
+        CursorId::Free => return None,
+        CursorId::Unread => {
+            return Some(Mismatch::Held(HeldMismatch::Unknown(run.cursor + 1)));
+        }
     };
-    if named == stored || run.cursor == 0 {
+    if named == stored {
         return None;
     }
     match links.read(run.cursor, named) {
@@ -5963,11 +6143,11 @@ type ShardPublished = BTreeMap<(u64, [u8; 32]), Published>;
 /// shard ([`HeldBodies`]).
 struct VoteLinks<'a> {
     links: Option<&'a ShardPublished>,
-    cursor_id: Option<[u8; 32]>,
+    cursor_id: CursorId,
     installs: u64,
     sequenced: u64,
     /// The opening the checked header itself names, read for this check
-    /// ([`HeldBodies::mismatch`]).
+    /// ([`HeldBodies::check`]).
     own: Option<((u64, [u8; 32]), Link)>,
 }
 
@@ -6020,35 +6200,99 @@ impl VoteLinks<'_> {
     }
 }
 
+impl HeldCopy {
+    fn uncommitted(copy: ChainCopy) -> Option<Self> {
+        Some(Self {
+            identity: copy.identity?,
+            parent: copy.parent,
+            committed: false,
+            buffered: copy.buffered,
+        })
+    }
+}
+
 impl HeldBodiesInner {
+    fn held_copies(&self, address: &[u8]) -> HeldCopies<'_> {
+        HeldCopies {
+            copies: self.copies.get(address),
+            folded: self.folded.get(address),
+        }
+    }
+
+    /// Record `copy` as the one held at `number` of `address`, `None` for
+    /// none, taking the frame out of the folded run holding it
+    /// ([`FoldedRuns::take_out`]).
+    fn replace_copy(
+        &mut self,
+        address: &[u8],
+        number: u64,
+        copy: Option<HeldCopy>,
+        around: Around,
+    ) {
+        if let Some(folded) = self.folded.get_mut(address) {
+            folded.take_out(number, around);
+        }
+        let copies = self.copies.entry(address.to_vec()).or_default();
+        match copy {
+            Some(copy) => {
+                copies.insert(number, copy);
+            }
+            None => {
+                copies.remove(&number);
+            }
+        }
+        self.fold_copies(address);
+    }
+
+    /// Past [`MAX_HELD_COPIES_PER_SHARD`] copies of `address` outside the
+    /// buffer, fold the lowest of them ([`folded`]). The one GLOBAL committed
+    /// is kept, as a voter reads the link above it by that
+    /// ([`other_copy_in`]); held frames are few
+    /// ([`MAX_HELD_FRAMES_PER_SHARD`]).
+    fn fold_copies(&mut self, address: &[u8]) {
+        if let Some(copies) = self.copies.get_mut(address) {
+            let folds = |copy: &HeldCopy| !copy.buffered && !copy.committed;
+            let past = copies
+                .values()
+                .filter(|copy| folds(copy))
+                .count()
+                .saturating_sub(MAX_HELD_COPIES_PER_SHARD);
+            if past > 0 {
+                let lowest: Vec<_> = copies
+                    .iter()
+                    .filter(|(_, copy)| folds(copy))
+                    .map(|(&number, &copy)| (number, copy))
+                    .take(past)
+                    .collect();
+                let runs = self.folded.entry(address.to_vec()).or_default();
+                for (number, copy) in lowest {
+                    copies.remove(&number);
+                    runs.fold(number, copy.identity, copy.parent);
+                }
+            }
+            if copies.is_empty() {
+                self.copies.remove(address);
+            }
+        }
+        if self.folded.get(address).is_some_and(FoldedRuns::is_empty) {
+            self.folded.remove(address);
+        }
+    }
+
     fn vote_links(&self, need: &ShardBodyNeed) -> VoteLinks<'_> {
         VoteLinks {
             links: self.links.get(&need.address),
-            cursor_id: self.cursor_ids.get(&need.address).copied(),
+            cursor_id: self
+                .cursor_ids
+                .get(&need.address)
+                .copied()
+                .unwrap_or_default(),
             installs: self.global.as_ref().map_or(0, |global| {
                 global.global_sync_installs().load(Ordering::Acquire)
             }),
             sequenced: self.sequenced,
             own: None,
         }
-    }
-}
-
-/// Within [`MAX_HELD_COPIES_PER_SHARD`] copies outside the buffer, forget
-/// the lowest of them; buffered copies are all kept. A voter's check ends
-/// at a forgotten copy below one outside the buffer ([`other_copy_in`]).
-fn bound_copies(copies: &mut BTreeMap<u64, HeldCopy>) {
-    let mut unbuffered = copies.values().filter(|copy| !copy.buffered).count();
-    while unbuffered > MAX_HELD_COPIES_PER_SHARD {
-        let Some(lowest) = copies
-            .iter()
-            .find(|(_, copy)| !copy.buffered)
-            .map(|(&number, _)| number)
-        else {
-            break;
-        };
-        copies.remove(&lowest);
-        unbuffered -= 1;
     }
 }
 
@@ -6088,7 +6332,8 @@ struct ChainCopy {
 /// (the frame a session's predecessor sealed, below the session's first
 /// frame), whose held copy then names the parent, and may stop the
 /// walk. Returns the identity named at `last`, when the walk reached it
-/// down a named chain.
+/// down a named chain. A `visit` that knows the frames below to link sends
+/// the walk down past them (`down_to`).
 fn walk_carried_chain(
     last: u64,
     headers: &ChainHeaders,
@@ -6111,13 +6356,13 @@ fn walk_carried_chain(
             return None;
         }
         named = match header {
-            Some(&(_, parent)) => parent,
-            None => step
+            Some(&(_, parent)) if step.down_to == number => parent,
+            _ => step
                 .copy
                 .filter(|copy| copy.identity == Some(step.named))
                 .and_then(|copy| copy.parent),
         };
-        number -= 1;
+        number = step.down_to.min(number).saturating_sub(1);
     }
     named.filter(|_| number == last)
 }
@@ -6141,11 +6386,14 @@ struct NextFrame {
 }
 
 /// What [`walk_carried_chain`]'s `visit` found at a frame: the copy held
-/// there, the identity the frame has, and whether the walk stops.
+/// there, the identity the frame has, the lowest frame known to link to it
+/// down held copies, whose parent the copy then names, and whether the walk
+/// stops.
 #[derive(Clone, Copy)]
 struct Visit {
     copy: Option<ChainCopy>,
     named: [u8; 32],
+    down_to: u64,
     stop: bool,
 }
 
@@ -6791,6 +7039,7 @@ pub(crate) mod tests {
     use quil_types::proto::global::FrameHeader;
 
     pub(crate) mod held;
+    mod held_chain;
     mod run_bytes;
 
     fn fixture() -> (
@@ -9365,8 +9614,7 @@ pub(crate) mod tests {
     /// buffered ones are remembered while buffered, so a shard whose cursor
     /// advanced with more frames held above it than copies are remembered
     /// still has the buffered copies a header's chain runs through checked,
-    /// and a copy the walk reaches whose identity is forgotten is not
-    /// counted as held.
+    /// and the stored copies below them in the runs they fold into.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_voter_checks_the_buffered_chain_execution_checks() {
         let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
@@ -9419,17 +9667,16 @@ pub(crate) mod tests {
         ingest.admit(&filter, frames[first as usize].clone(), true);
         assert_eq!(held.held_for_vote(&need), Some(named - cursor));
 
-        // Frames past the remembered copies: the stored copy below that run
-        // is forgotten, and execution still checks it.
+        // Frames past the remembered copies: the stored copies below that
+        // run fold into one, which links the chain to the cursor.
         for frame in &frames[first as usize + 130..] {
             ingest.admit(&filter, frame.clone(), true);
         }
         assert_eq!(
-            held.held_for_vote(&need),
-            None,
-            "unremembered_copy_voted: a copy execution checks, whose identity is forgotten, counted as held"
+            (held.held_for_vote(&need), held.other_copy(&need)),
+            (Some(named - cursor), None),
+            "folded_copy_unvoted: a chain held down to the cursor is not voted for"
         );
-        assert_eq!(held.other_copy(&need), Some(HeldMismatch::Unknown(first)));
     }
 
     /// Whether a buffered copy's parent is a session's genesis cannot be told
@@ -11498,12 +11745,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// A voter past a copy outside the buffer that no longer remembers the
-    /// copy below it ends its check there rather than declining: a shard
-    /// held that far above the cursor would be declined until GLOBAL
-    /// carried it.
+    /// A copy below a stored one that is off the record is no agreement: a
+    /// voter declines there, until the shard's next publish has read it back.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_forgotten_copy_below_a_stored_one_is_no_decline() {
+    async fn a_copy_off_the_record_below_a_stored_one_is_read_back() {
         let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
         let top = 5;
         let frames = chain(&filter, top);
@@ -11522,13 +11767,19 @@ pub(crate) mod tests {
             ingest.held_bodies.unbuffer_copy(&filter, number);
             ingest.unhold(&filter, number);
         }
-        ingest.held_bodies.forget_copy(&filter, 3);
+        ingest
+            .held_bodies
+            .forget_copy(&filter, 3, Around::default());
         let header = frames[top as usize - 1].header.clone().unwrap();
-        let other = ingest.held_bodies().other_copy(&header_need(&header, true));
-        println!("REACH siblings other {other:?}");
+        let need = header_need(&header, true);
+        let off = ingest.held_bodies().other_copy(&need);
+        ingest.holds_bodies_through(&filter, top, false).unwrap();
+        let read_back = ingest.held_bodies().other_copy(&need);
+        println!("REACH siblings other {off:?} then {read_back:?}");
         assert_eq!(
-            other, None,
-            "forgotten_copy_declined: a voter declined over a copy it no longer remembers"
+            (off, read_back),
+            (Some(HeldMismatch::Unknown(3)), None),
+            "off_record_copy_misread: off the record, then after the next publish"
         );
     }
 
