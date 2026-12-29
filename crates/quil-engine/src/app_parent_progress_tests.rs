@@ -3,7 +3,8 @@
 //! proposer and its own proof worker, votes view by view; the worker of every
 //! member ends only once the test opens the gate. A member counts as waiting
 //! once a check it needs runs behind the shut gate or its vote is put off,
-//! never after a time.
+//! never after a time. One that gives no answer and takes no step for
+//! [`SILENCE`] has stopped, and the test says so.
 use super::*;
 use crate::app_engine::shield_hold_tests as hold;
 use crate::cw_app_seams::AppSeamProposer;
@@ -16,6 +17,10 @@ const ASKED: usize = 3;
 const QUORUM: usize = 3;
 /// The views after that one, each led by a member that carries nothing.
 const LATER: u64 = 3;
+/// How long a member may give no answer and take no step before it counts as
+/// stopped. A whole test takes seconds, and the runner ends one after ten
+/// minutes without a word of what stopped.
+const SILENCE: Duration = Duration::from_secs(60);
 
 /// A proof worker that marks its run in `marks` and accepts once `gate`
 /// exists.
@@ -73,7 +78,7 @@ impl Node {
 #[derive(Debug, PartialEq, Eq)]
 enum Did<T> {
     Answered(T),
-    /// It answers only once a check behind the gate ends.
+    /// It answers only once a check behind the gate ends, or it stopped.
     Waited(String),
 }
 
@@ -98,6 +103,8 @@ struct Committee {
     /// Open the gate once an answer was put off and a check runs, and ask
     /// again, instead of reporting the wait.
     opens_after_a_wait: bool,
+    /// [`SILENCE`], or less where a test stops a member itself.
+    silence: Duration,
     waiting: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -133,6 +140,7 @@ impl Committee {
             },
             waits: Vec::new(),
             opens_after_a_wait: false,
+            silence: SILENCE,
             waiting: Vec::new(),
         };
         (committee, operation)
@@ -147,13 +155,25 @@ impl Committee {
     }
 
     /// Run `ask` on a thread of `node` until it answers or waits for a check
-    /// behind the shut gate. Once the gate is open a deferred answer is asked
-    /// for again, as the consensus adapter does.
+    /// behind the shut gate, or stops. Once the gate is open a deferred answer
+    /// is asked for again, as the consensus adapter does.
     fn ask<T: Send + 'static>(
         &mut self,
         node: &Arc<Node>,
         ask: impl Fn(&Node) -> std::result::Result<T, Deferral> + Send + Clone + 'static,
     ) -> Did<T> {
+        let silence = self.silence;
+        let mut last = (0, std::time::Instant::now());
+        let mut stopped = || {
+            let steps = node.steps.lock().unwrap();
+            if steps.len() != last.0 {
+                last = (steps.len(), std::time::Instant::now());
+            }
+            (last.1.elapsed() >= silence).then(|| {
+                let step = steps.last();
+                format!("STOPPED: no answer and no step for {silence:?}, last step {step:?}")
+            })
+        };
         loop {
             let (send, answers) = mpsc::channel();
             let (asked, call) = (node.clone(), ask.clone());
@@ -175,6 +195,9 @@ impl Committee {
                         if !self.is_open() && held && node.verifies_a_parent() {
                             return Did::Waited("the parent's proofs, before executing it".into());
                         }
+                        if let Some(why) = stopped() {
+                            return Did::Waited(why);
+                        }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => panic!("a member's call panicked"),
                 }
@@ -185,6 +208,10 @@ impl Committee {
                 }
             } else if !self.is_open() {
                 return Did::Waited(deferral.why.unwrap_or_default());
+            }
+            if let Some(why) = stopped() {
+                let deferred = deferral.why.unwrap_or_default();
+                return Did::Waited(format!("{why}, put off: {deferred}"));
             }
             std::thread::sleep(deferral.delay);
         }
@@ -286,9 +313,11 @@ fn assert_the_shard_keeps_finalizing(
     }
     println!("measured: carrying frame finalized {carried}, later views finalized {later}");
     committee.open();
+    let resumed = committee.view(RANK + 2 + LATER, &[], false);
     assert!(
-        committee.view(RANK + 2 + LATER, &[], false),
-        "setup: the shard finalizes once the checks end"
+        resumed,
+        "SHARD STOPPED: no view finalizes once the checks end either; {waits:#?}, then {:#?}",
+        committee.waits
     );
     for call in std::mem::take(&mut committee.waiting) {
         call.join()
@@ -351,6 +380,33 @@ fn a_shard_keeps_finalizing_after_an_honest_leaders_recent_operation() {
     let (committee, operation) = Committee::new();
     let requests = if carried { &operation[..] } else { &[] };
     assert_the_shard_keeps_finalizing(committee, requests, true);
+}
+
+/// A leader that stops over a tip that carries nothing to verify is named: the
+/// test neither takes it for one that passes nor waits for it without end.
+#[test]
+fn a_leader_stopped_over_an_empty_parent_is_named() {
+    let (mut committee, _) = Committee::new();
+    committee.silence = secs(1);
+    let steps = committee.leader.steps.clone();
+    let gate = committee.marks.path().join("gate");
+    *committee.leader.parents.at_step.lock().unwrap() = Some(Arc::new(move |step| {
+        steps.lock().unwrap().push(step);
+        // A leader that is waited for goes on after many times the silence,
+        // and its view finalizes.
+        let held = std::time::Instant::now();
+        while step == Step::Proofs && !gate.exists() && held.elapsed() < secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }));
+    let finalized = committee.view(RANK + 1, &[], false);
+    let waits = &committee.waits;
+    println!("measured: finalized {finalized}, {waits:?}");
+    let named = |why: &String| why.contains("the leader waits: STOPPED");
+    assert!(
+        !finalized && waits.iter().any(named),
+        "NOT NAMED: the test waited for a stopped leader: finalized {finalized}, {waits:?}"
+    );
 }
 
 /// The simulation finalizes every view, the carrying one included, when the
