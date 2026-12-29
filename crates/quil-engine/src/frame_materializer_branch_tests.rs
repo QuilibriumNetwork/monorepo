@@ -105,6 +105,16 @@ impl Fixture {
         db: Arc<quil_store::RocksDb>,
         genesis: Option<impl FnOnce(&Arc<quil_hypergraph::HypergraphCrdt>)>,
     ) -> Self {
+        let keys = quil_execution::testing::NoopExecutionCrypto::new().key_manager;
+        Self::open_with_keys(db, genesis, keys)
+    }
+
+    /// [`Self::open`], with `keys` judging signatures.
+    fn open_with_keys(
+        db: Arc<quil_store::RocksDb>,
+        genesis: Option<impl FnOnce(&Arc<quil_hypergraph::HypergraphCrdt>)>,
+        keys: Arc<dyn quil_types::crypto::KeyManager>,
+    ) -> Self {
         let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
         let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
         let prover = Arc::new(quil_tries::ShaInclusionProver);
@@ -126,7 +136,7 @@ impl Fixture {
         let manager = Arc::new(
             quil_execution::ExecutionEngineManager::new_with_shards(
                 prover,
-                stubs.key_manager,
+                keys,
                 crdt.clone(),
                 stubs.circuit_compiler,
                 clock.clone(),

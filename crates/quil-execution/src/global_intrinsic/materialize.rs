@@ -339,7 +339,8 @@ pub fn materialize_prover_resume(
 }
 
 /// Materialize a ProverLeave: set allocation Status=3 (leaving),
-/// LeaveFrameNumber=frame_number.
+/// LeaveFrameNumber=frame_number. From the staged-state recheck epoch it
+/// also zeroes the LeaveConfirmFrameNumber an earlier leave left.
 pub fn materialize_prover_leave(
     allocation_tree: &mut quil_tries::VectorCommitmentTree,
     frame_number: u64,
@@ -364,6 +365,17 @@ pub fn materialize_prover_leave(
         "LeaveFrameNumber",
         &frame_number.to_be_bytes(),
     )?;
+    if quil_types::consensus::staged_state_recheck_active(frame_number) {
+        let confirm = read_field(allocation_tree, cls, "LeaveConfirmFrameNumber");
+        if confirm.is_some_and(|frame| frame.iter().any(|&byte| byte != 0)) {
+            write_field(
+                allocation_tree,
+                cls,
+                "LeaveConfirmFrameNumber",
+                &0u64.to_be_bytes(),
+            )?;
+        }
+    }
 
     Ok(())
 }

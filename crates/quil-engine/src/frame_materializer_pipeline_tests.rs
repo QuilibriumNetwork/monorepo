@@ -10,6 +10,9 @@ use quil_hypergraph::ApplicationState;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
+#[path = "frame_materializer_staged_recheck_tests.rs"]
+mod staged_recheck_tests;
+
 struct Announcements {
     heads: Arc<AtomicUsize>,
     gossip: Arc<AtomicUsize>,
@@ -1324,6 +1327,22 @@ fn rewarding_fixture(
         crdt.add_vertex(&location, &value).unwrap();
         crdt.commit(0).unwrap();
     });
+    install_header_deps(&fixture);
+    if extra {
+        let (location, value) = app_data(2);
+        fixture
+            .source
+            .hypergraph
+            .add_vertex(&location, &value)
+            .unwrap();
+        fixture.source.hypergraph.commit(0).unwrap();
+    }
+    fixture
+}
+
+/// Have `fixture` execute shard headers and issue their rewards as an
+/// archive does.
+fn install_header_deps(fixture: &Fixture) {
     fixture
         .source
         .execution_manager
@@ -1335,16 +1354,6 @@ fn rewarding_fixture(
             Arc::new(TestFrameProver),
         )
         .unwrap();
-    if extra {
-        let (location, value) = app_data(2);
-        fixture
-            .source
-            .hypergraph
-            .add_vertex(&location, &value)
-            .unwrap();
-        fixture.source.hypergraph.commit(0).unwrap();
-    }
-    fixture
 }
 
 /// `parent` with a shard header of [`REWARDED_APP`] that `shard` certified.

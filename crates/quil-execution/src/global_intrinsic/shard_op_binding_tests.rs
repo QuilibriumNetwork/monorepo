@@ -842,3 +842,120 @@ mod fixed {
         quil_types::consensus::set_strict_validation_epoch_for_thread(None);
     }
 }
+
+/// What became of a split or merge whose signer's GLOBAL allocation an
+/// earlier operation of the frame paused.
+#[derive(Debug, PartialEq)]
+struct AfterPause {
+    /// Whether it ran on the staged state, and the changes then pending.
+    ran: bool,
+    pending: usize,
+    /// Whether validation took it before the pause was published, and after.
+    validated: (bool, bool),
+}
+
+/// Stage a pause of the signer, then the signer's split or merge, with the
+/// staged-state recheck active from `recheck`.
+fn shard_op_after_its_signer_paused(merge: bool, recheck: u64) -> AfterPause {
+    activate();
+    quil_types::consensus::set_staged_state_recheck_epoch_for_thread(Some(recheck));
+    let grid: &[&[bool]] = if merge { &[&[O], &[I]] } else { &[&[]] };
+    let mut net = net(grid);
+    let public_key = net.signer.public_key().to_vec();
+    let allocation = super::materialize::allocation_address(&public_key, &[]).unwrap();
+    let adds = vertex_adds_discriminator().unwrap();
+    let class = "allocation:ProverAllocation";
+    let mut tree = quil_tries::VectorCommitmentTree::new();
+    write_type(&mut tree, class).unwrap();
+    write_field(&mut tree, class, "Status", &[1u8]).unwrap();
+    net.state
+        .set(
+            &GLOBAL_INTRINSIC_ADDRESS,
+            &allocation,
+            &adds,
+            1,
+            quil_tries::serialize_go_tree(tree.root.as_ref()).unwrap(),
+        )
+        .unwrap();
+    net.state.commit().unwrap();
+    net.state.abort();
+    net.gi = GlobalIntrinsic::new(net.keys.clone())
+        .with_shards_store(net.shards.clone())
+        .with_shards_db(net._db.clone())
+        .with_hypergraph(net.state.crdt().clone());
+    let pending = |net: &Net| {
+        quil_store::ShardMetadataBatch::new(net.shards.clone(), net.state.pending_records())
+            .all_pending_shard_changes()
+            .unwrap()
+            .len()
+    };
+
+    let children: &[&[bool]] = &[&[O], &[I]];
+    let op = if merge {
+        net.merge(F, &[], children).to_canonical_bytes().unwrap()
+    } else {
+        net.split(F, &[], children).to_canonical_bytes().unwrap()
+    };
+    let checkpoint = net.state.changeset_len();
+    assert!(net.invoked(F, &op), "an active signer's op runs");
+    assert_eq!(pending(&net), 1, "and records its change");
+    net.state.rollback_to(checkpoint);
+    assert_eq!(pending(&net), 0);
+
+    let pause = net.sign(F, |sig| {
+        super::ProverPause {
+            filter: Vec::new(),
+            frame_number: F,
+            public_key_signature_bls48581: sig,
+        }
+        .to_canonical_bytes()
+        .unwrap()
+    });
+    net.gi.invoke_step(F, &pause, &net.state).unwrap();
+    let paused = net.state.changeset_len();
+    let before = net.accepted(F, &op);
+    let ran = net.invoked(F, &op);
+    let recorded = pending(&net);
+    net.state.rollback_to(paused);
+    net.state.commit().unwrap();
+    net.state.abort();
+    let after = net.accepted(F, &op);
+    quil_types::consensus::set_staged_state_recheck_epoch_for_thread(None);
+    AfterPause {
+        ran,
+        pending: recorded,
+        validated: (before, after),
+    }
+}
+
+#[test]
+fn a_split_or_merge_reads_its_signers_staged_status() {
+    for merge in [false, true] {
+        assert_eq!(
+            shard_op_after_its_signer_paused(merge, EPOCH),
+            AfterPause {
+                ran: false,
+                pending: 0,
+                validated: (true, false),
+            },
+            "from the recheck epoch the signer's staged status decides (merge {merge})"
+        );
+    }
+}
+
+#[test]
+fn before_the_recheck_epoch_a_split_or_merge_reads_its_signers_published_status() {
+    for merge in [false, true] {
+        for recheck in [EPOCH + 1, u64::MAX] {
+            assert_eq!(
+                shard_op_after_its_signer_paused(merge, recheck),
+                AfterPause {
+                    ran: true,
+                    pending: 1,
+                    validated: (true, false),
+                },
+                "before the recheck epoch the published status decides (merge {merge})"
+            );
+        }
+    }
+}

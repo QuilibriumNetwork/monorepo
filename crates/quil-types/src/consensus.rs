@@ -875,6 +875,71 @@ pub fn set_strict_validation_epoch_for_thread(epoch: Option<u64>) {
     STRICT_VALIDATION_OVERRIDE.with(|cell| cell.set(epoch));
 }
 
+/// The epoch from which applying a prover operation in a GLOBAL frame
+/// repeats, on the state the frame has built so far, checks its validation
+/// made on the state published before: a reject repeats the confirm timing
+/// check, and a shard split or merge reads its signer's status there. A
+/// leave also clears the confirm frame of an earlier leave.
+/// Consensus-affecting: every node that applies prover operations must run
+/// a build with it before the epoch, archives first, as they hold the
+/// GLOBAL state the others sync; an older build applies what the others
+/// refuse and its roots diverge. It must be active no later than
+/// [`MAINNET_SENIORITY_PENALTY_EPOCH`], which reads the same records.
+/// Mainnet: none yet, set after a devnet crossing at measured adoption;
+/// `QUIL_STAGED_STATE_RECHECK_EPOCH` elsewhere, never by default.
+pub const MAINNET_STAGED_STATE_RECHECK_EPOCH: Option<u64> = None;
+
+static STAGED_STATE_RECHECK_EPOCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+thread_local! {
+    static STAGED_STATE_RECHECK_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn staged_state_recheck_epoch_for(network: u8, setting: Option<&str>) -> u64 {
+    if network == 0 {
+        return MAINNET_STAGED_STATE_RECHECK_EPOCH.unwrap_or(u64::MAX);
+    }
+    setting
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(u64::MAX)
+}
+
+/// Fix this process's staged-state recheck epoch from its network, and
+/// return it. Called at startup before any frame is processed; the first
+/// call decides.
+pub fn init_staged_state_recheck_epoch(network: u8) -> u64 {
+    *STAGED_STATE_RECHECK_EPOCH.get_or_init(|| {
+        staged_state_recheck_epoch_for(
+            network,
+            std::env::var("QUIL_STAGED_STATE_RECHECK_EPOCH")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// The epoch fixed by [`init_staged_state_recheck_epoch`]; the mainnet
+/// epoch in a process that never called it. `u64::MAX` when the network has
+/// none.
+pub fn staged_state_recheck_epoch() -> u64 {
+    if let Some(epoch) = STAGED_STATE_RECHECK_OVERRIDE.with(|cell| cell.get()) {
+        return epoch;
+    }
+    *STAGED_STATE_RECHECK_EPOCH.get_or_init(|| staged_state_recheck_epoch_for(0, None))
+}
+
+/// Whether applying GLOBAL frame `frame` follows the rules
+/// [`MAINNET_STAGED_STATE_RECHECK_EPOCH`] names.
+pub fn staged_state_recheck_active(frame: u64) -> bool {
+    epoch_for_frame(frame) >= staged_state_recheck_epoch()
+}
+
+/// Set the staged-state recheck epoch for the calling thread only (tests).
+/// `Some(u64::MAX)` disables it; `None` restores the process setting.
+pub fn set_staged_state_recheck_epoch_for_thread(epoch: Option<u64>) {
+    STAGED_STATE_RECHECK_OVERRIDE.with(|cell| cell.set(epoch));
+}
+
 /// The epoch from which GLOBAL prices a shard header's issuance at the
 /// difficulty of the GLOBAL frame it anchors to, read from GLOBAL's own clock
 /// (a header without an anchor at its own difficulty, at least the first of
@@ -3458,6 +3523,41 @@ mod seniority_penalty_tests {
         assert_eq!(super::seniority_penalty_epoch_for(1, Some("4")), 4);
         assert_eq!(super::seniority_penalty_epoch_for(1, Some("bad")), u64::MAX);
         assert_eq!(super::seniority_penalty_epoch_for(1, None), u64::MAX);
+    }
+
+    #[test]
+    fn only_a_test_network_reads_the_staged_state_recheck_setting() {
+        for setting in [None, Some("4"), Some("0"), Some("bad")] {
+            assert_eq!(
+                staged_state_recheck_epoch_for(0, setting),
+                MAINNET_STAGED_STATE_RECHECK_EPOCH.unwrap_or(u64::MAX)
+            );
+        }
+        assert_eq!(staged_state_recheck_epoch_for(1, Some("4")), 4);
+        assert_eq!(staged_state_recheck_epoch_for(1, Some("bad")), u64::MAX);
+        assert_eq!(staged_state_recheck_epoch_for(1, None), u64::MAX);
+    }
+
+    /// Whether a staged-state recheck epoch is active by the time a
+    /// seniority penalty epoch is; vacuous while no penalty epoch is set.
+    fn recheck_precedes_penalty(recheck: Option<u64>, penalty: Option<u64>) -> bool {
+        match (recheck, penalty) {
+            (Some(recheck), Some(penalty)) => recheck <= penalty,
+            (None, Some(_)) => false,
+            (_, None) => true,
+        }
+    }
+
+    /// The recheck must be active no later than the seniority penalty.
+    #[test]
+    fn the_staged_state_recheck_starts_no_later_than_the_seniority_penalty() {
+        assert!(recheck_precedes_penalty(
+            MAINNET_STAGED_STATE_RECHECK_EPOCH,
+            MAINNET_SENIORITY_PENALTY_EPOCH
+        ));
+        assert!(recheck_precedes_penalty(Some(5), Some(5)));
+        assert!(!recheck_precedes_penalty(Some(6), Some(5)));
+        assert!(!recheck_precedes_penalty(None, Some(5)));
     }
 
     /// Unset on mainnet: no epoch applies penalties, and a thread override

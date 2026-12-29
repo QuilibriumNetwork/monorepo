@@ -2421,6 +2421,118 @@ fn a_member_whose_refused_leave_was_confirmed_owes_its_next_epoch() {
     );
 }
 
+/// The staged-state recheck epoch opens between an allocation's confirmed
+/// leave and its next one: that one starts without a confirm frame, and
+/// departs by its own. Before the epoch the earlier confirm frame stays.
+#[test]
+fn a_leave_clears_an_earlier_leaves_confirm_frame() {
+    use quil_types::consensus::set_staged_state_recheck_epoch_for_thread;
+    let filter = [0x31; 32];
+    let left = epoch_start(FIRST) + 100;
+    let refused = epoch_start(FIRST + 1) + 10;
+    let again = epoch_start(FIRST + 2) + 10;
+    let run = |recheck: u64| {
+        set_staged_state_recheck_epoch_for_thread(Some(recheck));
+        let chain = Chain::new(chain_policy(), &[filter]);
+        let state = chain.state();
+        chain.seat(&state, left - 1, 7, &filter, &[]);
+        chain.commit(&state, left - 1);
+        chain.bundle(left, 7, &[leave(7, &filter, left)]);
+        chain.bundle(
+            refused,
+            7,
+            &[confirm(7, &filter, refused), reject(7, &filter, refused)],
+        );
+        chain.bundle(again, 7, &[leave(7, &filter, again)]);
+        let alloc = chain.allocation(&filter, 7);
+        set_staged_state_recheck_epoch_for_thread(None);
+        (
+            alloc.status,
+            alloc.leave_frame_number,
+            alloc.leave_confirm_frame_number,
+            alloc.departure_epoch(),
+        )
+    };
+    assert_eq!(
+        run(FIRST + 2),
+        (ProverStatus::Leaving, again, 0, Some(FIRST + 4)),
+        "from the recheck epoch a leave carries no earlier confirm frame"
+    );
+    for recheck in [FIRST + 3, u64::MAX] {
+        assert_eq!(
+            run(recheck),
+            (ProverStatus::Leaving, again, refused, Some(FIRST + 2)),
+            "before the recheck epoch a leave keeps the recorded confirm frame"
+        );
+    }
+}
+
+/// The recheck changes what applying does, never what validation answers.
+#[test]
+fn the_staged_state_recheck_leaves_validation_alone() {
+    use quil_types::consensus::set_staged_state_recheck_epoch_for_thread;
+    let filter = [0x31; 32];
+    let frame = epoch_start(FIRST) + 10;
+    let left = ("LeaveFrameNumber", epoch_start(FIRST - 1) + 10);
+    let confirmed = ("LeaveConfirmFrameNumber", frame - 1);
+    let seats: [&[(&str, u64)]; 4] = [
+        &[("Status", 3), left],
+        &[("Status", 3), left, confirmed],
+        &[("Epoch", FIRST)],
+        &[("Epoch", FIRST), left, confirmed],
+    ];
+    let verdicts = |recheck: u64| -> Vec<[bool; 3]> {
+        set_staged_state_recheck_epoch_for_thread(Some(recheck));
+        let verdicts = seats
+            .iter()
+            .map(|fields| {
+                let chain = Chain::new(chain_policy(), &[filter]);
+                let state = chain.state();
+                chain.seat(&state, frame - 1, 7, &filter, fields);
+                chain.commit(&state, frame - 1);
+                let address =
+                    crate::global_intrinsic::materialize::prover_address_from_pubkey(&chain_key(7))
+                        .unwrap();
+                let prover = chain
+                    .state()
+                    .get(
+                        &GLOBAL_INTRINSIC_ADDRESS[..],
+                        &address,
+                        &vertex_adds_discriminator().unwrap(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                let prover = crate::prover_registry::rebuild_vertex_tree_from_blob(&prover);
+                [confirm, reject, leave].map(|operation| {
+                    matches!(
+                        chain.intrinsic.validate(
+                            frame,
+                            &operation(7, &filter, frame),
+                            Some(&prover),
+                            None
+                        ),
+                        Ok(true)
+                    )
+                })
+            })
+            .collect();
+        set_staged_state_recheck_epoch_for_thread(None);
+        verdicts
+    };
+    let today = verdicts(u64::MAX);
+    assert_eq!(
+        today,
+        [
+            [true, true, false],
+            [false, false, false],
+            [true, true, true],
+            [true, true, true],
+        ],
+        "the published allocation decides a confirm, a reject and a leave"
+    );
+    assert_eq!(verdicts(0), today, "the recheck changed a validation");
+}
+
 /// A prover left out of the shard as silent is not seated again by the
 /// presence exclusion's early fence.
 #[test]
