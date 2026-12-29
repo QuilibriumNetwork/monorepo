@@ -694,7 +694,8 @@ pub enum PrivateCreate {
 }
 
 /// Why no lock can be had on a file here, however long one waits: its file
-/// system has none, or this process may not give the lock its owner.
+/// system has none, or there is no lock file yet and this process may not
+/// create one with its owner.
 #[derive(Debug)]
 pub struct LockUnavailable(String);
 
@@ -732,56 +733,15 @@ impl std::error::Error for LockUnavailable {}
 /// the node runs as leaves a lock or log that user can always open (the
 /// rule [`atomic_write`] applies to the files it replaces). A root run
 /// that may not give that owner writes a log as its own, with one warning,
-/// and refuses a lock. An existing file keeps its owner, and is never
+/// and creates no lock: it opens the one that exists, which another process
+/// may hold, and fails with [`LockUnavailable`] only where there is none. An
+/// existing file keeps its owner, and is never
 /// removed. The file closes on exec. Errors name no path; the caller names
 /// the file.
 pub fn open_private_create(path: &Path, how: PrivateCreate) -> io::Result<File> {
     #[cfg(unix)]
     {
-        let (dir, name) = open_parent(path)?;
-        let append = match how {
-            PrivateCreate::Append => libc::O_APPEND,
-            PrivateCreate::Lock => 0,
-        };
-        let flags = libc::O_WRONLY | append | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-        #[cfg(test)]
-        tests::after_dir_opened();
-        // A file created while running as root in another user's
-        // directory is given that owner under a name of its own first,
-        // then linked into place; see `create_owned`. A link in its place
-        // fails either create.
-        let created = match new_entry_owner(&dir.metadata()?) {
-            None => {
-                let create = flags | libc::O_CREAT | libc::O_EXCL;
-                open_at(Some(&dir), &name, create, 0o600)
-            }
-            Some(owner) => create_owned(&dir, &name, path, flags, how, owner),
-        };
-        let file = match created {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                open_at(Some(&dir), &name, flags, 0)
-            }
-            created => created,
-        };
-        let file = file.map_err(|e| match stat_in(&dir, &name) {
-            Ok(stat) if is_type(&stat, libc::S_IFLNK) => io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "a link stands in its place, which is not followed; nothing was created",
-            ),
-            _ => e,
-        })?;
-        let opened = stat_of(&file)?;
-        let named = stat_in(&dir, &name)?;
-        if !is_type(&opened, libc::S_IFREG)
-            || opened.st_dev != named.st_dev
-            || opened.st_ino != named.st_ino
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "not a regular file, or replaced while it was opened",
-            ));
-        }
-        Ok(file)
+        open_private_create_as(path, how, new_entry_owner)
     }
     #[cfg(not(unix))]
     {
@@ -792,6 +752,66 @@ pub fn open_private_create(path: &Path, how: PrivateCreate) -> io::Result<File> 
         };
         options.truncate(false).create(true).open(path)
     }
+}
+
+/// [`open_private_create`], a file it creates given the owner `owner_in`
+/// names for its directory; `None` leaves it this process's own.
+#[cfg(unix)]
+fn open_private_create_as(
+    path: &Path,
+    how: PrivateCreate,
+    owner_in: impl FnOnce(&std::fs::Metadata) -> Option<(u32, u32)>,
+) -> io::Result<File> {
+    let (dir, name) = open_parent(path)?;
+    let append = match how {
+        PrivateCreate::Append => libc::O_APPEND,
+        PrivateCreate::Lock => 0,
+    };
+    let flags = libc::O_WRONLY | append | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    #[cfg(test)]
+    tests::after_dir_opened();
+    // A file created while running as root in another user's
+    // directory is given that owner under a name of its own first,
+    // then linked into place; see `create_owned`. A link in its place
+    // fails either create.
+    let created = match owner_in(&dir.metadata()?) {
+        None => {
+            let create = flags | libc::O_CREAT | libc::O_EXCL;
+            open_at(Some(&dir), &name, create, 0o600)
+        }
+        Some(owner) => create_owned(&dir, &name, path, flags, how, owner),
+    };
+    let file = match created {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => open_at(Some(&dir), &name, flags, 0),
+        // The create was refused before it could find the name taken: only
+        // where none exists is there no lock to be had.
+        Err(refused) if LockUnavailable::is(&refused) => {
+            match open_at(Some(&dir), &name, flags, 0) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Err(refused),
+                existing => existing,
+            }
+        }
+        created => created,
+    };
+    let file = file.map_err(|e| match stat_in(&dir, &name) {
+        Ok(stat) if is_type(&stat, libc::S_IFLNK) => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a link stands in its place, which is not followed; nothing was created",
+        ),
+        _ => e,
+    })?;
+    let opened = stat_of(&file)?;
+    let named = stat_in(&dir, &name)?;
+    if !is_type(&opened, libc::S_IFREG)
+        || opened.st_dev != named.st_dev
+        || opened.st_ino != named.st_ino
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file, or replaced while it was opened",
+        ));
+    }
+    Ok(file)
 }
 
 /// Create the file `name` (it must not exist) in the open directory `dir`,
@@ -834,7 +854,12 @@ fn create_owned(
                 io::Error::new(e.kind(), why)
             }
         })?;
-        link_in(dir, &tmp, name).map_err(|e| {
+        let place = || {
+            #[cfg(test)]
+            tests::before_linked()?;
+            link_in(dir, &tmp, name)
+        };
+        place().map_err(|e| {
             if how == PrivateCreate::Lock && links_unsupported(&e) {
                 let why = format!("its file system refuses the hard link that places it: {e}");
                 LockUnavailable::error(e.kind(), why)
@@ -857,6 +882,7 @@ mod tests {
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     type OwnerHook = Box<dyn FnMut(&Path) -> io::Result<()>>;
+    type LinkHook = Box<dyn FnMut() -> io::Result<()>>;
     type MadeHook = Box<dyn FnMut(&Path)>;
 
     thread_local! {
@@ -864,6 +890,10 @@ mod tests {
         /// owner, or creates a directory as that owner, just before it does;
         /// an error it returns fails that.
         static OWNER_HOOK: std::cell::RefCell<Option<OwnerHook>> =
+            const { std::cell::RefCell::new(None) };
+        /// Runs where a private create links a new file into place, just
+        /// before it does; an error it returns fails that.
+        static LINK_HOOK: std::cell::RefCell<Option<LinkHook>> =
             const { std::cell::RefCell::new(None) };
         /// Runs once a private directory is created, before it is opened.
         static MADE_HOOK: std::cell::RefCell<Option<MadeHook>> =
@@ -889,6 +919,15 @@ mod tests {
     pub(super) fn before_owner_given(path: &Path) -> io::Result<()> {
         OWNER_HOOK.with(|hook| match hook.borrow_mut().as_mut() {
             Some(hook) => hook(path),
+            None => Ok(()),
+        })
+    }
+
+    /// The point where a private create links a new file into place, just
+    /// before it does ([`LINK_HOOK`]).
+    pub(super) fn before_linked() -> io::Result<()> {
+        LINK_HOOK.with(|hook| match hook.borrow_mut().as_mut() {
+            Some(hook) => hook(),
             None => Ok(()),
         })
     }
@@ -1264,6 +1303,95 @@ mod tests {
             assert_eq!(links_unsupported(&error), none, "{error}");
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A create refused a new lock's owner, or its hard link, opens the lock
+    /// another process holds, also one that appears meanwhile, and that lock
+    /// can be taken once released.
+    fn a_held_lock_is_found(owner_is_refused: bool) {
+        let dir = tempdir("lock-held");
+        let path = dir.join("config.yml.lock");
+        let hold = |path: &Path| {
+            let held = File::create(path).unwrap();
+            held.lock().unwrap();
+            held
+        };
+        for appears in [false, true] {
+            let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+            if !appears {
+                *held.borrow_mut() = Some(hold(&path));
+            }
+            let refuse = {
+                let (held, path) = (held.clone(), path.clone());
+                move || -> io::Result<()> {
+                    held.borrow_mut().get_or_insert_with(|| hold(&path));
+                    Err(io::Error::from_raw_os_error(libc::EPERM))
+                }
+            };
+            if owner_is_refused {
+                OWNER_HOOK.set(Some(Box::new(move |_: &Path| refuse())));
+            } else {
+                LINK_HOOK.set(Some(Box::new(refuse)));
+            }
+            // As root's in another user's directory, whoever runs this.
+            let opened = open_private_create_as(&path, PrivateCreate::Lock, |_| Some(my_ids()));
+            OWNER_HOOK.set(None);
+            LINK_HOOK.set(None);
+            let opened = opened.unwrap_or_else(|e| {
+                panic!("HELD-LOCK-MISSED: appears {appears}: a held lock was reported as: {e}")
+            });
+            assert!(
+                matches!(opened.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                "appears {appears}: the file opened is not the lock held"
+            );
+            drop(held.borrow_mut().take());
+            opened
+                .try_lock()
+                .unwrap_or_else(|e| panic!("appears {appears}: the released lock: {e}"));
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_held_lock_is_found_when_a_new_one_is_refused_its_owner() {
+        a_held_lock_is_found(true);
+    }
+
+    #[test]
+    fn a_held_lock_is_found_when_a_new_one_is_refused_its_link() {
+        a_held_lock_is_found(false);
+    }
+
+    /// With no lock file, the refused create says by type that no lock can
+    /// be had; a link or special file there is refused, not done without.
+    #[test]
+    fn a_refused_lock_is_unavailable_only_where_none_exists() {
+        let dir = tempdir("lock-none");
+        let path = dir.join("config.yml.lock");
+        let refused = || {
+            LINK_HOOK.set(Some(Box::new(|| {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            })));
+            let opened = open_private_create_as(&path, PrivateCreate::Lock, |_| Some(my_ids()));
+            LINK_HOOK.set(None);
+            opened.expect_err("no lock could be opened")
+        };
+        let none = refused();
+        assert!(LockUnavailable::is(&none), "{none}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &path).unwrap();
+        let link = refused();
+        assert!(
+            !LockUnavailable::is(&link) && link.to_string().contains("a link stands"),
+            "{link}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let special = refused();
+        assert!(!LockUnavailable::is(&special), "{special}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

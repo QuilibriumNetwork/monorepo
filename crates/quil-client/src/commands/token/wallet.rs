@@ -6892,30 +6892,53 @@ pub(super) async fn run_pay(
     if let Some(before_submit) = before_submit {
         before_submit(&receipt)?;
     }
-    wallet
-        .submit(
-            &mut crate::retry::connect(|| tc.connect_submit()).await?,
-            &tc.submit_key_manager,
-            settlement,
+    let mut submit = crate::retry::connect(|| tc.connect_submit()).await?;
+    let check = submitted.map(|submitted| {
+        inclusion::check_command(
+            &inclusion::program(),
+            &tc.read_flags,
+            &submitted.application,
+            &submitted.operation,
         )
-        .await?;
-    println!(
+    });
+    send_settlement(&receipt, check, async {
+        wallet
+            .submit(&mut submit, &tc.submit_key_manager, settlement)
+            .await
+            .map(drop)
+    })
+    .await?;
+    super::output::line(format!(
         "Settlement submitted: {amount} base units to {} (fee {fee}).",
         hex::encode(destination)
-    );
-    println!("Receipt: {}", hex::encode(receipt));
-    if let Some(submitted) = submitted {
-        println!(
-            "Whether it committed: {}",
-            inclusion::check_command(
-                &inclusion::program(),
-                &tc.read_flags,
-                &submitted.application,
-                &submitted.operation
-            )
-        );
-    }
+    ));
     Ok(receipt)
+}
+
+/// Send a settlement with `send`, first showing its `receipt` and `check`,
+/// the command that tells whether it committed: a send whose answer is lost,
+/// or a run stopped during it, may still have paid, and nothing else shows
+/// what its claim needs. A failed send says so.
+#[cfg(feature = "native-proof")]
+pub(super) async fn send_settlement(
+    receipt: &[u8; 32],
+    check: Option<String>,
+    send: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let receipt = hex::encode(receipt);
+    super::output::line(format!(
+        "Receipt: {receipt} (not yet confirmed: the settlement is being sent; keep it for the claim)"
+    ));
+    if let Some(check) = &check {
+        super::output::line(format!("Whether it committed: {check}"));
+    }
+    send.await.map_err(|error| {
+        let check = check.map_or(String::new(), |check| format!(": {check}"));
+        error.context(format!(
+            "sending the settlement with receipt {receipt} failed, but it may still have paid; \
+             before paying again, check whether it committed{check}"
+        ))
+    })
 }
 
 /// A settlement this wallet paid before its destination bundle existed, held
@@ -8200,26 +8223,47 @@ pub(crate) async fn run_merge(
 }
 
 /// `token merge --batch`'s run lock in the config directory: one batch at a
-/// time per wallet, so two runs never plan the same coins.
+/// time per wallet, so two runs never plan the same coins. GLOBAL consumes a
+/// coin once and rejects a second merge of it whole, its fee included, so on
+/// QUIL two runs at once waste proving time but lose no coin. A custom
+/// token's merge is paid by a settlement bound to it, sent before the merge:
+/// the rejected merge's is lost.
 #[cfg(feature = "native-proof")]
 pub(super) const MERGE_BATCH_LOCK: &str = "token-merge-batch.lock";
 
-/// Hold [`MERGE_BATCH_LOCK`] for a batch run; refused while another run holds
-/// it. The lock ends with the returned file. A link in its place is refused,
-/// so a root run creates no file where another user points it.
+/// Hold [`MERGE_BATCH_LOCK`] for a batch run over the coins of
+/// `application`; refused while another run holds it. Where none can be had
+/// a QUIL batch runs without it, with a warning, and a custom token's, which
+/// could lose QUIL, is refused. The lock ends with what this returns. A link
+/// in its place is refused, so a root run creates no file where another user
+/// points it.
 #[cfg(feature = "native-proof")]
-pub(super) fn lock_merge_batch(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
-    let path = dir.join(MERGE_BATCH_LOCK);
-    let file = quil_config::open_private_create(&path, quil_config::PrivateCreate::Lock)
-        .map_err(|e| anyhow::anyhow!("open {}: {e}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+pub(super) fn lock_merge_batch(
+    dir: &std::path::Path,
+    application: &[u8; 32],
+) -> anyhow::Result<crate::file_lock::FileLock> {
+    let lock = dir.join(MERGE_BATCH_LOCK);
+    let held = crate::file_lock::hold_beside_or(&lock.with_extension(""), |error| {
+        let none = format!("no lock can be had at {} ({error})", lock.display());
+        anyhow::ensure!(
+            application == &quil_execution::domains::QUIL_TOKEN,
+            "{none}, and a custom token's batch merge does not run without one: of two at once \
+             that merge the same coins, one loses the QUIL settlement it paid. Nothing done; run \
+             it as the owner of the config directory, on a file system that takes locks, or \
+             merge without --batch"
+        );
+        Ok(format!(
+            "warning: `token merge --batch` runs without a lock, since {none}: two at once may \
+             merge the same coins, and the network then rejects one merge, which wastes its \
+             proving time but loses no coins. Run one qclient command at a time."
+        ))
+    })?;
+    held.ok_or_else(|| {
+        anyhow::anyhow!(
             "another `token merge --batch` is running for this wallet (it holds {}); nothing done",
-            path.display()
-        ),
-        Err(std::fs::TryLockError::Error(e)) => anyhow::bail!("lock {}: {e}", path.display()),
-    }
+            lock.display()
+        )
+    })
 }
 
 /// Journal, then deliver, one proved batch merge: refresh the fee and check
@@ -8325,7 +8369,7 @@ where
         application == quil_execution::domains::QUIL_TOKEN || fee == 0,
         "custom-token outflow cannot pay a QUIL fee"
     );
-    let _lock = lock_merge_batch(&tc.config_dir)?;
+    let _lock = lock_merge_batch(&tc.config_dir, &application)?;
     let network =
         quil_lattice_ct::confidential::transfer::network_identifier(tc.node_config.p2p.network);
     let wallet = std::sync::Arc::new(RecipientWallet::load(tc, &network, &application)?);

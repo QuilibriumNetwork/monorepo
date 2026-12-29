@@ -7842,8 +7842,8 @@ async fn a_batch_merge_whose_fee_moved_journals_nothing() {
 #[tokio::test]
 async fn one_batch_merge_runs_at_a_time_per_wallet() {
     let directory = tempfile::tempdir().unwrap();
-    let held = lock_merge_batch(directory.path()).unwrap();
-    let refused = lock_merge_batch(directory.path())
+    let held = lock_merge_batch(directory.path(), &quil_execution::domains::QUIL_TOKEN).unwrap();
+    let refused = lock_merge_batch(directory.path(), &quil_execution::domains::QUIL_TOKEN)
         .expect_err("BATCH-UNLOCKED: two batch runs held the lock");
     assert!(refused.to_string().contains("another"), "{refused}");
     // No node listens there: a run that got past the lock would fail
@@ -7864,7 +7864,85 @@ async fn one_batch_merge_runs_at_a_time_per_wallet() {
         "{error}"
     );
     drop(held);
-    drop(lock_merge_batch(directory.path()).expect("the lock ends with its run"));
+    drop(
+        lock_merge_batch(directory.path(), &quil_execution::domains::QUIL_TOKEN)
+            .expect("the lock ends with its run"),
+    );
+}
+
+/// Where no lock can be had a QUIL batch merge runs, with one warning; a
+/// custom token's is refused, saying why, as two at once could lose QUIL.
+#[cfg(feature = "native-proof")]
+#[test]
+fn a_batch_merge_without_a_lock_runs_only_where_it_loses_nothing() {
+    use crate::file_lock::seam::{new_run, refused, wait_only, Refusal};
+    wait_only(std::time::Duration::from_millis(20));
+    for refusal in [
+        Refusal::Unsupported,
+        Refusal::Owner,
+        #[cfg(unix)]
+        Refusal::Service(u32::MAX),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = |application: [u8; 32]| {
+            new_run();
+            refused(refusal, || lock_merge_batch(directory.path(), &application))
+        };
+        let (locked, lines) = lock(quil_execution::domains::QUIL_TOKEN);
+        if let Err(error) = locked {
+            panic!("BATCH-REFUSED: {refusal:?}: {error:#}");
+        }
+        assert!(
+            matches!(&lines[..], [line] if line.contains("runs without a lock")
+                && line.contains(MERGE_BATCH_LOCK) && line.contains("loses no coins")),
+            "{refusal:?}: {lines:?}"
+        );
+        let (locked, lines) = lock([7; 32]);
+        let error = locked
+            .expect_err("BATCH-UNLOCKED: a custom token's batch ran without a lock")
+            .to_string();
+        assert!(
+            error.contains(MERGE_BATCH_LOCK) && error.contains("loses the QUIL settlement"),
+            "{refusal:?}: {error}"
+        );
+        assert_eq!(lines, Vec::<String>::new());
+    }
+}
+
+/// A settlement whose send lost its answer has shown its receipt before the
+/// send, as not confirmed, and its error says that it may have paid and how
+/// to check.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_lost_settlement_send_has_shown_its_receipt() {
+    let receipt = hex::encode([9u8; 32]);
+    let (sink, mut lines) = tokio::sync::mpsc::unbounded_channel();
+    let shown = std::cell::RefCell::new(Vec::new());
+    let send = async {
+        while let Ok(line) = lines.try_recv() {
+            shown.borrow_mut().push(line);
+        }
+        anyhow::bail!("send rpc: the answer was lost")
+    };
+    let check = Some("qclient check-it".to_string());
+    let sent = super::super::output::capture(sink, send_settlement(&[9; 32], check, send)).await;
+    let error = format!("{:#}", sent.expect_err("premise: the send fails"));
+    let shown = shown.into_inner();
+    assert!(
+        matches!(&shown[..], [line, check] if line.contains(&receipt)
+            && line.contains("not yet confirmed") && check.contains("qclient check-it")),
+        "RECEIPT-UNSHOWN: shown before the send: {shown:?}"
+    );
+    assert!(
+        error.contains("may still have paid")
+            && error.contains(&receipt)
+            && error.contains("qclient check-it")
+            && error.contains("the answer was lost"),
+        "{error}"
+    );
+    send_settlement(&[9; 32], None, async { Ok(()) })
+        .await
+        .unwrap();
 }
 
 /// The batch lock follows no link in its place: a user who may write the
@@ -7886,7 +7964,7 @@ fn a_link_at_the_batch_lock_creates_nothing() {
             && std::fs::symlink_metadata(&target).is_err(),
         "the test plants a link naming nothing"
     );
-    let locked = lock_merge_batch(directory.path());
+    let locked = lock_merge_batch(directory.path(), &quil_execution::domains::QUIL_TOKEN);
     eprintln!("REACH batch-lock-link locked={}", locked.is_ok());
     assert!(
         std::fs::symlink_metadata(&target).is_err(),
