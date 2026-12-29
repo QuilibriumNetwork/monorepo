@@ -777,6 +777,7 @@ pub(crate) trait ShardRecoveryTarget: Send + Sync {
         anchor: AppShardFrame,
         predecessor: Option<AppShardFrame>,
     ) -> Result<bool>;
+    /// Refuses with the same wait as [`Self::replay`].
     async fn install(
         &self,
         anchor: AppShardFrame,
@@ -807,6 +808,11 @@ pub(crate) trait ShardRecoveryTarget: Send + Sync {
     /// archive below it is behind, not a sign the worker is up to date.
     async fn committed_tip(&self) -> Option<u64> {
         None
+    }
+    /// [`Self::committed_tip`] for an attempt of the owed re-anchor: an error
+    /// while GLOBAL's state is not ready, which the attempt ends with.
+    async fn reanchor_tip(&self) -> Result<Option<u64>> {
+        Ok(self.committed_tip().await)
     }
     /// The GLOBAL frame the worker's materialized frame `frame` is anchored
     /// to, read from its own store; `None` when unknown.
@@ -923,6 +929,9 @@ impl ShardRecoveryTarget for crate::app_engine::AppEngineHandle {
     }
     async fn committed_tip(&self) -> Option<u64> {
         crate::app_engine::AppEngineHandle::committed_tip(self).await
+    }
+    async fn reanchor_tip(&self) -> Result<Option<u64>> {
+        crate::app_engine::AppEngineHandle::reanchor_tip(self).await
     }
     async fn materialized_anchor(&self, frame: u64) -> Option<u64> {
         crate::app_engine::AppEngineHandle::materialized_anchor(self, frame).await
@@ -1597,7 +1606,15 @@ pub(crate) async fn recover_shard_from_latest(
             // The trees are in; the engine's installation reads none from an
             // archive, and its own in-flight guard keeps another install out.
             drop(syncer);
-            target.install(anchor, predecessor).await?;
+            waiting_out_global_sync(
+                sync_wait,
+                target,
+                filter,
+                frame,
+                "archive sync installation",
+                || target.install(anchor.clone(), predecessor.clone()),
+            )
+            .await?;
             Ok(ShardRecoveryProgress::Anchored { frame })
         }
         Ok(ShardSyncResult::Inherited { pinned }) => {
@@ -1970,8 +1987,8 @@ async fn reanchor_shard_at_fence(
     use crate::worker_execution::recovery_phase;
     recovery_phase("fetching_checkpoint");
     let Some(committed) = target
-        .committed_tip()
-        .await
+        .reanchor_tip()
+        .await?
         .filter(|&tip| tip > 0 && tip >= fence)
     else {
         return Ok(ShardRecoveryProgress::NotReady(REANCHOR_NO_TIP));
@@ -2011,10 +2028,16 @@ async fn reanchor_shard_at_fence(
     }
     recovery_phase("installing_checkpoint");
     drop(syncer);
-    target
-        .install(anchor, predecessor)
-        .await
-        .map_err(on_this_node("installation"))?;
+    waiting_out_global_sync(
+        sync_wait,
+        target,
+        filter,
+        committed,
+        "shard re-anchor installation",
+        || target.install(anchor.clone(), predecessor.clone()),
+    )
+    .await
+    .map_err(on_this_node("installation"))?;
     Ok(ShardRecoveryProgress::Anchored { frame: committed })
 }
 
@@ -7708,6 +7731,136 @@ mod tests {
             recovery.failures_by_class.get("global_sync").copied(),
             Some(1)
         );
+    }
+
+    /// Refuses its first installation with a GLOBAL state sync's wait, then
+    /// installs as `inner` does.
+    struct InstallWaits<T> {
+        inner: T,
+        refused: std::sync::atomic::AtomicBool,
+    }
+
+    impl<T> InstallWaits<T> {
+        fn new(inner: T) -> Self {
+            Self {
+                inner,
+                refused: false.into(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl<T: ShardRecoveryTarget> ShardRecoveryTarget for InstallWaits<T> {
+        fn materialized(&self) -> u64 {
+            self.inner.materialized()
+        }
+        async fn replay(
+            &self,
+            frame: AppShardFrame,
+            descendants: Vec<AppShardFrame>,
+        ) -> Result<u64> {
+            self.inner.replay(frame, descendants).await
+        }
+        async fn validate(
+            &self,
+            anchor: AppShardFrame,
+            predecessor: Option<AppShardFrame>,
+        ) -> Result<bool> {
+            self.inner.validate(anchor, predecessor).await
+        }
+        async fn install(
+            &self,
+            anchor: AppShardFrame,
+            predecessor: Option<AppShardFrame>,
+        ) -> Result<()> {
+            if !self.refused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(quil_types::error::QuilError::ExecutionUnavailable(
+                    quil_execution::global_intrinsic::handoff::GLOBAL_SYNC_IN_PROGRESS.into(),
+                ));
+            }
+            self.inner.install(anchor, predecessor).await
+        }
+        fn inherited(&self) {
+            self.inner.inherited()
+        }
+        async fn committed_tip(&self) -> Option<u64> {
+            self.inner.committed_tip().await
+        }
+        async fn reanchor_fence(&self) -> ReanchorAttempt {
+            self.inner.reanchor_fence().await
+        }
+        fn reanchor_failed(&self, reason: String) {
+            self.inner.reanchor_failed(reason)
+        }
+    }
+
+    /// The installation of a synced checkpoint waits a GLOBAL state sync out
+    /// within its attempt, which keeps its synced trees and counts no
+    /// failure.
+    #[tokio::test(start_paused = true)]
+    async fn an_installation_waits_out_a_global_sync() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let archive = Archive {
+            latest: Some(frame(500)),
+            calls: calls.clone(),
+        };
+        let target = InstallWaits::new(Target {
+            cursor: 0.into(),
+            valid: true,
+            install_ok: true,
+            ..replaying_target(&calls)
+        });
+        let result = recover_shard_from_latest(&archive, &[5; 32], None, &target, &[], None).await;
+        assert!(
+            matches!(result, Ok(ShardRecoveryProgress::Anchored { frame: 500 })),
+            "install_waits_out_the_sync: {result:?}"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "fetch 0",
+                "fetch 499",
+                "validate 500",
+                "sync 244",
+                "install 500"
+            ]
+        );
+    }
+
+    /// The same for the installation of a re-anchor; one refused for another
+    /// reason fails its attempt at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_reanchor_installation_waits_out_a_global_sync() {
+        for install_fails in [false, true] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let archive = Archive {
+                latest: Some(frame(507)),
+                calls: calls.clone(),
+            };
+            let target = InstallWaits::new(Reanchoring {
+                install_fails,
+                ..Reanchoring::new(&calls, Some(505), Some(505))
+            });
+            let result =
+                recover_shard_from_latest(&archive, &[5; 32], Some(frame(507)), &target, &[], None)
+                    .await;
+            let failures = target.inner.failures.lock().unwrap().clone();
+            let installs = calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call == "install 505")
+                .count();
+            assert_eq!(
+                installs, 1,
+                "reanchor_install_waits_out_the_sync: {result:?}, {failures:?}"
+            );
+            assert_eq!(
+                failures.len(),
+                usize::from(install_fails),
+                "reanchor_install_failure: {result:?}, {failures:?}"
+            );
+        }
     }
 
     /// Answers its replays, each taking `replay_takes`, and refuses with a

@@ -298,18 +298,20 @@ async fn a_host_started_before_globals_view_reached_the_tip_is_started_again() {
     engine.tip_gate.look_again();
     assert!(!engine.host_shut_at_tip(now), "GLOBAL's tip is not known");
     engine.global_hypergraph = view;
-    // Taking the tip's state back would discard a frame known above it.
+    // Taking the tip's state back would discard a frame finalized above it.
     let (mut above, _above_base) = fence_engine(&past, past.shard.clone(), 5);
     std::mem::swap(
         &mut engine.received_full_frames,
         &mut above.received_full_frames,
     );
+    engine.finalized_requests_roots.insert(5, vec![5; 32]);
     engine.tip_gate.look_again();
     assert!(
         !engine.host_shut_at_tip(now),
         "tip_restart_a_frame_above_is_kept"
     );
     engine.received_full_frames.clear();
+    engine.finalized_requests_roots.clear();
     assert!(!engine.host_shut_at_tip(now), "looked at a moment ago");
     engine.tip_gate.look_again();
     assert!(
@@ -1070,4 +1072,714 @@ async fn a_seed_before_the_cutover_keeps_the_old_layout() {
         (Some(b"low".to_vec()), Some(b"high".to_vec())),
         "NOT-SEEDED-BEFORE-THE-CUTOVER"
     );
+}
+
+/// A peer's certified frame above the tip comes while the tip waits for its
+/// proofs, and the tip's execution then fails. Nothing here finalized that
+/// frame, so it never executes from here: it does not keep the worker from
+/// executing the tip at a later look.
+#[tokio::test]
+async fn a_peers_frame_above_a_failed_tip_does_not_stop_a_later_look() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let pending = quil_execution::token_intrinsic::PROOF_VERIFICATION_PENDING;
+    let (mut engine, _base) = started_with_the_tip_held(&past, pending).await;
+    engine.hold_gossip_frame(5, Default::default(), &[]);
+    hold_the_tip(&past, Some("store write failed"));
+    assert_eq!(engine.retry_proof_wait().await, None, "the wait ended");
+    assert_eq!(engine.last_materialized_frame, 4, "tip_peer_setup: back");
+    assert!(
+        engine.received_full_frames.contains_key(&5),
+        "tip_peer_setup: the frame is still held"
+    );
+    is_executed_at_a_later_look(&past, engine, "tip_peer_frame_does_not_block").await;
+}
+
+/// GLOBAL states no look at the tip can be answered from: one whose sync has
+/// installed only some of its chunks, and one with no frame yet.
+fn unready_globals() -> [(&'static str, Arc<quil_hypergraph::HypergraphCrdt>); 2] {
+    let syncing = at_committed_tip(true).global;
+    crate::test_support::begin_global_sync(&syncing);
+    let (empty, _) = crate::app_handoff::successor_tests::global_state();
+    [("syncing", syncing), ("empty", empty)]
+}
+
+/// A look refused because GLOBAL's state is not ready is neither a failure
+/// to warn about nor the turn of the next five minutes.
+#[tokio::test]
+async fn a_look_refused_by_a_global_sync_is_made_again_once_it_ends() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    for (case, unready) in unready_globals() {
+        let past = at_committed_tip(true);
+        list_incomplete(&past, &[(0, &[])]);
+        let (mut engine, _base) = restarted(&past);
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let now = std::time::Instant::now();
+        let global = engine.global_hypergraph.replace(unready);
+        let refused = engine.shut_at_tip();
+        assert!(refused.is_err(), "tip_sync_setup: {case}: {refused:?}");
+        engine.reopen_at_tip(now).await;
+        let warned = logs.lines_with(TIP_REOPEN_FAILED);
+        assert!(
+            warned.is_empty(),
+            "tip_sync_is_no_warning: {case}: {warned:?}"
+        );
+        engine.global_hypergraph = global;
+        engine
+            .reopen_at_tip(now + std::time::Duration::from_secs(1))
+            .await;
+        assert!(ready(&engine), "tip_sync_look_is_made_again: {case}");
+        stop(engine).await;
+    }
+}
+
+/// The same for the look at a running host.
+#[tokio::test]
+async fn a_look_at_a_running_host_refused_by_a_global_sync_is_made_again_once_it_ends() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    for (case, unready) in unready_globals() {
+        let past = at_committed_tip(true);
+        list_incomplete(&past, &[(0, &[])]);
+        let (mut engine, _base) = restarted(&past);
+        engine.cw_handle = Some(crate::cw_app_seams::AppConsensusCwHandle::idle_for_test());
+        let now = std::time::Instant::now();
+        let global = engine.global_hypergraph.replace(unready);
+        assert!(!engine.host_shut_at_tip(now), "tip_sync_setup: {case}");
+        engine.global_hypergraph = global;
+        assert!(
+            engine.host_shut_at_tip(now + std::time::Duration::from_secs(1)),
+            "tip_sync_host_look_is_made_again: {case}"
+        );
+        stop(engine).await;
+    }
+}
+
+/// The same for a sync that begins while the state here is checked, and so
+/// refuses the installation after it.
+#[tokio::test]
+async fn an_install_refused_by_a_global_sync_that_began_meanwhile_is_tried_again() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    // The check runs beside the sync's start: one that finished first
+    // installed the tip, which shows nothing here.
+    for _ in 0..20 {
+        let past = at_committed_tip(true);
+        list_incomplete(&past, &[(0, &[])]);
+        let (mut engine, _base) = restarted(&past);
+        let now = std::time::Instant::now();
+        tokio::join!(engine.reopen_at_tip(now), async {
+            crate::test_support::begin_global_sync(&past.global)
+        });
+        let opened = ready(&engine);
+        let due = engine
+            .tip_gate
+            .look_due(now + std::time::Duration::from_secs(1));
+        stop(engine).await;
+        if !opened {
+            assert!(due, "tip_sync_refused_install_is_tried_again");
+            return;
+        }
+    }
+    panic!("tip_sync_install_setup: no sync began during a check");
+}
+
+/// A GLOBAL state whose committed frame does not decode: a read failure, and
+/// no wait.
+fn unreadable_global() -> Arc<quil_hypergraph::HypergraphCrdt> {
+    use quil_execution::global_intrinsic::handoff::CommittedView;
+    let (global, _) = crate::app_handoff::successor_tests::global_state();
+    global
+        .commit_with_frame_cursor_and_records(
+            1,
+            b"tip_restart_tests/cursor",
+            &[(
+                quil_store::encoding::global_materialized_cursor_key(),
+                vec![1, 2, 3],
+            )],
+        )
+        .unwrap();
+    let error = CommittedView::capture(&global)
+        .err()
+        .expect("tip_sync_setup: unreadable");
+    assert!(
+        error.to_string().contains("corrupt"),
+        "tip_sync_setup: no wait: {error}"
+    );
+    global
+}
+
+/// A worker restarted on `past` while the re-anchor of its tip is owed, its
+/// state the one the tip names and the tip installable again.
+async fn restarted_owing(past: &PastFence) -> (AppConsensusEngine, tempfile::TempDir) {
+    let (engine, base, right) = refused_after_the_check(past).await;
+    stop(engine).await;
+    drop(base);
+    store_below_the_tip(past, right);
+    let (mut engine, base) = restarted(past);
+    assert!(
+        engine.recorded_reanchor().unwrap().is_some(),
+        "tip_owed_setup: owed"
+    );
+    (engine, base)
+}
+
+/// A worker restarted on `past` without its data, which owes the tip's
+/// installation, and whose data has come since: no installation was refused.
+async fn restarted_with_its_data_come(past: &PastFence) -> (AppConsensusEngine, tempfile::TempDir) {
+    lose_its_blob(past);
+    let (mut engine, base) = restarted(past);
+    let refused = start(&mut engine).await;
+    assert!(
+        refused.is_err() && engine.fence_reanchor.owed().is_some(),
+        "tip_download_setup: owed"
+    );
+    download_its_blob(past);
+    (engine, base)
+}
+
+/// Whether the end of a GLOBAL sync makes the start after `refused` due.
+fn is_woken_by_a_syncs_end(engine: &AppConsensusEngine, refused: &QuilError) -> bool {
+    let now = std::time::Instant::now();
+    let mut pace = StartPace::default();
+    pace.refused(
+        now,
+        4,
+        paced_start_wait(refused, &engine.start_context, false),
+    );
+    pace.global_sync_installed();
+    pace.due(now, 4, || 0)
+}
+
+const APPLIES_UNKNOWN: &str = "could not tell whether the shard re-anchor still applies";
+const EVICTED_UNKNOWN: &str = "could not check whether this worker evicted";
+const MISMATCH_UNRECORDED: &str = "could not record a re-anchor after a persistent archive replay";
+const INSTALL_REJECTED: &str = "archive sync completion rejected";
+
+/// A start with a re-anchor owed, refused because GLOBAL's state is not
+/// ready: nothing is warned, no attempt is asked of an archive, and the end
+/// of the sync wakes the start that opens the gate from here.
+#[tokio::test]
+async fn a_start_owing_a_reanchor_refused_by_a_global_sync_is_woken_by_its_end() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    for (case, unready) in unready_globals() {
+        let past = at_committed_tip(true);
+        let (mut engine, _base) = restarted_owing(&past).await;
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let global = engine.global_hypergraph.replace(unready);
+        let refused = start(&mut engine).await.unwrap_err();
+        assert!(
+            refused.to_string().contains(REANCHOR_IN_PROGRESS),
+            "tip_owed_setup: {case}: {refused}"
+        );
+        assert!(
+            is_woken_by_a_syncs_end(&engine, &refused),
+            "tip_owed_start_is_woken: {case}"
+        );
+        // The check of the re-anchor alone, as when no look was due.
+        engine.start_context = StartContext::default();
+        let refused = engine.rewind_past_fence().unwrap_err();
+        assert!(
+            is_woken_by_a_syncs_end(&engine, &refused),
+            "tip_owed_check_is_woken: {case}: {refused}"
+        );
+        let warned = logs.lines_with(APPLIES_UNKNOWN);
+        assert!(
+            warned.is_empty(),
+            "tip_owed_sync_is_no_warning: {case}: {warned:?}"
+        );
+        assert!(
+            engine.fence_reanchor.requested.is_none(),
+            "tip_owed_sync_takes_no_attempt: {case}"
+        );
+        engine.global_hypergraph = global;
+        let started = start(&mut engine).await;
+        assert!(ready(&engine), "tip_owed_start: {case}: {started:?}");
+        assert!(engine.fence_reanchor.owed().is_none(), "nothing is owed");
+        stop(engine).await;
+    }
+}
+
+/// The sync may end between the look at the tip and the check of the
+/// re-anchor, which then finds GLOBAL's state: the end wakes that start too.
+/// One that waits only for an archive keeps its pace.
+#[tokio::test]
+async fn a_sync_that_ends_within_a_start_wakes_the_next_one() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let (mut engine, _base) = restarted_owing(&past).await;
+    let syncing = unready_globals()[0].1.clone();
+    let global = engine.global_hypergraph.replace(syncing);
+    engine.reopen_at_tip(std::time::Instant::now()).await;
+    engine.global_hypergraph = global;
+    let refused = engine.rewind_past_fence().unwrap_err();
+    assert!(
+        is_woken_by_a_syncs_end(&engine, &refused),
+        "tip_owed_sync_ended_meanwhile: {refused}"
+    );
+    engine.start_context = StartContext::default();
+    let refused = engine.rewind_past_fence().unwrap_err();
+    assert!(
+        refused.to_string().contains(REANCHOR_IN_PROGRESS)
+            && !is_woken_by_a_syncs_end(&engine, &refused),
+        "tip_owed_archive_wait_keeps_its_pace: {refused}"
+    );
+    stop(engine).await;
+}
+
+/// A replay mismatch that would re-anchor the shard while GLOBAL's state is
+/// not ready: the next failure is considered again, and nothing is warned.
+#[tokio::test]
+async fn a_replay_mismatch_during_a_global_sync_is_considered_at_the_next_failure() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    for (case, unready) in unready_globals() {
+        let past = at_committed_tip(true);
+        let (mut engine, _base) = restarted(&past);
+        let cursor_key = quil_store::encoding::consensus_materialized_cursor_key(&past.filter);
+        past.shard
+            .commit_with_frame_cursor_and_records(3, &cursor_key, &outflow_records(&past.filter, 3))
+            .unwrap();
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let now = std::time::Instant::now();
+        let global = engine.global_hypergraph.replace(unready);
+        engine.note_replay_mismatch(4, 0, now, true);
+        let warned = logs.lines_with(MISMATCH_UNRECORDED);
+        assert!(
+            warned.is_empty(),
+            "mismatch_sync_is_no_warning: {case}: {warned:?}"
+        );
+        engine.global_hypergraph = global;
+        engine.note_replay_mismatch(4, 0, now + std::time::Duration::from_secs(1), true);
+        assert!(
+            engine.recorded_reanchor().unwrap().is_some(),
+            "mismatch_is_considered_again: {case}"
+        );
+        stop(engine).await;
+    }
+}
+
+/// Record `past`'s shard as dropped by an eviction at its cursor, as a pass
+/// before `engine` was built does.
+fn evict(past: &PastFence, engine: &mut AppConsensusEngine) {
+    let txn = past.clock.new_transaction(false).unwrap();
+    txn.set(
+        &quil_store::encoding::app_lineage_dropped_key(&past.filter),
+        &4u64.to_be_bytes(),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    engine.lineage_record_absent = false;
+}
+
+/// The check for an evicted lineage that a start could not make because
+/// GLOBAL's state was not ready is made again without one, and nothing is
+/// warned.
+#[tokio::test]
+async fn an_evicted_check_refused_by_a_global_sync_is_made_again() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    for (case, unready) in unready_globals() {
+        let past = at_committed_tip(true);
+        let (mut engine, _base) = restarted(&past);
+        evict(&past, &mut engine);
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let global = engine.global_hypergraph.replace(unready);
+        let refused = start(&mut engine).await;
+        assert!(
+            refused.is_err() && !ready(&engine),
+            "evicted_setup: {case}: {refused:?}"
+        );
+        let warned = logs.lines_with(EVICTED_UNKNOWN);
+        assert!(
+            warned.is_empty(),
+            "evicted_sync_is_no_warning: {case}: {warned:?}"
+        );
+        engine.global_hypergraph = global;
+        engine.cleanup_tick(std::time::Instant::now()).await;
+        assert!(
+            engine.fence_reanchor.owed().is_some(),
+            "evicted_check_is_made_again: {case}"
+        );
+        stop(engine).await;
+    }
+}
+
+/// An archive's copy of the tip whose installation GLOBAL's state is not
+/// ready for is not refused, and is installed once it is.
+#[tokio::test]
+async fn an_installation_during_a_global_sync_is_not_refused() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    for (case, unready) in unready_globals() {
+        let past = at_committed_tip(true);
+        let (tip, before) = (frame(&past, 4), frame(&past, 3));
+        let (mut engine, _base) = restarted_with_its_data_come(&past).await;
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let global = engine.global_hypergraph.replace(unready);
+        let installed = engine
+            .install_archive_bootstrap(tip.clone(), Some(before.clone()))
+            .await;
+        assert!(!installed, "install_sync_setup: {case}");
+        let warned = logs.lines_with(INSTALL_REJECTED);
+        assert!(
+            warned.is_empty(),
+            "install_sync_is_no_warning: {case}: {warned:?}"
+        );
+        assert!(
+            engine.fence_reanchor.refusal.is_none(),
+            "install_sync_is_no_refusal: {case}"
+        );
+        engine.global_hypergraph = global;
+        assert!(
+            engine.install_archive_bootstrap(tip, Some(before)).await,
+            "install_sync_later: {case}"
+        );
+        assert!(ready(&engine), "install_sync_opens_the_gate: {case}");
+        stop(engine).await;
+    }
+}
+
+/// GLOBAL state that cannot be read is no wait: each of these checks warns
+/// about it, and none opens the gate.
+#[tokio::test]
+async fn global_state_that_cannot_be_read_is_warned_about_on_every_path() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let warned = |logs: &CapturedLogs, text: &str, path: &str| {
+        let lines = logs.lines_with(text);
+        assert!(
+            lines.len() == 1 && lines[0].contains("WARN"),
+            "real_error_warns: {path}: {lines:?}"
+        );
+    };
+    let now = std::time::Instant::now();
+
+    // First: a process warns of refused installations once in ten minutes,
+    // and the setup of the next part has one.
+    let past = at_committed_tip(true);
+    let (tip, before) = (frame(&past, 4), frame(&past, 3));
+    let (mut engine, _base) = restarted_with_its_data_come(&past).await;
+    engine.global_hypergraph = Some(unreadable_global());
+    {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        assert!(!engine.install_archive_bootstrap(tip, Some(before)).await);
+        warned(&logs, INSTALL_REJECTED, "the installation");
+    }
+    assert!(
+        engine.fence_reanchor.refusal.is_some(),
+        "real_error_is_a_refusal"
+    );
+    assert!(!ready(&engine), "nothing was installed");
+    stop(engine).await;
+
+    let past = at_committed_tip(true);
+    let (mut engine, _base) = restarted_owing(&past).await;
+    engine.global_hypergraph = Some(unreadable_global());
+    {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        engine.reopen_at_tip(now).await;
+        warned(&logs, TIP_REOPEN_FAILED, "the look");
+        let refused = engine.rewind_past_fence().unwrap_err();
+        warned(&logs, APPLIES_UNKNOWN, "the re-anchor");
+        assert!(
+            engine.fence_reanchor.requested.is_some()
+                && !is_woken_by_a_syncs_end(&engine, &refused),
+            "real_error_asks_an_archive: {refused}"
+        );
+    }
+    assert!(!ready(&engine), "nothing was installed");
+    stop(engine).await;
+
+    // Without a re-anchor owed.
+    let past = at_committed_tip(true);
+    let (mut engine, _base) = restarted(&past);
+    engine.global_hypergraph = Some(unreadable_global());
+    let logs = CapturedLogs::default();
+    let _guard = logs.install();
+    engine.note_replay_mismatch(5, 0, now, true);
+    warned(&logs, MISMATCH_UNRECORDED, "the replay mismatch");
+    assert!(
+        engine.replay_mismatch.considered.is_some(),
+        "real_error_uses_the_turn: the replay mismatch"
+    );
+    evict(&past, &mut engine);
+    let _ = engine.check_evicted_lineage(now);
+    warned(&logs, EVICTED_UNKNOWN, "the evicted lineage");
+    stop(engine).await;
+}
+
+/// GLOBAL state that stays not ready is reported, at the pace of any other
+/// failure of these checks.
+#[tokio::test]
+async fn global_state_that_never_becomes_ready_is_warned_about() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let overdue = std::time::Instant::now() - GLOBAL_WAIT_OVERDUE;
+    for (case, unready) in unready_globals() {
+        let past = at_committed_tip(true);
+        let (mut engine, _base) = restarted_owing(&past).await;
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        engine.global_hypergraph = Some(unready.clone());
+        engine.fence_reanchor.global_wait = Some(overdue);
+        for _ in 0..2 {
+            assert!(engine.rewind_past_fence().is_err());
+        }
+        let lines = logs.lines_with(APPLIES_UNKNOWN);
+        assert_eq!(lines.len(), 1, "overdue_reanchor_warns: {case}: {lines:?}");
+        stop(engine).await;
+
+        let past = at_committed_tip(true);
+        let (mut engine, _base) = restarted(&past);
+        engine.global_hypergraph = Some(unready);
+        evict(&past, &mut engine);
+        engine.fence_reanchor.global_wait = Some(overdue);
+        for _ in 0..2 {
+            let waits = engine.check_evicted_lineage(std::time::Instant::now());
+            assert!(waits.is_err(), "overdue_evicted_still_waits: {case}");
+        }
+        let lines = logs.lines_with(EVICTED_UNKNOWN);
+        assert_eq!(lines.len(), 1, "overdue_evicted_warns: {case}: {lines:?}");
+        stop(engine).await;
+    }
+}
+
+/// The look at a running host repeats while GLOBAL's state is not ready: ten
+/// minutes of that are warned about, then every half hour. A wait that ended
+/// is not added to the next one.
+#[tokio::test]
+async fn a_running_hosts_look_that_waits_ten_minutes_for_globals_state_is_warned_about() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let waits = "check of its shard's committed tip still waits for GLOBAL's state";
+    for (case, unready) in unready_globals() {
+        let past = at_committed_tip(true);
+        list_incomplete(&past, &[(0, &[])]);
+        let (mut engine, _base) = restarted(&past);
+        engine.cw_handle = Some(crate::cw_app_seams::AppConsensusCwHandle::idle_for_test());
+        let start = std::time::Instant::now();
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let look = |engine: &mut AppConsensusEngine, minutes: u64, warned: usize, why: &str| {
+            let now = start + std::time::Duration::from_secs(60 * minutes);
+            engine.host_shut_at_tip(now);
+            let lines = logs.lines_with(waits);
+            assert!(
+                lines.len() == warned && lines.iter().all(|line| line.contains("WARN")),
+                "{why}: {case}, minute {minutes}: {lines:?}"
+            );
+        };
+        let global = engine.global_hypergraph.replace(unready.clone());
+        look(&mut engine, 0, 0, "host_wait_is_expected");
+        look(&mut engine, 9, 0, "host_wait_is_expected");
+        look(&mut engine, 10, 1, "host_wait_overdue_warns");
+        look(&mut engine, 11, 1, "host_wait_is_bounded");
+        look(&mut engine, 40, 2, "host_wait_repeats");
+        engine.global_hypergraph = global;
+        look(&mut engine, 41, 2, "host_wait_ended");
+        engine.global_hypergraph = Some(unready);
+        look(&mut engine, 80, 2, "host_wait_starts_anew");
+        // The gate opened by itself, and shut again.
+        let gate = engine.data_ready.clone();
+        gate.store(true, std::sync::atomic::Ordering::Release);
+        look(&mut engine, 81, 2, "host_wait_ended");
+        gate.store(false, std::sync::atomic::Ordering::Release);
+        look(&mut engine, 95, 2, "host_wait_starts_anew");
+        stop(engine).await;
+    }
+}
+
+/// An owed re-anchor's attempt as the shard sync makes it, whose question
+/// for GLOBAL's committed frame was answered with `tip`.
+struct Attempt {
+    tip: std::sync::Mutex<Option<Result<Option<u64>>>>,
+    failed: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl crate::prover_tree_syncer::ShardRecoveryTarget for Attempt {
+    fn materialized(&self) -> u64 {
+        4
+    }
+    async fn replay(
+        &self,
+        _: quil_types::proto::global::AppShardFrame,
+        _: Vec<quil_types::proto::global::AppShardFrame>,
+    ) -> Result<u64> {
+        unreachable!("nothing to replay")
+    }
+    async fn validate(
+        &self,
+        _: quil_types::proto::global::AppShardFrame,
+        _: Option<quil_types::proto::global::AppShardFrame>,
+    ) -> Result<bool> {
+        unreachable!("no anchor")
+    }
+    async fn install(
+        &self,
+        _: quil_types::proto::global::AppShardFrame,
+        _: Option<quil_types::proto::global::AppShardFrame>,
+    ) -> Result<()> {
+        unreachable!("no anchor")
+    }
+    fn inherited(&self) {
+        unreachable!("no anchor")
+    }
+    async fn reanchor_fence(&self) -> crate::prover_tree_syncer::ReanchorAttempt {
+        crate::prover_tree_syncer::ReanchorAttempt::Take(4)
+    }
+    async fn reanchor_tip(&self) -> Result<Option<u64>> {
+        self.tip.lock().unwrap().take().expect("asked once")
+    }
+    fn reanchor_failed(&self, reason: String) {
+        self.failed.lock().unwrap().push(reason);
+    }
+}
+
+/// An archive no attempt here gets to ask.
+struct NoArchive;
+
+#[async_trait::async_trait]
+impl crate::prover_tree_syncer::ProverTreeSyncer for NoArchive {
+    async fn sync_prover_tree(&self, _: &[Vec<u8>]) -> Result<bool> {
+        unreachable!("no anchor")
+    }
+    async fn get_app_shard_frame(
+        &self,
+        _: &[u8],
+        _: u64,
+    ) -> Result<Option<quil_types::proto::global::AppShardFrame>> {
+        unreachable!("no anchor")
+    }
+    async fn sync_shard_tree(&self, _: &[u8], _: &[Vec<u8>]) -> Result<bool> {
+        unreachable!("no anchor")
+    }
+}
+
+/// An attempt that could not read GLOBAL's committed frame, and whose end is
+/// handled only after GLOBAL's state became ready, is still no failure. One
+/// that found no session is.
+#[tokio::test]
+async fn a_reanchor_attempt_whose_global_sync_ended_since_is_given_back() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let [syncing, empty] = unready_globals();
+    for (case, unready, failures) in [
+        (syncing.0, Some(syncing.1), 0),
+        (empty.0, Some(empty.1), 0),
+        ("no GLOBAL view", None, 1),
+    ] {
+        let past = at_committed_tip(true);
+        let (mut engine, _base) = restarted_owing(&past).await;
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let now = std::time::Instant::now();
+        engine.request_fence_reanchor(now);
+        assert!(engine.fence_reanchor.take_attempt(now), "withheld_setup");
+        let global = std::mem::replace(&mut engine.global_hypergraph, unready);
+        let target = Attempt {
+            tip: std::sync::Mutex::new(Some(engine.reanchor_tip())),
+            failed: Default::default(),
+        };
+        engine.global_hypergraph = global;
+        let result = crate::prover_tree_syncer::recover_shard_from_latest(
+            &NoArchive,
+            &past.filter,
+            None,
+            &target,
+            &[],
+            None,
+        )
+        .await;
+        let failed = target.failed.lock().unwrap().clone();
+        assert_eq!(failed.len(), 1, "withheld_setup: {case}: {result:?}");
+        engine.end_failed_reanchor(&failed[0], now);
+        assert_eq!(
+            engine.fence_reanchor.failures, failures,
+            "withheld_tip_is_no_failure: {case}: {failed:?}"
+        );
+        let warned = logs.lines_with("last_refusal_age_secs");
+        assert_eq!(
+            warned.len(),
+            failures as usize,
+            "withheld_tip_is_no_warning: {case}: {warned:?}"
+        );
+        stop(engine).await;
+    }
+}
+
+/// Attempts that keep ending in a wait for GLOBAL's state are warned about
+/// after ten minutes, then every half hour, with their count. An attempt
+/// that ended otherwise starts the count again.
+#[tokio::test]
+async fn reanchor_attempts_given_back_again_and_again_are_warned_about() {
+    use quil_execution::global_intrinsic::handoff::GLOBAL_SYNC_IN_PROGRESS;
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let (mut engine, _base) = restarted_owing(&past).await;
+    let logs = CapturedLogs::default();
+    let _guard = logs.install();
+    let start = std::time::Instant::now();
+    let give_back = |engine: &mut AppConsensusEngine, minutes: u64, warned: usize, why: &str| {
+        let now = start + std::time::Duration::from_secs(60 * minutes);
+        engine.end_failed_reanchor(GLOBAL_SYNC_IN_PROGRESS, now);
+        let lines = logs.lines_with(REANCHOR_KEEPS_WAITING);
+        assert_eq!(lines.len(), warned, "{why}: minute {minutes}: {lines:?}");
+        lines
+    };
+    give_back(&mut engine, 0, 0, "given_back_once_is_expected");
+    give_back(&mut engine, 5, 0, "given_back_early_is_expected");
+    let lines = give_back(&mut engine, 10, 1, "given_back_again_warns");
+    assert!(
+        lines[0].contains("WARN") && lines[0].contains("attempts=3"),
+        "given_back_is_counted: {lines:?}"
+    );
+    give_back(&mut engine, 15, 1, "given_back_is_bounded");
+    give_back(&mut engine, 40, 2, "given_back_repeats");
+    engine.end_failed_reanchor(crate::prover_tree_syncer::REANCHOR_UNAVAILABLE, start);
+    give_back(&mut engine, 80, 2, "given_back_starts_anew");
+    stop(engine).await;
+}
+
+/// An attempt of the owed re-anchor that only a GLOBAL sync kept from its
+/// anchor counts as no failure and is asked for again at once; one an
+/// archive failed keeps its interval.
+#[tokio::test]
+async fn a_reanchor_attempt_ended_by_a_global_sync_is_given_back() {
+    use crate::prover_tree_syncer::REANCHOR_UNAVAILABLE;
+    use quil_execution::global_intrinsic::handoff::GLOBAL_SYNC_IN_PROGRESS;
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let (mut engine, _base) = restarted_owing(&past).await;
+    let logs = CapturedLogs::default();
+    let _guard = logs.install();
+    let now = std::time::Instant::now();
+    let attempt = |engine: &mut AppConsensusEngine| {
+        engine.request_fence_reanchor(now);
+        assert!(
+            engine.fence_reanchor.take_attempt(now),
+            "attempt_is_given_back"
+        );
+    };
+    let installing = format!("re-anchor installation on this node: {GLOBAL_SYNC_IN_PROGRESS}");
+    for reason in [GLOBAL_SYNC_IN_PROGRESS, installing.as_str()] {
+        attempt(&mut engine);
+        engine.end_failed_reanchor(reason, now);
+        assert_eq!(
+            engine.fence_reanchor.failures, 0,
+            "attempt_is_no_failure: {reason}"
+        );
+    }
+    // A field of the line about a waiting re-anchor alone.
+    let waits = "last_refusal_age_secs";
+    let warned = logs.lines_with(waits);
+    assert!(warned.is_empty(), "attempt_is_no_warning: {warned:?}");
+    attempt(&mut engine);
+    engine.end_failed_reanchor(REANCHOR_UNAVAILABLE, now);
+    assert_eq!(engine.fence_reanchor.failures, 1, "attempt_failed_counts");
+    assert!(
+        !logs.lines_with(waits).is_empty(),
+        "attempt_failed_is_warned_about"
+    );
+    assert!(engine.fence_reanchor.due(now).is_none(), "it is paced");
+    stop(engine).await;
 }
