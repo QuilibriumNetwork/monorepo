@@ -414,9 +414,47 @@ pub(crate) struct SeatCertificates {
     /// The newest GLOBAL frame observed.
     global_frame: u64,
     credits: Credits,
+    /// Shard certificates come in the requests of GLOBAL frames, and this node
+    /// receives their headers alone ([`Self::suspend`]).
+    suspended: bool,
 }
 
 impl SeatCertificates {
+    /// Stop measuring: until [`Self::resume`] no seat has a share or a reward
+    /// line, as what was counted would soon read as a share of few frames.
+    /// Returns the ends of the low-share episodes.
+    pub fn suspend(&mut self, now: u64) -> Vec<SeatLog> {
+        let mut logs = Vec::new();
+        for (filter, seat) in self.seats.iter_mut() {
+            let (Some(low), Some(share)) = (seat.low.take(), Self::share(seat, now)) else {
+                continue;
+            };
+            logs.push(SeatLog::Ended {
+                filter: filter.clone(),
+                share,
+                low_secs: now.saturating_sub(low.since),
+                how: "it is not measured while GLOBAL is followed by header",
+            });
+        }
+        self.suspended = true;
+        logs
+    }
+
+    /// Measure again from `now`, with nothing counted before it.
+    pub fn resume(&mut self, now: u64) {
+        self.suspended = false;
+        for seat in self.seats.values_mut() {
+            *seat = Seat {
+                current: seat.current,
+                memberships: std::mem::take(&mut seat.memberships),
+                rewards_logged: std::mem::take(&mut seat.rewards_logged),
+                read_at: seat.read_at,
+                active_from: seat.active_from,
+                ..Seat::new(now)
+            };
+        }
+    }
+
     /// The seats the sampler found at `now`, each with its shard's head
     /// session generation. Returns the `(filter, generation)` sessions
     /// whose membership this node must read from committed state
@@ -599,6 +637,9 @@ impl SeatCertificates {
         anchor: u64,
         now: u64,
     ) -> bool {
+        if self.suspended {
+            return false;
+        }
         let Some(seat) = self.seats.get_mut(filter) else {
             return false;
         };
@@ -665,14 +706,21 @@ impl SeatCertificates {
     }
 
     /// The seat's share at `now`; `None` for a shard this node holds no
-    /// seat on, or none in a session with known membership.
+    /// seat on, or none in a session with known membership, and for every
+    /// seat while suspended.
     pub fn snapshot(&self, filter: &[u8], now: u64) -> Option<CertificateShare> {
+        if self.suspended {
+            return None;
+        }
         Self::share(self.seats.get(filter)?, now)
     }
 
     /// Each current seat that reports a share, and whether it is in a
     /// low-share episode ([`Self::due`] judges them).
     pub fn low_episodes(&self, now: u64) -> Vec<(Vec<u8>, bool)> {
+        if self.suspended {
+            return Vec::new();
+        }
         self.seats
             .iter()
             .filter(|(_, seat)| seat.current && Self::share(seat, now).is_some())
@@ -699,6 +747,9 @@ impl SeatCertificates {
     /// start, its repeats every [`LOG_EVERY`] and its end, which comes once the
     /// seat has stayed out of the low share for [`LOW_END_HOLD`].
     pub fn due(&mut self, now: u64) -> Vec<SeatLog> {
+        if self.suspended {
+            return Vec::new();
+        }
         let mut logs = Vec::new();
         for (filter, seat) in self.seats.iter_mut() {
             let Some(share) = Self::share(seat, now) else {
@@ -802,7 +853,7 @@ impl SeatCertificates {
     /// epochs are done or it is dropped: it was held in them.
     pub fn rewards_due(&mut self, now: u64) -> Vec<Vec<u8>> {
         let current = self.current_epoch();
-        if self.global_frame == 0 {
+        if self.global_frame == 0 || self.suspended {
             return Vec::new();
         }
         let mut due = Vec::new();
@@ -990,6 +1041,19 @@ pub(crate) fn observe_frame(frame: &quil_types::proto::global::GlobalFrame) {
             now,
         );
     }
+}
+
+/// Whether this node receives GLOBAL frames' requests, which carry the shard
+/// certificates the shares are measured from.
+pub(crate) fn measure(whole_frames: bool) {
+    let now = super::frame_observations::unix_seconds();
+    let ended = if whole_frames {
+        lock().resume(now);
+        Vec::new()
+    } else {
+        lock().suspend(now)
+    };
+    ended.iter().for_each(log);
 }
 
 /// Note a change of the local prover's reward balance (`delta`, signed),
@@ -1382,6 +1446,25 @@ mod tests {
         assert!(t.snapshot(FILTER, now + 60).is_some());
         assert!(t.seats(&[], now + DAY).is_empty());
         assert!(t.snapshot(FILTER, now + DAY).is_none());
+    }
+
+    /// Without GLOBAL requests a seat has no share, not one of 0, and its
+    /// earlier frames are not read as one afterwards.
+    #[test]
+    fn a_seat_is_not_measured_while_global_comes_by_header() {
+        let mut t = seated(T0);
+        let now = T0 + 600;
+        assert!(t.count(FILTER, 10, ms(T0 + 100), member(5, 4, true), 0, now));
+        t.suspend(now);
+        assert!(t.snapshot(FILTER, now).is_none(), "SEAT-SHARE-MEASURED");
+        assert!(t.low_episodes(now).is_empty());
+        assert!(!t.count(FILTER, 11, ms(now), member(5, 4, true), 0, now));
+        t.resume(now + 60);
+        assert_eq!(hour(&t, now + 60), (0, 0));
+        assert!(t.count(FILTER, 12, ms(now + 70), member(5, 4, true), 0, now + 70));
+        assert_eq!(hour(&t, now + 70), (1, 1));
+        let share = t.snapshot(FILTER, now + 70).unwrap();
+        assert_eq!(share.hour.unwrap().observed_seconds, 10);
     }
 
     #[test]
