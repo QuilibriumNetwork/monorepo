@@ -209,6 +209,93 @@ async fn empty_source(
     Ok(Some(PhaseSource::Empty))
 }
 
+/// A sync that makes an application shard's state exactly the one of its four
+/// pinned phase roots: local leaves that state lacks are removed. Without one
+/// a sync keeps them.
+pub struct Removing {
+    roots: Vec<Vec<u8>>,
+    removed: std::sync::atomic::AtomicUsize,
+}
+
+impl Removing {
+    pub fn to(roots: &[Vec<u8>]) -> Self {
+        Self {
+            roots: roots.to_vec(),
+            removed: Default::default(),
+        }
+    }
+
+    /// How many local leaves were removed so far.
+    pub fn removed(&self) -> usize {
+        self.removed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Remove every local leaf of `phase` under shard `filter` (`bit_path` in its
+/// application `app`), whose root `removing` pins as empty. No archive is
+/// read, and leaves outside the filter stay.
+pub(crate) async fn empty_subtree_phase(
+    crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
+    app: &[u8],
+    filter: &[u8],
+    phase: u32,
+    bit_path: Vec<bool>,
+    removing: &Removing,
+) -> Result<()> {
+    let root = phase_anchor(
+        removing
+            .roots
+            .get(phase as usize)
+            .map_or(&[], Vec::as_slice),
+    )?
+    .filter(|root| is_empty_phase_root(root))
+    .ok_or_else(|| QuilError::InvalidArgument("the pinned phase is not empty".into()))?;
+    let (set, phase_name) = phase_strs(phase);
+    let whole = bit_path.is_empty();
+    let local = if whole {
+        crdt.current_forest_phase_root(app, phase as usize)?
+            .to_vec()
+    } else {
+        crdt.sub_shard_commitment_for_filter(set, phase_name, filter)
+    };
+    if !is_empty_phase_root(&local) {
+        let nothing = quil_forest::Forest::in_memory()
+            .shard_phase_reader(app, quil_forest::PHASES[phase as usize]);
+        let anchor = Some(quil_forest::SubtreeSyncAnchor::SubtreeRoot(root));
+        // Only removals: there is no blob to fetch.
+        let fetch = |leaves: Vec<_>| async move { Ok(vec![Vec::new(); leaves.len()]) };
+        install_phase(
+            crdt,
+            app,
+            filter,
+            phase,
+            0,
+            bit_path,
+            anchor,
+            nothing,
+            fetch,
+            false,
+            None,
+            &Spent::for_install(),
+            Some(removing),
+        )
+        .await?;
+    }
+    // A tree emptied leaf by leaf does not read as one never committed.
+    let left = if whole {
+        crdt.current_forest_phase_root(app, phase as usize)?
+    } else {
+        root
+    };
+    if left != root && root == [0; 32] {
+        let (c, sid) = (crdt.clone(), app.to_vec());
+        tokio::task::spawn_blocking(move || c.wipe_shard_phase(&sid, phase as usize, left))
+            .await
+            .map_err(|e| QuilError::Internal(format!("phase wipe task: {e}")))??;
+    }
+    Ok(())
+}
+
 /// `(set, phase)` string pair — the blob keyspace keying, matching the CRDT.
 pub(crate) fn phase_strs(phase: u32) -> (&'static str, &'static str) {
     match phase {
@@ -411,6 +498,7 @@ async fn sync_phase_data(
     anchor: Option<quil_forest::SubtreeSyncAnchor>,
     hold: bool,
     pace: Option<&Arc<PeerPace>>,
+    removing: Option<&Removing>,
 ) -> Result<[u8; 32]> {
     let spent = Spent::for_install();
     let mut remote =
@@ -451,6 +539,7 @@ async fn sync_phase_data(
         hold,
         pace.map(Arc::as_ref),
         &spent,
+        removing,
     )
     .await
 }
@@ -493,6 +582,7 @@ async fn install_phase<R, F, Fut>(
     hold: bool,
     pace: Option<&PeerPace>,
     spent: &Arc<Spent>,
+    removing: Option<&Removing>,
 ) -> Result<[u8; 32]>
 where
     R: quil_forest::BatchTreeReader + Send + 'static,
@@ -501,6 +591,7 @@ where
 {
     let c = crdt.clone();
     let sid = shard_id.to_vec();
+    let pinned = removing.map(|removing| removing.roots.clone());
     let started = std::time::Instant::now();
     let applying = spent.applying();
     let mut plan = tokio::task::spawn_blocking(move || {
@@ -511,6 +602,7 @@ where
             phase as usize,
             &bit_path,
             anchor,
+            pinned.as_deref(),
         )
     })
     .await
@@ -526,7 +618,10 @@ where
         rebases: 0,
         reported: None,
     };
-    let finished = install_chunks(crdt, &filter, phase, plan, fetch, pace, spent, &mut log).await;
+    let finished = install_chunks(
+        crdt, &filter, phase, plan, fetch, pace, spent, removing, &mut log,
+    )
+    .await;
     if log.reported.is_some() {
         let outcome = match &finished {
             Ok(_) => "installed",
@@ -553,6 +648,7 @@ async fn install_chunks<F, Fut>(
     mut fetch: F,
     pace: Option<&PeerPace>,
     spent: &Arc<Spent>,
+    removing: Option<&Removing>,
     log: &mut InstallLog,
 ) -> Result<[u8; 32]>
 where
@@ -626,6 +722,7 @@ where
                 take += 1;
             }
             let leaves = plan.remaining()[..take].to_vec();
+            let gone = leaves.iter().filter(|(_, leaf)| leaf.is_none()).count();
             let blobs = match pace {
                 None => fetch(leaves).await?,
                 // A chunk's wait counts toward its archive's pace; one
@@ -651,6 +748,11 @@ where
                 Ok(()) => {
                     staged_since = None;
                     spent.installed(take);
+                    if let Some(removing) = removing {
+                        removing
+                            .removed
+                            .fetch_add(gone, std::sync::atomic::Ordering::Relaxed);
+                    }
                     quil_engine::worker_execution::recovery_installed(take as u64);
                     // Only with more of the phase to come, so the scope
                     // stays marked incomplete. A repair of legacy state
@@ -735,13 +837,14 @@ pub async fn sync_one_phase(
         remote_root.map(quil_forest::SubtreeSyncAnchor::AppRoot),
         false,
         None,
+        None,
     )
     .await
 }
 
 /// Pull only the covered subtree of shard `filter` from a unified
 /// application, pinned to the subtree commitment carried in the trusted
-/// shard header.
+/// shard header. With `removing`, see [`Removing`].
 #[allow(clippy::too_many_arguments)]
 pub async fn sync_subtree_one_phase(
     client: &mut ArchiveClient,
@@ -753,6 +856,7 @@ pub async fn sync_subtree_one_phase(
     source_version: u64,
     bit_path: Vec<bool>,
     pinned_subtree_root: Option<[u8; 32]>,
+    removing: Option<&Removing>,
 ) -> Result<[u8; 32]> {
     sync_phase_data(
         client,
@@ -766,6 +870,7 @@ pub async fn sync_subtree_one_phase(
         pinned_subtree_root.map(quil_forest::SubtreeSyncAnchor::SubtreeRoot),
         false,
         None,
+        removing,
     )
     .await
 }
@@ -822,6 +927,7 @@ pub async fn sync_prover_tree_paced(
         [expected_va_root, &[], &[], &[]],
         hold_view,
         Some(&pace),
+        None,
     )
     .await
 }
@@ -863,11 +969,15 @@ pub async fn sync_shard_phases_verified(
         expected,
         false,
         None,
+        None,
     )
     .await
 }
 
-async fn sync_shard_phases(
+/// [`sync_shard_phases_verified`], with the options of
+/// [`sync_shard_phases_on`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_shard_phases(
     addr: &str,
     falcon_signing_key: &[u8],
     crdt: Arc<quil_hypergraph::HypergraphCrdt>,
@@ -875,6 +985,7 @@ async fn sync_shard_phases(
     expected: [&[u8]; 4],
     hold: bool,
     pace: Option<&Arc<PeerPace>>,
+    removing: Option<&Removing>,
 ) -> Result<Option<u64>> {
     for root in expected {
         phase_anchor(root)?;
@@ -882,13 +993,25 @@ async fn sync_shard_phases(
     let mut client = ArchiveClient::connect_mtls(addr, falcon_signing_key)
         .await
         .map_err(|e| QuilError::Internal(format!("archive connect: {e}")))?;
-    sync_shard_phases_on(&mut client, crdt, shard_id, expected, false, hold, pace).await
+    sync_shard_phases_on(
+        &mut client,
+        crdt,
+        shard_id,
+        expected,
+        false,
+        hold,
+        pace,
+        removing,
+    )
+    .await
 }
 
 /// [`sync_shard_phases_verified`] over an already connected archive client;
 /// with `pinned_only`, only the phases `expected` pins are synced, and an
 /// unpinned phase is left as it is rather than taken from the peer's head.
-/// With `hold` and `pace`, see [`sync_prover_tree_paced`].
+/// With `hold` and `pace`, see [`sync_prover_tree_paced`]; with `removing`,
+/// [`Removing`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_shard_phases_on(
     client: &mut ArchiveClient,
     crdt: Arc<quil_hypergraph::HypergraphCrdt>,
@@ -897,6 +1020,7 @@ pub(crate) async fn sync_shard_phases_on(
     pinned_only: bool,
     hold: bool,
     pace: Option<&Arc<PeerPace>>,
+    removing: Option<&Removing>,
 ) -> Result<Option<u64>> {
     for root in expected {
         phase_anchor(root)?;
@@ -910,6 +1034,10 @@ pub(crate) async fn sync_shard_phases_on(
     for phase in 0u32..4 {
         let exp = expected[phase as usize];
         if pinned_only && exp.is_empty() {
+            continue;
+        }
+        if let Some(removing) = removing.filter(|_| is_empty_phase_root(exp)) {
+            empty_subtree_phase(&crdt, shard_id, shard_id, phase, Vec::new(), removing).await?;
             continue;
         }
         let Some(source) = resolve_phase_source(&mut client, &crdt, shard_id, phase, exp).await?
@@ -950,6 +1078,7 @@ pub(crate) async fn sync_shard_phases_on(
             Some(quil_forest::SubtreeSyncAnchor::AppRoot(remote_root)),
             hold,
             pace,
+            removing,
         )
         .await?;
         if !exp.is_empty() {
@@ -1390,6 +1519,7 @@ mod tests {
             false,
             None,
             &Spent::for_install(),
+            None,
         )
         .await
     }
@@ -1424,6 +1554,7 @@ mod tests {
             hold,
             None,
             &Spent::for_install(),
+            None,
         )
         .await
     }
@@ -1486,6 +1617,7 @@ mod tests {
             false,
             None,
             &spent,
+            None,
         )
         .await
     }
@@ -1766,6 +1898,7 @@ mod tests {
                     true,
                     Some(&pace),
                     &Spent::for_install(),
+                    None,
                 )
                 .await
                 .map(|_| Some(1))

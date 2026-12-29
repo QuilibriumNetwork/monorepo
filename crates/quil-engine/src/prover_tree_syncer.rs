@@ -45,6 +45,31 @@ pub trait ProverTreeSyncer: Send + Sync {
         Ok(false)
     }
 
+    /// Put `filter`'s state back at `expected_roots` from what this node
+    /// retains, asking no archive ([`rewind_shard_state`]). An error for
+    /// which [`crate::app_handoff::not_retained`] holds changed nothing: only
+    /// an archive has that state. Default for syncers without a local state.
+    async fn rewind_shard_tree(
+        &self,
+        _filter: &[u8],
+        _expected_roots: &[Vec<u8>],
+    ) -> Result<ShardRewind> {
+        Ok(ShardRewind::NeedsArchive)
+    }
+
+    /// [`Self::sync_shard_tree`] that makes the shard's state exactly the one
+    /// of `expected_roots`, all four pinned: local leaves the archive's state
+    /// lacks are removed. Returns how many, `None` where `sync_shard_tree`
+    /// returns `false`. Default: a syncer that removes nothing.
+    async fn replace_shard_tree(
+        &self,
+        filter: &[u8],
+        expected_roots: &[Vec<u8>],
+    ) -> Result<Option<usize>> {
+        let synced = self.sync_shard_tree(filter, expected_roots).await?;
+        Ok(synced.then_some(0))
+    }
+
     /// Fetch an app-shard frame from an archive. `frame_number == 0` requests
     /// the latest frame and is used to seed an empty worker's clock lineage.
     async fn get_app_shard_frame(
@@ -99,6 +124,110 @@ pub trait ProverTreeSyncer: Send + Sync {
     /// `frame_number` failed to replay: drop them, so a later search reads
     /// the GLOBAL frames again.
     fn reject_carried_shard_headers(&self, _filter: &[u8], _frame_number: u64) {}
+}
+
+/// What [`ProverTreeSyncer::rewind_shard_tree`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardRewind {
+    /// The shard's state has the roots asked for and every blob they commit
+    /// to; this many leaves were removed to get there.
+    Held { removed: usize },
+    /// Only a download can tell or complete it: the state is not kept as one
+    /// tree per application, the roots are not all pinned, or the state at
+    /// them lacks a blob.
+    NeedsArchive,
+}
+
+/// Rewind `filter`'s shard of `shard` to the retained state whose roots are
+/// `roots` ([`quil_hypergraph::HypergraphCrdt::rewind_app_shard`]) and check
+/// it whole, off the async threads.
+pub async fn rewind_shard_state(
+    shard: &Arc<quil_hypergraph::HypergraphCrdt>,
+    filter: &[u8],
+    roots: &[Vec<u8>],
+) -> Result<ShardRewind> {
+    let pinned: Option<Vec<[u8; 32]>> = roots
+        .iter()
+        .map(|root| root.as_slice().try_into().ok())
+        .collect();
+    let Some(pinned) = pinned.and_then(|roots| <[[u8; 32]; 4]>::try_from(roots).ok()) else {
+        return Ok(ShardRewind::NeedsArchive);
+    };
+    if !shard.unified_tree() || filter.len() < 32 {
+        return Ok(ShardRewind::NeedsArchive);
+    }
+    let Some(bits) = shard.canonical_bits_for_filter(filter) else {
+        return Ok(ShardRewind::NeedsArchive);
+    };
+    let started = Instant::now();
+    let (state, scope) = (shard.clone(), filter.to_vec());
+    let rewind = tokio::task::spawn_blocking(move || -> Result<ShardRewind> {
+        let removed = state.rewind_app_shard(&scope, &pinned)?;
+        let whole = state.settle_synced_subtree(&scope[..32], &bits, &pinned)?;
+        Ok(if whole {
+            ShardRewind::Held { removed }
+        } else {
+            ShardRewind::NeedsArchive
+        })
+    });
+    crate::tip_gate::watched(rewind, || {
+        tracing::warn!(filter = %hex::encode(filter),
+            running_secs = started.elapsed().as_secs(), scope = "this node",
+            action = "wait: this shard's recovery continues once its state is put back and checked; \
+                a slow or busy disk makes it longer",
+            "putting the shard's state back at a committed frame takes long");
+    })
+    .await
+    .map_err(|error| {
+        quil_types::error::QuilError::Internal(format!("shard state rewind: {error}"))
+    })?
+}
+
+/// Put `filter`'s state at `roots`, the state GLOBAL committed before
+/// `frame`, whatever this node holds past it: from what is retained here
+/// ([`ProverTreeSyncer::rewind_shard_tree`]), and from an archive, removing
+/// what that state lacks, only when it is not
+/// ([`ProverTreeSyncer::replace_shard_tree`]). `false`: the archive asked
+/// does not hold it. One line logs the end either way.
+pub async fn restore_committed_state(
+    syncer: &dyn ProverTreeSyncer,
+    filter: &[u8],
+    roots: &[Vec<u8>],
+    frame: u64,
+) -> Result<bool> {
+    let started = Instant::now();
+    let (method, restored) = match syncer.rewind_shard_tree(filter, roots).await {
+        Ok(ShardRewind::Held { removed }) => ("local", Ok(Some(removed))),
+        Ok(ShardRewind::NeedsArchive) => {
+            let synced = syncer.sync_shard_tree(filter, roots).await;
+            ("archive", synced.map(|synced| synced.then_some(0)))
+        }
+        Err(error) if crate::app_handoff::not_retained(&error) => {
+            ("archive", syncer.replace_shard_tree(filter, roots).await)
+        }
+        Err(error) => ("local", Err(error)),
+    };
+    let secs = started.elapsed().as_secs_f64();
+    match &restored {
+        Ok(Some(removed)) => {
+            tracing::info!(filter = %hex::encode(filter), frame, method, removed, secs,
+                "the shard's state is the one GLOBAL committed before this frame");
+        }
+        Ok(None) => {
+            tracing::warn!(filter = %hex::encode(filter), frame, method, secs, scope = "archive",
+                waits_for = "an archive that holds the shard's state before this frame; \
+                    another is asked next",
+                "the shard's state could not be put back at the frame GLOBAL committed");
+        }
+        // A turn handed back resumes from the chunks it installed.
+        Err(error) if crate::worker_execution::turn_spent(error) || tree_syncs_full(error) => {}
+        Err(error) => {
+            tracing::warn!(filter = %hex::encode(filter), frame, method, secs, %error,
+                waits_for = "the shard's next recovery attempt, which starts by itself",
+                "the shard's state could not be put back at the frame GLOBAL committed");
+        }
+    }
+    Ok(restored?.is_some())
 }
 
 /// The copies of a shard frame's header GLOBAL frames carry
@@ -1103,19 +1232,42 @@ struct CountedSyncs<'a> {
     turn: Option<crate::recovery_turns::Turn<'a>>,
 }
 
+impl CountedSyncs<'_> {
+    fn count(&self) -> Result<()> {
+        let turn = self.turn.as_ref();
+        if turn.is_none_or(crate::recovery_turns::Turn::sync_tree) {
+            return Ok(());
+        }
+        Err(quil_types::error::QuilError::ExecutionUnavailable(
+            TREE_SYNCS_FULL.into(),
+        ))
+    }
+}
+
 #[async_trait]
 impl ProverTreeSyncer for CountedSyncs<'_> {
     async fn sync_prover_tree(&self, expected_roots: &[Vec<u8>]) -> Result<bool> {
         self.syncer.sync_prover_tree(expected_roots).await
     }
     async fn sync_shard_tree(&self, filter: &[u8], expected_roots: &[Vec<u8>]) -> Result<bool> {
-        let turn = self.turn.as_ref();
-        if !turn.is_none_or(crate::recovery_turns::Turn::sync_tree) {
-            return Err(quil_types::error::QuilError::ExecutionUnavailable(
-                TREE_SYNCS_FULL.into(),
-            ));
-        }
+        self.count()?;
         self.syncer.sync_shard_tree(filter, expected_roots).await
+    }
+    // Reads no archive, so it takes no part of the turn's.
+    async fn rewind_shard_tree(
+        &self,
+        filter: &[u8],
+        expected_roots: &[Vec<u8>],
+    ) -> Result<ShardRewind> {
+        self.syncer.rewind_shard_tree(filter, expected_roots).await
+    }
+    async fn replace_shard_tree(
+        &self,
+        filter: &[u8],
+        expected_roots: &[Vec<u8>],
+    ) -> Result<Option<usize>> {
+        self.count()?;
+        self.syncer.replace_shard_tree(filter, expected_roots).await
     }
     async fn get_app_shard_frame(
         &self,
@@ -1471,9 +1623,9 @@ pub(crate) const SEALED_STATE_NOT_INSTALLED: &str =
     "a shard sync pinned to the predecessor's sealed roots left other committed roots on this worker";
 
 /// Install a same-filter predecessor's sealed state over the other state
-/// this worker holds at its checkpoint (`mismatch`): its trees are synced
-/// pinned to the sealed roots, which the sync verifies, and the actor is
-/// told once its committed roots are the sealed ones. The cursor stays at
+/// this worker holds at its checkpoint (`mismatch`): its trees are put at
+/// the sealed roots ([`restore_committed_state`]), and the actor is told
+/// once its committed roots are the sealed ones. The cursor stays at
 /// the checkpoint, and the successor's start compares the state again.
 async fn install_sealed_state(
     syncer: &dyn ProverTreeSyncer,
@@ -1488,7 +1640,7 @@ async fn install_sealed_state(
         .iter()
         .map(|root| root.to_vec())
         .collect();
-    if !syncer.sync_shard_tree(filter, &pinned).await? {
+    if !restore_committed_state(syncer, filter, &pinned, mismatch.frame).await? {
         return Ok(ShardRecoveryProgress::NotReady(SEALED_STATE_UNAVAILABLE));
     }
     if target.sealed_state_mismatch().await.is_some() {
@@ -1498,7 +1650,7 @@ async fn install_sealed_state(
     tracing::info!(filter = %hex::encode(filter), generation = mismatch.generation, frame = mismatch.frame,
         replaced_roots = %SealedStateMismatch::prefixes(&mismatch.local_roots),
         sealed_roots = %SealedStateMismatch::prefixes(&mismatch.sealed_roots), scope = "this worker",
-        "installed the predecessor's sealed state from an archive over other local state at its checkpoint");
+        "installed the predecessor's sealed state over other local state at its checkpoint");
     Ok(ShardRecoveryProgress::SealedStateInstalled {
         frame: mismatch.frame,
     })
@@ -1804,9 +1956,10 @@ fn on_this_node(
 /// The anchor is the frame GLOBAL committed for the session
 /// (`app_handoff::committed_tip`): the fence, the successor's base, while
 /// the successor has executed nothing, its executed tip after. It is
-/// authenticated as a bootstrap's is, and the shard's trees are synced
-/// pinned to its roots; the actor then rebases the shard's frames and cursor
-/// below it and replays it. Nothing is inherited unpinned: without an
+/// authenticated as a bootstrap's is, and the shard's trees are put at its
+/// roots ([`restore_committed_state`]), without the leaves the discarded
+/// frames added; the actor then rebases the shard's frames and cursor below
+/// it and replays it. Nothing is inherited unpinned: without an
 /// archive that serves the anchor and its state, the shard waits.
 async fn reanchor_shard_at_fence(
     syncer: CountedSyncs<'_>,
@@ -1853,7 +2006,7 @@ async fn reanchor_shard_at_fence(
         .map(|header| header.state_roots.clone())
         .unwrap_or_default();
     recovery_phase("installing_leaves");
-    if !syncer.sync_shard_tree(filter, &roots).await? {
+    if !restore_committed_state(&syncer, filter, &roots, committed).await? {
         return Ok(ShardRecoveryProgress::NotReady(REANCHOR_UNAVAILABLE));
     }
     recovery_phase("installing_checkpoint");
@@ -2909,6 +3062,10 @@ where
         )
     })
 }
+
+#[cfg(test)]
+#[path = "prover_tree_syncer_restore_tests.rs"]
+mod restore_tests;
 
 #[cfg(test)]
 mod tests {

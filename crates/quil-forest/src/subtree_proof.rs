@@ -19,6 +19,29 @@ pub fn same_root(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a == b || (empty(a) && empty(b))
 }
 
+/// Whether the committed phase root `held` of shard `filter` is the `pinned`
+/// one, as [`same_root`]. A shard's empty form follows from the siblings its
+/// holder has, so a member cannot choose it. A whole application has no
+/// siblings: zeros there mean never committed, which an emptied tree is not.
+pub fn holds_phase_root(filter: &[u8], held: &[u8], pinned: &[u8]) -> bool {
+    if held == pinned {
+        return true;
+    }
+    let (Ok(held), Ok(pinned)) = (<&[u8; 32]>::try_from(held), <&[u8; 32]>::try_from(pinned))
+    else {
+        return false;
+    };
+    let whole = crate::decode_shard_filter_or_root(filter, 32).is_none_or(|(_, b)| b.is_empty());
+    same_root(pinned, held) && !(whole && *pinned == [0; 32])
+}
+
+/// [`holds_phase_root`] of all four phases.
+pub fn holds_shard_roots(filter: &[u8], held: &[[u8; 32]; 4], pinned: &[[u8; 32]; 4]) -> bool {
+    held.iter()
+        .zip(pinned)
+        .all(|(held, pinned)| holds_phase_root(filter, held, pinned))
+}
+
 /// A raw-key proof as a verifier needs it: the leaf it ends at, `(key, value
 /// hash)` — the key itself when present, else the one key in the region it
 /// would have taken, `None` when that region is empty — and the sibling
@@ -151,6 +174,29 @@ fn common_prefix_bits(a: &[u8; 32], b: &[u8; 32]) -> usize {
 mod tests {
     use super::*;
     use crate::{Forest, Phase};
+
+    /// Part of an application takes either empty form for the other. A whole
+    /// one pinned to zeros was never committed there, so a tree emptied here
+    /// is not that state.
+    #[test]
+    fn an_emptied_application_is_not_one_never_committed() {
+        let part = crate::encode_shard_bit_path(&[7; 32], &[true; 6]);
+        let (never, emptied, leaves) = ([0; 32], EMPTY_ROOT, [9; 32]);
+        assert!(holds_phase_root(&part, &never, &emptied));
+        assert!(holds_phase_root(&part, &emptied, &never));
+        assert!(holds_phase_root(&[7; 32], &never, &emptied));
+        assert!(
+            !holds_phase_root(&[7; 32], &emptied, &never),
+            "WHOLE-FORM-TAKEN"
+        );
+        for filter in [&part[..], &[7; 32]] {
+            for empty in [never, emptied] {
+                assert!(!holds_phase_root(filter, &leaves, &empty));
+                assert!(!holds_phase_root(filter, &empty, &leaves));
+            }
+        }
+        assert!(!holds_phase_root(&part, &[0; 64], &never));
+    }
 
     /// Every proof, for a present key or an absent one, gives the root the
     /// forest computes for every subtree on its path.

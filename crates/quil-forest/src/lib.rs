@@ -68,7 +68,8 @@ pub use lost_nodes::{
 pub use scope::ScopeDeletion;
 pub use storage_health::{DiskThresholds, StoreRole};
 pub use sync::{
-    diff_leaves, diff_leaves_under_prefix, key_range_under, BatchTreeReader, SubtreeSyncAnchor,
+    diff_leaves, diff_leaves_under_prefix, key_range_under, BatchTreeReader, NotHeld,
+    SubtreeSyncAnchor,
 };
 // Re-export so sync callers can name the diff's key type + the reader bound
 // without depending on jmt directly.

@@ -738,7 +738,7 @@ mod tests {
         let target = node();
         let anchor = quil_forest::SubtreeSyncAnchor::AppRoot(root);
         let mut plan = target
-            .prepare_phase_sync(&reader, version, &application, 0, &[], Some(anchor))
+            .prepare_phase_sync(&reader, version, &application, 0, &[], Some(anchor), None)
             .unwrap();
         quil_types::consensus::set_vertex_value_binding_epoch_for_thread(Some(0));
         let synced = target.apply_sync_chunk(&mut plan, &[served.to_vec()]);

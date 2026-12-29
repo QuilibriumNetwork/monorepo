@@ -114,7 +114,7 @@ fn sync_to(target: &quil_hypergraph::HypergraphCrdt, rows: &Rows) {
     let (version, root) = archive.serve_forest_head(&shard, 0).unwrap();
     let reader = quil_hypergraph::testing::CrdtTreeReader { source: archive, shard_id: shard.to_vec(), phase: 0 };
     let anchor = quil_forest::SubtreeSyncAnchor::AppRoot(root);
-    let mut plan = target.prepare_phase_sync(&reader, version, &shard, 0, &[], Some(anchor)).unwrap();
+    let mut plan = target.prepare_phase_sync(&reader, version, &shard, 0, &[], Some(anchor), None).unwrap();
     while !plan.remaining().is_empty() {
         let blobs: Vec<Vec<u8>> = plan.remaining().iter().take(3)
             .map(|(key, leaf)| leaf.as_ref().map(|_| rows[key].clone()).unwrap_or_default())

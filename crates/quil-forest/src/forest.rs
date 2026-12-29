@@ -182,8 +182,10 @@ pub struct SubtreeRootMismatch {
 
 impl SubtreeRootMismatch {
     /// `Err(Self)` when the reconstructed root differs from the expected.
+    /// Which form an empty range's root takes depends on the siblings held
+    /// here, not on the source.
     fn check(expected: [u8; 32], staged: [u8; 32]) -> Result<()> {
-        if staged == expected {
+        if crate::subtree_proof::same_root(&expected, &staged) {
             return Ok(());
         }
         Err(Self { expected, staged }.into())
@@ -1658,7 +1660,9 @@ impl Forest {
             cur_key = cur_key.gen_child_node_key(cver, nibble);
             cur_node = match store.get_node_option(&cur_key)? {
                 Some(n) => n,
-                None => return Err(anyhow::anyhow!("committed subtree child node is missing")),
+                None => {
+                    return Err(crate::NotHeld("committed subtree child node is missing").into())
+                }
             };
         }
 
@@ -1698,7 +1702,10 @@ impl Forest {
     /// subtree's own changes. Commits elsewhere in the app do not count, so a
     /// shard idle for days is as cheap to search as one that changed a minute
     /// ago. `None` when not found within them, or when an older version is no
-    /// longer retained; an unreadable node is an error.
+    /// longer retained, or only in part: a prune that stopped can leave a
+    /// version's root without a node under it. An unreadable node, or one
+    /// missing of `head` itself, is an error. An empty `root` also
+    /// matches a version no longer retained, which reads as empty.
     pub fn app_subtree_version_of(
         &self,
         app_address: &[u8],
@@ -1710,8 +1717,11 @@ impl Forest {
     ) -> Result<Option<u64>> {
         let mut version = head;
         for _ in 0..max_changes {
-            let (found, changed) =
-                self.app_subtree_root_changed(app_address, phase, version, bit_path)?;
+            let read = self.app_subtree_root_changed(app_address, phase, version, bit_path);
+            let (found, changed) = match read {
+                Err(error) if version < head && error.is::<crate::NotHeld>() => return Ok(None),
+                read => read?,
+            };
             if found == root {
                 return Ok(Some(version));
             }
@@ -2680,6 +2690,32 @@ mod tests {
             .put_value_set(leaves, version)
             .unwrap();
         store.apply_update(&batch).unwrap();
+    }
+
+    /// A search for a past root over a missing node: of an older version, that
+    /// version is not retained; of the head, the search fails.
+    #[test]
+    fn a_search_over_a_missing_node_fails_only_at_the_head() {
+        let tree = SizedTree::new();
+        let bits = [false; 4];
+        let app = SizedTree::APP;
+        let phase = SizedTree::PHASE;
+        let past = tree.forest.app_subtree_root(&app, phase, 0, &bits).unwrap();
+        tree.commit(1, [(0x00, Some(9))]);
+        let search = || {
+            tree.forest
+                .app_subtree_version_of(&app, phase, 1, &bits, past, 720)
+        };
+        assert_eq!(search().unwrap(), Some(0));
+
+        let older = borsh::to_vec(&tree.node(0, &[0])).unwrap();
+        let lost = tree.lose(b'n', &older);
+        assert_eq!(search().ok(), Some(None), "PART-HELD-FAILS");
+        tree.db.put(&lost.0, &lost.1).unwrap();
+
+        let newest = borsh::to_vec(&tree.node(1, &[0])).unwrap();
+        tree.lose(b'n', &newest);
+        assert!(search().is_err(), "HEAD-LOSS-READ-AS-PRUNED");
     }
 
     /// A size read over a lost node or value is as small as ever, but it is

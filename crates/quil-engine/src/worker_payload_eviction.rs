@@ -1219,6 +1219,7 @@ mod tests {
                 0,
                 &[],
                 Some(SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         let blobs: Vec<_> = sync
@@ -1280,6 +1281,7 @@ mod tests {
                 0,
                 &[],
                 Some(SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -1323,6 +1325,7 @@ mod tests {
                 0,
                 &[],
                 Some(SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         let blobs: Vec<_> = sync
@@ -1381,6 +1384,7 @@ mod tests {
                 0,
                 &[],
                 Some(SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         let blobs: Vec<_> = repair
@@ -1425,6 +1429,7 @@ mod tests {
                 0,
                 &[],
                 Some(SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         let blobs: Vec<_> = sync

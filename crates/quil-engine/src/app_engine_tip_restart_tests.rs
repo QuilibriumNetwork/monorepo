@@ -146,7 +146,7 @@ fn download_its_blob(past: &PastFence) {
     let reader = forest.shard_phase_reader(&APP, quil_forest::PHASES[0]);
     let mut plan = past
         .shard
-        .prepare_phase_sync(&reader, version, &APP, 0, &[], None)
+        .prepare_phase_sync(&reader, version, &APP, 0, &[], None, None)
         .unwrap();
     past.shard
         .apply_sync_chunk(&mut plan, &[b"one".to_vec()])

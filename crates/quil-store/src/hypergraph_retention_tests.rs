@@ -428,6 +428,12 @@ fn an_indexed_shard_root_past_retention_is_unavailable_never_another_tree() {
     };
     assert_eq!(entry(), Some((sealed_at, 0)), "the entry outlives its tree");
     assert_eq!(crdt.resolve_root(&shard, 0, root), None, "pruned");
+    let refused = crdt.rewind_app_shard(&shard, &[root, [0; 32], [0; 32], [0; 32]]);
+    let error = refused.unwrap_err().to_string();
+    assert!(
+        error.contains("not retained here"),
+        "PRUNED-UNREAD: {error}"
+    );
 
     let (head, _) = crdt.serve_forest_head(&APP, 0).unwrap();
     let txn = fixture.store.new_transaction(false).unwrap();
@@ -437,6 +443,61 @@ fn an_indexed_shard_root_past_retention_is_unavailable_never_another_tree() {
         .unwrap();
     txn.commit().unwrap();
     assert_eq!(crdt.resolve_root(&shard, 0, root), None, "another tree");
+}
+
+/// A prune that stopped can leave the version a shard's index entry names with
+/// its tree's root and without a node between that and the shard: the state is
+/// not retained here, whatever the entry says.
+#[test]
+fn an_indexed_shard_root_a_stopped_prune_cut_is_not_retained() {
+    let first_byte_one = [false, false, false, false, false, false, false, true];
+    let shard = quil_forest::encode_shard_bit_path(&APP, &first_byte_one);
+    let mut refused = 0;
+    for records in 1.. {
+        let fixture = Fixture::new();
+        let crdt = fixture.crdt();
+        commit_frames(&crdt, 1..=2);
+        // Another shard's leaf: this one's nodes are older than the root.
+        let beside = Location {
+            app_address: APP,
+            data_address: [0x80; 32],
+        };
+        crdt.add_vertex(&beside, b"beside").unwrap();
+        crdt.commit(3).unwrap();
+        let root: [u8; 32] = crdt
+            .sub_shard_commitment_for_filter("vertex", "adds", &shard)
+            .try_into()
+            .unwrap();
+        let roots = [root, [0; 32], [0; 32], [0; 32]];
+        let sealed = quil_hypergraph::SealedShard {
+            filter: shard.clone(),
+            generation: 1,
+            sealed_frame: 3,
+            recorded_at: 3,
+            roots,
+        };
+        let settled = crdt.settle_sealed_shards(b"test/owed", 1, &[], &[sealed], &[]);
+        assert_eq!(settled.unwrap().indexed.remove(0).unwrap().added, 1);
+        commit_frames(&crdt, 4..=4);
+
+        let (head, _) = crdt.serve_forest_head(&APP, 0).unwrap();
+        let forest = quil_forest::Forest::with_namespace(fixture.db.clone(), FOREST_NAMESPACE);
+        let adds = quil_forest::PHASES[0];
+        let pruned = forest.prune_shard_phase_batch(&APP, adds, head, None, records, &|| false);
+        if pruned.unwrap().0 < records {
+            break;
+        }
+        // Started again: nothing is read from memory.
+        if let Err(error) = fixture.crdt().rewind_app_shard(&shard, &roots) {
+            let error = error.to_string();
+            assert!(
+                error.contains("not retained here"),
+                "CUT-UNREAD: {records} records: {error}"
+            );
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "premise: a prune cut the state");
 }
 
 /// A store that ran as an archive, and indexed a sealed shard's root there,
@@ -488,6 +549,59 @@ fn an_archives_sealed_root_entry_does_not_stop_a_regular_nodes_pruning() {
         .get_root_version("vertex", "adds", &shard, &root)
         .unwrap();
     assert!(entry.is_some_and(|(_, frame)| frame == 0));
+}
+
+/// A pruned version of the removes tree reads as empty, but a removal made at
+/// or before it is still in force: a rewind to the state before every removal
+/// undoes that one too.
+#[test]
+fn a_rewind_to_no_removals_undoes_one_whose_version_was_pruned() {
+    let fixture = Fixture::new();
+    let crdt = fixture.crdt();
+    let bits = [false; 4];
+    let filter = quil_forest::encode_shard_bit_path(&APP, &bits);
+    let at = |byte| Location {
+        app_address: APP,
+        data_address: [byte; 32],
+    };
+    let vertices = [at(1), at(2), at(3)];
+    for vertex in &vertices {
+        crdt.add_vertex(vertex, b"kept").unwrap();
+    }
+    crdt.commit(1).unwrap();
+    let adds: [u8; 32] = crdt
+        .sub_shard_commitment_for_filter("vertex", "adds", &filter)
+        .try_into()
+        .unwrap();
+    let target = [adds, [0; 32], [0; 32], [0; 32]];
+    // A prune keeps the version current one frame back, so only the first goes.
+    let mut removed_at = Vec::new();
+    for (vertex, frame) in vertices.iter().zip(2..) {
+        crdt.remove_vertex(vertex).unwrap();
+        crdt.commit(frame).unwrap();
+        removed_at.push(crdt.serve_forest_head(&APP, 1).unwrap().0);
+    }
+    crdt.prune_retaining(1, usize::MAX).unwrap();
+    assert_eq!(
+        crdt.resolve_root(&filter, 1, [0; 32]),
+        Some((removed_at[0], 0)),
+        "premise: the first removal's version reads as empty"
+    );
+
+    crdt.rewind_app_shard(&filter, &target).unwrap();
+    assert!(
+        crdt.settle_synced_subtree(&APP, &bits, &target).unwrap(),
+        "the roots are the target's"
+    );
+    for crdt in [crdt, fixture.crdt()] {
+        for vertex in &vertices {
+            assert_eq!(
+                crdt.get_vertex_data_checked(vertex).unwrap().as_deref(),
+                Some(&b"kept"[..]),
+                "STILL-REMOVED: a removal outlived the rewind"
+            );
+        }
+    }
 }
 
 /// A tree head below the watermark (a store whose versions ran backwards

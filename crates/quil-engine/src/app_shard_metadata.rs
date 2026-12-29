@@ -1848,7 +1848,7 @@ mod tests {
             let root = source.sub_shard_commitment_for_filter("vertex", "adds", &filter(bits));
             let pinned = SubtreeSyncAnchor::SubtreeRoot(root.as_slice().try_into().unwrap());
             let mut plan = target
-                .prepare_phase_sync(&reader, version, &app, 0, bits, Some(pinned))
+                .prepare_phase_sync(&reader, version, &app, 0, bits, Some(pinned), None)
                 .unwrap();
             let blobs: Vec<_> = plan
                 .remaining()
@@ -1941,7 +1941,7 @@ mod tests {
 
         let (_db, target) = open();
         let mut plan = target
-            .prepare_phase_sync(&reader, version, &app, 0, &bits, Some(pinned))
+            .prepare_phase_sync(&reader, version, &app, 0, &bits, Some(pinned), None)
             .unwrap();
         assert_eq!(plan.remaining().len(), 3);
         let blob = |plan: &quil_hypergraph::crdt::ForestSyncPlan, n: usize| {

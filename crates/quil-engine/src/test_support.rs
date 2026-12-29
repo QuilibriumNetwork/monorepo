@@ -1257,6 +1257,7 @@ pub(crate) fn begin_global_sync(global: &std::sync::Arc<quil_hypergraph::Hypergr
             0,
             &[],
             Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+            None,
         )
         .unwrap();
     let (key, leaf) = &plan.remaining()[0];

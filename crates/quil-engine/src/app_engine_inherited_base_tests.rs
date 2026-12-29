@@ -100,6 +100,18 @@ pub(super) fn recreated() -> Recreated {
 /// A half of `members` members. Unless `certified`, its origin's seal names
 /// no state roots.
 fn recreated_with(members: usize, certified: bool) -> Recreated {
+    recreated_sealed(
+        members,
+        |roots| if certified { roots } else { [[0; 32]; 4] },
+    )
+}
+
+/// A half of `members` members, its origin's seal naming its roots as
+/// `sealed` gives them.
+fn recreated_sealed(
+    members: usize,
+    sealed: impl FnOnce([[u8; 32]; 4]) -> [[u8; 32]; 4],
+) -> Recreated {
     let policy = install_policy();
     let path = |bits: &[bool]| quil_forest::encode_shard_bit_path(&APPLICATION, bits);
     let whole = path(&[false, false]);
@@ -171,12 +183,7 @@ fn recreated_with(members: usize, certified: bool) -> Recreated {
     close(6, merge, &halves[0], BASE, old_digest, [[0x52; 32]; 4]);
     close(7, merge, &halves[1], BASE - 1, [0x39; 32], [[0x53; 32]; 4]);
     let again = schedule(8, wholes, &halves);
-    let sealed = if certified {
-        merged_roots
-    } else {
-        [[0; 32]; 4]
-    };
-    close(9, again, &whole, 50, [0x50; 32], sealed);
+    close(9, again, &whole, 50, [0x50; 32], sealed(merged_roots));
     let session = handoff::head(&state, &halves[0]).unwrap().unwrap();
     assert_eq!((session.generation, session.base_frame), (2, BASE));
     Recreated {
@@ -879,6 +886,27 @@ async fn other_state_at_the_base_admits_no_vote() {
         base = synced => assert!(!base.state_held),
     }
     assert!(!voting(), "synced_other_state_admitted");
+}
+
+/// The origins sealed a phase that is empty here too, in the form members
+/// with other siblings read: this member holds their state.
+#[test]
+fn a_base_sealed_in_the_other_empty_form_is_held() {
+    let shard = recreated_sealed(1, |roots| {
+        assert!(roots.contains(&[0; 32]), "a phase is empty");
+        roots.map(|root| {
+            if root == [0; 32] {
+                quil_forest::subtree_proof::EMPTY_ROOT
+            } else {
+                root
+            }
+        })
+    });
+    let stores = stores();
+    install_sealed(&shard, &stores);
+    let (engine, _handle, _events) = engine(&shard, &stores);
+    let base = engine.unstaged_inherited_base().unwrap().unwrap();
+    assert!(base.state_held, "BASE-FORM-REFUSED");
 }
 
 /// Without certified roots for the origins' state nothing tells copies apart:

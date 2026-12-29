@@ -741,6 +741,7 @@ impl HistoricalCommittees {
                     true,
                     false,
                     None,
+                    None,
                 )
                 .await
             };

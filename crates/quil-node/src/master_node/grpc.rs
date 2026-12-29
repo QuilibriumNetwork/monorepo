@@ -6861,6 +6861,7 @@ mod health_input_tests {
                 0,
                 &[],
                 Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+                None,
             )
             .unwrap();
         assert_eq!(plan.remaining().len(), 2);
