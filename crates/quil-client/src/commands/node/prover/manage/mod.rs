@@ -265,8 +265,8 @@ async fn event_loop(
         };
 
         cmds.extend(coins::due(&mut model, std::time::Instant::now()));
-        if let Some(error) = saved.sync(&model) {
-            model.status_msg = format!("View settings: not saved ({error}).");
+        if let Some(status) = saved.sync(&model) {
+            model.status_msg = status;
             model.status_is_error = true;
         }
 

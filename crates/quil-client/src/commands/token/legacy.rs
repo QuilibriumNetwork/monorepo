@@ -768,12 +768,15 @@ pub(crate) fn record_shielded(
     now: u64,
     addresses: impl IntoIterator<Item = [u8; 32]>,
 ) -> anyhow::Result<()> {
-    record_journaled(dir, SHIELD_JOURNAL, now, addresses)
+    let wait = crate::file_lock::RECORD_WAIT;
+    record_journaled_within(dir, SHIELD_JOURNAL, now, addresses, wait)
 }
 
 /// Add the coins `addresses` of an operation submitted at `now` (Unix
 /// seconds) to the journal `name` in the config directory `dir`, as
-/// [`record_shielded`] does for shield-all's.
+/// [`record_shielded`] does for shield-all's. It holds the journal's lock
+/// ([`lock_beside`](crate::file_lock::lock_beside)) from its read to its
+/// write, so two qclient processes never lose each other's coins.
 #[cfg(feature = "native-proof")]
 pub(crate) fn record_journaled(
     dir: &Path,
@@ -781,8 +784,21 @@ pub(crate) fn record_journaled(
     now: u64,
     addresses: impl IntoIterator<Item = [u8; 32]>,
 ) -> anyhow::Result<()> {
+    record_journaled_within(dir, name, now, addresses, crate::file_lock::LOCK_WAIT)
+}
+
+/// [`record_journaled`], waiting at most `wait` for another qclient.
+#[cfg(feature = "native-proof")]
+fn record_journaled_within(
+    dir: &Path,
+    name: &str,
+    now: u64,
+    addresses: impl IntoIterator<Item = [u8; 32]>,
+    wait: std::time::Duration,
+) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let path = dir.join(name);
+    let _lock = crate::file_lock::lock_beside(&path, wait)?;
     let mut journal = match std::fs::read_to_string(&path) {
         Ok(journal) => journal,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),

@@ -900,6 +900,96 @@ fn the_shield_journal_is_private_and_keeps_its_entries() {
     assert_eq!(mode, 0o600, "the journal lists the wallet's coins");
 }
 
+/// A/B reproducer: each batch read the shield journal and wrote it back, and
+/// nothing kept another qclient's batch out from between the two, so its coins
+/// were lost and a new run offered them again.
+#[cfg(feature = "native-proof")]
+#[test]
+fn concurrent_batches_lose_no_shield_journal_entry() {
+    const WRITERS: u8 = 6;
+    const ROUNDS: u8 = 10;
+    let dir = tempfile::tempdir().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let coin = |writer, round| {
+        let mut coin = [0x42; 32];
+        coin[..2].copy_from_slice(&[writer, round]);
+        coin
+    };
+    let start = std::sync::Barrier::new(WRITERS.into());
+    std::thread::scope(|scope| {
+        for w in 0..WRITERS {
+            let (dir, start) = (dir.path(), &start);
+            scope.spawn(move || {
+                start.wait();
+                for r in 0..ROUNDS {
+                    record_shielded(dir, now, [coin(w, r)]).unwrap();
+                }
+            });
+        }
+    });
+    let held_back = recently_shielded(dir.path());
+    let lost = (0..WRITERS)
+        .flat_map(|w| (0..ROUNDS).map(move |r| coin(w, r)))
+        .filter(|coin| !held_back.contains(coin))
+        .count();
+    assert_eq!(lost, 0, "concurrent batches lost shield journal entries");
+}
+
+/// Where no lock can be had, a sent batch's coins are still recorded, with one
+/// warning.
+#[cfg(feature = "native-proof")]
+#[test]
+fn a_batch_is_recorded_without_a_lock() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    crate::file_lock::seam::writes_without_lock(SHIELD_JOURNAL, || {
+        let dir = tempfile::tempdir().unwrap();
+        for coin in [[1u8; 32], [2u8; 32]] {
+            record_shielded(dir.path(), now, [coin]).unwrap();
+        }
+        assert_eq!(recently_shielded(dir.path()).len(), 2);
+    });
+}
+
+/// The shield journal's lock, held by another qclient, is given up on by its
+/// name, and a batch waiting for it is recorded once it is released.
+#[cfg(feature = "native-proof")]
+#[test]
+fn a_held_shield_journal_lock_is_waited_for_and_named() {
+    use crate::file_lock::lock_beside;
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join(SHIELD_JOURNAL);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let held = lock_beside(&journal, std::time::Duration::ZERO).unwrap();
+    let error = lock_beside(&journal, std::time::Duration::from_millis(20))
+        .expect_err("a held shield journal lock was taken twice")
+        .to_string();
+    assert!(
+        error.contains("legacy-shield-journal.txt.lock is still held by another qclient"),
+        "the held lock was not named: {error}"
+    );
+    let (started, starts) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let batch = scope.spawn(|| {
+            started.send(()).unwrap();
+            record_shielded(dir.path(), now, [[7u8; 32]])
+        });
+        starts.recv().unwrap();
+        assert!(recently_shielded(dir.path()).is_empty());
+        drop(held);
+        batch.join().unwrap().unwrap();
+    });
+    assert_eq!(recently_shielded(dir.path()), BTreeSet::from([[7u8; 32]]));
+}
+
 /// This node's shield wait gates each kind by its own frame: single shields
 /// from the first, `shield-all`'s batches from the later; none without the
 /// node's condition.

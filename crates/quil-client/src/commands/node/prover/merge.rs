@@ -181,13 +181,12 @@ impl RetroTable {
 
 fn merge_configs(primary: &str, others: &[String]) -> anyhow::Result<()> {
     let dir = std::path::Path::new(primary);
-    let mut cfg = crate::nodeconfig::load_existing_node_config(dir, true)
-        .map_err(|e| anyhow::anyhow!("invalid config directory: {primary}: {e}"))?;
-    for p in others {
-        cfg.engine.multisig_prover_enrollment_paths.push(p.clone());
-    }
-    quil_config::save_config(dir, &cfg).map_err(|e| anyhow::anyhow!("save config: {e}"))?;
-    Ok(())
+    crate::nodeconfig::update_node_config(dir, true, |cfg| {
+        cfg.engine
+            .multisig_prover_enrollment_paths
+            .extend_from_slice(others);
+        Ok(())
+    })
 }
 
 /// `…` and the last six characters of `id`, as logs name peers and provers.
@@ -714,5 +713,37 @@ mod tests {
         assert_eq!(table.parts(&[]), [0; 5]);
         // The dry run reports the retro epochs alone, as Go's does.
         assert_eq!(retro_score(&table.parts(&[vec![1], vec![2]])), 100);
+    }
+
+    /// A/B reproducer: a merge wrote back the whole config it had read, so
+    /// two at once lost one's enrollment paths.
+    #[test]
+    fn concurrent_merges_lose_no_enrollment_path() {
+        const WRITERS: u8 = 6;
+        const ROUNDS: u8 = 5;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.yml"), "p2p:\n  network: 1\n").unwrap();
+        let primary = dir.path().to_str().unwrap();
+        let start = std::sync::Barrier::new(WRITERS.into());
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for r in 0..ROUNDS {
+                        merge_configs(primary, &[format!("/old/{w}-{r}")]).unwrap();
+                    }
+                });
+            }
+        });
+        let mut paths = quil_config::load_config(dir.path())
+            .unwrap()
+            .engine
+            .multisig_prover_enrollment_paths;
+        paths.sort();
+        let wanted: Vec<String> = (0..WRITERS)
+            .flat_map(|w| (0..ROUNDS).map(move |r| format!("/old/{w}-{r}")))
+            .collect();
+        assert_eq!(paths, wanted, "concurrent merges lost enrollment paths");
     }
 }

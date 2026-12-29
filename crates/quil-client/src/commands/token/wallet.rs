@@ -6892,30 +6892,53 @@ pub(super) async fn run_pay(
     if let Some(before_submit) = before_submit {
         before_submit(&receipt)?;
     }
-    wallet
-        .submit(
-            &mut crate::retry::connect(|| tc.connect_submit()).await?,
-            &tc.submit_key_manager,
-            settlement,
+    let mut submit = crate::retry::connect(|| tc.connect_submit()).await?;
+    let check = submitted.map(|submitted| {
+        inclusion::check_command(
+            &inclusion::program(),
+            &tc.read_flags,
+            &submitted.application,
+            &submitted.operation,
         )
-        .await?;
-    println!(
+    });
+    send_settlement(&receipt, check, async {
+        wallet
+            .submit(&mut submit, &tc.submit_key_manager, settlement)
+            .await
+            .map(drop)
+    })
+    .await?;
+    super::output::line(format!(
         "Settlement submitted: {amount} base units to {} (fee {fee}).",
         hex::encode(destination)
-    );
-    println!("Receipt: {}", hex::encode(receipt));
-    if let Some(submitted) = submitted {
-        println!(
-            "Whether it committed: {}",
-            inclusion::check_command(
-                &inclusion::program(),
-                &tc.read_flags,
-                &submitted.application,
-                &submitted.operation
-            )
-        );
-    }
+    ));
     Ok(receipt)
+}
+
+/// Send a settlement with `send`, first showing its `receipt` and `check`,
+/// the command that tells whether it committed: a send whose answer is lost,
+/// or a run stopped during it, may still have paid, and nothing else shows
+/// what its claim needs. A failed send says so.
+#[cfg(feature = "native-proof")]
+pub(super) async fn send_settlement(
+    receipt: &[u8; 32],
+    check: Option<String>,
+    send: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let receipt = hex::encode(receipt);
+    super::output::line(format!(
+        "Receipt: {receipt} (not yet confirmed: the settlement is being sent; keep it for the claim)"
+    ));
+    if let Some(check) = &check {
+        super::output::line(format!("Whether it committed: {check}"));
+    }
+    send.await.map_err(|error| {
+        let check = check.map_or(String::new(), |check| format!(": {check}"));
+        error.context(format!(
+            "sending the settlement with receipt {receipt} failed, but it may still have paid; \
+             before paying again, check whether it committed{check}"
+        ))
+    })
 }
 
 /// A settlement this wallet paid before its destination bundle existed, held
@@ -6976,9 +6999,30 @@ fn read_prefunded_at(journal: &std::path::Path) -> anyhow::Result<Vec<PrefundedS
     Ok(text.lines().filter_map(parse).collect())
 }
 
+/// The one way the journal at `journal` changes: under its lock
+/// ([`lock_beside`](crate::file_lock::lock_beside), which waits `wait`), read
+/// it, let `change` change the entries, and write them back if it says it
+/// did. No other qclient's change falls between the
+/// read and the write, so none is lost. Returns what `change` said.
+#[cfg(feature = "native-proof")]
+fn update_prefunded(
+    journal: &std::path::Path,
+    wait: std::time::Duration,
+    change: impl FnOnce(&mut Vec<PrefundedSettlement>) -> bool,
+) -> anyhow::Result<bool> {
+    let _lock = crate::file_lock::lock_beside(journal, wait)?;
+    let mut entries = read_prefunded_at(journal)?;
+    let changed = change(&mut entries);
+    if changed {
+        write_prefunded(journal, &entries)?;
+    }
+    Ok(changed)
+}
+
 /// Replace the journal at `journal` with `entries`, through
-/// [`quil_config::atomic_write`]: every writer of the journal comes here, so
-/// a crash mid-write never leaves a torn journal that reads as fewer entries.
+/// [`quil_config::atomic_write`], so a crash mid-write never leaves a torn
+/// journal that reads as fewer entries. Only [`update_prefunded`] calls it,
+/// holding the journal's lock.
 #[cfg(feature = "native-proof")]
 fn write_prefunded(
     journal: &std::path::Path,
@@ -7002,24 +7046,28 @@ fn write_prefunded(
         .map_err(|e| anyhow::anyhow!("pre-funded settlement journal: {e}"))
 }
 
-/// Replace (or add) one entry, keyed by receipt.
+/// Replace (or add) one entry, keyed by receipt; its settlement is paid, so
+/// this waits [`RECORD_WAIT`](crate::file_lock::RECORD_WAIT).
 #[cfg(feature = "native-proof")]
 fn record_prefunded(tc: &TokenCtx, entry: PrefundedSettlement) -> anyhow::Result<()> {
-    let mut entries: Vec<PrefundedSettlement> = read_prefunded_checked(tc)?
-        .into_iter()
-        .filter(|e| e.receipt != entry.receipt)
-        .collect();
-    entries.push(entry);
-    write_prefunded(&prefund_journal(tc), &entries)
+    let wait = crate::file_lock::RECORD_WAIT;
+    update_prefunded(&prefund_journal(tc), wait, |entries| {
+        entries.retain(|e| e.receipt != entry.receipt);
+        entries.push(entry);
+        true
+    })
+    .map(drop)
 }
 
 #[cfg(feature = "native-proof")]
 fn forget_prefunded(tc: &TokenCtx, receipt: &[u8; 32]) -> anyhow::Result<()> {
-    let entries: Vec<PrefundedSettlement> = read_prefunded_checked(tc)?
-        .into_iter()
-        .filter(|e| &e.receipt != receipt)
-        .collect();
-    write_prefunded(&prefund_journal(tc), &entries)
+    let wait = crate::file_lock::LOCK_WAIT;
+    update_prefunded(&prefund_journal(tc), wait, |entries| {
+        let before = entries.len();
+        entries.retain(|e| &e.receipt != receipt);
+        entries.len() != before
+    })
+    .map(drop)
 }
 
 /// What the destination application's tree says of a settlement.
@@ -7132,41 +7180,59 @@ fn consumption_of(
     }
 }
 
-/// Mark the journal's entry for `receipt` claimed at `now`; whether it is
-/// still there.
+/// Mark the journal's entry for `receipt` claimed at `now`; whether this did.
+/// An entry no longer there, or claimed by another qclient since it was read,
+/// is left as it is.
 #[cfg(feature = "native-proof")]
 fn mark_prefunded_used(
     journal: &std::path::Path,
     receipt: &[u8; 32],
     now: u64,
 ) -> anyhow::Result<bool> {
-    let mut entries = read_prefunded_at(journal)?;
-    let Some(entry) = entries.iter_mut().find(|e| &e.receipt == receipt) else {
-        return Ok(false);
-    };
-    entry.used = now;
-    write_prefunded(journal, &entries)?;
-    Ok(true)
+    mark_prefunded_used_within(journal, receipt, now, crate::file_lock::LOCK_WAIT)
+}
+
+/// [`mark_prefunded_used`], waiting at most `wait` for another qclient.
+#[cfg(feature = "native-proof")]
+fn mark_prefunded_used_within(
+    journal: &std::path::Path,
+    receipt: &[u8; 32],
+    now: u64,
+    wait: std::time::Duration,
+) -> anyhow::Result<bool> {
+    update_prefunded(journal, wait, |entries| {
+        let unclaimed = entries
+            .iter_mut()
+            .find(|e| &e.receipt == receipt && e.used == 0);
+        match unclaimed {
+            Some(entry) => {
+                entry.used = now;
+                true
+            }
+            None => false,
+        }
+    })
 }
 
 /// A pre-funded settlement claimed while whether it was consumed was unknown:
 /// its entry is marked claimed only once a node accepts the bundle claiming
-/// it ([`Self::accepted`]), so a bundle never sent leaves it unclaimed.
+/// it ([`Self::accepted`]), so a bundle never sent leaves it unclaimed. Until
+/// this drops, no other payment takes the entry ([`hold_prefunded`]).
 #[cfg(feature = "native-proof")]
 #[must_use]
 #[derive(Debug)]
 pub(crate) struct PendingPrefund {
     journal: std::path::PathBuf,
     receipt: [u8; 32],
+    _claim: crate::file_lock::FileLock,
 }
 
 #[cfg(feature = "native-proof")]
 impl PendingPrefund {
     /// The bundle claiming it was accepted: mark its entry claimed.
     pub(crate) fn accepted(self) {
-        if let Err(e) =
-            mark_prefunded_used(&self.journal, &self.receipt, RecipientWallet::unix_now())
-        {
+        let (now, wait) = (RecipientWallet::unix_now(), crate::file_lock::RECORD_WAIT);
+        if let Err(e) = mark_prefunded_used_within(&self.journal, &self.receipt, now, wait) {
             eprintln!(
                 "warning: the bundle claiming pre-funded settlement {} was accepted, but its \
                  journal entry was not marked claimed ({e:#}); a later bundle may claim it \
@@ -7178,6 +7244,29 @@ impl PendingPrefund {
     }
 }
 
+/// Hold the settlement `receipt` of `journal` for one payment, from before
+/// its consumption is read until its entry is marked claimed or its bundle
+/// is given up; `None` while another payment holds it, or once its entry is
+/// claimed or gone. The hold is a lock of its own: kept while the bundle is
+/// sent, it keeps no other change of the journal waiting, and it ends with
+/// its process, so a payment that dies strands nothing.
+#[cfg(feature = "native-proof")]
+fn hold_prefunded(
+    journal: &std::path::Path,
+    receipt: &[u8; 32],
+) -> anyhow::Result<Option<crate::file_lock::FileLock>> {
+    let mut claim = quil_config::write_target(journal)?.into_os_string();
+    claim.push(format!(".{}.claim", hex::encode(receipt)));
+    let claim = std::path::PathBuf::from(claim);
+    let Some(held) = crate::file_lock::hold_beside(&claim)? else {
+        return Ok(None);
+    };
+    let unclaimed = read_prefunded_at(journal)?
+        .iter()
+        .any(|e| &e.receipt == receipt && e.used == 0);
+    Ok(unclaimed.then_some(held))
+}
+
 /// Take the smallest never-claimed pre-funded settlement of `destination` that
 /// covers `required` and is not already consumed, marking it claimed. `None`
 /// when there is none to reuse.
@@ -7185,13 +7274,15 @@ impl PendingPrefund {
 /// One whose consumption cannot be read is taken but left unclaimed (`used`
 /// stays zero): paying anew instead would pay twice, and marking it before
 /// a node accepts the bundle would strand it if the bundle never went out.
-/// The caller marks it with [`PendingPrefund::accepted`].
+/// The caller marks it with [`PendingPrefund::accepted`], returned with it.
+/// One another payment holds is left to that payment.
 #[cfg(feature = "native-proof")]
 async fn take_prefunded(
     tc: &TokenCtx,
     destination: [u8; 32],
     required: u128,
-) -> anyhow::Result<Option<PrefundedSettlement>> {
+) -> anyhow::Result<Option<(PrefundedSettlement, Option<PendingPrefund>)>> {
+    let journal = prefund_journal(tc);
     let now = RecipientWallet::unix_now();
     let mut entries = read_prefunded_checked(tc)?;
     entries.sort_by_key(|e| (e.amount, e.receipt));
@@ -7200,11 +7291,18 @@ async fn take_prefunded(
         .filter(|e| e.destination == destination && e.amount >= required && e.used == 0)
         .collect();
     for entry in usable {
+        let Some(claim) = hold_prefunded(&journal, &entry.receipt)? else {
+            println!(
+                "Pre-funded settlement {} not reused: another payment is claiming it.",
+                hex::encode(entry.receipt)
+            );
+            continue;
+        };
         match settlement_consumption(tc, &destination, &entry.receipt).await {
             Consumption::Consumed => forget_prefunded(tc, &entry.receipt)?,
             Consumption::NotConsumed => {
-                if mark_prefunded_used(&prefund_journal(tc), &entry.receipt, now)? {
-                    return Ok(Some(PrefundedSettlement { used: now, ..entry }));
+                if mark_prefunded_used(&journal, &entry.receipt, now)? {
+                    return Ok(Some((PrefundedSettlement { used: now, ..entry }, None)));
                 }
             }
             Consumption::Written(reason) => println!(
@@ -7222,7 +7320,12 @@ async fn take_prefunded(
                     hex::encode(destination),
                     hex::encode(entry.receipt)
                 );
-                return Ok(Some(entry));
+                let pending = PendingPrefund {
+                    journal,
+                    receipt: entry.receipt,
+                    _claim: claim,
+                };
+                return Ok(Some((entry, Some(pending))));
             }
         }
     }
@@ -7244,18 +7347,43 @@ pub(super) async fn run_prefund(
     max_coins: usize,
 ) -> anyhow::Result<()> {
     let binding = SettlementBinding::of_key(&tc.key_manager, key_id)?;
-    let receipt = run_pay(
-        tc,
-        destination,
-        amount,
-        binding,
-        fee,
-        None,
-        max_pages,
-        max_coins,
-        None,
-    )
-    .await?;
+    let pay = async |before_submit: &paid_bundle::BeforeSubmit<'_>| {
+        run_pay(
+            tc,
+            destination,
+            amount,
+            binding,
+            fee,
+            None,
+            max_pages,
+            max_coins,
+            Some(before_submit),
+        )
+        .await
+    };
+    prefund_with(tc, destination, amount, key_id, pay).await
+}
+
+/// [`run_prefund`] with its payment made by `pay` (the wallet's [`run_pay`]
+/// outside tests), given what to run just before it sends the settlement.
+/// While another qclient holds the settlement journal nothing is paid:
+/// checked before the proof, which takes minutes, and again before the send.
+#[cfg(feature = "native-proof")]
+async fn prefund_with(
+    tc: &TokenCtx,
+    destination: [u8; 32],
+    amount: u128,
+    key_id: &str,
+    pay: impl AsyncFnOnce(&paid_bundle::BeforeSubmit<'_>) -> anyhow::Result<[u8; 32]>,
+) -> anyhow::Result<()> {
+    let journal = prefund_journal(tc);
+    let recordable = || {
+        crate::file_lock::check_beside(&journal).map_err(|e| {
+            e.context("nothing was paid, as the settlement could not be recorded: try again")
+        })
+    };
+    recordable()?;
+    let receipt = pay(&|_: &[u8; 32]| recordable()).await?;
     record_prefunded(
         tc,
         PrefundedSettlement {
@@ -7266,7 +7394,14 @@ pub(super) async fn run_prefund(
             created: RecipientWallet::unix_now(),
             used: 0,
         },
-    )?;
+    )
+    .map_err(|e| {
+        e.context(format!(
+            "settlement {} is paid but was not recorded, so no payment reuses it; claim it by \
+             hand with `token settlement-claim`",
+            hex::encode(receipt)
+        ))
+    })?;
     println!(
         "Pre-funded {amount} base units for {}; any bundle signed by {key_id} may claim it once.",
         hex::encode(destination)
@@ -7514,16 +7649,12 @@ async fn claim_prefunded(
     wait: std::time::Duration,
     steps: Option<&mut StepTimes>,
 ) -> anyhow::Result<Option<(Vec<u8>, Option<PendingPrefund>)>> {
-    let Some(prefunded) = take_prefunded(tc, destination, quote.amount).await? else {
+    let Some((prefunded, pending)) = take_prefunded(tc, destination, quote.amount).await? else {
         return Ok(None);
     };
     if let Some(steps) = steps {
         steps.reusing_settlement();
     }
-    let pending = (prefunded.used == 0).then(|| PendingPrefund {
-        journal: prefund_journal(tc),
-        receipt: prefunded.receipt,
-    });
     let network =
         quil_lattice_ct::confidential::transfer::network_identifier(tc.node_config.p2p.network);
     let signer = tc
@@ -8092,26 +8223,47 @@ pub(crate) async fn run_merge(
 }
 
 /// `token merge --batch`'s run lock in the config directory: one batch at a
-/// time per wallet, so two runs never plan the same coins.
+/// time per wallet, so two runs never plan the same coins. GLOBAL consumes a
+/// coin once and rejects a second merge of it whole, its fee included, so on
+/// QUIL two runs at once waste proving time but lose no coin. A custom
+/// token's merge is paid by a settlement bound to it, sent before the merge:
+/// the rejected merge's is lost.
 #[cfg(feature = "native-proof")]
 pub(super) const MERGE_BATCH_LOCK: &str = "token-merge-batch.lock";
 
-/// Hold [`MERGE_BATCH_LOCK`] for a batch run; refused while another run holds
-/// it. The lock ends with the returned file. A link in its place is refused,
-/// so a root run creates no file where another user points it.
+/// Hold [`MERGE_BATCH_LOCK`] for a batch run over the coins of
+/// `application`; refused while another run holds it. Where none can be had
+/// a QUIL batch runs without it, with a warning, and a custom token's, which
+/// could lose QUIL, is refused. The lock ends with what this returns. A link
+/// in its place is refused, so a root run creates no file where another user
+/// points it.
 #[cfg(feature = "native-proof")]
-pub(super) fn lock_merge_batch(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
-    let path = dir.join(MERGE_BATCH_LOCK);
-    let file = quil_config::open_private_create(&path, quil_config::PrivateCreate::Lock)
-        .map_err(|e| anyhow::anyhow!("open {}: {e}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+pub(super) fn lock_merge_batch(
+    dir: &std::path::Path,
+    application: &[u8; 32],
+) -> anyhow::Result<crate::file_lock::FileLock> {
+    let lock = dir.join(MERGE_BATCH_LOCK);
+    let held = crate::file_lock::hold_beside_or(&lock.with_extension(""), |error| {
+        let none = format!("no lock can be had at {} ({error})", lock.display());
+        anyhow::ensure!(
+            application == &quil_execution::domains::QUIL_TOKEN,
+            "{none}, and a custom token's batch merge does not run without one: of two at once \
+             that merge the same coins, one loses the QUIL settlement it paid. Nothing done; run \
+             it as the owner of the config directory, on a file system that takes locks, or \
+             merge without --batch"
+        );
+        Ok(format!(
+            "warning: `token merge --batch` runs without a lock, since {none}: two at once may \
+             merge the same coins, and the network then rejects one merge, which wastes its \
+             proving time but loses no coins. Run one qclient command at a time."
+        ))
+    })?;
+    held.ok_or_else(|| {
+        anyhow::anyhow!(
             "another `token merge --batch` is running for this wallet (it holds {}); nothing done",
-            path.display()
-        ),
-        Err(std::fs::TryLockError::Error(e)) => anyhow::bail!("lock {}: {e}", path.display()),
-    }
+            lock.display()
+        )
+    })
 }
 
 /// Journal, then deliver, one proved batch merge: refresh the fee and check
@@ -8217,7 +8369,7 @@ where
         application == quil_execution::domains::QUIL_TOKEN || fee == 0,
         "custom-token outflow cannot pay a QUIL fee"
     );
-    let _lock = lock_merge_batch(&tc.config_dir)?;
+    let _lock = lock_merge_batch(&tc.config_dir, &application)?;
     let network =
         quil_lattice_ct::confidential::transfer::network_identifier(tc.node_config.p2p.network);
     let wallet = std::sync::Arc::new(RecipientWallet::load(tc, &network, &application)?);
@@ -9438,8 +9590,21 @@ impl super::shield_pacing::ShieldIo for ShieldAllIo<'_> {
     async fn submit(&mut self, index: usize, bytes: Vec<u8>) -> anyhow::Result<()> {
         let shard =
             super::legacy::deepest_shard(&self.paths, &self.batches[index][0].address).cloned();
+        crate::file_lock::check_beside(&self.tc.config_dir.join(super::legacy::SHIELD_JOURNAL))
+            .map_err(|e| {
+                e.context(format!(
+                    "batch {} was not sent, as its coins could not be recorded: try again",
+                    index + 1
+                ))
+            })?;
         let delivered = submit_operation(self.tc, &self.wallet, &mut self.client, bytes).await?;
-        record_shielded(self.tc, &self.batches[index])?;
+        record_shielded(self.tc, &self.batches[index]).map_err(|e| {
+            e.context(format!(
+                "batch {} is submitted but its coins were not recorded, so a new run would \
+                 submit them again: wait for its inclusion first",
+                index + 1
+            ))
+        })?;
         let (total, fee) = self.proved.take().unwrap_or_default();
         let submitted = ShieldEvent::Submitted {
             index: index + 1,

@@ -1893,7 +1893,8 @@ async fn a_settlement_whose_consumption_cannot_be_read_stays_unclaimed() {
     let taken = take_prefunded(&tc, destination, 10)
         .await
         .unwrap()
-        .expect("an unreadable settlement is still claimed, not paid anew");
+        .expect("an unreadable settlement is still claimed, not paid anew")
+        .0;
     assert_eq!(taken.receipt, [1; 32]);
     let journal = read_prefunded_checked(&tc).unwrap();
     assert_eq!(
@@ -1972,7 +1973,8 @@ async fn a_read_settlement_is_taken_or_dropped_as_its_destination_says() {
     let taken = take_prefunded(&tc, destination, 10)
         .await
         .unwrap()
-        .expect("the unconsumed settlement is taken");
+        .expect("the unconsumed settlement is taken")
+        .0;
     assert_eq!(taken.receipt, open, "a consumed settlement was taken");
     let journal = read_prefunded_checked(&tc).unwrap();
     assert_eq!(journal.len(), 1, "the consumed settlement was kept");
@@ -2084,46 +2086,289 @@ async fn a_listing_keeps_what_another_writer_records_meanwhile() {
     );
 }
 
+/// A/B reproducer: each change of the pre-funded settlement journal reads it
+/// and writes it back, and nothing kept another qclient's change out from
+/// between the two, so one of them was lost. Every writer opens the journal
+/// for itself here, as separate processes do.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn concurrent_writers_lose_no_prefund_change() {
+    const WRITERS: u8 = 6;
+    const ROUNDS: u8 = 5;
+    let directory = tempfile::tempdir().unwrap();
+    let (_listener, multiaddr) = bind_loopback().await;
+    let tc = paid_mint_ctx(directory.path(), multiaddr);
+    let journal = prefund_journal(&tc);
+    let receipt = |kind: u8, writer: u8, round: u8| {
+        let mut receipt = [kind; 32];
+        receipt[..2].copy_from_slice(&[writer, round]);
+        receipt
+    };
+    let (recorded, marked, forgotten) = (1, 2, 3);
+    let each = || (0..WRITERS).flat_map(|w| (0..ROUNDS).map(move |r| (w, r)));
+    let seeded: Vec<_> = each()
+        .flat_map(|(w, r)| [receipt(marked, w, r), receipt(forgotten, w, r)])
+        .map(|receipt| prefunded(receipt, [0x42; 32], 10))
+        .collect();
+    write_prefunded(&journal, &seeded).unwrap();
+    let start = std::sync::Barrier::new(WRITERS.into());
+    std::thread::scope(|scope| {
+        for w in 0..WRITERS {
+            let (tc, journal, start) = (&tc, &journal, &start);
+            scope.spawn(move || {
+                start.wait();
+                for r in 0..ROUNDS {
+                    record_prefunded(tc, prefunded(receipt(recorded, w, r), [0x42; 32], 10))
+                        .unwrap();
+                    mark_prefunded_used(journal, &receipt(marked, w, r), 7).unwrap();
+                    forget_prefunded(tc, &receipt(forgotten, w, r)).unwrap();
+                }
+            });
+        }
+    });
+    let entries = read_prefunded_checked(&tc).unwrap();
+    let used = |receipt| {
+        entries
+            .iter()
+            .find(|e| e.receipt == receipt)
+            .map(|e| e.used)
+    };
+    let lost = each()
+        .flat_map(|(w, r)| {
+            [
+                used(receipt(recorded, w, r)) != Some(0),
+                used(receipt(marked, w, r)) != Some(7),
+                used(receipt(forgotten, w, r)).is_some(),
+            ]
+        })
+        .filter(|lost| *lost)
+        .count();
+    assert_eq!(
+        lost, 0,
+        "concurrent writers lost changes of the pre-funded settlement journal"
+    );
+}
+
+/// A change of the pre-funded settlement journal gives up on a lock another
+/// qclient keeps, naming it, and goes through once that lock is released.
+#[cfg(feature = "native-proof")]
+#[test]
+fn a_held_prefund_journal_lock_is_waited_for_and_named() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("wallet-prefunded-settlements.txt");
+    let held = crate::file_lock::lock_beside(&journal, std::time::Duration::ZERO).unwrap();
+    let error = crate::file_lock::lock_beside(&journal, std::time::Duration::from_millis(20))
+        .expect_err("a held journal lock was taken twice")
+        .to_string();
+    assert!(
+        error.contains("wallet-prefunded-settlements.txt.lock is still held"),
+        "the held lock was not named: {error}"
+    );
+    drop(held);
+    write_prefunded(&journal, &[prefunded([1; 32], [0x42; 32], 10)]).unwrap();
+    assert!(mark_prefunded_used(&journal, &[1; 32], 7).unwrap());
+    assert_eq!(read_prefunded_at(&journal).unwrap()[0].used, 7);
+}
+
+/// Where no lock can be had, a paid settlement is still recorded, with one
+/// warning.
+#[cfg(feature = "native-proof")]
+#[test]
+fn a_settlement_is_recorded_without_a_lock() {
+    crate::file_lock::seam::writes_without_lock("wallet-prefunded-settlements.txt", || {
+        let directory = tempfile::tempdir().unwrap();
+        let tc = paid_mint_ctx(directory.path(), "/ip4/127.0.0.1/tcp/1".into());
+        for receipt in [[1; 32], [2; 32]] {
+            record_prefunded(&tc, prefunded(receipt, [0x42; 32], 10)).unwrap();
+        }
+        assert_eq!(read_prefunded_checked(&tc).unwrap().len(), 2);
+    });
+}
+
+/// `token prefund` pays nothing while another qclient holds the settlement
+/// journal, whether before its proof or only after it, and says to try again;
+/// once released it pays, and its record then waits longer.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_held_journal_lock_stops_a_prefund_before_it_pays() {
+    use crate::file_lock::{lock_beside, seam, FileLock, RECORD_WAIT};
+    use std::cell::{Cell, RefCell};
+    let directory = tempfile::tempdir().unwrap();
+    let tc = paid_mint_ctx(directory.path(), "/ip4/127.0.0.1/tcp/1".into());
+    let journal = prefund_journal(&tc);
+    let hold = || lock_beside(&journal, std::time::Duration::ZERO).unwrap();
+    seam::wait_only(std::time::Duration::from_millis(20));
+    let held: RefCell<Option<FileLock>> = RefCell::new(None);
+    let paid = Cell::new(0);
+    for before_proof in [true, false] {
+        if before_proof {
+            held.replace(Some(hold()));
+        }
+        let error = prefund_with(&tc, [0x42; 32], 10, "q-claimant", async |before_submit| {
+            assert!(!before_proof, "a proof began that could not be paid");
+            held.replace(Some(hold()));
+            before_submit(&[9; 32])?;
+            paid.set(paid.get() + 1);
+            Ok([9; 32])
+        })
+        .await
+        .expect_err("a held journal did not stop the payment");
+        let error = format!("{error:#}");
+        assert_eq!(paid.get(), 0, "paid, then: {error}");
+        assert!(
+            error.contains("nothing was paid")
+                && error.contains("try again")
+                && error.contains("still held"),
+            "{error}"
+        );
+        held.replace(None);
+    }
+    seam::asked();
+    prefund_with(&tc, [0x42; 32], 10, "q-claimant", async |before_submit| {
+        before_submit(&[9; 32])?;
+        paid.set(paid.get() + 1);
+        Ok([9; 32])
+    })
+    .await
+    .unwrap();
+    assert_eq!(paid.get(), 1);
+    assert_eq!(read_prefunded_checked(&tc).unwrap()[0].receipt, [9; 32]);
+    assert_eq!(
+        seam::asked().last(),
+        Some(&RECORD_WAIT),
+        "a paid settlement's record waits no longer than any other change"
+    );
+}
+
+/// A/B reproducer: a payment that read a settlement unclaimed took it even
+/// when another qclient claimed it during the read of its consumption, so two
+/// bundles claimed one settlement and the second was refused. The payment now
+/// leaves it to the first.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_payment_leaves_a_prefund_another_claims_meanwhile() {
+    use quil_types::store::HypergraphStore;
+    let directory = tempfile::tempdir().unwrap();
+    let (listener, multiaddr) = bind_loopback().await;
+    let tc = paid_mint_ctx(directory.path(), multiaddr);
+    let (destination, contested) = ([0x42; 32], [1; 32]);
+    record_prefunded(&tc, prefunded(contested, destination, 10)).unwrap();
+    let journal = prefund_journal(&tc);
+    let store = marker_store(destination, &[]);
+    let interleaved = std::sync::Once::new();
+    #[allow(clippy::result_large_err)] // the resolver type returns tonic's Status by value
+    let resolver: quil_rpc::node_service::AppHypergraphStores = Arc::new(move |_| {
+        interleaved.call_once(|| assert!(mark_prefunded_used(&journal, &contested, 7).unwrap()));
+        Ok(vec![store.clone() as Arc<dyn HypergraphStore>])
+    });
+    let server = quil_rpc::node_service::NodeRpcServer::new().with_app_hypergraph_stores(resolver);
+    let (stop, serving) = serve_node(listener, server);
+    let taken = take_prefunded(&tc, destination, 10).await.unwrap();
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    assert!(
+        taken.is_none(),
+        "a payment took a settlement another payment had claimed"
+    );
+    assert_eq!(
+        read_prefunded_checked(&tc).unwrap()[0].used,
+        7,
+        "the first claim's mark was overwritten"
+    );
+}
+
+/// A pre-funded settlement of 10 to `destination` in `tc`'s journal, and a
+/// node that certifies it but, holding no store, cannot say whether it is
+/// consumed.
+#[cfg(feature = "native-proof")]
+fn certifying_node(
+    tc: &TokenCtx,
+    destination: [u8; 32],
+    receipt: [u8; 32],
+) -> quil_rpc::node_service::NodeRpcServer {
+    use quil_execution::token_intrinsic::settlement_claim::SettlementClaim;
+    tc.key_manager.create_falcon_key("q-claimant").unwrap();
+    let signer = tc.key_manager.get_signer_by_id("q-claimant").unwrap();
+    let record = SettlementClaim {
+        network: quote_network(),
+        application: destination,
+        cited_global_frame: 0,
+        global_root: [0; 32],
+        receipt,
+        settlement: 10,
+        context: [0; 32],
+        payment_address: [0; 32],
+        payment: 0,
+        claimant_key_type: signer.key_type() as u32,
+        claimant_public_key: signer.public_key().to_vec(),
+        claimant_signature: Vec::new(),
+        forest_proof: Vec::new(),
+    }
+    .entry()
+    .unwrap();
+    record_prefunded(tc, prefunded(receipt, destination, 10)).unwrap();
+    quil_rpc::node_service::NodeRpcServer::new()
+        .with_coin_witness_provider(Arc::new(CertifiedSettlement(settlement_witness(&record))))
+}
+
+/// A/B reproducer: while a node could not say whether a pre-funded
+/// settlement was consumed, a second payment took the one a first payment's
+/// bundle was already claiming, so one of the two bundles was refused. The
+/// second now leaves it, takes it once the first gives its bundle up, and
+/// never again once a node accepted one.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn two_payments_never_claim_one_prefund_of_unknown_consumption() {
+    let directory = tempfile::tempdir().unwrap();
+    let (listener, multiaddr) = bind_loopback().await;
+    let tc = paid_mint_ctx(directory.path(), multiaddr);
+    let destination = [0x42; 32];
+    let (stop, serving) = serve_node(listener, certifying_node(&tc, destination, [5; 32]));
+    let quote = BundleQuote {
+        amount: 10,
+        context: [7; 32],
+        global_execution: false,
+    };
+    let claim = async || {
+        claim_prefunded(&tc, destination, &quote, std::time::Duration::ZERO, None)
+            .await
+            .unwrap()
+            .map(|(_, pending)| pending.expect("a claim left unclaimed carried no mark"))
+    };
+    let first = claim().await.expect("the settlement pays for the bundle");
+    let second = claim().await.is_some();
+    drop(first);
+    let retried = claim().await;
+    assert!(!second, "two payments claimed one settlement");
+    retried
+        .expect("a bundle given up stranded its settlement")
+        .accepted();
+    assert!(
+        claim().await.is_none(),
+        "an accepted claim's settlement was claimed again"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 /// A pre-funded settlement a payment's take left unclaimed (its consumption
 /// unknown) comes out of `claim_prefunded` with the mark the send sites set
 /// once a node accepts the bundle; one the take marked claimed, without.
 #[cfg(feature = "native-proof")]
 #[tokio::test]
 async fn a_prefund_claim_carries_its_mark_only_when_left_unclaimed() {
-    use quil_execution::token_intrinsic::settlement_claim::SettlementClaim;
     for readable in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let (listener, multiaddr) = bind_loopback().await;
         let tc = paid_mint_ctx(directory.path(), multiaddr);
-        tc.key_manager.create_falcon_key("q-claimant").unwrap();
-        let signer = tc.key_manager.get_signer_by_id("q-claimant").unwrap();
         let (destination, receipt) = ([0x42; 32], [5; 32]);
-        let record = SettlementClaim {
-            network: quote_network(),
-            application: destination,
-            cited_global_frame: 0,
-            global_root: [0; 32],
-            receipt,
-            settlement: 10,
-            context: [0; 32],
-            payment_address: [0; 32],
-            payment: 0,
-            claimant_key_type: signer.key_type() as u32,
-            claimant_public_key: signer.public_key().to_vec(),
-            claimant_signature: Vec::new(),
-            forest_proof: Vec::new(),
-        }
-        .entry()
-        .unwrap();
-        let mut server = quil_rpc::node_service::NodeRpcServer::new()
-            .with_coin_witness_provider(Arc::new(CertifiedSettlement(settlement_witness(&record))));
+        let mut server = certifying_node(&tc, destination, receipt);
         if readable {
             // No marker: the take reads it unconsumed and marks it claimed.
             server =
                 server.with_hypergraph_store(Arc::new(quil_hypergraph::testing::MemStore::new()));
         }
         let (stop, serving) = serve_node(listener, server);
-        record_prefunded(&tc, prefunded(receipt, destination, 10)).unwrap();
         let quote = BundleQuote {
             amount: 10,
             context: [7; 32],
@@ -2263,6 +2508,7 @@ fn an_accepted_bundle_marks_its_prefund_claimed() {
     PendingPrefund {
         journal: journal.clone(),
         receipt: [1; 32],
+        _claim: hold_prefunded(&journal, &[1; 32]).unwrap().unwrap(),
     }
     .accepted();
     let entries = read_prefunded_at(&journal).unwrap();
@@ -2281,9 +2527,11 @@ fn an_accepted_bundle_marks_its_prefund_claimed() {
 fn pending_prefund(directory: &std::path::Path) -> PendingPrefund {
     let journal = directory.join("wallet-prefunded-settlements.txt");
     write_prefunded(&journal, &[prefunded([1; 32], [0x42; 32], 10)]).unwrap();
+    let _claim = hold_prefunded(&journal, &[1; 32]).unwrap().unwrap();
     PendingPrefund {
         journal,
         receipt: [1; 32],
+        _claim,
     }
 }
 
@@ -4638,7 +4886,8 @@ async fn submit_config_signs_the_send_and_the_wallet_signs_the_mint() {
 
 /// The paced run's submit: `token shield-all`'s batch is delivered, kept for
 /// `--wait` and routed to its source's shard; the node manager's is delivered
-/// and kept for nothing.
+/// and kept for nothing. While another qclient holds the journal of its coins
+/// a batch is refused with nothing sent.
 #[cfg(feature = "native-proof")]
 #[tokio::test]
 async fn a_paced_batch_is_kept_for_its_wait_with_its_route() {
@@ -4713,7 +4962,31 @@ async fn a_paced_batch_is_kept_for_its_wait_with_its_route() {
         stop: None,
         sink: &mut sink,
     };
+    let journal = directory
+        .path()
+        .join("node")
+        .join(super::super::legacy::SHIELD_JOURNAL);
+    assert_eq!(journal.parent(), Some(tc.config_dir.as_path()));
+    crate::file_lock::seam::wait_only(std::time::Duration::from_millis(20));
+    let held = crate::file_lock::lock_beside(&journal, std::time::Duration::ZERO).unwrap();
+    let refused = io.submit(0, bytes.clone()).await;
+    assert_eq!(
+        delivered.load(Ordering::SeqCst),
+        0,
+        "a batch was sent whose coins could not be recorded"
+    );
+    let error = format!("{:#}", refused.unwrap_err());
+    assert!(
+        error.contains("batch 1 was not sent") && error.contains("try again"),
+        "{error}"
+    );
+    drop(held);
     io.submit(0, bytes.clone()).await.unwrap();
+    assert_eq!(
+        crate::file_lock::seam::asked().last(),
+        Some(&crate::file_lock::RECORD_WAIT),
+        "a sent batch's coins wait no longer than any other change"
+    );
     assert_eq!(delivered.load(Ordering::SeqCst), 1);
     assert_eq!(io.submissions.len(), 1);
     assert!(matches!(
@@ -7569,8 +7842,8 @@ async fn a_batch_merge_whose_fee_moved_journals_nothing() {
 #[tokio::test]
 async fn one_batch_merge_runs_at_a_time_per_wallet() {
     let directory = tempfile::tempdir().unwrap();
-    let held = lock_merge_batch(directory.path()).unwrap();
-    let refused = lock_merge_batch(directory.path())
+    let held = lock_merge_batch(directory.path(), &quil_execution::domains::QUIL_TOKEN).unwrap();
+    let refused = lock_merge_batch(directory.path(), &quil_execution::domains::QUIL_TOKEN)
         .expect_err("BATCH-UNLOCKED: two batch runs held the lock");
     assert!(refused.to_string().contains("another"), "{refused}");
     // No node listens there: a run that got past the lock would fail
@@ -7591,7 +7864,85 @@ async fn one_batch_merge_runs_at_a_time_per_wallet() {
         "{error}"
     );
     drop(held);
-    drop(lock_merge_batch(directory.path()).expect("the lock ends with its run"));
+    drop(
+        lock_merge_batch(directory.path(), &quil_execution::domains::QUIL_TOKEN)
+            .expect("the lock ends with its run"),
+    );
+}
+
+/// Where no lock can be had a QUIL batch merge runs, with one warning; a
+/// custom token's is refused, saying why, as two at once could lose QUIL.
+#[cfg(feature = "native-proof")]
+#[test]
+fn a_batch_merge_without_a_lock_runs_only_where_it_loses_nothing() {
+    use crate::file_lock::seam::{new_run, refused, wait_only, Refusal};
+    wait_only(std::time::Duration::from_millis(20));
+    for refusal in [
+        Refusal::Unsupported,
+        Refusal::Owner,
+        #[cfg(unix)]
+        Refusal::Service(u32::MAX),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = |application: [u8; 32]| {
+            new_run();
+            refused(refusal, || lock_merge_batch(directory.path(), &application))
+        };
+        let (locked, lines) = lock(quil_execution::domains::QUIL_TOKEN);
+        if let Err(error) = locked {
+            panic!("BATCH-REFUSED: {refusal:?}: {error:#}");
+        }
+        assert!(
+            matches!(&lines[..], [line] if line.contains("runs without a lock")
+                && line.contains(MERGE_BATCH_LOCK) && line.contains("loses no coins")),
+            "{refusal:?}: {lines:?}"
+        );
+        let (locked, lines) = lock([7; 32]);
+        let error = locked
+            .expect_err("BATCH-UNLOCKED: a custom token's batch ran without a lock")
+            .to_string();
+        assert!(
+            error.contains(MERGE_BATCH_LOCK) && error.contains("loses the QUIL settlement"),
+            "{refusal:?}: {error}"
+        );
+        assert_eq!(lines, Vec::<String>::new());
+    }
+}
+
+/// A settlement whose send lost its answer has shown its receipt before the
+/// send, as not confirmed, and its error says that it may have paid and how
+/// to check.
+#[cfg(feature = "native-proof")]
+#[tokio::test]
+async fn a_lost_settlement_send_has_shown_its_receipt() {
+    let receipt = hex::encode([9u8; 32]);
+    let (sink, mut lines) = tokio::sync::mpsc::unbounded_channel();
+    let shown = std::cell::RefCell::new(Vec::new());
+    let send = async {
+        while let Ok(line) = lines.try_recv() {
+            shown.borrow_mut().push(line);
+        }
+        anyhow::bail!("send rpc: the answer was lost")
+    };
+    let check = Some("qclient check-it".to_string());
+    let sent = super::super::output::capture(sink, send_settlement(&[9; 32], check, send)).await;
+    let error = format!("{:#}", sent.expect_err("premise: the send fails"));
+    let shown = shown.into_inner();
+    assert!(
+        matches!(&shown[..], [line, check] if line.contains(&receipt)
+            && line.contains("not yet confirmed") && check.contains("qclient check-it")),
+        "RECEIPT-UNSHOWN: shown before the send: {shown:?}"
+    );
+    assert!(
+        error.contains("may still have paid")
+            && error.contains(&receipt)
+            && error.contains("qclient check-it")
+            && error.contains("the answer was lost"),
+        "{error}"
+    );
+    send_settlement(&[9; 32], None, async { Ok(()) })
+        .await
+        .unwrap();
 }
 
 /// The batch lock follows no link in its place: a user who may write the
@@ -7613,7 +7964,7 @@ fn a_link_at_the_batch_lock_creates_nothing() {
             && std::fs::symlink_metadata(&target).is_err(),
         "the test plants a link naming nothing"
     );
-    let locked = lock_merge_batch(directory.path());
+    let locked = lock_merge_batch(directory.path(), &quil_execution::domains::QUIL_TOKEN);
     eprintln!("REACH batch-lock-link locked={}", locked.is_ok());
     assert!(
         std::fs::symlink_metadata(&target).is_err(),

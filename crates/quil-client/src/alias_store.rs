@@ -11,6 +11,8 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 
+use crate::file_lock::{lock_beside, LOCK_WAIT};
+
 /// A single alias entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alias {
@@ -87,6 +89,12 @@ struct AliasFile {
     aliases: BTreeMap<String, Alias>,
 }
 
+impl AliasFile {
+    fn read(path: &Path) -> anyhow::Result<Self> {
+        Ok(serde_yaml::from_str(&std::fs::read_to_string(path)?)?)
+    }
+}
+
 /// In-memory, file-backed alias store.
 pub struct Store {
     data: AliasFile,
@@ -96,10 +104,8 @@ pub struct Store {
 impl Store {
     /// Load a store from `path` (autosave enabled).
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let contents = std::fs::read_to_string(path)?;
-        let data: AliasFile = serde_yaml::from_str(&contents)?;
         Ok(Self {
-            data,
+            data: AliasFile::read(path)?,
             path: Some(path.to_path_buf()),
         })
     }
@@ -112,6 +118,11 @@ impl Store {
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+        }
+        let _lock = lock_beside(path, LOCK_WAIT)?;
+        if path.exists() {
+            // Another qclient created it meanwhile.
+            return Self::load(path);
         }
         let store = Self {
             data: AliasFile::default(),
@@ -131,6 +142,28 @@ impl Store {
         Ok(())
     }
 
+    /// Let `change` change the aliases as the file has them now, under its
+    /// lock, and save them if it says it did: another qclient's change since
+    /// this store was loaded stays. Returns what `change` said.
+    fn update(
+        &mut self,
+        change: impl FnOnce(&mut BTreeMap<String, Alias>) -> bool,
+    ) -> anyhow::Result<bool> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("no path set for autosave"))?;
+        let _lock = lock_beside(&path, LOCK_WAIT)?;
+        if path.exists() {
+            self.data = AliasFile::read(&path)?;
+        }
+        let changed = change(&mut self.data.aliases);
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
     /// Sorted alias names (`List`).
     pub fn list(&self) -> Vec<String> {
         self.data.aliases.keys().cloned().collect()
@@ -146,24 +179,20 @@ impl Store {
 
     /// Insert or replace an alias and autosave (`Put`).
     pub fn put(&mut self, name: &str, addr: &[u8], type_hint: &str) -> anyhow::Result<()> {
-        self.data.aliases.insert(
-            name.to_string(),
-            Alias {
-                address: addr.to_vec(),
-                typ: type_hint.to_string(),
-            },
-        );
-        self.save()
+        let alias = Alias {
+            address: addr.to_vec(),
+            typ: type_hint.to_string(),
+        };
+        self.update(|aliases| {
+            aliases.insert(name.to_string(), alias);
+            true
+        })
+        .map(drop)
     }
 
     /// Delete an alias; returns whether it existed (`Delete`).
     pub fn delete(&mut self, name: &str) -> anyhow::Result<bool> {
-        if self.data.aliases.remove(name).is_some() {
-            self.save()?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        self.update(|aliases| aliases.remove(name).is_some())
     }
 
     /// `FindByAddress` → (name, type) for an exact byte match.
@@ -282,5 +311,42 @@ mod tests {
         let s = Store::new_on_disk(&path).unwrap();
         assert_eq!(s.resolve("00ff").unwrap().0, vec![0x00, 0xff]);
         assert!(s.resolve("not-hex-!!").is_none());
+    }
+
+    /// A/B reproducer: each command saved the aliases it had loaded plus its
+    /// own change, dropping those another command had added since.
+    #[test]
+    fn concurrent_changes_lose_no_alias() {
+        const WRITERS: u8 = 6;
+        const ROUNDS: u8 = 5;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alias.yml");
+        let mut seeded = Store::new_on_disk(&path).unwrap();
+        for w in 0..WRITERS {
+            seeded.put(&format!("old-{w}"), &[w], "").unwrap();
+        }
+        let start = std::sync::Barrier::new(WRITERS.into());
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    let mut store = Store::load(path).unwrap();
+                    start.wait();
+                    for r in 0..ROUNDS {
+                        store.put(&format!("new-{w}-{r}"), &[w, r], "").unwrap();
+                    }
+                    assert!(store.delete(&format!("old-{w}")).unwrap());
+                });
+            }
+        });
+        let mut wanted: Vec<String> = (0..WRITERS)
+            .flat_map(|w| (0..ROUNDS).map(move |r| format!("new-{w}-{r}")))
+            .collect();
+        wanted.sort();
+        assert_eq!(
+            Store::load(&path).unwrap().list(),
+            wanted,
+            "concurrent commands lost alias changes"
+        );
     }
 }

@@ -103,6 +103,30 @@ pub fn load_node_config(
 /// is created. `explicit` says whether the operator named `dir` (`--config`)
 /// or it was resolved by default, for the refusal's advice.
 pub fn load_existing_node_config(dir: &Path, explicit: bool) -> anyhow::Result<Config> {
+    ensure_node_config(dir, explicit)?;
+    quil_config::load_config(dir)
+        .map_err(|e| anyhow::anyhow!("load node config {}: {}", dir.display(), e))
+}
+
+/// Let `change` change the node config in `dir`, which must already hold
+/// `config.yml`, and save it unless `change` refuses. The file's lock is held
+/// from the read to the write, so two qclient processes never lose each
+/// other's change. `explicit` as in [`load_existing_node_config`].
+pub(crate) fn update_node_config(
+    dir: &Path,
+    explicit: bool,
+    change: impl FnOnce(&mut Config) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    ensure_node_config(dir, explicit)?;
+    let _lock =
+        crate::file_lock::lock_beside(&dir.join("config.yml"), crate::file_lock::LOCK_WAIT)?;
+    let mut config = load_existing_node_config(dir, explicit)?;
+    change(&mut config)?;
+    quil_config::save_config(dir, &config).map_err(|e| anyhow::anyhow!("save config: {e}"))
+}
+
+/// Refuse a `dir` without `config.yml`, as [`load_existing_node_config`] says.
+fn ensure_node_config(dir: &Path, explicit: bool) -> anyhow::Result<()> {
     if !dir.join("config.yml").is_file() {
         if explicit {
             anyhow::bail!(
@@ -118,8 +142,7 @@ pub fn load_existing_node_config(dir: &Path, explicit: bool) -> anyhow::Result<C
             dir.display()
         );
     }
-    quil_config::load_config(dir)
-        .map_err(|e| anyhow::anyhow!("load node config {}: {}", dir.display(), e))
+    Ok(())
 }
 
 #[cfg(test)]

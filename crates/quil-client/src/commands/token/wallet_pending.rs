@@ -11,9 +11,11 @@
 //! arrival and the commit never decides it, so the wait ends then instead of
 //! at its deadline.
 //!
-//! The journal is a hint: an unreadable one holds nothing, and two commands
-//! writing at once may lose one entry, never corrupt the file. It is bounded
-//! by [`MAX_SPENDS`] entries and [`KEEP`].
+//! The journal is a hint: an unreadable one holds nothing. Each change holds
+//! its lock ([`lock_beside`](crate::file_lock::lock_beside)), so two commands
+//! writing at once lose no entry: a lost one would offer its coins again and
+//! leave its wait without the inputs to watch. It is bounded by
+//! [`MAX_SPENDS`] entries and [`KEEP`].
 //!
 //! Two older journals leave out coins for the same window
 //! ([`SUBMITTED_EXCLUSION_SECS`](super::super::legacy::SUBMITTED_EXCLUSION_SECS)):
@@ -211,8 +213,14 @@ impl PendingSpends {
     }
 
     /// Keep the entries `keep` takes that are under [`KEEP`] old at `now`,
-    /// the newest [`MAX_SPENDS`] of them.
-    fn rewrite(&self, now: u64, keep: impl Fn(&PendingSpend) -> bool, add: Option<PendingSpend>) {
+    /// the newest [`MAX_SPENDS`] of them, `add` included.
+    fn rewrite(
+        &self,
+        now: u64,
+        keep: impl Fn(&PendingSpend) -> bool,
+        add: Option<PendingSpend>,
+    ) -> anyhow::Result<()> {
+        let _lock = crate::file_lock::lock_beside(&self.path, crate::file_lock::LOCK_WAIT)?;
         let mut spends: Vec<PendingSpend> = self
             .read()
             .into_iter()
@@ -222,28 +230,34 @@ impl PendingSpends {
         let excess = spends.len().saturating_sub(MAX_SPENDS);
         spends.drain(..excess);
         let body: String = spends.iter().map(|spend| spend.encode() + "\n").collect();
-        // A hint: a journal that cannot be written holds nothing back.
-        if let Err(error) = quil_config::atomic_write(&self.path, body.as_bytes(), 0o600) {
-            super::super::output::detail(format!(
-                "Could not update the pending-spend journal {}: {error}",
+        quil_config::atomic_write(&self.path, body.as_bytes(), 0o600)?;
+        Ok(())
+    }
+
+    /// Add `spend`, replacing an entry of the same operation.
+    /// A hint: a spend that cannot be recorded is said, not refused.
+    pub(super) fn record(&self, spend: PendingSpend) {
+        let operation = spend.operation;
+        if let Err(error) = self.rewrite(spend.at, |old| old.operation != operation, Some(spend)) {
+            super::super::output::err_line(format!(
+                "warning: operation 0x{} was submitted, but the pending-spend journal {} could \
+                 not record it ({error:#}): the coins it spends may be offered again until the \
+                 node lists them spent. Wait for it to commit before the next spend.",
+                hex::encode(operation),
                 self.path.display()
             ));
         }
     }
 
-    /// Add `spend`, replacing an entry of the same operation.
-    pub(super) fn record(&self, spend: PendingSpend) {
-        let operation = spend.operation;
-        self.rewrite(spend.at, |old| old.operation != operation, Some(spend));
-    }
-
     /// Drop the entries of `operation`, which will never commit.
     pub(super) fn release(&self, operation: &[u8; 32]) {
-        self.rewrite(
-            RecipientWallet::unix_now(),
-            |old| &old.operation != operation,
-            None,
-        );
+        let now = RecipientWallet::unix_now();
+        if let Err(error) = self.rewrite(now, |old| &old.operation != operation, None) {
+            super::super::output::detail(format!(
+                "Could not update the pending-spend journal {}: {error:#}",
+                self.path.display()
+            ));
+        }
     }
 
     /// The newest entry of the settlement paying `receipt`.
@@ -806,5 +820,67 @@ mod tests {
         );
         std::fs::write(directory.path().join(FILE), "not a line\n").unwrap();
         assert!(spends.read().is_empty());
+    }
+
+    /// A/B reproducer: two commands recording at once lost each other's
+    /// spends, so their coins were offered again.
+    #[test]
+    fn concurrent_records_lose_no_pending_spend() {
+        const WRITERS: u8 = 6;
+        const ROUNDS: u8 = 10;
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::sync::Barrier::new(WRITERS.into());
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let (dir, start) = (dir.path(), &start);
+                scope.spawn(move || {
+                    let pending = PendingSpends::at(dir);
+                    start.wait();
+                    for r in 0..ROUNDS {
+                        pending.record(spend(w * ROUNDS + r, 1_000, &[w]));
+                    }
+                });
+            }
+        });
+        let kept: std::collections::BTreeSet<u8> = PendingSpends::at(dir.path())
+            .read()
+            .iter()
+            .map(|spend| spend.operation[0])
+            .collect();
+        let lost = usize::from(WRITERS * ROUNDS) - kept.len();
+        assert_eq!(lost, 0, "concurrent records lost pending spends");
+    }
+
+    /// Where no lock can be had, a spend is still recorded, with one warning.
+    #[test]
+    fn a_spend_is_recorded_without_a_lock() {
+        crate::file_lock::seam::writes_without_lock("wallet-pending-spends.txt", || {
+            let directory = tempfile::tempdir().unwrap();
+            let spends = PendingSpends::at(directory.path());
+            let now = RecipientWallet::unix_now();
+            spends.record(spend(1, now, &[1]));
+            spends.record(spend(3, now, &[3]));
+            let kept = std::fs::read_to_string(&spends.path).unwrap();
+            for operation in [[1; 32], [3; 32]] {
+                assert!(kept.contains(&hex::encode(operation)), "{kept}");
+            }
+        });
+    }
+
+    /// A spend that could not be recorded is said without `--verbose`, with
+    /// what that means for its coins.
+    #[test]
+    fn an_unrecorded_spend_is_said() {
+        let directory = tempfile::tempdir().unwrap();
+        let spends = PendingSpends::at(directory.path());
+        let ((), lines) =
+            crate::file_lock::seam::refused(crate::file_lock::seam::Refusal::Failing, || {
+                spends.record(spend(1, RecipientWallet::unix_now(), &[1]))
+            });
+        assert!(
+            matches!(&lines[..], [line] if line.contains(&hex::encode([1; 32]))
+                && line.contains("may be offered again")),
+            "an unrecorded spend was not said: {lines:?}"
+        );
     }
 }
