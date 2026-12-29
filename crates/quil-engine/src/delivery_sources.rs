@@ -35,7 +35,8 @@
 //! logged when its shape changes.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    cell::RefCell,
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -182,7 +183,9 @@ impl Answer {
 }
 
 impl Whence {
-    async fn ask(self, (filter, number): Source) -> Option<Answer> {
+    /// The place's answer to `source`, of which the operations `wanted` are
+    /// still lacking.
+    async fn ask(self, (filter, number): Source, wanted: Vec<[u8; 32]>) -> Option<Answer> {
         let (filter, number, requests) = match self {
             Self::Shard(fetch) => {
                 let frame = fetch(filter, number).await?;
@@ -192,7 +195,7 @@ impl Whence {
                 (Some(filter), number, frame.requests)
             }
             Self::Global(fetch) => {
-                let frame = fetch(number).await?;
+                let frame = fetch(number, wanted).await?;
                 let number = frame.header.map_or(0, |header| header.frame_number);
                 (None, number, frame.requests)
             }
@@ -235,6 +238,100 @@ pub(crate) type Delivers = Arc<dyn Fn(&Source, u32, &[u8]) -> Vec<Placed> + Send
 /// A place in delivery order: the listed deliveries as listed, then the
 /// pending ones a listing left out, by their distance in their block's queue.
 type Place = (bool, u64, u64);
+
+/// Where a leader reads the operations of one proposal's deliveries: those
+/// fetched, and the source frames this node holds. A frame can take megabytes
+/// and be the source of all of a proposal's deliveries, so it is loaded,
+/// decoded and hashed once for them.
+pub(crate) struct ProposalOperations {
+    fetched: FetchedOperations,
+    frames: RefCell<ReadFrames>,
+    /// The most operation bytes of read frames kept, beside the latest one's.
+    cap: usize,
+}
+
+/// The operations of the frames a proposal read, the earliest read first.
+#[derive(Default)]
+struct ReadFrames {
+    frames: VecDeque<ReadFrame>,
+    bytes: usize,
+}
+
+struct ReadFrame {
+    /// Whether it is GLOBAL's, and the source it was read for.
+    key: (bool, Source),
+    operations: HashMap<[u8; 32], Vec<u8>>,
+    bytes: usize,
+}
+
+impl ProposalOperations {
+    /// The operation `tx_id` of the source frame `(filter, frame_number)`:
+    /// fetched, or from the frame this node finalized there, a shard's in
+    /// `shards` or GLOBAL's in `globals`.
+    pub(crate) fn operation(
+        &self,
+        shards: &dyn ClockStore,
+        globals: &dyn ClockStore,
+        filter: &[u8],
+        frame_number: u64,
+        tx_id: &[u8; 32],
+    ) -> Option<Operation> {
+        let source = (filter.to_vec(), frame_number);
+        let needed = (source.clone(), *tx_id);
+        let held = self
+            .fetched
+            .lock()
+            .operations
+            .get(&needed)
+            .map(|held| held.operation.clone());
+        held.or_else(|| {
+            self.read((false, source.clone()), tx_id, || {
+                let frame = shards.get_shard_clock_frame(filter, frame_number, false);
+                Some(frame.ok()?.requests)
+            })
+        })
+        .or_else(|| {
+            self.read((true, source), tx_id, || {
+                Some(held_global(globals, filter, frame_number)?.requests)
+            })
+        })
+    }
+
+    /// The operation `tx_id` of the frame `key`, whose requests `load` reads
+    /// from the store unless this proposal has them.
+    fn read(
+        &self,
+        key: (bool, Source),
+        tx_id: &[u8; 32],
+        load: impl FnOnce() -> Option<Vec<MessageBundle>>,
+    ) -> Option<Operation> {
+        let mut read = self.frames.borrow_mut();
+        if !read.frames.iter().any(|frame| frame.key == key) {
+            let requests = load().unwrap_or_default();
+            let operations: HashMap<_, _> = token_operations(&requests)
+                .into_iter()
+                .map(|(tx_id, bytes)| (tx_id, bytes.to_vec()))
+                .collect();
+            let bytes = operations.values().map(Vec::len).sum();
+            // One absent or without operations takes no room.
+            while bytes > 0 && read.bytes + bytes > self.cap {
+                let Some(earliest) = read.frames.pop_front() else {
+                    break;
+                };
+                read.bytes -= earliest.bytes;
+            }
+            read.bytes += bytes;
+            read.frames.push_back(ReadFrame {
+                key: key.clone(),
+                operations,
+                bytes,
+            });
+        }
+        let frame = read.frames.iter().find(|frame| frame.key == key)?;
+        let bytes = frame.operations.get(tx_id)?;
+        Some((u32::from_be_bytes(*bytes.first_chunk()?), bytes.clone()))
+    }
+}
 
 /// The delivery order one read of the pending deliveries found.
 struct Order {
@@ -343,9 +440,17 @@ impl FetchedOperations {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The operation `tx_id` of the source frame `(filter, frame_number)`:
-    /// fetched, or from the frame this node finalized there, a shard's in
-    /// `shards` or GLOBAL's in `globals`.
+    /// The reader of one proposal's operations.
+    pub(crate) fn for_proposal(&self) -> ProposalOperations {
+        ProposalOperations {
+            fetched: self.clone(),
+            frames: RefCell::default(),
+            cap: MAX_HELD_BYTES,
+        }
+    }
+
+    /// [`ProposalOperations::operation`] of a proposal that reads one.
+    #[cfg(test)]
     pub(crate) fn operation(
         &self,
         shards: &dyn ClockStore,
@@ -354,22 +459,8 @@ impl FetchedOperations {
         frame_number: u64,
         tx_id: &[u8; 32],
     ) -> Option<Operation> {
-        let needed = ((filter.to_vec(), frame_number), *tx_id);
-        let held = self
-            .lock()
-            .operations
-            .get(&needed)
-            .map(|held| held.operation.clone());
-        held.or_else(|| {
-            let frame = shards
-                .get_shard_clock_frame(filter, frame_number, false)
-                .ok()?;
-            frame_operation(&frame.requests, tx_id)
-        })
-        .or_else(|| {
-            let frame = held_global(globals, filter, frame_number)?;
-            frame_operation(&frame.requests, tx_id)
-        })
+        self.for_proposal()
+            .operation(shards, globals, filter, frame_number, tx_id)
     }
 
     /// Whether an operation is held that places `placed`.
@@ -708,26 +799,22 @@ fn token_operations(requests: &[MessageBundle]) -> HashMap<[u8; 32], &[u8]> {
         .collect()
 }
 
-/// The token operation `tx_id` in a frame's `requests`: its type prefix and
-/// bytes.
-fn frame_operation(requests: &[MessageBundle], tx_id: &[u8; 32]) -> Option<Operation> {
-    requests
+/// How many of the operations `wanted` `frame` holds, unless it is another
+/// than the GLOBAL frame `number`. Hashes every operation, so it blocks.
+pub fn wanted_in_global_frame(
+    frame: &GlobalFrame,
+    number: u64,
+    wanted: &[[u8; 32]],
+) -> Option<usize> {
+    let header = frame.header.as_ref()?;
+    if header.frame_number != number {
+        return None;
+    }
+    let operations = token_operations(&frame.requests);
+    let held = wanted
         .iter()
-        .flat_map(|bundle| bundle.requests.iter())
-        .find_map(|request| match request.request.as_ref()? {
-            quil_types::proto::global::message_request::Request::TokenOperation(op)
-                if op.canonical_bytes.len() >= 4
-                    && quil_execution::token_intrinsic::global_commit_tx_id(
-                        &op.canonical_bytes,
-                    ) == *tx_id =>
-            {
-                Some((
-                    u32::from_be_bytes(op.canonical_bytes[..4].try_into().ok()?),
-                    op.canonical_bytes.clone(),
-                ))
-            }
-            _ => None,
-        })
+        .filter(|tx_id| operations.contains_key(*tx_id));
+    Some(held.count())
 }
 
 /// Reads, from the store, the shard's pending deliveries and the source
@@ -1183,7 +1270,7 @@ async fn obtain(
     let mut wanted = operations;
     let mut failure = ("no archive returned it in time", None);
     for place in fetch.places(source) {
-        let asked = tokio::time::timeout(FETCH_DEADLINE, place.ask(source.clone()));
+        let asked = tokio::time::timeout(FETCH_DEADLINE, place.ask(source.clone(), wanted.clone()));
         let Some(answer) = asked.await.ok().flatten() else {
             failure = ("no archive returned it in time", None);
             continue;
@@ -2422,7 +2509,7 @@ mod tests {
         answer: Option<GlobalFrame>,
     ) -> SourceFetch {
         let calls = calls.clone();
-        let global: GlobalDeliverySource = Arc::new(move |_| {
+        let global: GlobalDeliverySource = Arc::new(move |_, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             let answer = answer.clone();
             Box::pin(async move {
@@ -2518,6 +2605,120 @@ mod tests {
         assert_eq!(led(&sources, &clock), Some((0x0512, OPERATION.to_vec())));
         let asked = [&shard, &global].map(|calls| calls.load(Ordering::SeqCst));
         assert_eq!(asked, [0, 0], "GLOBAL-HELD: a held frame was asked for");
+    }
+
+    /// The operations of one source may be split: a shard that covers its
+    /// whole application executed one in its frame, and GLOBAL another in its
+    /// frame of the same number. The leader gets both from one attempt, which
+    /// asks GLOBAL's archives only for what the shard's frame lacked.
+    #[tokio::test(start_paused = true)]
+    async fn a_source_split_between_a_shard_and_global_gives_both() {
+        let (_directory, _db, clock) = clock();
+        let source_frame = (APPLICATION.to_vec(), 7);
+        let census = listing(
+            &[
+                item(source_frame.clone(), 300, 4, OPERATION),
+                item(source_frame, 300, 5, OTHER_OPERATION),
+            ],
+            &[(300, 4)],
+        );
+        let shard_calls = Arc::new(AtomicUsize::new(0));
+        let of_shard = frame_with(&APPLICATION, 7, &[OPERATION]);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let global: GlobalDeliverySource = {
+            let asked = asked.clone();
+            Arc::new(move |number, wanted| {
+                asked.lock().unwrap().push((number, wanted));
+                Box::pin(async { Some(global_frame(7, &[OTHER_OPERATION])) })
+            })
+        };
+        let fetch = SourceFetch {
+            shard: source(shard_calls.clone(), Some(of_shard)),
+            global: Some(global),
+        };
+        let mut sources = DeliverySources::default();
+        for _ in 0..3 {
+            read(&mut sources, &census, &fetch, delivering(), &clock).await;
+        }
+        for operation in [OPERATION, OTHER_OPERATION] {
+            let (store, id) = (clock.as_ref(), address(operation));
+            assert_eq!(
+                sources
+                    .operations()
+                    .operation(store, store, &APPLICATION, 7, &id),
+                Some((0x0512, operation.to_vec())),
+                "SPLIT-SOURCE: an operation did not reach the leader"
+            );
+        }
+        assert_eq!(shard_calls.load(Ordering::SeqCst), 1, "SPLIT-SOURCE: asked");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [(7, vec![address(OTHER_OPERATION)])],
+            "SPLIT-SOURCE: asked of GLOBAL"
+        );
+    }
+
+    /// One proposal reads a source frame from the store once, however many of
+    /// its deliveries the frame serves; the next proposal reads it again.
+    #[test]
+    fn a_proposal_reads_a_held_source_frame_once() {
+        let ((_kept, _db, held), (_empty, _other, empty)) = (clock(), clock());
+        store_global(&held, &global_frame(7, &[OPERATION, OTHER_OPERATION]));
+        let fetched = FetchedOperations::default();
+        let proposal = fetched.for_proposal();
+        let read = |proposal: &ProposalOperations, clock: &Arc<dyn ClockStore>, operation| {
+            let clock = clock.as_ref();
+            proposal.operation(clock, clock, &APPLICATION, 7, &address(operation))
+        };
+        assert_eq!(
+            read(&proposal, &held, OPERATION),
+            Some((0x0512, OPERATION.to_vec())),
+            "setup"
+        );
+        assert_eq!(
+            read(&proposal, &empty, OTHER_OPERATION),
+            Some((0x0512, OTHER_OPERATION.to_vec())),
+            "READ-ONCE: the second delivery read the store again"
+        );
+        assert_eq!(
+            read(&fetched.for_proposal(), &empty, OPERATION),
+            None,
+            "the frame outlived its proposal"
+        );
+    }
+
+    /// The frames a proposal keeps are bounded: past the cap the earliest go,
+    /// and the latest stays, whatever its size.
+    #[test]
+    fn a_proposal_keeps_source_frames_within_its_cap() {
+        let ((_kept, _db, held), (_empty, _other, empty)) = (clock(), clock());
+        for number in [7, 8, 9] {
+            store_global(&held, &global_frame(number, &[OPERATION]));
+        }
+        let mut proposal = FetchedOperations::default().for_proposal();
+        let read = |proposal: &ProposalOperations, clock: &Arc<dyn ClockStore>, number| {
+            let clock = clock.as_ref();
+            let id = address(OPERATION);
+            proposal
+                .operation(clock, clock, &APPLICATION, number, &id)
+                .is_some()
+        };
+        for (cap, kept) in [
+            (2 * OPERATION.len(), [false, true, true]),
+            (0, [false, false, true]),
+        ] {
+            proposal.cap = cap;
+            proposal.frames.take();
+            assert!([7, 8, 9].map(|n| read(&proposal, &held, n)) == [true; 3]);
+            let bytes = proposal.frames.borrow().bytes;
+            assert_eq!(
+                [7, 8, 9].map(|n| read(&proposal, &empty, n)),
+                kept,
+                "READ-CAP: frames kept with a cap of {cap}"
+            );
+            let expected = kept.iter().filter(|kept| **kept).count() * OPERATION.len();
+            assert_eq!(bytes, expected, "READ-CAP: bytes with a cap of {cap}");
+        }
     }
 
     /// A GLOBAL frame no archive returns is waited for within the deadline

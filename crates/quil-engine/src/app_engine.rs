@@ -3183,14 +3183,14 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 .clone()
                 .unwrap_or_else(|| manager.crdt());
             let clock_store = self.clock_store.clone();
-            let fetched = self.delivery_operations.clone();
+            let operations = self.delivery_operations.for_proposal();
             let globals = self.global_anchor_store.clone();
             // From the frame that executed it: this shard's own on a
             // whole-application shard, another's on a split one, or GLOBAL's.
             // A node fetches ahead of time the operations of those it lacks
             // (`crate::delivery_sources`).
             let operation = move |source_filter: &[u8], source_frame: u64, tx_id: &[u8; 32]| {
-                fetched.operation(
+                operations.operation(
                     clock_store.as_ref(),
                     globals.as_ref(),
                     source_filter,
@@ -3851,12 +3851,18 @@ impl crate::cw_app_seams::AppConsensusTransport for EngineCwTransport {
     }
 }
 
+pub use crate::delivery_sources::wanted_in_global_frame;
+
 /// Fetches one whole GLOBAL frame by its number, for the operations of the
-/// deliveries it is the source of. Nothing vouches for the frame: an
-/// operation's id does for its bytes ([`crate::delivery_sources`]).
+/// deliveries it is the source of, whose ids it is given. Nothing vouches for
+/// the frame: an operation's id does for its bytes
+/// ([`crate::delivery_sources`]). So the source asks one archive after
+/// another until a frame holds them all ([`wanted_in_global_frame`]), and
+/// otherwise returns the best it was given.
 pub type GlobalDeliverySource = Arc<
     dyn Fn(
             u64,
+            Vec<[u8; 32]>,
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<Output = Option<quil_types::proto::global::GlobalFrame>>

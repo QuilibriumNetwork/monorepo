@@ -1369,7 +1369,7 @@ impl ProdProverTreeSyncer {
     ) -> quil_engine::app_engine::GlobalDeliverySource {
         let syncer = self.clone();
         let rotation = Arc::new(crate::storage_history::Rotation::default());
-        Arc::new(move |number| {
+        Arc::new(move |number, wanted| {
             let (syncer, rotation) = (syncer.clone(), rotation.clone());
             Box::pin(async move {
                 // Resolving discovers the master's archives on first use.
@@ -1382,6 +1382,7 @@ impl ProdProverTreeSyncer {
                     rotation.next(&endpoints),
                     &syncer.falcon_signing_key,
                     number,
+                    wanted,
                 )
                 .await
             })

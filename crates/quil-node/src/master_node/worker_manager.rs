@@ -1228,49 +1228,13 @@ pub(crate) fn init(
                 },
             );
             index.registered();
-            // Outputs committed to this worker's shard were often executed
-            // on another: their bytes live in that shard's certified frame,
-            // which only an archive holds. Pull them on the engine's own
-            // timer so a proposal reads them locally.
-            let delivery_pool = archive_pool_for_builder.clone();
-            let delivery_frame_source: Option<quil_engine::app_engine::DeliveryFrameSource> =
-                falcon_sk_for_builder.clone().map(|key| {
-                    Arc::new(move |filter: Vec<u8>, frame_number: u64| {
-                        let pool = delivery_pool.clone();
-                        let key = key.clone();
-                        Box::pin(async move {
-                            let endpoint = pool.next().await?;
-                            // The connection this process shares with the
-                            // archive, not one per frame.
-                            let mut client = quil_rpc::ArchiveClient::shared(&endpoint, &key)
-                                .await
-                                .ok()?;
-                            let fetched = client.get_app_shard_frame(filter, frame_number).await;
-                            client.settle(
-                                fetched.as_ref().map(|_| ()),
-                                quil_rpc::archive_client::SHARED_SHORT,
-                            );
-                            fetched.ok().flatten()
-                        })
-                            as std::pin::Pin<
-                                Box<
-                                    dyn std::future::Future<
-                                            Output = Option<
-                                                quil_types::proto::global::AppShardFrame,
-                                            >,
-                                        > + Send,
-                                >,
-                            >
-                    }) as quil_engine::app_engine::DeliveryFrameSource
-                });
+            let (delivery_frame_source, global_delivery_source) = delivery_sources(
+                archive_pool_for_builder.clone(),
+                falcon_sk_for_builder.clone(),
+            );
             Ok(quil_engine::thread_worker::WorkerOwnedDeps {
                 delivery_frame_source,
-                global_delivery_source: falcon_sk_for_builder.clone().map(|key| {
-                    crate::storage_history::global_requests_from_pool(
-                        archive_pool_for_builder.clone(),
-                        key,
-                    )
-                }),
+                global_delivery_source,
                 storage_history_source: falcon_sk_for_builder.clone().map(|key| {
                     crate::storage_history::from_pool(archive_pool_for_builder.clone(), key)
                 }),
@@ -2578,6 +2542,43 @@ mod tests {
             Some(&b"after the cutover"[..]),
         );
     }
+}
+
+/// Where the engine of a worker in this process fetches the sources of its
+/// shard's pending deliveries, from the archives in `pool` with the node's
+/// `key`: a shard's frame, and GLOBAL's. Outputs committed to a worker's shard
+/// were often executed elsewhere, and only an archive holds that frame. The
+/// engine pulls them on its own timer, so a proposal reads them locally.
+pub(crate) fn delivery_sources(
+    pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    key: Option<Vec<u8>>,
+) -> (
+    Option<quil_engine::app_engine::DeliveryFrameSource>,
+    Option<quil_engine::app_engine::GlobalDeliverySource>,
+) {
+    let Some(key) = key else {
+        return (None, None);
+    };
+    let global = crate::storage_history::global_requests_from_pool(pool.clone(), key.clone());
+    let shard: quil_engine::app_engine::DeliveryFrameSource =
+        Arc::new(move |filter: Vec<u8>, frame_number: u64| {
+            let (pool, key) = (pool.clone(), key.clone());
+            Box::pin(async move {
+                let endpoint = pool.next().await?;
+                // The connection this process shares with the archive, not
+                // one per frame.
+                let mut client = quil_rpc::ArchiveClient::shared(&endpoint, &key)
+                    .await
+                    .ok()?;
+                let fetched = client.get_app_shard_frame(filter, frame_number).await;
+                client.settle(
+                    fetched.as_ref().map(|_| ()),
+                    quil_rpc::archive_client::SHARED_SHORT,
+                );
+                fetched.ok().flatten()
+            })
+        });
+    (Some(shard), Some(global))
 }
 
 /// A historical-committee source for engines that resolves the node's
