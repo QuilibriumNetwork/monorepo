@@ -1536,6 +1536,171 @@ mod tests {
             );
         }
 
+        /// The arguments of a node on `p2p` alone: no workers, no signing
+        /// keys, a stub swarm with the confirmed addresses of `external`.
+        fn publisher_args(
+            p2p: &quil_config::P2PConfig,
+            keys_path: std::path::PathBuf,
+            external: watch::Receiver<ConfirmedExternalAddrs>,
+            stream_served: watch::Receiver<String>,
+            announced: watch::Sender<AnnouncedAddrs>,
+        ) -> PeerInfoPublisherArgs {
+            let inclusion: Arc<dyn quil_types::crypto::InclusionProver> =
+                Arc::new(quil_types::crypto::NoopInclusionProver);
+            let crypto = quil_execution::testing::NoopExecutionCrypto::new();
+            let exec_manager = quil_execution::ExecutionEngineManager::new(
+                inclusion.clone(),
+                crypto.key_manager,
+                Arc::new(quil_hypergraph::HypergraphCrdt::new(
+                    Arc::new(quil_execution::hypergraph_state::InMemoryHypergraphStore::new()),
+                    inclusion,
+                )),
+                crypto.circuit_compiler,
+                crypto.clock_store,
+                Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
+                false,
+            );
+            let key_manager = quil_keys::FileKeyManager::new(
+                keys_path,
+                "",
+                "q-prover-key".into(),
+                Box::new(quil_crypto::FalconKeyConstructor),
+            )
+            .unwrap();
+            let p2p_handle = quil_p2p::node::P2PHandle::for_test_at(false, external);
+            PeerInfoPublisherArgs {
+                peer_id: p2p_handle.peer_id,
+                p2p_handle,
+                peer_priv_key_hex: String::new(),
+                announce_listen_multiaddr: p2p.announce_listen_multiaddr.clone(),
+                announce_stream_listen_multiaddr: p2p.announce_stream_listen_multiaddr.clone(),
+                stream_served,
+                listen_fallback: p2p.listen_multiaddrs().0,
+                current_frame: quil_engine::current_frame::CurrentFrame::new(),
+                last_global_head_frame: Default::default(),
+                worker_p2p_multiaddrs: Vec::new(),
+                worker_stream_multiaddrs: Vec::new(),
+                worker_announce_p2p: Vec::new(),
+                worker_announce_stream: Vec::new(),
+                worker_manager_cell: Default::default(),
+                bls_pubkey: Vec::new(),
+                key_manager: Arc::new(key_manager),
+                exec_manager: Arc::new(exec_manager),
+                archive_mode: false,
+                network: p2p.network,
+                onion_routing_enabled: false,
+                announced,
+                own_peer_info: Default::default(),
+            }
+        }
+
+        /// The master's pubsub and stream addresses in the next PeerInfo the
+        /// loop publishes.
+        async fn next_publish(
+            announced: &mut watch::Receiver<AnnouncedAddrs>,
+            own: &quil_explorer::OwnPeerInfo,
+        ) -> (Vec<String>, Vec<String>) {
+            tokio::time::timeout(Duration::from_secs(2 * 60 * 60), announced.changed())
+                .await
+                .expect("the publish loop publishes nothing for two hours")
+                .unwrap();
+            let info = own.read().clone().unwrap();
+            let master = &info.reachability[0];
+            (
+                master.pubsub_multiaddrs.clone(),
+                master.stream_multiaddrs.clone(),
+            )
+        }
+
+        /// The publish loop of a default config whose listener binds after
+        /// the first publish: the bind publishes the IPv6 stream address at
+        /// once, and an address change right after it waits for its settle
+        /// window only, not for the minimum gap between address changes.
+        #[tokio::test(start_paused = true)]
+        async fn the_publish_loop_announces_a_listener_bound_after_the_first_publish() {
+            const TEST: &str =
+                "the_publish_loop_announces_a_listener_bound_after_the_first_publish";
+            const QUIC_B: &str = "/ip4/198.51.100.9/udp/8336/quic-v1";
+            let mut p2p = quil_config::P2PConfig::default();
+            p2p.apply_defaults();
+            let configured = p2p.stream_listen_multiaddr.clone();
+            let keys = tempfile::tempdir().unwrap();
+            let (external, external_rx) = watch::channel(confirmed(&[QUIC_A, QUIC6]));
+            let (served, served_rx) = watch::channel(configured.clone());
+            let (announced_tx, mut announced) = watch::channel(AnnouncedAddrs::default());
+            let args = publisher_args(
+                &p2p,
+                keys.path().join("keys.yml"),
+                external_rx,
+                served_rx,
+                announced_tx,
+            );
+            let own = args.own_peer_info.clone();
+            let mut sup = Supervisor::<anyhow::Error>::new();
+            spawn(&mut sup, args);
+            assert_eq!(
+                next_publish(&mut announced, &own).await,
+                (strings(&[QUIC_A]), strings(&["/ip4/203.0.113.7/tcp/8340"])),
+                "the first publish, before the bind"
+            );
+
+            // The default listener's bind, on a free port.
+            let mut addr: std::net::SocketAddr =
+                crate::util::multiaddr::stream_listen_host_port(&configured)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+            addr.set_port(0);
+            let plan = crate::util::stream_listener::bind_plan(addr, &p2p);
+            let bound_at = tokio::time::Instant::now();
+            let listener = crate::util::stream_listener::bind_served(plan, &configured, &served)
+                .await
+                .unwrap();
+            let bound = listener.local_addr().unwrap();
+            if bound.is_ipv4() {
+                let loopback = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0));
+                assert!(loopback.is_err(), "the default listener left out IPv6");
+                eprintln!("SKIP {TEST}: no IPv6 loopback on this host");
+                return;
+            }
+            let port = bound.port();
+            assert_eq!(
+                next_publish(&mut announced, &own).await,
+                (
+                    strings(&[QUIC_A]),
+                    vec![
+                        format!("/ip4/203.0.113.7/tcp/{port}"),
+                        format!("/ip6/2001:db8::7/tcp/{port}"),
+                    ]
+                ),
+                "the publish after the bind lacks the bound listener's IPv6 stream address"
+            );
+            assert!(
+                bound_at.elapsed() < SETTLE,
+                "the bound listener's stream addresses waited {} s for a periodic publish",
+                bound_at.elapsed().as_secs()
+            );
+
+            let changed_at = tokio::time::Instant::now();
+            external.send_replace(confirmed(&[QUIC_B, QUIC6]));
+            assert_eq!(
+                next_publish(&mut announced, &own).await,
+                (
+                    strings(&[QUIC_B]),
+                    vec![
+                        format!("/ip4/198.51.100.9/tcp/{port}"),
+                        format!("/ip6/2001:db8::7/tcp/{port}"),
+                    ]
+                ),
+                "the publish after the address change"
+            );
+            assert_eq!(
+                changed_at.elapsed(),
+                SETTLE,
+                "the bound listener's publish started the minimum gap of an address change"
+            );
+        }
+
         type Notices = Arc<Mutex<Vec<(u64, ReachabilityNotice)>>>;
 
         fn monitor(rx: watch::Receiver<ConfirmedExternalAddrs>) -> Notices {

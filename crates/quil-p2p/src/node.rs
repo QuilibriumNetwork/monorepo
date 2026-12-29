@@ -2563,6 +2563,19 @@ impl P2PHandle {
     /// that only uses publish/peer_count.
     #[doc(hidden)]
     pub fn for_test(fail_on_publish: bool) -> Self {
+        Self::for_test_at(
+            fail_on_publish,
+            tokio::sync::watch::channel(Default::default()).1,
+        )
+    }
+
+    /// [`for_test`](Self::for_test) with the confirmed external addresses
+    /// the test sends.
+    #[doc(hidden)]
+    pub fn for_test_at(
+        fail_on_publish: bool,
+        external_addrs: tokio::sync::watch::Receiver<crate::external_addr::ConfirmedExternalAddrs>,
+    ) -> Self {
         let peer_id = PeerId::random();
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<P2PCommand>(16);
         tokio::spawn(async move {
@@ -2582,7 +2595,7 @@ impl P2PHandle {
         Self {
             peer_id,
             cmd_tx,
-            external_addrs: tokio::sync::watch::channel(Default::default()).1,
+            external_addrs,
             listen_addrs: tokio::sync::watch::channel(Vec::new()).1,
             listen_v6: false,
             peer_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),

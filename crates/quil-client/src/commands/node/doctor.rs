@@ -682,6 +682,29 @@ mod tests {
         assert!(text.contains("100.64.0.0/10"), "{text}");
     }
 
+    /// A stream listener named `/ip6/::` takes IPv4 peers too, so the IPv4
+    /// advice names its port; one on a specific IPv6 address takes none.
+    #[test]
+    fn the_ipv4_advice_names_the_port_of_a_stream_listener_on_both_families() {
+        let mut obs = observation(
+            &["/ip4/127.0.0.1/tcp/8336", "/ip4/192.168.1.20/tcp/8336"],
+            "private",
+            &[],
+        );
+        obs.stream_listen = "/ip6/::/tcp/8340".to_string();
+        let text = render(&diagnose(&obs));
+        assert!(
+            text.contains("Forward 8336/tcp, 8340/tcp on the router to 192.168.1.20"),
+            "the IPv4 advice leaves out the port of a stream listener on both families: {text}"
+        );
+        obs.stream_listen = "/ip6/2001:db8::7/tcp/8340".to_string();
+        let text = render(&diagnose(&obs));
+        assert!(
+            text.contains("Forward 8336/tcp on the router to 192.168.1.20"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_carrier_grade_nat_host_needs_a_public_ip_or_a_vps() {
         // No probe has finished, but nothing can dial in through the ISP's
