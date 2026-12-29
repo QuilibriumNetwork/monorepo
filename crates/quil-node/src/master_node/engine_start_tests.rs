@@ -300,6 +300,8 @@ async fn a_damaged_tree_names_the_recovery_that_works() {
     delete_shard(&node, &[]);
     put_shards(&node, &[vec![0], vec![128]]);
     node.db_arc.inner().flush().unwrap();
+    // Closed, so that no compaction deletes a table during the copy.
+    drop(node);
     std::fs::create_dir(&backup).unwrap();
     for file in std::fs::read_dir(&path).unwrap() {
         let file = file.unwrap();
@@ -307,6 +309,7 @@ async fn a_damaged_tree_names_the_recovery_that_works() {
             std::fs::copy(file.path(), backup.join(file.file_name())).unwrap();
         }
     }
+    let node = storage(&path);
     node.db_arc.inner().put(head_marker(), b"bad").unwrap();
 
     let (log, guard) = Log::start();
