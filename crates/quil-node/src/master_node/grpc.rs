@@ -4452,24 +4452,6 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
             "0.0.0.0:8340".to_string()
         }
     };
-    let (main_listen, additional_listens) = config.p2p.listen_multiaddrs();
-    let listens: Vec<String> = std::iter::once(main_listen)
-        .chain(additional_listens)
-        .collect();
-    if crate::util::multiaddr::ipv6_p2p_without_stream(
-        &listens,
-        &config.p2p.stream_listen_multiaddr,
-        &config.p2p.announce_stream_listen_multiaddr,
-    ) {
-        warn!(
-            listen = %listens.join(","),
-            stream_listen = %config.p2p.stream_listen_multiaddr,
-            "the p2p listener takes IPv6 but the peer gRPC listener IPv4 only, so PeerInfo \
-             carries no stream address and peers cannot reach this node's stream port; set \
-             p2p.streamListenMultiaddr to /ip6/::/tcp/8340, or \
-             p2p.announceStreamListenMultiaddr"
-        );
-    }
 
     if let Ok(addr) = grpc_addr.parse::<std::net::SocketAddr>() {
         let node_rpc_service = tonic::service::interceptor::InterceptedService::new(
@@ -4501,6 +4483,21 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         use quil_types::proto::node::connectivity_service_server::ConnectivityServiceServer;
 
         let stream_plan = crate::util::stream_listener::bind_plan(addr, &config.p2p);
+        let (main_listen, additional_listens) = config.p2p.listen_multiaddrs();
+        let listens: Vec<String> = std::iter::once(main_listen)
+            .chain(additional_listens)
+            .collect();
+        if crate::util::stream_listener::leaves_ipv6_unserved(&listens, stream_plan.0, &config.p2p)
+        {
+            warn!(
+                listen = %listens.join(","),
+                stream_listen = %config.p2p.stream_listen_multiaddr,
+                "the p2p listener takes IPv6 but the peer gRPC listener IPv4 only, so PeerInfo \
+                 carries no stream address and peers cannot reach this node's stream port; set \
+                 p2p.streamListenMultiaddr to /ip6/::/tcp/8340, or \
+                 p2p.announceStreamListenMultiaddr"
+            );
+        }
         // Each service but the diagnostics ones, which set one small limit of
         // their own, takes a request up to its method's limit.
         let own_peer_id = peer_id.to_bytes();

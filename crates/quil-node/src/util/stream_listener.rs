@@ -76,6 +76,27 @@ pub(crate) fn takes_both_families(addr: SocketAddr) -> bool {
     addr.is_ipv6() && addr.ip().is_unspecified()
 }
 
+/// The stream listen multiaddr that decides which addresses PeerInfo
+/// announces for a listener bound at `bound`: the configured one.
+pub(crate) fn served_multiaddr(configured: &str, _bound: SocketAddr) -> String {
+    configured.to_string()
+}
+
+/// Whether the p2p listeners at `listens` take IPv6 while the peer gRPC
+/// listener, which binds `first` (see [`bind_plan`]), does not, so PeerInfo
+/// carries no IPv6 stream address.
+pub(crate) fn leaves_ipv6_unserved(
+    listens: &[String],
+    first: SocketAddr,
+    p2p: &quil_config::P2PConfig,
+) -> bool {
+    super::multiaddr::ipv6_p2p_without_stream(
+        listens,
+        &served_multiaddr(&p2p.stream_listen_multiaddr, first),
+        &p2p.announce_stream_listen_multiaddr,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -133,6 +154,45 @@ mod tests {
         assert_eq!(bind_plan(v4_one, &both), (v4_one, None));
         let v6_any = on(Ipv6Addr::UNSPECIFIED, 8340);
         assert_eq!(bind_plan(v6_any, &both), (v6_any, None));
+    }
+
+    /// Whether the start of a node on `p2p` warns that its peer gRPC
+    /// listener leaves IPv6 peers unserved.
+    fn warns(p2p: &quil_config::P2PConfig) -> bool {
+        let (main, additional) = p2p.listen_multiaddrs();
+        let listens: Vec<String> = std::iter::once(main).chain(additional).collect();
+        let addr = crate::util::multiaddr::stream_listen_host_port(&p2p.stream_listen_multiaddr)
+            .unwrap()
+            .parse()
+            .unwrap();
+        leaves_ipv6_unserved(&listens, bind_plan(addr, p2p).0, p2p)
+    }
+
+    /// A default config binds `::` for its peer gRPC listener, so nothing is
+    /// left unserved.
+    #[test]
+    fn a_default_config_does_not_warn_of_an_ipv4_only_stream_listener() {
+        let mut p2p = quil_config::P2PConfig::default();
+        p2p.apply_defaults();
+        assert!(
+            !warns(&p2p),
+            "a default config warns that its stream listener takes IPv4 only"
+        );
+    }
+
+    /// A config naming an IPv6 p2p address keeps the IPv4 stream listener
+    /// and the warning, until it names an IPv6 stream or announce address.
+    #[test]
+    fn a_named_ipv6_p2p_address_beside_an_ipv4_stream_listener_warns() {
+        let mut p2p = quil_config::P2PConfig::default();
+        p2p.apply_defaults();
+        p2p.listen_multiaddr = "/ip6/::/udp/8336/quic-v1".into();
+        assert!(warns(&p2p), "a named IPv6 p2p listener no longer warns");
+        let mut announced = p2p.clone();
+        announced.announce_stream_listen_multiaddr = "/ip6/2001:db8::7/tcp/8340".into();
+        assert!(!warns(&announced));
+        p2p.stream_listen_multiaddr = "/ip6/::/tcp/8340".into();
+        assert!(!warns(&p2p));
     }
 
     /// A host where `::` does not bind, here an IPv6 address no host holds,

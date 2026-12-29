@@ -955,6 +955,7 @@ mod tests {
         const TCP_A: &str = "/ip4/203.0.113.7/tcp/8336";
         const TCP_B: &str = "/ip4/198.51.100.9/tcp/8336";
         const QUIC_A: &str = "/ip4/203.0.113.7/udp/8336/quic-v1";
+        const QUIC6: &str = "/ip6/2001:db8::7/udp/8336/quic-v1";
         const SETTLE: Duration = ANNOUNCE_CHANGE_SETTLE;
         const GAP: Duration = ANNOUNCE_CHANGE_MIN_GAP;
 
@@ -1109,7 +1110,6 @@ mod tests {
         /// address, with the stream port on the same IP.
         #[test]
         fn peer_info_announces_an_ipv6_node() {
-            const QUIC6: &str = "/ip6/2001:db8::7/udp/8336/quic-v1";
             let listen = "/ip6/::/udp/8336/quic-v1";
             let (pubsub, source) = select_pubsub_addr("", &strings(&[QUIC6]), listen);
             assert_eq!(
@@ -1141,7 +1141,6 @@ mod tests {
         /// listener on both families announces both, IPv4 first.
         #[test]
         fn peer_info_announces_a_stream_address_per_family_the_listener_takes() {
-            const QUIC6: &str = "/ip6/2001:db8::7/udp/8336/quic-v1";
             let confirmed = strings(&[QUIC6, QUIC_A]);
             let (pubsub, _) = select_pubsub_addr("", &confirmed, "/ip6/::/udp/8336/quic-v1");
             assert_eq!(pubsub, QUIC6);
@@ -1157,6 +1156,56 @@ mod tests {
             assert_eq!(
                 select_stream_addrs("", "/ip6/2001:db8::9/tcp/8340", &pubsub, &confirmed),
                 strings(&["/ip6/2001:db8::7/tcp/8340"])
+            );
+        }
+
+        /// The stream addresses a config naming no listen address announces
+        /// for `confirmed` once its peer gRPC listener bound `bound`.
+        fn announced_by_default(bound: &str, confirmed: &[&str]) -> Vec<String> {
+            let mut p2p = quil_config::P2PConfig::default();
+            p2p.apply_defaults();
+            let served = crate::util::stream_listener::served_multiaddr(
+                &p2p.stream_listen_multiaddr,
+                bound.parse().unwrap(),
+            );
+            let confirmed = strings(confirmed);
+            let (pubsub, _) = select_pubsub_addr("", &confirmed, &p2p.listen_multiaddrs().0);
+            select_stream_addrs("", &served, &pubsub, &confirmed)
+        }
+
+        /// The default listener takes both families, so an address known on
+        /// IPv6 alone has its stream address.
+        #[test]
+        fn a_default_config_announces_an_ipv6_stream_address() {
+            assert_eq!(
+                announced_by_default("[::]:8340", &[QUIC6]),
+                strings(&["/ip6/2001:db8::7/tcp/8340"]),
+                "a default config with an IPv6 address alone announces no stream address"
+            );
+        }
+
+        #[test]
+        fn a_default_config_announces_both_families_ipv4_first() {
+            for confirmed in [[QUIC_A, QUIC6], [QUIC6, QUIC_A]] {
+                assert_eq!(
+                    announced_by_default("[::]:8340", &confirmed),
+                    strings(&["/ip4/203.0.113.7/tcp/8340", "/ip6/2001:db8::7/tcp/8340"]),
+                    "a default config does not announce a stream address per family"
+                );
+            }
+        }
+
+        /// A host where the IPv6 bind failed serves IPv4 only and announces
+        /// no IPv6 stream address.
+        #[test]
+        fn a_default_config_on_the_ipv4_fallback_announces_no_ipv6_stream_address() {
+            assert_eq!(
+                announced_by_default("0.0.0.0:8340", &[QUIC6]),
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                announced_by_default("0.0.0.0:8340", &[QUIC_A, QUIC6]),
+                strings(&["/ip4/203.0.113.7/tcp/8340"])
             );
         }
 
