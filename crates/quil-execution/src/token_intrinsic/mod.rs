@@ -104,6 +104,10 @@ pub fn spend_entries_relayed(tp: u32) -> bool {
     }
 }
 
+/// What the error of every verification without a verdict begins with; the
+/// proof worker's own error follows.
+pub(crate) const PROOF_WORKER_ERROR: &str = "token proof worker: ";
+
 /// The error of a verification refused for want of a free proof-worker slot:
 /// local contention, neither a verdict nor a fault of the operation or of the
 /// frame carrying it.
@@ -129,6 +133,15 @@ pub fn is_proof_worker_timeout(error: &quil_types::error::QuilError) -> bool {
 /// free, or the check overran its deadline.
 pub fn proof_unanswered(error: &quil_types::error::QuilError) -> bool {
     is_proof_worker_busy(error) || is_proof_worker_timeout(error)
+}
+
+/// Whether `error` is a proof check that gave no verdict because the proof
+/// worker crashed or could not run: any worker error but the two of
+/// [`proof_unanswered`], which end by themselves.
+pub fn is_proof_worker_failed(error: &quil_types::error::QuilError) -> bool {
+    matches!(error, quil_types::error::QuilError::ExecutionUnavailable(message)
+        if message.starts_with(PROOF_WORKER_ERROR))
+        && !proof_unanswered(error)
 }
 
 #[cfg(test)]

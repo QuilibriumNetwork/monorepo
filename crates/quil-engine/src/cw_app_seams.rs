@@ -29,7 +29,7 @@ use quil_cw_consensus::adapters::{
 };
 use quil_cw_consensus::falcon_base::FalconPublicKey;
 use quil_cw_consensus::handoff::automaton::{
-    execution_wait, HandoffProposer, ParentReader, PARENT_EXECUTING, PARENT_NOT_HELD,
+    execution_wait, parent_fault, HandoffProposer, ParentReader, PARENT_EXECUTING, PARENT_NOT_HELD,
     PARENT_NOT_USABLE,
 };
 use quil_cw_consensus::handoff::reseal_wait::{ResealWait, ResealWaits};
@@ -1534,7 +1534,7 @@ impl AppSeamProposer {
                 self.note(
                     Step::Verify,
                     context.view,
-                    "materialized tip unreadable",
+                    parent_fault(&error).unwrap_or("materialized tip unreadable"),
                     error.to_string(),
                 );
                 return Ok(false);
@@ -1565,10 +1565,11 @@ impl AppSeamProposer {
             return Err(self.wait_busy(Step::Verify, context.view, reason, &error));
         }
         tracing::debug!(view = context.view, %error, "cw app verify: selected parent not executable privately");
+        let error = crate::app_handoff::named_crash(error);
         self.note(
             Step::Verify,
             context.view,
-            "selected parent not executable privately",
+            parent_fault(&error).unwrap_or("selected parent not executable privately"),
             error.to_string(),
         );
         Ok(false)
@@ -2161,8 +2162,7 @@ impl AppSeamProposer {
                                     tracing::warn!(attempts, view, frame = header.frame_number, reason, %detail,
                                         filter = %hex::encode(&self.filter),
                                         leader = %leader.map(hex::encode).unwrap_or_default(),
-                                        action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
-                              line with its shard and frame to the maintainer",
+                                        action = proposal_refusal_action(reason),
                                         "refused to vote for a shard proposal: {}", refusal_text(reason));
                                 }
                             }
@@ -3903,10 +3903,39 @@ pub fn activate_app_consensus_cw(
     })
 }
 
+/// The refusals of a proposal when this worker does not hold its own record of
+/// a frame below it, so it cannot tell whether what the header declares of that
+/// frame is right. It makes a frame's record as it applies the frame.
+pub(crate) const FEE_TOTAL_NOT_HELD: &str = "fee total not held";
+pub(crate) const SETTLEMENTS_NOT_HELD: &str = "settlement relay not held";
+pub(crate) const ACCUMULATOR_NOT_HELD: &str = "accumulator report not held";
+pub(crate) const SPENDS_NOT_HELD: &str = "spend relay not held";
+
+/// Whether `reason` names a record this worker does not hold.
+pub(crate) fn is_record_not_held(reason: &str) -> bool {
+    matches!(
+        reason,
+        FEE_TOTAL_NOT_HELD | SETTLEMENTS_NOT_HELD | ACCUMULATOR_NOT_HELD | SPENDS_NOT_HELD
+    )
+}
+
+/// What an operator does about a proposal refused for `reason`.
+fn proposal_refusal_action(reason: &str) -> &'static str {
+    if is_record_not_held(reason) {
+        "no action needed for a one-off refusal: this worker makes the missing record as it applies frames; if the \
+         same reason repeats for over 15 minutes, report this line with its shard and frame to the maintainer"
+    } else {
+        "no action needed for a one-off refusal; if the same leader repeats it, report this line with its shard and \
+         frame to the maintainer"
+    }
+}
+
 /// What is wrong with a proposal whose check failed for `reason`, for the
 /// refusal's line.
 fn refusal_text(reason: &str) -> &'static str {
-    if reason == crate::frame_bound::PAST_PROOF_CAP {
+    if is_record_not_held(reason) {
+        "this worker does not hold its own record of an earlier frame to check it against"
+    } else if reason == crate::frame_bound::PAST_PROOF_CAP {
         "it carries more proofs than a proposal may"
     } else if reason == crate::frame_bound::PAST_DELIVERY_CAP {
         "it carries more coin deliveries than a proposal may"
@@ -3927,6 +3956,22 @@ mod tests {
         assert!(refusal_text(crate::frame_bound::PAST_DELIVERY_CAP).contains("coin deliveries"));
         assert!(refusal_text(crate::frame_bound::PAST_PROOF_CAP).contains("more proofs"));
         assert!(refusal_text("fee total differs").contains("declared roots"));
+        assert!(proposal_refusal_action("fee total differs").contains("same leader"));
+    }
+
+    /// A record this worker lacks is not blamed on the proposal or its leader.
+    /// Control: `QUIL_MUTATION_NOT_HELD_BLAMES_PROPOSAL`.
+    #[test]
+    fn a_refusal_for_a_record_not_held_blames_no_leader() {
+        for reason in [
+            FEE_TOTAL_NOT_HELD,
+            SETTLEMENTS_NOT_HELD,
+            ACCUMULATOR_NOT_HELD,
+            SPENDS_NOT_HELD,
+        ] {
+            assert!(refusal_text(reason).contains("does not hold"), "{reason}");
+            assert!(!proposal_refusal_action(reason).contains("leader"));
+        }
     }
 
     /// An application shard's certificates go out from `f+1` members over

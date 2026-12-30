@@ -353,6 +353,42 @@ mod tests {
         ));
     }
 
+    /// Every worker error without a verdict is a failure of the worker, but a
+    /// busy one and one past its deadline, which end by themselves. Control:
+    /// `QUIL_MUTATION_TIMEOUT_IS_A_CRASH`.
+    #[test]
+    fn a_failed_proof_worker_is_told_from_a_busy_or_late_one() {
+        use quil_lattice_ct::confidential::relation::backend::worker_client::ClientError;
+        let of = |error| no_verdict_error(NoVerdict::Failed(error));
+        let failed = super::super::is_proof_worker_failed;
+        for waits in [
+            ClientError::Busy,
+            ClientError::Process(WorkerError::Timeout),
+        ] {
+            let error = of(waits);
+            assert!(super::super::proof_unanswered(&error), "{error}");
+            assert!(!failed(&error), "{error}");
+        }
+        for crashed in [
+            ClientError::Configuration,
+            ClientError::Poisoned,
+            ClientError::Process(WorkerError::UnexpectedExit(None)),
+            ClientError::Process(WorkerError::UnexpectedExit(Some(1))),
+            ClientError::Process(WorkerError::Allocation),
+        ] {
+            let error = of(crashed);
+            assert!(failed(&error), "{error}");
+            assert!(!super::super::proof_unanswered(&error), "{error}");
+        }
+        for other in [
+            QuilError::ExecutionUnavailable("backend stopped".into()),
+            QuilError::InvalidArgument("token proof worker: Poisoned".into()),
+            residual_error(1),
+        ] {
+            assert!(!failed(&other), "{other}");
+        }
+    }
+
     /// Callers verifying one operation at the same time share a single
     /// verification; an attempt that ends without a verdict leaves the next
     /// caller to verify, and only the caller whose attempt failed sees it.
@@ -1676,7 +1712,7 @@ fn no_verdict_error(error: NoVerdict<ClientError>) -> QuilError {
     match error {
         NoVerdict::Denied(_) => residual_error(1),
         NoVerdict::Failed(error) => {
-            QuilError::ExecutionUnavailable(format!("token proof worker: {error:?}"))
+            QuilError::ExecutionUnavailable(format!("{}{error:?}", super::PROOF_WORKER_ERROR))
         }
     }
 }

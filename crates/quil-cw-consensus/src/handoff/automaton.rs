@@ -150,6 +150,54 @@ pub const BLOCK_NOT_DELIVERED: &str = "block not delivered";
 /// The refusal of a proposal whose selected parent this member cannot read.
 pub const PARENT_UNAVAILABLE: &str = "parent unavailable";
 
+/// The refusal of a proposal whose selected parent this member's proof worker
+/// crashed on, or could not run for. Unlike [`PARENT_UNAVAILABLE`], no wait
+/// ends it.
+pub const PARENT_PROOF_WORKER_FAILED: &str = "proof worker failed on the parent";
+
+/// The refusal of a proposal whose selected parent this member's store cannot
+/// give: a failed read, or a damaged record.
+pub const PARENT_STORE_FAULT: &str = "parent not readable from the store";
+
+/// The refusal of a proposal whose notarized parent fails this member's own
+/// checks of it.
+pub const PARENT_FAILS_CHECKS: &str = "notarized parent fails this node's checks";
+
+/// The refusal of a re-seal whose checkpoint this member's proof worker
+/// crashed on, or could not run for.
+pub const CHECKPOINT_PROOF_WORKER_FAILED: &str = "proof worker failed on the seal checkpoint";
+
+/// The lasting fault of this member that failed a read of a selected parent
+/// with `error`; `None` when a wait may clear it.
+pub fn parent_fault(error: &QuilError) -> Option<&'static str> {
+    match error {
+        QuilError::ProofWorkerFailed(_) => Some(PARENT_PROOF_WORKER_FAILED),
+        QuilError::Store(_) | QuilError::Io(_) | QuilError::Serialization(_) => {
+            Some(PARENT_STORE_FAULT)
+        }
+        QuilError::SelectedParentInvalid(_)
+        | QuilError::Crypto(_)
+        | QuilError::InvalidArgument(_)
+        | QuilError::InvalidSignature(_) => Some(PARENT_FAILS_CHECKS),
+        _ => None,
+    }
+}
+
+/// The reason a read of a selected parent failed with `error`.
+fn parent_unread(error: &QuilError) -> &'static str {
+    unread(error, parent_fault(error).unwrap_or(PARENT_UNAVAILABLE))
+}
+
+/// Whether `reason` is a failed read of the selected parent, as
+/// [`parent_unread`] names it, that refuses the vote. A lasting fault is
+/// answered as [`PARENT_UNAVAILABLE`] is: only its name differs.
+fn is_parent_unread(reason: &str) -> bool {
+    matches!(
+        reason,
+        PARENT_UNAVAILABLE | PARENT_PROOF_WORKER_FAILED | PARENT_STORE_FAULT | PARENT_FAILS_CHECKS
+    )
+}
+
 /// Why a turn is declined when no body of its selected parent is here.
 pub const PARENT_NOT_HELD: &str = "parent body not held";
 
@@ -205,9 +253,9 @@ fn unread(error: &QuilError, otherwise: &'static str) -> &'static str {
 /// A vote's complete check.
 enum Checked {
     Known(bool),
-    /// The selected parent could not be read ([`PARENT_UNAVAILABLE`], noted),
-    /// which a wait may clear.
-    ParentUnavailable,
+    /// The selected parent could not be read ([`is_parent_unread`], noted),
+    /// which a GLOBAL state sync may clear.
+    ParentUnread(&'static str),
     /// Not decidable yet; asked again after the deferral.
     Deferred(Deferral),
 }
@@ -472,8 +520,8 @@ impl HandoffProposer {
                 format!("view {}, parent view {}", context.view, context.parent_view),
             ));
         }
-        let parent = (reader)(context)
-            .map_err(|error| (unread(&error, PARENT_UNAVAILABLE), error.to_string()))?;
+        let parent =
+            (reader)(context).map_err(|error| (parent_unread(&error), error.to_string()))?;
         let checkpoint = &parent.checkpoint;
         let differs = |what: &str| {
             (
@@ -593,8 +641,8 @@ impl HandoffProposer {
             }
             Err((reason, detail)) => {
                 self.note(Step::Verify, context, reason, detail);
-                return if reason == PARENT_UNAVAILABLE {
-                    Checked::ParentUnavailable
+                return if is_parent_unread(reason) {
+                    Checked::ParentUnread(reason)
                 } else {
                     Checked::Known(false)
                 };
@@ -680,8 +728,8 @@ impl HandoffProposer {
         let Some((_, read_tip)) = self.seal_parents.as_ref() else {
             return Err(("selected parent is a terminal seal", String::new()));
         };
-        let mut tip = read_tip(context)
-            .map_err(|error| (unread(&error, PARENT_UNAVAILABLE), error.to_string()))?;
+        let mut tip =
+            read_tip(context).map_err(|error| (parent_unread(&error), error.to_string()))?;
         // A seal can be built above privately executed data that is notarized
         // but not finalized. Requiring that data to materialize before its
         // seal can finalize leaves every later view unable to extend it.
@@ -690,8 +738,11 @@ impl HandoffProposer {
         if parent.checkpoint.frame > tip.checkpoint.frame {
             if let Some(read) = &self.read_private_checkpoint {
                 tip = read(context, &parent.checkpoint).map_err(|error| {
-                    let reason = unread(&error, "seal checkpoint unavailable");
-                    (reason, error.to_string())
+                    let otherwise = match error {
+                        QuilError::ProofWorkerFailed(_) => CHECKPOINT_PROOF_WORKER_FAILED,
+                        _ => "seal checkpoint unavailable",
+                    };
+                    (unread(&error, otherwise), error.to_string())
                 })?;
             }
         }
@@ -751,7 +802,7 @@ impl HandoffProposer {
         let Some((blocks, _)) = self
             .seal_parents
             .as_ref()
-            .filter(|_| reason == PARENT_UNAVAILABLE && context.parent.0 != self.session.genesis)
+            .filter(|_| is_parent_unread(reason) && context.parent.0 != self.session.genesis)
         else {
             return reason;
         };
@@ -773,10 +824,15 @@ impl HandoffProposer {
         };
     }
 
-    /// The wait for a vote whose parent read failed, while the probe names
-    /// a GLOBAL state sync installing ([`Self::with_behind_probe`]); `None`
-    /// refuses the vote at once, as before.
-    fn sync_wait(&self, context: ProposalContext) -> Option<std::time::Duration> {
+    /// The wait for a vote whose parent read failed for `reason`, while the
+    /// probe names a GLOBAL state sync installing
+    /// ([`Self::with_behind_probe`]); `None` refuses the vote at once, as
+    /// before.
+    fn sync_wait(
+        &self,
+        context: ProposalContext,
+        reason: &'static str,
+    ) -> Option<std::time::Duration> {
         let why = self.behind.as_ref().and_then(|probe| probe())?;
         let now = std::time::Instant::now();
         let began = {
@@ -792,7 +848,11 @@ impl HandoffProposer {
                 }
             }
         };
-        // Counted under this reason if the vote's patience runs out first.
+        // Counted under the noted reason if the vote's patience runs out
+        // first. A lasting fault keeps its own: the sync does not clear it.
+        if reason != PARENT_UNAVAILABLE {
+            return Some(GLOBAL_SYNC_WAIT);
+        }
         self.note(
             Step::Verify,
             context,
@@ -1034,8 +1094,8 @@ impl GlobalProposer for HandoffProposer {
         let verdict = match self.check(context, digest, bytes) {
             Checked::Known(verdict) => verdict,
             Checked::Deferred(deferral) => return Err(deferral),
-            Checked::ParentUnavailable => {
-                if let Some(delay) = self.sync_wait(context) {
+            Checked::ParentUnread(reason) => {
+                if let Some(delay) = self.sync_wait(context, reason) {
                     return Err(delay.into());
                 }
                 false
@@ -1081,8 +1141,8 @@ impl HandoffProposer {
                     ));
                 }
                 self.note(Step::Verify, context, reason, detail);
-                return if reason == PARENT_UNAVAILABLE {
-                    Checked::ParentUnavailable
+                return if is_parent_unread(reason) {
+                    Checked::ParentUnread(reason)
                 } else {
                     Checked::Known(false)
                 };

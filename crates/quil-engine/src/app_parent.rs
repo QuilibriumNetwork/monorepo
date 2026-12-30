@@ -12,6 +12,7 @@ use crate::cw_app_seams::{
     app_frame_digest, decode_app_frame, AppReadinessCheck, AppRequestsRootCheck,
 };
 use quil_cw_consensus::adapters::{digest_from_identity, BlockStore, Digest};
+use quil_cw_consensus::handoff::automaton::parent_fault;
 use quil_types::proto::global::AppShardFrame;
 
 use crate::private_wide::{HostSlot, WideSlots};
@@ -80,6 +81,63 @@ fn unavailable(message: impl Into<String>) -> QuilError {
 /// [`unavailable`] only until canonical execution under way ends.
 fn executing(message: impl Into<String>) -> QuilError {
     QuilError::ParentExecuting(message.into())
+}
+
+/// The error of a selected parent whose body, as held here, is no parent.
+fn invalid_parent(message: impl Into<String>) -> QuilError {
+    QuilError::SelectedParentInvalid(message.into())
+}
+
+/// The reasons of a frame's checks that say what this node lacks, not that the
+/// frame fails them: its parent frame, its GLOBAL anchor, its own state, or its
+/// own record of a recent frame.
+const CHECK_WAITS: [&str; 8] = [
+    "not at the parent frame",
+    "anchored GLOBAL frame missing",
+    "anchored GLOBAL frame not here yet",
+    "requests root not computable",
+    crate::cw_app_seams::FEE_TOTAL_NOT_HELD,
+    crate::cw_app_seams::SETTLEMENTS_NOT_HELD,
+    crate::cw_app_seams::ACCUMULATOR_NOT_HELD,
+    crate::cw_app_seams::SPENDS_NOT_HELD,
+];
+
+/// The error of a selected parent whose check failed for `reason`: a wait for
+/// what this node lacks ([`CHECK_WAITS`]), else a parent that fails it.
+fn parent_check_failed(reason: &str, detail: &str) -> QuilError {
+    let why = format!("selected parent fails proposal validation: {reason} ({detail})");
+    if CHECK_WAITS.contains(&reason) {
+        unavailable(why)
+    } else {
+        invalid_parent(why)
+    }
+}
+
+/// The error of a selected parent whose proposal validation ended in `error`.
+/// The validator reports a GLOBAL frame this node does not hold, and a
+/// timestamp ahead of its clock, as refusals. Its other callers rely on that;
+/// for a selected parent they are waits ([`refuses_frame`]).
+///
+/// [`refuses_frame`]: crate::prover_tree_syncer::refuses_frame
+fn parent_validation_failed(error: QuilError) -> QuilError {
+    match error {
+        QuilError::Crypto(_) | QuilError::InvalidArgument(_)
+            if !crate::prover_tree_syncer::refuses_frame(&error) =>
+        {
+            unavailable(error.to_string())
+        }
+        error => error,
+    }
+}
+
+/// The error to report of two bodies held under one digest: the first, but a
+/// wait before a lasting fault, as the body that waits may yet be taken.
+fn wait_before_fault(first: QuilError, next: QuilError) -> QuilError {
+    if parent_fault(&first).is_some() && parent_fault(&next).is_none() {
+        next
+    } else {
+        first
+    }
 }
 
 /// What executing one coin delivery, and one frame, adds to a branch.
@@ -606,7 +664,7 @@ impl AppParentExecutor {
                     .as_slice()
                     .try_into()
                     .map(u64::from_be_bytes)
-                    .map_err(|_| unavailable("malformed materialized cursor"))
+                    .map_err(|_| QuilError::Store("malformed materialized cursor".into()))
             })
             .transpose()?;
         let cursor = recorded.unwrap_or(0);
@@ -636,9 +694,11 @@ impl AppParentExecutor {
             .clock
             .get_shard_clock_frame(&self.filter, cursor, false)?
             .header
-            .ok_or_else(|| unavailable("materialized frame has no header"))?;
+            .ok_or_else(|| QuilError::Store("materialized frame has no header".into()))?;
         if header.frame_number != cursor || header.address != self.filter {
-            return Err(unavailable("materialized frame record is inconsistent"));
+            return Err(QuilError::Store(
+                "materialized frame record is inconsistent".into(),
+            ));
         }
         Ok(Tip {
             cursor,
@@ -1037,14 +1097,10 @@ impl AppParentExecutor {
         // for all but the first is the branch below.
         let check = |frame: &AppShardFrame, tip_child: bool| -> Result<()> {
             self.ensure_wanted(generation)?;
-            if !(self.validate)(frame)? {
-                return Err(unavailable("selected parent fails proposal validation"));
-            }
+            self.validated(frame)?;
             if tip_child {
                 if let Err((reason, detail)) = (self.canonical_check)(frame) {
-                    return Err(unavailable(format!(
-                        "selected parent fails proposal validation: {reason} ({detail})"
-                    )));
+                    return Err(parent_check_failed(reason, &detail));
                 }
             }
             Ok(())
@@ -1061,7 +1117,7 @@ impl AppParentExecutor {
         let header = chain
             .last()
             .and_then(|frame| frame.header.clone())
-            .ok_or_else(|| unavailable("selected parent has no header"))?;
+            .ok_or_else(|| invalid_parent("selected parent has no header"))?;
         // Every GLOBAL frame a frame's reward citations name is held before
         // it executes, as for canonical execution, but only once its requests
         // root passed: above the tip's child the walked body may be another
@@ -1089,6 +1145,16 @@ impl AppParentExecutor {
         Ok(walked)
     }
 
+    /// Whether a selected parent, or a body held beside it, passes proposal
+    /// validation; else why not.
+    fn validated(&self, frame: &AppShardFrame) -> Result<()> {
+        match (self.validate)(frame) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(invalid_parent("selected parent fails proposal validation")),
+            Err(error) => Err(parent_validation_failed(error)),
+        }
+    }
+
     /// Check a walked body above the tip's child as far as it can be without
     /// the branch below it: its requests root, proof cap and delivery cap. The walk may have
     /// taken another member's body, with the leader's header and other
@@ -1110,7 +1176,7 @@ impl AppParentExecutor {
         let Err((reason, detail)) = check(frame) else {
             return true;
         };
-        if let Some((alternate, bytes)) = self.alternate_body(frame, body, &check) {
+        if let Ok((alternate, bytes)) = self.alternate_body(frame, body, &check) {
             *frame = alternate;
             body.2 = bytes;
             return true;
@@ -1368,13 +1434,15 @@ impl AppParentExecutor {
                 if let Err((reason, detail)) = check(&chain[offset]) {
                     // The walk may have found no body to pass without this
                     // branch: take a body held beside it that does.
-                    let Some((alternate, bytes)) =
-                        self.alternate_body(&chain[offset], &chain_bodies[offset], &check)
-                    else {
-                        return Err(unavailable(format!(
-                            "selected parent fails proposal validation: {reason} ({detail})"
-                        )));
-                    };
+                    let (alternate, bytes) = self
+                        .alternate_body(&chain[offset], &chain_bodies[offset], &check)
+                        .map_err(|wait| {
+                            let refused = parent_check_failed(reason, &detail);
+                            match wait {
+                                Some(wait) => wait_before_fault(refused, wait),
+                                None => refused,
+                            }
+                        })?;
                     chain[offset] = alternate;
                     chain_bodies[offset].2 = bytes;
                 }
@@ -1596,29 +1664,42 @@ impl AppParentExecutor {
     /// `check`, with its bytes; at most [`MAX_WALKED_BODIES`] are tried. A
     /// body under a digest passing validation carries the leader's header (the
     /// output binds it), so only the requests and what else the header does
-    /// not cover can differ.
+    /// not cover can differ. Without one, the first wait that kept such a
+    /// body from being taken, if any did.
     fn alternate_body(
         &self,
         walked: &AppShardFrame,
         (digest, _, refused): &ChainBody,
         check: &AppRequestsRootCheck,
-    ) -> Option<(AppShardFrame, Vec<u8>)> {
-        self.blocks
-            .get()?
+    ) -> std::result::Result<(AppShardFrame, Vec<u8>), Option<QuilError>> {
+        let blocks = self.blocks.get().ok_or(None::<QuilError>)?;
+        let mut wait = None;
+        for bytes in blocks
             .candidates(digest)
             .into_iter()
             .filter(|bytes| bytes != refused)
             .take(MAX_WALKED_BODIES)
-            .find_map(|bytes| {
-                if quil_cw_consensus::handoff::Seal::is_encoding(&bytes) {
-                    return None;
+        {
+            if quil_cw_consensus::handoff::Seal::is_encoding(&bytes) {
+                continue;
+            }
+            let Some(frame) =
+                decode_app_frame(&bytes).filter(|frame| frame.header == walked.header)
+            else {
+                continue;
+            };
+            let checked = self.validated(&frame).and_then(|()| {
+                check(&frame).map_err(|(reason, detail)| parent_check_failed(reason, &detail))
+            });
+            match checked {
+                Ok(()) => return Ok((frame, bytes)),
+                Err(error) if wait.is_none() && parent_fault(&error).is_none() => {
+                    wait = Some(error);
                 }
-                let frame = decode_app_frame(&bytes)?;
-                (frame.header == walked.header
-                    && (self.validate)(&frame).unwrap_or(false)
-                    && check(&frame).is_ok())
-                .then_some((frame, bytes))
-            })
+                Err(_) => {}
+            }
+        }
+        Err(wait)
     }
 
     /// The selected parent and its unfinalized ancestors down to the child of
@@ -1680,6 +1761,8 @@ impl AppParentExecutor {
     /// a different body first under a frame's digest, which does not cover
     /// the body. When none leads there, what the walk could not read or
     /// check goes before a definitive refusal: another body may yet arrive.
+    /// Of several such errors a wait goes before a lasting fault
+    /// ([`wait_before_fault`]).
     fn walk_from(
         &self,
         walk: &mut ChainWalk<'_>,
@@ -1689,7 +1772,7 @@ impl AppParentExecutor {
         if held.is_empty() {
             return Err(unavailable("selected parent body is not available"));
         }
-        let mut unjudged = None;
+        let mut unjudged: Option<QuilError> = None;
         let mut refused = None;
         for bytes in held {
             if walk.budget == 0 {
@@ -1706,9 +1789,10 @@ impl AppParentExecutor {
                     }
                 }
                 Err(error) => {
-                    if unjudged.is_none() {
-                        unjudged = Some(error);
-                    }
+                    unjudged = Some(match unjudged {
+                        Some(first) => wait_before_fault(first, error),
+                        None => error,
+                    });
                 }
             }
         }
@@ -1730,12 +1814,12 @@ impl AppParentExecutor {
         if quil_cw_consensus::handoff::Seal::is_encoding(&bytes) {
             return Err(unavailable("selected parent body is a terminal seal"));
         }
-        let frame =
-            decode_app_frame(&bytes).ok_or_else(|| unavailable("undecodable selected parent"))?;
+        let frame = decode_app_frame(&bytes)
+            .ok_or_else(|| invalid_parent("undecodable selected parent"))?;
         let header = frame
             .header
             .as_ref()
-            .ok_or_else(|| unavailable("selected parent has no header"))?;
+            .ok_or_else(|| invalid_parent("selected parent has no header"))?;
         let tip = walk.tip;
         let refused = Refused {
             depth: *walk

@@ -14,7 +14,10 @@
 //! the two is not counted; one that sends none leaves the wait unknown.
 
 use quil_cw_consensus::adapters::{Liveness, BODY_WAIT};
-use quil_cw_consensus::handoff::automaton::BLOCK_NOT_DELIVERED;
+use quil_cw_consensus::handoff::automaton::{
+    BLOCK_NOT_DELIVERED, CHECKPOINT_PROOF_WORKER_FAILED, PARENT_FAILS_CHECKS,
+    PARENT_PROOF_WORKER_FAILED, PARENT_STORE_FAULT,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -58,6 +61,22 @@ const GLOBAL_ACTION: &str = "this worker refuses proposals mostly because this n
 const DISK_ACTION: &str = "this worker refuses proposals mostly because it has not applied their \
     parent frame yet, so it applies frames late: check this node's disk (fsync latency, free \
     space) and CPU; 'refused' in 'this worker refused some proposals' lines names the reasons";
+const RECORDS_ACTION: &str =
+    "this worker refuses proposals mostly because it does not hold its own \
+    record of an earlier frame (refused_mostly names which), so it cannot check what they declare; \
+    it makes these records as it applies frames: if this line repeats, report it with its shard to \
+    the maintainer";
+const PROOF_WORKER_ACTION: &str = "this worker refuses proposals mostly because this node's proof \
+    worker crashed or could not run on what they build on: check the kernel log for an \
+    out-of-memory kill, then this node's free memory and its proofWorker settings; if neither \
+    explains it, report this line with its shard to the maintainer";
+const STORE_ACTION: &str =
+    "this worker refuses proposals mostly because it cannot read their parent \
+    from its store: check the disk for errors, its free space and the store's file permissions; if \
+    all are in order, report this line with its shard to the maintainer";
+const PARENT_CHECKS_ACTION: &str = "this worker refuses proposals mostly because their parent, as \
+    this node holds it, fails this node's own checks: check that this node runs the current \
+    release, then report this line with its shard to the maintainer";
 const OTHER_ACTION: &str = "refused_mostly names a reason other than a missing body, this node's \
     GLOBAL view or a frame not applied yet: if it repeats, report this line with its shard to the \
     maintainer";
@@ -76,6 +95,14 @@ enum Cause {
     GlobalView,
     /// A parent frame this worker has not applied yet: disk and CPU.
     Apply,
+    /// This worker's own record of an earlier frame, which it does not hold.
+    Records,
+    /// A proof worker that crashed or could not run.
+    ProofWorker,
+    /// A parent this node's store cannot give.
+    Store,
+    /// A notarized parent that fails this node's checks.
+    ParentChecks,
     /// The proposal's contents or the session.
     Other,
 }
@@ -90,6 +117,10 @@ fn cause(reason: &str) -> Cause {
         | quil_cw_consensus::handoff::automaton::PARENT_EXECUTING
         | "covered shard data not staged"
         | "no state to check proposals against" => Cause::Apply,
+        PARENT_PROOF_WORKER_FAILED | CHECKPOINT_PROOF_WORKER_FAILED => Cause::ProofWorker,
+        PARENT_STORE_FAULT => Cause::Store,
+        PARENT_FAILS_CHECKS => Cause::ParentChecks,
+        reason if crate::cw_app_seams::is_record_not_held(reason) => Cause::Records,
         _ => Cause::Other,
     }
 }
@@ -560,6 +591,10 @@ fn share_action(refused: &Refusals, late: &LateBodies) -> &'static str {
         Some(Cause::Link) => LINK_ACTION,
         Some(Cause::GlobalView) => GLOBAL_ACTION,
         Some(Cause::Apply) => DISK_ACTION,
+        Some(Cause::Records) => RECORDS_ACTION,
+        Some(Cause::ProofWorker) => PROOF_WORKER_ACTION,
+        Some(Cause::Store) => STORE_ACTION,
+        Some(Cause::ParentChecks) => PARENT_CHECKS_ACTION,
         Some(Cause::Other) => OTHER_ACTION,
     }
 }
@@ -817,6 +852,24 @@ mod tests {
             assert!(
                 share_action(&mix(&[(reason, 3), (BLOCK_NOT_DELIVERED, 2)]), &none) == DISK_ACTION,
                 "an unapplied parent frame points at the disk: {reason}"
+            );
+        }
+        // A lasting fault of this node, or a record it lacks. Control:
+        // `QUIL_MUTATION_SHARE_NAMES_NO_FAULT`.
+        for (reason, action) in [
+            (PARENT_PROOF_WORKER_FAILED, PROOF_WORKER_ACTION),
+            (CHECKPOINT_PROOF_WORKER_FAILED, PROOF_WORKER_ACTION),
+            (PARENT_STORE_FAULT, STORE_ACTION),
+            (PARENT_FAILS_CHECKS, PARENT_CHECKS_ACTION),
+            (crate::cw_app_seams::FEE_TOTAL_NOT_HELD, RECORDS_ACTION),
+            (crate::cw_app_seams::SETTLEMENTS_NOT_HELD, RECORDS_ACTION),
+            (crate::cw_app_seams::ACCUMULATOR_NOT_HELD, RECORDS_ACTION),
+            (crate::cw_app_seams::SPENDS_NOT_HELD, RECORDS_ACTION),
+        ] {
+            assert_eq!(
+                share_action(&mix(&[(reason, 3), (BLOCK_NOT_DELIVERED, 2)]), &none),
+                action,
+                "{reason}"
             );
         }
         assert_eq!(

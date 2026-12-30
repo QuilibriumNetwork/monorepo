@@ -24,6 +24,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use quil_cw_consensus::adapters::{Decisions, ViewSigners};
+use quil_cw_consensus::handoff::automaton::{
+    CHECKPOINT_PROOF_WORKER_FAILED, PARENT_EXECUTING, PARENT_FAILS_CHECKS,
+    PARENT_PROOF_WORKER_FAILED, PARENT_STORE_FAULT,
+};
 
 use crate::app_engine::SILENT_LISTED;
 
@@ -67,7 +71,8 @@ pub(crate) const PARENT_UNAVAILABLE: &str = "parent unavailable";
 /// What an operator does about a stall this member causes by refusing.
 const THIS_NODE_ACTION: &str = "own_refused says why: 'not at the parent frame' and 'anchored GLOBAL frame missing' \
      mean this worker has not applied the parent frame or its GLOBAL anchor yet (check its proof verification and \
-     catch-up lines); other reasons name the proposal's contents: report this line with its shard to the \
+     catch-up lines); a reason ending in 'not held' means it lacks its own record of an earlier frame, which it \
+     makes as it applies frames; other reasons name the proposal's contents: report this line with its shard to the \
      maintainer; holding_back also names the other members that hold back";
 
 /// The same, when every refusal is [`PARENT_UNAVAILABLE`] or a parent still
@@ -80,21 +85,51 @@ const PARENT_WAIT_ACTION: &str = "own_refused names only the parent: this worker
      this line with its shard to the maintainer only if the stall lasts over 15 minutes; holding_back also names \
      the other members that hold back";
 
+/// The same, when a refusal names a crash of this node's proof worker.
+const PROOF_WORKER_ACTION: &str = "own_refused counts votes refused because this node's proof worker crashed or \
+     could not run; if it was the last refusal, last_refused gives the worker's error after 'token proof worker'; \
+     this is a fault of this node, not a wait, and it can repeat every view until its cause is fixed: check the \
+     kernel log for an out-of-memory kill, then this node's free memory and its proofWorker settings; if neither \
+     explains it, report this line with its shard to the maintainer; holding_back also names the other members \
+     that hold back";
+
+/// The same, when a refusal names a parent this node's store cannot give.
+const STORE_ACTION: &str = "own_refused counts votes refused because this node could not read the parent from its \
+     store; if it was the last refusal, last_refused gives the store's error; this is a fault of this node, not a \
+     wait: check the disk for errors, its free space and the store's file permissions; if all are in order, report \
+     this line with its shard to the maintainer; holding_back also names the other members that hold back";
+
+/// The same, when a refusal names a notarized parent failing this node's
+/// checks.
+const PARENT_CHECKS_ACTION: &str = "own_refused counts votes refused because the parent, as this node holds it, \
+     fails this node's own checks although other members notarized it; if it was the last refusal, last_refused \
+     names the check; this is not a wait: the copy held here fails again every view; check that this node runs the \
+     current release, then report this line with its shard to the maintainer; holding_back also names the other \
+     members that hold back";
+
 impl OwnDecisions {
     pub(crate) fn refused_total(&self) -> u64 {
         self.refused.values().sum()
     }
 
-    /// The action text of a stall caused by this member's refusals: a wait
-    /// when every refusal is an unreadable parent, else the generic text.
+    /// The action text of a stall caused by this member's refusals: a lasting
+    /// fault of this node when any refusal names one, a wait when every
+    /// refusal is an unreadable parent, else the generic text.
     pub(crate) fn refusal_action(&self) -> &'static str {
-        let waiting = self.refused.keys().all(|r| {
-            [
-                PARENT_UNAVAILABLE,
-                quil_cw_consensus::handoff::automaton::PARENT_EXECUTING,
-            ]
-            .contains(r)
-        });
+        let named = |reason: &str| self.refused.contains_key(reason);
+        if named(PARENT_PROOF_WORKER_FAILED) || named(CHECKPOINT_PROOF_WORKER_FAILED) {
+            return PROOF_WORKER_ACTION;
+        }
+        if named(PARENT_STORE_FAULT) {
+            return STORE_ACTION;
+        }
+        if named(PARENT_FAILS_CHECKS) {
+            return PARENT_CHECKS_ACTION;
+        }
+        let waiting = self
+            .refused
+            .keys()
+            .all(|r| [PARENT_UNAVAILABLE, PARENT_EXECUTING].contains(r));
         if waiting {
             PARENT_WAIT_ACTION
         } else {
@@ -858,6 +893,51 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(mixed.refusal_action(), THIS_NODE_ACTION);
+    }
+
+    /// A lasting fault of this node among the refusals names itself, never a
+    /// wait, whatever was refused beside it; a busy proof worker still reads
+    /// as a wait. Control: `QUIL_MUTATION_FAULT_BEHIND_WAIT`.
+    #[test]
+    fn a_stall_with_a_lasting_fault_among_its_refusals_is_no_wait() {
+        let action = |refused: &[(&'static str, u64)]| {
+            OwnDecisions {
+                refused: refused.iter().copied().collect(),
+                ..Default::default()
+            }
+            .refusal_action()
+        };
+        for (fault, own, says) in [
+            (
+                PARENT_PROOF_WORKER_FAILED,
+                PROOF_WORKER_ACTION,
+                "proof worker crashed",
+            ),
+            (
+                CHECKPOINT_PROOF_WORKER_FAILED,
+                PROOF_WORKER_ACTION,
+                "proof worker crashed",
+            ),
+            (PARENT_STORE_FAULT, STORE_ACTION, "check the disk"),
+            (
+                PARENT_FAILS_CHECKS,
+                PARENT_CHECKS_ACTION,
+                "runs the current release",
+            ),
+        ] {
+            assert!(own.contains(says), "{own}");
+            assert!(own.contains("not a wait") && !own.contains("ends by itself"));
+            for beside in [
+                PARENT_UNAVAILABLE,
+                PARENT_EXECUTING,
+                "not at the parent frame",
+            ] {
+                assert_eq!(action(&[(fault, 1), (beside, 9)]), own, "{fault}, {beside}");
+            }
+            assert_eq!(action(&[(fault, 1)]), own, "{fault}");
+        }
+        // A busy or timed-out proof worker is counted under this reason.
+        assert_eq!(action(&[(PARENT_EXECUTING, 3)]), PARENT_WAIT_ACTION);
     }
 
     /// A member whose own gate is shut never votes: its stall names the gate

@@ -168,6 +168,15 @@ fn token_rig(cited: Option<&GlobalFrame>, worker: std::path::PathBuf, wall: Dura
 
 /// [`token_rig`] over a configured `verifier`.
 fn token_rig_over(cited: Option<&GlobalFrame>, verifier: WorkerVerifier) -> Rig {
+    token_rig_under(TokenPolicy::for_network(0), cited, verifier)
+}
+
+/// [`token_rig_over`] under `policy`.
+fn token_rig_under(
+    policy: TokenPolicy,
+    cited: Option<&GlobalFrame>,
+    verifier: WorkerVerifier,
+) -> Rig {
     let mut rig = rig();
     let txn = rig.clock.new_transaction(false).unwrap();
     if let Some(frame) = cited {
@@ -189,7 +198,7 @@ fn token_rig_over(cited: Option<&GlobalFrame>, verifier: WorkerVerifier) -> Rig 
             .unwrap()
             .with_global_clock_store(rig.clock.clone())
             .unwrap()
-            .with_token_worker(TokenPolicy::for_network(0), verifier)
+            .with_token_worker(policy, verifier)
             .unwrap(),
     );
     set_execution_free_bytes(Some(MIN_HELD_VIEW_FREE_BYTES));
@@ -918,6 +927,16 @@ fn shield_requests_paying(
     count: u8,
     exits: &[u8],
 ) -> (Rig, Vec<MessageBundle>, Vec<LegacyCoin>, tempfile::TempDir) {
+    shield_requests_under(TokenPolicy::for_network(0), fee, count, exits)
+}
+
+/// [`shield_requests_paying`], the rig under `policy`.
+fn shield_requests_under(
+    policy: TokenPolicy,
+    fee: u128,
+    count: u8,
+    exits: &[u8],
+) -> (Rig, Vec<MessageBundle>, Vec<LegacyCoin>, tempfile::TempDir) {
     use quil_execution::token_intrinsic::{legacy_migration, materialize as made};
     use quil_lattice_ct::confidential::{
         relation::membership::IDENTITY_BYTES,
@@ -943,8 +962,8 @@ fn shield_requests_paying(
         .unwrap()
         .with_shared_admission(dir.path().join(SLOTS))
         .unwrap();
-    let rig = token_rig_over(None, verifier);
-    let network = TokenPolicy::for_network(0).network;
+    let rig = token_rig_under(policy, None, verifier);
+    let network = policy.network;
     let application = quil_execution::domains::QUIL_TOKEN;
     let private = [23; 57];
     let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
@@ -997,8 +1016,20 @@ fn shield_requests_paying(
 
 /// [`shield_requests`] as the one frame of a chain.
 fn shields(count: u8, exits: &[u8]) -> Shields {
-    let (rig, requests, coins, dir) = shield_requests(count, exits);
-    let (mut frame, _) = parent(&rig, cf::ANCHOR);
+    shields_under(TokenPolicy::for_network(0), cf::ANCHOR, 2, count, exits)
+}
+
+/// [`shields`] whose execution gets as far as their proofs: a frame skips a
+/// shield that pays less than its price, before its proof. Without an anchor
+/// that price is one unit a byte.
+fn payable_shields(policy: TokenPolicy, count: u8, exits: &[u8]) -> Shields {
+    shields_under(policy, 0, 1 << 24, count, exits)
+}
+
+/// Shields that each pay `fee`, the rig under `policy`, the frame at `anchor`.
+fn shields_under(policy: TokenPolicy, anchor: u64, fee: u128, count: u8, exits: &[u8]) -> Shields {
+    let (rig, requests, coins, dir) = shield_requests_under(policy, fee, count, exits);
+    let (mut frame, _) = parent(&rig, anchor);
     frame.requests = requests;
     let selected = offer(&rig, &frame);
     Shields {
@@ -1208,16 +1239,38 @@ fn verifications_refused_by_a_busy_worker_end_the_call_as_busy() {
 /// The vote over a chain whose proofs the worker answers with `exits`; with
 /// `taken`, another process holds its slot. `None`: it waits.
 fn vote_over_ten_shields(exits: &[u8], taken: bool) -> Option<bool> {
-    use quil_cw_consensus::adapters::{GlobalProposer as _, ProposalContext};
-    let mut shields = shields(10, exits);
-    shields.coins_made_by_the_chain(|_| ());
-    let rig = &shields.chain;
+    vote_over(&mut shields(10, exits), taken).0
+}
+
+/// A voter over `shields`' chain, and what it notes.
+fn shields_voter(
+    shields: &Shields,
+) -> (
+    crate::cw_app_seams::AppSeamProposer,
+    Arc<quil_cw_consensus::adapters::Liveness>,
+) {
+    let (rig, liveness) = (&shields.chain, Arc::default());
     let voter = seam(
         rig,
         leader(rig, rig.clock.clone()),
         shields.executor.clone(),
         Arc::new(Sent::default()),
-    );
+    )
+    .with_liveness(Some(Arc::clone(&liveness)));
+    (voter, liveness)
+}
+
+/// [`vote_over_ten_shields`] over the chain of `shields`; what the voter
+/// counts as refused if that vote was its last answer in the view; and how
+/// often the execution left proofs for after its view.
+fn vote_over(
+    shields: &mut Shields,
+    taken: bool,
+) -> (Option<bool>, quil_cw_consensus::adapters::Decisions, usize) {
+    use quil_cw_consensus::adapters::{GlobalProposer as _, ProposalContext};
+    let steps = shields.coins_made_by_the_chain(|_| ());
+    let (voter, liveness) = shields_voter(shields);
+    let rig = &shields.chain;
     // Never checked: no vote gets past the parent.
     let child = AppShardFrame {
         header: Some(FrameHeader {
@@ -1239,9 +1292,121 @@ fn vote_over_ten_shields(exits: &[u8], taken: bool) -> Option<bool> {
     };
     let _slot = taken.then(|| shields.take_slot());
     let digest = app_frame_digest(&child).unwrap();
-    voter
+    let vote = voter
         .verify_or_defer(context, digest, Some(prost::Message::encode_to_vec(&child)))
-        .ok()
+        .ok();
+    liveness.settle(
+        quil_cw_consensus::adapters::Step::Verify,
+        context.view,
+        false,
+    );
+    (vote, liveness.decisions(), count(&steps, Step::Residual))
+}
+
+/// The one refusal in `refused`, by its reason, with the action of a stall it
+/// causes.
+pub(super) fn only_refusal(
+    decided: &quil_cw_consensus::adapters::Decisions,
+) -> (&'static str, &'static str) {
+    let own = crate::app_stall::OwnDecisions {
+        refused: decided.refused.clone(),
+        ..Default::default()
+    };
+    let reasons: Vec<_> = decided.refused.iter().collect();
+    let [(reason, 1)] = reasons[..] else {
+        panic!("not one refusal: {reasons:?}");
+    };
+    (reason, own.refusal_action())
+}
+
+/// A vote refused because the proof worker crashed names the crash, on a proof
+/// checked in the execution as on one left for after it, and its stall is no
+/// wait. Control: `QUIL_MUTATION_CRASH_READS_AS_WAIT`.
+#[test]
+fn a_vote_refused_by_a_crashed_proof_worker_names_the_crash() {
+    for (count, released) in [(1u8, 0), (10, 1)] {
+        let (vote, decided, residual) = vote_over(
+            &mut payable_shields(TokenPolicy::for_network(0), count, &[1]),
+            false,
+        );
+        assert_eq!(vote, Some(false), "{count} shields");
+        assert_eq!(residual, released, "proofs of {count} left for later");
+        let (reason, action) = only_refusal(&decided);
+        assert!(!action.contains("ends by itself"), "{action}");
+        assert!(
+            action.contains("crashed"),
+            "crash not named: {:?}",
+            decided.last_refused
+        );
+        assert_eq!(reason, "proof worker failed on the parent");
+        let last = decided.last_refused.expect("refused");
+        assert!(format!("{last:?}").contains("UnexpectedExit"), "{last:?}");
+    }
+}
+
+/// The child an honest leader builds over the chain of one shield. Its own
+/// verdict on the proof is kept under another native budget, so a voter in
+/// this process still has the proof to verify.
+fn honest_child_of_one_shield() -> (Digest, AppShardFrame) {
+    let mut policy = TokenPolicy::for_network(0);
+    policy.native_budget.max_native_bytes -= 1;
+    let mut led = payable_shields(policy, 1, &[80]);
+    led.coins_made_by_the_chain(|_| ());
+    let prepared = led.prepare().unwrap();
+    let child = child_with(&led.chain, &prepared, led.selected, RANK + 1, 0, &[]);
+    (led.selected, child)
+}
+
+/// A proof the busy worker refuses in the execution itself, not among those
+/// left for after it, leaves the vote waiting: asked again in the same view
+/// once the worker is free, it is given. Control:
+/// `QUIL_MUTATION_BUSY_REFUSES`.
+#[test]
+fn a_vote_whose_proof_is_refused_busy_in_the_execution_is_given_once_it_is_free() {
+    use quil_cw_consensus::adapters::{GlobalProposer as _, ProposalContext};
+    let (selected, child) = honest_child_of_one_shield();
+    let mut shields = payable_shields(TokenPolicy::for_network(0), 1, &[80]);
+    assert_eq!(shields.selected, selected, "setup: one chain for both");
+    let steps = shields.coins_made_by_the_chain(|_| ());
+    let (voter, liveness) = shields_voter(&shields);
+    let context = ProposalContext {
+        epoch: 0,
+        view: RANK + 1,
+        parent_view: RANK,
+        parent: selected,
+        leader: None,
+    };
+    let ask = || {
+        voter.verify_or_defer(
+            context,
+            app_frame_digest(&child).unwrap(),
+            Some(prost::Message::encode_to_vec(&child)),
+        )
+    };
+    let slot = shields.take_slot();
+    for asked in 1..=2 {
+        let Err(deferral) = ask() else {
+            liveness.settle(
+                quil_cw_consensus::adapters::Step::Verify,
+                context.view,
+                false,
+            );
+            panic!("a busy worker refused the vote: {:?}", liveness.decisions());
+        };
+        assert!(deferral.until_view_end, "{deferral:?}");
+        let why = deferral.why.unwrap_or_default();
+        assert!(
+            why.contains(quil_execution::token_intrinsic::PROOF_WORKER_BUSY),
+            "{why}"
+        );
+        assert_eq!(count(&steps, Step::Capture), asked, "executions");
+        assert_eq!(count(&steps, Step::Residual), 0, "refused in the execution");
+    }
+    assert_eq!(shields.runs(), 0);
+    drop(slot);
+    let vote = ask();
+    assert_eq!(vote, Ok(true), "{:?}", liveness.decisions());
+    assert_eq!(shields.runs(), 1, "the voter verified the proof itself");
 }
 
 /// A crashing worker refuses the vote at once, as any failed execution does.
