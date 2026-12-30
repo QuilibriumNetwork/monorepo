@@ -3074,7 +3074,14 @@ where
         .map(|header| header.state_roots.clone())
         .unwrap_or_default();
     recovery_phase("installing_leaves");
-    Ok(if syncer.sync_shard_tree(filter, &expected_roots).await? {
+    // The anchor is authenticated and not behind the frame materialized here:
+    // a leaf its state lacks is foreign, and one kept fails its roots for good.
+    let removed = syncer.replace_shard_tree(filter, &expected_roots).await?;
+    if let Some(removed @ 1..) = removed {
+        tracing::info!(filter = %hex::encode(filter), anchor_frame = height(&anchor), removed,
+            "removed records the shard's checkpoint does not have from this worker's store");
+    }
+    Ok(if removed.is_some() {
         ShardSyncResult::Anchored {
             anchor,
             predecessor,

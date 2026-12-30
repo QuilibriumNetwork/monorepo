@@ -896,8 +896,45 @@ async fn a_rewind_that_cannot_read_the_root_index_does_not_take_its_state_for_ab
     assert_eq!(rewound, ShardRewind::Held { removed: 1 });
 }
 
-/// The callers that install a base or a checkpoint remove nothing: the
-/// local leaf past the state stays, and they ask for neither step.
+/// A bootstrap makes the shard's state its authenticated checkpoint's: leaves
+/// that state lacks go, and the sibling's stay.
+#[tokio::test]
+async fn a_checkpoint_install_sheds_the_leaves_its_state_lacks() {
+    let store = db();
+    let local = local(&store, false);
+    let target = roots_of(&archive());
+    let syncer = Trees::new(&local, Some(archive()));
+    let synced = sync_shard_from_latest(&syncer, &filter(), None, &[], Some(TIP), |_, _| async {
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(synced, ShardSyncResult::Anchored { .. }),
+        "EXTRA-LEAF-KEPT: the checkpoint is not installed"
+    );
+    assert_restored(&local, &target);
+}
+
+/// A checkpoint validation refuses removes nothing.
+#[tokio::test]
+async fn a_refused_checkpoint_removes_no_leaf() {
+    let store = db();
+    let local = local(&store, false);
+    let before = roots_of(&local);
+    let syncer = Trees::new(&local, Some(archive()));
+    let synced = sync_shard_from_latest(&syncer, &filter(), None, &[], Some(TIP), |_, _| async {
+        Ok(false)
+    })
+    .await
+    .unwrap();
+    assert_eq!(syncer.calls(), [""; 0], "REFUSED-CHECKPOINT-SYNCED");
+    assert!(matches!(synced, ShardSyncResult::NotReady(_)));
+    assert_eq!(roots_of(&local), before);
+}
+
+/// The callers that install a base remove nothing: the local leaf past the
+/// state stays, and they ask for neither step.
 #[tokio::test]
 async fn the_other_syncs_of_a_shard_remove_nothing() {
     let store = db();
@@ -919,12 +956,8 @@ async fn the_other_syncs_of_a_shard_remove_nothing() {
     .await;
     let _ = sync_pinned_origins(&syncer, &origins).await;
     let _ = sync_origins(&syncer, &filter, &[]).await;
-    let _ = sync_shard_from_latest(&syncer, &filter, None, &[], Some(TIP), |_, _| async {
-        Ok(true)
-    })
-    .await;
 
-    assert_eq!(syncer.calls(), ["sync"; 5], "REMOVES");
+    assert_eq!(syncer.calls(), ["sync"; 4], "REMOVES");
     for leaf in [3, 4, 5] {
         assert_eq!(
             local.get_vertex_data(&inside(leaf)),
