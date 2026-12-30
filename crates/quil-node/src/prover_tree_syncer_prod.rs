@@ -1363,6 +1363,33 @@ impl ProdProverTreeSyncer {
         })
     }
 
+    /// Whole GLOBAL frames from this syncer's archives, for the deliveries of
+    /// a cluster worker (whose archives are discovered through its master).
+    pub fn global_delivery_source(
+        self: &Arc<Self>,
+    ) -> quil_engine::app_engine::GlobalDeliverySource {
+        let syncer = self.clone();
+        let rotation = Arc::new(crate::storage_history::Rotation::default());
+        Arc::new(move |number, wanted| {
+            let (syncer, rotation) = (syncer.clone(), rotation.clone());
+            Box::pin(async move {
+                // Resolving discovers the master's archives on first use.
+                let addr = syncer.resolve_addr().await.ok()?;
+                let endpoints = match syncer.archive_pool.as_ref() {
+                    Some(pool) => pool.archives().await,
+                    None => vec![addr],
+                };
+                crate::storage_history::global_requests_from_endpoints(
+                    rotation.next(&endpoints),
+                    &syncer.falcon_signing_key,
+                    number,
+                    wanted,
+                )
+                .await
+            })
+        })
+    }
+
     /// Whom its archives' shares follow.
     fn picker(&self) -> Arc<dyn ArchivePicker> {
         Arc::new(PoolArchives(self.archive_pool.clone()))

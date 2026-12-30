@@ -704,10 +704,13 @@ fn a_private_parents_leader_reads_the_fetched_operations() {
         .delivery_operations
         .hold_for_test(&source, 7, &bytes);
     for (name, leader) in [("canonical", canonical.as_ref()), ("private", &private)] {
-        let operation =
-            leader
-                .delivery_operations
-                .operation(leader.clock_store.as_ref(), &source, 7, &tx_id);
+        let operation = leader.delivery_operations.operation(
+            leader.clock_store.as_ref(),
+            leader.global_anchor_store.as_ref(),
+            &source,
+            7,
+            &tx_id,
+        );
         assert_eq!(
             operation,
             Some((0x0512, bytes.to_vec())),

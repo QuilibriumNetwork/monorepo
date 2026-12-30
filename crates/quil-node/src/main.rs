@@ -85,6 +85,9 @@ mod runtime_heartbeat;
 mod required_anchor_tests;
 
 #[cfg(test)]
+mod delivery_wiring_tests;
+
+#[cfg(test)]
 mod fh_anchor_repro_tests;
 
 /// The worker count storage memory policy sizes by: a master running its

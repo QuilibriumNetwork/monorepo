@@ -383,6 +383,7 @@ pub(crate) async fn start(
             ));
             worker_node =
                 worker_node.with_outgoing_history_source(prod_syncer.outgoing_history_source());
+            worker_node = with_delivery_sources(worker_node, &prod_syncer);
             quil_engine::storage_snapshot::install_remote(prod_syncer.storage_snapshot_remote(
                 crate::prover_tree_syncer_prod::snapshot_scratch_dir(&db_path),
                 tokio::runtime::Handle::current(),
@@ -391,22 +392,7 @@ pub(crate) async fn start(
                 crate::prover_tree_syncer_prod::storage_labels_dir(&db_path),
             );
             let syncer: Arc<dyn quil_engine::prover_tree_syncer::ProverTreeSyncer> = prod_syncer;
-            let delivery_syncer = syncer.clone();
-            worker_node = worker_node
-                .with_delivery_frame_source(Arc::new(move |filter, number| {
-                    let syncer = delivery_syncer.clone();
-                    Box::pin(async move {
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(10),
-                            syncer.get_app_shard_frame(&filter, number),
-                        )
-                        .await
-                        .ok()?
-                        .ok()
-                        .flatten()
-                    })
-                }))
-                .with_prover_tree_syncer(syncer);
+            worker_node = worker_node.with_prover_tree_syncer(syncer);
         }
     } else {
         warn!("worker has no mTLS seed — prover-tree sync will be unavailable");
@@ -745,6 +731,32 @@ fn mark_worker_store(clock: &quil_store::RocksClockStore, core_id: u32) {
              and its committee cannot form; check this worker's store"
         );
     }
+}
+
+/// Gives a cluster worker's `node` where its engines fetch the sources of
+/// their shard's pending deliveries: a shard's frame, and GLOBAL's, both as
+/// `syncer` reaches the archives.
+pub(crate) fn with_delivery_sources(
+    node: quil_engine::worker_node::WorkerOnlyNode,
+    syncer: &Arc<crate::prover_tree_syncer_prod::ProdProverTreeSyncer>,
+) -> quil_engine::worker_node::WorkerOnlyNode {
+    use quil_engine::prover_tree_syncer::ProverTreeSyncer as _;
+    let global = syncer.global_delivery_source();
+    let syncer = syncer.clone();
+    node.with_global_delivery_source(global)
+        .with_delivery_frame_source(Arc::new(move |filter, number| {
+            let syncer = syncer.clone();
+            Box::pin(async move {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    syncer.get_app_shard_frame(&filter, number),
+                )
+                .await
+                .ok()?
+                .ok()
+                .flatten()
+            })
+        }))
 }
 
 /// The tree syncer of a cluster worker process: it discovers archives

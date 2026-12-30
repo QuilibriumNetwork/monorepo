@@ -158,7 +158,7 @@ fn token_fixture_with(key: &[u8], worker: Option<WorkerVerifier>) -> Fixture {
 
 /// [`token_fixture_with`], its genesis holding what `seed` writes in place
 /// of the owner's legacy coin.
-fn token_fixture_seeded(
+pub(super) fn token_fixture_seeded(
     key: &[u8],
     worker: Option<WorkerVerifier>,
     seed: impl FnOnce(&Arc<quil_hypergraph::HypergraphCrdt>),
