@@ -23,9 +23,9 @@ use super::ChainCopy;
 pub(super) const MAX_FOLDED_RUNS_PER_SHARD: usize = 1024;
 
 /// Frames inside a shard's folded runs whose identity is kept because a vote
-/// asked for their header ([`FoldedRuns::enter_at`]), 40 bytes each: well
-/// above the headers of one shard a proposal carries. Past it the one asked
-/// for first is forgotten, until a vote asks for it again.
+/// asked for their header or a leader wanted it ([`FoldedRuns::enter_at`]),
+/// 40 bytes each: well above the headers of one shard a proposal carries.
+/// Past it the one asked for first is forgotten, until it is asked for again.
 pub(super) const MAX_ENTERED_FRAMES_PER_SHARD: usize = 64;
 
 /// Frames `first` through the run's last, each the parent the one above

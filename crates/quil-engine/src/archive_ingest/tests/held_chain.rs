@@ -539,6 +539,41 @@ async fn an_idle_shard_a_leader_cannot_tell_of_is_looked_into() {
     );
 }
 
+/// No vote asks and no newer frame arrives: a header the leader wants whose
+/// frame lies inside a folded run is settled by the next look into the
+/// headers it wants, several of one shard one look after the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leaders_header_inside_a_folded_run_is_counted_once_looked_into() {
+    let inside = [CURSOR + PAST, CURSOR + 2 * PAST];
+    let mut held = Held::at_cursor(CURSOR + FAR, &[]);
+    held.admit_all();
+    let bodies = held.ingest.held_bodies();
+    for at in inside {
+        let need = header_need(held.frame(at).header.as_ref().unwrap(), false);
+        assert_eq!(
+            bodies.other_copy(&need),
+            Some(HeldMismatch::Unknown(at)),
+            "premise: inside a run"
+        );
+        assert_eq!(bodies.frames_held_for(&need), None, "premise: not counted");
+        held.ingest.look_into_wanted();
+        assert_eq!(
+            bodies.frames_held_for(&need),
+            Some(at - CURSOR),
+            "wanted_header_unknown: the header of {at}, looked into inside a folded run"
+        );
+        assert!(
+            !bodies.lock().wanted.contains_key(&held.filter),
+            "a header that can be proposed is wanted no more"
+        );
+    }
+    assert_eq!(
+        bodies.lock().folded[&held.filter].len(),
+        1,
+        "the run stays whole"
+    );
+}
+
 /// At the bound of folded runs nothing is read back, as that would only
 /// forget another run. Once the cursor passes runs it is, and the header
 /// above them is counted.
