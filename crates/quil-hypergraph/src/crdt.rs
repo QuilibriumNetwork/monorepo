@@ -9355,6 +9355,58 @@ impl HypergraphCrdt {
         Some(versions)
     }
 
+    /// Whether retention removed a part of the added vertices or hyperedges
+    /// under `bits` at `versions` ([`Self::snapshot_versions`], which reads
+    /// only the way to `bits`): a node, a value or a blob. Then this store does
+    /// not hold that state, and another node may. A missing part that the
+    /// phase's head names too is damage and not reported here: a read of the
+    /// state fails on it ([`Forest::app_subtree_pruned`], and its cost).
+    pub fn snapshot_pruned(
+        &self,
+        app: &[u8; 32],
+        bits: &[bool],
+        versions: &[Option<u64>; 4],
+    ) -> Result<bool> {
+        let shard = ShardKey {
+            l1: crate::addressing::get_bloom_filter_indices(app, 256, 3),
+            l2: *app,
+        };
+        // A copy, so that the walk holds up no writer.
+        let forest = self
+            .forest
+            .read()
+            .map_err(|_| QuilError::ExecutionUnavailable("forest lock poisoned".into()))?
+            .clone();
+        for phase_idx in [0, 2] {
+            let Some(version) = versions[phase_idx] else {
+                continue;
+            };
+            let head = self
+                .resolve_phase_version_checked(&forest, app, phase_idx)?
+                .unwrap_or(version);
+            let (set, phase) = PHASE_STR[phase_idx];
+            let blob_held = |key: &[u8; 32], version: u64, value: &[u8]| {
+                let id = [app.as_slice(), key].concat();
+                let blob = self
+                    .store
+                    .load_vertex_underlying_at(set, phase, &shard, &id, version)?;
+                Ok(blob.is_some_and(|blob| !blob.is_empty())
+                    || quil_forest::vertex_leaf_size(value) == 0)
+            };
+            let pruned = forest
+                .app_subtree_pruned(app, PHASES[phase_idx], version, head, bits, &blob_held)
+                .map_err(|e| {
+                    QuilError::ExecutionUnavailable(format!(
+                        "phase {phase_idx} at version {version}: {e}"
+                    ))
+                })?;
+            if pruned {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The committed versions of `app`'s unified vertex and hyperedge add
     /// trees, by phase index, one absent when nothing was ever added to it.
     /// A head whose root the store does not hold is an error.
@@ -11067,6 +11119,167 @@ mod phase_wipe_tests {
         }
         assert!(rootless > 0, "premise: a target without its tree root");
         assert!(cut > 0, "premise: a rooted target, a node above it gone");
+    }
+
+    /// A rewind searches for its target without the locks. A prune that
+    /// removes the target during the search leaves a state not retained here,
+    /// which an archive is asked for.
+    #[test]
+    fn a_target_pruned_while_its_rewind_searches_for_it_is_not_retained() {
+        const REWINDS: usize = 100_000;
+        const FOUND: &str = "staged application mutations";
+        let app = [5; 32];
+        let filter = quil_forest::encode_shard_bit_path(&app, &SUB);
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let hg = HypergraphCrdt::new(store, Arc::new(StubProver));
+        hg.set_forest(Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        hg.set_unified_tree(true);
+        for leaf in [under(app, 0x04, 1), under(app, 0x81, 1)] {
+            hg.add_vertex(&leaf, &[1; 40]).unwrap();
+        }
+        hg.commit(1).unwrap();
+        let target = hg.shard_roots(&filter);
+        hg.add_vertex(&under(app, 0x04, 1), &[2; 40]).unwrap();
+        hg.commit(2).unwrap();
+        let (head, _) = hg.serve_forest_head(&app, 0).unwrap();
+        // Staged, so that a rewind that found its target changes nothing.
+        hg.add_vertex(&under(app, 0x81, 2), &[1; 40]).unwrap();
+
+        let forest = hg.forest.read().unwrap().clone();
+        let rows = || -> Vec<_> {
+            db.inner()
+                .iterator(rocksdb::IteratorMode::Start)
+                .map(|row| row.unwrap())
+                .collect()
+        };
+        let prune = || {
+            forest
+                .prune_shard_phase_batch(&app, PHASES[0], head, None, 64, &|| false)
+                .unwrap()
+        };
+        let mut lost = rows();
+        assert!(prune().0 > 0, "premise: the target is pruned");
+        let kept = rows();
+        lost.retain(|row| !kept.contains(row));
+
+        let done = AtomicBool::new(false);
+        let (mut found, mut gone) = (0, 0);
+        let other = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    for (key, value) in &lost {
+                        db.inner().put(key, value).unwrap();
+                    }
+                    prune();
+                }
+            });
+            let other = (0..REWINDS).find_map(|rewind| {
+                match hg.rewind_app_shard(&filter, &target) {
+                    Err(QuilError::ExecutionUnavailable(why)) if why.contains(FOUND) => found += 1,
+                    Err(QuilError::ExecutionUnavailable(why))
+                        if why.contains("not retained here") =>
+                    {
+                        gone += 1
+                    }
+                    other => return Some(format!("rewind {rewind}: {other:?}")),
+                }
+                None
+            });
+            done.store(true, Ordering::Relaxed);
+            other
+        });
+        assert_eq!(other, None, "PRUNED-TARGET-NOT-SAID");
+        assert!(found > 0 && gone > 0, "premise: {found} found, {gone} gone");
+    }
+
+    /// Archives only: no other node indexes the roots of sealed shards. The
+    /// version an entry names is pruned while its root is looked up: the root
+    /// is then not held, never an error. Where the head's own tree lacks a
+    /// node, the lookup fails.
+    #[test]
+    fn an_indexed_sub_shard_version_pruned_while_it_is_read_is_not_held() {
+        const LOOKUPS: usize = 100_000;
+        let app = [5; 32];
+        let filter = quil_forest::encode_shard_bit_path(&app, &SUB);
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let hg = HypergraphCrdt::new(store, Arc::new(StubProver));
+        hg.set_forest(Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        hg.set_unified_tree(true);
+        for leaf in [
+            under(app, 0x04, 1),
+            under(app, 0x81, 1),
+            under(app, 0x91, 1),
+        ] {
+            hg.add_vertex(&leaf, &[1; 40]).unwrap();
+        }
+        hg.commit(1).unwrap();
+        let roots = hg.shard_roots(&filter);
+        let sealed = SealedShard {
+            filter: filter.clone(),
+            generation: 1,
+            sealed_frame: 1,
+            recorded_at: 1,
+            roots,
+        };
+        let settled = hg.settle_sealed_shards(b"test/owed", 1, &[], &[sealed], &[]);
+        assert_eq!(settled.unwrap().indexed.remove(0).unwrap().added, 1);
+        hg.add_vertex(&under(app, 0x04, 1), &[2; 40]).unwrap();
+        hg.commit(2).unwrap();
+        let (head, _) = hg.serve_forest_head(&app, 0).unwrap();
+
+        let forest = hg.forest.read().unwrap().clone();
+        let rows = || -> Vec<_> {
+            db.inner()
+                .iterator(rocksdb::IteratorMode::Start)
+                .map(|row| row.unwrap())
+                .collect()
+        };
+        let prune = || {
+            forest
+                .prune_shard_phase_batch(&app, PHASES[0], head, None, 64, &|| false)
+                .unwrap()
+        };
+        let mut lost = rows();
+        assert!(prune().0 > 0, "premise: the indexed version is pruned");
+        let kept = rows();
+        lost.retain(|row| !kept.contains(row));
+
+        let done = AtomicBool::new(false);
+        let (mut found, mut gone) = (0, 0);
+        let failed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    for (key, value) in &lost {
+                        db.inner().put(key, value).unwrap();
+                    }
+                    prune();
+                }
+            });
+            let failed = (0..LOOKUPS).find_map(|lookup| {
+                match hg.indexed_root_version_checked(&filter, 0, &roots[0]) {
+                    Ok(Some(_)) => found += 1,
+                    Ok(None) => gone += 1,
+                    Err(error) => return Some(format!("lookup {lookup}: {error}")),
+                }
+                None
+            });
+            done.store(true, Ordering::Relaxed);
+            failed
+        });
+        assert_eq!(failed, None, "PRUNED-INDEX-UNTYPED");
+        assert!(found > 0 && gone > 0, "premise: {found} found, {gone} gone");
+
+        forest.lose_unproven(&app, PHASES[0], 0).unwrap();
+        let damaged = hg.resolve_root_checked(&filter, 0, roots[0]);
+        assert!(damaged.is_err(), "HEAD-LOSS-NOT-SAID: {damaged:?}");
     }
 
     /// A tree of an application, with `leaves` committed in one commit.

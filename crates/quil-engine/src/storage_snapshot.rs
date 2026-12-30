@@ -89,7 +89,28 @@ struct SourceAt {
     bits: Vec<bool>,
     roots: [[u8; 32]; 4],
     versions: [Option<u64>; 4],
-    _synced: Option<Box<dyn std::any::Any + Send + Sync>>,
+    /// Keeps a synced source's store; `None` where this node's own is read.
+    synced: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+/// Whether retention removed a part of the added data under `bits` from this
+/// node's own store, which has its roots at `versions`: it then holds the
+/// source no more, and a node that retains it is asked. Damage of the store's
+/// current state is not that. Where it stops this check, the source is read
+/// as held, and fails where it is missing.
+fn pruned_here(
+    crdt: &HypergraphCrdt,
+    app: &[u8; 32],
+    bits: &[bool],
+    versions: &[Option<u64>; 4],
+) -> bool {
+    crdt.snapshot_pruned(app, bits, versions)
+        .unwrap_or_else(|error| {
+            warn!(app = %hex::encode(app), %error,
+                "could not check that this node still holds a storage snapshot source in full: \
+                 its current state may be damaged; the source is read here as far as it is held");
+            false
+        })
 }
 
 /// One shard's data as of an epoch's snapshot.
@@ -144,7 +165,7 @@ pub fn leaf_prefix(relative: &[bool]) -> Vec<u32> {
 
 /// Read `filter`'s snapshot for `epoch` from its `sources`
 /// (`storage_snapshot::sources`): from `crdt`, this node's own store, where
-/// it retains a source at its roots, else synced ([`install_remote`]). The
+/// it retains all of a source at its roots, else synced ([`install_remote`]). The
 /// shards' bits are decoded by `crdt`, which knows the app's grid.
 pub fn capture_at(
     crdt: &Arc<HypergraphCrdt>,
@@ -180,8 +201,17 @@ pub fn capture_at(
             return Err(invalid("a source outside the shard"));
         }
         let roots = &source.snapshot.roots;
-        read.push(match crdt.snapshot_versions(&app, &source_bits, roots) {
-            Some(versions) => SourceAt { crdt: crdt.clone(), bits: source_bits, roots: *roots, versions, _synced: None },
+        // Its data under the shard alone is read.
+        let scope = if source_bits.len() > bits.len() {
+            &source_bits
+        } else {
+            &bits
+        };
+        let held = crdt
+            .snapshot_versions(&app, &source_bits, roots)
+            .filter(|versions| !pruned_here(crdt, &app, scope, versions));
+        read.push(match held {
+            Some(versions) => SourceAt { crdt: crdt.clone(), bits: source_bits, roots: *roots, versions, synced: None },
             None => {
                 let remote = REMOTE.get().ok_or_else(|| unavailable(format!(
                     "the epoch {epoch} snapshot of {} is not retained here", hex::encode(&source.filter)
@@ -192,7 +222,7 @@ pub fn capture_at(
                 )))?;
                 info!(epoch, filter = %hex::encode(filter), source = %hex::encode(&source.filter),
                     "storage snapshot source synced from a node that retains it");
-                SourceAt { crdt: synced.crdt, bits: source_bits, roots: *roots, versions, _synced: Some(synced.keep) }
+                SourceAt { crdt: synced.crdt, bits: source_bits, roots: *roots, versions, synced: Some(synced.keep) }
             }
         });
     }
@@ -226,6 +256,14 @@ impl Captured {
                 None
             }
         })
+    }
+
+    /// Whether retention removed a part of a source since this was taken from
+    /// this node's own store ([`pruned_here`]).
+    fn pruned(&self) -> bool {
+        self.scoped(&self.bits)
+            .filter(|(source, _)| source.synced.is_none())
+            .any(|(source, scope)| pruned_here(&source.crdt, &self.app, scope, &source.versions))
     }
 
     /// The summed size of the added vertices and hyperedges under `bits`.
@@ -1856,22 +1894,40 @@ fn keep(captured: Arc<Captured>) {
 
 /// The snapshot `filter`'s registration for `epoch` was encoded from: kept
 /// since, or taken again from the sources recorded with it
-/// (`ReplicaStore::put_snapshot_sources`), as after a restart. Looking those
-/// up beside a replica stored whole waits for memory until the seal's window
-/// closes at most (`seal_memory`).
+/// (`ReplicaStore::put_snapshot_sources`), as after a restart or once
+/// retention removed a part of the kept one. That one is returned where it
+/// cannot be taken again, as most of it can still be read.
 pub fn captured_for(
     crdt: &Arc<HypergraphCrdt>,
     replicas: &ReplicaStore,
     filter: &[u8],
     epoch: u64,
 ) -> Result<Arc<Captured>> {
-    if let Some(captured) = kept()
+    let kept = kept()
         .lock()
         .ok()
-        .and_then(|kept| kept.get(&(filter.to_vec(), epoch)).cloned())
-    {
-        return Ok(captured);
+        .and_then(|kept| kept.get(&(filter.to_vec(), epoch)).cloned());
+    match kept {
+        None => capture_recorded(crdt, replicas, filter, epoch),
+        Some(kept) if !kept.pruned() => Ok(kept),
+        Some(kept) => capture_recorded(crdt, replicas, filter, epoch).or_else(|error| {
+            warn!(filter = %hex::encode(filter), epoch, %error,
+                "a storage snapshot was pruned in part here and could not be taken from another \
+                 node: a seal that reads the missing part fails; the next one asks again");
+            Ok(kept)
+        }),
     }
+}
+
+/// `filter`'s snapshot for `epoch`, taken from the sources recorded with its
+/// registration, and kept. Looking those up beside a replica stored whole
+/// waits for memory until the seal's window closes at most (`seal_memory`).
+fn capture_recorded(
+    crdt: &Arc<HypergraphCrdt>,
+    replicas: &ReplicaStore,
+    filter: &[u8],
+    epoch: u64,
+) -> Result<Arc<Captured>> {
     // The seal of `epoch` is of the part two epochs before it.
     let seal_of = epoch.saturating_sub(2);
     let lookup = beside_whole_memory(replicas, &|bytes| seal_memory(bytes, seal_of))?;
@@ -3332,7 +3388,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_crdt() -> Arc<HypergraphCrdt> {
-        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        crdt_over(&quil_store::RocksDb::open_in_memory().unwrap())
+    }
+
+    fn crdt_over(db: &quil_store::RocksDb) -> Arc<HypergraphCrdt> {
         let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
         let crdt = Arc::new(HypergraphCrdt::new(
             store,
@@ -3827,15 +3886,17 @@ pub(crate) mod tests {
         assert_eq!((before, keys.len()), (32, 32));
     }
 
-    /// A node that never held a source reads it from the subtree synced
-    /// pinned to its roots, and takes the same snapshot as one that did.
-    #[test]
-    fn a_source_this_node_does_not_hold_is_read_from_its_synced_subtree() {
+    /// Have the remote sync the sources of `filter` from `holder`.
+    fn held_remotely(filter: &[u8], holder: &Arc<HypergraphCrdt>) {
         use std::collections::HashMap;
         static HOLDERS: std::sync::OnceLock<
             std::sync::Mutex<HashMap<Vec<u8>, Arc<HypergraphCrdt>>>,
         > = std::sync::OnceLock::new();
         let holders = HOLDERS.get_or_init(Default::default);
+        holders
+            .lock()
+            .unwrap()
+            .insert(filter.to_vec(), holder.clone());
         install_remote(Arc::new(
             |filter: &[u8], _: &[u8; 32], _: &[bool], _: &[[u8; 32]; 4]| {
                 let holder = HOLDERS
@@ -3848,6 +3909,214 @@ pub(crate) mod tests {
                 })
             },
         ));
+    }
+
+    /// An app whose snapshot at frame 2 another node holds. This node's store
+    /// holds it too, and a changed vertex since. The snapshot's root is newer
+    /// than the nodes over that vertex, so a prune can stop between them.
+    struct HeldElsewhere {
+        app: [u8; 32],
+        db: quil_store::RocksDb,
+        crdt: Arc<HypergraphCrdt>,
+        source: Source,
+        expected: Captured,
+    }
+
+    impl HeldElsewhere {
+        const EPOCH: u64 = 4;
+
+        fn new(app: [u8; 32]) -> Self {
+            let db = quil_store::RocksDb::open_in_memory().unwrap();
+            let (holder, crdt) = (test_crdt(), crdt_over(&db));
+            let vertex = |lead| Location {
+                app_address: app,
+                data_address: address(lead, 6),
+            };
+            for store in [&holder, &crdt] {
+                for (frame, leads) in [(1, &[0x01, 0x02, 0x55][..]), (2, &[0xAA])] {
+                    for &lead in leads {
+                        store.add_vertex(&vertex(lead), &[lead; 120]).unwrap();
+                    }
+                    store.commit(frame).unwrap();
+                }
+            }
+            let source = current_source(&holder, &app, Self::EPOCH);
+            assert_eq!(source, current_source(&crdt, &app, Self::EPOCH));
+            held_remotely(&app, &holder);
+            crdt.add_vertex(&vertex(0x01), &[7; 120]).unwrap();
+            crdt.commit(3).unwrap();
+            let expected =
+                capture_at(&holder, &app, Self::EPOCH, std::slice::from_ref(&source)).unwrap();
+            Self {
+                app,
+                db,
+                crdt,
+                source,
+                expected,
+            }
+        }
+
+        fn capture(&self) -> Result<Captured> {
+            capture_at(
+                &self.crdt,
+                &self.app,
+                Self::EPOCH,
+                std::slice::from_ref(&self.source),
+            )
+        }
+
+        /// Prune the first `records` stale records of the added vertices, and
+        /// return how many there were.
+        fn prune(&self, records: usize) -> usize {
+            let (head, _) = self.crdt.serve_forest_head(&self.app, 0).unwrap();
+            quil_forest::Forest::with_namespace(self.db.inner(), quil_store::FOREST_NAMESPACE)
+                .prune_shard_phase_batch(
+                    &self.app,
+                    quil_forest::PHASES[0],
+                    head,
+                    None,
+                    records,
+                    &|| false,
+                )
+                .unwrap()
+                .0
+        }
+
+        /// Whether the store still has the source's roots.
+        fn rooted(&self) -> bool {
+            let roots = &self.source.snapshot.roots;
+            self.crdt.snapshot_versions(&self.app, &[], roots).is_some()
+        }
+
+        /// What of `captured` is not the source's: its leaves, their data, or
+        /// a proof of one of them.
+        fn fault(&self, captured: &Captured) -> Option<String> {
+            if captured.prefixes != self.expected.prefixes {
+                return Some("other leaves".into());
+            }
+            for prefix in &captured.prefixes {
+                let entries = match captured.entries(prefix) {
+                    Ok(entries) => entries,
+                    Err(error) => return Some(error.to_string()),
+                };
+                if captured.leaf_data(prefix).ok() != self.expected.leaf_data(prefix).ok() {
+                    return Some("other data".into());
+                }
+                for entry in entries {
+                    if let Err(error) = captured.proof(entry.phase, &entry.address) {
+                        return Some(error.to_string());
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    /// A prune that stopped can leave a source's root without a node under
+    /// it, or without a blob. The source is then not held here, and is synced
+    /// from a node that holds it.
+    #[test]
+    fn a_source_pruned_in_part_is_synced_from_a_node_that_retains_it() {
+        let mut cut = 0;
+        for records in 1.. {
+            let node = HeldElsewhere::new([0x3E; 32]);
+            let here = node.capture().unwrap();
+            assert!(here.sources[0].synced.is_none(), "SYNCED-WHILE-HELD");
+            if node.prune(records) < records {
+                break;
+            }
+            if !node.rooted() {
+                continue;
+            }
+            cut += 1;
+            let captured = node.capture().unwrap();
+            assert_eq!(
+                node.fault(&captured),
+                None,
+                "PRUNED-IN-PART-READ-HERE: {records} records"
+            );
+        }
+        assert!(cut > 0, "premise: a rooted source, a node under it gone");
+
+        // A pass removes the blobs first, and here gets no further.
+        let node = HeldElsewhere::new([0x3E; 32]);
+        let policy = quil_hypergraph::RetentionPolicy {
+            retain_frames: 0,
+            max_node_deletes: Some(0),
+            max_value_deletes: Some(0),
+            ..quil_hypergraph::RetentionPolicy::for_archive(false)
+        };
+        node.crdt
+            .prune_retaining_policy(&policy, &mut |_| {})
+            .unwrap();
+        assert!(node.rooted(), "premise: the nodes are held");
+        let here = SourceAt {
+            crdt: node.crdt.clone(),
+            bits: Vec::new(),
+            roots: node.source.snapshot.roots,
+            versions: node
+                .crdt
+                .snapshot_versions(&node.app, &[], &node.source.snapshot.roots)
+                .unwrap(),
+            synced: None,
+        };
+        let version = here.versions[0].unwrap();
+        let entries = here
+            .crdt
+            .unified_phase_entries_at(&node.app, 0, version, &[]);
+        assert!(entries.is_err(), "premise: a blob is pruned");
+        let captured = node.capture().unwrap();
+        assert_eq!(
+            node.fault(&captured),
+            None,
+            "PRUNED-IN-PART-READ-HERE: blobs"
+        );
+    }
+
+    /// The snapshot a seal reads was kept when its registration was encoded.
+    /// Once retention removed a part of it, it is synced again.
+    #[test]
+    fn a_kept_snapshot_pruned_since_is_synced_from_a_node_that_retains_it() {
+        let node = HeldElsewhere::new([0x3F; 32]);
+        let epoch = HeldElsewhere::EPOCH;
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let plan = quil_execution::global_intrinsic::storage_snapshot::encode_plan(&[(
+            node.app.to_vec(),
+            vec![node.source.clone()],
+        )]);
+        replicas
+            .put_snapshot_sources(epoch, &node.app, &plan)
+            .unwrap();
+        let taken = || captured_for(&node.crdt, &replicas, &node.app, epoch).unwrap();
+        let first = taken();
+        assert!(Arc::ptr_eq(&first, &taken()), "a whole one is kept");
+        // The first record is the root of frame 1.
+        assert!(node.prune(2) == 2 && node.rooted(), "premise: cut");
+        assert!(node.fault(&first).is_some(), "premise: read from here");
+        assert_eq!(node.fault(&taken()), None, "KEPT-PRUNED");
+    }
+
+    /// A node the current state names is not removed by retention. Without it
+    /// the store is damaged, and the source is not taken for a pruned one: its
+    /// read fails.
+    #[test]
+    fn a_source_damaged_here_is_not_taken_for_pruned() {
+        let node = HeldElsewhere::new([0x40; 32]);
+        quil_forest::Forest::with_namespace(node.db.inner(), quil_store::FOREST_NAMESPACE)
+            .lose_unproven(&node.app, quil_forest::PHASES[0], 5)
+            .unwrap();
+        assert!(node.rooted(), "premise: the source's root is held");
+        let fault = match node.capture() {
+            Ok(captured) => node.fault(&captured),
+            Err(error) => Some(error.to_string()),
+        };
+        assert!(fault.is_some(), "DAMAGE-READ-AS-PRUNED");
+    }
+
+    /// A node that never held a source reads it from the subtree synced
+    /// pinned to its roots, and takes the same snapshot as one that did.
+    #[test]
+    fn a_source_this_node_does_not_hold_is_read_from_its_synced_subtree() {
         let holder = test_crdt();
         let app = [0x3Du8; 32];
         for lead in [0x01u8, 0x55, 0xAA] {
@@ -3863,7 +4132,7 @@ pub(crate) mod tests {
         }
         holder.commit(1).unwrap();
         let source = current_source(&holder, &app, 4);
-        holders.lock().unwrap().insert(app.to_vec(), holder.clone());
+        held_remotely(&app, &holder);
         let joiner = test_crdt();
         let synced = capture_at(&joiner, &app, 4, std::slice::from_ref(&source)).unwrap();
         let held = capture_at(&holder, &app, 4, std::slice::from_ref(&source)).unwrap();

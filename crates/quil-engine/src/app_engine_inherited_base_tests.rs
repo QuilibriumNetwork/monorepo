@@ -909,6 +909,65 @@ fn a_base_sealed_in_the_other_empty_form_is_held() {
     assert!(base.state_held, "BASE-FORM-REFUSED");
 }
 
+/// Install a merged state that holds nothing of the half: `leaves`, each at
+/// its first byte, all in the other half.
+fn install_beside(shard: &[u8], stores: &Stores, leaves: &[u8]) {
+    use quil_execution::hypergraph_state::{vertex_adds_discriminator, HypergraphState};
+    let staged = HypergraphState::new(stores.manager.crdt());
+    let disc = vertex_adds_discriminator().unwrap();
+    for first in leaves {
+        staged
+            .set(&APPLICATION, &[*first; 32], &disc, 0, vec![0x77; 64])
+            .unwrap();
+    }
+    staged.commit().unwrap();
+    stores
+        .manager
+        .commit_frame_with_app_cursor(0, shard)
+        .unwrap();
+}
+
+/// The half's range is empty in the state its origin sealed, which reads as
+/// zeros beside one leaf and as an empty range beside two; the origin's own
+/// empty phases are sealed in either form. The member holds its base, stages
+/// it and starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_whose_half_holds_nothing_starts() {
+    use quil_forest::subtree_proof::EMPTY_ROOT;
+    let whole = quil_forest::encode_shard_bit_path(&APPLICATION, &[false, false]);
+    for (leaves, empty) in [(&[0x21][..], [0; 32]), (&[0x21, 0x31][..], EMPTY_ROOT)] {
+        for sealed_empty in [[0; 32], EMPTY_ROOT] {
+            let case = format!("{} beside, sealed {:x}", leaves.len(), sealed_empty[0]);
+            let stores = stores();
+            install_beside(&whole, &stores, leaves);
+            let crdt = stores.manager.crdt();
+            let origin = crdt.capture_committed_shard(&whole).unwrap().roots;
+            let shard = recreated_sealed(1, |_| {
+                origin.map(|root| if root == [0; 32] { sealed_empty } else { root })
+            });
+            assert_eq!(shard.whole, whole);
+            assert_ne!(origin[0], [0; 32], "premise: the origin holds leaves");
+            let half = crdt.capture_committed_shard(&shard.half).unwrap().roots;
+            assert_eq!(half[0], empty, "premise: the half holds none, {case}");
+
+            let (mut engine, _handle, _events) = engine(&shard, &stores);
+            let base = engine.unstaged_inherited_base().unwrap().unwrap();
+            assert!(base.state_held, "EMPTY-HALF-REFUSED: {case}");
+            engine
+                .complete_inherited_base(base.session, Some(shard.old_frame.clone()))
+                .await
+                .unwrap_or_else(|error| panic!("EMPTY-HALF-UNSTAGED: {case}: {error}"));
+            assert!(engine.data_ready.load(std::sync::atomic::Ordering::Acquire));
+            drop(engine);
+            assert_eq!(
+                refusal(&shard, &stores).await,
+                None,
+                "EMPTY-HALF-UNSTARTED: {case}"
+            );
+        }
+    }
+}
+
 /// Without certified roots for the origins' state nothing tells copies apart:
 /// the member starts from the archive's, and a heal installs it anew.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
