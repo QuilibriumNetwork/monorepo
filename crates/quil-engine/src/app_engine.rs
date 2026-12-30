@@ -71,6 +71,7 @@ pub(crate) const SNAPSHOT_BUSY: &str = "shard root snapshot skipped: commit lock
 pub(crate) const PARENT_ROOTS: &str =
     "read of the parent's roots for a shard proposal (this node skips its leader turns)";
 const OWN_STORE_SYNC: &str = "copy of the shard's data into the worker's own store";
+const SHARD_SEED_WAIT: &str = "the shard's seed waits for GLOBAL's view of its frames";
 const SELF_SEAL: &str = "storage self-seal (a frame proposed without it earns no storage reward)";
 const CONSENSUS_START: &str = "shard consensus start";
 const LEGACY_HISTORY: &str = "discard of the legacy app history";
@@ -1489,6 +1490,31 @@ fn proposer_storage_attestation(anchor_gfn: u64) -> ProposerStorageAttestation {
         ProposerStorageAttestation::Paused
     } else {
         ProposerStorageAttestation::Kzg
+    }
+}
+
+/// Log how one attempt at the seed of `filter`'s shard from the main store
+/// ended. A wait for GLOBAL to say whether it committed frames of the shard is
+/// information, in one line for all callers; any other error is a failure of
+/// this node's store.
+fn note_shard_seed(filter: &[u8], frame: u64, seeded: &Result<Option<usize>>) {
+    match seeded {
+        Err(reason) if crate::app_handoff::frames_not_known_yet(reason) => {
+            if let Some(attempts) = bounded_warn::due(SHARD_SEED_WAIT, filter, &[]) {
+                info!(
+                    attempts,
+                    filter = hex::encode(filter),
+                    frame,
+                    %reason,
+                    repeat_every_s = bounded_warn::WARN_REPEAT.as_secs(),
+                    "this shard's seed waits; it is tried again before each consensus start and \
+                     each storage proof without replicas"
+                );
+            }
+        }
+        seeded => {
+            bounded_warn::note_shard_retry(OWN_STORE_SYNC, filter, frame, seeded.as_ref().err())
+        }
     }
 }
 
@@ -3593,34 +3619,20 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 {
                     // (1) worker-side shard-data sync into its OWN store.
                     if let Some(source) = self.storage_source_hypergraph.as_ref() {
-                        match crate::app_shard_metadata::seed_uncommitted_shard(
+                        let seeded = crate::app_shard_metadata::seed_uncommitted_shard(
                             self.global_hypergraph.as_ref(),
                             source,
                             own_crdt,
                             &self.filter,
                             anchor_gfn,
-                        ) {
-                            Ok(n) => {
-                                bounded_warn::note_shard_retry(
-                                    OWN_STORE_SYNC,
-                                    &self.filter,
-                                    frame_number,
-                                    None::<&QuilError>,
-                                );
-                                if let Some(n @ 1..) = n {
-                                    tracing::info!(
-                                        frame = frame_number,
-                                        copied = n,
-                                        "worker-side shard-data sync into own store"
-                                    );
-                                }
-                            }
-                            Err(e) => bounded_warn::note_shard_retry(
-                                OWN_STORE_SYNC,
-                                &self.filter,
-                                frame_number,
-                                Some(&e),
-                            ),
+                        );
+                        note_shard_seed(&self.filter, frame_number, &seeded);
+                        if let Ok(Some(copied @ 1..)) = seeded {
+                            tracing::info!(
+                                frame = frame_number,
+                                copied,
+                                "worker-side shard-data sync into own store"
+                            );
                         }
                     }
                     // (2) SDR-seal from the worker's OWN crdt into its OWN replica_store,
@@ -10508,7 +10520,7 @@ impl AppConsensusEngine {
     /// while GLOBAL's view, the cutover's consolidation or the copy itself
     /// is not through.
     fn seed_from_storage_source(&mut self) {
-        let first = !std::mem::replace(&mut self.seed_due, false);
+        self.seed_due = false;
         let (Some(source), Some(own)) = (&self.storage_source_hypergraph, &self.hypergraph) else {
             return;
         };
@@ -10542,8 +10554,10 @@ impl AppConsensusEngine {
             }
             Ok(copied)
         });
+        self.seed_due = seeded.is_err();
+        note_shard_seed(&self.filter, self.last_materialized_frame, &seeded);
         match &seeded {
-            Ok(Some(0)) => {}
+            Ok(Some(0)) | Err(_) => {}
             Ok(Some(copied)) => info!(
                 core_id = self.core_id,
                 filter = hex::encode(&self.filter),
@@ -10555,27 +10569,7 @@ impl AppConsensusEngine {
                 filter = hex::encode(&self.filter),
                 "startup: GLOBAL committed frames of this shard; not seeding it from the main store"
             ),
-            // Its own store refused is a failure, noted below.
-            Err(reason) if crate::app_handoff::frames_not_known_yet(reason) => {
-                self.seed_due = true;
-                if first {
-                    info!(
-                        core_id = self.core_id,
-                        filter = hex::encode(&self.filter),
-                        %reason,
-                        "startup: this shard's seed waits; it is tried again before each consensus start"
-                    );
-                }
-                return;
-            }
-            Err(_) => self.seed_due = true,
         }
-        bounded_warn::note_shard_retry(
-            OWN_STORE_SYNC,
-            &self.filter,
-            self.last_materialized_frame,
-            seeded.as_ref().err(),
-        );
     }
 
     /// Re-request the covered shard's data bootstrap while propose/vote is

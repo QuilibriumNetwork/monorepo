@@ -1175,8 +1175,9 @@ impl crate::prover_tree_syncer::ShardRecoveryTarget for Recovering {
 /// the shard, and the worker's empty store is seeded with the main store's
 /// older value of a record the shard still has. The committee's proposals
 /// then disagree with that state: the gate shuts, the shard's state is asked
-/// for, and the recovery leaves the state the committed frame names. Its sync
-/// removes no record, so one the shard lacks is not covered here.
+/// for, and the recovery leaves the state the committed frame names. The
+/// archive here removes no record; a checkpoint install that does is tested
+/// in `prover_tree_syncer_restore_tests.rs`.
 #[tokio::test]
 async fn a_seed_under_an_old_global_view_is_replaced_by_the_heal() {
     let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
@@ -1448,6 +1449,35 @@ async fn a_store_converted_while_empty_is_repaired_at_its_next_start() {
         }
         assert_eq!(fresh.held(1), Some(b"low".to_vec()), "{case}");
     }
+}
+
+/// A seed that first waited for the cutover's consolidation, then for GLOBAL's
+/// view, tells of the second wait.
+#[tokio::test]
+async fn a_seeds_wait_after_a_failed_consolidation_is_logged() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let fresh = Fresh::new();
+    fresh.global_at(cutover() + 1);
+    let (global, _state) = crate::app_handoff::successor_tests::global_state();
+    let master = master_store(&[(1, b"genesis")]);
+    let (mut engine, _base) = fresh.engine(APP.to_vec(), Some(global), &master);
+    let works = Arc::new(AtomicBool::new(false));
+    let hook_works = works.clone();
+    engine.unified_cutover_hook = Some(Arc::new(move |_: &[u8], _| {
+        hook_works.load(Ordering::SeqCst)
+    }));
+    let logs = CapturedLogs::default();
+    let _guard = logs.install();
+    engine.seed_from_storage_source();
+    assert!(
+        !fresh.own.unified_tree() && logs.lines_with("this shard's seed waits").is_empty(),
+        "harness: the consolidation did not fail first"
+    );
+    works.store(true, Ordering::SeqCst);
+    engine.seed_from_storage_source();
+    engine.seed_from_storage_source();
+    waits_quietly(&logs, "WAIT-AFTER-CONSOLIDATION-UNLOGGED");
 }
 
 /// Before the cutover the seed is of the whole application, in the old
