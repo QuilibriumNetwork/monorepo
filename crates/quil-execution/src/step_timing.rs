@@ -41,6 +41,14 @@ pub fn collect_for_archive(archive: bool) -> Collection {
     Collection { finished: false }
 }
 
+/// [`collect`] for a step that also runs inside a frame's collection, which
+/// then keeps its sections: `None` while one is on.
+#[must_use]
+pub(crate) fn collect_alone() -> Option<Collection> {
+    let collecting = SECTIONS.with(|sections| sections.borrow().is_some());
+    (!collecting).then(collect)
+}
+
 fn stop() -> Vec<(&'static str, u32, Duration)> {
     SECTIONS.with(|sections| sections.borrow_mut().take().unwrap_or_default())
 }
@@ -221,6 +229,12 @@ mod tests {
             .collect();
         assert_eq!(names, vec![("inner", 3), ("outer", 3)]);
         drop(super::section("after"));
+        // A step inside a frame's collection leaves it on.
+        let frame = super::collect();
+        assert!(super::collect_alone().is_none());
+        drop(super::section("inside"));
+        assert_eq!(frame.finish().len(), 1);
+        assert!(super::collect_alone().is_some());
         // An abandoned collection stops too.
         drop(super::collect());
         drop(super::section("abandoned"));
