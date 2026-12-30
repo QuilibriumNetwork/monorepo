@@ -521,6 +521,9 @@ fn queue_ran() {
 #[path = "frame_materializer_lease_missed_tests.rs"]
 mod missed_tests;
 
+#[path = "frame_materializer_vote_rule_tests.rs"]
+mod vote_rule_tests;
+
 /// An unfinalized ancestor deploys a token and mints on it. The published
 /// state has no such token, yet the queued mint is verified.
 #[test]
@@ -575,8 +578,9 @@ fn a_proposal_past_a_missed_proof_starts_from_the_ancestors_below_it() {
     assert!(matches!(after, Ok(2)), "{after:?}");
 }
 
-/// A vote that stops at an ancestor because its proof worker failed, which
-/// says nothing about the ancestor, leaves the ones below it executed too.
+/// A vote that stops at an ancestor whose check the proof worker failed,
+/// which says nothing about the ancestor, leaves the ones below it executed
+/// too.
 #[test]
 fn a_vote_past_a_failed_worker_starts_from_the_ancestors_below_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -592,7 +596,10 @@ fn a_vote_past_a_failed_worker_starts_from_the_ancestors_below_it() {
             .is_err_and(|error| error.is_execution_unavailable()),
         "PREFIX-SETUP: {failed:?}"
     );
+    queue_ran();
     std::fs::write(&script, works).unwrap();
+    crate::admission_verify::global().end_pauses();
+    queue_ran();
     let next = prepared(&rig, &executor, &second, false);
     assert!(
         matches!(next, Ok(1)),
@@ -687,5 +694,42 @@ fn a_proof_offered_from_a_dropped_branch_is_verified() {
     assert!(
         dir.path().join("started").exists(),
         "DROPPED BRANCH: the lane judged the proof on a closed state and verified nothing"
+    );
+}
+
+/// A verified spend on a root that an unpublished ancestor publishes: members
+/// that have not published that ancestor refuse it, offer no check and
+/// decline. It waits until this node published the root, and rides then.
+#[test]
+fn a_verified_spend_on_an_unpublished_root_waits_for_its_publication() {
+    let shield = raw(shield());
+    let spend = raw(transfer_after(&shield));
+    let node = || {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("release"), b"").unwrap();
+        let signer = Arc::new(quil_crypto::FalconSigner::generate());
+        let fixture = token_fixture(signer.public_key(), held_worker(dir.path()));
+        (dir, Rig::over(signer, fixture))
+    };
+    // The process keeps both verdicts, for the other node too.
+    let (_judged, elsewhere) = node();
+    proposes_once_the_queue_ran(&elsewhere, &[shield.clone(), spend.clone()]);
+    let (dir, rig) = node();
+    let ancestor = ancestor_of(&rig, &[shield]);
+    rig.put(&ancestor);
+    assert!(rig.collector.add_message(1, spend.clone()));
+    let (_, before) = propose(&rig, &ancestor, dir.path());
+    assert_eq!(
+        before.map(|messages| messages.len()),
+        Ok(0),
+        "UNPUBLISHED ROOT SPENT: members at the published height refuse it"
+    );
+    assert!(!dir.path().join("started").exists(), "setup: all verified");
+    assert_eq!(rig.source.materialize(&ancestor).unwrap().processed, 1);
+    let lane = GlobalProofLane::new(1, false);
+    assert_eq!(
+        gate(&rig, &lane, &spend),
+        ConfidentialGate::Proceed,
+        "PUBLISHED ROOT HELD: nothing refuses the spend"
     );
 }

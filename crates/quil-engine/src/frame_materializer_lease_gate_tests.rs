@@ -158,82 +158,71 @@ fn the_leader_routes_a_message_as_the_materializer_does() {
     );
 }
 
-/// T9, a member's arm: on the thread whose proposal over the ancestor gave
-/// up (its proofs queued), a vote over the same ancestor verifies them as
-/// every member does: the cached-only scope covered the proposal's call
-/// only. The queued proofs' job reads the source's engines for a moment as
-/// it starts, and a vote capturing them just then ends as busy: it is asked
-/// again, as the consensus adapter asks a deferred vote.
+/// T9, a member's arm: a vote over an ancestor whose proofs this node has not
+/// verified gives up as the proposal before it did, leaving the execution
+/// lease free while the queue verifies them, and can execute the ancestor
+/// once that is done. A queued check reads the source's engines for a moment
+/// as it starts, and a vote capturing them just then ends as busy: it is
+/// asked again, as the consensus adapter asks a deferred vote.
 #[test]
-fn a_vote_after_a_proposal_gave_up_verifies_the_ancestor() {
+fn a_vote_after_a_proposal_gave_up_gives_up_too_until_the_queue_verified() {
     let dir = tempfile::tempdir().unwrap();
     let (rig, parent, executor) = ancestor_rig(dir.path());
     let context = rig.context(&parent);
     let (blocks, verifier) = (&rig.blocks, &*rig.verifier);
     let misses = ANCESTRY_MISSES.load(Ordering::Relaxed);
-    let (proposed_tx, proposed) = std::sync::mpsc::channel();
-    let (voted_tx, voted) = std::sync::mpsc::channel();
-    let (ended, busy) = std::thread::scope(|scope| {
-        let executor = &executor;
+    let begun = Instant::now();
+    let prepare = |for_proposal| loop {
+        match executor.prepare(context, 1, blocks, verifier, for_proposal) {
+            Err(error) if quil_execution::source_busy(&error) => {
+                assert!(
+                    begun.elapsed() < PROGRESS_LIMIT,
+                    "T9: still busy: {error:#}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            ended => break ended.map(|_| ()),
+        }
+    };
+    // Off this thread: a call that verified would wait for the held worker.
+    let (sent, asked) = std::sync::mpsc::channel();
+    let answers = std::thread::scope(|scope| {
+        let prepare = &prepare;
         scope.spawn(move || {
-            let proposal = executor.prepare(context, 1, blocks, verifier, true);
-            let missed = proposal.err().is_some_and(|e| is_not_verified_here_yet(&e));
-            let leaked = quil_execution::token_intrinsic::dispatch::executing_cached_only();
-            let _ = proposed_tx.send((missed, leaked));
-            let begun = Instant::now();
-            let vote = loop {
-                match executor.prepare(context, 1, blocks, verifier, false) {
-                    Err(error)
-                        if quil_execution::source_busy(&error)
-                            && begun.elapsed() < PROGRESS_LIMIT =>
-                    {
-                        eprintln!("T9: the vote is asked again: {error:#}");
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    vote => break vote.map(|_| ()).map_err(|error| format!("{error:#}")),
-                }
-            };
-            let _ = voted_tx.send(vote);
+            for for_proposal in [true, false] {
+                let ended = prepare(for_proposal);
+                let missed = ended.err().is_some_and(|e| is_not_verified_here_yet(&e));
+                let leaked = quil_execution::token_intrinsic::dispatch::executing_cached_only();
+                let _ = sent.send((missed, leaked));
+            }
         });
-        let Ok((missed, leaked)) = proposed.recv_timeout(PROGRESS_LIMIT) else {
-            std::fs::write(dir.path().join("release"), b"").unwrap();
-            panic!("T9 SETUP: the proposal did not give up");
-        };
-        // Progress: the worker is asked, or the vote ends first. A vote
-        // that verifies waits on the held worker until released.
-        let begun = Instant::now();
-        let ended = loop {
-            if !missed || leaked {
-                break None;
-            }
-            if dir.path().join("started").exists() {
-                break voted.recv_timeout(RETURN_WITHIN).ok();
-            }
-            if let Ok(vote) = voted.try_recv() {
-                break Some(vote);
-            }
-            assert!(
-                begun.elapsed() < PROGRESS_LIMIT,
-                "the vote neither reached the worker nor ended"
-            );
+        let answers: Vec<_> = (0..2)
+            .map_while(|_| asked.recv_timeout(PROGRESS_LIMIT).ok())
+            .collect();
+        // The queue asked the worker, which is held; the lease is not.
+        let checking = || dir.path().join("started").exists() && !executor.busy();
+        while answers.len() == 2 && !checking() && begun.elapsed() < PROGRESS_LIMIT {
             std::thread::sleep(Duration::from_millis(20));
-        };
-        let busy = executor.busy();
+        }
+        let free = checking();
         std::fs::write(dir.path().join("release"), b"").unwrap();
-        assert!(missed, "T9: the proposal gave up as not verified here yet");
-        assert!(
-            !leaked,
-            "CACHED-ONLY LEAKED TO A VOTE: the scope outlived the proposal's call"
-        );
-        (ended, busy)
+        (answers, free)
     });
+    assert_eq!(
+        answers,
+        (vec![(true, false); 2], true),
+        "VERIFIED ON A VOTE: whether the proposal and the vote missed and leaked their \
+         cached-only scope, and whether the worker was asked with the lease free"
+    );
     assert!(
         ANCESTRY_MISSES.load(Ordering::Relaxed) > misses,
         "T9: the ancestor's proofs were queued"
     );
-    assert!(
-        ended.is_none() && busy,
-        "CACHED-ONLY LEAKED TO A VOTE: a vote over the ancestor did not verify its proof: \
-         it ended as {ended:?}, the lease held: {busy}"
-    );
+    while let Err(error) = prepare(false) {
+        assert!(
+            is_not_verified_here_yet(&error) && begun.elapsed() < PROGRESS_LIMIT,
+            "T9: the ancestor's proofs are verified: {error:#}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

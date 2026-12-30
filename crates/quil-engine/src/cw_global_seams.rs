@@ -161,6 +161,15 @@ pub struct GlobalSeamProposer {
     publication_priority: std::time::Duration,
     /// Why this node's votes on recent views waited ([`Self::defer_vote`]).
     vote_waits: Mutex<std::collections::BTreeMap<u64, VoteWait>>,
+    /// The proposal that passed every check but its confidential ones, while
+    /// its vote waits for those ([`Self::confidential_wait`]).
+    passed: Mutex<Option<PassedProposal>>,
+    /// How often a proposal's body went through its full checks.
+    #[cfg(test)]
+    full_checks: std::sync::atomic::AtomicU64,
+    /// Vote without asking for a verdict, as members did before this rule.
+    #[cfg(test)]
+    votes_unchecked: std::sync::atomic::AtomicBool,
     /// Proposal retries that found an execution source in use
     /// ([`Self::note_proposal_prepare`]).
     proposal_busy: Mutex<ProposalBusy>,
@@ -222,6 +231,10 @@ const FINALIZED_FRAME: &str = "store of a finalized GLOBAL frame";
 /// A view's proposal retries each second for up to 20 s.
 const PROPOSAL_BUSY_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The votes declined for want of a proof verifier, as [`crate::bounded_warn`]
+/// reports them.
+const NO_VOTE_VERIFIER: &str = "GLOBAL vote declined: no confidential proof verifier";
+
 /// What a vote waited for last in one view.
 struct VoteWait {
     cause: String,
@@ -232,6 +245,31 @@ struct VoteWait {
     source_logged: bool,
     /// The wait was for an expected event that ends it, not an overrun.
     expected: bool,
+}
+
+/// A proposal whose body passed its checks in `view`, and what its vote waits
+/// for. A deferred retry reads only where that stands; the checks run once
+/// more before the yes.
+struct PassedProposal {
+    view: u64,
+    digest: Digest,
+    /// The frame that carries the operations, the proposal or an unfinalized
+    /// ancestor, and its bundles.
+    frame: u64,
+    routed: crate::frame_materializer::RoutedBundles,
+    /// The one operation of an ancestor that is waited for; `None` waits for
+    /// all the frame carries.
+    only: Option<[u8; 32]>,
+}
+
+/// What a vote on a frame does for the confidential operations it carries.
+enum ConfidentialAnswer {
+    /// Each has a verdict here, or there are none.
+    Goes,
+    /// One waits: the vote does too.
+    Waits(std::time::Duration),
+    /// This node can never have a verdict.
+    Declines,
 }
 
 /// Why a vote is deferred.
@@ -260,6 +298,16 @@ enum Deferral<'a> {
         frame: u64,
         ask: Option<crate::leader_provider::ShardBodyAsk>,
         unheld: usize,
+    },
+    /// Frame `frame` carries confidential operation `operation`, on which
+    /// this node has no verdict. `refused`: its state refuses the operation
+    /// before its proof, so nothing checks it here.
+    Confidential {
+        frame: u64,
+        leader: Option<[u8; 32]>,
+        operation: [u8; 32],
+        refused: bool,
+        failures: u8,
     },
     /// The capture found a source in use ([`quil_execution::source_busy`]).
     BusySource {
@@ -311,6 +359,11 @@ impl GlobalSeamProposer {
             publication_wait: Mutex::new(None),
             publication_priority: PUBLICATION_PRIORITY,
             vote_waits: Mutex::default(),
+            passed: Mutex::default(),
+            #[cfg(test)]
+            full_checks: Default::default(),
+            #[cfg(test)]
+            votes_unchecked: Default::default(),
             proposal_busy: Mutex::default(),
             sequenced_wait: Mutex::default(),
             finalizer: None,
@@ -421,6 +474,34 @@ impl GlobalSeamProposer {
                 );
                 wait.check = check;
             }
+            Deferral::Confidential {
+                frame,
+                leader,
+                operation,
+                refused,
+                failures,
+            } => {
+                let leader = leader.map_or_else(
+                    || "unknown".to_string(),
+                    |leader| crate::global_stall::tail(&hex::encode(leader)),
+                );
+                let standing = if refused {
+                    "refused by this node's state before its proof"
+                } else {
+                    "unchecked"
+                };
+                wait.cause = format!(
+                    "frame {frame} carries confidential operation {} with no verdict here (leader {leader}, standing: {standing}, failed checks: {failures})",
+                    hex::encode(&operation[..8]),
+                );
+                wait.check = if refused {
+                    "no action: the leader's state admits an operation this node's published state refuses; the next leaders leave it out for a while; check this node's publication if this repeats"
+                } else if failures > 0 {
+                    "this node's proof worker fails on the operation and tries it again at most every 10 min; check its worker lines, proofWorker.wallTimeoutSecs and cpuSeconds, and its memory limit"
+                } else {
+                    "the check did not end in time and goes on; check this node's proof verification summary lines for its queue and the time per proof"
+                };
+            }
             Deferral::BusySource { parent, error } => {
                 wait.cause = error.to_string();
                 wait.check = "another holder (a gossip validation, an RPC query or this node's own execution) kept the source past the patience; check this node's RPC and gossip load";
@@ -437,6 +518,95 @@ impl GlobalSeamProposer {
             }
         }
         VOTE_DEFER
+    }
+
+    /// What the vote on `passed`, a proposal of `context`, does for the
+    /// confidential operations it waits for: the worst answer of each. An
+    /// operation without a verdict is checked off the execution slot, so a
+    /// certificate means that enough members could execute the frame. What
+    /// this node's published state refuses has no verdict either, even when
+    /// an earlier operation of the frame lifts the refusal: nothing checks
+    /// it, and the vote waits for publication to lift it.
+    fn confidential_wait(
+        &self,
+        executor: &crate::frame_materializer::GlobalParentExecutor,
+        context: ProposalContext,
+        passed: &PassedProposal,
+    ) -> ConfidentialAnswer {
+        use quil_execution::manager::ConfidentialStanding;
+        #[cfg(test)]
+        if self
+            .votes_unchecked
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return ConfidentialAnswer::Goes;
+        }
+        let mut asked = executor.vote_operations(passed.frame, &passed.routed);
+        asked.retain(|operation| passed.only.is_none_or(|only| only == operation.digest));
+        if asked
+            .iter()
+            .any(|operation| matches!(operation.standing, ConfidentialStanding::NoVerifier))
+        {
+            if let Some(attempts) = crate::bounded_warn::due(NO_VOTE_VERIFIER, &[], &[]) {
+                tracing::warn!(
+                    attempts,
+                    view = context.view,
+                    frame = passed.frame,
+                    scope = "local",
+                    action = "check",
+                    check = "enable this archive's proof worker: without it this archive votes for no GLOBAL frame that carries confidential operations",
+                    "GLOBAL vote declined: no confidential proof verifier on this archive"
+                );
+            }
+            return ConfidentialAnswer::Declines;
+        }
+        let refused =
+            |standing: &ConfidentialStanding| matches!(standing, ConfidentialStanding::Refused);
+        // The refused one is named first: no check of ours ends that wait.
+        let Some((operation, refused)) = asked
+            .iter()
+            .filter(|operation| {
+                refused(&operation.standing)
+                    || matches!(operation.standing, ConfidentialStanding::Uncached(_))
+            })
+            // An ancestor's one was reached: its execution lifted the refusal.
+            .map(|operation| {
+                let refused = passed.only.is_none() && refused(&operation.standing);
+                (operation.digest, refused)
+            })
+            .max_by_key(|(_, refused)| *refused)
+        else {
+            return ConfidentialAnswer::Goes;
+        };
+        executor.check_for_vote(passed.frame, &passed.routed, asked);
+        ConfidentialAnswer::Waits(self.defer_vote(
+            context.view,
+            Deferral::Confidential {
+                frame: passed.frame,
+                leader: context.leader,
+                operation,
+                refused,
+                failures: executor.checks().failures(&operation),
+            },
+        ))
+    }
+
+    /// Remember `passed` while its vote waits.
+    fn remember_passed(&self, passed: Option<PassedProposal>) {
+        *self.passed.lock().unwrap_or_else(|p| p.into_inner()) = passed;
+    }
+
+    /// Vote without asking for a verdict from now on.
+    #[cfg(test)]
+    pub(crate) fn vote_unchecked(&self) {
+        self.votes_unchecked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How often a proposal's body went through its full checks.
+    #[cfg(test)]
+    pub(crate) fn times_checked(&self) -> u64 {
+        self.full_checks.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Record one proposal attempt at `now` on `view`'s parent `parent`:
@@ -1096,6 +1266,7 @@ impl GlobalProposer for GlobalSeamProposer {
                 return None;
             }
         };
+        executor.settle_proposals(&prepared);
         let state = prepared.prove(&self.filter)
             .inspect_err(|error| if let Some(attempts) = crate::bounded_warn::due("private GLOBAL proposal failed", &[], &[]) {
                 tracing::warn!(attempts, view = context.view, %error, "private GLOBAL proposal failed");
@@ -1155,6 +1326,9 @@ impl GlobalProposer for GlobalSeamProposer {
         }
         prepared.check().ok()?;
         self.note_frame(digest, header.frame_number);
+        if let Ok(routed) = executor.routed_bundles(&frame) {
+            executor.note_proposal(context.view, (header.frame_number, digest), &routed, true);
+        }
         // One line per leader turn this node wins; the other members vote.
         tracing::info!(
             view = context.view,
@@ -1177,11 +1351,13 @@ impl GlobalProposer for GlobalSeamProposer {
             .unwrap_or(false)
     }
 
-    /// Defers only while this node's own execution is busy (publishing the
-    /// previous frame, proposing, or checking another proposal) or a source
-    /// its capture takes is in use by a reader. Answering then nullified valid
-    /// proposals at once, and a view needs 4 of 5 votes. A source poisoned by
-    /// a panic is refused at once.
+    /// Defers while this node's own execution is busy (publishing the
+    /// previous frame, proposing, or checking another proposal), a source its
+    /// capture takes is in use by a reader, or a confidential operation of
+    /// the proposal or an unfinalized ancestor has no verdict here
+    /// ([`Self::confidential_wait`]); no wait holds the execution slot.
+    /// Answering then nullified valid proposals at once, and a view needs a
+    /// quorum of votes. A source poisoned by a panic is refused at once.
     fn verify_or_defer(
         &self,
         context: ProposalContext,
@@ -1197,6 +1373,22 @@ impl GlobalProposer for GlobalSeamProposer {
         if executor.busy() {
             return Err(self.defer_vote(context.view, Deferral::OwnExecution).into());
         }
+        let passed = self.passed.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let passed = passed.filter(|passed| passed.view == context.view && passed.digest == digest);
+        let seen = passed.is_some();
+        if let Some(passed) = passed {
+            match self.confidential_wait(executor, context, &passed) {
+                ConfidentialAnswer::Goes => {}
+                ConfidentialAnswer::Waits(delay) => {
+                    self.remember_passed(Some(passed));
+                    return Err(delay.into());
+                }
+                ConfidentialAnswer::Declines => return Ok(false),
+            }
+        }
+        #[cfg(test)]
+        self.full_checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let Some(bytes) =
             bytes.filter(|b| GlobalFrameForm::Wire(b).fits(executor.max_frame_bytes()))
         else {
@@ -1277,6 +1469,35 @@ impl GlobalProposer for GlobalSeamProposer {
         let Some(blocks) = self.block_store.as_ref() else {
             return Ok(false);
         };
+        let routed = match executor.routed_bundles(&frame) {
+            Ok(routed) => routed,
+            Err(error) => {
+                if let Some(attempts) =
+                    crate::bounded_warn::due("GLOBAL proposal's routes unavailable", &[], &[])
+                {
+                    tracing::warn!(attempts, view = context.view, frame = header.frame_number, %error, "GLOBAL proposal's routes unavailable; declining the vote (check this node's prover registry)");
+                }
+                return Ok(false);
+            }
+        };
+        if !seen {
+            executor.note_proposal(context.view, (header.frame_number, digest), &routed, false);
+        }
+        let passed = PassedProposal {
+            view: context.view,
+            digest,
+            frame: header.frame_number,
+            routed,
+            only: None,
+        };
+        match self.confidential_wait(executor, context, &passed) {
+            ConfidentialAnswer::Goes => {}
+            ConfidentialAnswer::Waits(delay) => {
+                self.remember_passed(Some(passed));
+                return Err(delay.into());
+            }
+            ConfidentialAnswer::Declines => return Ok(false),
+        }
         // Read after the waits: the frames finalized before are published.
         let published = executor.published_frame();
         let started = std::time::Instant::now();
@@ -1337,6 +1558,28 @@ impl GlobalProposer for GlobalSeamProposer {
                         },
                     )
                     .into())
+            }
+            Err(error) if quil_execution::manager::is_not_verified_here_yet(&error) => {
+                let Some(missed) = executor.take_missed() else {
+                    // No proof worker: nothing here will verify it.
+                    return Ok(false);
+                };
+                let passed = PassedProposal {
+                    view: context.view,
+                    digest,
+                    frame: missed.frame,
+                    routed: missed.routed,
+                    only: Some(missed.operation),
+                };
+                return match self.confidential_wait(executor, context, &passed) {
+                    // Verified meanwhile.
+                    ConfidentialAnswer::Goes => Err(VOTE_DEFER.into()),
+                    ConfidentialAnswer::Waits(delay) => {
+                        self.remember_passed(Some(passed));
+                        Err(delay.into())
+                    }
+                    ConfidentialAnswer::Declines => Ok(false),
+                };
             }
             Err(_) if executor.busy() => {
                 return Err(self.defer_vote(context.view, Deferral::OwnExecution).into())

@@ -24,7 +24,9 @@ pub use execution_branch::{
 mod resolved_proofs;
 #[cfg(feature = "native-proof")]
 pub(crate) use resolved_proofs::stopped_at;
-pub use resolved_proofs::{recorded_misses_scope, MissedProof, MissesScope, ResolvedProofs};
+pub use resolved_proofs::{
+    recorded_misses_scope, MissedProof, MissesScope, ResolvedProofs, VoteOperation,
+};
 
 /// State-dependent providers for a separate execution manager. The caller must
 /// construct them over the same committed checkpoint and serialize capture

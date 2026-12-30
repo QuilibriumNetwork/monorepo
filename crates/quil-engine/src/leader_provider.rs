@@ -223,11 +223,17 @@ pub(crate) const NO_VERIFIER: &str = "no confidential proof verifier on this arc
 /// Held-message bucket: the proof worker failed this message's proofs
 /// [`crate::global_proof_lane::MAX_FAILURES`] times.
 pub(crate) const RELEASED_HERE: &str = "confidential proof released here";
-/// Held-message bucket: current state refuses this message's confidential
-/// operation before its proof. Once state stops, the proof lane verifies it;
-/// until then it is held as long as the mempool keeps any message.
+/// Held-message bucket: the state this leader builds on, or the one it
+/// published, refuses this message's confidential operation, verified or not.
+/// Once state stops, the proof lane verifies it unless it has its verdict;
+/// until then it is held as long as the mempool keeps any message, and one
+/// the lane accepted at most [`crate::global_proof_lane::HELD_LIMIT`] longer.
 pub(crate) const REFUSED_HERE: &str =
     "confidential operation refused by current state before its proof";
+/// Held-message bucket: a recent GLOBAL proposal carried the message's
+/// confidential operation and did not finalize yet
+/// ([`crate::global_proposal_pause`]).
+pub(crate) const PAUSED_HERE: &str = "confidential operation paused after a proposal carried it";
 
 /// What a leader does with a GLOBAL message's confidential proofs
 /// ([`GlobalLeaderProvider::confidential_gate`]).
@@ -889,6 +895,9 @@ pub struct GlobalLeaderProvider {
     /// leader holds back ([`crate::global_proof_lane`]). `None`: they are
     /// held and offered nowhere.
     proof_lane: Option<Arc<crate::global_proof_lane::GlobalProofLane>>,
+    /// The confidential operations recent proposals carried, which this
+    /// leader's next proposals leave out for a while.
+    pauses: Arc<crate::global_proposal_pause::ProposalPauses>,
     /// What the public mempool held when this execution-branch leader's
     /// proposal copied it ([`MessageCollector::take_proposal_pool`]), for
     /// the proposal line.
@@ -901,6 +910,9 @@ pub struct GlobalLeaderProvider {
     /// or below both ([`release_applied`]). `None` for a leader over the
     /// mempool itself.
     mempool: Option<(Arc<MessageCollector>, u64)>,
+    /// The published state's manager, for an execution-branch leader; `None`
+    /// for a leader whose own validator reads it.
+    published: Option<Arc<quil_execution::ExecutionEngineManager>>,
     /// The only messages that may ride the proposal, by hash
     /// ([`Self::carry_only`]); `None` for no restriction.
     carried_only: std::sync::Mutex<Option<std::collections::HashSet<[u8; 32]>>>,
@@ -1130,8 +1142,10 @@ impl GlobalLeaderProvider {
         leader.body_fetch = self.body_fetch.clone();
         leader.proof_settlement = self.proof_settlement.clone();
         leader.proof_lane = self.proof_lane.clone();
+        leader.pauses = self.pauses.clone();
         leader.pool = self.message_collector.take_proposal_pool();
         leader.mempool = Some((self.message_collector.clone(), ancestors.base));
+        leader.published = self.message_validator.clone();
         Ok(leader)
     }
 
@@ -1176,8 +1190,10 @@ impl GlobalLeaderProvider {
             body_fetch: None,
             proof_settlement: None,
             proof_lane: None,
+            pauses: Default::default(),
             pool: None,
             mempool: None,
+            published: None,
             carried_only: std::sync::Mutex::new(None),
         }
     }
@@ -1271,6 +1287,16 @@ impl GlobalLeaderProvider {
         self
     }
 
+    /// The pauses of the confidential operations proposals carried.
+    pub(crate) fn pauses(&self) -> &crate::global_proposal_pause::ProposalPauses {
+        &self.pauses
+    }
+
+    /// The mempool this leader proposes from.
+    pub(crate) fn pool(&self) -> &Arc<MessageCollector> {
+        &self.message_collector
+    }
+
     /// Offer the confidential proofs this leader holds back to `lane`.
     pub fn with_proof_lane(
         mut self,
@@ -1282,8 +1308,8 @@ impl GlobalLeaderProvider {
 
     /// Whether GLOBAL message `raw`, with confidential operations, may ride
     /// this leader's proposal of frame `frame_number`: only once this node
-    /// verified its proofs and their settlement margin passed. Anything
-    /// else is held (offered to the proof lane) or refused, never verified
+    /// verified its proofs, their settlement margin passed and no state
+    /// refuses them ([`Self::refused_by_state`]). Anything else is held (offered to the proof lane) or refused, never verified
     /// here: this runs under the GLOBAL execution lease.
     fn confidential_gate(
         &self,
@@ -1335,12 +1361,25 @@ impl GlobalLeaderProvider {
             _ if lane.is_some_and(|lane| lane.released(&digest)) => {
                 ConfidentialGate::Hold(RELEASED_HERE)
             }
+            ConfidentialStanding::Cached
+                if self.refused_by_state(validator, frame_number, &pair) =>
+            {
+                ConfidentialGate::Hold(REFUSED_HERE)
+            }
             ConfidentialStanding::Cached => match lane {
                 Some(lane)
                     if lane.settlement(&digest, std::time::Instant::now())
                         == Settlement::Unsettled =>
                 {
                     ConfidentialGate::Hold(quil_execution::manager::NOT_VERIFIED_HERE_YET)
+                }
+                _ if !self.pauses.is_empty()
+                    && validator
+                        .vote_operations(ExecutingFrame::Global(frame_number), &pair)
+                        .iter()
+                        .any(|operation| self.pauses.paused(&operation.digest)) =>
+                {
+                    ConfidentialGate::Hold(PAUSED_HERE)
                 }
                 _ => ConfidentialGate::Proceed,
             },
@@ -1357,6 +1396,25 @@ impl GlobalLeaderProvider {
                 ConfidentialGate::Hold(quil_execution::manager::NOT_VERIFIED_HERE_YET)
             }
         }
+    }
+
+    /// Whether state refuses a verified operation of `pair`. A member
+    /// without a verdict declines such an operation unchecked, so carrying it
+    /// loses the view; frames that finalized since the verdict may have spent
+    /// what it spends. `validator` holds the state the frame builds on, with
+    /// the unfinalized ancestors executed: it is the same whatever this
+    /// leader published. The published state stands for the members': what an
+    /// ancestor alone makes valid waits until this node published that one.
+    fn refused_by_state(
+        &self,
+        validator: &quil_execution::ExecutionEngineManager,
+        frame_number: u64,
+        pair: &[(Vec<u8>, Vec<u8>)],
+    ) -> bool {
+        let frame = quil_execution::manager::ExecutingFrame::Global(frame_number);
+        validator.state_refuses(frame, pair)
+            || (self.published.as_ref())
+                .is_some_and(|published| published.state_refuses(frame, pair))
     }
 
     /// Compute the `prover_tree_commitment` for the frame being proved:

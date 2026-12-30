@@ -73,6 +73,12 @@ fn shield() -> Vec<u8> {
 
 /// [`shield`] of the coin [`legacy_coin_of`] `salt`.
 fn shield_of(salt: u8) -> Vec<u8> {
+    shield_paying(salt, 0x40)
+}
+
+/// [`shield_of`] paying the recipients of `seed`: two of one coin differ in
+/// it, and only one of them can take effect.
+fn shield_paying(salt: u8, seed: u8) -> Vec<u8> {
     use quil_lattice_ct::confidential::{
         address::RecipientAddress,
         memo::create_output,
@@ -87,7 +93,7 @@ fn shield_of(salt: u8) -> Vec<u8> {
         .iter()
         .enumerate()
         .map(|(output, amount)| {
-            let recipient = RecipientSecret::from_seed(&context, &[0x40 + output as u8; 32]);
+            let recipient = RecipientSecret::from_seed(&context, &[seed + output as u8; 32]);
             let address = RecipientAddress::new(&context, &recipient, &[7; 1158]).unwrap();
             create_output(&context, &address, *amount).unwrap().output
         })
@@ -169,6 +175,18 @@ fn token_fixture_judged(
     key_manager: Arc<dyn quil_types::crypto::KeyManager>,
     seed: impl FnOnce(&Arc<quil_hypergraph::HypergraphCrdt>),
 ) -> Fixture {
+    let policy = quil_execution::token_intrinsic::dispatch::TokenPolicy::for_network(1);
+    token_fixture_under(policy, key, worker, key_manager, seed)
+}
+
+/// [`token_fixture_judged`], its token suite verifying under `policy`.
+fn token_fixture_under(
+    policy: quil_execution::token_intrinsic::dispatch::TokenPolicy,
+    key: &[u8],
+    worker: Option<WorkerVerifier>,
+    key_manager: Arc<dyn quil_types::crypto::KeyManager>,
+    seed: impl FnOnce(&Arc<quil_hypergraph::HypergraphCrdt>),
+) -> Fixture {
     let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
     let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
     let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
@@ -199,12 +217,7 @@ fn token_fixture_judged(
     )
     .with_pricing_network(1);
     let manager = Arc::new(match worker {
-        Some(worker) => manager
-            .with_token_worker(
-                quil_execution::token_intrinsic::dispatch::TokenPolicy::for_network(1),
-                worker,
-            )
-            .unwrap(),
+        Some(worker) => manager.with_token_worker(policy, worker).unwrap(),
         None => manager,
     });
     crdt.commit_with_global_cursor(0, &quil_store::encoding::global_materialized_cursor_key())
@@ -395,6 +408,9 @@ fn a_proposal_over_an_unverified_ancestor_does_not_hold_the_lease() {
 
 #[path = "frame_materializer_lease_gate_tests.rs"]
 mod gate_tests;
+
+#[path = "frame_materializer_global_progress_tests.rs"]
+mod global_progress_tests;
 
 #[path = "frame_materializer_lease_refused_tests.rs"]
 mod refused_tests;

@@ -37,10 +37,10 @@ mod execution_checkpoint;
 pub use execution_checkpoint::{GlobalExecutionCheckpoint, ReconciledHead, UnfinishedExecution};
 #[path = "frame_materializer_selected_parent.rs"]
 mod selected_parent;
-pub(crate) use selected_parent::ParentStateDifference;
 pub use selected_parent::{
     GlobalFinalizationAttempt, GlobalParentExecutor, GlobalParentLimits, MAX_GLOBAL_FRAME_BYTES,
 };
+pub(crate) use selected_parent::{ParentStateDifference, RoutedBundles};
 
 /// Concrete prover registry handle exposing the `evict_inactive_provers`
 /// helper that the trait can't carry (the trait has no `HypergraphState`
