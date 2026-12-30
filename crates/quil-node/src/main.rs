@@ -23,6 +23,7 @@ mod build_commit;
 mod effective_config;
 mod logging;
 
+mod archive_failures;
 mod archive_pace;
 mod forest_sync;
 mod prover_message_transport_prod;

@@ -186,8 +186,9 @@ fn refused_bytes(status: &tonic::Status) -> Option<u64> {
     rest[..rest.find(' ')?].parse().ok()
 }
 
-/// `status` is tonic's refusal of an answer past the decoding limit.
-fn past_decoding_limit(status: &tonic::Status) -> bool {
+/// `status` is tonic's refusal, on this node, of an answer past the decoding
+/// limit.
+pub fn past_decoding_limit(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::OutOfRange && status.message().starts_with(PAST_DECODING_LIMIT)
 }
 

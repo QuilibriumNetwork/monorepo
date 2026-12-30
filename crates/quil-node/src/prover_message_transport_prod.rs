@@ -962,6 +962,93 @@ fn proof_digest(bytes: &[u8]) -> String {
     hex::encode(&sha3::Sha3_256::digest(bytes)[..8])
 }
 
+/// What the archives answered the sends no archive took, by class, each
+/// archive counted once a send. Its text names no archive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RefusalClasses {
+    /// Refusals for room, and archives resting after one.
+    full: u64,
+    /// Other refusals asking for a retry.
+    for_now: u64,
+    /// Refusals as GLOBAL applied a part already ([`applied_part`]).
+    applied: u64,
+    for_good: u64,
+    no_answer: u64,
+    /// Archives not sent to, as they back off after an earlier failure.
+    unsent: u64,
+}
+
+impl RefusalClasses {
+    fn add(&mut self, delivery: &Delivery) {
+        let answers = delivery.answers();
+        let applied = delivery
+            .refusals
+            .iter()
+            .filter(|refusal| applied_part(refusal))
+            .count()
+            .min(answers.for_good);
+        for (class, count) in [
+            (&mut self.full, delivery.room),
+            (
+                &mut self.for_now,
+                answers.for_now.saturating_sub(delivery.room),
+            ),
+            (&mut self.applied, applied),
+            (&mut self.for_good, answers.for_good - applied),
+            (&mut self.no_answer, answers.no_answer),
+            (&mut self.unsent, answers.backing_off),
+        ] {
+            *class += count as u64;
+        }
+    }
+
+    /// Every archive asked refused every send none took for room.
+    fn only_full(&self) -> bool {
+        let full = self.full;
+        full > 0
+            && *self
+                == Self {
+                    full,
+                    ..Self::default()
+                }
+    }
+
+    /// Every archive asked refused every send none took for now, for another
+    /// reason.
+    fn only_for_now(&self) -> bool {
+        let for_now = self.for_now;
+        for_now > 0
+            && *self
+                == Self {
+                    for_now,
+                    ..Self::default()
+                }
+    }
+}
+
+impl std::fmt::Display for RefusalClasses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut separator = "";
+        for (count, class) in [
+            (self.full, "held proofs full"),
+            (self.for_now, "refused for now"),
+            (self.applied, "already applied"),
+            (self.for_good, "refused for good"),
+            (self.no_answer, "no answer"),
+            (self.unsent, "not sent, backing off"),
+        ] {
+            if count > 0 {
+                write!(f, "{separator}{count} {class}")?;
+                separator = "; ";
+            }
+        }
+        if separator.is_empty() {
+            f.write_str("none")?;
+        }
+        Ok(())
+    }
+}
+
 /// What became of the storage epoch proofs whose window ends at one frame
 /// (an epoch's settlements and the seals due with them).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -987,9 +1074,12 @@ struct WindowTally {
     /// carries one spends those bytes.
     duplicates: u64,
     duplicate_bytes: u64,
-    /// The last send no archive took: its refusals (`[<archive>: <reason>;
-    /// ..]`), and whether every archive refused it for room.
-    last_refusal: Option<(String, bool)>,
+    /// The archives' answers to every send none took, by class.
+    refusals: RefusalClasses,
+    /// Of those sends, the ones only one archive answered for.
+    refused_by_one: u64,
+    /// The last such send's refusals (`[<archive>: <reason>; ..]`).
+    last_refusal: Option<String>,
     /// Sends an archive took.
     accepted: u64,
     /// Sends no archive took, to be sent again: refused for now, or a proof
@@ -1032,7 +1122,9 @@ impl WindowTally {
             }
         }
         if delivery.accepted == 0 && !delivery.refusals.is_empty() {
-            self.last_refusal = Some((refusals(delivery), delivery.refused_for_room()));
+            self.refusals.add(delivery);
+            self.refused_by_one += u64::from(delivery.refusals.len() == 1);
+            self.last_refusal = Some(refusals(delivery));
         }
     }
 
@@ -1040,19 +1132,23 @@ impl WindowTally {
     /// check.
     fn whose(&self) -> &'static str {
         if self.undelivered > self.late {
-            match &self.last_refusal {
-                Some((_, true)) => {
-                    "the archives': every archive's held proofs were full (network-wide), not this node's; \
-                     nothing to do here"
-                }
-                Some((_, false)) => {
-                    "the archives' or this node's link: see last_refusal for each archive's reason"
-                }
-                None => {
-                    "not told by this line: no send of the window was refused (its proofs went unsent \
-                     while every archive rested, or no GLOBAL frame was known); see the 'undelivered when \
-                     its window ended' lines"
-                }
+            let (full, for_now) = (self.refusals.only_full(), self.refusals.only_for_now());
+            if (full || for_now) && self.refused_by_one > 0 {
+                "the archives', not this node's: every send none took was refused for now, but at least one \
+                 went to one archive only; last_refusal gives the reason; check that this node knows more archives"
+            } else if full {
+                "the archives': every archive's held proofs were full at every send none took (network-wide), \
+                 not this node's; nothing to do here"
+            } else if for_now {
+                "the archives': every archive refused every send none took for now (network-wide), not this \
+                 node's; last_refusal gives the reason"
+            } else if self.refusals != RefusalClasses::default() {
+                "the archives' or this node's link: see refusals_by_class for every send's answers, and \
+                 last_refusal for each archive's reason at the last one"
+            } else {
+                "not told by this line: no send of the window was refused (its proofs went unsent \
+                 while every archive rested, or no GLOBAL frame was known); see the 'undelivered when \
+                 its window ended' lines"
             }
         } else if self.late > 0 {
             "this node's: handed over after its window ended; check what held up its proving"
@@ -1565,10 +1661,8 @@ fn log_window(window_end: u64, kind: SubmissionKind, t: &WindowTally, open_at_sh
     } else {
         t.whose()
     };
-    let last_refusal = t
-        .last_refusal
-        .as_ref()
-        .map_or("none", |(refusals, _)| refusals.as_str());
+    let last_refusal = t.last_refusal.as_deref().unwrap_or("none");
+    let refusals_by_class = t.refusals;
     if let SubmissionKind::CapacityCertificate { epoch }
     | SubmissionKind::CapacityPrecommit { epoch } = kind
     {
@@ -1579,18 +1673,18 @@ fn log_window(window_end: u64, kind: SubmissionKind, t: &WindowTally, open_at_sh
                     delivered_first = t.delivered_first, delivered_later = t.delivered_later,
                     max_sends = t.max_sends, accepted = t.accepted,
                     refused = t.refused, refused_for_good = t.refused_for_good,
-                    undelivered = t.undelivered, last_refusal, open_at_shutdown,
+                    undelivered = t.undelivered, %refusals_by_class, last_refusal, open_at_shutdown,
                     "{capacity_head}{note}: handed over by the engine, sends to \
                      the archives, distinct messages sent, of them taken at their first send or only after \
                      more (the engine sends one again unchanged until GLOBAL takes it), the most sends one \
                      message took, sends an archive took, sends no archive took (refused: one \
                      asked for a retry; refused_for_good: none did; the engine sends both again; \
-                     last_refusal tells a refusal from no answer), \
+                     refusals_by_class counts every answer to them), \
                      messages not sent as GLOBAL refused them already, and the last refusal. A \
                      certificate's commit shows in its 'sector certificate committed' line; undelivered \
                      above 0 means the engine handed one over too late (check what held up its proving); \
                      accepted 0 with sent above 0, once the window ended, that no archive took any send, so \
-                     GLOBAL got none from this node (last_refusal tells the archives' refusal from no answer)")
+                     GLOBAL got none from this node (refusals_by_class tells the archives' refusals from no answer)")
             };
         }
         // Every send refused or unanswered until the window ended: the
@@ -1615,20 +1709,20 @@ fn log_window(window_end: u64, kind: SubmissionKind, t: &WindowTally, open_at_sh
                 duplicates = t.duplicates, duplicate_bytes = t.duplicate_bytes,
                 accepted = t.accepted, refused = t.refused,
                 refused_for_good = t.refused_for_good, undelivered = t.undelivered,
-                dropped = t.dropped, settled = t.settled, late = t.late, last_refusal, whose, open_at_shutdown,
+                dropped = t.dropped, settled = t.settled, late = t.late, %refusals_by_class, last_refusal, whose, open_at_shutdown,
                 "{seat_head}{note}: published by this node's workers (folded: sent again while \
                  the retry queue held their seats, so they went at its next round instead of at once), sends to the \
                  archives, distinct proofs sent, of them taken at their first send or only after more, the most sends \
                  one proof took, copies an archive took of a proof one took before and their bytes (a GLOBAL frame \
                  that carries one spends them for nothing), sends an archive took, sends no archive took (refused: \
-                 to be sent again; refused_for_good: not; last_refusal tells a refusal from no answer), proofs \
+                 to be sent again; refused_for_good: not; refusals_by_class counts every answer to them), proofs \
                  undelivered when the window ended (late: handed over after it), proofs a full retry queue dropped, \
                  proofs not sent or dropped as they held a seat this node's view showed settled, closed or sealed \
                  (GLOBAL refuses them whole), the last refusal, and whose problem a loss is. Settlement shows in each \
                  worker's 'storage settlement recorded' line; undelivered above 0 means GLOBAL withholds those seats' \
                  storage share; dropped above 0 that those seats settle only if a worker's later send of them landed \
                  (check that line); delivered_later or refused well above accepted that the archives' held proofs \
-                 were full or that they gave no answer (last_refusal tells which)")
+                 were full or that they gave no answer (refusals_by_class tells which)")
         };
     }
     if t.undelivered > 0 || t.dropped > 0 {
@@ -1786,12 +1880,6 @@ impl Delivery {
         self.due = Some(self.due.map_or(at, |due| due.min(at)));
     }
 
-    /// Every archive refused it for room, or was not sent to as it rests
-    /// ([`ArchiveRests`]).
-    fn refused_for_room(&self) -> bool {
-        self.room > 0 && self.room == self.refusals.len() && self.accepted == 0
-    }
-
     /// No archive took it, and one refused it as a finalized GLOBAL frame
     /// already applied a seal or settlement it carries ([`applied_part`]):
     /// GLOBAL refuses it whole on every branch, as an earlier send or
@@ -1851,7 +1939,7 @@ fn retryable(error: &quil_rpc::archive_client::ArchiveClientError) -> bool {
 /// A failure that tells nothing about the message: the request outran its
 /// deadline, the connection failed or went away, or the archive was
 /// unavailable.
-fn transient(error: &ArchiveClientError) -> bool {
+pub(crate) fn transient(error: &ArchiveClientError) -> bool {
     match error {
         ArchiveClientError::Rpc(status) => {
             matches!(
@@ -7984,9 +8072,12 @@ mod tests {
                 frame.fetch_add(1, Ordering::SeqCst);
                 async {
                     Delivery {
-                        retry: 1,
-                        room: 1,
-                        refusals: vec!["a: message collector rejected: rank buffer full".into()],
+                        retry: 2,
+                        room: 2,
+                        refusals: vec![
+                            "a: message collector rejected: rank buffer full".into(),
+                            "b: message collector rejected: rank buffer full".into(),
+                        ],
                         ..Default::default()
                     }
                 }
@@ -8022,6 +8113,176 @@ mod tests {
                 && lines[0].contains("every archive's held proofs were full"),
             "TALLY-LOST: a proof lost at its window's end is not named with its refusal and \
              whose problem it is: {lines:?}"
+        );
+    }
+
+    /// The line of a window whose one proof no archive took, its sends
+    /// answered by `deliveries` in turn, the last as the window ends.
+    async fn lost_window_line(deliveries: Vec<Delivery>) -> String {
+        let logs = Logs::capture();
+        let queue = Arc::new(SubmitRetryQueue::default());
+        let bundle = storage_proof_bundle(1, &[(24, 1603, false, true)], 64);
+        let window_end = StorageProofSubmission::of(&bundle).unwrap().window_end;
+        queue.push(bundle);
+        let sends = deliveries.len() as u64;
+        let frame = Arc::new(std::sync::atomic::AtomicU64::new(window_end - sends));
+        let deliveries = Arc::new(std::sync::Mutex::new(deliveries.into_iter()));
+        let submit = {
+            let frame = frame.clone();
+            move |_bytes: Vec<u8>| {
+                frame.fetch_add(1, Ordering::SeqCst);
+                let delivery = deliveries.lock().unwrap().next();
+                async { delivery.expect("no send after the window's end") }
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_retries(queue, FAST, submit, move || {
+                Some(frame.load(Ordering::SeqCst))
+            }),
+        )
+        .await
+        .expect("given up at the window's end");
+        let mut lines = window_lines(&logs);
+        assert_eq!(lines.len(), 1, "one window: {lines:?}");
+        let line = lines.remove(0);
+        assert!(
+            has_field(&line, &format!("sent={sends}")) && has_field(&line, "undelivered=1"),
+            "premise: {line}"
+        );
+        line
+    }
+
+    /// Each of `archives` refusing a proof for room.
+    fn all_full(archives: &[&str]) -> Delivery {
+        Delivery {
+            retry: archives.len(),
+            room: archives.len(),
+            refusals: archives
+                .iter()
+                .map(|archive| format!("{archive}: rank buffer full"))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// A window lost to no answer and then to full archives is not laid to
+    /// its last send alone.
+    #[tokio::test]
+    async fn a_window_lost_to_two_classes_names_both_and_is_not_network_wide() {
+        let unanswered = Delivery {
+            retry: 2,
+            no_answer: 2,
+            no_answer_retry: 2,
+            refusals: vec!["a: timed out".into(), "b: timed out".into()],
+            ..Default::default()
+        };
+        let line = lost_window_line(vec![unanswered, all_full(&["a", "b"])]).await;
+        assert!(
+            line.contains("refusals_by_class=2 held proofs full; 2 no answer last_refusal="),
+            "two_classes: both named with their counts: {line}"
+        );
+        assert!(
+            !line.contains("network-wide"),
+            "two_classes: not every archive was full: {line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_window_lost_to_one_class_names_it_once_and_is_network_wide() {
+        let full = || all_full(&["a", "b", "c"]);
+        let line = lost_window_line(vec![full(), full()]).await;
+        assert!(
+            line.contains("refusals_by_class=6 held proofs full last_refusal="),
+            "one_class: named once with its count: {line}"
+        );
+        assert!(
+            line.contains("(network-wide)"),
+            "one_class: every archive refused every send for it: {line}"
+        );
+    }
+
+    /// Each of `archives` refusing a proof for now, for another reason than
+    /// room.
+    fn all_not_ready(archives: &[&str]) -> Delivery {
+        Delivery {
+            room: 0,
+            refusals: archives
+                .iter()
+                .map(|archive| format!("{archive}: not ready"))
+                .collect(),
+            ..all_full(archives)
+        }
+    }
+
+    /// One archive does not speak for the network, however often it refused,
+    /// nor does a window some send of which only one was asked for.
+    #[tokio::test]
+    async fn a_window_one_archive_refused_is_not_network_wide() {
+        for sends in [
+            vec![all_full(&["a"]), all_full(&["a"])],
+            vec![all_not_ready(&["a"]), all_not_ready(&["a"])],
+            vec![all_full(&["a"]), all_full(&["a", "b"])],
+        ] {
+            let line = lost_window_line(sends).await;
+            assert!(
+                !line.contains("network-wide") && line.contains("refused for now"),
+                "one_archive: called network-wide: {line}"
+            );
+        }
+        let line = lost_window_line(vec![all_not_ready(&["a", "b"])]).await;
+        assert!(line.contains("(network-wide)"), "two_archives: {line}");
+    }
+
+    /// Beside a send an archive took, the refusals are said of the sends none
+    /// took, not of every send.
+    #[test]
+    fn a_window_with_a_send_taken_tells_the_refusals_of_the_others() {
+        for refused in [all_full(&["a", "b"]), all_not_ready(&["a", "b"])] {
+            let mut tally = super::WindowTally::default();
+            let taken = Delivery {
+                accepted: 1,
+                ..Default::default()
+            };
+            tally.count_send(1, true, 64, &taken);
+            tally.count_send(1, false, 64, &refused);
+            tally.undelivered = 1;
+            let whose = tally.whose();
+            assert!(
+                whose.contains("every send none took") && whose.contains("(network-wide)"),
+                "taken_beside: {whose}"
+            );
+        }
+    }
+
+    /// Every class is counted, a refusal for room apart from the others
+    /// asking for a retry, and the text names no archive.
+    #[test]
+    fn refusals_are_counted_by_class_without_their_archives() {
+        let applied = quil_engine::message_collector::Refusal::AppliedSeatPart.reason();
+        let mixed = Delivery {
+            retry: 4,
+            no_answer: 1,
+            no_answer_retry: 1,
+            room: 1,
+            held: 1,
+            refusals: vec![
+                "peer-a: rank buffer full".into(),
+                "peer-b: not ready".into(),
+                format!("peer-c: {applied}"),
+                "peer-d: invalid".into(),
+                "peer-e: timed out".into(),
+                "peer-f: not sent, backing off".into(),
+            ],
+            ..Default::default()
+        };
+        let mut classes = super::RefusalClasses::default();
+        assert_eq!(classes.to_string(), "none");
+        classes.add(&mixed);
+        assert_eq!(
+            classes.to_string(),
+            "1 held proofs full; 1 refused for now; 1 already applied; 1 refused for good; \
+             1 no answer; 1 not sent, backing off"
         );
     }
 

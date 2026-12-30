@@ -32,6 +32,8 @@ use quil_types::error::{QuilError, Result};
 use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
 use tracing::{info, warn};
 
+use crate::archive_failures::{ArchiveFailures, Failure};
+
 /// GLOBAL frames before the anchor whose post-state is tried (a proposer's
 /// registry can lag its anchor).
 const BEFORE: u64 = 2;
@@ -414,19 +416,24 @@ impl HistoricalCommittees {
         if local.iter().all(Option::is_some) {
             return Ok(local.into_iter().flatten().collect());
         }
+        let mut failures = ArchiveFailures::default();
         let mut last_error = None;
         for addr in self.pool.archives().await {
             match self.fetch_certified_run(&addr, lo, hi).await {
                 Ok(headers) => return Ok(headers),
-                Err(error) => {
+                Err((failure, error)) => {
+                    failures.note(failure);
                     warn!(peer = %addr, lo, hi, %error, "historical committee: GLOBAL headers unavailable from this archive");
                     last_error = Some(error);
                 }
             }
         }
-        Err(last_error.unwrap_or_else(|| {
-            QuilError::ExecutionUnavailable("no archive to fetch GLOBAL headers from".into())
-        }))
+        Err(match last_error {
+            Some(error) => failures.explain(error, "the GLOBAL headers"),
+            None => {
+                QuilError::ExecutionUnavailable("no archive to fetch GLOBAL headers from".into())
+            }
+        })
     }
 
     /// Fetch frames from `lo` upward until one at or above `hi` carries its own
@@ -436,8 +443,10 @@ impl HistoricalCommittees {
         addr: &str,
         lo: u64,
         hi: u64,
-    ) -> Result<Vec<GlobalFrameHeader>> {
-        let mut client = (self.connect)(addr.to_string()).await?;
+    ) -> std::result::Result<Vec<GlobalFrameHeader>, (Failure, QuilError)> {
+        let mut client = (self.connect)(addr.to_string())
+            .await
+            .map_err(|e| (Failure::NoConnection, e))?;
         let mut run: Vec<GlobalFrame> = Vec::new();
         for n in lo..=hi + MAX_RUN {
             let frame = match self.clock_store.get_global_frame_header(n) {
@@ -451,25 +460,30 @@ impl HistoricalCommittees {
                 )
                 .await
                 .map_err(|_| {
-                    QuilError::ExecutionUnavailable(format!("GLOBAL frame {n} fetch timed out"))
+                    let error = format!("GLOBAL frame {n} fetch timed out");
+                    (Failure::NoAnswer, QuilError::ExecutionUnavailable(error))
                 })?
-                .map_err(|e| QuilError::ExecutionUnavailable(format!("GLOBAL frame {n}: {e}")))?,
+                .map_err(|e| {
+                    let error = format!("GLOBAL frame {n}: {e}");
+                    (Failure::from(&e), QuilError::ExecutionUnavailable(error))
+                })?,
             };
             if frame.header.as_ref().map(|h| h.frame_number) != Some(n)
                 || !(self.frame_validate)(&frame)
             {
-                return Err(QuilError::InvalidArgument(format!(
-                    "GLOBAL frame {n} failed validation"
-                )));
+                let error = format!("GLOBAL frame {n} failed validation");
+                return Err((Failure::Invalid, QuilError::InvalidArgument(error)));
             }
             let certified = n >= hi && self.self_certified(&frame);
             run.push(frame);
             if certified {
-                return linked_headers(run, hi - lo + 1);
+                return linked_headers(run, hi - lo + 1).map_err(|e| (Failure::Invalid, e));
             }
         }
-        Err(QuilError::ExecutionUnavailable(
-            "no certified GLOBAL frame above the needed headers".into(),
+        let error = "no certified GLOBAL frame above the needed headers";
+        Err((
+            Failure::Invalid,
+            QuilError::ExecutionUnavailable(error.into()),
         ))
     }
 
@@ -730,9 +744,12 @@ impl HistoricalCommittees {
         let removes_bytes = removes.map(|r| r.to_vec()).unwrap_or_default();
         let expected: [&[u8]; 4] = [&root, &removes_bytes, &[], &[]];
         let mut synced = false;
+        let mut failures = ArchiveFailures::default();
         for addr in self.pool.archives().await {
             let attempt = async {
-                let mut client = (self.connect)(addr.clone()).await?;
+                let mut client = (self.connect)(addr.clone())
+                    .await
+                    .map_err(|e| (Failure::NoConnection, e))?;
                 crate::forest_sync::sync_shard_phases_on(
                     &mut client,
                     tree.crdt.clone(),
@@ -744,21 +761,23 @@ impl HistoricalCommittees {
                     None,
                 )
                 .await
+                .map_err(|e| (Failure::SyncFailed, e))
             };
             match attempt.await {
-                Ok(Some(_)) => {
+                Ok(Ok(_)) => {
                     synced = true;
                     break;
                 }
-                Ok(None) => {}
-                Err(error) => {
+                Ok(Err(failure)) => failures.note(failure),
+                Err((failure, error)) => {
+                    failures.note(failure);
                     warn!(peer = %addr, %error, "historical committee: prover tree sync failed; trying the next archive")
                 }
             }
         }
         if !synced {
             return Err(QuilError::ExecutionUnavailable(
-                "no archive serves the prover tree at this root".into(),
+                failures.text("the prover tree at this root"),
             ));
         }
         tree.removes_synced |= removes.is_some();
@@ -1080,6 +1099,77 @@ mod tests {
         // A header the node does not hold must come from an archive, as a
         // validated, certified run; this one validates nothing.
         assert!(service.committees(&filter, 40).await.is_err());
+    }
+
+    /// Archives failing a committee read in different ways are each counted
+    /// in its error: the headers', whose kind stays the last one's, and the
+    /// prover tree's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_committee_error_counts_every_archives_answer() {
+        // It serves no frame 70 this node accepts, and no tree.
+        let (service, _clock, _stores) = anchor_service(AnchorArchive).await;
+        // Bound and never listening: a dial is refused.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dead = closed.local_addr().unwrap().to_string();
+        service.pool.add(dead.clone()).await;
+
+        let error = service.authenticated_headers(70, 71).await.unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("of 2 tried, 1 no connection, 1 failed this node's checks"),
+            "header_answers: {text}"
+        );
+        assert!(
+            !text.contains("network-wide") && !text.contains(&dead),
+            "header_answers: {text}"
+        );
+
+        let header = GlobalFrameHeader::default();
+        let mut scratch = service.state.lock().await;
+        let tree = service.registry_at(&mut scratch, &header, [9; 32]).await;
+        let Err(QuilError::ExecutionUnavailable(text)) = tree.map(|_| ()) else {
+            panic!("tree_answers: not unavailable");
+        };
+        assert!(
+            text.contains("of 2 tried, 1 no connection, 1 not held"),
+            "tree_answers: {text}"
+        );
+    }
+
+    /// A committed root this node's own tree cannot take is not laid to the
+    /// archives, nor called network-wide.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tree_this_nodes_own_state_refuses_is_not_said_not_held() {
+        use quil_types::crypto::Signer as _;
+        let (service, _clock, _stores) = anchor_service(AnchorArchive).await;
+        let (second, _second_clock, _second_stores) = anchor_service(AnchorArchive).await;
+        for addr in second.pool.archives().await {
+            service.pool.add(addr).await;
+        }
+        let tree = service.fresh_tree().unwrap();
+        quil_engine::genesis::seed_active_prover_on_filter(
+            &tree.crdt,
+            quil_crypto::FalconSigner::generate().public_key(),
+            100,
+            10,
+            &[5; 33],
+        )
+        .unwrap();
+        let mut scratch = service.state.lock().await;
+        scratch.tree = Some(tree);
+        // The committed tree is empty; this node's is not.
+        let header = GlobalFrameHeader::default();
+        let read = service.registry_at(&mut scratch, &header, [0; 32]).await;
+        let Err(QuilError::ExecutionUnavailable(text)) = read.map(|_| ()) else {
+            panic!("own_tree: not unavailable");
+        };
+        assert!(
+            text.contains("at all 2 tried")
+                && !text.contains("not held")
+                && !text.contains("network-wide"),
+            "own_tree: laid to the archives: {text}"
+        );
     }
 
     /// Only a chain of consecutive frames, each naming the one below as its

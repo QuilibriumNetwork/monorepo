@@ -44,21 +44,29 @@ struct Frame {
 
 impl Frame {
     /// The shares are of all first copies, dropped ones too, so a copy queued
-    /// after others were written clears the marks.
+    /// after others were written clears the marks and judges them again: a
+    /// connection may report its write before the queue event of any copy.
     fn first_copy_queued(&mut self) {
         self.first_copies += 1;
         self.half = None;
         self.nine_tenths = None;
+        self.judge_shares();
     }
 
     fn first_copy_written(&mut self, taken: Duration) {
         self.written += 1;
         self.last_byte = self.last_byte.max(taken);
+        self.judge_shares();
+    }
+
+    /// Marks each share the written copies reach at the latest write: the one
+    /// that reached it, or, judged after a queued copy, at most that late.
+    fn judge_shares(&mut self) {
         if self.written * 2 >= self.first_copies {
-            self.half.get_or_insert(taken);
+            self.half.get_or_insert(self.last_byte);
         }
         if self.written * 10 >= self.first_copies * 9 {
-            self.nine_tenths.get_or_insert(taken);
+            self.nine_tenths.get_or_insert(self.last_byte);
         }
     }
 }

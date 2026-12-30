@@ -140,6 +140,28 @@ fn a_copy_queued_late_clears_the_early_marks() {
     );
 }
 
+/// Queue events and writes come from different tasks, in either order.
+#[test]
+fn a_frame_written_before_its_last_copy_was_queued_is_fully_written() {
+    use CopyEvent::*;
+    let ms = Duration::from_millis;
+    let report = report_of(&[
+        (Published, 0),
+        (Written, 100),
+        (Written, 200),
+        (Published, 201),
+    ]);
+    assert_eq!(
+        report.below_nine_tenths, 0,
+        "a fully written frame is not below nine tenths"
+    );
+    assert_eq!(
+        (report.half, report.nine_tenths),
+        (Some(ms(200)), Some(ms(200))),
+        "marked at the latest write, not when the last copy was queued"
+    );
+}
+
 #[test]
 fn a_frame_below_nine_tenths_is_counted_and_left_out() {
     use CopyEvent::*;
