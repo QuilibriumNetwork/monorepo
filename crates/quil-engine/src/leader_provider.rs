@@ -19,6 +19,7 @@ use quil_types::store::ClockStore;
 
 use crate::committee::address_to_identity;
 use crate::consensus_types::GlobalState;
+use crate::left_out_headers::{LeftOut, Reason};
 use crate::message_collector::MessageCollector;
 
 /// Expected length of a valid VDF output (258-byte Y + 258-byte proof).
@@ -610,6 +611,8 @@ pub(crate) struct ShardProofSelection {
     /// The shard of the proof furthest behind of those the budget does not
     /// fit, which rides anyway.
     pub furthest: Option<HeldShard>,
+    /// The headers of the proofs that do not ride.
+    pub left_out: LeftOut,
 }
 
 /// A shard a proof whose bodies are held carries a header of
@@ -712,12 +715,15 @@ pub(crate) fn hold_back_unavailable_shard_proofs(
                 })
             {
                 selection.settling += 1;
+                selection.left_out.note_bundle(&raw, Reason::Settling);
                 continue;
             }
             let frames = shards
                 .iter()
                 .fold(0u64, |sum, shard| sum.saturating_add(shard.frames));
             held.push((raw, frames, shards));
+        } else {
+            selection.left_out.note_bundle(&raw, Reason::NoBodies);
         }
     }
     let mut order: Vec<usize> = (0..held.len()).collect();
@@ -751,6 +757,9 @@ pub(crate) fn hold_back_unavailable_shard_proofs(
             });
         for &index in rest {
             let frames = held[index].1;
+            selection
+                .left_out
+                .note_bundle(&held[index].0, Reason::AppFrameBudget);
             selection.deferred += 1;
             selection.deferred_frames = selection.deferred_frames.saturating_add(frames);
             selection.largest_deferred = selection.largest_deferred.max(frames);
@@ -916,6 +925,9 @@ pub struct GlobalLeaderProvider {
     /// The only messages that may ride the proposal, by hash
     /// ([`Self::carry_only`]); `None` for no restriction.
     carried_only: std::sync::Mutex<Option<std::collections::HashSet<[u8; 32]>>>,
+    /// The shard headers this leader's proposal leaves out so far
+    /// ([`Self::log_left_out`]).
+    left_out: std::sync::Mutex<LeftOut>,
 }
 
 impl GlobalLeaderProvider {
@@ -949,6 +961,12 @@ impl GlobalLeaderProvider {
             .map(|raw| Sha256::digest(raw).into())
             .collect();
         *self.carried_only.lock().unwrap() = Some(hashes);
+    }
+
+    /// Log the shard headers the proposal of `frame` at `rank` leaves out,
+    /// once its last proof stands.
+    pub(crate) fn log_left_out(&self, frame: u64, rank: u64) {
+        std::mem::take(&mut *self.left_out.lock().unwrap()).log(frame, rank);
     }
 
     /// Leave `raw` out of this node's later proposals while it is pending
@@ -986,16 +1004,24 @@ impl GlobalLeaderProvider {
     /// A message no block carries leaves the mempool for good: kept, every
     /// later leader met it again. One the block has no room for beside
     /// those before it stays pending for a later frame.
-    fn within_global_block(&self, frame: u64, rank: u64, messages: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    fn within_global_block(
+        &self,
+        frame: u64,
+        rank: u64,
+        messages: Vec<Vec<u8>>,
+        left_out: &mut LeftOut,
+    ) -> Vec<Vec<u8>> {
         let mut block = crate::frame_bound::GlobalBlockBudget::default();
         let (mut carried, mut never, mut deferred) = (Vec::new(), Vec::new(), 0usize);
         for raw in messages {
             let requests = crate::frame_bound::global_message_requests(&raw);
             if !crate::frame_bound::GlobalBlockBudget::carries(requests) {
+                left_out.note_bundle(&raw, Reason::BlockLimit);
                 never.push(raw);
             } else if block.take(requests) {
                 carried.push(raw);
             } else {
+                left_out.note_bundle(&raw, Reason::BlockLimit);
                 deferred += 1;
             }
         }
@@ -1144,6 +1170,9 @@ impl GlobalLeaderProvider {
         leader.proof_lane = self.proof_lane.clone();
         leader.pauses = self.pauses.clone();
         leader.pool = self.message_collector.take_proposal_pool();
+        if let Some(pool) = leader.pool.as_mut() {
+            leader.left_out = std::mem::take(&mut pool.left_out).into();
+        }
         leader.mempool = Some((self.message_collector.clone(), ancestors.base));
         leader.published = self.message_validator.clone();
         Ok(leader)
@@ -1195,6 +1224,7 @@ impl GlobalLeaderProvider {
             mempool: None,
             published: None,
             carried_only: std::sync::Mutex::new(None),
+            left_out: Default::default(),
         }
     }
 
@@ -1696,6 +1726,8 @@ pub(crate) struct ShardTips {
     pub invalid: Vec<(Vec<u8>, String)>,
     /// Proofs left in the mempool unchecked or unjudged.
     pub deferred: usize,
+    /// The headers of the proofs not kept.
+    pub left_out: LeftOut,
 }
 
 /// Coalesce shard-frame proof messages to the TIP per shard address: its
@@ -1736,18 +1768,21 @@ pub(crate) fn select_shard_tips(
             out.kept.push(raw);
         }
     }
-    let select = |mut candidates: Candidates, out: &mut ShardTips| {
+    let select = |(address, mut candidates): (Vec<u8>, Candidates), out: &mut ShardTips| {
         // Highest first, then most signers; a stable sort keeps arrival
         // order within those.
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
         let (mut tip, mut checked) = (false, 0);
-        for (_, _, raw) in candidates {
+        for (frame, _, raw) in candidates {
+            let mut leave = |reason| out.left_out.note((address.clone(), frame), reason);
             if tip {
+                leave(Reason::NewerSelected);
                 out.superseded.push(raw);
             } else if verified(&raw) {
                 out.kept.push(raw);
                 tip = true;
             } else if checked == MAX_TIP_VERIFICATIONS {
+                leave(Reason::Unchecked);
                 out.deferred += 1;
             } else {
                 checked += 1;
@@ -1756,13 +1791,19 @@ pub(crate) fn select_shard_tips(
                         out.kept.push(raw);
                         tip = true;
                     }
-                    TipCheck::Invalid(reason) => out.invalid.push((raw, reason)),
-                    TipCheck::Unavailable => out.deferred += 1,
+                    TipCheck::Invalid(reason) => {
+                        leave(Reason::Invalid);
+                        out.invalid.push((raw, reason));
+                    }
+                    TipCheck::Unavailable => {
+                        leave(Reason::NotJudgeable);
+                        out.deferred += 1;
+                    }
                 }
             }
         }
     };
-    let shards: Vec<_> = shards.into_values().collect();
+    let shards: Vec<_> = shards.into_iter().collect();
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .min(shards.len() / 16)
@@ -1802,6 +1843,7 @@ pub(crate) fn select_shard_tips(
         out.superseded.extend(part.superseded);
         out.invalid.extend(part.invalid);
         out.deferred += part.deferred;
+        out.left_out.merge(part.left_out);
     }
     out
 }
@@ -2022,6 +2064,14 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
         let collected = fee_fence_copies_by_signers(capacity_last(
             self.message_collector.collect_for_rank(rank),
         ));
+        // The shard headers this proof leaves out. An execution branch's
+        // leader starts from those its copy left ([`Self::for_execution_branch`]).
+        let mut left_out = match self.mempool {
+            Some(_) => LeftOut::default(),
+            None => self
+                .message_collector
+                .replaced_headers(frame_number, &Default::default()),
+        };
         // The VDF must commit exactly the body we can serialize. A permissive
         // engine validator can accept bytes that are not a canonical bundle;
         // hashing those and dropping them during the later decode makes our
@@ -2041,6 +2091,7 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                 if round_trip.as_ref().is_ok_and(|canonical| canonical == raw) {
                     true
                 } else {
+                    left_out.note_bundle(raw, Reason::NonCanonical);
                     malformed.push(raw.clone());
                     false
                 }
@@ -2169,6 +2220,7 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                             frame_number,
                         ) {
                             // A later frame may carry it.
+                            left_out.note_bundle(&raw, Reason::AnchorAhead);
                             *held
                                 .entry(format!(
                                     "{} :: shard proof anchored ahead of this frame",
@@ -2176,6 +2228,7 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                                 ))
                                 .or_insert(0) += 1;
                         } else {
+                            left_out.note_bundle(&raw, Reason::AnchorOut);
                             *drop_reasons
                                 .entry(format!("{} :: out-of-lockstep-shard-frame", msg_type(&raw)))
                                 .or_insert(0) += 1;
@@ -2466,6 +2519,7 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                         },
                     )
                 };
+                left_out.merge(std::mem::take(&mut tips.left_out));
                 // A verified tip rides only while this node holds every
                 // application frame body executing it needs. Archives wait
                 // for those bodies before they execute the GLOBAL frame, so
@@ -2486,6 +2540,7 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                     let selection =
                         hold_back_unavailable_shard_proofs(kept, &**available, settlement, budget);
                     tips.kept = selection.ready;
+                    left_out.merge(selection.left_out);
                     let held_back =
                         offered - tips.kept.len() - selection.deferred - selection.settling;
                     let first = selection.missing.first();
@@ -2525,7 +2580,6 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                          behind of the rest"
                     );
                 }
-                let coalesced = tips.superseded.len();
                 valid.extend(tips.kept);
                 for s in &tips.superseded {
                     *drop_reasons
@@ -2538,13 +2592,6 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                         .entry(format!("{} :: shard tip: {}", msg_type(&raw), reason))
                         .or_insert(0) += 1;
                     invalid.push(raw);
-                }
-                if coalesced > 0 {
-                    tracing::info!(
-                        frame = frame_number,
-                        coalesced,
-                        "coalesced superseded shard-frame proofs to the per-shard tip",
-                    );
                 }
                 if tips.deferred > 0 {
                     *held
@@ -2616,7 +2663,13 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
         let mut messages = messages;
         if let Some(only) = self.carried_only.lock().unwrap().as_ref() {
             let offered = messages.len();
-            messages.retain(|raw| only.contains(&<[u8; 32]>::from(Sha256::digest(raw))));
+            messages.retain(|raw| {
+                let rides = only.contains(&<[u8; 32]>::from(Sha256::digest(raw)));
+                if !rides {
+                    left_out.note_bundle(raw, Reason::WriteOrTimeBudget);
+                }
+                rides
+            });
             tracing::debug!(
                 frame = frame_number,
                 rank,
@@ -2625,7 +2678,15 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                 "GLOBAL proposal trimmed to its write budget; the rest stay pending",
             );
         }
-        let messages = self.within_global_block(frame_number, rank, messages);
+        let messages = self.within_global_block(frame_number, rank, messages, &mut left_out);
+        {
+            let mut all = self.left_out.lock().unwrap();
+            if self.mempool.is_none() {
+                *all = LeftOut::default();
+            }
+            all.merge(left_out);
+            all.carry(&messages);
+        }
 
         match &self.pool {
             // One line per own proposal; the pool fields describe the public
@@ -2866,6 +2927,11 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
             "proved global frame",
         );
 
+        // A leader over an execution branch may prove this frame again with
+        // fewer messages: its lease logs once, after the last proof.
+        if self.mempool.is_none() {
+            self.log_left_out(frame_number, rank);
+        }
         Ok(State {
             rank,
             identifier,
@@ -5319,5 +5385,93 @@ mod tests {
         // Empty in → empty out.
         let (k, s) = coalesce_verified(Vec::new());
         assert!(k.is_empty() && s.is_empty());
+    }
+
+    /// The reasons `raws` leave a proposal for as shard tips, `raws[0]`
+    /// checked as `check` when it is not `verified`.
+    fn tip_reasons(raws: Vec<Vec<u8>>, verified: bool, check: TipCheck) -> Vec<(u8, u64, Reason)> {
+        let first = raws[0].clone();
+        let check = std::sync::Mutex::new(Some(check));
+        select_shard_tips(
+            raws,
+            |raw| verified || raw != first.as_slice(),
+            |_| check.lock().unwrap().take().expect("one unverified proof"),
+        )
+        .left_out
+        .reasons()
+    }
+
+    #[test]
+    fn a_shard_proof_below_the_tip_is_left_out_for_the_newer_one() {
+        let raws = vec![make_shard_frame(0x11, 9), make_shard_frame(0x11, 8)];
+        assert_eq!(
+            tip_reasons(raws, true, TipCheck::Valid),
+            vec![(0x11, 8, Reason::NewerSelected)],
+            "LEFT-NEWER: the proof below the tip has no reason"
+        );
+    }
+
+    #[test]
+    fn a_shard_proof_that_fails_verification_is_left_out_as_invalid() {
+        let raws = vec![make_shard_frame(0x11, 9), make_shard_frame(0x11, 8)];
+        assert_eq!(
+            tip_reasons(raws, false, TipCheck::Invalid("certificate".into())),
+            vec![(0x11, 9, Reason::Invalid)],
+            "LEFT-INVALID: the invalid proof has no reason"
+        );
+    }
+
+    #[test]
+    fn a_shard_proof_this_node_cannot_judge_is_left_out() {
+        let raws = vec![make_shard_frame(0x11, 9), make_shard_frame(0x11, 8)];
+        assert_eq!(
+            tip_reasons(raws, false, TipCheck::Unavailable),
+            vec![(0x11, 9, Reason::NotJudgeable)],
+            "LEFT-UNJUDGED: the unjudged proof has no reason"
+        );
+    }
+
+    #[test]
+    fn a_shard_proof_whose_bodies_are_not_held_is_left_out() {
+        let none = |needs: &[ShardBodyNeed]| -> Vec<Option<u64>> { vec![None; needs.len()] };
+        let proofs = vec![make_shard_frame(0x11, 7)];
+        let selection = hold_back_unavailable_shard_proofs(proofs, &none, None, 100);
+        assert_eq!(
+            selection.left_out.reasons(),
+            vec![(0x11, 7, Reason::NoBodies)],
+            "LEFT-BODIES: the proof without bodies has no reason"
+        );
+    }
+
+    #[test]
+    fn a_shard_proof_whose_frames_settle_is_left_out() {
+        let held = |needs: &[ShardBodyNeed]| -> Vec<Option<u64>> { vec![Some(1); needs.len()] };
+        let settling = |address: &[u8], _: u64, _: u64| address[0] == 0x11;
+        let settlement = Some(SettlementCheck {
+            frame_number: 100,
+            settling: &settling,
+        });
+        let proofs = vec![make_shard_frame(0x11, 7), make_shard_frame(0x22, 7)];
+        let selection = hold_back_unavailable_shard_proofs(proofs, &held, settlement, 100);
+        assert_eq!(
+            selection.left_out.reasons(),
+            vec![(0x11, 7, Reason::Settling)],
+            "LEFT-SETTLING: the settling proof has no reason"
+        );
+    }
+
+    /// Past the budget the shard furthest behind rides all the same.
+    #[test]
+    fn a_shard_proof_past_the_application_frame_budget_is_left_out() {
+        let behind = |needs: &[ShardBodyNeed]| -> Vec<Option<u64>> {
+            needs.iter().map(|n| Some(n.address[0] as u64)).collect()
+        };
+        let proofs = vec![make_shard_frame(0x11, 7), make_shard_frame(0x22, 7)];
+        let selection = hold_back_unavailable_shard_proofs(proofs, &behind, None, 1);
+        assert_eq!(
+            selection.left_out.reasons(),
+            vec![(0x11, 7, Reason::AppFrameBudget)],
+            "LEFT-APP-FRAMES: the proof past the budget has no reason"
+        );
     }
 }

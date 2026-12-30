@@ -4053,3 +4053,151 @@ fn a_leader_defers_what_its_block_has_no_room_for() {
         "LEADER-DEFERRED-NEVER-RODE: the deferred bundle never rode"
     );
 }
+
+/// The line naming the shard headers a proposal left out.
+const LEFT_OUT_LINE: &str = "shard headers left out of this GLOBAL proposal";
+
+/// A bundle of the header of `shard`'s `frame`, anchored to GLOBAL `anchor`,
+/// before the requests `more`.
+fn shard_header(
+    shard: u8,
+    frame: u64,
+    anchor: u64,
+    more: Vec<Option<quil_execution::message_envelope::CanonicalMessageRequest>>,
+) -> Vec<u8> {
+    use quil_execution::global_intrinsic::frame_header::{FrameHeader, TYPE_FRAME_HEADER};
+    use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
+    let header = FrameHeader {
+        address: vec![shard; 32],
+        frame_number: frame,
+        global_frame_number: anchor,
+        ..Default::default()
+    };
+    let mut requests = vec![Some(CanonicalMessageRequest {
+        inner_type_prefix: TYPE_FRAME_HEADER,
+        inner_bytes: header.to_canonical_bytes().unwrap(),
+    })];
+    requests.extend(more);
+    CanonicalMessageBundle {
+        requests,
+        timestamp: 0,
+    }
+    .to_canonical_bytes()
+    .unwrap()
+}
+
+/// What `propose` logs of the shard headers it leaves out.
+fn left_out_lines(propose: impl FnOnce()) -> Vec<String> {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let guard = logs.install();
+    propose();
+    drop(guard);
+    logs.lines_with(LEFT_OUT_LINE)
+}
+
+/// The one line `lines` holds, naming shard 0x11's frame 3 with `reason`.
+fn assert_left_out(lines: &[String], reason: &str, tag: &str) {
+    let example = format!("{}@3 ({reason})", "11".repeat(32));
+    assert!(
+        matches!(lines, [line] if line.contains(&format!("1× {reason}")) && line.contains(&example)),
+        "{tag}: no single line names the header and its reason: {lines:?}"
+    );
+}
+
+/// A proposal that carries every shard header it met logs nothing of
+/// headers left out, over an execution branch or the public mempool.
+#[test]
+fn a_proposal_that_leaves_no_shard_header_out_logs_none() {
+    let rig = Rig::new();
+    let raw = shard_header(0x11, 3, 0, Vec::new());
+    assert!(rig.collector.add_verified_message(1, raw.clone()));
+    let mut lines = left_out_lines(|| assert_eq!(propose_on_genesis(&rig), vec![raw.clone()]));
+    let parent = rig.deploy();
+    rig.put(&parent);
+    lines.extend(left_out_lines(|| {
+        assert_eq!(propose_privately(&rig, &parent), vec![raw.clone()])
+    }));
+    assert!(lines.is_empty(), "LEFT-QUIET: {lines:?}");
+}
+
+/// A proposal over an execution branch logs a header its mempool replaced,
+/// once, with the frame it proposes.
+#[test]
+fn a_private_proposal_logs_the_header_a_newer_one_replaced() {
+    let rig = Rig::new();
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let tip = shard_header(0x11, 4, 1, Vec::new());
+    for raw in [shard_header(0x11, 3, 1, Vec::new()), tip.clone()] {
+        assert!(rig.collector.add_verified_message(1, raw));
+    }
+    let lines = left_out_lines(|| assert_eq!(propose_privately(&rig, &parent), vec![tip]));
+    assert_left_out(
+        &lines,
+        "replaced in the mempool by a newer one",
+        "LEFT-PRIVATE",
+    );
+    assert!(lines[0].contains("frame=2 "), "{lines:?}");
+}
+
+/// A leader over the public mempool names a header out of the frame's
+/// anchor window on either side.
+#[test]
+fn a_leader_logs_the_headers_outside_its_anchor_window() {
+    let rig = Rig::new();
+    let ahead = shard_header(0x11, 3, 1, Vec::new());
+    assert!(rig.collector.add_verified_message(1, ahead));
+    let lines = left_out_lines(|| assert!(propose_on_genesis(&rig).is_empty()));
+    assert_left_out(&lines, "anchor ahead", "LEFT-LEADER-AHEAD");
+    let rig = Rig::new();
+    let past = crate::message_collector::RETENTION_WINDOW + 1;
+    let never = shard_header(0x11, 3, past, Vec::new());
+    assert!(rig.collector.add_verified_message(1, never));
+    let lines = left_out_lines(|| assert!(propose_on_genesis(&rig).is_empty()));
+    assert_left_out(&lines, "anchor out of window", "LEFT-LEADER-OUT");
+}
+
+/// A bundle whose second request has no GLOBAL form does not encode back to
+/// its own bytes.
+#[test]
+fn a_leader_logs_a_header_whose_bundle_is_not_canonical() {
+    let rig = Rig::new();
+    let unknown = quil_execution::message_envelope::CanonicalMessageRequest {
+        inner_type_prefix: 0x7777,
+        inner_bytes: vec![0, 0, 0x77, 0x77],
+    };
+    let raw = shard_header(0x11, 3, 0, vec![Some(unknown)]);
+    assert!(rig.collector.add_verified_message(1, raw));
+    let lines = left_out_lines(|| assert!(propose_on_genesis(&rig).is_empty()));
+    assert_left_out(&lines, "not canonical", "LEFT-CANONICAL");
+}
+
+/// Trimmed to one frame's write or time budget. The line counts every header
+/// and names at most eight.
+#[test]
+fn a_leader_logs_the_headers_past_its_write_budget_and_names_eight() {
+    let rig = Rig::new();
+    for shard in 1..=10 {
+        let raw = shard_header(shard, 3, 0, Vec::new());
+        assert!(rig.collector.add_verified_message(1, raw));
+    }
+    rig.leader.carry_only([]);
+    let lines = left_out_lines(|| assert!(propose_on_genesis(&rig).is_empty()));
+    assert!(
+        matches!(&lines[..], [line] if line.contains("left_out=10 ")
+            && line.contains("10× write or time budget")
+            && line.matches("@3 (write or time budget)").count() == 8),
+        "LEFT-WRITES: {lines:?}"
+    );
+}
+
+/// Past the requests a block carries.
+#[test]
+fn a_leader_logs_a_header_no_block_has_room_for() {
+    let rig = Rig::new();
+    let more = vec![None; crate::frame_bound::MAX_GLOBAL_FRAME_ITEMS];
+    let raw = shard_header(0x11, 3, 0, more);
+    assert!(rig.collector.add_verified_message(1, raw));
+    let lines = left_out_lines(|| assert!(propose_on_genesis(&rig).is_empty()));
+    assert_left_out(&lines, "block limit", "LEFT-BLOCK");
+}
