@@ -60,13 +60,18 @@ pub(crate) fn restrict_key_files(config: &quil_config::Config, config_dir: &std:
     }
 }
 
-/// What the opened store shows about earlier runs of this node.
+/// What the opened store shows about earlier runs of this node. Only a store
+/// without a GLOBAL frame shows none: one whose head does not read has data,
+/// and a new prover key may not be made over it.
 pub(crate) fn store_evidence(
     hg_store: &quil_store::RocksHypergraphStore,
     clock_store: &dyn quil_types::store::ClockStore,
 ) -> quil_keys::StoreEvidence {
     quil_keys::StoreEvidence {
-        had_data: clock_store.get_latest_global_clock_frame().is_ok(),
+        had_data: !matches!(
+            clock_store.get_latest_global_clock_frame_header(),
+            Err(quil_types::error::QuilError::NotFound(_))
+        ),
         ran_post_quantum: crate::unified_consolidation::boot_reset_applied(hg_store),
     }
 }
@@ -271,5 +276,37 @@ mod tests {
             .put(quil_engine::frame_maintenance::BOOT_RESET_MARKER_KEY, [1u8])
             .unwrap();
         assert!(store_evidence(&hg, &clock).ran_post_quantum);
+    }
+
+    /// A store whose head does not read, or whose head record is gone, is no
+    /// new node's: taken for one, a node that also lost its keystore got a new
+    /// prover key.
+    #[test]
+    fn a_head_that_does_not_read_shows_an_earlier_run() {
+        use quil_store::encoding::{clock_global_frame_key, clock_global_latest_index};
+        let rocks = quil_store::RocksDb::open_in_memory().unwrap();
+        let hg = quil_store::RocksHypergraphStore::new(rocks.inner());
+        // A store of its own each time, as a start opens it.
+        let clock = || quil_store::RocksClockStore::new(rocks.inner());
+        let frame = quil_types::proto::global::GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number: 1,
+                ..Default::default()
+            }),
+            requests: Vec::new(),
+        };
+        clock().put_global_frame(&frame, None).unwrap();
+        for key in [
+            clock_global_latest_index().to_vec(),
+            clock_global_frame_key(1).to_vec(),
+        ] {
+            rocks.inner().fail_reads_of(Some(&key));
+            let evidence = store_evidence(&hg, &clock());
+            rocks.inner().fail_reads_of(None);
+            assert!(evidence.had_data, "UNREAD-HEAD-AS-NEW-NODE");
+        }
+        rocks.inner().delete(clock_global_frame_key(1)).unwrap();
+        let evidence = store_evidence(&hg, &clock());
+        assert!(evidence.had_data, "MISSING-HEAD-AS-NEW-NODE");
     }
 }

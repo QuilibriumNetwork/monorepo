@@ -278,7 +278,7 @@ async fn a_shard_crosses_the_content_rules_without_a_refusal() {
     }
     for (rank, head) in (first..=from + margin + 2).enumerate() {
         global_frame(&rig, head);
-        let anchor = rig.leader.committee_anchor_gfn();
+        let anchor = rig.leader.committee_anchor_gfn().unwrap();
         assert_eq!(anchor, head - margin, "setup: the leader's anchor");
         let bundles = proposes_without_judged(&rig, rank as u64, head);
         for ahead in [0, 2] {
@@ -306,7 +306,7 @@ async fn a_leader_far_behind_the_content_rules_is_not_refused() {
     for frame in head - 3..=head {
         global_frame(&rig, frame);
     }
-    let anchor = rig.leader.committee_anchor_gfn();
+    let anchor = rig.leader.committee_anchor_gfn().unwrap();
     let bundles = proposes_without_judged(&rig, 0, head);
     let voter = Voter::holding(anchor..=head + 30);
     assert_eq!(

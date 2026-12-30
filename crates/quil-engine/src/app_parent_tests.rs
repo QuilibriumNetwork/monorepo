@@ -1344,7 +1344,7 @@ fn a_leader_extends_an_anchored_parent_only_from_above_its_anchor() {
         if anchor > 0 {
             put_global(&store, anchor);
         }
-        let resolved = crate::app_engine::resolve_global_anchor(&*store).0;
+        let resolved = crate::app_engine::resolve_global_anchor(&*store).unwrap().0;
         assert_eq!(
             resolved, anchor,
             "harness: the proposal anchors where the test says"
@@ -3579,7 +3579,7 @@ fn an_unsealed_seated_committee_proposes_from_the_recovery_epoch() {
         let txn = store.new_transaction(false).unwrap();
         store.put_global_clock_frame(&frame, txn.as_ref()).unwrap();
         txn.commit().unwrap();
-        let resolved = crate::app_engine::resolve_global_anchor(&*store).0;
+        let resolved = crate::app_engine::resolve_global_anchor(&*store).unwrap().0;
         assert_eq!(resolved, anchor, "the proposal anchors where the test says");
         let led = leader_with(&rig, store, registry.clone());
         let parent: quil_consensus::models::Identity = genesis().to_vec();

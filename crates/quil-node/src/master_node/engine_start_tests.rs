@@ -199,7 +199,7 @@ fn damage_size_record(db: &quil_forest::CoordinatedDb) {
 }
 
 /// Shard rows that do not read.
-struct UnreadableShards;
+pub(super) struct UnreadableShards;
 
 impl ShardsStore for UnreadableShards {
     fn range_app_shards(&self) -> Result<Vec<ShardInfo>> {

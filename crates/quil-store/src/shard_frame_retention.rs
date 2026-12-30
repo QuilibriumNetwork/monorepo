@@ -432,7 +432,7 @@ impl RocksClockStore {
             let _deletion = call.view.deletion();
             // The shard may have been taken up while it was scanned.
             let index = encoding::clock_shard_latest_index(filter);
-            if self.read_u64_index_checked(&index)? != Some(head) {
+            if self.read_u64_index(&index)? != Some(head) {
                 result.kept.push((filter.to_vec(), KeptShard::Unreadable));
             } else if let Some(why) = kept_at_deletion(call.view, filter, false, below) {
                 result.kept.push((filter.to_vec(), why));
@@ -519,7 +519,7 @@ impl RocksClockStore {
             // The head only moves up; a shard left meanwhile is judged as
             // unserved by the next call.
             let index = encoding::clock_shard_latest_index(&filter);
-            let now = self.read_u64_index_checked(&index)?;
+            let now = self.read_u64_index(&index)?;
             if now.is_none_or(|now| below > now.saturating_sub(window.keep_frames)) {
                 result.kept.push((filter.clone(), KeptShard::Unreadable));
             } else if let Some(why) = kept_at_deletion(call.view, &filter, true, below) {

@@ -1260,14 +1260,6 @@ fn prune_routing_clock(
 const GLOBAL_ANCHOR_SAFETY_MARGIN: u64 =
     quil_execution::token_intrinsic::constants::GLOBAL_ANCHOR_SAFETY_MARGIN;
 
-/// Resolve the GLOBAL anchor `(frame_number, output)` an app shard binds to:
-/// `latest_global − K`, present in every member's store. `(0, empty)` when the
-/// global chain is shorter than the margin (the zero-anchor beacon). The
-/// frame the producer stamps as `header.global_frame_number` is this number, so
-/// proposer and verifier resolve the SAME committee epoch from it.
-///
-/// Free function so BOTH the `AppLeaderProvider` (propose/leader) and the
-/// `AppConsensusEngine` (CW committee activation) compute the identical anchor.
 /// A new session host's liveness. Its notarize votes keep their signatures
 /// only while the presence report frame is set, for presence reports.
 fn new_session_liveness() -> Arc<quil_cw_consensus::adapters::Liveness> {
@@ -1277,39 +1269,42 @@ fn new_session_liveness() -> Arc<quil_cw_consensus::adapters::Liveness> {
     liveness
 }
 
-pub(crate) fn resolve_global_anchor(store: &dyn ClockStore) -> (u64, Vec<u8>) {
-    let gf_to_anchor = |f: quil_types::proto::global::GlobalFrame| -> (u64, Vec<u8>) {
-        let n = f.header.as_ref().map(|h| h.frame_number).unwrap_or(0);
-        let o = f
-            .header
-            .as_ref()
-            .map(|h| h.output.clone())
-            .unwrap_or_default();
-        (n, o)
+/// Resolve the GLOBAL anchor `(frame_number, output)` an app shard binds to:
+/// `latest_global − K`, present in every member's store; the latest frame
+/// where that one is not stored or the chain is shorter than the margin.
+/// `(0, empty)` without a GLOBAL frame (the zero-anchor beacon). The frame the
+/// producer stamps as `header.global_frame_number` is this number, so proposer
+/// and verifier resolve the SAME committee epoch from it.
+///
+/// A failed read is an error: as anchor 0, the committee was read at the app
+/// frame's number, an unrelated GLOBAL frame.
+///
+/// Free function so BOTH the `AppLeaderProvider` (propose/leader) and the
+/// `AppConsensusEngine` (CW committee activation) compute the identical anchor.
+pub(crate) fn resolve_global_anchor(store: &dyn ClockStore) -> Result<(u64, Vec<u8>)> {
+    let latest = match store.get_latest_global_clock_frame_header() {
+        Err(QuilError::NotFound(_)) => return Ok((0, Vec::new())),
+        read => read?,
     };
-    let latest_gfn = store
-        .get_latest_global_clock_frame()
-        .ok()
-        .and_then(|f| f.header.as_ref().map(|h| h.frame_number))
-        .unwrap_or(0);
-    if latest_gfn > GLOBAL_ANCHOR_SAFETY_MARGIN {
-        let target = latest_gfn - GLOBAL_ANCHOR_SAFETY_MARGIN;
-        match store.get_global_clock_frame_header(target) {
-            Ok(h) => (h.frame_number, h.output),
-            Err(_) => match store.get_latest_global_clock_frame() {
-                Ok(f) => gf_to_anchor(f),
-                Err(_) => (0u64, Vec::new()),
-            },
-        }
-    } else if latest_gfn > 0 {
-        match store.get_latest_global_clock_frame() {
-            Ok(f) => gf_to_anchor(f),
-            Err(_) => (0u64, Vec::new()),
-        }
-    } else {
-        (0u64, Vec::new())
+    if latest.frame_number == 0 {
+        return Ok((0, Vec::new()));
     }
+    let target = latest
+        .frame_number
+        .checked_sub(GLOBAL_ANCHOR_SAFETY_MARGIN)
+        .filter(|&target| target > 0);
+    let anchor = match target.map(|target| store.get_global_clock_frame_header(target)) {
+        None | Some(Err(QuilError::NotFound(_))) => latest,
+        Some(read) => read?,
+    };
+    Ok((anchor.frame_number, anchor.output))
 }
+
+/// The duty of reading [`resolve_global_anchor`]'s frames outside a proposal,
+/// in the log.
+const GLOBAL_ANCHOR_READ: &str =
+    "reading the GLOBAL frame this shard's committee is taken at (the shard keeps the committee it \
+     has meanwhile)";
 
 /// The 32-byte application a shard filter belongs to. A sub-shard's filter is
 /// the application address followed by its path; only a whole-application
@@ -1622,7 +1617,7 @@ impl AppLeaderProvider {
         })
     }
 
-    fn resolve_global_anchor(&self) -> (u64, Vec<u8>) {
+    fn resolve_global_anchor(&self) -> Result<(u64, Vec<u8>)> {
         resolve_global_anchor(self.global_anchor_store.as_ref())
     }
 
@@ -1651,8 +1646,8 @@ impl AppLeaderProvider {
     /// is UNRELATED to global (it free-runs), so evaluating `effective_status`
     /// against it compared app-shard-epochs to global-epoch thresholds. Use the
     /// same `latest − K` anchor the frame stamps, so proposer and verifier agree.
-    fn committee_anchor_gfn(&self) -> u64 {
-        self.resolve_global_anchor().0
+    fn committee_anchor_gfn(&self) -> Result<u64> {
+        Ok(self.resolve_global_anchor()?.0)
     }
 
     /// The latest GLOBAL frame this node holds, 0 without one.
@@ -2024,7 +2019,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // the app-shard-local clock tip (which is unrelated to global). Every
         // member resolves the same `latest − K` anchor → same epoch → same
         // leader set. See `committee_anchor_gfn`.
-        let committee_frame = self.committee_anchor_gfn();
+        let committee_frame = self.committee_anchor_gfn()?;
         let provers = self
             .prover_registry
             .get_active_provers(&self.filter, committee_frame)?;
@@ -2098,7 +2093,10 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // `header.global_frame_number` — reconstructs the identical committee.
         // (Reading `latest_global` twice could straddle a newly-arrived global
         // frame and desync the committee from the header.)
-        let (anchor_gfn, anchor_output) = self.resolve_global_anchor();
+        // A failed read skips this rank, as the gates above do.
+        let (anchor_gfn, anchor_output) = self.resolve_global_anchor().map_err(|error| {
+            QuilError::NoVote(format!("the GLOBAL anchor cannot be read: {error}"))
+        })?;
         tracing::debug!(
             prior_frame_number,
             anchor_gfn,
@@ -6950,7 +6948,7 @@ impl AppConsensusEngine {
                     self.set_materialized_frame(cursor);
                     let _ = self.fee_manager.rewind_to_frame(&self.filter, cursor);
                 }
-                let records = self.forget_unapplied(fence, &fenced, generation, dropped);
+                let records = self.forget_unapplied(fence, &fenced, generation, dropped)?;
                 if dropped > 0 || records > 0 {
                     info!(core_id = self.core_id, filter = hex::encode(&self.filter), generation,
                         fence, dropped_frames = dropped, dropped_records = records,
@@ -6989,10 +6987,12 @@ impl AppConsensusEngine {
         self.shard_frame_number = fence;
         self.drop_held_chain_state();
         let _ = self.fee_manager.rewind_to_frame(&self.filter, fence);
+        // Where this fails, the start is refused and the next one, at the
+        // fence now, drops them.
         if let Some(directory) = self.finalized_records_directory() {
-            if let Ok(records) = crate::cw_app_seams::FinalizedRecords::open(directory) {
-                records.discard_above(fence);
-            }
+            crate::cw_app_seams::FinalizedRecords::open(directory)
+                .and_then(|records| records.discard_above(fence))
+                .map_err(|error| records_left(fence, error))?;
         }
         Ok(true)
     }
@@ -7000,28 +7000,42 @@ impl AppConsensusEngine {
     /// Bring the engine's view back to `fence` once the `dropped` frames past
     /// it were deleted, which this worker never applied
     /// ([`crate::app_handoff::FenceRewind::Unapplied`]). How many of their
-    /// finalized records went with them.
+    /// finalized records went with them; an error when some may be left,
+    /// which the next start looks for again rather than replay them.
     fn forget_unapplied(
         &mut self,
         fence: u64,
         fenced: &[[u8; 32]],
         generation: u64,
         dropped: u64,
-    ) -> usize {
-        let records = self.finalized_records_directory().map_or(0, |directory| {
-            crate::cw_app_seams::FinalizedRecords::open(directory).map_or(0, |records| {
-                records.discard_unapplied_above(fence, fenced, generation)
-            })
-        });
+    ) -> Result<usize> {
+        let records = self.discard_unapplied_records(fence, fenced, generation);
         // The clock head went back to the fence with them; the head read at
         // startup named the highest dropped frame.
         if dropped > 0 {
             self.shard_frame_number = fence;
         }
-        if dropped > 0 || records > 0 {
+        if dropped > 0 || !matches!(records, Ok(0)) {
             self.drop_held_chain_state();
         }
         records
+    }
+
+    /// Drop this shard's finalized records above `fence` that are none of
+    /// session `generation`'s
+    /// ([`crate::cw_app_seams::FinalizedRecords::discard_unapplied_above`]).
+    fn discard_unapplied_records(
+        &self,
+        fence: u64,
+        fenced: &[[u8; 32]],
+        generation: u64,
+    ) -> Result<usize> {
+        self.finalized_records_directory()
+            .map_or(Ok(0), |directory| {
+                crate::cw_app_seams::FinalizedRecords::open(directory)?
+                    .discard_unapplied_above(fence, fenced, generation)
+            })
+            .map_err(|error| records_left(fence, error))
     }
 
     /// Where this shard's finalized records are kept, if anywhere
@@ -8084,8 +8098,8 @@ impl AppConsensusEngine {
         let _ = self.fee_manager.rewind_to_frame(&self.filter, kept);
         if let Some(directory) = self.finalized_records_directory() {
             crate::cw_app_seams::FinalizedRecords::open(directory)
-                .map_err(|e| QuilError::Internal(format!("open finalized app frames: {e}")))?
-                .discard_above(kept);
+                .and_then(|records| records.discard_above(kept))
+                .map_err(|error| records_left(kept, error))?;
         }
         Ok(())
     }
@@ -10456,7 +10470,7 @@ impl AppConsensusEngine {
     /// before the cutover. Every worker on the shard runs it at the same anchored
     /// frame over committed state, so producers and verifiers flip together and
     /// agree on the post-cutover roots. Called before producing/validating a frame.
-    /// `false` while a failed consolidation defers the flip.
+    /// `false` while a failed consolidation or anchor read defers the flip.
     fn maybe_flip_unified_at_cutover(&self) -> bool {
         let Some(hg) = self.hypergraph.as_ref() else {
             return true;
@@ -10464,7 +10478,11 @@ impl AppConsensusEngine {
         if hg.unified_tree() {
             return true;
         }
-        let (anchor_gfn, _) = resolve_global_anchor(self.global_anchor_store.as_ref());
+        let anchor = resolve_global_anchor(self.global_anchor_store.as_ref());
+        self.note_anchor_read(anchor.as_ref().err());
+        let Ok((anchor_gfn, _)) = anchor else {
+            return false;
+        };
         if anchor_gfn < quil_execution::global_intrinsic::materialize::unified_tree_cutover_frame()
         {
             return true;
@@ -10486,6 +10504,11 @@ impl AppConsensusEngine {
             "worker app-tree unified commitment ACTIVATED at cutover"
         );
         true
+    }
+
+    /// Log how a read of the GLOBAL anchor outside a proposal ended, bounded.
+    fn note_anchor_read(&self, error: Option<&QuilError>) {
+        bounded_warn::note_shard_retry(GLOBAL_ANCHOR_READ, &self.filter, 0, error);
     }
 
     /// The copy of the covered shard's data from the storage source into this
@@ -11264,7 +11287,11 @@ impl AppConsensusEngine {
                         // floor committee to the real N-member set), tear down the
                         // old simplex instance (fixed validator set) and rebuild
                         // with the new committee.
+                        // None is known where its GLOBAL frame cannot be
+                        // read: the instance stays.
                         let members = self.compute_committee_members();
+                        self.note_anchor_read(members.as_ref().err());
+                        let members = members.unwrap_or_default();
                         let fp = Self::committee_fp(&members);
                         if !members.is_empty() && Some(fp) != self.cw_committee_fp {
                             info!(
@@ -11413,10 +11440,11 @@ impl AppConsensusEngine {
     /// transport is the next wiring step.
     /// The current committee's member Falcon pubkeys, read at the GLOBAL anchor
     /// epoch (`committee_anchor_gfn`), matching the leader provider + produced/
-    /// verified frames. Empty when unresolved (drives the passive-mode retry).
-    fn compute_committee_members(&self) -> Vec<Vec<u8>> {
+    /// verified frames. Empty when unresolved (drives the passive-mode retry);
+    /// an error when that anchor cannot be read.
+    fn compute_committee_members(&self) -> Result<Vec<Vec<u8>>> {
         let _probe = probe::section(probe::Section::CommitteeMembers);
-        let (committee_anchor, _) = resolve_global_anchor(self.global_anchor_store.as_ref());
+        let (committee_anchor, _) = resolve_global_anchor(self.global_anchor_store.as_ref())?;
         let committee_frame = if committee_anchor > 0 {
             committee_anchor
         } else {
@@ -11427,10 +11455,11 @@ impl AppConsensusEngine {
                 .unwrap_or(0)
                 .saturating_add(1)
         };
-        self.prover_registry
+        Ok(self
+            .prover_registry
             .get_active_provers(&self.filter, committee_frame)
             .map(|a| a.iter().map(|p| p.public_key.clone()).collect())
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     /// A finalized terminal seal: stop the closed session's host and submit the
@@ -13130,7 +13159,9 @@ impl AppConsensusEngine {
                 .join("cw-app-consensus")
                 .join(format!("finalized-{}", hex::encode(&self.filter)));
             if let Ok(records) = crate::cw_app_seams::FinalizedRecords::open(directory) {
-                records.discard_above(0);
+                // What is left goes at the next start check
+                // (`drop_discarded_finalized_records`).
+                let _ = records.discard_above(0);
             }
         }
         forget_legacy_relay_boundaries();
@@ -13190,7 +13221,9 @@ impl AppConsensusEngine {
         }
         let records = crate::cw_app_seams::FinalizedRecords::open(directory)
             .map_err(|e| QuilError::Internal(format!("open finalized app frames: {e}")))?;
-        let dropped = records.discard_anchored_before(policy.activation_frame);
+        let dropped = records
+            .discard_anchored_before(policy.activation_frame)
+            .map_err(|error| records_left(0, error))?;
         self.discarded_records_dropped = true;
         if dropped > 0 {
             info!(
@@ -13832,7 +13865,7 @@ impl AppConsensusEngine {
         // (global chain absent → both are epoch 0).
         let member_pubkeys = match session.as_ref() {
             Some(session) => session.members.clone(),
-            None => self.compute_committee_members(),
+            None => self.compute_committee_members()?,
         };
         // Record the committee fingerprint so the run loop can detect a
         // membership change and rebuild (dynamic committee).
@@ -17080,6 +17113,14 @@ const REANCHOR_IN_PROGRESS: &str = "shard re-anchor from an archive is in progre
 /// A consensus start refused because this worker's store lacks the frame
 /// its journal starts from ([`genesis_frame_missing`]).
 const GENESIS_FRAME_MISSING: &str = "the frame its consensus journal starts from is missing";
+
+/// A start refused because finalized records past `frame` may be left: run on,
+/// it would replay them.
+fn records_left(frame: u64, error: std::io::Error) -> QuilError {
+    QuilError::Internal(format!(
+        "drop the finalized app frame records past frame {frame}: {error}"
+    ))
+}
 
 /// The refusal of a start whose legacy journal replays from genesis frame
 /// `frame`, which this worker's store lacks. No path fetches an own frame
@@ -31028,7 +31069,7 @@ mod tests {
         assert_eq!(Some(header), sent.header);
         let latest = clock.get_latest_global_clock_frame().unwrap();
         assert_eq!(latest.header, sent.header);
-        let anchor = resolve_global_anchor(clock.as_ref());
+        let anchor = resolve_global_anchor(clock.as_ref()).unwrap();
         assert_eq!(anchor, (number, vec![9; 32]));
         let world_size = certified_world_size(clock.as_ref(), number).unwrap();
         assert_eq!(world_size, 77);
@@ -41349,6 +41390,10 @@ mod long_bundle_hold_tests;
 #[cfg(test)]
 #[path = "app_engine_proof_units_tests.rs"]
 mod proof_units_tests;
+
+#[cfg(test)]
+#[path = "app_engine_unread_anchor_tests.rs"]
+mod unread_anchor_tests;
 
 #[cfg(test)]
 #[path = "app_engine_delivery_cap_tests.rs"]

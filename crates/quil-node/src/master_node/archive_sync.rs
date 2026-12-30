@@ -609,7 +609,14 @@ async fn global_recovery_head(
         ),
         cancel,
         || match clock_store.get_latest_global_clock_frame() {
-            Err(quil_types::error::QuilError::NotFound(_)) => Ok(None),
+            // Of a store whose index names a frame without a record this is
+            // also what it reads as.
+            Err(quil_types::error::QuilError::NotFound(missing)) => {
+                match clock_store.latest_frame_number()? {
+                    None => Ok(None),
+                    Some(_) => Err(quil_types::error::QuilError::Store(missing)),
+                }
+            }
             read => read.map(Some),
         },
     )
@@ -1304,24 +1311,226 @@ pub(crate) fn global_committee_successor(
 }
 
 /// A finalized GLOBAL frame's header: the canonical record, else a candidate
-/// whose own finalization certificate verifies against its frame's committee.
+/// whose own finalization certificate verifies against its frame's committee
+/// (`certified`). `None` when neither is stored; an error when that cannot be
+/// told, because the record or the candidates do not read.
 fn finalized_global_header(
     clock: &quil_store::RocksClockStore,
-    verifier: &quil_engine::frame_validator::GlobalFrameVerifier,
+    certified: impl Fn(&quil_types::proto::global::GlobalFrameHeader) -> bool,
     frame_number: u64,
-) -> Option<quil_types::proto::global::GlobalFrameHeader> {
-    if let Ok(header) = clock.get_global_frame_header(frame_number) {
-        return Some(header);
-    }
+) -> quil_types::error::Result<Option<quil_types::proto::global::GlobalFrameHeader>> {
     use quil_types::store::ClockStore as _;
-    clock
-        .range_global_clock_frame_candidates(frame_number, frame_number, 8)
-        .ok()?
+    let unread = match clock.get_global_frame_header(frame_number) {
+        Ok(header) => return Ok(Some(header)),
+        Err(quil_types::error::QuilError::NotFound(_)) => None,
+        Err(error) => Some(error),
+    };
+    let candidate = clock
+        .range_global_clock_frame_candidates(frame_number, frame_number, 8)?
         .into_iter()
         .filter_map(|frame| frame.header)
-        .find(|header| {
-            header.frame_number == frame_number && verifier.verify_global_finalization_cert(header)
-        })
+        .find(|header| header.frame_number == frame_number && certified(header));
+    match (candidate, unread) {
+        (None, Some(error)) => Err(error),
+        (candidate, _) => Ok(candidate),
+    }
+}
+
+/// How long the last frame of a GLOBAL committee's epoch, whose record does not
+/// read, waits between two rounds of asking the other archives for it.
+const LAST_FRAME_REFETCH: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The finalized last frame of a GLOBAL committee's epoch as this archive holds
+/// it, its record fetched again from another archive where it does not read:
+/// no backfill looks for that one, since it links down only from a record
+/// above, and there may be none. Its header is all that is read here, so where
+/// every archive pruned the requests, the header alone is taken.
+struct LastFrameOfEpoch {
+    clock: Arc<quil_store::RocksClockStore>,
+    pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    seed: Vec<u8>,
+    frame_validate: quil_rpc::frame_sync::FrameValidator,
+    /// The same check of a frame without its requests. The certificate signs
+    /// the VDF's output alone; the VDF binds the rest of the header to it.
+    header_validate: quil_rpc::frame_sync::FrameValidator,
+    /// Whether a header's own finalization certificate verifies.
+    certified: Arc<dyn Fn(&quil_types::proto::global::GlobalFrameHeader) -> bool + Send + Sync>,
+    number: u64,
+    /// When the other archives are asked next, and what the last round met.
+    refetch_at: Option<tokio::time::Instant>,
+    refetch_failed: Option<String>,
+    /// The frame's header from an archive without its requests. It is no
+    /// record of the frame, so the store does not take it.
+    header_alone: Option<quil_types::proto::global::GlobalFrameHeader>,
+}
+
+impl LastFrameOfEpoch {
+    /// Its header, `None` while it is not finalized here.
+    fn header(
+        &self,
+    ) -> quil_types::error::Result<Option<quil_types::proto::global::GlobalFrameHeader>> {
+        finalized_global_header(&self.clock, |header| (self.certified)(header), self.number)
+            .or_else(|error| self.header_alone.clone().map(Some).ok_or(error))
+            .map_err(|error| {
+                let refetch = self.refetch_failed.as_deref().unwrap_or("under way");
+                quil_types::error::QuilError::Store(format!(
+                    "{error}; frame {} from another archive: {refetch}",
+                    self.number
+                ))
+            })
+    }
+
+    /// [`Self::header`] once it reads, repaired if need be; `None` once
+    /// cancelled.
+    async fn until_read(
+        &mut self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<Option<quil_types::proto::global::GlobalFrameHeader>> {
+        loop {
+            let header = self.header();
+            quil_engine::bounded_warn::note_retry(
+                concat!(
+                    "reading the last GLOBAL frame before the committee succession (GLOBAL \
+                     consensus waits for it; it is fetched from another archive; if this \
+                     persists, check this node's disk and its connections to other archives, or \
+                     restore its store from a healthy archive: ",
+                    quil_forest::restore_keeps!(),
+                    ")"
+                ),
+                self.number,
+                header.as_ref().err(),
+            );
+            if let Ok(header) = header {
+                return Some(header);
+            }
+            let repaired = tokio::select! {
+                _ = cancel.cancelled() => return None,
+                repaired = self.refetch() => repaired,
+            };
+            if !repaired {
+                tokio::select! {
+                    _ = cancel.cancelled() => return None,
+                    _ = tokio::time::sleep(STORE_RETRY_INTERVAL) => {}
+                }
+            }
+        }
+    }
+
+    /// Ask the known archives for the frame, each once, if that is due, and
+    /// store the first whole copy that is it. Without one, a header alone that
+    /// is it will do. Whether either was found.
+    async fn refetch(&mut self) -> bool {
+        let now = tokio::time::Instant::now();
+        if self.refetch_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        let archives = self.pool.archives().await;
+        if archives.is_empty() {
+            self.refetch_failed = Some("no archive known yet".into());
+            return false;
+        }
+        let asked = archives.len();
+        let mut last = String::new();
+        for addr in archives {
+            match self.refetch_from(&addr).await {
+                Ok(Some(header)) => self.header_alone = Some(header),
+                Ok(None) => {
+                    info!(
+                        frame = self.number,
+                        "replaced the unreadable last GLOBAL frame before the committee \
+                         succession with another archive's copy"
+                    );
+                    self.refetch_failed = None;
+                    self.refetch_at = Some(tokio::time::Instant::now() + LAST_FRAME_REFETCH);
+                    return true;
+                }
+                Err(error) => {
+                    debug!(%addr, frame = self.number, error, "last frame of a GLOBAL epoch not refetched");
+                    last = error;
+                }
+            }
+        }
+        self.refetch_at = Some(tokio::time::Instant::now() + LAST_FRAME_REFETCH);
+        if self.header_alone.is_some() {
+            info!(
+                frame = self.number,
+                asked,
+                "read the last GLOBAL frame before the committee succession from another \
+                 archive's header: none served it whole, and this node's record of it stays \
+                 unreadable"
+            );
+            self.refetch_failed = None;
+            return true;
+        }
+        self.refetch_failed = Some(format!("asked {asked} archives, the last: {last}"));
+        false
+    }
+
+    /// Store the copy at `addr`, or return its header if it has no more.
+    async fn refetch_from(
+        &self,
+        addr: &str,
+    ) -> std::result::Result<Option<quil_types::proto::global::GlobalFrameHeader>, String> {
+        let fetch = async {
+            let mut client = quil_rpc::ArchiveClient::connect_mtls(addr, &self.seed)
+                .await
+                .map_err(|_| "it could not be reached")?;
+            if let Ok(frame) = client.get_global_frame(self.number).await {
+                return Ok(frame);
+            }
+            // One that pruned the requests refuses the frame, not its header.
+            let header = client.get_global_frame_header_only(self.number).await;
+            header.map_err(|_| "it does not serve the frame")
+        };
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(30), fetch)
+            .await
+            .map_err(|_| "it did not answer in time")??;
+        self.is_the_frame(&frame)?;
+        if quil_store::lacks_its_requests(&frame) {
+            return Ok(frame.header);
+        }
+        if put_backfill_frame(&self.clock, BACKFILL_STORE, self.number, &frame) {
+            Ok(None)
+        } else {
+            Err("this store did not take its copy".into())
+        }
+    }
+
+    /// Whether `frame` is the finalized one here, as [`canonical_hole_frame`]
+    /// tells it, by its own certificate where no record above links to it. One
+    /// without its requests is told by its header.
+    fn is_the_frame(
+        &self,
+        frame: &quil_types::proto::global::GlobalFrame,
+    ) -> std::result::Result<(), &'static str> {
+        let header = frame.header.as_ref().ok_or("its frame has no header")?;
+        if header.frame_number != self.number {
+            return Err("its frame is for another height");
+        }
+        let header_alone = quil_store::lacks_its_requests(frame);
+        if !header_alone
+            && !quil_engine::frame_validator::global_frame_body_matches_requests_root(
+                header,
+                &frame.requests,
+            )
+        {
+            return Err("its requests are not those its header commits to");
+        }
+        let validate = match header_alone {
+            true => &self.header_validate,
+            false => &self.frame_validate,
+        };
+        if self.clock.get_global_frame(self.number + 1).is_ok() {
+            return canonical_hole_frame(&self.clock, self.number, frame, validate);
+        }
+        if !(self.certified)(header) {
+            return Err("its frame carries no valid finalization certificate");
+        }
+        if !validate(frame) {
+            return Err("its frame failed validation");
+        }
+        Ok(())
+    }
 }
 
 /// What, in the GLOBAL frames after `cursor` through `head`, changes this
@@ -2946,6 +3155,24 @@ async fn run_state_jump(
                 }
                 continue;
             }
+            // Before the pulls, which a list that does not read would throw
+            // away, a whole prover tree at every pass. Regulars skip the
+            // ALL-shards pull (see `sync_all_shards`): prover tree + cursor
+            // advance is enough to stop them replaying ancient history.
+            let apps = match sync_all_shards.then(|| apps_to_sync(shards_store.as_ref())) {
+                None => Default::default(),
+                Some(Ok(apps)) => apps,
+                Some(Err(error)) => {
+                    if let Some(attempts) =
+                        quil_engine::bounded_warn::due("state-jump: shard list unread", &[], b"")
+                    {
+                        warn!(attempts, %error, target, scope = "this node",
+                            action = "none: the jump is tried again; if this repeats, check the store's disk",
+                            "state-jump: the shard list does not read, so the jump is not started");
+                    }
+                    continue;
+                }
+            };
             info!(%addr, local_head, target, "state-jump: syncing FULL state pinned to frame N");
 
             // Onboarding: a fresh node boots on the ephemeral in-memory forest, so
@@ -3031,25 +3258,8 @@ async fn run_state_jump(
             // are pinned only to the peer head (QUIL's other phases are empty; a
             // multi-phase app would need per-phase anchoring here).
             let _ = &anchor;
-            // Regulars skip the ALL-shards pull (see `sync_all_shards`): prover tree
-            // + cursor advance is enough to stop them replaying ancient history.
             let mut shard_count = 0usize;
             if sync_all_shards {
-                let apps = match apps_to_sync(shards_store.as_ref()) {
-                    Ok(apps) => apps,
-                    Err(error) => {
-                        if let Some(attempts) = quil_engine::bounded_warn::due(
-                            "state-jump: shard list unread",
-                            &[],
-                            b"",
-                        ) {
-                            warn!(attempts, %error, target, scope = "this node",
-                                action = "none: the jump is tried again; if this repeats, check the store's disk",
-                                "state-jump: the shard list does not read, so the jump is not committed");
-                        }
-                        continue;
-                    }
-                };
                 let mut aborted = false;
                 'apps: for l2 in &apps {
                     if cancel.is_cancelled() {
@@ -4911,7 +5121,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                 archive_pool.clone(),
                 seed.clone(),
                 clock_store.clone(),
-                header_validate,
+                header_validate.clone(),
                 frame_verifier.clone(),
                 inclusion_prover.clone(),
                 cw_storage_dir.join("historical-prover-tree"),
@@ -5610,6 +5820,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             let sync_archive_pool = archive_pool.clone();
             // Frame gate for the record-only backfill spawned inside this task.
             let sync_frame_validate = frame_validate.clone();
+            let sync_header_validate = header_validate.clone();
             // commonware-simplex committee + inbound router (moved into the task).
             let sync_consensus_committee = consensus_committee.clone();
             let sync_consensus_committee_peer_ids = consensus_committee_peer_ids.clone();
@@ -6570,10 +6781,37 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                             // the succession frame on (`GlobalParentExecutor::prepare`),
                                             // and restarts the node once that last frame is finalized.
                                             let succession = quil_types::consensus::global_committee_succession_frame();
-                                            let succession_base = succession
-                                                .checked_sub(1)
-                                                .filter(|_| succession != u64::MAX)
-                                                .and_then(|last| finalized_global_header(&sync_cs, &frame_verifier, last));
+                                            // Taken for no such frame, a failed read of it would run
+                                            // epoch 0 past its end.
+                                            let last_of_epoch_0 =
+                                                succession.checked_sub(1).filter(|_| succession != u64::MAX);
+                                            let last_frame = |number| LastFrameOfEpoch {
+                                                clock: sync_cs.clone(),
+                                                pool: sync_archive_pool.clone(),
+                                                seed: (*seed).clone(),
+                                                frame_validate: sync_frame_validate.clone(),
+                                                header_validate: sync_header_validate.clone(),
+                                                certified: {
+                                                    let verifier = frame_verifier.clone();
+                                                    Arc::new(move |header| {
+                                                        verifier.verify_global_finalization_cert(header)
+                                                    })
+                                                },
+                                                number,
+                                                refetch_at: None,
+                                                refetch_failed: None,
+                                                header_alone: None,
+                                            };
+                                            let succession_base = match last_of_epoch_0 {
+                                                None => None,
+                                                Some(last) => {
+                                                    let read = last_frame(last).until_read(&sync_token).await;
+                                                    let Some(base) = read else {
+                                                        return Ok(());
+                                                    };
+                                                    base
+                                                }
+                                            };
                                             let consensus_epoch = u64::from(succession_base.is_some());
                                             let (genesis_header, sync_cw_storage_dir) = match succession_base {
                                                 Some(base) => {
@@ -6592,23 +6830,19 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 sync_mc.rebase_ranks();
                                             }
                                             if consensus_epoch == 0 && succession != u64::MAX {
-                                                let watch_cs = sync_cs.clone();
-                                                let watch_verifier = frame_verifier.clone();
+                                                let last = succession - 1;
+                                                let mut watched = last_frame(last);
                                                 let watch_cancel = sync_token.clone();
                                                 spawner.detach("global-committee-succession", async move {
-                                                    let last = succession - 1;
                                                     loop {
                                                         tokio::select! {
                                                             _ = watch_cancel.cancelled() => return Ok(()),
                                                             _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
                                                         }
-                                                        let (cs, verifier) = (watch_cs.clone(), watch_verifier.clone());
-                                                        let finalized = tokio::task::spawn_blocking(move || {
-                                                            finalized_global_header(&cs, &verifier, last).is_some()
-                                                        })
-                                                        .await
-                                                        .unwrap_or(false);
-                                                        if finalized {
+                                                        let Some(finalized) = watched.until_read(&watch_cancel).await else {
+                                                            return Ok(());
+                                                        };
+                                                        if finalized.is_some() {
                                                             warn!(frame = last,
                                                                 "GLOBAL epoch 0 finalized its last frame; stopping the node to restart \
                                                                  in epoch 1 with the successor committee");

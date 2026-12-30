@@ -238,8 +238,8 @@ fn marker_set(hg: &quil_store::RocksHypergraphStore, key: &[u8]) -> anyhow::Resu
 /// The stored head, 0 while no frame is stored. An error is not 0: the node
 /// would boot as one that has not reached the cutover.
 fn head_frame(clock_store: &dyn ClockStore) -> anyhow::Result<u64> {
-    match clock_store.get_latest_global_clock_frame() {
-        Ok(frame) => Ok(frame.header.map_or(0, |header| header.frame_number)),
+    match clock_store.get_latest_global_clock_frame_header() {
+        Ok(header) => Ok(header.frame_number),
         Err(QuilError::NotFound(_)) => Ok(0),
         Err(e) => anyhow::bail!("read the stored head: {e}"),
     }

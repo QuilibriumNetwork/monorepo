@@ -317,18 +317,36 @@ impl RocksClockStore {
     const DEAD_BODY_SAMPLES: u64 = 16;
 
     /// The lowest global frame whose request bodies are kept, or `None` when
-    /// every stored frame keeps them.
-    pub fn global_requests_retained_from(&self) -> Option<u64> {
+    /// every stored frame keeps them. An error where that does not read:
+    /// taken for `None`, headers passed for whole frames.
+    pub fn global_requests_boundary(&self) -> Result<Option<u64>> {
         self.read_u64_index(&encoding::clock_global_requests_retained_index())
+    }
+
+    /// [`Self::global_requests_boundary`] to show, with one that does not
+    /// read as `None`; nothing may be decided by it.
+    pub fn global_requests_retained_from(&self) -> Option<u64> {
+        self.global_requests_boundary().ok().flatten()
+    }
+
+    /// [`Self::global_requests_boundary`] for a caller that writes it next: a
+    /// damaged one, which no later pass would read, counts as none.
+    pub(super) fn requests_boundary_to_write(&self) -> Result<Option<u64>> {
+        self.read_u64_index_to_write(&encoding::clock_global_requests_retained_index())
     }
 
     /// Whether this store holds the frame at `number` whole: a stored request
     /// row, or a header that commits to no requests. Before committee
     /// sessions govern such a header does not tell a frame without requests
     /// from one whose bodies were pruned, so below the boundary only a row
-    /// counts. The frame cache is not asked.
+    /// counts, as at every height where the boundary is damaged on disk. The
+    /// frame cache is not asked.
     pub fn holds_global_frame_whole(&self, number: u64) -> Result<bool> {
-        let kept_from = self.global_requests_retained_from().unwrap_or(0);
+        let kept_from = match self.global_requests_boundary() {
+            Ok(from) => from.unwrap_or(0),
+            Err(error) if self.db.read_damage(&error.to_string()) => u64::MAX,
+            Err(error) => return Err(error),
+        };
         self.frame_whole_under(number, kept_from)
     }
 
@@ -360,7 +378,7 @@ impl RocksClockStore {
         if self.strips_global_requests() {
             return Ok(None);
         }
-        let Some(from) = self.read_u64_index_checked(&key)? else {
+        let Some(from) = self.read_u64_index(&key)? else {
             return Ok(None);
         };
         let mut lowered = from;
@@ -374,7 +392,7 @@ impl RocksClockStore {
         }
         let _writes = self.global_memory.lock_writes("GLOBAL request boundary");
         // Moved since: what was read under the old one no longer counts.
-        if self.read_u64_index_checked(&key)? != Some(from) {
+        if self.read_u64_index(&key)? != Some(from) {
             return Ok(None);
         }
         let mut batch = quil_forest::DisjointBatch::new(encoding::GLOBAL_REQUEST_PREFIXES);
@@ -425,7 +443,7 @@ impl RocksClockStore {
         else {
             return Ok(RequestPrune::default());
         };
-        let recorded = self.global_requests_retained_from();
+        let recorded = self.requests_boundary_to_write()?;
         let previous = recorded.unwrap_or(0);
         if limit <= previous {
             return Ok(RequestPrune {
@@ -461,15 +479,7 @@ impl RocksClockStore {
         // Read under the lock: a frame writer may move the boundary too, and
         // this write must never lower it.
         let writes = self.global_memory.writes.lock().unwrap();
-        let recorded = match self
-            .db
-            .get(encoding::clock_global_requests_retained_index())
-        {
-            Ok(value) => Self::decode_u64_index(value),
-            // No later pass would read it: this one writes it anew.
-            Err(error) if self.db.read_damage(error.as_ref()) => None,
-            Err(error) => return Err(store(error)),
-        };
+        let recorded = self.requests_boundary_to_write()?;
         let previous = recorded.unwrap_or(0);
         if limit <= previous {
             return Ok(RequestPrune {
@@ -555,7 +565,7 @@ impl RocksClockStore {
             .and_then(|head| head.checked_sub(keep));
         let writes = self.global_memory.writes.lock().unwrap();
         let boundary = encoding::clock_global_requests_retained_index();
-        let recorded = self.read_u64_index_checked(&boundary)?;
+        let recorded = self.read_u64_index(&boundary)?;
         let Some(limit) = recorded.max(old_enough) else {
             return Ok(RequestPrune {
                 backlog_left: Some(self.stripped_request_backlog()?),

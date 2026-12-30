@@ -1426,6 +1426,53 @@ async fn old_frames_above_an_installed_checkpoint_do_not_hold_the_start() {
     }
 }
 
+/// A finalized record of the old shard above an installed checkpoint, whose
+/// delete failed once, is dropped by the next start: with the frames that
+/// tell it gone, every later start replayed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_records_whose_delete_fails_are_dropped_by_the_next_start() {
+    let shard = recreated();
+    let stores = stores();
+    let first = shard.discarded();
+    let second = shard.certified(1, BASE + 2, &identity(&first));
+    let third = shard.certified(1, BASE + 3, &identity(&second));
+    stores.hold(&shard, &[first, second.clone(), third.clone()]);
+    install_sealed(&shard, &stores);
+    let own = shard.first_frame_over(&stores).await;
+    shard.executed_through(&own);
+    let (mut engine, _handle, _events) = engine(&shard, &stores);
+    assert!(
+        engine
+            .install_archive_bootstrap(own.clone(), Some(shard.old_frame.clone()))
+            .await
+    );
+    let storage = tempfile::tempdir().unwrap();
+    engine.cw_storage_base = Some(storage.path().to_path_buf());
+    let directory = engine.finalized_records_directory().unwrap();
+    let records = crate::cw_app_seams::FinalizedRecords::open(directory.clone()).unwrap();
+    for (number, frame) in [(BASE + 2, &second), (BASE + 3, &third)] {
+        records
+            .persist_implied(number, false, &prost::Message::encode_to_vec(frame))
+            .unwrap();
+    }
+    // An earlier start did that scan, which would refuse this one before it
+    // comes to the old frames.
+    engine.discarded_records_dropped = true;
+    // Named like a record, and neither read nor deleted like one.
+    let stuck = directory.join(format!("{:020}", BASE + 9));
+    std::fs::create_dir(&stuck).unwrap();
+    let first_start = engine.start_consensus_cw(falcon(&shard.signers[0])).await;
+    assert!(first_start.is_err(), "premise: the start is refused");
+    std::fs::remove_dir(&stuck).unwrap();
+    match engine.start_consensus_cw(falcon(&shard.signers[0])).await {
+        Ok(host) => host.shutdown_and_join().await.unwrap(),
+        Err(error) => panic!("OLD-RECORDS-HOLD-THE-START: {error}"),
+    }
+    assert!(!records.any_above(BASE + 1), "OLD-RECORDS-REPLAYED");
+    assert_eq!(stores.head(&shard), Some(BASE + 1));
+    assert_eq!(engine.shard_frame_number, BASE + 1);
+}
+
 /// The old shard's frames above an installed checkpoint, whose delete
 /// failed, are dropped by the next start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

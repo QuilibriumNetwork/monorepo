@@ -140,15 +140,15 @@ pub fn resolve(
 }
 
 /// [`resolve`] at `clock`'s GLOBAL head. A store that holds no GLOBAL frame
-/// is at frame 0; a head that does not read is no frame 0, before activation,
-/// so it never makes a governed shard legacy.
+/// is at frame 0; a head that does not read, or whose frame is missing, is no
+/// frame 0, before activation, so it never makes a governed shard legacy.
 pub fn resolve_at_head(
     global: &Arc<HypergraphCrdt>,
     filter: &[u8],
     clock: &dyn ClockStore,
 ) -> Result<SessionChoice> {
-    let head = match clock.get_latest_global_clock_frame() {
-        Ok(frame) => Ok(frame.header.map_or(0, |header| header.frame_number)),
+    let head = match clock.get_latest_global_clock_frame_header() {
+        Ok(header) => Ok(header.frame_number),
         Err(QuilError::NotFound(_)) => Ok(0),
         Err(error) => Err(error),
     };
@@ -3052,6 +3052,10 @@ fn inherited_base_digest(view: &CommittedView, session: &Session) -> Result<Opti
     sealed_frame_digest_in(view, &session.filter, session.base_frame)
 }
 
+/// Drops the finalized records above a frame that extend one of the digests or
+/// claim another generation than the one given.
+pub type DropRecords<'a> = dyn FnMut(u64, &[[u8; 32]], u64) -> Result<()> + 'a;
+
 /// Drop what a member holds of the old shard past the [`InheritedBase`] of
 /// `filter`'s current session: frames an old session finalized above the last
 /// one GLOBAL sealed. They are none of the session's, whose first frame names
@@ -3059,13 +3063,14 @@ fn inherited_base_digest(view: &CommittedView, session: &Session) -> Result<Opti
 /// that applied some goes back to the base first, without the records it made
 /// of them; the state there is its origins', which a sync installs. One on
 /// the session's own state drops those above it
-/// ([`drop_old_frames_above`]). `None` when the session has no such base,
-/// or this member keeps what it holds.
+/// ([`drop_old_frames_above`], which calls `drop_records`). `None` when the
+/// session has no such base, or this member keeps what it holds.
 pub fn drop_old_lineage_past_base(
     global: &Arc<HypergraphCrdt>,
     shard: &Arc<HypergraphCrdt>,
     clock: &dyn ClockStore,
     filter: &[u8],
+    drop_records: &mut DropRecords<'_>,
 ) -> Result<Option<FenceRewind>> {
     let view = CommittedView::capture(global)?;
     let Some(session) = handoff::head(&view, filter)? else {
@@ -3093,7 +3098,7 @@ pub fn drop_old_lineage_past_base(
         };
         match old {
             Some(true) => {}
-            Some(false) => return drop_old_frames_above(clock, &session, cursor),
+            Some(false) => return drop_old_frames_above(clock, &session, cursor, drop_records),
             None => return Ok(None),
         }
         // The cursor moves last: interrupted before it, this repeats.
@@ -3188,10 +3193,14 @@ fn applied_old_lineage(
 /// down to one that does; the head becomes the frame below them. Frames that
 /// link down to the cursor's stay. So does all of it when a frame on the way
 /// cannot be read, with a bounded warning. `None` when nothing was dropped.
+///
+/// Their finalized records go first, by `drop_records`: only the frames show
+/// which those are, so where that fails the next start finds both again.
 fn drop_old_frames_above(
     clock: &dyn ClockStore,
     session: &Session,
     cursor: u64,
+    drop_records: &mut DropRecords<'_>,
 ) -> Result<Option<FenceRewind>> {
     let (stored, lowest, head) = match old_frames_above(clock, session, cursor) {
         Ok(Some(found)) => found,
@@ -3217,11 +3226,12 @@ fn drop_old_frames_above(
     // Its finalized records are told by what they extend: never `head`,
     // which the session's own next frame extends.
     let fenced = lowest.parent_selector.as_slice().try_into();
-    let fenced = fenced.unwrap_or_default();
+    let fenced = vec![fenced.unwrap_or_default()];
+    drop_records(head, &fenced, session.generation)?;
     clock.move_shard_clock_head_back(&session.filter, head, lowest.frame_number, stored + 1)?;
     Ok(Some(FenceRewind::Unapplied {
         fence: head,
-        fenced: vec![fenced],
+        fenced,
         generation: session.generation,
         dropped: stored - lowest.frame_number + 1,
     }))
@@ -3703,12 +3713,20 @@ pub fn fence_rewind_held(
                 // A looked-through session's frames past it were never
                 // applied, or their rewind stopped before it deleted them. A
                 // failed read is an error: as no frame, they stayed for good.
-                let first = held_header(clock, &session.filter, cursor + 1)?;
-                let ended = first.and_then(|first| {
-                    looked_through
-                        .iter()
-                        .find(|ended| first.parent_selector == ended.genesis)
-                });
+                let Some(first) = held_header(clock, &session.filter, cursor + 1)? else {
+                    // Its finalized records may outlive the frames, and no
+                    // frame tells whose they are: they are looked for at
+                    // every start here.
+                    return Ok(FenceRewind::Unapplied {
+                        fence: checkpoint.frame,
+                        fenced: looked_through.iter().map(|ended| ended.genesis).collect(),
+                        generation: session.generation,
+                        dropped: 0,
+                    });
+                };
+                let ended = looked_through
+                    .iter()
+                    .find(|ended| first.parent_selector == ended.genesis);
                 if let Some(ended) = ended {
                     let fenced = vec![ended.genesis];
                     return drop_unapplied_past_fence(clock, session, &checkpoint, fenced);
@@ -7129,8 +7147,8 @@ pub(crate) mod successor_tests {
     #[test]
     fn a_finished_rewind_to_a_fence_drops_the_ended_sessions_records() {
         use quil_types::store::ClockStore as _;
-        for frames_held in [true, false] {
-            let ended = ended_at_base(false);
+        for (sealed, frames_held) in [(false, true), (false, false), (true, true), (true, false)] {
+            let ended = ended_at_base(sealed);
             ended.ended_frames();
             let directory = tempfile::tempdir().unwrap();
             let records =
@@ -7156,19 +7174,20 @@ pub(crate) mod successor_tests {
                 rewind().unwrap();
             }
             let finished = rewind();
-            let Ok(FenceRewind::Unapplied {
+            if let Ok(FenceRewind::Unapplied {
                 fence,
                 fenced,
                 generation,
                 ..
-            }) = finished
-            else {
-                panic!("premise: {finished:?}");
-            };
-            records.discard_unapplied_above(fence, &fenced, generation);
+            }) = &finished
+            {
+                records
+                    .discard_unapplied_above(*fence, fenced, *generation)
+                    .unwrap();
+            }
             assert!(
                 !records.any_above(3),
-                "ENDED-RECORDS-KEPT: frames held {frames_held}"
+                "ENDED-RECORDS-KEPT: sealed {sealed}, frames held {frames_held}: {finished:?}"
             );
         }
     }
@@ -8521,16 +8540,15 @@ pub(crate) mod successor_tests {
             );
             successor_state_matches(&self.global, &self.shard, &self.clock, &self.successor)
                 .unwrap();
-            // Once: past a sealed checkpoint nothing is left to rewind; at a
-            // fence nothing is left to drop either.
+            // Once: nothing is left to rewind or drop, and the ended
+            // sessions' records are looked for again.
             let outcome =
                 fence_rewind(&self.global, &self.shard, &self.clock, &self.successor).unwrap();
-            let once = if self.sealed {
-                matches!(outcome, FenceRewind::Untouched)
-            } else {
-                nothing_past_the_fence(&outcome, &self.successor)
-            };
-            assert!(once, "once, sealed {}: {outcome:?}", self.sealed);
+            assert!(
+                nothing_past_the_fence(&outcome, &self.successor),
+                "once, sealed {}: {outcome:?}",
+                self.sealed
+            );
         }
 
         /// The member's state, cursor and frames past the checkpoint stay.

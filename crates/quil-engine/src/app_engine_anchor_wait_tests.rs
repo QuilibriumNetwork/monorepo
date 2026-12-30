@@ -778,3 +778,83 @@ async fn an_unread_global_head_makes_no_governed_shard_legacy() {
     assert!(rewind.is_err(), "LEGACY-UNREAD-HEAD");
     assert!(governed());
 }
+
+/// The latest GLOBAL index names a frame whose record is gone: the store's
+/// head is not known, so it is no frame before the activation either.
+#[tokio::test]
+async fn a_missing_global_head_makes_no_governed_shard_legacy() {
+    use crate::app_handoff::{resolve_at_head, SessionChoice};
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Discard);
+    let mut policy = quil_types::consensus::committee_handoff_policy().unwrap();
+    policy.activation_frame = 5;
+    quil_types::consensus::set_committee_handoff_policy(Some(policy));
+    let past = crate::app_handoff::successor_tests::past_fence();
+    let db = past._clock_db.inner();
+    let clock = || quil_store::RocksClockStore::new(db.clone());
+    let head = quil_types::proto::global::GlobalFrame {
+        header: Some(quil_types::proto::global::GlobalFrameHeader {
+            frame_number: 10,
+            output: vec![7; 516],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    clock().put_global_frame(&head, None).unwrap();
+    let choice = || resolve_at_head(&past.global, &[0x99; 32], &clock());
+    assert!(
+        matches!(choice(), Ok(SessionChoice::Pending(_))),
+        "premise: past the activation"
+    );
+    db.delete(quil_store::encoding::clock_global_frame_key(10))
+        .unwrap();
+    assert!(choice().is_err(), "LEGACY-MISSING-HEAD");
+}
+
+/// A consensus start that cannot delete a fenced session's finalized record
+/// past the fence is refused, whether it rewound this member or found it at
+/// the fence, and the next one that can deletes it: started over it, the
+/// host replayed the record.
+#[tokio::test]
+async fn a_start_that_leaves_a_fenced_record_is_refused_until_it_is_gone() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    for applied in [false, true] {
+        let past = crate::app_handoff::successor_tests::past_fence();
+        let shard = match applied {
+            true => past.shard.clone(),
+            false => at_the_fence(&past, &[5, 6]),
+        };
+        let (mut engine, _base) = fence_engine(&past, shard, 5);
+        let directory = engine.finalized_records_directory().unwrap();
+        let records = crate::cw_app_seams::FinalizedRecords::open(directory.clone()).unwrap();
+        let fenced = quil_crypto::poseidon::hash_bytes_to_32(&[0x33; 32]).unwrap();
+        let refused = quil_types::proto::global::AppShardFrame {
+            header: Some(quil_types::proto::global::FrameHeader {
+                address: past.filter.clone(),
+                frame_number: 4,
+                rank: 6,
+                output: vec![0x44; 32],
+                parent_selector: fenced.to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        records
+            .persist_implied(4, false, &prost::Message::encode_to_vec(&refused))
+            .unwrap();
+        // Named like a record, and neither read nor deleted like one.
+        let stuck = directory.join(format!("{:020}", 7));
+        std::fs::create_dir(&stuck).unwrap();
+        let first = engine.rewind_past_fence();
+        assert!(
+            first.is_err(),
+            "RECORD-LEFT-UNSAID: applied {applied}: {first:?}"
+        );
+        assert_eq!(engine.shard_frame_number, 3, "applied {applied}");
+        std::fs::remove_dir(&stuck).unwrap();
+        engine.rewind_past_fence().unwrap();
+        assert!(
+            !records.any_above(3),
+            "RECORD-LEFT: applied {applied}: the next start kept it"
+        );
+    }
+}

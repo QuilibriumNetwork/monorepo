@@ -223,7 +223,11 @@ fn commit_deliveries(rig: &Rig, count: u8) -> Vec<Vec<u8>> {
         )
         .unwrap();
     txn.commit().unwrap();
-    assert_eq!(rig.leader.committee_anchor_gfn(), 103, "setup: anchor");
+    assert_eq!(
+        rig.leader.committee_anchor_gfn().unwrap(),
+        103,
+        "setup: anchor"
+    );
     operations
 }
 
@@ -369,7 +373,7 @@ async fn a_leader_far_behind_the_delivery_cap_is_not_refused() {
     cap_from(HEAD + 20);
     let rig = leader();
     anchor_at(&rig, HEAD);
-    let anchor = rig.leader.committee_anchor_gfn();
+    let anchor = rig.leader.committee_anchor_gfn().unwrap();
     assert!(anchor <= HEAD, "setup: the leader is behind the frame");
     let bundles = [deliveries(0..65), deliveries(65..95), deliveries(95..130)];
     for bundle in &bundles {
