@@ -226,9 +226,7 @@ impl OverlayHypergraphStore {
     }
 
     fn new_transaction_backend(&self, _indexed: bool) -> Result<Box<dyn Transaction>> {
-        if self.db.0.stats().closed {
-            return Err(QuilError::Store("execution overlay closed".into()));
-        }
+        self.db.ensure_open().map_err(QuilError::Store)?;
         Ok(Box::new(OverlayTxn::new(self.db.clone())))
     }
 

@@ -29,8 +29,8 @@ use quil_cw_consensus::adapters::{
 };
 use quil_cw_consensus::falcon_base::FalconPublicKey;
 use quil_cw_consensus::handoff::automaton::{
-    execution_wait, parent_fault, HandoffProposer, ParentReader, PARENT_EXECUTING, PARENT_NOT_HELD,
-    PARENT_NOT_USABLE,
+    execution_wait, parent_fault, HandoffProposer, ParentReader, PARENT_EXECUTING,
+    PARENT_EXECUTION_LIMITED, PARENT_NOT_HELD, PARENT_NOT_USABLE,
 };
 use quil_cw_consensus::handoff::reseal_wait::{ResealWait, ResealWaits};
 use quil_cw_consensus::handoff::{Seal, Session};
@@ -1569,7 +1569,11 @@ impl AppSeamProposer {
         self.note(
             Step::Verify,
             context.view,
-            parent_fault(&error).unwrap_or("selected parent not executable privately"),
+            parent_fault(&error).unwrap_or(if error.is_execution_unavailable() {
+                crate::app_stall::PARENT_UNAVAILABLE
+            } else {
+                "selected parent not executable privately"
+            }),
             error.to_string(),
         );
         Ok(false)
@@ -2210,8 +2214,7 @@ impl AppSeamProposer {
                         tracing::warn!(attempts, view, frame = header.frame_number, reason, %detail,
                             filter = %hex::encode(&self.filter),
                             leader = %leader.map(hex::encode).unwrap_or_default(),
-                            action = "no action needed for a one-off refusal; if the same leader repeats it, report this \
-                              line with its shard and frame to the maintainer",
+                            action = proposal_refusal_action(reason),
                             "refused to vote for a shard proposal: frame validation failed");
                     }
                 }
@@ -2307,7 +2310,11 @@ fn validation_reason(error: &str) -> &'static str {
     if error.contains("anchored global frame")
         || error.contains("storage attestation: global frame")
     {
-        "anchored GLOBAL frame missing"
+        if error.contains(crate::frame_validator::STORE_READ_FAILED) {
+            ANCHOR_UNREADABLE
+        } else {
+            "anchored GLOBAL frame missing"
+        }
     } else if error.contains("historical storage registration unavailable") {
         "storage registration unavailable"
     } else if error.contains("storage attestation rejected") {
@@ -3911,6 +3918,20 @@ pub(crate) const SETTLEMENTS_NOT_HELD: &str = "settlement relay not held";
 pub(crate) const ACCUMULATOR_NOT_HELD: &str = "accumulator report not held";
 pub(crate) const SPENDS_NOT_HELD: &str = "spend relay not held";
 
+/// The refusal of a proposal whose declared pre-state is not this worker's.
+pub(crate) const PRE_STATE_DIFFERS: &str = "pre-state root differs";
+
+/// The refusals of a proposal when a read of this node's store failed: of this
+/// worker's record of a frame below it, and of the GLOBAL frame it is
+/// anchored to.
+pub(crate) const RECORDS_UNREADABLE: &str = "own records not readable from the store";
+pub(crate) const ANCHOR_UNREADABLE: &str = "anchored GLOBAL frame not readable from the store";
+
+/// Whether `reason` names a record this node's store failed to give.
+pub(crate) fn is_store_fault(reason: &str) -> bool {
+    matches!(reason, RECORDS_UNREADABLE | ANCHOR_UNREADABLE)
+}
+
 /// Whether `reason` names a record this worker does not hold.
 pub(crate) fn is_record_not_held(reason: &str) -> bool {
     matches!(
@@ -3924,6 +3945,13 @@ fn proposal_refusal_action(reason: &str) -> &'static str {
     if is_record_not_held(reason) {
         "no action needed for a one-off refusal: this worker makes the missing record as it applies frames; if the \
          same reason repeats for over 15 minutes, report this line with its shard and frame to the maintainer"
+    } else if is_store_fault(reason) {
+        "check this node's disk for errors, its free space and the store's file permissions: detail gives the store's \
+         error; if all are in order, report this line with its shard and frame to the maintainer"
+    } else if reason == PARENT_EXECUTION_LIMITED {
+        "no action needed for a one-off refusal: this worker stopped at its own limit on private execution, which \
+         detail names, and tries again; if it repeats, check this node's free memory, CPU and disk space, then report \
+         this line with its shard and frame to the maintainer"
     } else {
         "no action needed for a one-off refusal; if the same leader repeats it, report this line with its shard and \
          frame to the maintainer"
@@ -3935,6 +3963,10 @@ fn proposal_refusal_action(reason: &str) -> &'static str {
 fn refusal_text(reason: &str) -> &'static str {
     if is_record_not_held(reason) {
         "this worker does not hold its own record of an earlier frame to check it against"
+    } else if is_store_fault(reason) {
+        "this node's store failed to give a record to check it against"
+    } else if reason == PARENT_EXECUTION_LIMITED {
+        "this worker stopped at its own limit on the private execution of its parent"
     } else if reason == crate::frame_bound::PAST_PROOF_CAP {
         "it carries more proofs than a proposal may"
     } else if reason == crate::frame_bound::PAST_DELIVERY_CAP {
@@ -3972,6 +4004,35 @@ mod tests {
             assert!(refusal_text(reason).contains("does not hold"), "{reason}");
             assert!(!proposal_refusal_action(reason).contains("leader"));
         }
+    }
+
+    /// Nor is a failed read of this node's store, or this worker's own limit,
+    /// blamed on the proposal or its leader; the limit names no disk error.
+    #[test]
+    fn a_refusal_for_this_nodes_own_fault_blames_no_leader() {
+        for (reason, says) in [
+            ("own records not readable from the store", "store failed"),
+            (
+                "anchored GLOBAL frame not readable from the store",
+                "store failed",
+            ),
+            (
+                "parent execution stopped at this node's limit",
+                "its own limit",
+            ),
+        ] {
+            assert!(refusal_text(reason).contains(says), "{reason}");
+            let action = proposal_refusal_action(reason);
+            assert!(!action.contains("leader"), "{action}");
+            let store = says == "store failed";
+            assert_eq!(action.contains("disk for errors"), store, "{action}");
+        }
+        let unread = "storage frame: anchored global frame 7 unavailable for ρ_N";
+        assert_eq!(validation_reason(unread), "anchored GLOBAL frame missing");
+        assert_eq!(
+            validation_reason(&format!("{unread}; store read failed: I/O error")),
+            "anchored GLOBAL frame not readable from the store"
+        );
     }
 
     /// An application shard's certificates go out from `f+1` members over

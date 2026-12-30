@@ -934,14 +934,18 @@ impl ParentSource {
             }
             None => return Err(unavailable("source state has not been recovered")),
         };
-        let branch = parent.crdt.capture_committed_shard(&self.session.filter)?;
+        let branch = parent
+            .crdt
+            .capture_committed_shard(&self.session.filter)
+            .map_err(|error| parent.limited(error))?;
         let history_root = handoff::history::extend(
             branch.records.as_ref(),
             &self.session,
             parent.base,
             base_root,
             parent.frame_number,
-        )?;
+        )
+        .map_err(|error| parent.limited(error))?;
         // The parent itself, the unfinalized frames below it, then the
         // committed frames below those.
         let unfinalized: Vec<bool> = std::iter::once(parent.frame.requests.is_empty())

@@ -321,9 +321,14 @@ impl OverlayClockStore {
             .checked_add(value)
             .is_none_or(|n| n > limits.max_record_bytes)
         {
-            return Err(unavailable("record byte limit"));
+            return Err(self.limited("record byte limit"));
         }
         Ok(())
+    }
+    /// A limit of the branch this store checks itself.
+    fn limited(&self, limit: &str) -> QuilError {
+        self.db.0.record_limit(limit);
+        unavailable(limit)
     }
     fn write<T>(
         &self,
@@ -331,14 +336,12 @@ impl OverlayClockStore {
         f: impl FnOnce(&OverlayTxn) -> Result<T>,
     ) -> Result<T> {
         let txn = OverlayTxn::for_store(txn, &self.db).map_err(unavailable)?;
-        let result = if self.db.0.stats().closed {
-            Err(unavailable("overlay closed"))
-        } else {
+        let result = self.db.ensure_open().map_err(unavailable).and_then(|()| {
             f(txn).map_err(|error| match error {
                 e @ QuilError::Store(_) => unavailable(e),
                 e => e,
             })
-        };
+        });
         if let Err(error) = &result {
             txn.poison(error);
         }
@@ -352,7 +355,7 @@ impl OverlayClockStore {
     fn put_message(&self, t: &OverlayTxn, key: &[u8], value: &impl Message) -> Result<()> {
         self.check_size(key.len(), value.encoded_len())?;
         if key.len().saturating_add(value.encoded_len()) > self.db.0.limits().max_delta_bytes {
-            return Err(unavailable("transaction byte limit"));
+            return Err(self.limited("transaction byte limit"));
         }
         t.set(key, &value.encode_to_vec()).map_err(unavailable)
     }
@@ -435,9 +438,7 @@ impl ClockStore for OverlayClockStore {
         Some(store::BackingStoreIdentity::of(&self.db.0))
     }
     fn new_transaction(&self, _: bool) -> Result<Box<dyn Transaction>> {
-        if self.db.0.stats().closed {
-            return Err(unavailable("overlay closed"));
-        }
+        self.db.ensure_open().map_err(unavailable)?;
         Ok(Box::new(OverlayTxn::new(self.db.clone())))
     }
     fn get_latest_global_clock_frame(&self) -> Result<g::GlobalFrame> {

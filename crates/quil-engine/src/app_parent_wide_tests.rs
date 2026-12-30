@@ -1249,15 +1249,126 @@ fn shields_voter(
     crate::cw_app_seams::AppSeamProposer,
     Arc<quil_cw_consensus::adapters::Liveness>,
 ) {
-    let (rig, liveness) = (&shields.chain, Arc::default());
+    noting_voter(&shields.chain, &shields.executor)
+}
+
+/// A voter of `rig` over `executor`, and what it notes.
+fn noting_voter(
+    rig: &Rig,
+    executor: &Arc<AppParentExecutor>,
+) -> (
+    crate::cw_app_seams::AppSeamProposer,
+    Arc<quil_cw_consensus::adapters::Liveness>,
+) {
+    let liveness = Arc::default();
     let voter = seam(
         rig,
         leader(rig, rig.clock.clone()),
-        shields.executor.clone(),
+        executor.clone(),
         Arc::new(Sent::default()),
     )
     .with_liveness(Some(Arc::clone(&liveness)));
     (voter, liveness)
+}
+
+/// The vote of `rig`'s member on a child of the frame selected in a view, and
+/// what it counts as refused if that vote was its last answer in the view.
+fn vote_on_child(
+    rig: &Rig,
+    executor: &Arc<AppParentExecutor>,
+    (selected, view): (Digest, u64),
+) -> (Option<bool>, quil_cw_consensus::adapters::Decisions) {
+    use quil_cw_consensus::adapters::{GlobalProposer as _, ProposalContext};
+    let (voter, liveness) = noting_voter(rig, executor);
+    // Never checked: no vote gets past the parent.
+    let child = AppShardFrame {
+        header: Some(FrameHeader {
+            address: rig.filter.clone(),
+            frame_number: view + 2 - RANK,
+            rank: view + 1,
+            output: vec![7; 32],
+            parent_selector: selected.as_ref().to_vec(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let context = ProposalContext {
+        epoch: 0,
+        view: view + 1,
+        parent_view: view,
+        parent: selected,
+        leader: None,
+    };
+    let digest = app_frame_digest(&child).unwrap();
+    let vote = voter
+        .verify_or_defer(context, digest, Some(prost::Message::encode_to_vec(&child)))
+        .ok();
+    liveness.settle(
+        quil_cw_consensus::adapters::Step::Verify,
+        context.view,
+        false,
+    );
+    (vote, liveness.decisions())
+}
+
+/// Assert that `executor`'s member refuses a child of `selected` for its own
+/// limit, whose text holds `limit`: no fault of the store, and no wait blamed
+/// on the proposal.
+fn assert_refused_by_limit(
+    rig: &Rig,
+    executor: &Arc<AppParentExecutor>,
+    selected: (Digest, u64),
+    limit: &str,
+) {
+    let (vote, decided) = vote_on_child(rig, executor, selected);
+    assert_eq!(vote, Some(false), "the vote stays a refusal");
+    let (reason, action) = only_refusal(&decided);
+    let last = format!("{:?}", decided.last_refused);
+    assert_eq!(
+        reason, "parent execution stopped at this node's limit",
+        "{last}"
+    );
+    assert!(last.contains(limit), "{last}");
+    assert!(!action.contains("check the disk"), "{action}");
+    assert!(action.contains("a limit this node sets"), "{action}");
+}
+
+/// A parent over one frame's limits, with no host slot to widen them, is
+/// refused as before, for the limit and not as a fault of a healthy store.
+/// Once a slot is free it executes. Control:
+/// `QUIL_MUTATION_LIMIT_READS_AS_STORE_FAULT`.
+#[test]
+fn a_vote_over_a_parent_past_a_limit_names_the_limit() {
+    let chain = delivery_chain(&[2, 2, 2], FILLER);
+    chain.exceed_one_frame();
+    let dir = tempfile::tempdir().unwrap();
+    let executor = plain(&chain.rig);
+    crate::storage_jobs::set_available_for_test(Some((1 << 30) - 1));
+    give(&executor, &slots_in(&dir, 1));
+    let selected = chain.selected();
+    assert_refused_by_limit(&chain.rig, &executor, selected, "delta byte limit");
+    crate::storage_jobs::set_available_for_test(Some(64 << 30));
+    assert!(executor.prepare(selected.0, selected.1).is_ok());
+}
+
+/// A parent whose view of the store reached its age while it executed is
+/// refused as before, for that limit. The next call executes it over a new
+/// view. Control: `QUIL_MUTATION_EXPIRED_VIEW_READS_AS_STORE_FAULT`.
+#[test]
+fn a_vote_over_a_parent_whose_view_expired_names_the_limit() {
+    ExecutionViewAdmission::process().set_policy(4, secs(600));
+    let chain = delivery_chain(&[1, 1], FILLER);
+    let executor = plain(&chain.rig);
+    at_steps(&executor, |step| {
+        if step == Step::Frame(1) {
+            advance_execution_clock(secs(601));
+            reaper::tick();
+        }
+    });
+    let selected = chain.selected();
+    assert_refused_by_limit(&chain.rig, &executor, selected, "view expired");
+    *executor.at_step.lock().unwrap() = None;
+    assert!(executor.prepare(selected.0, selected.1).is_ok());
 }
 
 /// [`vote_over_ten_shields`] over the chain of `shields`; what the voter

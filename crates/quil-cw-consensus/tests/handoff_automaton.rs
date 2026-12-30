@@ -33,7 +33,8 @@ use quil_cw_consensus::{
         automaton::{
             AuthorizedParent, BehindProbe, ClosingAbsence, ClosingProbe, HandoffProposer,
             ParentReader, CHECKPOINT_PROOF_WORKER_FAILED, CLOSING_REQUEST_WAIT,
-            PARENT_FAILS_CHECKS, PARENT_PROOF_WORKER_FAILED, PARENT_STORE_FAULT,
+            PARENT_EXECUTION_LIMITED, PARENT_FAILS_CHECKS, PARENT_PROOF_WORKER_FAILED,
+            PARENT_STORE_FAULT,
         },
         reseal_wait::{ResealWait, Uncarried, RESEAL_WAIT_POLL},
         verify_seal, Checkpoint, Seal, Session,
@@ -2000,9 +2001,10 @@ fn re_seal_refusal(
 #[test]
 fn a_re_seal_vote_names_the_lasting_fault_that_withholds_the_tip() {
     let (session, _) = session();
-    let faults: [(ReadError, &str); 3] = [
+    let faults: [(ReadError, &str); 4] = [
         (QuilError::ProofWorkerFailed, PARENT_PROOF_WORKER_FAILED),
         (QuilError::Store, PARENT_STORE_FAULT),
+        (QuilError::ExecutionLimited, PARENT_EXECUTION_LIMITED),
         (QuilError::SelectedParentInvalid, PARENT_FAILS_CHECKS),
     ];
     for (error, reason) in faults {

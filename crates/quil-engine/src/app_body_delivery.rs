@@ -15,8 +15,8 @@
 
 use quil_cw_consensus::adapters::{Liveness, BODY_WAIT};
 use quil_cw_consensus::handoff::automaton::{
-    BLOCK_NOT_DELIVERED, CHECKPOINT_PROOF_WORKER_FAILED, PARENT_FAILS_CHECKS,
-    PARENT_PROOF_WORKER_FAILED, PARENT_STORE_FAULT,
+    BLOCK_NOT_DELIVERED, CHECKPOINT_PROOF_WORKER_FAILED, PARENT_EXECUTION_LIMITED,
+    PARENT_FAILS_CHECKS, PARENT_PROOF_WORKER_FAILED, PARENT_STORE_FAULT,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -71,9 +71,15 @@ const PROOF_WORKER_ACTION: &str = "this worker refuses proposals mostly because 
     out-of-memory kill, then this node's free memory and its proofWorker settings; if neither \
     explains it, report this line with its shard to the maintainer";
 const STORE_ACTION: &str =
-    "this worker refuses proposals mostly because it cannot read their parent \
-    from its store: check the disk for errors, its free space and the store's file permissions; if \
-    all are in order, report this line with its shard to the maintainer";
+    "this worker refuses proposals mostly because it cannot read their parent, their GLOBAL \
+    anchor or its own records from its store: check the disk for errors, its free space and the \
+    store's file permissions; if all are in order, report this line with its shard to the \
+    maintainer";
+const LIMIT_ACTION: &str = "this worker refuses proposals mostly because its private execution of \
+    their parent stops at a limit this node sets on it, or gives up its view of the store, at its \
+    age limit or for want of free space; neither a store error nor the proposals are the cause: \
+    check this node's free memory, CPU and the volume's free space, or run fewer workers; if none \
+    explains it, report this line with its shard to the maintainer";
 const PARENT_CHECKS_ACTION: &str = "this worker refuses proposals mostly because their parent, as \
     this node holds it, fails this node's own checks: check that this node runs the current \
     release, then report this line with its shard to the maintainer";
@@ -99,8 +105,10 @@ enum Cause {
     Records,
     /// A proof worker that crashed or could not run.
     ProofWorker,
-    /// A parent this node's store cannot give.
+    /// A parent, anchor or own record this node's store cannot give.
     Store,
+    /// A private execution of the parent stopped at this node's limit.
+    Limit,
     /// A notarized parent that fails this node's checks.
     ParentChecks,
     /// The proposal's contents or the session.
@@ -119,6 +127,8 @@ fn cause(reason: &str) -> Cause {
         | "no state to check proposals against" => Cause::Apply,
         PARENT_PROOF_WORKER_FAILED | CHECKPOINT_PROOF_WORKER_FAILED => Cause::ProofWorker,
         PARENT_STORE_FAULT => Cause::Store,
+        PARENT_EXECUTION_LIMITED => Cause::Limit,
+        reason if crate::cw_app_seams::is_store_fault(reason) => Cause::Store,
         PARENT_FAILS_CHECKS => Cause::ParentChecks,
         reason if crate::cw_app_seams::is_record_not_held(reason) => Cause::Records,
         _ => Cause::Other,
@@ -594,6 +604,7 @@ fn share_action(refused: &Refusals, late: &LateBodies) -> &'static str {
         Some(Cause::Records) => RECORDS_ACTION,
         Some(Cause::ProofWorker) => PROOF_WORKER_ACTION,
         Some(Cause::Store) => STORE_ACTION,
+        Some(Cause::Limit) => LIMIT_ACTION,
         Some(Cause::ParentChecks) => PARENT_CHECKS_ACTION,
         Some(Cause::Other) => OTHER_ACTION,
     }
@@ -860,6 +871,9 @@ mod tests {
             (PARENT_PROOF_WORKER_FAILED, PROOF_WORKER_ACTION),
             (CHECKPOINT_PROOF_WORKER_FAILED, PROOF_WORKER_ACTION),
             (PARENT_STORE_FAULT, STORE_ACTION),
+            (crate::cw_app_seams::RECORDS_UNREADABLE, STORE_ACTION),
+            (crate::cw_app_seams::ANCHOR_UNREADABLE, STORE_ACTION),
+            (PARENT_EXECUTION_LIMITED, LIMIT_ACTION),
             (PARENT_FAILS_CHECKS, PARENT_CHECKS_ACTION),
             (crate::cw_app_seams::FEE_TOTAL_NOT_HELD, RECORDS_ACTION),
             (crate::cw_app_seams::SETTLEMENTS_NOT_HELD, RECORDS_ACTION),

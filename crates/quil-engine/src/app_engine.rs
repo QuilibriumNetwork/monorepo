@@ -17863,7 +17863,7 @@ pub(crate) fn build_requests_root_check(
                             count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         }
                         let short = |root: &[u8]| hex::encode(&root[..root.len().min(8)]);
-                        return Err(("pre-state root differs", format!(
+                        return Err((crate::cw_app_seams::PRE_STATE_DIFFERS, format!(
                             "frame {n}, phase {s} {p}: declared {}, local {}",
                             short(&header.state_roots[i]), short(&local),
                         )));
@@ -17874,8 +17874,9 @@ pub(crate) fn build_requests_root_check(
                 // the pre-state roots: a voter that cannot confirm the
                 // total it materialized for N-1 must not sign it.
                 let declared = quil_execution::global_intrinsic::frame_header::fee_total_from_bytes(&header.fee_total);
-                match materialized_fee_total(
-                    &frame_outflows_for_verify, clock_for_verify.as_ref(), &filter_for_fees, n - 1,
+                let faults = ReadFaults::default();
+                match materialized_fee_total_noting(
+                    &frame_outflows_for_verify, clock_for_verify.as_ref(), &filter_for_fees, n - 1, &faults,
                 ) {
                     Some(local_total) if local_total == declared => {}
                     other => {
@@ -17884,17 +17885,19 @@ pub(crate) fn build_requests_root_check(
                             "cw app verify: fee_total does not match the locally \
                              materialized previous frame — nullify",
                         );
-                        let reason = match other {
-                            Some(_) => "fee total differs",
-                            None => crate::cw_app_seams::FEE_TOTAL_NOT_HELD,
-                        };
-                        return Err((reason, format!("frame {n}, declared {declared}, local {other:?}")));
+                        return Err(faults.refusal(
+                            other.is_some(),
+                            "fee total differs",
+                            crate::cw_app_seams::FEE_TOTAL_NOT_HELD,
+                            format!("frame {n}, declared {declared}, local {other:?}"),
+                        ));
                     }
                 }
                 // (d) Settlement relay window: exactly the entries this
                 // member materialized for frames N-32 ..= N-1, fail-closed.
-                match settlement_relay(
-                    &frame_outflows_for_verify, clock_for_verify.as_ref(), &filter_for_fees, n,
+                let faults = ReadFaults::default();
+                match settlement_relay_noting(
+                    &frame_outflows_for_verify, clock_for_verify.as_ref(), &filter_for_fees, n, &faults,
                 ) {
                     Some(local) if local == header.settlements => {}
                     other => {
@@ -17905,18 +17908,20 @@ pub(crate) fn build_requests_root_check(
                             "cw app verify: settlement relay does not match the locally \
                              materialized window — nullify",
                         );
-                        let reason = match other {
-                            Some(_) => "settlement relay differs",
-                            None => crate::cw_app_seams::SETTLEMENTS_NOT_HELD,
-                        };
-                        return Err((reason, format!("frame {n}")));
+                        return Err(faults.refusal(
+                            other.is_some(),
+                            "settlement relay differs",
+                            crate::cw_app_seams::SETTLEMENTS_NOT_HELD,
+                            format!("frame {n}"),
+                        ));
                     }
                 }
                 // (e) Accumulator report: exactly what this member's own
                 // materialization of N-1 (and N-2) says the header
                 // carries, fail-closed like the fields above.
-                match accumulator_field(
-                    &frame_outflows_for_verify, clock_for_verify.as_ref(), &filter_for_fees, n,
+                let faults = ReadFaults::default();
+                match accumulator_field_noting(
+                    &frame_outflows_for_verify, clock_for_verify.as_ref(), &filter_for_fees, n, &faults,
                 ) {
                     Some(local) if local == header.accumulator => {}
                     other => {
@@ -17927,17 +17932,19 @@ pub(crate) fn build_requests_root_check(
                             "cw app verify: accumulator report does not match the locally \
                              materialized shard state — nullify",
                         );
-                        let reason = match other {
-                            Some(_) => "accumulator report differs",
-                            None => crate::cw_app_seams::ACCUMULATOR_NOT_HELD,
-                        };
-                        return Err((reason, format!("frame {n}")));
+                        return Err(faults.refusal(
+                            other.is_some(),
+                            "accumulator report differs",
+                            crate::cw_app_seams::ACCUMULATOR_NOT_HELD,
+                            format!("frame {n}"),
+                        ));
                     }
                 }
                 // (f) Spend relay: exactly the entries this member
                 // materialized for frames N-8 ..= N-1, fail-closed.
-                match spend_relay(
-                    &frame_outflows_for_verify, clock_for_verify.as_ref(), &filter_for_fees, n,
+                let faults = ReadFaults::default();
+                match spend_relay_noting(
+                    &frame_outflows_for_verify, clock_for_verify.as_ref(), &filter_for_fees, n, &faults,
                 ) {
                     Some(local) if local == header.spends => {}
                     other => {
@@ -17948,11 +17955,12 @@ pub(crate) fn build_requests_root_check(
                             "cw app verify: spend relay does not match the locally \
                              materialized window — nullify",
                         );
-                        let reason = match other {
-                            Some(_) => "spend relay differs",
-                            None => crate::cw_app_seams::SPENDS_NOT_HELD,
-                        };
-                        return Err((reason, format!("frame {n}")));
+                        return Err(faults.refusal(
+                            other.is_some(),
+                            "spend relay differs",
+                            crate::cw_app_seams::SPENDS_NOT_HELD,
+                            format!("frame {n}"),
+                        ));
                     }
                 }
             }
@@ -20544,6 +20552,68 @@ fn budget_note_due(filter: &[u8], now: std::time::Instant) -> bool {
     }
 }
 
+/// The first failed read of this member's own records during one look at them:
+/// what a record that reads as absent hides. Every value stays as it was read.
+#[derive(Default)]
+pub(crate) struct ReadFaults(std::cell::RefCell<Option<String>>);
+
+impl ReadFaults {
+    /// `read`, noting its error; a record not held is none.
+    fn value<T>(
+        &self,
+        record: &str,
+        frame_number: u64,
+        read: std::result::Result<T, QuilError>,
+    ) -> Option<T> {
+        match read {
+            Err(QuilError::NotFound(_)) => None,
+            read => self.decoded(record, frame_number, read),
+        }
+    }
+
+    /// `decoded` of a record that is held, noting its error.
+    fn decoded<T, E: std::fmt::Display>(
+        &self,
+        record: &str,
+        frame_number: u64,
+        decoded: std::result::Result<T, E>,
+    ) -> Option<T> {
+        decoded
+            .map_err(|error| {
+                self.0
+                    .borrow_mut()
+                    .get_or_insert_with(|| format!("{record} of frame {frame_number}: {error}"));
+            })
+            .ok()
+    }
+
+    /// The refusal of a proposal over these records: `differs` where they
+    /// give another value, else `not_held`, unless a read of them failed.
+    fn refusal(
+        &self,
+        held: bool,
+        differs: &'static str,
+        not_held: &'static str,
+        detail: String,
+    ) -> crate::cw_app_seams::CheckRefusal {
+        let reason = if held { differs } else { not_held };
+        match self.0.borrow().as_ref() {
+            None => (reason, detail),
+            Some(fault) => (
+                if held {
+                    reason
+                } else {
+                    crate::cw_app_seams::RECORDS_UNREADABLE
+                },
+                format!(
+                    "{detail}; {}{fault}",
+                    crate::frame_validator::STORE_READ_FAILED
+                ),
+            ),
+        }
+    }
+}
+
 /// The fee total of a materialized frame, from memory or the clock store.
 /// Whether `frame_number` predates this release's relay records: anchored
 /// below the relay activation frame (`global_commit::relay_activation_frame`).
@@ -20570,6 +20640,16 @@ pub(crate) fn forget_legacy_relay_boundaries() {
 }
 
 pub fn legacy_relay_frame(clock_store: &dyn ClockStore, filter: &[u8], frame_number: u64) -> bool {
+    legacy_relay_frame_noting(clock_store, filter, frame_number, &ReadFaults::default())
+}
+
+/// [`legacy_relay_frame`], noting a failed read of the frame in `faults`.
+fn legacy_relay_frame_noting(
+    clock_store: &dyn ClockStore,
+    filter: &[u8],
+    frame_number: u64,
+    faults: &ReadFaults,
+) -> bool {
     use std::collections::HashMap;
     use std::sync::Mutex;
     let from = quil_execution::token_intrinsic::global_commit::relay_activation_frame();
@@ -20594,9 +20674,9 @@ pub fn legacy_relay_frame(clock_store: &dyn ClockStore, filter: &[u8], frame_num
             return false;
         }
     }
-    let Some(anchor) = clock_store
-        .get_shard_clock_frame(filter, frame_number, false)
-        .ok()
+    let stored = clock_store.get_shard_clock_frame(filter, frame_number, false);
+    let Some(anchor) = faults
+        .value("app frame", frame_number, stored)
         .and_then(|frame| frame.header)
         .map(|header| header.global_frame_number)
     else {
@@ -20620,9 +20700,26 @@ pub(crate) fn materialized_fee_total(
     filter: &[u8],
     frame_number: u64,
 ) -> Option<u128> {
+    materialized_fee_total_noting(
+        outflows,
+        clock_store,
+        filter,
+        frame_number,
+        &ReadFaults::default(),
+    )
+}
+
+/// [`materialized_fee_total`], noting the reads that failed in `faults`.
+fn materialized_fee_total_noting(
+    outflows: &FrameOutflows,
+    clock_store: &dyn ClockStore,
+    filter: &[u8],
+    frame_number: u64,
+    faults: &ReadFaults,
+) -> Option<u128> {
     // The genesis frame executes no requests; it is never materialized, so
     // there is no record to read.
-    if frame_number == 0 || legacy_relay_frame(clock_store, filter, frame_number) {
+    if frame_number == 0 || legacy_relay_frame_noting(clock_store, filter, frame_number, faults) {
         return Some(0);
     }
     if let Some(total) = outflows
@@ -20632,10 +20729,8 @@ pub(crate) fn materialized_fee_total(
     {
         return Some(total);
     }
-    clock_store
-        .get_shard_frame_fee_total(filter, frame_number)
-        .ok()
-        .flatten()
+    let stored = clock_store.get_shard_frame_fee_total(filter, frame_number);
+    faults.value("fee total", frame_number, stored).flatten()
 }
 
 /// Record the settlement entries a frame produced, in memory and in the clock
@@ -20682,7 +20777,24 @@ pub(crate) fn materialized_frame_settlements(
     filter: &[u8],
     frame_number: u64,
 ) -> Option<Vec<quil_execution::token_intrinsic::settlement_record::SettlementEntry>> {
-    if frame_number == 0 || legacy_relay_frame(clock_store, filter, frame_number) {
+    materialized_frame_settlements_noting(
+        outflows,
+        clock_store,
+        filter,
+        frame_number,
+        &ReadFaults::default(),
+    )
+}
+
+/// [`materialized_frame_settlements`], noting the reads that failed in `faults`.
+fn materialized_frame_settlements_noting(
+    outflows: &FrameOutflows,
+    clock_store: &dyn ClockStore,
+    filter: &[u8],
+    frame_number: u64,
+    faults: &ReadFaults,
+) -> Option<Vec<quil_execution::token_intrinsic::settlement_record::SettlementEntry>> {
+    if frame_number == 0 || legacy_relay_frame_noting(clock_store, filter, frame_number, faults) {
         return Some(Vec::new());
     }
     if let Some(entries) = outflows
@@ -20692,12 +20804,12 @@ pub(crate) fn materialized_frame_settlements(
     {
         return Some(entries);
     }
-    let bytes = clock_store
-        .get_shard_frame_settlements(filter, frame_number)
-        .ok()
+    let stored = clock_store.get_shard_frame_settlements(filter, frame_number);
+    let bytes = faults
+        .value("settlements", frame_number, stored)
         .flatten()?;
-    let entries =
-        quil_execution::token_intrinsic::settlement_record::decode_entries(&bytes).ok()?;
+    let decoded = quil_execution::token_intrinsic::settlement_record::decode_entries(&bytes);
+    let entries = faults.decoded("settlements", frame_number, decoded)?;
     update_outflow(outflows, frame_number, |o| {
         o.settlements = Some(entries.clone())
     });
@@ -20712,10 +20824,28 @@ pub(crate) fn settlement_relay(
     filter: &[u8],
     frame_number: u64,
 ) -> Option<Vec<u8>> {
+    settlement_relay_noting(
+        outflows,
+        clock_store,
+        filter,
+        frame_number,
+        &ReadFaults::default(),
+    )
+}
+
+/// [`settlement_relay`], noting the reads that failed in `faults`.
+fn settlement_relay_noting(
+    outflows: &FrameOutflows,
+    clock_store: &dyn ClockStore,
+    filter: &[u8],
+    frame_number: u64,
+    faults: &ReadFaults,
+) -> Option<Vec<u8>> {
     use quil_execution::token_intrinsic::settlement_record;
     let mut frames = Vec::new();
     for frame in settlement_record::relay_window(frame_number) {
-        let entries = materialized_frame_settlements(outflows, clock_store, filter, frame)?;
+        let entries =
+            materialized_frame_settlements_noting(outflows, clock_store, filter, frame, faults)?;
         if !entries.is_empty() {
             frames.push((frame, entries));
         }
@@ -20730,7 +20860,24 @@ pub(crate) fn materialized_frame_spends(
     filter: &[u8],
     frame_number: u64,
 ) -> Option<Vec<Vec<u8>>> {
-    if frame_number == 0 || legacy_relay_frame(clock_store, filter, frame_number) {
+    materialized_frame_spends_noting(
+        outflows,
+        clock_store,
+        filter,
+        frame_number,
+        &ReadFaults::default(),
+    )
+}
+
+/// [`materialized_frame_spends`], noting the reads that failed in `faults`.
+fn materialized_frame_spends_noting(
+    outflows: &FrameOutflows,
+    clock_store: &dyn ClockStore,
+    filter: &[u8],
+    frame_number: u64,
+    faults: &ReadFaults,
+) -> Option<Vec<Vec<u8>>> {
+    if frame_number == 0 || legacy_relay_frame_noting(clock_store, filter, frame_number, faults) {
         return Some(Vec::new());
     }
     if let Some(entries) = outflows
@@ -20740,12 +20887,10 @@ pub(crate) fn materialized_frame_spends(
     {
         return Some(entries);
     }
-    let bytes = clock_store
-        .get_shard_frame_spends(filter, frame_number)
-        .ok()
-        .flatten()?;
-    let entries =
-        quil_execution::token_intrinsic::spend_relay::decode_frame_entries(&bytes).ok()?;
+    let stored = clock_store.get_shard_frame_spends(filter, frame_number);
+    let bytes = faults.value("spends", frame_number, stored).flatten()?;
+    let decoded = quil_execution::token_intrinsic::spend_relay::decode_frame_entries(&bytes);
+    let entries = faults.decoded("spends", frame_number, decoded)?;
     update_outflow(outflows, frame_number, |o| o.spends = Some(entries.clone()));
     Some(entries)
 }
@@ -20758,10 +20903,28 @@ pub(crate) fn spend_relay(
     filter: &[u8],
     frame_number: u64,
 ) -> Option<Vec<u8>> {
+    spend_relay_noting(
+        outflows,
+        clock_store,
+        filter,
+        frame_number,
+        &ReadFaults::default(),
+    )
+}
+
+/// [`spend_relay`], noting the reads that failed in `faults`.
+fn spend_relay_noting(
+    outflows: &FrameOutflows,
+    clock_store: &dyn ClockStore,
+    filter: &[u8],
+    frame_number: u64,
+    faults: &ReadFaults,
+) -> Option<Vec<u8>> {
     use quil_execution::token_intrinsic::spend_relay;
     let mut frames = Vec::new();
     for frame in spend_relay::relay_window(frame_number) {
-        let entries = materialized_frame_spends(outflows, clock_store, filter, frame)?;
+        let entries =
+            materialized_frame_spends_noting(outflows, clock_store, filter, frame, faults)?;
         if !entries.is_empty() {
             frames.push((frame, entries));
         }
@@ -20850,7 +21013,24 @@ pub(crate) fn materialized_accumulator_digest(
     filter: &[u8],
     frame_number: u64,
 ) -> Option<Vec<u8>> {
-    if frame_number == 0 || legacy_relay_frame(clock_store, filter, frame_number) {
+    materialized_accumulator_digest_noting(
+        outflows,
+        clock_store,
+        filter,
+        frame_number,
+        &ReadFaults::default(),
+    )
+}
+
+/// [`materialized_accumulator_digest`], noting the reads that failed in `faults`.
+fn materialized_accumulator_digest_noting(
+    outflows: &FrameOutflows,
+    clock_store: &dyn ClockStore,
+    filter: &[u8],
+    frame_number: u64,
+    faults: &ReadFaults,
+) -> Option<Vec<u8>> {
+    if frame_number == 0 || legacy_relay_frame_noting(clock_store, filter, frame_number, faults) {
         return Some(Vec::new());
     }
     if let Some(digest) = outflows
@@ -20860,9 +21040,9 @@ pub(crate) fn materialized_accumulator_digest(
     {
         return Some(digest);
     }
-    let digest = clock_store
-        .get_shard_frame_accumulator(filter, frame_number)
-        .ok()
+    let stored = clock_store.get_shard_frame_accumulator(filter, frame_number);
+    let digest = faults
+        .value("accumulator digest", frame_number, stored)
         .flatten()?;
     update_outflow(outflows, frame_number, |o| {
         o.accumulator = Some(digest.clone())
@@ -20880,11 +21060,34 @@ pub(crate) fn accumulator_field(
     filter: &[u8],
     frame_number: u64,
 ) -> Option<Vec<u8>> {
+    accumulator_field_noting(
+        outflows,
+        clock_store,
+        filter,
+        frame_number,
+        &ReadFaults::default(),
+    )
+}
+
+/// [`accumulator_field`], noting the reads that failed in `faults`.
+fn accumulator_field_noting(
+    outflows: &FrameOutflows,
+    clock_store: &dyn ClockStore,
+    filter: &[u8],
+    frame_number: u64,
+    faults: &ReadFaults,
+) -> Option<Vec<u8>> {
     use quil_execution::token_intrinsic::accumulator_header;
     if frame_number == 0 {
         return Some(Vec::new());
     }
-    let last = materialized_accumulator_digest(outflows, clock_store, filter, frame_number - 1)?;
+    let last = materialized_accumulator_digest_noting(
+        outflows,
+        clock_store,
+        filter,
+        frame_number - 1,
+        faults,
+    )?;
     // An empty report is never carried, whatever the window holds: a member
     // that resumed from a certified floor has no earlier records to read.
     if last.is_empty() {
@@ -20894,9 +21097,13 @@ pub(crate) fn accumulator_field(
     let mut earlier = Vec::new();
     for back in 2..=accumulator_header::CARRY_WINDOW_FRAMES + 1 {
         let digest = match frame_number.checked_sub(back) {
-            Some(frame) if frame > 0 => {
-                materialized_accumulator_digest(outflows, clock_store, filter, frame)?
-            }
+            Some(frame) if frame > 0 => materialized_accumulator_digest_noting(
+                outflows,
+                clock_store,
+                filter,
+                frame,
+                faults,
+            )?,
             _ => Vec::new(),
         };
         let differs = digest != last;
@@ -20908,11 +21115,14 @@ pub(crate) fn accumulator_field(
     if !accumulator_header::header_carries(frame_number, &earlier, &last) {
         return Some(Vec::new());
     }
-    let report = clock_store
-        .get_shard_accumulator_report(filter, &last)
-        .ok()
+    let stored = clock_store.get_shard_accumulator_report(filter, &last);
+    let report = faults
+        .value("accumulator report", frame_number - 1, stored)
         .flatten()?;
-    (accumulator_header::report_digest(&report) == last).then_some(report)
+    let whole = (accumulator_header::report_digest(&report) == last)
+        .then_some(report)
+        .ok_or("the report held is not the one recorded");
+    faults.decoded("accumulator report", frame_number - 1, whole)
 }
 
 /// Adopt the quorum-certified relay window of a finalized header for window

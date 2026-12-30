@@ -449,9 +449,20 @@ fn seam(
     parents: Arc<AppParentExecutor>,
     sent: Arc<Sent>,
 ) -> crate::cw_app_seams::AppSeamProposer {
+    seam_with(validator(), rig, led, parents, sent)
+}
+
+/// [`seam`], judging proposals by `validator`.
+fn seam_with(
+    validator: Arc<BlsAppFrameValidator>,
+    rig: &Rig,
+    led: Arc<AppLeaderProvider>,
+    parents: Arc<AppParentExecutor>,
+    sent: Arc<Sent>,
+) -> crate::cw_app_seams::AppSeamProposer {
     let proposer = crate::cw_app_seams::AppSeamProposer::new(
         led,
-        validator(),
+        validator,
         Arc::new(
             |state: &quil_consensus::models::State<crate::app_types::AppShardState>| {
                 Some(crate::cw_app_seams::app_frame_from_state(
@@ -4269,6 +4280,15 @@ fn voter_over(
     rig: &Rig,
     validate: ProposalValidation,
 ) -> (Arc<AppParentExecutor>, crate::cw_app_seams::AppSeamProposer) {
+    voter_by(validator(), rig, validate)
+}
+
+/// [`voter_over`], judging proposals by `validator`.
+fn voter_by(
+    validator: Arc<BlsAppFrameValidator>,
+    rig: &Rig,
+    validate: ProposalValidation,
+) -> (Arc<AppParentExecutor>, crate::cw_app_seams::AppSeamProposer) {
     let led = leader(rig, rig.clock.clone());
     let parents = Arc::new(executor_full(
         rig,
@@ -4277,7 +4297,13 @@ fn voter_over(
         canonical_check(rig),
         led.clone(),
     ));
-    let voter = seam(rig, led, parents.clone(), Arc::new(Sent::default()));
+    let voter = seam_with(
+        validator,
+        rig,
+        led,
+        parents.clone(),
+        Arc::new(Sent::default()),
+    );
     (parents, voter)
 }
 
@@ -5128,6 +5154,16 @@ fn a_refused_vote_names_a_lasting_fault(session: bool) {
     }
 }
 
+/// Without a session too, a vote over a parent that waits names the wait and
+/// not the proposal ([`refusal_of`] asserts the refusal). Control:
+/// `QUIL_MUTATION_PLAIN_WAIT_BLAMES_PROPOSAL`.
+#[test]
+fn a_vote_without_a_session_names_the_wait_of_its_parent() {
+    let (reason, action) = refusal_of(false, || unavailable("a frame is missing here"));
+    assert_eq!(reason, "parent unavailable", "the wait is named");
+    assert!(action.contains("ends by itself"), "{action}");
+}
+
 /// Why a vote over a parent whose execution fails with `error` counts as
 /// refused, and the action of the stall it causes.
 fn refusal_of(session: bool, error: fn() -> QuilError) -> (&'static str, &'static str) {
@@ -5320,6 +5356,148 @@ fn a_parent_anchored_at_an_unheld_global_frame_is_a_wait() {
     assert_eq!(parent_fault(&error), None, "{error}");
 }
 
+/// By the real validation, a proposal whose anchored GLOBAL frame the store
+/// fails to read, or a parent, is refused as before and names the store, not a
+/// frame that may still arrive. Control:
+/// `QUIL_MUTATION_ANCHOR_READ_ERROR_DROPPED`.
+#[test]
+fn an_unreadable_anchor_is_a_store_fault() {
+    use quil_cw_consensus::handoff::automaton::PARENT_STORE_FAULT;
+    const ANCHOR: u64 = 3;
+    let frames = committed_number();
+    let member = frames.member();
+    hold_global_frames(&member, ANCHOR);
+    let validator = Arc::new(
+        BlsAppFrameValidator::new(
+            Arc::new(crate::test_support::TestProverRegistry::default()),
+            Arc::new(quil_crypto::FalconKeyConstructor),
+            Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+        )
+        .with_clock_store(member.clock.clone()),
+    );
+    let parent_validator = validator.clone();
+    let validate: ProposalValidation =
+        Arc::new(move |frame: &AppShardFrame| parent_validator.validate_notarized_parent(frame));
+    let mut frame = frames.parent.clone();
+    let header = frame.header.as_mut().unwrap();
+    header.global_frame_number = ANCHOR;
+    let _unreadable = quil_store::testing::UnreadableValue::new(
+        &member.db.inner(),
+        &quil_store::encoding::clock_global_frame_key(ANCHOR),
+    );
+    let voter = voter_by(validator, &member, validate);
+    let (vote, reason, fault) = judged_by(voter, &frames, &member, &frame);
+    assert_eq!(vote, Some(false));
+    assert_eq!(
+        reason,
+        Some("anchored GLOBAL frame not readable from the store")
+    );
+    assert_eq!(fault, Some(Some(PARENT_STORE_FAULT)));
+}
+
+/// A member's vote on a frame, why it is refused, and how the frame's child
+/// names that.
+type Judged = (
+    Option<bool>,
+    Option<&'static str>,
+    Option<Option<&'static str>>,
+);
+
+/// This member's judgment of `frame` over the tip, `validate` judging parents.
+fn judged(
+    frames: &CommittedNumber,
+    member: &Rig,
+    validate: ProposalValidation,
+    frame: &AppShardFrame,
+) -> Judged {
+    judged_by(voter_over(member, validate), frames, member, frame)
+}
+
+/// The judgment of `frame` over the tip by the executor and voter of `member`.
+fn judged_by(
+    (parents, voter): (Arc<AppParentExecutor>, crate::cw_app_seams::AppSeamProposer),
+    frames: &CommittedNumber,
+    member: &Rig,
+    frame: &AppShardFrame,
+) -> Judged {
+    use quil_cw_consensus::adapters::{GlobalProposer as _, Liveness, ProposalContext, Step};
+    let context = ProposalContext {
+        epoch: 0,
+        view: RANK + 1,
+        parent_view: RANK,
+        parent: app_frame_digest(&frames.tip).unwrap(),
+        leader: None,
+    };
+    let digest = offer(member, frame);
+    let liveness = Arc::new(Liveness::default());
+    let vote = voter
+        .with_liveness(Some(liveness.clone()))
+        .verify_or_defer(context, digest, Some(prost::Message::encode_to_vec(frame)))
+        .ok();
+    let reason = (vote != Some(true)).then(|| {
+        liveness.settle(Step::Verify, context.view, false);
+        wide::only_refusal(&liveness.decisions()).0
+    });
+    let fault = parents
+        .prepare(digest, RANK + 1)
+        .err()
+        .map(|error| parent_fault(&error));
+    (vote, reason, fault)
+}
+
+/// A frame checked against this member's record under `key`, which the store
+/// fails to read, is refused as one it does not hold is, but names the store.
+fn a_record_that_cannot_be_read_is_a_store_fault(key: fn(&[u8], u64) -> Vec<u8>) {
+    use quil_cw_consensus::handoff::automaton::PARENT_STORE_FAULT;
+    let frames = committed_number();
+    let member = frames.member();
+    member.outflows.lock().unwrap().remove(&1);
+    let unreadable =
+        quil_store::testing::UnreadableValue::new(&member.db.inner(), &key(&member.filter, 1));
+    let (vote, reason, fault) = judged(&frames, &member, valid(), &frames.parent);
+    assert_eq!(vote, Some(false));
+    assert_eq!(reason, Some("own records not readable from the store"));
+    assert_eq!(fault, Some(Some(PARENT_STORE_FAULT)));
+    unreadable.repair();
+    assert_eq!(
+        judged(&frames, &member, valid(), &frames.parent),
+        (Some(true), None, None),
+        "the record reads again"
+    );
+}
+
+/// Control: `QUIL_MUTATION_FEE_TOTAL_READ_ERROR_DROPPED`.
+#[test]
+fn an_unreadable_fee_total_is_a_store_fault() {
+    a_record_that_cannot_be_read_is_a_store_fault(
+        quil_store::encoding::clock_shard_frame_fee_total_key,
+    );
+}
+
+/// Control: `QUIL_MUTATION_SETTLEMENTS_READ_ERROR_DROPPED`.
+#[test]
+fn an_unreadable_settlement_relay_is_a_store_fault() {
+    a_record_that_cannot_be_read_is_a_store_fault(
+        quil_store::encoding::clock_shard_frame_settlements_key,
+    );
+}
+
+/// Control: `QUIL_MUTATION_ACCUMULATOR_READ_ERROR_DROPPED`.
+#[test]
+fn an_unreadable_accumulator_report_is_a_store_fault() {
+    a_record_that_cannot_be_read_is_a_store_fault(
+        quil_store::encoding::clock_shard_frame_accumulator_key,
+    );
+}
+
+/// Control: `QUIL_MUTATION_SPENDS_READ_ERROR_DROPPED`.
+#[test]
+fn an_unreadable_spend_relay_is_a_store_fault() {
+    a_record_that_cannot_be_read_is_a_store_fault(
+        quil_store::encoding::clock_shard_frame_spends_key,
+    );
+}
+
 /// A frame whose header declares of the frame below it what this node holds no
 /// record of (`key`) is refused as `not_held`, a wait for its child; one
 /// that declares another value (`declare`) is refused as `differs`, a lasting
@@ -5329,36 +5507,10 @@ fn a_record_not_held_is_told_from_one_that_differs(
     key: fn(&[u8], u64) -> Vec<u8>,
     declare: fn(&mut FrameHeader),
 ) {
-    use quil_cw_consensus::adapters::{GlobalProposer as _, Liveness, ProposalContext, Step};
     use quil_cw_consensus::handoff::automaton::PARENT_FAILS_CHECKS;
     let frames = committed_number();
     let member = frames.member();
-    let context = ProposalContext {
-        epoch: 0,
-        view: RANK + 1,
-        parent_view: RANK,
-        parent: app_frame_digest(&frames.tip).unwrap(),
-        leader: None,
-    };
-    // The vote on `frame`, why it is refused, and how its child names that.
-    let judged = |frame: &AppShardFrame| {
-        let digest = offer(&member, frame);
-        let (parents, voter) = voter_over(&member, valid());
-        let liveness = Arc::new(Liveness::default());
-        let vote = voter
-            .with_liveness(Some(liveness.clone()))
-            .verify_or_defer(context, digest, Some(prost::Message::encode_to_vec(frame)))
-            .ok();
-        let reason = (vote != Some(true)).then(|| {
-            liveness.settle(Step::Verify, context.view, false);
-            wide::only_refusal(&liveness.decisions()).0
-        });
-        let fault = parents
-            .prepare(digest, RANK + 1)
-            .err()
-            .map(|error| parent_fault(&error));
-        (vote, reason, fault)
-    };
+    let judged = |frame: &AppShardFrame| judged(&frames, &member, valid(), frame);
     assert_eq!(judged(&frames.parent), (Some(true), None, None));
     let mut other = frames.parent.clone();
     let header = other.header.as_mut().unwrap();

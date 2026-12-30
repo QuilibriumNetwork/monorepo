@@ -394,11 +394,14 @@ impl PinnedSnapshot {
             .snapshot
             .lock()
             .map_err(|_| anyhow::anyhow!("execution view lock poisoned"))?;
-        ensure!(held.is_some(), "execution view expired and was released");
+        ensure!(
+            held.is_some(),
+            Limit("execution view expired and was released")
+        );
         if self.life.expired(self.admission.max_age()) {
             drop(held);
             self.release();
-            bail!("execution view expired and was released");
+            return Err(Limit("execution view expired and was released").into());
         }
         self.life.used();
         Ok(held)
@@ -608,7 +611,10 @@ impl Delta {
             .len()
             .checked_add(value.map_or(0, <[u8]>::len))
             .ok_or_else(|| anyhow::anyhow!("overlay record size overflow"))?;
-        ensure!(size <= limits.max_record_bytes, "overlay record byte limit");
+        ensure!(
+            size <= limits.max_record_bytes,
+            Limit("overlay record byte limit")
+        );
         let old = self.points.get(key);
         let old_size = old.map_or(0, |v| key.len() + v.as_ref().map_or(0, |v| v.len()));
         let bytes = self
@@ -632,7 +638,7 @@ impl Delta {
         ensure!(start <= end, "overlay reversed delete range");
         ensure!(
             start.len().saturating_add(end.len()) <= limits.max_record_bytes,
-            "overlay record byte limit"
+            Limit("overlay record byte limit")
         );
         if start == end {
             return Ok(());
@@ -668,7 +674,7 @@ impl Delta {
             .ok_or_else(|| anyhow::anyhow!("overlay delta size overflow"))?;
         ensure!(
             lower.len().saturating_add(upper.len()) <= limits.max_record_bytes,
-            "overlay record byte limit"
+            Limit("overlay record byte limit")
         );
         within(bytes <= limits.max_delta_bytes, || {
             "overlay delta byte limit".into()
@@ -694,6 +700,19 @@ impl std::fmt::Display for OverTotal {
 }
 
 impl std::error::Error for OverTotal {}
+
+/// A branch reached a bound of its own on one record, range, cursor or handle,
+/// or its captured view reached its age: no failure of the database.
+#[derive(Debug)]
+struct Limit(&'static str);
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Limit {}
 
 fn within(fits: bool, refusal: impl FnOnce() -> String) -> Result<()> {
     if fits {
@@ -736,7 +755,10 @@ impl ReadBudget {
             .len()
             .checked_add(value.len())
             .ok_or_else(|| anyhow::anyhow!("overlay record size overflow"))?;
-        ensure!(size <= limits.max_record_bytes, "overlay record byte limit");
+        ensure!(
+            size <= limits.max_record_bytes,
+            Limit("overlay record byte limit")
+        );
         let bytes = self
             .bytes
             .checked_add(size as u64)
@@ -787,7 +809,7 @@ impl ForkAdmission {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 n.checked_add(1).filter(|next| *next <= limit)
             })
-            .map_err(|_| anyhow::anyhow!("overlay descendant branch limit"))?;
+            .map_err(|_| Limit("overlay descendant branch limit"))?;
         Ok(ForkPermit(self.clone()))
     }
 }
@@ -806,6 +828,9 @@ impl Drop for ForkPermit {
 pub struct ExecutionOverlay {
     limits: OverlayLimits,
     failed_execution: AtomicBool,
+    /// The limits that refused this branch or one forked from it, each once
+    /// ([`Self::refused_by_limit`]).
+    limits_met: Arc<Mutex<Vec<String>>>,
     inner: Mutex<Inner>,
     family: Arc<ForkAdmission>,
     // Release only after the overlay and all its retained views are dropped;
@@ -868,6 +893,7 @@ impl ExecutionOverlay {
         Ok(Self {
             limits,
             failed_execution: AtomicBool::new(false),
+            limits_met: Arc::default(),
             inner: Mutex::new(Inner {
                 projection_reset: None,
                 projection_records: Arc::new(BTreeMap::new()),
@@ -975,6 +1001,11 @@ impl ExecutionOverlay {
     /// Deltas are shared until a write, without layering reads through parents.
     /// The snapshot family's descendant limit also applies across generations.
     pub fn fork(&self, limits: OverlayLimits) -> Result<Self> {
+        self.fork_inner(limits)
+            .inspect_err(|error| self.note_limit(error))
+    }
+
+    fn fork_inner(&self, limits: OverlayLimits) -> Result<Self> {
         ensure!(
             limits.max_delta_bytes <= self.limits.max_delta_bytes
                 && limits.max_delta_entries <= self.limits.max_delta_entries
@@ -991,11 +1022,11 @@ impl ExecutionOverlay {
             .ok_or_else(|| anyhow::anyhow!("execution overlay closed"))?;
         ensure!(
             inner.delta.bytes <= limits.max_delta_bytes,
-            "inherited overlay delta byte limit"
+            Limit("inherited overlay delta byte limit")
         );
         ensure!(
             inner.delta.entries() <= limits.max_delta_entries,
-            "inherited overlay delta entry limit"
+            Limit("inherited overlay delta entry limit")
         );
         let mut reads = ReadBudget {
             over_total: inner.reads.over_total.clone(),
@@ -1007,20 +1038,21 @@ impl ExecutionOverlay {
                 key.len()
                     .saturating_add(value.as_ref().map_or(0, |v| v.len()))
                     <= limits.max_record_bytes,
-                "inherited overlay record byte limit"
+                Limit("inherited overlay record byte limit")
             );
         }
         for (start, end) in &inner.delta.ranges {
             reads.operation(limits)?;
             ensure!(
                 start.len().saturating_add(end.len()) <= limits.max_record_bytes,
-                "inherited overlay range byte limit"
+                Limit("inherited overlay range byte limit")
             );
         }
         let permit = self.family.acquire(self.limits.max_cursors)?;
         Ok(Self {
             limits,
             failed_execution: AtomicBool::new(!self.execution_healthy()),
+            limits_met: self.limits_met.clone(),
             inner: Mutex::new(Inner {
                 projection_reset: inner.projection_reset,
                 projection_records: inner.projection_records.clone(),
@@ -1284,10 +1316,44 @@ impl ExecutionOverlay {
     }
 
     fn observe<T>(&self, result: Result<T>) -> Result<T> {
-        if result.is_err() {
+        if let Err(error) = &result {
             self.record_execution_failure();
+            self.note_limit(error);
         }
         result
+    }
+
+    fn note_limit(&self, error: &anyhow::Error) {
+        if let Some(limit) = error.downcast_ref::<Limit>() {
+            self.record_limit(limit.0);
+        } else if let Some(OverTotal(total)) = error.downcast_ref::<OverTotal>() {
+            self.record_limit(total);
+        }
+    }
+
+    /// Record a limit of the branch, by its text up to a colon, that refused
+    /// it. A storage adapter calls this for a limit it checks itself.
+    pub fn record_limit(&self, limit: &str) {
+        let limit = limit.split(':').next().unwrap_or(limit);
+        let mut met = self.limits_met.lock().unwrap_or_else(|p| p.into_inner());
+        if !met.iter().any(|known| known == limit) {
+            met.push(limit.to_string());
+        }
+    }
+
+    /// Whether `error`, a failure of this branch or one forked from it, names
+    /// a limit that refused it or the end of its view, and so no fault of the
+    /// database it reads.
+    pub fn refused_by_limit(&self, error: &str) -> bool {
+        let met = self.limits_met.lock().unwrap_or_else(|p| p.into_inner());
+        met.iter().any(|limit| error.contains(limit.as_str()))
+    }
+
+    /// The first limit that refused this branch, so that a read of it whose
+    /// error was dropped may have shown less than its state holds.
+    pub fn limit_met(&self) -> Option<String> {
+        let met = self.limits_met.lock().unwrap_or_else(|p| p.into_inner());
+        met.first().filter(|_| !self.execution_healthy()).cloned()
     }
 
     fn lock_inner(&self) -> Result<MutexGuard<'_, Inner>> {
@@ -1318,7 +1384,7 @@ impl ExecutionOverlay {
         ensure!(inner.base.is_some(), "execution overlay closed");
         ensure!(
             inner.cursors < self.limits.max_cursors,
-            "overlay read handle limit"
+            Limit("overlay read handle limit")
         );
         inner.cursors += 1;
         Ok(OverlayReadView {
@@ -1391,7 +1457,7 @@ impl ExecutionOverlay {
                         && value.len() <= 512
                         && bytes <= 256 << 10
                         && (old.is_some() || inner.projection_records.len() < 512),
-                    "local projection staging limit"
+                    Limit("local projection staging limit")
                 );
                 inner.projection_bytes = bytes;
                 Arc::make_mut(&mut inner.projection_records).insert(key.to_vec(), value.to_vec());
@@ -1516,7 +1582,7 @@ impl ExecutionOverlay {
             value
                 .as_ref()
                 .is_none_or(|value| value.len() <= self.limits.max_record_bytes),
-            "overlay record byte limit"
+            Limit("overlay record byte limit")
         );
         Ok(value.map(|value| value.to_vec()))
     }
@@ -1559,7 +1625,7 @@ impl ExecutionOverlay {
     fn get_at_inner(&self, key: &[u8], captured: Option<&Delta>) -> Result<Option<Vec<u8>>> {
         ensure!(
             key.len() <= self.limits.max_record_bytes,
-            "overlay record byte limit"
+            Limit("overlay record byte limit")
         );
         let mut inner = self.lock_inner()?;
         let Inner {
@@ -1625,7 +1691,7 @@ impl ExecutionOverlay {
         ensure!(lower < upper, "overlay empty or reversed cursor bounds");
         ensure!(
             lower.len().saturating_add(upper.len()) <= self.limits.max_record_bytes,
-            "overlay cursor bound byte limit"
+            Limit("overlay cursor bound byte limit")
         );
         let mut inner = self.lock_inner()?;
         ensure!(inner.base.is_some(), "execution overlay closed");
@@ -1642,7 +1708,7 @@ impl ExecutionOverlay {
         let mut inner = self.mark_read_range(lower, upper)?;
         ensure!(
             inner.cursors < self.limits.max_cursors,
-            "overlay cursor limit"
+            Limit("overlay cursor limit")
         );
         inner.cursors += 1;
         Ok(OverlayCursor {
@@ -1742,11 +1808,14 @@ impl OverlayReadView {
     ) -> Result<Vec<VersionedValue>> {
         ensure!(
             addresses.len() <= quil_types::store::VERTEX_READ_BATCH,
-            "vertex read batch limit"
+            Limit("vertex read batch limit")
         );
         let mut inner = self.overlay.lock_inner()?;
         let limits = self.overlay.limits;
-        ensure!(inner.cursors < limits.max_cursors, "overlay cursor limit");
+        ensure!(
+            inner.cursors < limits.max_cursors,
+            Limit("overlay cursor limit")
+        );
         let Inner {
             base,
             reads,
@@ -1765,7 +1834,7 @@ impl OverlayReadView {
         let upper = [prefix, max, &[0xff; 8], &[0]].concat();
         ensure!(
             lower.len().saturating_add(upper.len()) <= limits.max_record_bytes,
-            "overlay cursor bound byte limit"
+            Limit("overlay cursor bound byte limit")
         );
         let mut parked: Option<ParkedIterator> = None;
         let mut values = Vec::with_capacity(addresses.len());
@@ -1989,7 +2058,7 @@ impl OverlayCursor<'_> {
         self.row = None;
         ensure!(
             key.len() <= self.overlay.limits.max_record_bytes,
-            "overlay seek byte limit"
+            Limit("overlay seek byte limit")
         );
         let mut inner = self.overlay.lock_inner()?;
         let Inner { base, reads, .. } = &mut *inner;

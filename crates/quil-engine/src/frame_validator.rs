@@ -14,6 +14,16 @@ use quil_types::proto::global::{AppShardFrame, GlobalFrame, GlobalFrameHeader};
 #[path = "frame_validator_history_tests.rs"]
 pub(crate) mod history_tests;
 
+/// What precedes the store's error in the text of a check that a failed read
+/// of this node's store ended, unlike a record it does not hold.
+pub(crate) const STORE_READ_FAILED: &str = "store read failed: ";
+
+/// `error` of a store read after [`STORE_READ_FAILED`], unless it only says
+/// that the record is not held.
+fn read_failure(error: &QuilError) -> Option<String> {
+    (!matches!(error, QuilError::NotFound(_))).then(|| format!("{STORE_READ_FAILED}{error}"))
+}
+
 /// Whether the bundle `canonical` carries a delivery, which only the proposer
 /// of a shard frame builds.
 pub(crate) fn carries_delivery(canonical: &[u8]) -> bool {
@@ -1838,22 +1848,21 @@ impl BlsAppFrameValidator {
             let global_anchor = self
                 .clock_store
                 .as_ref()
-                .and_then(|cs| {
-                    cs.get_global_clock_frame_header(header.global_frame_number)
-                        .ok()
-                })
-                .map(|h| (h.output, h.timestamp));
+                .map(|cs| cs.get_global_clock_frame_header(header.global_frame_number));
             let (global_output, global_timestamp) = match global_anchor {
-                Some(o) => o,
-                None => {
+                Some(Ok(h)) => (h.output, h.timestamp),
+                unread => {
                     // Which frame, and how far this node is from it, tells a
                     // GLOBAL view moments behind from a hole or a stalled one.
                     let latest = self
                         .clock_store
                         .as_ref()
                         .and_then(|cs| latest_global_frame_number(cs.as_ref()));
+                    let failed = unread
+                        .and_then(|read| read_failure(&read.err()?))
+                        .map_or_else(String::new, |failed| format!("; {failed}"));
                     return Err(QuilError::Crypto(format!(
-                        "storage frame: anchored global frame {} unavailable for ρ_N (latest local global frame: {})",
+                        "storage frame: anchored global frame {} unavailable for ρ_N (latest local global frame: {}){failed}",
                         header.global_frame_number,
                         latest.map_or_else(|| "none".to_string(), |n| n.to_string()),
                     )));
@@ -2176,7 +2185,8 @@ impl BlsAppFrameValidator {
                     .map_err(|e| {
                         QuilError::Crypto(format!(
                             "storage attestation: global frame {} unavailable: {}",
-                            header.global_frame_number, e
+                            header.global_frame_number,
+                            read_failure(&e).unwrap_or_else(|| e.to_string())
                         ))
                     })?;
                 let global_output = global.output.clone();
