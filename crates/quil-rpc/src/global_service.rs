@@ -661,10 +661,10 @@ pub fn shard_direct_relay_answer(delivered: bool) -> global::SendShardConsensusD
     }
 }
 
-/// Sends one of a standalone worker's GLOBAL requests (a certified shard
-/// `FrameHeader` or a committee-handoff submission) on through this node's
+/// Sends one of a standalone worker's GLOBAL requests on through this node's
 /// archive transport: `(core_id, canonical request)` → queued (`Ok(false)`:
-/// held back by a coverage halt; `Err`: not a request a worker may submit).
+/// held back by a coverage halt; `Err`: why it was refused, which the worker
+/// logs).
 pub type WorkerProverSubmitter = Arc<
     dyn Fn(
             u32,

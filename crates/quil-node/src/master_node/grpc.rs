@@ -2766,151 +2766,82 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     quil_engine::storage_epoch_batch::set_global_progress(Arc::new(move || {
         (head.get_latest_frame_number(), committed())
     }));
-    let grpc_server = quil_rpc::GlobalRpcServer::new(
-        Arc::new(cached_lookup),
-    )
-    .with_submit_handler(submit_handler.clone())
-    .with_consensus_delivery(consensus_delivery)
-    .with_shards_store(shards_store.clone())
-    .with_worker_snapshot(global_worker_snap)
-    .with_global_shards_provider(global_shards_provider)
-    .with_app_shards_provider(app_shards_provider)
-    .with_app_shards_version(Arc::new(committed_global_frame))
-    .with_forest_server(Arc::new(CrdtForestServer(crdt.clone())))
-    .with_archive_directory(archive_pool.clone())
-    .with_global_vertex_proof_source(if !archive_mode && mtls_seed.is_some() {
-        file_key_manager.get_secret_key_bytes_by_id("q-prover-key").ok()
-            .map(|key| crate::storage_history::from_pool(archive_pool.clone(), key))
-    } else { None })
-    // Own workers' historical anchors this node never held, from an archive.
-    .with_global_anchor_source(Some(super::historical_committees::global_anchor_source(historical_committees.clone())))
-    .with_message_broadcast(global_msg_tx.clone())
-    // Gate worker-privileged RPCs (StreamGlobalMessages, GetWorkerInfo) to this
-    // node's OWN identity: only our data-worker processes — which dial with the
-    // node's Ed448 seed and thus authenticate as this same peer_id — may invoke
-    // them. A remote machine handshakes as a different peer_id and is denied.
-    .with_self_peer_id(peer_id.to_bytes())
-    // A standalone worker's shard consensus messages, delivered by this node
-    // to the members they name (the worker's own connections cannot be
-    // attributed to its committee key). Members not served directly get a
-    // topic copy sent from here: the worker sends to the topic itself only
-    // when this node does not take the request (too many copies in flight,
-    // or an earlier build's "not delivered").
-    .with_shard_direct_relay({
-        let p2p = p2p_handle.clone();
-        let peers = super::direct_delivery::CommitteePeers::new(peer_info_cache.clone());
-        Arc::new(move |filter: Vec<u8>, channel: u64, data: Vec<u8>, recipients: Vec<Vec<u8>>| {
-            let (p2p, peers) = (p2p.clone(), peers.clone());
-            Box::pin(async move {
-                super::direct_delivery::relay_for_worker(
-                    &p2p,
-                    &peers,
-                    &super::direct_delivery::WORKER_TOPIC_COPIES,
-                    filter,
-                    channel,
-                    data,
-                    recipients,
-                )
-                .await
-            }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
-        }) as quil_rpc::global_service::ShardDirectRelay
-    })
-    // A standalone worker's finalized shard frame headers (reward proofs),
-    // closing seals and presence reports, sent on through this node's archive
-    // transport exactly as its thread workers' are. A standalone worker has no
-    // transport of its own, and GLOBAL_PROVER gossip needs a subscription
-    // regular nodes do not hold. Its presence reports, relayed only while the
-    // presence report frame is set, are registered with the own-operation
-    // tracker here, which logs whether a GLOBAL frame includes them, as it
-    // does for a thread worker's.
-    .with_historical_committees(super::worker_manager::historical_committee_source(historical_committees.clone()))
-    .with_worker_prover_submitter({
-        let transport = prover_pipeline.transport.clone();
-        let halt = halt_state.clone();
-        let frames = current_frame.clone();
-        Arc::new(move |core_id: u32, request: Vec<u8>| {
-            let (transport, halt, frames) = (transport.clone(), halt.clone(), frames.clone());
-            Box::pin(async move {
-                use super::reward_proofs::{
-                    describe_request, log_reward_proof, prover_bundle, track_worker_request, unpublished,
-                    worker_submission, WorkerSubmission,
-                };
-                // A storage seat part is proved here with the member's other
-                // seats (`storage_epoch_batch`); the proof goes out like any
-                // other submission, unless a coverage halt holds it.
-                if quil_engine::storage_epoch_batch::is_seat_message(&request) {
-                    let message = quil_engine::storage_epoch_batch::SeatMessage::from_bytes(&request)
-                        .map_err(|error| error.to_string())?;
-                    // Called from a storage job's thread, outside the runtime.
-                    let (transport, halt, runtime) = (transport.clone(), halt.clone(), tokio::runtime::Handle::current());
-                    let publish: quil_engine::storage_epoch_batch::Publish = Arc::new(move |proof: Vec<u8>| {
-                        if halt.any_halted() {
-                            tracing::debug!("holding back a storage epoch proof — coverage halt active");
-                            quil_engine::storage_epoch_batch::note_withheld(&proof);
-                            return;
-                        }
-                        let Ok(bundle) = prover_bundle(proof) else { return };
-                        let transport = transport.clone();
-                        runtime.spawn(async move {
-                            if let Err(error) = transport.publish_prover_bundle(bundle).await {
-                                tracing::warn!(%error, "storage epoch proof: transport submission failed");
-                            }
-                        });
-                    });
-                    quil_engine::storage_epoch_batch::deliver(message, publish);
-                    return Ok(true);
-                }
-                let kind = worker_submission(&request)
-                    .ok_or_else(|| "not a frame header, committee-handoff submission or presence report".to_string())?;
-                if !kind.active() {
-                    return Err("presence reports are not active on this node".to_string());
-                }
-                if halt.any_halted() {
-                    tracing::debug!(core_id, "holding back a standalone worker's GLOBAL submission — coverage halt active");
-                    return Ok(false);
-                }
-                if kind == WorkerSubmission::FrameHeader {
-                    log_reward_proof(core_id, "standalone", &request);
-                }
-                let copy = request.clone();
-                let bundle = prover_bundle(request)?;
-                let tracked = track_worker_request(&copy, Some(frames.effective()));
-                let is_reward_proof = kind == WorkerSubmission::FrameHeader;
-                let failed = move |error: &dyn std::fmt::Display| {
-                    unpublished(&copy, tracked);
-                    let (kind, filter) = describe_request(&copy);
-                    if is_reward_proof {
-                        // The transport counts what became of it in the
-                        // interval's summary, a warn if it was dropped.
-                        tracing::debug!(core_id, kind, filter = %filter, error = %error,
-                            "standalone worker submission: transport submission failed");
-                        return;
-                    }
-                    tracing::warn!(core_id, kind, filter = %filter, error = %error,
-                        "standalone worker submission: transport submission failed");
-                };
-                if kind == WorkerSubmission::PresenceReport {
-                    // Published before answering, so that the worker learns
-                    // whether its report went out, and keeps its budget if not.
-                    return match transport.publish_prover_bundle(bundle).await {
-                        Ok(()) => Ok(true),
-                        Err(error) => {
-                            failed(&error);
-                            Err(format!("presence report not published: {error}"))
-                        }
-                    };
-                }
-                tokio::spawn(async move {
-                    if let Err(error) = transport.publish_prover_bundle(bundle).await {
-                        failed(&error);
-                    }
-                });
-                Ok(true)
-            }) as std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send>>
-        }) as quil_rpc::global_service::WorkerProverSubmitter
-    })
-    // GetGlobalProposal: self OR an active prover (Go authenticateProverFromContext).
-    .with_prover_authorizer(prover_authorizer.clone());
+    let grpc_server = quil_rpc::GlobalRpcServer::new(Arc::new(cached_lookup))
+        .with_submit_handler(submit_handler.clone())
+        .with_consensus_delivery(consensus_delivery)
+        .with_shards_store(shards_store.clone())
+        .with_worker_snapshot(global_worker_snap)
+        .with_global_shards_provider(global_shards_provider)
+        .with_app_shards_provider(app_shards_provider)
+        .with_app_shards_version(Arc::new(committed_global_frame))
+        .with_forest_server(Arc::new(CrdtForestServer(crdt.clone())))
+        .with_archive_directory(archive_pool.clone())
+        .with_global_vertex_proof_source(if !archive_mode && mtls_seed.is_some() {
+            file_key_manager
+                .get_secret_key_bytes_by_id("q-prover-key")
+                .ok()
+                .map(|key| crate::storage_history::from_pool(archive_pool.clone(), key))
+        } else {
+            None
+        })
+        // Own workers' historical anchors this node never held, from an archive.
+        .with_global_anchor_source(Some(super::historical_committees::global_anchor_source(
+            historical_committees.clone(),
+        )))
+        .with_message_broadcast(global_msg_tx.clone())
+        // Gate worker-privileged RPCs (StreamGlobalMessages, GetWorkerInfo) to this
+        // node's OWN identity: only our data-worker processes — which dial with the
+        // node's Ed448 seed and thus authenticate as this same peer_id — may invoke
+        // them. A remote machine handshakes as a different peer_id and is denied.
+        .with_self_peer_id(peer_id.to_bytes())
+        // A standalone worker's shard consensus messages, delivered by this node
+        // to the members they name (the worker's own connections cannot be
+        // attributed to its committee key). Members not served directly get a
+        // topic copy sent from here: the worker sends to the topic itself only
+        // when this node does not take the request (too many copies in flight,
+        // or an earlier build's "not delivered").
+        .with_shard_direct_relay({
+            let p2p = p2p_handle.clone();
+            let peers = super::direct_delivery::CommitteePeers::new(peer_info_cache.clone());
+            Arc::new(
+                move |filter: Vec<u8>, channel: u64, data: Vec<u8>, recipients: Vec<Vec<u8>>| {
+                    let (p2p, peers) = (p2p.clone(), peers.clone());
+                    Box::pin(async move {
+                        super::direct_delivery::relay_for_worker(
+                            &p2p,
+                            &peers,
+                            &super::direct_delivery::WORKER_TOPIC_COPIES,
+                            filter,
+                            channel,
+                            data,
+                            recipients,
+                        )
+                        .await
+                    })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+                },
+            ) as quil_rpc::global_service::ShardDirectRelay
+        })
+        // A standalone worker's finalized shard frame headers (reward proofs),
+        // closing seals, presence reports and its sectors' precommits and
+        // certificates, sent on through this node's archive transport exactly as
+        // its thread workers' are. A standalone worker has no transport of its
+        // own, and GLOBAL_PROVER gossip needs a subscription regular nodes do
+        // not hold. Its presence reports, relayed only while the
+        // presence report frame is set, are registered with the own-operation
+        // tracker here, which logs whether a GLOBAL frame includes them, as it
+        // does for a thread worker's.
+        .with_historical_committees(super::worker_manager::historical_committee_source(
+            historical_committees.clone(),
+        ))
+        .with_worker_prover_submitter(super::reward_proofs::worker_prover_submitter(
+            prover_pipeline.transport.clone(),
+            halt_state.clone(),
+            current_frame.clone(),
+            prover_address,
+        ))
+        // GetGlobalProposal: self OR an active prover (Go authenticateProverFromContext).
+        .with_prover_authorizer(prover_authorizer.clone());
     // (The legacy KZG HyperSync serve side + its dedicated runtime were removed
     // with the forest-sync cutover — forest sync serves via GlobalService's
     // GetForest* RPCs, and the KZG PerformSync stream had no remaining clients.)
