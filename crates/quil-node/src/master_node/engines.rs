@@ -49,6 +49,9 @@ pub(crate) fn init_engines(
         .latest_frame_number()
         .context("the latest GLOBAL frame number could not be read: restart the node; if it repeats, check its disk")?;
     let store_is_fresh = latest_frame.is_none_or(|n| n == 0);
+    if let (true, Some(frame)) = (archive_mode && !store_is_fresh, latest_frame) {
+        ensure_state_not_lost(&storage.hg_store, frame)?;
+    }
     // Mainnet (network 0) uses the fixed 64-way QUIL grid (migration/state-root
     // legacy); testnet/devnet treats QUIL like every other app — a single shard
     // that splits dynamically.
@@ -451,6 +454,40 @@ fn layouts_not_loaded(error: quil_types::error::QuilError) -> anyhow::Error {
         "application shard layouts not loaded; the node stops, its stored sizes are unchanged. Check the disk, its free space and earlier store errors, then start the node again. If it stops here again, its store is damaged: {next_step}"
     );
     anyhow::anyhow!("load application shard layouts: {error}")
+}
+
+/// An archive that holds GLOBAL frames holds the state they left: in the
+/// forest, or, before `--migrate-db`, in rows. With neither, it would execute
+/// and answer from an empty state, so it does not start until its store is
+/// restored. A fresh store has no frame past genesis, and one that adopts a
+/// state has its genesis in the forest.
+fn ensure_state_not_lost(
+    hg: &quil_store::RocksHypergraphStore,
+    latest_frame: u64,
+) -> anyhow::Result<()> {
+    if hg.has_forest_data() {
+        return Ok(());
+    }
+    // The GLOBAL prover shard comes back from other archives; no application
+    // does.
+    let holds_applications = hg
+        .state_shard_keys()
+        .context("the master store's hypergraph could not be read: restart the node; if it repeats, check its disk")?
+        .iter()
+        .any(|shard| shard.l2 != [0xff; 32]);
+    let next_step = damaged_master_next_step();
+    if holds_applications {
+        warn!(
+            latest_frame,
+            "the master store holds GLOBAL frames and application state but no state forest: stop the node and run --migrate-db on the store. If it was migrated before, its forest is lost: {next_step}"
+        );
+        return Ok(());
+    }
+    tracing::error!(
+        latest_frame,
+        "the master store holds GLOBAL frames but no application state: its hypergraph and state forest are missing. The node stops and leaves the store unchanged; it starts again once the state is back. {next_step}"
+    );
+    anyhow::bail!("the master store holds GLOBAL frames to {latest_frame} but no application state")
 }
 
 /// What to do about a master store that no restart reads.

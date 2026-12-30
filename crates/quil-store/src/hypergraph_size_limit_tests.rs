@@ -45,8 +45,11 @@ fn past_the_limits_a_bucket_is_what_it_was_and_told_once() {
             &of_phase,
             "path=\"8\" ",
             "why=its leaves pass the limit of one rebuild",
-            "this archive's sizes may differ from the others': restore its store from a healthy \
-             archive",
+            concat!(
+                "this archive's sizes may differ from the others': restore its store from a \
+                 healthy archive: ",
+                quil_forest::restore_keeps!()
+            ),
         ];
         assert!(
             lines.len() == 1 && has_all(&lines[0], &told),

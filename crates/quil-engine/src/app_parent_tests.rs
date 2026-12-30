@@ -1427,7 +1427,7 @@ fn a_leader_does_not_propose_over_a_root_it_cannot_read() {
         &hex::encode(&rig.filter),
         "frame=2",
         "cannot be read",
-        "restore the store",
+        "if it stays: stop the node, move the worker store's directory aside",
     ] {
         assert!(named[0].contains(part), "no {part:?} in {}", named[0]);
     }

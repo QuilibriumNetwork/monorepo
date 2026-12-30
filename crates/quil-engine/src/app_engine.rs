@@ -2253,8 +2253,11 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 let read = hg.proposal_state_roots(&self.filter).map_err(|error| {
                     format!(
                         "a root of the parent cannot be read ({error}); the next leader turn \
-                         reads it again; check the store's disk, and restore the store from a \
-                         healthy archive if it stays"
+                         reads it again; check the store's disk; if it stays: {}",
+                        // The text names no core, which this provider does not know.
+                        quil_forest::storage_health::damaged_state_next_step(Some(
+                            quil_forest::StoreRole::Worker(0)
+                        ))
                     )
                 });
                 bounded_warn::note_shard_retry(

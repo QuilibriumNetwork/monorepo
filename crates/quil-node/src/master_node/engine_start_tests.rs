@@ -568,24 +568,190 @@ async fn a_healthy_start_changes_nothing() {
 async fn a_failed_read_of_the_latest_frame_does_not_start_a_store_as_fresh() {
     let dir = tempfile::tempdir().unwrap();
     let storage = storage(dir.path());
-    let frame = GlobalFrame {
-        header: Some(GlobalFrameHeader {
-            frame_number: 9,
-            output: vec![7; 516],
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    storage.clock_store.put_global_frame(&frame, None).unwrap();
+    two_applications(&storage);
     let db = storage.db_arc.inner();
+    lose(&db, &[quil_store::encoding::FOREST_PREFIX]);
     let index = quil_store::encoding::clock_global_latest_index();
     db.fail_reads_of(Some(&index));
     let started = start(&storage).map(|engines| engines.crdt.forest_is_persistent());
     assert!(started.is_err(), "LEGACY-AS-FRESH: {started:?}");
 
     db.fail_reads_of(None);
-    let engines = start(&storage).unwrap();
+    let (log, guard) = Log::start();
+    let engines = start(&storage).expect("LEGACY-REFUSED");
+    drop(guard);
     assert!(!engines.crdt.forest_is_persistent());
+    let lines = log.lines("holds GLOBAL frames and application state but no state forest");
+    assert_eq!(lines.len(), 1, "one line names the migration: {lines:?}");
+    assert!(lines[0].contains("run --migrate-db"), "{}", lines[0]);
+}
+
+/// The rows a store keeps its hypergraph and its state forest in.
+const STATE_ROWS: [u8; 9] = [
+    quil_store::encoding::HYPERGRAPH_SHARD,
+    quil_store::encoding::HG_TREE_BLOB_PREFIX,
+    quil_store::encoding::HG_VERTEX_DATA_PREFIX,
+    quil_store::encoding::HG_VERTEX_DATA_V2,
+    quil_store::encoding::HG_TREE_NODE_BY_KEY,
+    quil_store::encoding::HG_TREE_NODE_BY_PATH,
+    quil_store::encoding::HG_ROOT_VERSION,
+    quil_store::encoding::HG_APP_MANIFEST,
+    quil_store::encoding::FOREST_PREFIX,
+];
+
+/// Delete every row under `prefixes`.
+fn lose(db: &quil_forest::CoordinatedDb, prefixes: &[u8]) {
+    let mut lost = 0;
+    for prefix in prefixes {
+        let mut rows = db.raw_iterator();
+        rows.seek([*prefix]);
+        while let Some(key) = rows.key().filter(|key| key[0] == *prefix) {
+            db.delete(key).unwrap();
+            lost += 1;
+            rows.next();
+        }
+        rows.status().unwrap();
+    }
+    assert!(lost > 0, "premise: the store held rows of {prefixes:?}");
+}
+
+const LOST: &str = "its hypergraph and state forest are missing";
+
+/// An archive that kept its GLOBAL frames and lost the state they left would
+/// execute and answer from nothing. It does not start, says what is missing
+/// and how it comes back, and changes nothing; with the state back it starts.
+#[tokio::test]
+async fn an_archive_that_lost_its_state_does_not_start_until_it_is_back() {
+    quil_forest::storage_health::set_archive_node(true);
+    let dir = tempfile::tempdir().unwrap();
+    let (path, backup) = (dir.path().join("store"), dir.path().join("backup"));
+    let node = storage(&path);
+    two_applications(&node);
+    let healthy = start(&node).unwrap();
+    let total = healthy.crdt.total_size();
+    drop(healthy);
+    node.db_arc.inner().flush().unwrap();
+    drop(node);
+    std::fs::create_dir(&backup).unwrap();
+    for file in std::fs::read_dir(&path).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), backup.join(file.file_name())).unwrap();
+        }
+    }
+
+    let node = storage(&path);
+    let db = node.db_arc.inner();
+    lose(&db, &STATE_ROWS);
+    let record = db.get(SIZE_RECORD).unwrap();
+    for attempt in ["first", "second"] {
+        let (log, guard) = Log::start();
+        let started = start(&node);
+        drop(guard);
+        assert!(
+            started.is_err(),
+            "LOST-STATE-STARTED at the {attempt} start"
+        );
+        let lines = log.lines(LOST);
+        assert_eq!(lines.len(), 1, "one line says what is missing: {lines:?}");
+        assert!(
+            lines[0].contains("ERROR") && lines[0].contains(quil_forest::restore_keeps!()),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(db.get(SIZE_RECORD).unwrap(), record, "nothing changes");
+        for prefix in STATE_ROWS {
+            let mut rows = db.raw_iterator();
+            rows.seek([prefix]);
+            assert!(
+                rows.key().is_none_or(|key| key[0] != prefix),
+                "the refused start wrote a row of {prefix:#04x}"
+            );
+        }
+    }
+
+    let restored = start(&storage(&backup)).expect("an archive starts once its state is back");
+    assert_eq!(restored.crdt.total_size(), total);
+}
+
+/// The GLOBAL prover shard comes back from other archives, the applications do
+/// not: a store with rows of that shard alone lost its state too.
+#[tokio::test]
+async fn the_prover_shard_alone_is_no_application_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = storage(dir.path());
+    write_to(&start(&node).unwrap().crdt, [0xff; 32], 1);
+    put_cutover_frame(&node);
+    lose(&node.db_arc.inner(), &[quil_store::encoding::FOREST_PREFIX]);
+    let shards = node.hg_store.state_shard_keys().unwrap();
+    assert!(
+        !shards.is_empty() && shards.iter().all(|shard| shard.l2 == [0xff; 32]),
+        "premise: rows of the prover shard alone: {shards:?}"
+    );
+    assert!(start(&node).is_err(), "LOST-STATE-STARTED");
+}
+
+/// The state check stops no archive that is fresh, healthy, or following
+/// frames before the state it adopts has landed.
+#[tokio::test]
+async fn the_state_check_passes_every_archive_that_lost_nothing() {
+    let passes = |node: &StorageHandles, case: &str| {
+        let (log, guard) = Log::start();
+        let started = start(node);
+        drop(guard);
+        let started =
+            started.unwrap_or_else(|error| panic!("STATE-CHECK-STOPS a {case} store: {error}"));
+        assert_eq!(log.lines(LOST), Vec::<String>::new(), "{case}");
+        assert_eq!(log.lines("no state forest"), Vec::<String>::new(), "{case}");
+        assert!(started.crdt.forest_is_persistent(), "{case}");
+        started
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let node = storage(dir.path());
+    let engines = passes(&node, "fresh");
+    let config = quil_config::Config::default();
+    bootstrap_genesis(NETWORK, &config, &node, &engines, &[0xEE; 585]).unwrap();
+    drop(engines);
+    drop(passes(&node, "genesis-only"));
+    put_cutover_frame(&node);
+    drop(passes(&node, "following"));
+
+    // A jump clears an application's trees and rows before it writes the new.
+    let app_key = quil_types::store::ShardKey {
+        l1: quil_hypergraph::addressing::get_bloom_filter_indices(&APP, 256, 3),
+        l2: APP,
+    };
+    let engines = start(&node).unwrap();
+    write_to(&engines.crdt, APP, unified_tree_cutover_frame());
+    engines.crdt.reset_shard_forest_trees(&APP).unwrap();
+    node.hg_store.clear_shard_underlying(&app_key).unwrap();
+    drop(engines);
+    drop(passes(&node, "half-adopted"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let node = storage(dir.path());
+    two_applications(&node);
+    passes(&node, "healthy");
+}
+
+/// A regular node's master takes its state from archives: it starts without.
+#[tokio::test]
+async fn a_regular_node_starts_without_application_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = storage(dir.path());
+    put_cutover_frame(&node);
+    let (log, guard) = Log::start();
+    let started = init_engines(
+        &node,
+        NETWORK,
+        false,
+        #[cfg(feature = "native-proof")]
+        None,
+    );
+    drop(guard);
+    assert!(started.is_ok(), "STATE-CHECK-STOPS a regular node");
+    assert_eq!(log.lines(LOST), Vec::<String>::new());
 }
 
 /// A store without a GLOBAL frame is fresh and gets the persistent forest.
