@@ -2098,7 +2098,7 @@ fn a_certified_frame_that_escapes_a_content_rule_is_accepted() {
         let mut frame = frame.clone();
         frame.requests = vec![crate::consensus_wire::decode_app_message_bundle(&bundle).unwrap()];
         assert_eq!(
-            validator.content_rule_escaped_now(&frame),
+            validator.content_rule_escaped_now(&frame, validator.latest_global().unwrap()),
             Some((latest, rule)),
             "setup: a voter refuses the frame"
         );
@@ -2180,6 +2180,9 @@ fn a_content_rule_refuses_nothing_outside_its_window() {
             .collect(),
         ..Default::default()
     };
+    let escaped = |voter: BlsAppFrameValidator, frame: &AppShardFrame| {
+        voter.content_rule_escaped_now(frame, voter.latest_global().unwrap())
+    };
     for (rule, bundle) in [
         ("proof cap", proofs(65, 1)),
         ("delivery cap", coin_deliveries(0, 65)),
@@ -2187,28 +2190,28 @@ fn a_content_rule_refuses_nothing_outside_its_window() {
     ] {
         let stale = frame(from - 1, std::slice::from_ref(&bundle));
         assert_eq!(
-            at(from + 30).content_rule_escaped_now(&stale),
+            escaped(at(from + 30), &stale),
             Some((from + 30, rule)),
             "setup: a stale anchor is refused"
         );
         assert_eq!(
-            at(from - 1).content_rule_escaped_now(&stale),
+            escaped(at(from - 1), &stale),
             None,
             "FUTURE: refused by a rule that has not started ({rule})"
         );
         assert_eq!(
-            at(from + 30).content_rule_escaped_now(&frame(from, &[bundle])),
+            escaped(at(from + 30), &frame(from, &[bundle])),
             None,
             "ANCHORED: refused though the rule judges it by its anchor ({rule})"
         );
         assert_eq!(
-            validator().content_rule_escaped_now(&stale),
+            escaped(validator(), &stale),
             None,
             "CLOCK: refused without a clock ({rule})"
         );
     }
     assert_eq!(
-        at(from + 30).content_rule_escaped_now(&frame(from - 1, &[])),
+        escaped(at(from + 30), &frame(from - 1, &[])),
         None,
         "EMPTY: refused a frame without requests"
     );

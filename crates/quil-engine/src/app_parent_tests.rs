@@ -460,7 +460,18 @@ fn seam_with(
     parents: Arc<AppParentExecutor>,
     sent: Arc<Sent>,
 ) -> crate::cw_app_seams::AppSeamProposer {
-    let proposer = crate::cw_app_seams::AppSeamProposer::new(
+    let proposer = seam_without_parents(validator, rig, led);
+    crate::cw_app_seams::bind_private_parents(proposer, Some(parents), &rig.blocks, sent, false)
+}
+
+/// A proposer that executes no parent privately: it judges every proposal by
+/// the canonical state.
+fn seam_without_parents(
+    validator: Arc<BlsAppFrameValidator>,
+    rig: &Rig,
+    led: Arc<AppLeaderProvider>,
+) -> crate::cw_app_seams::AppSeamProposer {
+    crate::cw_app_seams::AppSeamProposer::new(
         led,
         validator,
         Arc::new(
@@ -481,8 +492,7 @@ fn seam_with(
         rig.filter.clone(),
         rig.filter.clone(),
         None,
-    )));
-    crate::cw_app_seams::bind_private_parents(proposer, Some(parents), &rig.blocks, sent, false)
+    )))
 }
 
 /// What a leader sends on the block channel: digest, bytes, and whether to
@@ -1237,57 +1247,185 @@ fn the_anchor_floor_is_strict_past_genesis_for_an_anchored_child() {
     }
 }
 
-/// A member whose store fails to read the parent frame's header, rather
-/// than holding none, judges a child as a member without the header does:
-/// the floor passes it, with a warning, rather than nullify every view
-/// while the store fails.
+/// A voter whose store fails to give the parent frame's header cannot tell
+/// whether a child breaks the anchor floor or names another storage beacon:
+/// it refuses the child while the read fails, naming the store, and votes for
+/// it once the row reads. One damaged in place is refused alike.
+/// Control: `QUIL_MUTATION_PARENT_HEADER_READ_ERROR_PASSES`.
 #[test]
-fn a_parent_header_the_store_fails_to_read_passes_the_anchor_floor() {
-    const PARENT_ANCHOR: u64 = 4;
-    const FLOOR: &str = "not anchored above the parent frame's anchor";
-    let rig = rig();
-    hold_global_frames(&rig, 6);
-    let executor = executor(
-        &rig,
-        rig.clock.clone(),
-        true,
-        Arc::new(|_: &AppShardFrame| Ok(())),
-    );
-    let (frame, digest) = parent(&rig, PARENT_ANCHOR);
-    offer(&rig, &frame);
-    let prepared = executor.prepare(digest, RANK).unwrap();
-    let mut below = child_of(&rig, &prepared, digest);
-    below.header.as_mut().unwrap().global_frame_number = PARENT_ANCHOR - 1;
-    drop(prepared);
+fn a_parent_header_the_store_fails_to_read_refuses_the_proposal() {
+    use crate::cw_app_seams::RECORDS_UNREADABLE;
+    let frames = committed_number();
+    let member = frames.member();
+    let check = canonical_check(&member);
+    assert_eq!(check(&frames.parent), Ok(()), "setup: a sound child");
+    let key = quil_store::encoding::clock_shard_frame_key(&member.filter, 1);
+    let refused = |fault: &str| {
+        for view in ["first", "second"] {
+            let (reason, detail) = check(&frames.parent)
+                .expect_err(&format!("FLOOR-SKIPPED: {fault}, {view} view: it passed"));
+            assert_eq!(reason, RECORDS_UNREADABLE, "{detail}");
+            assert!(
+                detail.contains("frame 2, parent frame header")
+                    && detail.contains(crate::frame_validator::STORE_READ_FAILED),
+                "{detail}"
+            );
+        }
+    };
+    let unreadable = quil_store::testing::UnreadableValue::new(&member.db.inner(), &key);
+    refused("a failed read");
+    unreadable.repair();
+    assert_eq!(check(&frames.parent), Ok(()), "the header reads again");
+    let held = member.db.inner().get(&key).unwrap().expect("a stored row");
+    member.db.inner().put(&key, [0xff; 16]).unwrap();
+    refused("a damaged row");
+    member.db.inner().put(&key, &held).unwrap();
+    assert_eq!(check(&frames.parent), Ok(()), "the row is sound again");
+}
 
-    rig.materialized.store(1, Ordering::SeqCst);
-    let canonical = canonical_check(&rig);
-    let absent = canonical(&below).map_err(|(reason, _)| reason);
-    rig.db
-        .inner()
-        .put(
-            quil_store::encoding::clock_shard_frame_key(&rig.filter, 1),
-            [0xff; 16],
-        )
-        .unwrap();
-    let read = rig.clock.get_shard_clock_frame_header(&rig.filter, 1);
+/// A member of [`committed_number`] whose shard holds two vertices, a frame
+/// that declares its root, and what damages that root.
+fn over_a_held_root(
+    frames: &CommittedNumber,
+) -> (
+    Arc<Rig>,
+    AppShardFrame,
+    impl Fn() -> crate::test_damage::UnreadRoot,
+) {
+    let member = frames.member();
+    let app: [u8; 32] = member.filter[..32].try_into().unwrap();
+    let crdt = member.manager.crdt();
+    for key in [0x01, 0x81] {
+        let vertex = quil_hypergraph::addressing::Location {
+            app_address: app,
+            data_address: [key; 32],
+        };
+        crdt.add_vertex(&vertex, &[key; 48]).unwrap();
+    }
+    crdt.commit(2).unwrap();
+    let mut honest = frames.parent.clone();
+    let header = honest.header.as_mut().unwrap();
+    header.state_roots[0] = crdt.sub_shard_commitment_for_filter("vertex", "adds", &member.filter);
+    assert_ne!(header.state_roots[0], vec![0; 32], "setup: a root is held");
+    header.output = proposal_output(header);
+    let db = member.db.inner();
+    let damage = move || {
+        crate::test_damage::UnreadRoot::new(db.clone(), &app, quil_forest::Phase::VertexAdds)
+    };
+    (member, honest, damage)
+}
+
+/// A root this voter cannot read is no zero root: a proposal that declares
+/// zero for it is refused, as is the honest one, until the root reads. Each
+/// refusal counts to the member's recovery from a state unlike the others'.
+/// Control: `QUIL_MUTATION_UNREAD_ROOT_IS_ZERO`.
+#[test]
+fn a_zero_root_does_not_stand_for_one_that_cannot_be_read() {
+    use crate::cw_app_seams::{PRE_STATE_DIFFERS, RECORDS_UNREADABLE};
+    let frames = committed_number();
+    let (member, honest, damage) = over_a_held_root(&frames);
+    let mismatches = Arc::new(AtomicU64::new(0));
+    let check = build_requests_root_check(
+        member.manager.clone(),
+        Arc::new(quil_tries::ShaInclusionProver),
+        member.manager.crdt(),
+        member.filter.clone(),
+        member.materialized.clone(),
+        member.outflows.clone(),
+        member.clock.clone(),
+        member.filter.clone(),
+        None,
+        Some(mismatches.clone()),
+    );
+    let zero = &frames.parent;
+    let judged = |frame: &AppShardFrame| check(frame).map_err(|(reason, _)| reason);
+    assert_eq!(judged(&honest), Ok(()), "setup");
+    assert_eq!(judged(zero), Err(PRE_STATE_DIFFERS), "setup");
+    assert_eq!(mismatches.swap(0, Ordering::SeqCst), 1, "setup");
+    let unread = damage();
+    assert_eq!(
+        judged(zero),
+        Err(RECORDS_UNREADABLE),
+        "ZERO-ROOT: a declared zero root stood for one the store does not give"
+    );
+    let (reason, detail) = check(&honest).expect_err("no root to check it against");
+    assert_eq!(reason, RECORDS_UNREADABLE, "{detail}");
     assert!(
-        matches!(&read, Err(error) if !matches!(error, QuilError::NotFound(_))),
-        "harness: the store must fail to read the parent's header, not miss it: {read:?}"
+        detail.contains(crate::frame_validator::STORE_READ_FAILED)
+            && detail.contains("move the worker store's directory aside"),
+        "{detail}"
     );
-    let verdict = canonical(&below).map_err(|(reason, _)| reason);
-    eprintln!("REACH anchor-floor unreadable parent: {verdict:?}, absent parent: {absent:?}");
     assert_eq!(
-        verdict, absent,
-        "HALT: a voter whose store failed to read the parent frame's header judged a child \
-         otherwise than a voter without the header"
+        mismatches.load(Ordering::SeqCst),
+        2,
+        "each refusal counts to the member's recovery"
     );
-    commit_canonical_parent(&rig, &frame);
-    assert_eq!(
-        canonical(&below).map_err(|(reason, _)| reason),
-        Err(FLOOR),
-        "harness: the child must meet the floor once the parent's header is readable"
-    );
+    unread.mend();
+    assert_eq!(judged(&honest), Ok(()), "ROOT-STICKS: the row reads");
+    assert_eq!(judged(zero), Err(PRE_STATE_DIFFERS));
+}
+
+/// A voter whose store fails says so once for its shard, whichever leaders
+/// propose, with what an operator can do, and says when it votes again: by the
+/// check of the proposal and, where parents execute privately, by the read of
+/// the materialized tip before it.
+/// Controls: `QUIL_MUTATION_STORE_FAULT_WARNS_PER_LEADER`,
+/// `QUIL_MUTATION_STORE_FAULT_END_UNSAID`.
+#[test]
+fn a_store_fault_is_warned_once_for_its_shard_and_its_end_is_told() {
+    use quil_cw_consensus::adapters::GlobalProposer as _;
+    let frames = committed_number();
+    let (member, honest, damage) = over_a_held_root(&frames);
+    let led = leader(&member, member.clock.clone());
+    let by_check = seam_without_parents(validator(), &member, led);
+    by_check.note_frame(app_frame_digest(&frames.tip).unwrap(), 1);
+    let (_, by_tip) = voter_over(&member, valid());
+    let digest = offer(&member, &honest);
+    for (voter, cause) in [
+        (&by_check, "this node's store failed to give a record"),
+        (&by_tip, "this node's materialized tip is unreadable"),
+    ] {
+        let ask = |leader: u8| {
+            let context = quil_cw_consensus::adapters::ProposalContext {
+                epoch: 0,
+                view: RANK + 1,
+                parent_view: RANK,
+                parent: app_frame_digest(&frames.tip).unwrap(),
+                leader: Some([leader; 32]),
+            };
+            voter
+                .verify_or_defer(
+                    context,
+                    digest,
+                    Some(prost::Message::encode_to_vec(&honest)),
+                )
+                .ok()
+        };
+        let unread = damage();
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let installed = logs.install();
+        for leader in 1..=3 {
+            assert_eq!(ask(leader), Some(false), "{cause}: leader {leader}");
+        }
+        let warned = logs.lines_with("refused to vote for a shard proposal");
+        assert_eq!(warned.len(), 1, "one line for the shard: {warned:?}");
+        for part in [
+            " WARN ",
+            &hex::encode(&member.filter),
+            cause,
+            "check this node's disk",
+            "move the worker store's directory aside",
+        ] {
+            assert!(warned[0].contains(part), "no {part:?} in {}", warned[0]);
+        }
+        unread.mend();
+        for _ in 0..2 {
+            assert_eq!(ask(4), Some(true), "VOTE-STICKS: {cause}");
+        }
+        let told = logs.lines_with("voting on shard proposals resumes");
+        assert_eq!(told.len(), 1, "the end is told once: {told:?}");
+        drop(installed);
+    }
 }
 
 /// A registry whose one prover, this node, is active on the shard.
@@ -4346,6 +4484,37 @@ fn a_second_frame_at_an_executing_parents_number_gets_no_vote() {
     assert_eq!(frames.ask(&voter, 0, &frames.alternate), Some(false));
 }
 
+/// A failed read of the shard's latest frame does not show that no execution
+/// is in progress: the parent executes on nothing privately and its child gets
+/// no vote. Once the store answers, the child waits for the execution.
+/// Control: `QUIL_MUTATION_LATEST_FRAME_READ_ERROR_IS_IDLE`.
+#[test]
+fn an_unreadable_latest_frame_is_no_idle_shard() {
+    use quil_cw_consensus::handoff::automaton::PARENT_STORE_FAULT;
+    let frames = committed_number();
+    let member = frames.member();
+    offer(&member, &frames.parent);
+    commit_canonical_parent(&member, &frames.parent);
+    let (parents, voter) = voter_over(&member, valid());
+    let unreadable = quil_store::testing::UnreadableValue::new(
+        &member.db.inner(),
+        &quil_store::encoding::clock_shard_latest_index(&member.filter),
+    );
+    let error = parents.prepare(frames.parent_digest, RANK + 1).err();
+    assert_eq!(
+        error.as_ref().map(parent_fault),
+        Some(Some(PARENT_STORE_FAULT)),
+        "WAIT-SKIPPED: {error:?}"
+    );
+    assert_eq!(frames.ask(&voter, 0, &frames.child), Some(false));
+    unreadable.repair();
+    let refusal = frames.refusal(&parents);
+    assert!(refusal.contains(EXECUTING), "{refusal}");
+    assert_eq!(frames.ask(&voter, 0, &frames.child), None);
+    execute(&member, &frames.parent);
+    assert_eq!(frames.ask(&voter, 0, &frames.child), Some(true));
+}
+
 /// A member that executed the parent privately before it finalized votes for
 /// the child, and refuses the second frame, while the canonical execution
 /// runs; one that did not takes the child once it ends.
@@ -5366,7 +5535,8 @@ fn an_unreadable_anchor_is_a_store_fault() {
     const ANCHOR: u64 = 3;
     let frames = committed_number();
     let member = frames.member();
-    hold_global_frames(&member, ANCHOR);
+    // The latest GLOBAL frame, read first, is another.
+    hold_global_frames(&member, ANCHOR + 1);
     let validator = Arc::new(
         BlsAppFrameValidator::new(
             Arc::new(crate::test_support::TestProverRegistry::default()),

@@ -1134,13 +1134,12 @@ impl AppParentExecutor {
             .checked_add(1)
             .ok_or_else(|| unavailable("application frame number exhausted"))?;
         // A finalized frame is written to the clock before it executes; its
-        // canonical execution is then in progress.
+        // canonical execution is then in progress. A store that fails to say
+        // does not show that none is.
         if self
             .clock
-            .get_latest_shard_clock_frame(&self.filter)
-            .ok()
-            .and_then(|f| f.header)
-            .is_some_and(|h| h.frame_number > tip.cursor)
+            .get_latest_shard_clock_frame_number(&self.filter)?
+            .is_some_and(|latest| latest > tip.cursor)
         {
             return Err(executing(
                 "canonical execution of the next frame is in progress",

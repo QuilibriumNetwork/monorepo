@@ -1649,7 +1649,7 @@ impl Deeper {
         )
         .with_clock_store(self.rig.clock.clone());
         assert_eq!(
-            voter.content_rule_escaped_now(&self.leaders),
+            voter.content_rule_escaped_now(&self.leaders, voter.latest_global().unwrap()),
             Some((cf::ANCHOR + MAX_PRIVATE_CHAIN as u64, rule)),
             "setup: a voter at the latest GLOBAL frame refuses the body"
         );

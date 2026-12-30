@@ -1594,8 +1594,13 @@ impl AppSeamProposer {
                         ongoing_secs = duration.as_secs(),
                         %error,
                         scope = "this worker",
-                        action = "it votes for no proposal of this shard until the read succeeds; if this \
-                                  repeats, check this node's store",
+                        action = %format!(
+                            "it votes for no proposal of this shard until the read succeeds; check this node's \
+                             disk, its free space and the store's file permissions; if it repeats, {}",
+                            quil_forest::storage_health::damaged_state_next_step(Some(
+                                quil_forest::StoreRole::Worker(0),
+                            ))
+                        ),
                         "refused to vote for a shard proposal: this node's materialized tip is unreadable"
                     );
                 }
@@ -1612,6 +1617,51 @@ impl AppSeamProposer {
                 }
             }
         }
+    }
+
+    /// Refuse a proposal because this node's store failed ([`is_store_fault`])
+    /// to give what checks it. The fault is this node's, whoever proposed, so
+    /// the shard has one line for it, repeated at most every
+    /// [`crate::bounded_warn::WARN_REPEAT`] until [`Self::note_store_reads`].
+    fn refuse_for_store(&self, view: u64, frame: u64, reason: &'static str, detail: String) {
+        use crate::bounded_warn::{failed, Report};
+        if let Some(Report::Failing { attempts, duration }) = failed(&self.store_fault_key(), 0) {
+            tracing::warn!(
+                attempts,
+                ongoing_secs = duration.as_secs(),
+                view,
+                frame,
+                reason,
+                %detail,
+                filter = %hex::encode(&self.filter),
+                scope = "this worker",
+                action = proposal_refusal_action(reason),
+                "refused to vote for a shard proposal: {}",
+                refusal_text(reason)
+            );
+        }
+        self.note(Step::Verify, view, reason, detail);
+    }
+
+    /// The store gave all a proposal is checked against: say once that an
+    /// episode of [`Self::refuse_for_store`] ended.
+    fn note_store_reads(&self, view: u64) {
+        use crate::bounded_warn::{succeeded, Report};
+        if let Some(Report::Recovered { attempts, duration }) =
+            succeeded(&self.store_fault_key(), 0)
+        {
+            tracing::info!(
+                view,
+                filter = %hex::encode(&self.filter),
+                attempts,
+                duration_secs = duration.as_secs(),
+                "this node's store gives its records again; voting on shard proposals resumes"
+            );
+        }
+    }
+
+    fn store_fault_key(&self) -> (&'static str, Vec<u8>, u64, u64) {
+        ("shard-vote-records-read", self.filter.clone(), 0, 0)
     }
 
     /// The vote on a proposal: no, yes, or later. A frame that passes every
@@ -1863,7 +1913,15 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some(latest) = self.validator.unanchored_after_activation(frame) {
+        let latest = match self.validator.latest_global() {
+            Ok(latest) => latest,
+            Err(error) => {
+                let detail = format!("frame {}, {error}", header.frame_number);
+                self.refuse_for_store(view, header.frame_number, RECORDS_UNREADABLE, detail);
+                return Ok(false);
+            }
+        };
+        if let Some(latest) = self.validator.unanchored_after_activation(frame, latest) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: it names no GLOBAL anchor, which GLOBAL requires now",
                 &self.filter,
@@ -1892,7 +1950,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some(latest) = self.validator.fee_vote_out_of_bounds_now(frame) {
+        if let Some(latest) = self.validator.fee_vote_out_of_bounds_now(frame, latest) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: its fee vote is outside the bounds every leader computes",
                 &self.filter,
@@ -1923,7 +1981,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some(latest) = self.validator.config_replay_stale_now(frame) {
+        if let Some(latest) = self.validator.config_replay_stale_now(frame, latest) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: config replay",
                 &self.filter,
@@ -1954,7 +2012,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some(latest) = self.validator.ownerless_deploy_now(frame) {
+        if let Some(latest) = self.validator.ownerless_deploy_now(frame, latest) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: owner key",
                 &self.filter,
@@ -1985,7 +2043,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some(latest) = self.validator.cross_domain_compute_now(frame) {
+        if let Some(latest) = self.validator.cross_domain_compute_now(frame, latest) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: cross-domain compute",
                 &self.filter,
@@ -2016,7 +2074,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some((latest, rule)) = self.validator.payment_rule_escaped_now(frame) {
+        if let Some((latest, rule)) = self.validator.payment_rule_escaped_now(frame, latest) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: payment rule",
                 &self.filter,
@@ -2048,7 +2106,7 @@ impl AppSeamProposer {
             );
             return Ok(false);
         }
-        if let Some((latest, rule)) = self.validator.content_rule_escaped_now(frame) {
+        if let Some((latest, rule)) = self.validator.content_rule_escaped_now(frame, latest) {
             if let Some(attempts) = crate::bounded_warn::due(
                 "shard proposal: content rule",
                 &self.filter,
@@ -2152,6 +2210,10 @@ impl AppSeamProposer {
                 match requests_root_check {
                     Some(check) => {
                         if let Err((reason, detail)) = check(frame) {
+                            if is_store_fault(reason) {
+                                self.refuse_for_store(view, header.frame_number, reason, detail);
+                                return Ok(false);
+                            }
                             if reason == "not at the parent frame" {
                                 // This worker's lag, counted by reason in its
                                 // refusal summary.
@@ -2192,6 +2254,7 @@ impl AppSeamProposer {
                         return Ok(false);
                     }
                 }
+                self.note_store_reads(view);
                 Ok(true)
             }
             other => {
@@ -2200,6 +2263,11 @@ impl AppSeamProposer {
                     _ => "invalid".to_string(),
                 };
                 let reason = validation_reason(&detail);
+                if is_store_fault(reason) {
+                    let detail = format!("frame {}: {detail}", header.frame_number);
+                    self.refuse_for_store(view, header.frame_number, reason, detail);
+                    return Ok(false);
+                }
                 if reason == "anchored GLOBAL frame missing" {
                     // This worker's lag, counted by reason in its refusal
                     // summary.
@@ -6952,30 +7020,26 @@ mod tests {
         let foreign = [2u8; 32];
         let base = quil_execution::domains::COMPUTE;
         let compute = voter(Some(Arc::new(|_: &[u8]| true)));
+        let crosses = |voter: &crate::frame_validator::BlsAppFrameValidator,
+                       frame: &AppShardFrame| {
+            voter.cross_domain_compute_now(frame, voter.latest_global().unwrap())
+        };
 
         assert!(
-            compute
-                .cross_domain_compute_now(&frame(app, deploy(foreign)))
-                .is_some(),
+            crosses(&compute, &frame(app, deploy(foreign))).is_some(),
             "voter passed a cross-domain deploy at a stale anchor"
         );
         assert!(
-            compute
-                .cross_domain_compute_now(&frame(base, deploy(base)))
-                .is_some(),
+            crosses(&compute, &frame(base, deploy(base))).is_some(),
             "voter passed a compute base deploy written at a stale anchor"
         );
         assert!(
-            compute
-                .cross_domain_compute_now(&frame(base, execute(base)))
-                .is_some(),
+            crosses(&compute, &frame(base, execute(base))).is_some(),
             "voter passed an execute into the compute base domain at a stale anchor"
         );
         for inner in [execute(app), deploy(app)] {
             assert!(
-                compute
-                    .cross_domain_compute_now(&frame(app, inner))
-                    .is_none(),
+                crosses(&compute, &frame(app, inner)).is_none(),
                 "voter refused an op naming the shard's own application"
             );
         }
@@ -6989,28 +7053,24 @@ mod tests {
         };
         for inner in [execute(app), deploy(app)] {
             assert!(
-                compute
-                    .cross_domain_compute_now(&sub_shard(inner))
-                    .is_none(),
+                crosses(&compute, &sub_shard(inner)).is_none(),
                 "voter refused an op naming its sub-shard's application"
             );
         }
         assert!(
-            compute
-                .cross_domain_compute_now(&sub_shard(execute(foreign)))
-                .is_some(),
+            crosses(&compute, &sub_shard(execute(foreign))).is_some(),
             "voter passed a cross-domain execute on a sub-shard"
         );
         assert!(
-            voter(Some(Arc::new(|_: &[u8]| false)))
-                .cross_domain_compute_now(&frame(app, execute(foreign)))
-                .is_none(),
+            crosses(
+                &voter(Some(Arc::new(|_: &[u8]| false))),
+                &frame(app, execute(foreign))
+            )
+            .is_none(),
             "voter refused a compute op on a shard the compute engine does not run"
         );
         assert!(
-            voter(None)
-                .cross_domain_compute_now(&frame(app, execute(foreign)))
-                .is_some(),
+            crosses(&voter(None), &frame(app, execute(foreign))).is_some(),
             "voter without a route passed a cross-domain execute"
         );
     }
@@ -7695,7 +7755,10 @@ mod tests {
 
     /// A voter whose latest GLOBAL frame is in the required-anchor epoch
     /// refuses a proposal that names no GLOBAL anchor: GLOBAL would refuse
-    /// the frame. Before the epoch it votes as before.
+    /// the frame. Before the epoch it votes as before. While its store fails
+    /// to give its latest GLOBAL frame, it cannot tell whether the epoch, or
+    /// the frame of any other rule voters judge by it, is reached, and refuses.
+    /// Control: `QUIL_MUTATION_LATEST_GLOBAL_READ_ERROR_IS_NONE`.
     #[test]
     fn a_proposal_without_a_global_anchor_is_refused_from_the_required_anchor_epoch() {
         use quil_types::store::ClockStore as _;
@@ -7772,6 +7835,20 @@ mod tests {
             "before the epoch"
         );
         put_global(first);
+        let unreadable = quil_store::testing::UnreadableValue::new(
+            &db.inner(),
+            &quil_store::encoding::clock_global_latest_index(),
+        );
+        assert!(
+            !proposer.verify(43, parent, digest, Some(encode_app_frame(&frame))),
+            "RULES-SKIPPED: a voter that cannot read its latest GLOBAL frame voted"
+        );
+        liveness.settle(Step::Verify, 43, false);
+        assert_eq!(
+            liveness.decisions().refused.get(RECORDS_UNREADABLE),
+            Some(&1)
+        );
+        unreadable.repair();
         let logs = crate::outage::test_logs::CapturedLogs::default();
         let installed = logs.install();
         for _ in 0..5 {

@@ -2571,6 +2571,43 @@ mod tests {
         ));
     }
 
+    /// A shard frame's record that is no frame, and a fee total of another
+    /// length, are errors: neither reads as one that is not held.
+    /// Controls: `QUIL_MUTATION_FEE_TOTAL_LENGTH_IS_NOT_HELD`,
+    /// `QUIL_MUTATION_HEADERLESS_ROW_IS_NOT_HELD`.
+    #[test]
+    fn a_malformed_shard_record_does_not_read_as_not_held() {
+        use quil_types::store::ClockStore as _;
+        let s = test_db();
+        let filter = [3; 32];
+        let fee_key = encoding::clock_shard_frame_fee_total_key(&filter, 9);
+        assert_eq!(s.get_shard_frame_fee_total(&filter, 9).unwrap(), None);
+        for row in [&[][..], &[7; 15], &[7; 17]] {
+            s.db.put(&fee_key, row).unwrap();
+            let read = s.get_shard_frame_fee_total(&filter, 9);
+            assert!(
+                matches!(read, Err(QuilError::Serialization(_))),
+                "FEE-NOT-HELD: {} bytes read as {read:?}",
+                row.len()
+            );
+        }
+        s.put_shard_frame_fee_total(&filter, 9, 7).unwrap();
+        assert_eq!(s.get_shard_frame_fee_total(&filter, 9).unwrap(), Some(7));
+
+        assert!(matches!(
+            s.get_shard_clock_frame_header(&filter, 9),
+            Err(QuilError::NotFound(_))
+        ));
+        let headerless = global::AppShardFrame::default().encode_to_vec();
+        s.db.put(encoding::clock_shard_frame_key(&filter, 9), &headerless)
+            .unwrap();
+        let read = s.get_shard_clock_frame_header(&filter, 9);
+        assert!(
+            matches!(read, Err(QuilError::Serialization(_))),
+            "HEADER-NOT-HELD: {read:?}"
+        );
+    }
+
     fn cached_frame(n: u64) -> global::GlobalFrame {
         global::GlobalFrame {
             header: Some(global::GlobalFrameHeader {
@@ -4324,12 +4361,21 @@ impl store::ClockStore for RocksClockStore {
     }
     fn get_shard_frame_fee_total(&self, filter: &[u8], frame_number: u64) -> Result<Option<u128>> {
         let key = encoding::clock_shard_frame_fee_total_key(filter, frame_number);
-        Ok(self
+        let row = self
             .db
             .get(&key)
-            .map_err(|e| QuilError::Store(e.to_string()))?
-            .and_then(|bytes| <[u8; 16]>::try_from(bytes.as_slice()).ok())
-            .map(u128::from_be_bytes))
+            .map_err(|e| QuilError::Store(e.to_string()))?;
+        row.map(|bytes| {
+            <[u8; 16]>::try_from(bytes.as_slice())
+                .map(u128::from_be_bytes)
+                .map_err(|_| {
+                    QuilError::Serialization(format!(
+                        "shard frame {frame_number}'s fee total is {} bytes, not 16",
+                        bytes.len()
+                    ))
+                })
+        })
+        .transpose()
     }
     fn put_global_clock_frame_outcomes(
         &self,
@@ -4699,7 +4745,7 @@ impl store::ClockStore for RocksClockStore {
         StoredShardFrameHeader::decode(&*data)
             .map_err(|e| QuilError::Serialization(e.to_string()))?
             .header
-            .ok_or_else(|| QuilError::NotFound("shard frame header".into()))
+            .ok_or_else(|| QuilError::Serialization("shard frame without a header".into()))
     }
     fn commit_shard_clock_frame(
         &self,

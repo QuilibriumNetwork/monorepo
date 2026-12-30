@@ -17724,19 +17724,6 @@ pub(crate) fn build_requests_root_check(
     pre_state_mismatches: Option<Arc<std::sync::atomic::AtomicU64>>,
 ) -> crate::cw_app_seams::AppRequestsRootCheck {
     let filter_for_fees = filter.clone();
-    // Shard key derived from the filter, same as the leader's `state_roots`
-    // construction (single derivation, captured).
-    let shard_key = {
-        let l1 = quil_hypergraph::addressing::get_bloom_filter_indices(
-            &filter[..filter.len().min(32)],
-            256,
-            3,
-        );
-        let mut l2 = [0u8; 32];
-        let copy_len = filter.len().min(32);
-        l2[..copy_len].copy_from_slice(&filter[..copy_len]);
-        quil_types::store::ShardKey { l1, l2 }
-    };
     // Captured for the sharded verifier recompute (subtree root, mirrors
     // the leader's `state_roots` build).
     let filter_for_verify = filter;
@@ -17775,19 +17762,12 @@ pub(crate) fn build_requests_root_check(
                 // picks. An anchor below its parent's would run the frame
                 // under rules the chain already left (an update or deploy
                 // replayed from before the config replay frame, say). A
-                // parent this member does not hold is no floor; nor is
-                // one its store fails to read, which warns. The storage
-                // root's beacon is checked against the same parent.
-                let floor_key = ("anchor-floor-parent", filter_for_fees.clone(), 0, 0);
+                // parent this member does not hold is no floor; one its
+                // store fails to give refuses the frame, which is judged
+                // again when asked again. The storage root's beacon is
+                // checked against the same parent.
                 match clock_for_verify.get_shard_clock_frame_header(&filter_for_fees, n - 1) {
                     Ok(parent) => {
-                        if let Some(Report::Recovered { attempts, duration }) = bounded_warn::succeeded(&floor_key, n) {
-                            info!(
-                                frame = n, filter = %hex::encode(&filter_for_fees), attempts,
-                                duration_secs = duration.as_secs(),
-                                "cw app verify: parent frame header readable again; anchor floor and storage beacon checked",
-                            );
-                        }
                         if under_anchor_floor(header.global_frame_number, n - 1, parent.global_frame_number) {
                             return Err(("not anchored above the parent frame's anchor", format!(
                                 "frame {n}, anchor {}, parent anchor {}",
@@ -17814,14 +17794,10 @@ pub(crate) fn build_requests_root_check(
                     }
                     Err(QuilError::NotFound(_)) => {}
                     Err(error) => {
-                        if let Some(Report::Failing { attempts, duration }) = bounded_warn::failed(&floor_key, n) {
-                            warn!(
-                                frame = n, filter = %hex::encode(&filter_for_fees), attempts,
-                                ongoing_secs = duration.as_secs(), %error,
-                                "cw app verify: parent frame header unreadable, proposal passes \
-                                 without the anchor floor and storage beacon checks; check this node's store",
-                            );
-                        }
+                        return Err((crate::cw_app_seams::RECORDS_UNREADABLE, format!(
+                            "frame {n}, parent frame header: {}{error}",
+                            crate::frame_validator::STORE_READ_FAILED,
+                        )));
                     }
                 }
                 if header.state_roots.len() != 4 {
@@ -17839,16 +17815,28 @@ pub(crate) fn build_requests_root_check(
                     ("hyperedge", "adds"),
                     ("hyperedge", "removes"),
                 ];
+                // A root the store fails to give is no zero root: nothing
+                // here can judge the declared one. It counts as a mismatch,
+                // so that a root which stays unreadable is rebuilt as a
+                // wrong one is.
+                let held = hg.proposal_state_roots(&filter_for_verify).map_err(|error| {
+                    if let Some(count) = pre_state_mismatches.as_ref() {
+                        count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                    (crate::cw_app_seams::RECORDS_UNREADABLE, format!(
+                        "frame {n}, state roots: {}{error}; if it repeats, {}",
+                        crate::frame_validator::STORE_READ_FAILED,
+                        quil_forest::storage_health::damaged_state_next_step(Some(
+                            quil_forest::StoreRole::Worker(0),
+                        )),
+                    ))
+                })?;
                 for (i, (s, p)) in phases.iter().enumerate() {
-                    // Recompute the SAME per-shard root the leader
+                    // The SAME per-shard root the leader
                     // committed: subtree root under unified, whole-app
                     // aggregate under legacy. Gated symmetrically with
                     // the producer on `unified_tree()`.
-                    let mut local = if hg.unified_tree() {
-                        hg.sub_shard_commitment_for_filter(s, p, &filter_for_verify)
-                    } else {
-                        hg.compute_shard_root(s, p, &shard_key)
-                    };
+                    let mut local = held[i].clone();
                     if local.is_empty() {
                         local = zero.clone();
                     }
@@ -20641,23 +20629,25 @@ pub(crate) fn forget_legacy_relay_boundaries() {
 
 pub fn legacy_relay_frame(clock_store: &dyn ClockStore, filter: &[u8], frame_number: u64) -> bool {
     legacy_relay_frame_noting(clock_store, filter, frame_number, &ReadFaults::default())
+        .unwrap_or(false)
 }
 
-/// [`legacy_relay_frame`], noting a failed read of the frame in `faults`.
+/// [`legacy_relay_frame`], or `None` when the read of the frame failed, noted
+/// in `faults`: on which side of the activation it lies is then unknown.
 fn legacy_relay_frame_noting(
     clock_store: &dyn ClockStore,
     filter: &[u8],
     frame_number: u64,
     faults: &ReadFaults,
-) -> bool {
+) -> Option<bool> {
     use std::collections::HashMap;
     use std::sync::Mutex;
     let from = quil_execution::token_intrinsic::global_commit::relay_activation_frame();
     if from == 0 || frame_number == 0 {
-        return false;
+        return Some(false);
     }
     if from == u64::MAX {
-        return true;
+        return Some(true);
     }
     let boundary = LEGACY_RELAY_BOUNDARY.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (filter.to_vec(), from);
@@ -20668,19 +20658,21 @@ fn legacy_relay_frame_noting(
         .as_ref()
     {
         if frame_number <= legacy_through {
-            return true;
+            return Some(true);
         }
         if frame_number >= relaying_from {
-            return false;
+            return Some(false);
         }
     }
-    let stored = clock_store.get_shard_clock_frame(filter, frame_number, false);
-    let Some(anchor) = faults
-        .value("app frame", frame_number, stored)
-        .and_then(|frame| frame.header)
-        .map(|header| header.global_frame_number)
-    else {
-        return false;
+    let stored = clock_store
+        .get_shard_clock_frame(filter, frame_number, false)
+        .and_then(|frame| {
+            let header = frame.header.map(|header| header.global_frame_number);
+            header.ok_or_else(|| QuilError::Serialization("shard frame without a header".into()))
+        });
+    let missing = matches!(stored, Err(QuilError::NotFound(_)));
+    let Some(anchor) = faults.value("app frame", frame_number, stored) else {
+        return missing.then_some(false);
     };
     let legacy = anchor < from;
     if let Ok(mut map) = boundary.lock() {
@@ -20691,7 +20683,7 @@ fn legacy_relay_frame_noting(
             entry.1 = entry.1.min(frame_number);
         }
     }
-    legacy
+    Some(legacy)
 }
 
 pub(crate) fn materialized_fee_total(
@@ -20719,7 +20711,7 @@ fn materialized_fee_total_noting(
 ) -> Option<u128> {
     // The genesis frame executes no requests; it is never materialized, so
     // there is no record to read.
-    if frame_number == 0 || legacy_relay_frame_noting(clock_store, filter, frame_number, faults) {
+    if frame_number == 0 || legacy_relay_frame_noting(clock_store, filter, frame_number, faults)? {
         return Some(0);
     }
     if let Some(total) = outflows
@@ -20794,7 +20786,7 @@ fn materialized_frame_settlements_noting(
     frame_number: u64,
     faults: &ReadFaults,
 ) -> Option<Vec<quil_execution::token_intrinsic::settlement_record::SettlementEntry>> {
-    if frame_number == 0 || legacy_relay_frame_noting(clock_store, filter, frame_number, faults) {
+    if frame_number == 0 || legacy_relay_frame_noting(clock_store, filter, frame_number, faults)? {
         return Some(Vec::new());
     }
     if let Some(entries) = outflows
@@ -20877,7 +20869,7 @@ fn materialized_frame_spends_noting(
     frame_number: u64,
     faults: &ReadFaults,
 ) -> Option<Vec<Vec<u8>>> {
-    if frame_number == 0 || legacy_relay_frame_noting(clock_store, filter, frame_number, faults) {
+    if frame_number == 0 || legacy_relay_frame_noting(clock_store, filter, frame_number, faults)? {
         return Some(Vec::new());
     }
     if let Some(entries) = outflows
@@ -21030,7 +21022,7 @@ fn materialized_accumulator_digest_noting(
     frame_number: u64,
     faults: &ReadFaults,
 ) -> Option<Vec<u8>> {
-    if frame_number == 0 || legacy_relay_frame_noting(clock_store, filter, frame_number, faults) {
+    if frame_number == 0 || legacy_relay_frame_noting(clock_store, filter, frame_number, faults)? {
         return Some(Vec::new());
     }
     if let Some(digest) = outflows
@@ -34285,6 +34277,71 @@ mod tests {
         assert_eq!(
             materialized_fee_total(&outflows, &clock, &filter, 40),
             Some(123)
+        );
+        set_relay_activation_frame_for_thread(None);
+    }
+
+    /// A shard frame the store fails to read does not show on which side of
+    /// the relay activation frame it is anchored: this member then knows none
+    /// of the frame's records, whatever it stored for it, until the frame
+    /// reads. Control: `QUIL_MUTATION_UNREAD_FRAME_IS_NOT_LEGACY`.
+    #[test]
+    fn a_frame_that_cannot_be_read_has_no_known_relay_records() {
+        use quil_execution::token_intrinsic::global_commit::set_relay_activation_frame_for_thread;
+        use quil_types::store::ClockStore as _;
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let clock = quil_store::RocksClockStore::new(db.inner());
+        let filter = quil_forest::encode_shard_bit_path(&[0x43; 32], &[true]);
+        let header = quil_types::proto::global::FrameHeader {
+            address: filter.clone(),
+            frame_number: 40,
+            global_frame_number: 939,
+            output: vec![40; 516],
+            ..Default::default()
+        };
+        let selector = quil_crypto::poseidon::hash_bytes_to_32(&header.output).unwrap();
+        let frame = quil_types::proto::global::AppShardFrame {
+            header: Some(header),
+            ..Default::default()
+        };
+        let txn = clock.new_transaction(false).unwrap();
+        clock
+            .stage_shard_clock_frame(&selector, &frame, txn.as_ref())
+            .unwrap();
+        txn.commit().unwrap();
+        let txn = clock.new_transaction(false).unwrap();
+        clock
+            .commit_shard_clock_frame(&filter, 40, &selector, txn.as_ref(), false)
+            .unwrap();
+        txn.commit().unwrap();
+        set_relay_activation_frame_for_thread(Some(1000));
+        let outflows = FrameOutflows::default();
+        record_fee_total(&outflows, &clock, &filter, 40, 123);
+        record_frame_settlements(&outflows, &clock, &filter, 40, &[]);
+        record_frame_spends(&outflows, &clock, &filter, 40, &[]);
+        record_frame_accumulator(&outflows, &clock, &filter, 40, b"report");
+        let records = || {
+            (
+                materialized_fee_total(&outflows, &clock, &filter, 40),
+                materialized_frame_settlements(&outflows, &clock, &filter, 40),
+                materialized_frame_spends(&outflows, &clock, &filter, 40),
+                materialized_accumulator_digest(&outflows, &clock, &filter, 40),
+            )
+        };
+        let unreadable = quil_store::testing::UnreadableValue::new(
+            &db.inner(),
+            &quil_store::encoding::clock_shard_frame_key(&filter, 40),
+        );
+        assert_eq!(
+            records(),
+            (None, None, None, None),
+            "NOT-LEGACY: records of a frame whose anchor cannot be read were used"
+        );
+        unreadable.repair();
+        assert_eq!(
+            records(),
+            (Some(0), Some(vec![]), Some(vec![]), Some(vec![])),
+            "the frame reads: it predates the activation and relays nothing"
         );
         set_relay_activation_frame_for_thread(None);
     }
