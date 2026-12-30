@@ -10,7 +10,7 @@
 //! enters a run at its last frame leaves it at the parent its first frame
 //! names: that pair stands for every frame between.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use super::ChainCopy;
 
@@ -21,6 +21,12 @@ use super::ChainCopy;
 /// the farthest run is forgotten: a header over it is not counted until it
 /// is read back from the store ([`super::HeldBodies::unrecorded`]).
 pub(super) const MAX_FOLDED_RUNS_PER_SHARD: usize = 1024;
+
+/// Frames inside a shard's folded runs whose identity is kept because a vote
+/// asked for their header ([`FoldedRuns::enter_at`]), 40 bytes each: well
+/// above the headers of one shard a proposal carries. Past it the one asked
+/// for first is forgotten, until a vote asks for it again.
+pub(super) const MAX_ENTERED_FRAMES_PER_SHARD: usize = 64;
 
 /// Frames `first` through the run's last, each the parent the one above
 /// names: the last one's identity and the parent the first one names.
@@ -44,6 +50,9 @@ pub(super) struct Around {
 #[derive(Default)]
 pub(super) struct FoldedRuns {
     runs: BTreeMap<u64, FoldedRun>,
+    /// Frames in the runs with their identities, the last asked for last
+    /// ([`Self::enter_at`]).
+    entered: VecDeque<(u64, [u8; 32])>,
 }
 
 impl FoldedRuns {
@@ -55,9 +64,27 @@ impl FoldedRuns {
         self.runs.is_empty()
     }
 
-    /// The run whose last frame is `last`.
-    pub(super) fn ending_at(&self, last: u64) -> Option<&FoldedRun> {
-        self.runs.get(&last)
+    /// The run a chain enters at frame `number`, from there down: one whose
+    /// last frame it is, or one asked for there ([`Self::enter_at`]).
+    pub(super) fn entered_at(&self, number: u64) -> Option<FoldedRun> {
+        if let Some(run) = self.runs.get(&number) {
+            return Some(*run);
+        }
+        let &(_, identity) = self.entered.iter().find(|(at, _)| *at == number)?;
+        let (_, run) = self.holding(number)?;
+        Some(FoldedRun { identity, ..run })
+    }
+
+    /// A chain may enter the run holding frame `number` there, held as the
+    /// frame with `identity`. The run itself stays whole: split in two for
+    /// each header asked for, a shard near [`MAX_FOLDED_RUNS_PER_SHARD`]
+    /// would forget its farthest run, or no longer read copies back.
+    pub(super) fn enter_at(&mut self, number: u64, identity: [u8; 32]) {
+        self.entered.retain(|(at, _)| *at != number);
+        self.entered.push_back((number, identity));
+        while self.entered.len() > MAX_ENTERED_FRAMES_PER_SHARD {
+            self.entered.pop_front();
+        }
     }
 
     /// The last frame of the run holding `number`, and the run.
@@ -75,6 +102,9 @@ impl FoldedRuns {
 
     /// Fold in frame `number`, in no run yet, joining the runs it links.
     pub(super) fn fold(&mut self, number: u64, identity: [u8; 32], parent: Option<[u8; 32]>) {
+        // Known as another frame before, perhaps: a run forgotten or taken
+        // apart leaves its entries.
+        self.entered.retain(|(at, _)| *at != number);
         let mut last = number;
         let mut run = FoldedRun {
             first: number,
@@ -132,6 +162,7 @@ impl FoldedRuns {
     /// where a run holds both.
     pub(super) fn cut(&mut self, cursor: u64, above: Option<ChainCopy>) {
         self.runs = self.runs.split_off(&cursor.saturating_add(1));
+        self.entered.retain(|(at, _)| *at > cursor);
         self.take_out(cursor, Around { below: None, above });
     }
 }
@@ -231,6 +262,45 @@ mod tests {
         assert_eq!(runs.len(), 1);
         runs.take_out(5, Around::default());
         assert!(runs.is_empty());
+    }
+
+    /// A run is entered at a frame asked for as from its last one, stays one
+    /// run, and is no longer entered there once another frame is folded in.
+    #[test]
+    fn a_run_is_entered_where_asked_until_the_frame_there_changes() {
+        let mut runs = FoldedRuns::default();
+        let fold = |runs: &mut FoldedRuns, numbers: std::ops::RangeInclusive<u64>, chain: u8| {
+            for number in numbers {
+                runs.fold(number, id(number, chain), Some(id(number - 1, chain)));
+            }
+        };
+        fold(&mut runs, 1..=9, 0);
+        assert_eq!(runs.entered_at(5), None);
+        runs.enter_at(5, id(5, 0));
+        let lower = FoldedRun {
+            first: 1,
+            identity: id(5, 0),
+            parent: Some(id(0, 0)),
+        };
+        assert_eq!((runs.entered_at(5), runs.len()), (Some(lower), 1));
+        // The run is forgotten, and another chain's frames folded there.
+        runs.take_out(7, Around::default());
+        assert_eq!(runs.entered_at(5), None);
+        fold(&mut runs, 1..=9, 1);
+        assert_eq!(
+            runs.entered_at(5),
+            None,
+            "stale_entry: frame 5 is another frame than the one asked for"
+        );
+        for number in 1..=9 {
+            runs.enter_at(number, id(number, 1));
+        }
+        runs.cut(4, None);
+        assert!(runs.entered.iter().all(|(at, _)| *at > 4));
+        for number in 0..2 * MAX_ENTERED_FRAMES_PER_SHARD as u64 {
+            runs.enter_at(number + 5, id(number + 5, 1));
+        }
+        assert_eq!(runs.entered.len(), MAX_ENTERED_FRAMES_PER_SHARD);
     }
 
     /// The runs of a shard are bounded: past it the farthest is forgotten.

@@ -1962,6 +1962,21 @@ impl ArchiveAppShardIngest {
         }
     }
 
+    /// Let a header of frame `number` of `address` be checked where a folded
+    /// run holds the frame below its last one: a run has its last frame's
+    /// identity only, so the header read as unknown for as long as the run
+    /// stood. The identity is read from the store before the record is taken.
+    fn enter_folded_run_at(&self, address: &[u8], number: u64) {
+        let (_, above) = self.held_bodies.folded_around(address, number);
+        let identity = above
+            .then(|| self.held_copy(address, number))
+            .flatten()
+            .and_then(|copy| copy.identity);
+        if let Some(identity) = identity {
+            self.held_bodies.enter_run_at(address, number, identity);
+        }
+    }
+
     /// Publish what this ingest holds of `address` ([`HeldBodies`]).
     fn publish_held(&mut self, address: &[u8]) {
         let Ok(cursor) = self.materialized_height(address) else {
@@ -4540,6 +4555,8 @@ impl ArchiveAppShardIngest {
     /// for shards this archive holds frames of, so a voter missing a new or
     /// stopped shard's frames declined its header for good. Publishing the
     /// shard makes the ingest take its frames ([`TrackedShards::tracks`]).
+    /// A header whose frame is held inside a folded run is read back, so the
+    /// next check follows its chain ([`Self::enter_folded_run_at`]).
     /// Returns how many frames were asked for.
     pub fn ask_for_vote(
         &mut self,
@@ -4550,6 +4567,7 @@ impl ArchiveAppShardIngest {
         let last = self.materialized_height(address)?;
         let held = self.held_through_committed(address, last);
         self.publish_run(address, last, held);
+        self.enter_folded_run_at(address, through);
         if through <= held || (empty && through == held + 1) {
             return Ok(0);
         }
@@ -5464,6 +5482,10 @@ struct HeldBodiesInner {
     /// What a voter's view capture answers, for tests of an unreadable view.
     #[cfg(test)]
     view_error: Option<ViewError>,
+    /// What happens to the record while a check reads GLOBAL's records, for
+    /// tests ([`HeldBodies::check`]).
+    #[cfg(test)]
+    before_reread: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// The identity of a copy held above a shard's cursor ([`HeldBodies`]), the
@@ -5548,7 +5570,7 @@ impl HeldBodies {
     /// the header, so no other user of the record waits.
     fn check(&self, need: &ShardBodyNeed) -> Option<Result<HeldRun, HeldMismatch>> {
         let below = need.frame_number.checked_sub(1);
-        let (run, mut found, own, global) = {
+        let (mut run, mut found, own, global) = {
             let inner = self.lock();
             let run = *inner.runs.get(&need.address)?;
             let copies = inner.held_copies(&need.address);
@@ -5565,8 +5587,12 @@ impl HeldBodies {
         };
         if let (Some((below, parent)), Some(global)) = (own, global.as_ref()) {
             if let Some(link) = session_links::opening(global, &need.address, below, parent) {
+                #[cfg(test)]
+                self.run_before_reread();
                 let inner = self.lock();
-                let run = *inner.runs.get(&need.address)?;
+                // Ingest may have published meanwhile: every answer from
+                // here on is over this run.
+                run = *inner.runs.get(&need.address)?;
                 let mut links = inner.vote_links(need);
                 links.own = Some(((below, parent), link));
                 let copies = inner.held_copies(&need.address);
@@ -5610,6 +5636,16 @@ impl HeldBodies {
         })
     }
 
+    /// Run what a test put between the two reads of the record in
+    /// [`Self::check`].
+    #[cfg(test)]
+    fn run_before_reread(&self) {
+        let publish = self.lock().before_reread.take();
+        if let Some(publish) = publish {
+            publish();
+        }
+    }
+
     /// The record, also after a holder panicked.
     fn lock(&self) -> std::sync::MutexGuard<'_, HeldBodiesInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -5646,25 +5682,24 @@ impl HeldBodies {
                 crate::inclusion_summary::note_behind(address, gap);
             }
         }
-        if inner.wanted.len() < MAX_WANTED_SHARDS || inner.wanted.contains_key(address) {
-            let wanted = inner
-                .wanted
-                .entry(address.to_vec())
-                .or_insert((through, empty));
-            if through > wanted.0 {
-                *wanted = (through, empty);
-            }
-        }
+        inner.want(address, through, empty);
         None
     }
 
     /// [`Self::frames_held`] for a GLOBAL proposal's header `need`, held as
     /// the frame the header names ([`Self::held_for_vote`]): a leader does
     /// not propose a header whose frame, or a parent below it, this archive
-    /// holds as another frame, as its own voter would decline it.
+    /// holds as another frame, as its own voter would decline it. One it
+    /// cannot tell of is left for the ingest to look into, as one whose
+    /// bodies it lacks: of a shard no frame arrives for, nothing else reads
+    /// the copies off the record back.
     pub fn frames_held_for(&self, need: &ShardBodyNeed) -> Option<u64> {
         let checked = self.check(need);
-        if matches!(checked, Some(Err(_))) {
+        if let Some(Err(mismatch)) = checked {
+            if matches!(mismatch, HeldMismatch::Unknown(_)) {
+                self.lock()
+                    .want(&need.address, need.frame_number, need.empty);
+            }
             return None;
         }
         // Only the run checked counts: one published since was not.
@@ -5767,6 +5802,15 @@ impl HeldBodies {
             .map_or((false, false), |(last, run)| {
                 (run.first < number, last > number)
             })
+    }
+
+    /// A header of frame `number` of `address`, held as the frame with
+    /// `identity`, enters the folded run holding it there
+    /// ([`FoldedRuns::enter_at`]).
+    fn enter_run_at(&self, address: &[u8], number: u64, identity: [u8; 32]) {
+        if let Some(folded) = self.lock().folded.get_mut(address) {
+            folded.enter_at(number, identity);
+        }
     }
 
     /// The lowest frames of `address` above `cursor` through `through`, held,
@@ -5999,9 +6043,9 @@ struct HeldCopies<'a> {
     folded: Option<&'a FoldedRuns>,
 }
 
-/// A held copy, or a folded run entered at its last frame: that frame's
-/// identity, and the lowest frame reached from it by links already checked,
-/// with the parent that one names.
+/// A held copy, or a folded run entered at its last frame or where a vote
+/// asked: that frame's identity, and the lowest frame reached from it by
+/// links already checked, with the parent that one names.
 #[derive(Clone, Copy)]
 struct Linked {
     identity: [u8; 32],
@@ -6013,7 +6057,8 @@ struct Linked {
 
 impl HeldCopies<'_> {
     /// What is on record at frame `number`; `None` inside a folded run,
-    /// whose frames have no identity of their own on record.
+    /// whose frames have no identity of their own on record but where a vote
+    /// asked ([`FoldedRuns::enter_at`]).
     fn at(&self, number: u64) -> Option<Linked> {
         if let Some(copy) = self.copies.and_then(|copies| copies.get(&number)) {
             return Some(Linked {
@@ -6024,7 +6069,7 @@ impl HeldCopies<'_> {
                 parent: copy.parent,
             });
         }
-        let run = self.folded.and_then(|folded| folded.ending_at(number))?;
+        let run = self.folded.and_then(|folded| folded.entered_at(number))?;
         Some(Linked {
             identity: run.identity,
             committed: false,
@@ -6212,6 +6257,21 @@ impl HeldCopy {
 }
 
 impl HeldBodiesInner {
+    /// Leave a header of `address` at `through` for the ingest to look into
+    /// ([`ArchiveAppShardIngest::look_into_wanted`]); the highest of a shard
+    /// stands.
+    fn want(&mut self, address: &[u8], through: u64, empty: bool) {
+        if self.wanted.len() < MAX_WANTED_SHARDS || self.wanted.contains_key(address) {
+            let wanted = self
+                .wanted
+                .entry(address.to_vec())
+                .or_insert((through, empty));
+            if through > wanted.0 {
+                *wanted = (through, empty);
+            }
+        }
+    }
+
     fn held_copies(&self, address: &[u8]) -> HeldCopies<'_> {
         HeldCopies {
             copies: self.copies.get(address),
