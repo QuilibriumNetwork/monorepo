@@ -78,6 +78,7 @@ pub(crate) fn scope_label(phase: u8, bits: &[bool]) -> String {
         1 => "vertex removes",
         2 => "hyperedge adds",
         3 => "hyperedge removes",
+        quil_hypergraph::crdt::SYNC_INSTALL_SCOPE => "unfinished install",
         _ => "held sync",
     };
     format!("{phase} at depth {}", bits.len())
