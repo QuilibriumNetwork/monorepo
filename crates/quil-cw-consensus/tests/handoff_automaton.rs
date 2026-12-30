@@ -819,6 +819,250 @@ fn verified_seals_report_whether_they_share_this_members_state_roots() {
     assert_eq!(*votes.lock().unwrap(), vec![true, false]);
 }
 
+/// An empty phase as a member that dropped the other shards' leaves may read
+/// it, and as one that holds them may.
+const EMPTY_FORMS: [[u8; 32]; 2] = [[0; 32], quil_forest::subtree_proof::EMPTY_ROOT];
+
+/// [`session`] of a part of an application, whose empty phases have two forms.
+fn part_session() -> (Session, Vec<FalconPrivateKey>) {
+    let (mut session, keys) = session();
+    session.filter = quil_forest::encode_shard_bit_path(&[2; 32], &[false, true, false]);
+    (session, keys)
+}
+
+/// The closing checkpoint above `session`'s base, as a member reads it whose
+/// second phase has the root `second`.
+fn closing_tip(session: &Session, second: [u8; 32]) -> AuthorizedParent {
+    let mut tip = genesis(session);
+    tip.checkpoint.frame += 3;
+    tip.checkpoint.view = 11;
+    tip.checkpoint.digest = [9; 32];
+    tip.checkpoint.state_roots[1] = second;
+    tip.closing_request = Some([8; 32]);
+    tip
+}
+
+/// A member of `session` at [`closing_tip`], the seal bodies it holds, and
+/// whether each seal it verified shares its state roots.
+struct Sealer {
+    proposer: HandoffProposer,
+    bodies: BlockStore,
+    votes: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Sealer {
+    fn new(session: &Session, second: [u8; 32]) -> Self {
+        let state = Arc::new(Mutex::new(Some(closing_tip(session, second))));
+        let bodies = BlockStore::new();
+        let votes = Arc::new(Mutex::new(Vec::new()));
+        let record = votes.clone();
+        let proposer = HandoffProposer::new(
+            Arc::new(DataProposer),
+            session.clone(),
+            reader(state.clone()),
+        )
+        .unwrap()
+        .with_seal_parents(bodies.clone(), reader(state))
+        .with_checkpoint_votes(Some(Arc::new(move |agreed| {
+            record.lock().unwrap().push(agreed)
+        })));
+        Self {
+            proposer,
+            bodies,
+            votes,
+        }
+    }
+
+    fn proposes(&self, context: ProposalContext) -> Option<Seal> {
+        let (digest, bytes) = self.proposer.propose_with_context(context)?;
+        let seal = Seal::decode(&bytes).unwrap();
+        assert_eq!(seal.digest(), digest.0);
+        Some(seal)
+    }
+
+    fn signs(&self, context: ProposalContext, seal: &Seal) -> bool {
+        self.proposer
+            .verify_with_context(context, Digest(seal.digest()), Some(seal.encode()))
+    }
+
+    fn holds(&self, seal: &Seal) {
+        self.bodies.seal(Digest(seal.digest()), seal.encode());
+    }
+}
+
+/// View `view` above the notarized `seal`.
+fn child(session: &Session, seal: &Seal, view: u64) -> ProposalContext {
+    ProposalContext {
+        epoch: session.generation,
+        view,
+        parent_view: seal.view,
+        parent: Digest(seal.digest()),
+        leader: None,
+    }
+}
+
+/// Members that hold one checkpoint read an empty phase of it in the form
+/// their siblings give. Each signs the seal its leader built, in the leader's
+/// bytes, and counts it as sharing its state.
+#[test]
+fn a_seal_is_signed_in_the_empty_form_of_its_leader() {
+    let (session, _) = part_session();
+    for (leads, votes) in [(0, 1), (1, 0)] {
+        let (leads, votes) = (EMPTY_FORMS[leads], EMPTY_FORMS[votes]);
+        let ctx = context(&session, &closing_tip(&session, leads), 13);
+        let voter = Sealer::new(&session, votes);
+        let seal = Sealer::new(&session, leads).proposes(ctx).unwrap();
+        assert_eq!(seal.checkpoint.state_roots[1], leads);
+        assert!(
+            voter.signs(ctx, &seal),
+            "VALID-SEAL-REFUSED: the leader's empty phase is {leads:?}"
+        );
+        assert_eq!(
+            *voter.votes.lock().unwrap(),
+            vec![true],
+            "SHARED-STATE-MISCOUNTED: the leader's empty phase is {leads:?}"
+        );
+        // Never the voter's own form under the leader's bytes.
+        let own = voter.proposes(ctx).unwrap();
+        assert_ne!(own.digest(), seal.digest());
+        assert!(!voter.proposer.verify_with_context(
+            ctx,
+            Digest(own.digest()),
+            Some(seal.encode())
+        ));
+    }
+}
+
+/// A re-seal repeats the notarized seal's own bytes whichever form its leader
+/// and voters read, so every later one still ends at that seal. A member that
+/// never held the seal's body recognises it in either form.
+#[test]
+fn a_re_seal_keeps_the_empty_form_of_the_notarized_seal() {
+    let (session, _) = part_session();
+    for (first, other) in [(0, 1), (1, 0)] {
+        let (first, other) = (EMPTY_FORMS[first], EMPTY_FORMS[other]);
+        let ctx = context(&session, &closing_tip(&session, first), 13);
+        let sealed = Sealer::new(&session, first);
+        let seal = sealed.proposes(ctx).unwrap();
+        sealed.holds(&seal);
+        let leader = Sealer::new(&session, other);
+        leader.holds(&seal);
+
+        let next = child(&session, &seal, 20);
+        let reseal = leader.proposes(next);
+        assert!(reseal.is_some(), "NO-RE-SEAL: its empty phase is {first:?}");
+        let reseal = reseal.unwrap();
+        let expected = Seal {
+            view: 20,
+            checkpoint: Checkpoint {
+                view: 13,
+                ..seal.checkpoint.clone()
+            },
+            ..seal.clone()
+        };
+        assert_eq!(reseal, expected, "RE-SEAL-FORM-CHANGED: over {first:?}");
+        assert!(sealed.signs(next, &reseal), "the seal's own leader signs");
+        assert!(leader.signs(next, &reseal));
+        assert_eq!(*leader.votes.lock().unwrap(), vec![true]);
+
+        // Without the seal's body.
+        let unheld = Sealer::new(&session, other);
+        assert!(
+            unheld.signs(next, &reseal),
+            "SEAL-NOT-RECOGNISED: its empty phase is {first:?}"
+        );
+        assert_eq!(unheld.proposes(next), Some(reseal.clone()));
+
+        // A re-seal in the member's own form is not the notarized seal's.
+        let mut changed = reseal.clone();
+        changed.checkpoint.state_roots[1] = other;
+        assert!(!leader.signs(next, &changed));
+
+        // A re-seal of the re-seal.
+        sealed.holds(&reseal);
+        leader.holds(&reseal);
+        let last = child(&session, &reseal, 24);
+        let again = sealed.proposes(last).unwrap();
+        assert_eq!(again.checkpoint.state_roots, seal.checkpoint.state_roots);
+        assert!(leader.signs(last, &again));
+    }
+}
+
+/// A phase that holds leaves never passes for an empty one, nor an empty one
+/// for it, in a seal, a re-seal or a seal known by its digest alone; and an
+/// empty form in one phase excuses no other difference.
+#[test]
+fn a_seal_never_takes_a_phase_with_leaves_for_an_empty_one() {
+    let (session, _) = part_session();
+    let leaves = [5; 32];
+    for empty in EMPTY_FORMS {
+        for (sealed, held) in [(empty, leaves), (leaves, empty)] {
+            let ctx = context(&session, &closing_tip(&session, sealed), 13);
+            let leader = Sealer::new(&session, sealed);
+            let seal = leader.proposes(ctx).unwrap();
+            let voter = Sealer::new(&session, held);
+            assert!(
+                !voter.signs(ctx, &seal),
+                "LEAVES-TAKEN-FOR-EMPTY: sealed {sealed:?}, held {held:?}"
+            );
+            assert_eq!(*voter.votes.lock().unwrap(), vec![false]);
+
+            leader.holds(&seal);
+            let next = child(&session, &seal, 20);
+            let reseal = leader.proposes(next).unwrap();
+            let unheld = Sealer::new(&session, held);
+            voter.holds(&seal);
+            for member in [&voter, &unheld] {
+                assert!(
+                    !member.signs(next, &reseal),
+                    "LEAVES-TAKEN-FOR-EMPTY: re-seal of {sealed:?}, held {held:?}"
+                );
+                assert_eq!(member.proposes(next), None);
+            }
+        }
+    }
+
+    let ctx = context(&session, &closing_tip(&session, EMPTY_FORMS[0]), 13);
+    let seal = Sealer::new(&session, EMPTY_FORMS[0]).proposes(ctx).unwrap();
+    for field in 0..5 {
+        let mut changed = seal.clone();
+        match field {
+            0 => changed.checkpoint.frame += 1,
+            1 => changed.checkpoint.view += 1,
+            2 => changed.checkpoint.digest[0] ^= 1,
+            3 => changed.checkpoint.history_root[0] ^= 1,
+            _ => changed.checkpoint.state_roots[2] = EMPTY_FORMS[1],
+        }
+        let voter = Sealer::new(&session, EMPTY_FORMS[1]);
+        assert!(!voter.signs(ctx, &changed), "field {field}");
+    }
+}
+
+/// A whole application has no siblings: zeros there mean a phase never
+/// committed, which an emptied one is not.
+#[test]
+fn a_seal_keeps_an_emptied_application_apart_from_one_never_committed() {
+    let (session, _) = session();
+    let [never, emptied] = EMPTY_FORMS;
+    for (sealed, held, signs) in [(never, emptied, false), (emptied, never, true)] {
+        let ctx = context(&session, &closing_tip(&session, sealed), 13);
+        let leader = Sealer::new(&session, sealed);
+        let seal = leader.proposes(ctx).unwrap();
+        leader.holds(&seal);
+        let voter = Sealer::new(&session, held);
+        assert_eq!(
+            voter.signs(ctx, &seal),
+            signs,
+            "WHOLE-FORM-MISJUDGED: sealed {sealed:?}, held {held:?}"
+        );
+        let next = child(&session, &seal, 20);
+        let reseal = leader.proposes(next).unwrap();
+        assert_eq!(voter.signs(next, &reseal), signs, "without its body");
+        voter.holds(&seal);
+        assert_eq!(voter.signs(next, &reseal), signs, "with its body");
+    }
+}
+
 #[test]
 fn unauthorized_genesis_and_malformed_seals_cannot_be_proposed_or_voted() {
     let (session, _) = session();
@@ -876,6 +1120,8 @@ impl FrameSink for NoopSink {
 struct Finalizer {
     node: usize,
     session: Session,
+    /// The roots this member reads for the frame it finalized.
+    roots: [[u8; 32]; 4],
     state: Arc<Mutex<Option<AuthorizedParent>>>,
     tx: mpsc::UnboundedSender<(usize, Seal, Vec<u8>)>,
 }
@@ -908,7 +1154,7 @@ impl FrameFinalizer for Finalizer {
                 frame: self.session.base_frame + 1,
                 view,
                 digest: digest.0,
-                state_roots: [[10; 32]; 4],
+                state_roots: self.roots,
                 history_root: [11; 32],
             };
             parent.closing_request = Some([8; 32]);
@@ -918,7 +1164,25 @@ impl FrameFinalizer for Finalizer {
 
 #[test]
 fn four_member_simplex_finalizes_a_terminal_seal_after_nullified_views() {
-    let (session, keys) = session();
+    finalizes_one_terminal_seal(session(), [[[10; 32]; 4]; 2]);
+}
+
+/// Half the committee reads an empty phase of the sealed frame as zeros, half
+/// as the placeholder. Neither half is a quorum, so the one certificate holds
+/// votes of both over the leader's bytes, and GLOBAL's check (`verify_seal`,
+/// in [`Finalizer`]) takes those.
+#[test]
+fn a_committee_split_over_an_empty_form_finalizes_one_seal() {
+    let roots = EMPTY_FORMS.map(|empty| [[10; 32], empty, [10; 32], empty]);
+    finalizes_one_terminal_seal(part_session(), roots);
+}
+
+/// A committee whose members read the sealed frame's roots as `roots` in turn
+/// finalizes one seal of it, which nothing extends.
+fn finalizes_one_terminal_seal(
+    (session, keys): (Session, Vec<FalconPrivateKey>),
+    roots: [[[u8; 32]; 4]; 2],
+) {
     let participants: Vec<_> = keys.iter().map(|k| k.public_key()).collect();
     let set: Set<_> = participants.clone().try_into().unwrap();
     let schemes: Vec<_> = keys
@@ -1000,6 +1264,7 @@ fn four_member_simplex_finalizes_a_terminal_seal_after_nullified_views() {
             let finalizer = Arc::new(Finalizer {
                 node,
                 session: session.clone(),
+                roots: roots[node % 2],
                 state,
                 tx: tx.clone(),
             });

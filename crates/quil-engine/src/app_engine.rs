@@ -17656,7 +17656,9 @@ pub(crate) fn build_requests_root_check(
                     if local.is_empty() {
                         local = zero.clone();
                     }
-                    if local != header.state_roots[i] {
+                    // An empty phase in either form, as the replay takes it:
+                    // the form follows from the siblings a member holds.
+                    if !holds_phase_root(&filter_for_verify, &local, &header.state_roots[i]) {
                         tracing::debug!(
                             frame = n,
                             phase = i,

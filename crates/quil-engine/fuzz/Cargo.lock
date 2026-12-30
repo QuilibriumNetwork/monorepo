@@ -5279,6 +5279,7 @@ dependencies = [
  "governor",
  "libc",
  "quil-crypto",
+ "quil-forest",
  "quil-types",
  "rand 0.8.5",
  "rand_core 0.10.1",
