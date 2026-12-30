@@ -7,6 +7,7 @@ use crate::global_proof_lane::{GlobalProofLane, LaneVerdict};
 use crate::leader_provider::{ConfidentialGate, REFUSED_HERE};
 use quil_execution::manager::NOT_VERIFIED_HERE_YET;
 use quil_execution::token_intrinsic::{config, constants, conversions, materialize};
+use quil_lattice_ct::confidential::coin_tree::RootRecord;
 use quil_types::proto::global::{message_request::Request, MessageBundle, MessageRequest};
 
 /// A token anyone may mint for free, not deployed yet: the paid bundle that
@@ -524,6 +525,9 @@ mod missed_tests;
 #[path = "frame_materializer_vote_rule_tests.rs"]
 mod vote_rule_tests;
 
+#[path = "frame_materializer_lost_state_tests.rs"]
+mod lost_state_tests;
+
 /// An unfinalized ancestor deploys a token and mints on it. The published
 /// state has no such token, yet the queued mint is verified.
 #[test]
@@ -607,16 +611,17 @@ fn a_vote_past_a_failed_worker_starts_from_the_ancestors_below_it() {
     );
 }
 
-/// A transfer on the root QUIL has once `shield` executed in frame 1, read
-/// from a node of its own that executed it.
+/// A transfer on the root QUIL has once `shield` executed in frame 1.
 fn transfer_after(shield: &[u8]) -> Vec<u8> {
+    transfer_on(&root_after(shield))
+}
+
+/// The root QUIL has once `shield` executed in frame 1, read from a node of
+/// its own that executed it.
+fn root_after(shield: &[u8]) -> RootRecord {
     use quil_execution::{hypergraph_state::HypergraphState, token_intrinsic::global_accumulator};
     use quil_lattice_ct::confidential::{
-        address::RecipientAddress,
-        coin_tree::{RootRecord, ROOT_RECORD_BYTES},
-        memo::create_output,
-        relation::membership::{RecipientSecret, IDENTITY_BYTES},
-        transfer::{parameter_context, Transfer, TransferStatement},
+        coin_tree::ROOT_RECORD_BYTES, transfer::parameter_context,
     };
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("release"), b"").unwrap();
@@ -631,7 +636,19 @@ fn transfer_after(shield: &[u8]) -> Vec<u8> {
         .expect("the shield published a root");
     let context = parameter_context(&network(), &APPLICATION);
     // The history leads with its version (8 bytes), then the current root.
-    let current = RootRecord::decode(&history[8..8 + ROOT_RECORD_BYTES], &context).unwrap();
+    RootRecord::decode(&history[8..8 + ROOT_RECORD_BYTES], &context).unwrap()
+}
+
+/// A transfer on `current` with one output: each one made has its own, so its
+/// own address.
+fn transfer_on(current: &RootRecord) -> Vec<u8> {
+    use quil_lattice_ct::confidential::{
+        address::RecipientAddress,
+        memo::create_output,
+        relation::membership::{RecipientSecret, IDENTITY_BYTES},
+        transfer::{parameter_context, Transfer, TransferStatement},
+    };
+    let context = parameter_context(&network(), &APPLICATION);
     let recipient = RecipientSecret::from_seed(&context, &[0x43; 32]);
     let address = RecipientAddress::new(&context, &recipient, &[7; 1158]).unwrap();
     let mut proof = vec![0; 40];
@@ -641,7 +658,7 @@ fn transfer_after(shield: &[u8]) -> Vec<u8> {
             network: network(),
             application: APPLICATION,
             depth: current.depth,
-            root: current.root,
+            root: current.root.clone(),
             images: vec![[0x21; IDENTITY_BYTES]],
             outputs: vec![create_output(&context, &address, 256).unwrap().output],
             fee: FEE,

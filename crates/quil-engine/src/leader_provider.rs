@@ -932,7 +932,8 @@ impl GlobalLeaderProvider {
             QuilError::Consensus(format!(
                 "cannot produce frame {frame_number}: a global bucket root cannot be read \
                  ({error}); the next leader turn reads it again; check the store's disk, and \
-                 restore the store from a healthy archive if it stays"
+                 restore the store from a healthy archive if it stays: {}",
+                quil_forest::restore_keeps!()
             ))
         })
     }

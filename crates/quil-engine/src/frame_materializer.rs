@@ -650,9 +650,12 @@ const PROOF_WORKER_TIMEOUT_STUCK_RUNBOOK: &str = "GLOBAL execution of this frame
 /// Never to remove a damaged marker: the pass would run again on a state it
 /// may already have changed, and evict more than the network did (evictions
 /// are capped per pass).
-const BOUNDARY_PASS_RUNBOOK: &str = "fix the store fault the error names; GLOBAL execution \
-    retries in place. A malformed boundary pass marker does not clear: stop the node and \
-    resync its GLOBAL state from another archive";
+const BOUNDARY_PASS_RUNBOOK: &str = concat!(
+    "fix the store fault the error names; GLOBAL execution retries in place. A malformed \
+     boundary pass marker does not clear: stop the node and restore its store from another \
+     archive: ",
+    quil_forest::restore_keeps!()
+);
 
 /// What [`FrameMaterializer::retry_held_boundary_pass`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]

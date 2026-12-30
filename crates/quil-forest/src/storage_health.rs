@@ -252,6 +252,20 @@ fn corruption_next_step_as(role: Option<StoreRole>, archive: bool) -> String {
     )
 }
 
+/// What a node keeps of its own when its store is restored from another
+/// archive's: the end of every text that tells an operator to do that. A
+/// member signs again only from its own journal, whose vote ledger names what
+/// it signed; one that finds none, an old one or another store's starts
+/// without signing until it is past those votes. A macro, so a `concat!` can
+/// take it.
+#[macro_export]
+macro_rules! restore_keeps {
+    () => {
+        "keep this archive's own consensus journal (every cw-* entry of the store directory) and keys, \
+         and copy only the rest"
+    };
+}
+
 /// What the operator does about a store of `role` whose content is damaged
 /// so that a start or restart meets the damage again. A regular node syncs
 /// the store again; an archive has no node to sync from and gets a sound copy
@@ -266,9 +280,10 @@ fn damaged_state_next_step_as(role: Option<StoreRole>, archive: bool) -> String 
     }
     format!(
         "stop the node, keep a copy of {} directory ({}), restore it from a backup or from a healthy \
-         archive and start the node; check the RAM and the disk",
+         archive ({}) and start the node; check the RAM and the disk",
         store_of(role),
-        store_location(role)
+        store_location(role),
+        restore_keeps!()
     )
 }
 
@@ -2128,6 +2143,28 @@ mod tests {
             assert!(
                 !archive.contains("aside") && !archive.contains("sync"),
                 "archive_told_to_resync: {role:?}: {archive}"
+            );
+            assert!(
+                archive.contains(restore_keeps!()),
+                "archive_told_to_copy_all: {role:?}: {archive}"
+            );
+        }
+    }
+
+    /// The text names the three things an operator decides by: the journal,
+    /// where it is, and the keys.
+    #[test]
+    fn a_restore_from_another_archive_keeps_the_journal_and_the_keys() {
+        for part in [
+            "keep this archive's own consensus journal",
+            "every cw-* entry of the store directory",
+            "and keys",
+            "copy only the rest",
+        ] {
+            assert!(
+                restore_keeps!().contains(part),
+                "{part}: {}",
+                restore_keeps!()
             );
         }
     }

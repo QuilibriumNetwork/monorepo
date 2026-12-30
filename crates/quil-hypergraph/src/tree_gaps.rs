@@ -120,10 +120,17 @@ impl TreeGapLog {
                 };
                 let advice = match why {
                     Unproven::LeavesUnread(_) => {
-                        "it reads the leaves again by itself; check the disk first, and restore \
-                         its store from a healthy archive only if they still cannot be read"
+                        concat!(
+                            "it reads the leaves again by itself; check the disk first, and \
+                             restore its store from a healthy archive only if they still cannot \
+                             be read: ",
+                            quil_forest::restore_keeps!()
+                        )
                     }
-                    _ => "restore its store from a healthy archive",
+                    _ => concat!(
+                        "restore its store from a healthy archive: ",
+                        quil_forest::restore_keeps!()
+                    ),
                 };
                 tracing::error!(
                     frame,

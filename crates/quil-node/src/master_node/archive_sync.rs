@@ -601,8 +601,12 @@ async fn global_recovery_head(
 ) -> Option<Option<quil_types::proto::global::GlobalFrame>> {
     use quil_types::store::ClockStore as _;
     store_until_ok(
-        "reading the GLOBAL head (this member joins no GLOBAL consensus until it reads; if it is \
-         damaged, replace this node's store with a synced one)",
+        concat!(
+            "reading the GLOBAL head (this member joins no GLOBAL consensus until it reads; if it \
+             is damaged, restore this node's store from a healthy archive: ",
+            quil_forest::restore_keeps!(),
+            ")"
+        ),
         cancel,
         || match clock_store.get_latest_global_clock_frame() {
             Err(quil_types::error::QuilError::NotFound(_)) => Ok(None),
@@ -670,8 +674,12 @@ async fn durable_global_cursor(
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Option<u64> {
     store_until_ok(
-        "reading the GLOBAL materialization cursor (this archive executes no GLOBAL frame until \
-         it reads; if it is damaged, replace this node's store with a synced one)",
+        concat!(
+            "reading the GLOBAL materialization cursor (this archive executes no GLOBAL frame \
+             until it reads; if it is damaged, restore this node's store from a healthy archive: ",
+            quil_forest::restore_keeps!(),
+            ")"
+        ),
         cancel,
         || clock_store.global_materialized_cursor(),
     )
@@ -1056,8 +1064,11 @@ fn execution_refuses(frame: &quil_types::proto::global::GlobalFrame) -> bool {
             attempts,
             frame = number,
             scope = "this node",
-            action = "restore this store from an archive that executed past this frame, and \
-                      report it: a record held with other requests is not fetched again",
+            action = concat!(
+                "report it, as a record held with other requests is not fetched again, and restore \
+                 this store from an archive that executed past this frame: ",
+                quil_forest::restore_keeps!()
+            ),
             "{reason}"
         );
     }
@@ -1189,16 +1200,18 @@ impl RecordWait {
                 );
             }
             if record < floor {
-                return stop(
+                return stop(concat!(
                     "no archive serves a record that old: restore this store from an archive \
-                     that executed past the frame",
-                );
+                     that executed past the frame: ",
+                    quil_forest::restore_keeps!()
+                ));
             }
             if readable_record_above(&self.clock, record).is_none() {
-                return stop(
+                return stop(concat!(
                     "no record above it reads either, so none can be fetched and checked: \
-                     restore this store from an archive that executed past the frame",
-                );
+                     restore this store from an archive that executed past the frame: ",
+                    quil_forest::restore_keeps!()
+                ));
             }
         }
         self.stop_for_an_unrepaired_record(m, awaited)?;
@@ -1254,10 +1267,11 @@ impl RecordWait {
                 return Err(quil_types::error::QuilError::ExecutionUnavailable(format!(
                     "GLOBAL frame {frame} waits for the record of GLOBAL frame {unread}, which was \
                      fetched and stored and still does not read ({error}): {}; if it stops here \
-                     again, restore this store from an archive that executed past the frame",
+                     again, restore this store from an archive that executed past the frame: {}",
                     quil_forest::storage_health::corruption_next_step(Some(
                         quil_forest::StoreRole::Master
-                    ))
+                    )),
+                    quil_forest::restore_keeps!()
                 )));
             }
         }
@@ -1412,7 +1426,8 @@ impl ReconcileRefusal {
                 %change,
                 "archive prover root diverged, but reconciling would move execution past \
                  a shard-grid change it never executed; not reconciling — restore this \
-                 archive's store from a healthy archive"
+                 archive's store from a healthy archive: {}",
+                quil_forest::restore_keeps!()
             ),
         }
     }
@@ -2456,8 +2471,11 @@ async fn backfill_execution_gaps(
             unserved = frame,
             retry_secs = wait.as_secs(),
             scope = "this node",
-            action = "check that this archive reaches an archive holding the unserved frame; \
-                      if none holds it, restore this store from an archive that executed past it",
+            action = concat!(
+                "check that this archive reaches an archive holding the unserved frame; if none \
+                 holds it, restore this store from an archive that executed past it: ",
+                quil_forest::restore_keeps!()
+            ),
             "GLOBAL execution waits for a frame record no known archive served"
         );
         *unserved = Some(UnservedRecord {
@@ -4207,7 +4225,8 @@ fn warn_undecodable_tip(
             shard_frame = header.frame_number,
             global_frame,
             error = %error,
-            "archive ingest: this node's hypergraph store holds a session tip record that does not decode, so the shard does not move through the session's headers, as this node's GLOBAL execution refuses them; check the store's disk for errors and resync the store if it persists (logged once per session until restart)"
+            "archive ingest: this node's hypergraph store holds a session tip record that does not decode, so the shard does not move through the session's headers, as this node's GLOBAL execution refuses them; check the store's disk for errors and, if it persists, restore the store from a healthy archive: {} (logged once per session until restart)",
+            quil_forest::restore_keeps!()
         );
     }
 }
