@@ -2171,6 +2171,196 @@ fn a_seal_brings_the_drain_headers_global_never_executed() {
     handoff::set_presence_report_frame_for_thread(None);
 }
 
+/// A seal's drain header reports what an executed header does. An attestation
+/// of an orphaned block that GLOBAL cannot apply is skipped alone, with its
+/// warning: the header's coins are recorded and the seal closes its session.
+/// Refusing the seal would keep the shard from its successor, as no drain can
+/// leave the header out.
+#[test]
+fn a_seal_applies_a_drain_header_whose_orphan_attestation_is_refused() {
+    use quil_execution::token_intrinsic::{
+        coin_blocks, global_accumulator, global_commit,
+        shard_accumulator::{BlockAttestation, ShardReport, SubtreeReport},
+    };
+    use quil_lattice_ct::confidential::relation::membership::{Node, NODE_BYTES};
+    use quil_types::execution::ShardPath;
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    std::env::set_var("QUIL_ORPHAN_REPLACE_FRAME", "0");
+    handoff::set_seal_drain_frame_for_thread(Some(0));
+    const APP: [u8; 32] = [7; 32];
+    let output = |n: u8| {
+        let mut address = [n; 32];
+        address[0] = 0b0000_0100;
+        address
+    };
+    let holder: Vec<bool> = "00000100".chars().map(|bit| bit == '1').collect();
+    let mut sibling = holder.clone();
+    sibling[7] = true;
+    let keys = keys();
+    let source = session(&keys, quil_forest::encode_shard_bit_path(&APP, &holder));
+    let fixture = Fixture::new(&source);
+    let intrinsic = fixture.intrinsic();
+    handoff::initialize(&fixture.state, 2, &source).unwrap();
+
+    // Three outputs committed to a seven-bit block, which a split to eight
+    // bits orphans: the sealed shard holds its records.
+    let committed = global_commit::commit_entry(
+        &fixture.state,
+        2,
+        &APP,
+        &global_commit::SpendEntry {
+            kind: 0x0512,
+            tx_id: [1; 32],
+            source_frame: 1,
+            context: [8; 32],
+            root_digest: None,
+            consumptions: vec![[1; 32]],
+            outputs: vec![output(2), output(3), output(4)],
+            escrow_create: None,
+            escrow_claim: None,
+            fee: 5,
+            settlement: None,
+        },
+        ShardPath::from_bits(&holder[..7]),
+    )
+    .unwrap();
+    assert!(
+        matches!(committed, global_commit::Outcome::Committed { .. }),
+        "setup: {committed:?}"
+    );
+    let block = coin_blocks::block_for_address(7, &output(2)).unwrap();
+    global_commit::raise_placement_width(&fixture.state, 2, &APP, 8).unwrap();
+    global_commit::reconcile_orphans(
+        &fixture.state,
+        2,
+        &APP,
+        &[holder.clone(), sibling],
+        &[holder[..7].to_vec()],
+    )
+    .unwrap();
+    commit(&fixture.state, 2);
+    let orphan_state = || {
+        (
+            global_commit::orphan(&fixture.state, &APP, block).unwrap(),
+            global_commit::block_sequence(&fixture.state, &APP, block).unwrap(),
+        )
+    };
+    let before = orphan_state();
+    assert!(
+        matches!(before, (Some(orphan), 3) if !orphan.moved),
+        "setup: {before:?}"
+    );
+
+    // The session's one frame attests a coin more than was committed.
+    let root = Node::from_bytes(&[1; NODE_BYTES]).unwrap();
+    let mut frame = first_frame(&source, &keys);
+    let header = frame.header.as_mut().unwrap();
+    header.accumulator = ShardReport {
+        context: [8; 32],
+        subtrees: vec![SubtreeReport {
+            width: 8,
+            coins: 1,
+            root: root.clone(),
+        }],
+        attestations: vec![BlockAttestation {
+            block,
+            coins: 4,
+            escrows: 0,
+        }],
+    }
+    .encode()
+    .unwrap();
+    certify(header, &source, &keys, 0);
+    let mut drained = canonical(&frame);
+    drained.accumulator = frame.header.as_ref().unwrap().accumulator.clone();
+
+    let request = handoff::schedule(
+        &fixture.state,
+        4,
+        vec![source.filter.clone()],
+        vec![DesiredCommittee {
+            filter: source.filter.clone(),
+            members: session(&self::keys(), source.filter.clone()).members,
+        }],
+    )
+    .unwrap();
+    commit(&fixture.state, 4);
+    let seal = Seal {
+        request: request.id().unwrap(),
+        session: source.id().unwrap(),
+        view: 7,
+        checkpoint: Checkpoint {
+            frame: 1,
+            view: 5,
+            digest: quil_crypto::poseidon::hash_bytes_to_32(&drained.output).unwrap(),
+            state_roots: [[0; 32]; 4],
+            history_root: [0x66; 32],
+        },
+    };
+    let sealed = handoff::SealSubmission {
+        submission: CertificateSubmission {
+            certificate: sign(&source, &keys, 7, 5, seal.digest()),
+            seal,
+        },
+        drain: vec![drained.to_canonical_bytes().unwrap()],
+    }
+    .to_canonical_bytes()
+    .unwrap();
+
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let executed = tracing::subscriber::with_default(subscriber, || {
+        intrinsic.invoke_step(6, &sealed, &fixture.state)
+    });
+    if let Err(error) = executed {
+        panic!("SEAL REFUSED for its drain header's attestation: {error}");
+    }
+    commit(&fixture.state, 6);
+
+    let tip = handoff::session_tip(&fixture.state, &source.id().unwrap()).unwrap();
+    assert_eq!(tip.map(|tip| tip.frame), Some(1), "the header is executed");
+    assert_eq!(
+        handoff::head(&fixture.state, &source.filter)
+            .unwrap()
+            .unwrap()
+            .generation,
+        2,
+        "the seal authorized the successor"
+    );
+    assert_eq!(
+        global_accumulator::subtrees(&fixture.state, &APP).unwrap(),
+        vec![(8, holder, 1, root)],
+        "the header's report is recorded"
+    );
+    assert_eq!(orphan_state(), before, "the attestation is not applied");
+    let logged = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let warned: Vec<_> = logged
+        .lines()
+        .filter(|line| line.contains("orphaned coin blocks not re-placed as attested"))
+        .collect();
+    let reason = format!("block {block}: attested more than was committed to it");
+    assert!(
+        matches!(warned[..], [line] if line.contains("WARN") && line.contains(&reason)),
+        "one warning naming the block and why: {logged}"
+    );
+    handoff::set_seal_drain_frame_for_thread(None);
+}
+
 /// Sign `header`, anchored at its GLOBAL frame whose output is
 /// `anchor_output`, by `keys` under `session`, extending a frame certified
 /// at `parent_view`.

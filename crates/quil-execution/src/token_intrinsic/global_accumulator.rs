@@ -471,6 +471,82 @@ fn refuse_equivocation(recorded: &Subtree, reported: &SubtreeReport) -> Result<(
     Ok(())
 }
 
+/// The shards whose unplaced orphans have a line this epoch.
+struct EpochLines {
+    epoch: u64,
+    shards: std::collections::BTreeSet<Vec<u8>>,
+}
+
+impl EpochLines {
+    /// Whether `filter`'s first line of the epoch of `frame` is due.
+    fn due(&mut self, frame: u64, filter: &[u8]) -> bool {
+        let epoch = quil_types::consensus::epoch_for_frame(frame);
+        // A re-executed frame of an earlier epoch repeats what is known.
+        if epoch > self.epoch {
+            self.epoch = epoch;
+            self.shards.clear();
+        }
+        self.shards.insert(filter.to_vec())
+    }
+}
+
+/// Logging only.
+static UNPLACED_ORPHANS: std::sync::Mutex<EpochLines> = std::sync::Mutex::new(EpochLines {
+    epoch: 0,
+    shards: std::collections::BTreeSet::new(),
+});
+
+/// Apply the report's attestations of orphaned blocks. One that cannot be
+/// applied is logged and costs the header nothing: the shard repeats it in
+/// every report, so failing here would stop its rewards and relays for good.
+fn apply_attestations(
+    state: &HypergraphState,
+    frame: u64,
+    filter: &[u8],
+    application: &[u8; 32],
+    report: &ShardReport,
+) -> Result<()> {
+    use super::global_commit::{place_orphan, Attested};
+    let mut unplaced = Vec::new();
+    for attestation in &report.attestations {
+        let block = attestation.block;
+        match place_orphan(
+            state,
+            frame,
+            application,
+            block,
+            attestation.coins,
+            attestation.escrows,
+        )? {
+            Attested::Settled | Attested::Moved { missing: None } => {}
+            Attested::Moved {
+                missing: Some((outputs, sequence)),
+            } => unplaced.push(format!(
+                "block {block}: {outputs} outputs have no delivery record, first at \
+                 sequence {sequence}; the others moved"
+            )),
+            Attested::Refused(reason) => unplaced.push(format!("block {block}: {reason}")),
+        }
+    }
+    if !unplaced.is_empty()
+        && UNPLACED_ORPHANS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .due(frame, filter)
+    {
+        tracing::warn!(
+            frame,
+            filter = %hex::encode(filter),
+            orphans = %unplaced.join("; "),
+            scope = "outputs committed to this shard's orphaned coin blocks stay undelivered; \
+                     its header, rewards and relays are not affected",
+            repeat = "once per epoch and shard",
+            "orphaned coin blocks not re-placed as attested"
+        );
+    }
+    Ok(())
+}
+
 /// Record one certified header's accumulator report. Returns whether the
 /// application's canonical root changed.
 pub fn materialize_report(
@@ -483,16 +559,7 @@ pub fn materialize_report(
         return Ok(false);
     };
     refuse_early_attestations(frame, &report)?;
-    for attestation in &report.attestations {
-        super::global_commit::apply_orphan_attestation(
-            state,
-            frame,
-            &application,
-            attestation.block,
-            attestation.coins,
-            attestation.escrows,
-        )?;
-    }
+    apply_attestations(state, frame, filter, &application, &report)?;
     let (context, mut index) =
         read_index(state, &application)?.unwrap_or((report.context, Vec::new()));
     refuse_other_context(&context, &report)?;
