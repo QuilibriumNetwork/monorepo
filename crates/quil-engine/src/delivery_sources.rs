@@ -54,8 +54,9 @@ use crate::{
     outage::{Outage, OutageEvent},
 };
 
-/// How long one fetch may take before it counts as failed.
-const FETCH_DEADLINE: Duration = Duration::from_secs(30);
+/// How long one fetch may take before it counts as failed. What it has by
+/// then is lost, so a source that asks several archives ends before it.
+pub const FETCH_DEADLINE: Duration = Duration::from_secs(30);
 /// The wait before a source frame that could not be obtained is asked for
 /// again; it doubles with each further failure.
 const FIRST_RETRY: Duration = Duration::from_secs(20);

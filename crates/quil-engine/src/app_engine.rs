@@ -3852,14 +3852,17 @@ impl crate::cw_app_seams::AppConsensusTransport for EngineCwTransport {
     }
 }
 
-pub use crate::delivery_sources::wanted_in_global_frame;
+pub use crate::delivery_sources::{
+    wanted_in_global_frame, FETCH_DEADLINE as DELIVERY_FETCH_DEADLINE,
+};
 
 /// Fetches one whole GLOBAL frame by its number, for the operations of the
 /// deliveries it is the source of, whose ids it is given. Nothing vouches for
 /// the frame: an operation's id does for its bytes
 /// ([`crate::delivery_sources`]). So the source asks one archive after
 /// another until a frame holds them all ([`wanted_in_global_frame`]), and
-/// otherwise returns the best it was given.
+/// otherwise returns the best it was given, before [`DELIVERY_FETCH_DEADLINE`]
+/// drops the attempt.
 pub type GlobalDeliverySource = Arc<
     dyn Fn(
             u64,

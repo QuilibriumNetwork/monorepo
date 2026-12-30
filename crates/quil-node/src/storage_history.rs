@@ -8,6 +8,9 @@ use quil_types::error::{QuilError, Result};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+/// The most archives asked in turn for one proof or one GLOBAL frame.
+const ARCHIVES_ASKED: u32 = 3;
+
 /// Where a source's successive proofs start: each one archive further on,
 /// so a replay, which asks for one proof per frame, spreads its proofs over
 /// every known archive instead of queueing them all at the first.
@@ -15,7 +18,8 @@ use std::sync::Arc;
 pub(crate) struct Rotation(AtomicUsize);
 
 impl Rotation {
-    /// The archives to ask for the next proof, in turn, at most three.
+    /// The archives to ask for the next proof, in turn, at most
+    /// [`ARCHIVES_ASKED`].
     pub(crate) fn next(&self, endpoints: &[String]) -> Vec<String> {
         if endpoints.is_empty() {
             return Vec::new();
@@ -25,7 +29,7 @@ impl Rotation {
             .iter()
             .cycle()
             .skip(start)
-            .take(endpoints.len().min(3))
+            .take(endpoints.len().min(ARCHIVES_ASKED as usize))
             .cloned()
             .collect()
     }
@@ -160,52 +164,94 @@ pub fn global_frames_from_master(
     })
 }
 
-/// How long one archive may take to serve a whole GLOBAL frame: three of
-/// them fit in the time a delivery's source frame is given.
+/// How long one archive may take to serve a whole GLOBAL frame.
 const GLOBAL_REQUESTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(9);
 /// ... of which its answer may take this long, the rest being the dial's.
 const GLOBAL_REQUESTS_ANSWER: std::time::Duration = std::time::Duration::from_secs(7);
+/// How long finding the archives and asking them for one GLOBAL frame may
+/// take together: as long as every archive asked may take.
+const GLOBAL_REQUESTS_DEADLINE: std::time::Duration =
+    GLOBAL_REQUESTS_TIMEOUT.saturating_mul(ARCHIVES_ASKED);
+// The engine drops an attempt at its own limit, with whatever it was given.
+const _: () = assert!(
+    GLOBAL_REQUESTS_DEADLINE.as_millis()
+        < quil_engine::app_engine::DELIVERY_FETCH_DEADLINE.as_millis()
+);
 
-/// Whole GLOBAL frames from the archives in `pool`, at most three asked in
-/// turn for each until one has every operation wanted of it. The rest of the
-/// frame is unverified: the engine takes those operations only.
+/// Whole GLOBAL frames from the archives in `pool`
+/// ([`global_requests_from_archives`]).
 pub fn global_requests_from_pool(
     pool: Arc<quil_rpc::ArchiveEndpointPool>,
     key: Vec<u8>,
 ) -> quil_engine::app_engine::GlobalDeliverySource {
-    let rotation = Arc::new(Rotation::default());
-    Arc::new(move |number, wanted| {
-        let (pool, key, rotation) = (pool.clone(), key.clone(), rotation.clone());
-        Box::pin(async move {
-            let endpoints = rotation.next(&pool.archives().await);
-            global_requests_from_endpoints(endpoints, &key, number, wanted).await
-        })
+    let archives = move || {
+        let pool = pool.clone();
+        async move { Some(pool.archives().await) }
+    };
+    global_requests_from_archives(archives, key)
+}
+
+/// Whole GLOBAL frames from the archives that `archives` finds, over the
+/// connections this process shares with them. At most [`ARCHIVES_ASKED`] are
+/// asked in turn for each frame until one has every operation wanted of it
+/// ([`first_with_operations`]). The rest of the frame is unverified: the
+/// engine takes those operations only.
+pub(crate) fn global_requests_from_archives<Find, Found>(
+    archives: Find,
+    key: Vec<u8>,
+) -> quil_engine::app_engine::GlobalDeliverySource
+where
+    Find: Fn() -> Found + Send + Sync + 'static,
+    Found: std::future::Future<Output = Option<Vec<String>>> + Send + 'static,
+{
+    let key: Arc<[u8]> = key.into();
+    global_source(archives, move |endpoint, number| {
+        shared_global_frame(endpoint, key.clone(), number)
     })
 }
 
-/// The GLOBAL frame `number` from the first of `endpoints` that has the
-/// operations `wanted` of it, over the connections this process shares with
-/// the archives ([`first_with_operations`]).
-pub(crate) async fn global_requests_from_endpoints(
-    endpoints: Vec<String>,
-    key: &[u8],
+/// The GLOBAL frame `number` as the archive at `endpoint` serves it.
+async fn shared_global_frame(
+    endpoint: String,
+    key: Arc<[u8]>,
     number: u64,
-    wanted: Vec<[u8; 32]>,
 ) -> Option<quil_types::proto::global::GlobalFrame> {
-    first_with_operations(endpoints, number, wanted, |endpoint| async move {
-        let mut client = ArchiveClient::shared(&endpoint, key).await.ok()?;
-        let asked = client.get_global_frame(number);
-        let Ok(fetched) = tokio::time::timeout(GLOBAL_REQUESTS_ANSWER, asked).await else {
-            client.deadline_passed(quil_rpc::archive_client::SHARED_SHORT);
-            return None;
-        };
-        client.settle(
-            fetched.as_ref().map(|_| ()),
-            quil_rpc::archive_client::SHARED_SHORT,
-        );
-        fetched.ok()
+    let mut client = ArchiveClient::shared(&endpoint, &key).await.ok()?;
+    let asked = client.get_global_frame(number);
+    let Ok(fetched) = tokio::time::timeout(GLOBAL_REQUESTS_ANSWER, asked).await else {
+        client.deadline_passed(quil_rpc::archive_client::SHARED_SHORT);
+        return None;
+    };
+    client.settle(
+        fetched.as_ref().map(|_| ()),
+        quil_rpc::archive_client::SHARED_SHORT,
+    );
+    fetched.ok()
+}
+
+/// [`global_requests_from_archives`], with `ask` for the request to one
+/// archive.
+fn global_source<Find, Found, Ask, Asked>(
+    archives: Find,
+    ask: Ask,
+) -> quil_engine::app_engine::GlobalDeliverySource
+where
+    Find: Fn() -> Found + Send + Sync + 'static,
+    Found: std::future::Future<Output = Option<Vec<String>>> + Send + 'static,
+    Ask: Fn(String, u64) -> Asked + Send + Sync + 'static,
+    Asked: std::future::Future<Output = Option<quil_types::proto::global::GlobalFrame>>
+        + Send
+        + 'static,
+{
+    let rotation = Arc::new(Rotation::default());
+    let ask = Arc::new(ask);
+    Arc::new(move |number, wanted| {
+        let (found, rotation, ask) = (archives(), rotation.clone(), ask.clone());
+        Box::pin(async move {
+            let endpoints = async { Some(rotation.next(&found.await?)) };
+            first_with_operations(endpoints, number, wanted, |endpoint| ask(endpoint, number)).await
+        })
     })
-    .await
 }
 
 /// What `ask` returns for the first of `endpoints` whose answer is the GLOBAL
@@ -214,9 +260,10 @@ pub(crate) async fn global_requests_from_endpoints(
 /// more than one that pruned the requests (it refuses or serves the header
 /// alone) or hangs (given up after [`GLOBAL_REQUESTS_TIMEOUT`]). When none has
 /// them all, the answer that has the most: an operation wanted may be in no
-/// GLOBAL frame, or each archive may have some.
+/// GLOBAL frame, or each archive may have some. So too when the search, the
+/// wait for `endpoints` included, is cut at [`GLOBAL_REQUESTS_DEADLINE`].
 async fn first_with_operations<F, Fut>(
-    endpoints: Vec<String>,
+    endpoints: impl std::future::Future<Output = Option<Vec<String>>>,
     number: u64,
     wanted: Vec<[u8; 32]>,
     ask: F,
@@ -228,31 +275,35 @@ where
     let wanted = Arc::new(wanted);
     // An answer that is another frame has none of them, and ranks last.
     let mut best: Option<(Option<usize>, _)> = None;
-    for endpoint in endpoints {
-        let answer = tokio::time::timeout(GLOBAL_REQUESTS_TIMEOUT, ask(endpoint)).await;
-        let Some(frame) = answer.ok().flatten() else {
-            continue;
-        };
-        if quil_store::lacks_its_requests(&frame) {
-            continue;
+    let search = async {
+        for endpoint in endpoints.await? {
+            let answer = tokio::time::timeout(GLOBAL_REQUESTS_TIMEOUT, ask(endpoint)).await;
+            let Some(frame) = answer.ok().flatten() else {
+                continue;
+            };
+            if quil_store::lacks_its_requests(&frame) {
+                continue;
+            }
+            // Hashing a frame of many megabytes would hold up the worker's thread.
+            let ids = wanted.clone();
+            let checked = tokio::task::spawn_blocking(move || {
+                let held = quil_engine::app_engine::wanted_in_global_frame(&frame, number, &ids);
+                (held, frame)
+            });
+            let Ok((held, frame)) = checked.await else {
+                continue;
+            };
+            if held == Some(wanted.len()) {
+                return Some(frame);
+            }
+            if best.as_ref().is_none_or(|(most, _)| held > *most) {
+                best = Some((held, frame));
+            }
         }
-        // Hashing a frame of many megabytes would hold up the worker's thread.
-        let ids = wanted.clone();
-        let checked = tokio::task::spawn_blocking(move || {
-            let held = quil_engine::app_engine::wanted_in_global_frame(&frame, number, &ids);
-            (held, frame)
-        });
-        let Ok((held, frame)) = checked.await else {
-            continue;
-        };
-        if held == Some(wanted.len()) {
-            return Some(frame);
-        }
-        if best.as_ref().is_none_or(|(most, _)| held > *most) {
-            best = Some((held, frame));
-        }
-    }
-    best.map(|(_, frame)| frame)
+        None
+    };
+    let complete = tokio::time::timeout(GLOBAL_REQUESTS_DEADLINE, search).await;
+    complete.ok().flatten().or(best.map(|(_, frame)| frame))
 }
 
 /// One page of a shard's outgoing records from `endpoint`, as the engine's type.
@@ -450,7 +501,8 @@ mod tests {
             }
         };
         let began = tokio::time::Instant::now();
-        let served = first_with_operations(endpoints.clone(), 7, Vec::new(), ask).await;
+        let known = |endpoints: &[String]| std::future::ready(Some(endpoints.to_vec()));
+        let served = first_with_operations(known(&endpoints), 7, Vec::new(), ask).await;
         assert_eq!(
             served.map(|frame| frame.requests.len()),
             Some(1),
@@ -458,7 +510,7 @@ mod tests {
         );
         assert_eq!(began.elapsed(), GLOBAL_REQUESTS_TIMEOUT);
         assert!(
-            first_with_operations(endpoints[1..3].to_vec(), 7, Vec::new(), ask)
+            first_with_operations(known(&endpoints[1..3]), 7, Vec::new(), ask)
                 .await
                 .is_none(),
             "a GLOBAL frame without its requests was taken"
@@ -475,6 +527,7 @@ mod tests {
         answers: Vec<quil_types::proto::global::GlobalFrame>,
     ) -> (Option<quil_types::proto::global::GlobalFrame>, usize) {
         let endpoints = (0..answers.len()).map(|n| n.to_string()).collect();
+        let endpoints = std::future::ready(Some(endpoints));
         let wanted = [FIRST, SECOND].map(quil_execution::token_intrinsic::global_commit_tx_id);
         let asked = AtomicUsize::new(0);
         let frame = first_with_operations(endpoints, 7, wanted.to_vec(), |endpoint| {
@@ -520,6 +573,93 @@ mod tests {
         assert!(frame == Some(none), "MOST-WANTED: another frame preferred");
         let (frame, _) = served(vec![another.clone()]).await;
         assert!(frame == Some(another), "MOST-WANTED: the answer is dropped");
+    }
+
+    /// What a worker's source returns for GLOBAL frame 7, wanted for `FIRST`
+    /// and `SECOND`, within the engine's own limit (`Err` once that passes),
+    /// and how long it took. Its archives are known after `discovery`; the
+    /// `n`-th of the three asked answers as `archives[n]` says, after that
+    /// time, or never. Also when each was asked, long after the return too.
+    async fn attempt(
+        discovery: std::time::Duration,
+        archives: [Option<(std::time::Duration, quil_types::proto::global::GlobalFrame)>; 3],
+    ) -> (
+        std::result::Result<Option<quil_types::proto::global::GlobalFrame>, ()>,
+        std::time::Duration,
+        Vec<std::time::Duration>,
+    ) {
+        let began = tokio::time::Instant::now();
+        let asked = Arc::<std::sync::Mutex<Vec<std::time::Duration>>>::default();
+        let find = move || async move {
+            tokio::time::sleep(discovery).await;
+            Some((0..3).map(|n| n.to_string()).collect())
+        };
+        let times = asked.clone();
+        let source = global_source(find, move |endpoint, _| {
+            times.lock().unwrap().push(began.elapsed());
+            let answer = archives[endpoint.parse::<usize>().unwrap()].clone();
+            async move {
+                let Some((after, frame)) = answer else {
+                    return std::future::pending().await;
+                };
+                tokio::time::sleep(after).await;
+                Some(frame)
+            }
+        });
+        let wanted = [FIRST, SECOND].map(quil_execution::token_intrinsic::global_commit_tx_id);
+        let limit = quil_engine::app_engine::DELIVERY_FETCH_DEADLINE;
+        let served = tokio::time::timeout(limit, source(7, wanted.to_vec())).await;
+        let took = began.elapsed();
+        tokio::time::sleep(limit).await;
+        let asked = asked.lock().unwrap().clone();
+        (served.map_err(|_| ()), took, asked)
+    }
+
+    /// Discovery takes 5 s, one archive has one of the two operations and
+    /// answers just within its 9 s, and the two behind it hang: the engine is
+    /// given that answer before its limit drops the attempt.
+    #[tokio::test(start_paused = true)]
+    async fn a_partial_answer_outlives_the_archives_that_hang() {
+        let discovery = std::time::Duration::from_secs(5);
+        let late = GLOBAL_REQUESTS_TIMEOUT - std::time::Duration::from_millis(10);
+        let partial = global_frame(7, &[SECOND]);
+        let archives = [Some((late, partial.clone())), None, None];
+        let (served, took, asked) = attempt(discovery, archives).await;
+        assert!(
+            served == Ok(Some(partial)),
+            "PARTIAL-KEPT: the partial answer was lost after {took:?}"
+        );
+        assert_eq!(took, GLOBAL_REQUESTS_DEADLINE);
+        assert_eq!(asked.len(), 3, "PARTIAL-KEPT: archives asked");
+    }
+
+    /// Discovery so slow that the third archive's turn comes after the
+    /// deadline, though before the engine's limit: it is not asked.
+    #[tokio::test(start_paused = true)]
+    async fn no_archive_is_asked_after_the_deadline() {
+        let discovery = std::time::Duration::from_secs(10);
+        let (_, _, asked) = attempt(discovery, [None, None, None]).await;
+        assert_eq!(
+            asked,
+            [discovery, discovery + GLOBAL_REQUESTS_TIMEOUT],
+            "ASKED-LATE: when the archives were asked"
+        );
+    }
+
+    /// Without any answer the attempt still ends at its deadline, whether the
+    /// archives hang or finding them does.
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_without_an_answer_ends_at_its_deadline() {
+        for (case, discovery) in [
+            ("archives hang", std::time::Duration::from_secs(5)),
+            ("discovery hangs", std::time::Duration::from_secs(3600)),
+        ] {
+            let (served, took, _) = attempt(discovery, [None, None, None]).await;
+            assert!(
+                served == Ok(None) && took == GLOBAL_REQUESTS_DEADLINE,
+                "NO-ANSWER: {case}: the attempt ran for {took:?}"
+            );
+        }
     }
 
     #[test]
