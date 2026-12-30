@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use quil_consensus::models::{Identity, State, Unique};
+use quil_execution::global_intrinsic::handoff::global_state_not_ready;
 use quil_execution::global_intrinsic::storage_seat;
 use quil_execution::manager::LongStanding;
 use quil_forest::subtree_proof::holds_phase_root;
@@ -184,6 +185,11 @@ pub enum AppEngineMessage {
     CommittedTip {
         reply: tokio::sync::oneshot::Sender<Option<u64>>,
     },
+    /// The same for an attempt of the owed re-anchor: an error while GLOBAL's
+    /// state is not ready.
+    ReanchorTip {
+        reply: tokio::sync::oneshot::Sender<Result<Option<u64>>>,
+    },
     /// This member's committed state at its same-filter predecessor's sealed
     /// checkpoint, when it is not the sealed state
     /// (`app_handoff::sealed_state_mismatch`).
@@ -237,7 +243,9 @@ pub enum AppEngineMessage {
     ShardBootstrapCompleted {
         anchor: quil_types::proto::global::AppShardFrame,
         predecessor: Option<quil_types::proto::global::AppShardFrame>,
-        reply: tokio::sync::oneshot::Sender<bool>,
+        /// Whether it was installed; an error is the wait for GLOBAL's state
+        /// ([`AppConsensusEngine::install_synced_anchor`]).
+        reply: tokio::sync::oneshot::Sender<Result<bool>>,
     },
     /// (commonware-simplex) A frame this shard's simplex engine FINALIZED
     /// (prost-encoded `AppShardFrame`). Routed from `AppSeamFinalizer::on_finalized`
@@ -639,6 +647,23 @@ impl AppEngineHandle {
         .flatten()
     }
 
+    /// [`Self::committed_tip`] for an attempt of the owed re-anchor: an error
+    /// only while GLOBAL's state is not ready.
+    pub(crate) async fn reanchor_tip(&self) -> Result<Option<u64>> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            self.msg_tx
+                .send(AppEngineMessage::ReanchorTip { reply })
+                .await
+                .ok()?;
+            receive.await.ok()
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(Ok(None))
+    }
+
     /// `None` also when unknown (no committee sessions, or the engine is busy).
     pub(crate) async fn sealed_state_mismatch(
         &self,
@@ -727,7 +752,7 @@ impl AppEngineHandle {
         }
         let installed = installed.map_err(|_| {
             QuilError::ExecutionUnavailable("shard sync completion was cancelled".into())
-        })?;
+        })??;
         if installed {
             Ok(())
         } else {
@@ -6817,7 +6842,9 @@ impl AppConsensusEngine {
     /// recorded before the shard sync is asked for it. While one is owed
     /// the start is refused ([`REANCHOR_IN_PROGRESS`]) and the request
     /// repeats every [`FENCE_REANCHOR_RETRY`]; a marker whose rebase
-    /// committed is cleared first.
+    /// committed is cleared first. While GLOBAL's state is not ready, no
+    /// attempt can find its anchor and none is requested: the end of its
+    /// sync wakes the start that does ([`StartContext::global_waited`]).
     fn rewind_past_fence(&mut self) -> Result<bool> {
         let _probe = probe::section(probe::Section::FenceRewind);
         let Some(shard) = self.execution_engine.as_ref().map(|m| m.crdt()) else {
@@ -6825,21 +6852,27 @@ impl AppConsensusEngine {
         };
         // A shard whose subtree a payload eviction dropped owes a re-anchor
         // before any replay onto the missing state.
-        self.check_evicted_lineage(std::time::Instant::now());
+        self.check_evicted_lineage(std::time::Instant::now())?;
         // A recorded re-anchor is honored or cleared before anything else.
         let gate = self.reanchor_gate(&shard)?;
         let applies = match gate {
             crate::app_handoff::ReanchorGate::Owed(marker) => match self.reanchor_applies() {
                 Ok(applies) => applies,
                 Err(error) => {
-                    if self
-                        .fence_reanchor
-                        .applies_error_due(std::time::Instant::now())
+                    let now = std::time::Instant::now();
+                    let wait = self.fence_reanchor.waits_for_global(&error, now);
+                    if wait != Some(GlobalWait::Expected)
+                        && self.fence_reanchor.applies_error_due(now)
                     {
                         warn!(core_id = self.core_id, filter = hex::encode(&self.filter),
                             generation = marker.generation, fence = marker.fence, %error, scope = "this node",
                             action = "the re-anchor is kept and retried; check this worker's GLOBAL state if it persists",
                             "could not tell whether the shard re-anchor still applies");
+                    }
+                    if wait.is_some() {
+                        self.fence_reanchor.since.get_or_insert(now);
+                        self.start_context.global_waited = true;
+                        return Err(QuilError::ExecutionUnavailable(REANCHOR_IN_PROGRESS.into()));
                     }
                     true
                 }
@@ -6847,6 +6880,7 @@ impl AppConsensusEngine {
             crate::app_handoff::ReanchorGate::Stale(_)
             | crate::app_handoff::ReanchorGate::Absent => true,
         };
+        self.fence_reanchor.global_wait = None;
         match gate {
             crate::app_handoff::ReanchorGate::Owed(marker) if !applies => {
                 self.expire_reanchor(&marker)?
@@ -7159,7 +7193,8 @@ impl AppConsensusEngine {
     /// ([`Self::reanchor_after_replay_mismatch`]); so does the first one
     /// onto an empty local subtree where the certified state holds data
     /// (`empty_local`): a payload eviction dropped it, and no replay can
-    /// bring it back.
+    /// bring it back. A check that GLOBAL's state is not ready for is the
+    /// next failure's to make.
     fn note_replay_mismatch(
         &mut self,
         frame: u64,
@@ -7180,6 +7215,12 @@ impl AppConsensusEngine {
             self.reanchor_after_replay_mismatch(&streak, phase, global, running, now, cause)
         });
         if let Err(error) = result {
+            if global_state_not_ready(&error) {
+                self.replay_mismatch.considered = None;
+                debug!(core_id = self.core_id, filter = hex::encode(&self.filter), frame, %error,
+                    "the re-anchor check of a persistent archive replay mismatch waits for GLOBAL's state");
+                return;
+            }
             warn!(core_id = self.core_id, filter = hex::encode(&self.filter), frame, %error, scope = "this node",
                 action = "the archive recovery keeps retrying; report it with this line and the archive recovery lines",
                 "could not record a re-anchor after a persistent archive replay mismatch");
@@ -7209,7 +7250,12 @@ impl AppConsensusEngine {
     /// stands before each write: a confinement that began before this
     /// worker was rebound has committed by then, with its record, and a
     /// later one finds the binding changed and stops.
-    fn check_evicted_lineage(&mut self, now: std::time::Instant) {
+    ///
+    /// An error is only the wait for GLOBAL's state, which the check needs
+    /// once such a record is found: a start then does not go on unchecked,
+    /// and the check is made again at the next one, or each minute while
+    /// consensus is not running.
+    fn check_evicted_lineage(&mut self, now: std::time::Instant) -> Result<()> {
         let _probe = probe::section(probe::Section::EvictedLineageCheck);
         let cursor = {
             let shard = self.execution_engine.as_ref().map(|manager| manager.crdt());
@@ -7226,13 +7272,21 @@ impl AppConsensusEngine {
             }
         });
         if let Err(error) = evicted {
-            if repeat_due(&mut self.fence_reanchor.evicted_check_warned, now) {
+            let wait = self.fence_reanchor.waits_for_global(&error, now);
+            if wait != Some(GlobalWait::Expected)
+                && repeat_due(&mut self.fence_reanchor.evicted_check_warned, now)
+            {
                 warn!(core_id = self.core_id, filter = hex::encode(&self.filter), %error, scope = "this node",
                     action = "the first failing archive replay re-anchors the shard instead; report it with this line \
                         if it persists",
                     "could not check whether this worker evicted the shard's data");
             }
+            if wait.is_some() {
+                self.fence_reanchor.evicted_waiting = true;
+                return Err(error);
+            }
         }
+        Ok(())
     }
 
     /// The owed re-anchor's cause as its log lines name it: one recorded
@@ -7601,8 +7655,10 @@ impl AppConsensusEngine {
 
     /// The committed tip this worker restarted at with its gate shut, as
     /// stored here: its cursor and clock head are the frame GLOBAL last
-    /// committed for its session, and it knows no frame above, which the
-    /// rebase below the tip would discard. `None` otherwise, for a merge's
+    /// committed for its session, and it holds no finalized frame above,
+    /// which going back below the tip would discard. A peer's frame above
+    /// that nothing here finalized does not count: it never executes from
+    /// here, so it opens no gate. `None` otherwise, for a merge's
     /// owed inheritance, whose own recovery opens the gate, and while an
     /// archive attempt runs. An owed re-anchor at the tip keeps the gate
     /// shut whatever data is staged: the check of the state before the tip
@@ -7658,7 +7714,10 @@ impl AppConsensusEngine {
             Err(QuilError::NotFound(_)) => 0,
             Err(error) => return Err(error),
         };
-        let above = self.received_full_frames.keys().any(|number| *number > tip)
+        let above = self
+            .received_full_frames
+            .keys()
+            .any(|number| *number > tip && self.finalized_requests_roots.contains_key(number))
             || self.anchor_waits.waiting() > 0
             || self
                 .finalized_records_directory()
@@ -7686,18 +7745,51 @@ impl AppConsensusEngine {
 
     /// Whether the running consensus host is to be started again because its
     /// gate is shut at the committed tip ([`Self::shut_at_tip`]), looked at
-    /// every five minutes. A failed look is the next start check's to warn
-    /// about.
+    /// every five minutes, or at the next call after a look that GLOBAL's
+    /// state was not ready for. That wait is warned about once it lasts
+    /// [`GLOBAL_WAIT_OVERDUE`]; any other failed look is the next start
+    /// check's to warn about.
     fn host_shut_at_tip(&mut self, now: std::time::Instant) -> bool {
-        if self.cw_handle.is_none()
-            || self.data_ready.load(std::sync::atomic::Ordering::Acquire)
-            || !self.tip_gate.look_due(now)
-            || !matches!(self.shut_at_tip(), Ok(Some(_)))
-        {
+        if self.cw_handle.is_none() {
             return false;
         }
-        self.tip_gate.look_again();
-        true
+        if self.data_ready.load(std::sync::atomic::Ordering::Acquire) {
+            self.fence_reanchor.global_wait = None;
+            return false;
+        }
+        if !self.tip_gate.look_due(now) {
+            return false;
+        }
+        let shut = match self.shut_at_tip() {
+            Ok(tip) => {
+                self.fence_reanchor.global_wait = None;
+                tip.is_some()
+            }
+            Err(error) => {
+                let Some(wait) = self.fence_reanchor.waits_for_global(&error, now) else {
+                    return false;
+                };
+                if wait == GlobalWait::Overdue
+                    && repeat_due(&mut self.fence_reanchor.host_wait_warned, now)
+                {
+                    let waited = self
+                        .fence_reanchor
+                        .global_wait
+                        .map_or(0, |since| now.saturating_duration_since(since).as_secs());
+                    warn!(core_id = self.core_id, filter = hex::encode(&self.filter), %error,
+                        frame = self.last_materialized_frame, waited_secs = waited, scope = "this node",
+                        action = "this worker does not vote until GLOBAL's state here is ready, and looks again by \
+                            itself; check the master's GLOBAL sync; report it with this line if it persists",
+                        "{HOST_LOOK_WAITS}");
+                }
+                self.tip_gate.look_again();
+                return false;
+            }
+        };
+        if shut {
+            self.tip_gate.look_again();
+        }
+        shut
     }
 
     /// A worker restarted at its shard's committed tip with the gate shut
@@ -7714,12 +7806,22 @@ impl AppConsensusEngine {
     /// recovery install the tip. The re-anchor is recorded before the state
     /// is touched, so a stop at any point leaves it owed, and while it is
     /// owed the state here is tried again: a refusal may pass, and a
-    /// download may bring what was missing.
+    /// download may bring what was missing. A look that GLOBAL's state is not
+    /// ready for, as while its sync installs, is no turn and no failure: the
+    /// next start looks again, and the end of that sync wakes it
+    /// ([`GlobalSyncInstalls`]).
     async fn reopen_at_tip(&mut self, now: std::time::Instant) {
         if !self.tip_gate.look_due(now) {
             return;
         }
         if let Err(error) = self.try_reopen_at_tip(now).await {
+            if global_state_not_ready(&error) {
+                self.tip_gate.look_again();
+                self.start_context.global_waited = true;
+                debug!(core_id = self.core_id, filter = hex::encode(&self.filter), %error,
+                    "the check of the shard's state at its committed tip waits for GLOBAL's state");
+                return;
+            }
             if let Some(attempts) = bounded_warn::due(TIP_REOPEN_FAILED, &self.filter, &[]) {
                 warn!(attempts, core_id = self.core_id, filter = hex::encode(&self.filter), %error, scope = "this node",
                     action = "it is tried again in five minutes, and an owed re-anchor asks the archives meanwhile; \
@@ -7833,7 +7935,10 @@ impl AppConsensusEngine {
             }
             return Ok(());
         }
-        if !self.install_archive_bootstrap(tip, predecessor).await {
+        // A GLOBAL sync that began during the check refuses the installation
+        // too: its error here is that wait's.
+        if !self.install_synced_anchor(tip, predecessor).await? {
+            self.replay_mismatch_global()?;
             return Ok(());
         }
         info!(
@@ -7886,6 +7991,59 @@ impl AppConsensusEngine {
             .committed_tip_reads
             .read(global, std::slice::from_ref(&self.filter))?;
         tips.first().map(|(_, tip)| *tip)
+    }
+
+    /// [`Self::committed_tip`] for an attempt of the owed re-anchor. While
+    /// GLOBAL's state is not ready the error is that wait, which the attempt
+    /// ends with: read again once the attempt's end is handled, that state
+    /// may have become ready and the wait would pass for a failure.
+    fn reanchor_tip(&self) -> Result<Option<u64>> {
+        use quil_execution::global_intrinsic::handoff::CommittedView;
+        let (Some(_), Some(global)) = (
+            quil_types::consensus::committee_handoff_policy(),
+            self.global_hypergraph.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        match CommittedView::capture(global) {
+            Ok(view) => {
+                let filters = std::slice::from_ref(&self.filter);
+                let now = std::time::Instant::now();
+                let tips = self.committed_tip_reads.read_in(&view, filters, now);
+                Ok(tips.first().map(|(_, tip)| *tip))
+            }
+            Err(error) if global_state_not_ready(&error) => Err(error),
+            // Logs why.
+            Err(_) => Ok(self.committed_tip()),
+        }
+    }
+
+    /// An attempt of the owed re-anchor installed nothing at `now`, for
+    /// `reason`. One that only GLOBAL's state not being ready ended, which
+    /// its reason names, is no failure: it is requested again by the first
+    /// start check that finds that state. Attempts that keep ending so for
+    /// [`GLOBAL_WAIT_OVERDUE`] are warned about.
+    fn end_failed_reanchor(&mut self, reason: &str, now: std::time::Instant) {
+        if global_state_not_ready(&QuilError::ExecutionUnavailable(reason.into())) {
+            if let Some((attempts, waited)) = self.fence_reanchor.withdraw(now) {
+                warn!(core_id = self.core_id, filter = hex::encode(&self.filter), attempts,
+                    waited_secs = waited.as_secs(), reason, scope = "this node",
+                    action = "the shard is not re-anchored until an attempt finds GLOBAL's state ready; one is made \
+                        again by itself; check why the master's GLOBAL sync keeps running or starting again; report \
+                        it with this line if it persists",
+                    "{REANCHOR_KEEPS_WAITING}");
+            }
+            self.publish_reanchor_armed();
+            debug!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                reason,
+                "the shard re-anchor's attempt waits for GLOBAL's state"
+            );
+            return;
+        }
+        self.fence_reanchor.outcome();
+        self.note_reanchor_wait(reason, now);
     }
 
     /// Warn that the owed re-anchor waits, named by its cause
@@ -9254,12 +9412,13 @@ impl AppConsensusEngine {
         // frame, and each joiner refused the sealed frame on every attempt
         // (…091f80 at frame 4693, generations 13 to 23, 2026-10-23).
         // A GLOBAL state sync installing its chunks withholds the committed
-        // view, which says nothing about the frame: a refusal the lookup may
-        // have caused is the sync's wait, which the shard sync waits out and
-        // asks again, not a frame no checkpoint authenticates. Read as a
-        // refusal, it failed the attempt, and its worker queued for another
-        // recovery turn behind every other.
-        let global_sync = std::sync::atomic::AtomicBool::new(false);
+        // view, and before GLOBAL's first frame here there is none, which says
+        // nothing about the frame: a refusal the lookup may have caused is
+        // that wait, not a frame no checkpoint authenticates. A sync's, the
+        // shard sync waits out and asks again. Read as a refusal, it failed
+        // the attempt, and its worker queued for another recovery turn behind
+        // every other.
+        let global_wait = std::sync::OnceLock::new();
         let committed = |frame: &quil_types::proto::global::AppShardFrame| -> bool {
             let (Some(global), Some(header)) =
                 (self.global_hypergraph.as_ref(), frame.header.as_ref())
@@ -9276,8 +9435,8 @@ impl AppConsensusEngine {
             ) {
                 Ok(committed) => committed == Some(digest),
                 Err(error) => {
-                    if quil_execution::global_intrinsic::handoff::global_sync_in_progress(&error) {
-                        global_sync.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if global_state_not_ready(&error) {
+                        let _ = global_wait.set(error);
                     }
                     false
                 }
@@ -9341,26 +9500,58 @@ impl AppConsensusEngine {
                 };
                 result.map_err(|error| {
                     // A check that read committed GLOBAL state (a session
-                    // certificate's authorization) while a GLOBAL state sync
-                    // installs is the sync's wait too: named as the frame's
-                    // refusal, it was not waited out, and the attempt failed
-                    // as the archive's checkpoint (2026-10-29).
-                    if quil_execution::global_intrinsic::handoff::global_sync_in_progress(&error) {
-                        global_sync.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    QuilError::InvalidArgument(format!(
+                    // certificate's authorization) while it is not ready is
+                    // that wait too: named as the frame's refusal, it was not
+                    // waited out, and the attempt failed as the archive's
+                    // checkpoint (2026-10-29).
+                    let refusal = QuilError::InvalidArgument(format!(
                         "archive sync {role} frame {number}: {error}"
-                    ))
+                    ));
+                    if global_state_not_ready(&error) {
+                        let _ = global_wait.set(error);
+                    }
+                    refusal
                 })
             },
         );
-        match validated {
-            Err(_) if global_sync.load(std::sync::atomic::Ordering::Relaxed) => {
-                Err(QuilError::ExecutionUnavailable(
-                    quil_execution::global_intrinsic::handoff::GLOBAL_SYNC_IN_PROGRESS.into(),
-                ))
+        validated.map_err(|refusal| global_wait.into_inner().unwrap_or(refusal))
+    }
+
+    /// Whether the shard sync may write its trees at `anchor`; a refusal is
+    /// warned about here. An error is only the wait for GLOBAL's state: no
+    /// refusal, and the shard sync asks again.
+    async fn check_sync_anchor(
+        &mut self,
+        anchor: &quil_types::proto::global::AppShardFrame,
+        predecessor: Option<&quil_types::proto::global::AppShardFrame>,
+    ) -> Result<bool> {
+        let reanchor = self.owed_reanchor_now();
+        let reanchoring = matches!(reanchor, Ok(Some(_)));
+        let checked = match reanchor {
+            Ok(reanchor) => {
+                self.validate_archive_sync_anchor(anchor, predecessor, reanchor)
+                    .await
             }
-            validated => validated,
+            Err(error) => Err(error),
+        };
+        match checked {
+            Ok(_) => {
+                self.predecessor_block.refusal = None;
+                Ok(true)
+            }
+            Err(error) if global_state_not_ready(&error) => Err(error),
+            Err(error) => {
+                if let Some(attempts) = bounded_warn::due(SYNC_ANCHOR_REJECTED, &self.filter, &[]) {
+                    warn!(attempts, core_id = self.core_id, filter = hex::encode(&self.filter), error = %error,
+                        "{SYNC_ANCHOR_REJECTED}");
+                }
+                if reanchoring {
+                    self.fence_reanchor
+                        .refused(std::time::Instant::now(), error.to_string());
+                }
+                self.record_anchor_refusal(anchor, predecessor, &error);
+                Ok(false)
+            }
         }
     }
 
@@ -10080,13 +10271,28 @@ impl AppConsensusEngine {
         }
     }
 
-    /// Frame N advertises state after N-1, so install certified frame N-1 as
-    /// the clock head after the worker tree has synced to N's roots.
+    /// [`Self::install_synced_anchor`], a wait read as not installed.
+    #[cfg(test)]
     async fn install_archive_bootstrap(
         &mut self,
         anchor: quil_types::proto::global::AppShardFrame,
         predecessor: Option<quil_types::proto::global::AppShardFrame>,
     ) -> bool {
+        self.install_synced_anchor(anchor, predecessor)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Frame N advertises state after N-1, so install certified frame N-1 as
+    /// the clock head after the worker tree has synced to N's roots. Whether
+    /// it was installed; a refusal is warned about here. An error is only
+    /// the wait for GLOBAL's state, which the checks need: nothing was
+    /// refused, and the same installation can be asked for again.
+    async fn install_synced_anchor(
+        &mut self,
+        anchor: quil_types::proto::global::AppShardFrame,
+        predecessor: Option<quil_types::proto::global::AppShardFrame>,
+    ) -> Result<bool> {
         let reanchor = match self.owed_reanchor_now() {
             Ok(reanchor) => reanchor,
             Err(error) => {
@@ -10100,7 +10306,7 @@ impl AppConsensusEngine {
                             this line if it persists",
                         "archive sync completion rejected: the shard re-anchor marker is unreadable");
                 }
-                return false;
+                return Ok(false);
             }
         };
         let synced_to = match self
@@ -10108,6 +10314,7 @@ impl AppConsensusEngine {
             .await
         {
             Ok(height) => height,
+            Err(error) if global_state_not_ready(&error) => return Err(error),
             Err(error) => {
                 if reanchor.is_some() {
                     self.fence_reanchor
@@ -10119,7 +10326,7 @@ impl AppConsensusEngine {
                     warn!(attempts, core_id = self.core_id, filter = hex::encode(&self.filter), error = %error,
                         "archive sync completion rejected");
                 }
-                return false;
+                return Ok(false);
             }
         };
         // Frame-one bootstraps have no predecessor and skip reconciliation.
@@ -10157,7 +10364,7 @@ impl AppConsensusEngine {
                                 the next attempt repeats the rebase; report it with this line if it persists",
                             "shard re-anchor rebase failed; the next attempt repeats it");
                     }
-                    return false;
+                    return Ok(false);
                 }
             }
         }
@@ -10168,7 +10375,7 @@ impl AppConsensusEngine {
                 .is_err()
             {
                 self.leave_unapplied_tip();
-                return false;
+                return Ok(false);
             }
             if let Err(error) = self.reconcile_with_sync(synced_to).await {
                 if let Some(attempts) =
@@ -10178,13 +10385,17 @@ impl AppConsensusEngine {
                         "app-shard bootstrap checkpoint failed");
                 }
                 self.leave_unapplied_tip();
-                return false;
+                return Ok(false);
             }
         }
         // In particular, syncing the pre-state of frame 1 must not leave a
         // joining member at clock/cursor zero, proposing frame 1 again while
         // existing members are already at 1 and require frame 2.
         if let Err(error) = self.replay_archive_frame(anchor, Vec::new()).await {
+            if global_state_not_ready(&error) {
+                self.leave_unapplied_tip();
+                return Err(error);
+            }
             if let Some(attempts) = bounded_warn::due(
                 "app-shard bootstrap anchor replay failed",
                 &self.filter,
@@ -10194,7 +10405,7 @@ impl AppConsensusEngine {
                     "app-shard bootstrap anchor replay failed");
             }
             self.leave_unapplied_tip();
-            return false;
+            return Ok(false);
         }
         info!(
             core_id = self.core_id,
@@ -10228,7 +10439,7 @@ impl AppConsensusEngine {
             self.tip_gate.forget_tries();
             self.end_unrewindable_fence("re-anchored at the fence from an archive", now);
         }
-        true
+        Ok(true)
     }
 
     /// At the moment this worker's anchored global frame reaches the unified
@@ -10701,6 +10912,9 @@ impl AppConsensusEngine {
                                 .and_then(|_| self.committed_tip());
                             let _ = reply.send(tip);
                         }
+                        Some(AppEngineMessage::ReanchorTip { reply }) => {
+                            let _ = reply.send(self.reanchor_tip());
+                        }
                         Some(AppEngineMessage::SealedStateMismatch { reply }) => {
                             let mismatch = match (self.global_hypergraph.as_ref(), self.execution_engine.as_ref()) {
                                 (Some(global), Some(manager)) if quil_types::consensus::committee_handoff_policy().is_some() => {
@@ -10737,8 +10951,7 @@ impl AppConsensusEngine {
                             self.publish_reanchor_armed();
                         }
                         Some(AppEngineMessage::ReanchorFailed { reason }) => {
-                            self.fence_reanchor.outcome();
-                            self.note_reanchor_wait(&reason, std::time::Instant::now());
+                            self.end_failed_reanchor(&reason, std::time::Instant::now());
                         }
                         Some(AppEngineMessage::CarriedCopyValidator { reply }) => {
                             let _ = reply.0.send(self.frame_validator());
@@ -10751,33 +10964,7 @@ impl AppConsensusEngine {
                             let _ = reply.send(anchor);
                         }
                         Some(AppEngineMessage::ValidateShardSyncAnchor { anchor, predecessor, reply }) => {
-                            use quil_execution::global_intrinsic::handoff::global_sync_in_progress;
-                            let reanchor = self.owed_reanchor_now();
-                            let reanchoring = matches!(reanchor, Ok(Some(_)));
-                            let checked = match reanchor {
-                                Ok(reanchor) => self.validate_archive_sync_anchor(&anchor, predecessor.as_ref(), reanchor).await,
-                                Err(error) => Err(error),
-                            };
-                            let valid = match checked {
-                                Ok(_) => {
-                                    self.predecessor_block.refusal = None;
-                                    Ok(true)
-                                }
-                                // An expected wait, no refusal: the shard
-                                // sync asks again once the install is in.
-                                Err(error) if global_sync_in_progress(&error) => Err(error),
-                                Err(error) => {
-                                    if let Some(attempts) = bounded_warn::due("archive sync anchor rejected before tree writes", &self.filter, &[]) {
-                                        warn!(attempts, core_id = self.core_id, filter = hex::encode(&self.filter), error = %error,
-                                            "archive sync anchor rejected before tree writes");
-                                    }
-                                    if reanchoring {
-                                        self.fence_reanchor.refused(std::time::Instant::now(), error.to_string());
-                                    }
-                                    self.record_anchor_refusal(&anchor, predecessor.as_ref(), &error);
-                                    Ok(false)
-                                }
-                            };
+                            let valid = self.check_sync_anchor(&anchor, predecessor.as_ref()).await;
                             if matches!(valid, Ok(true)) && !reply.is_closed() {
                                 self.data_ready.store(false, std::sync::atomic::Ordering::Release);
                             }
@@ -10802,8 +10989,9 @@ impl AppConsensusEngine {
                             self.data_ready.store(true, std::sync::atomic::Ordering::Release);
                         }
                         Some(AppEngineMessage::ShardBootstrapCompleted { anchor, predecessor, reply }) => {
-                            if !self.install_archive_bootstrap(anchor, predecessor).await {
-                                let _ = reply.send(false);
+                            let installed = self.install_synced_anchor(anchor, predecessor).await;
+                            if !matches!(installed, Ok(true)) {
+                                let _ = reply.send(installed);
                                 continue;
                             }
                             // Covered data is now staged — un-gate propose/vote. The
@@ -10815,7 +11003,7 @@ impl AppConsensusEngine {
                                     warn!(core_id = self.core_id, error = %e, "old app consensus host stopped with an error");
                                 }
                             }
-                            let _ = reply.send(true);
+                            let _ = reply.send(installed);
                         }
                         Some(AppEngineMessage::CwFinalizedFrame {
                             frame,
@@ -16700,7 +16888,8 @@ impl AppConsensusEngine {
     /// only on a leader's turn.
     async fn cleanup_tick(&mut self, now: std::time::Instant) {
         if self.fence_reanchor.evicted_waiting && self.cw_handle.is_none() {
-            self.check_evicted_lineage(now);
+            // Only a wait: the flag still set has it checked again.
+            let _ = self.check_evicted_lineage(now);
         }
         self.retry_certified_parent_seals().await;
         if self.pending_follower_clock.is_some() {
@@ -16910,7 +17099,7 @@ fn sync_anchor_floor(materialized: u64, reanchor: Option<u64>) -> u64 {
 }
 
 /// Verify the structural relation between an archive anchor N and its required
-/// predecessor N-1. Certificate validation remains in `install_archive_bootstrap`;
+/// predecessor N-1. Certificate validation remains in `install_synced_anchor`;
 /// keeping this portion pure makes the fail-closed bootstrap boundary testable.
 // Test adapter without session genesis; production uses the context-aware variant.
 #[allow(dead_code)]
@@ -21683,7 +21872,8 @@ struct PacedWait {
     until_frame: Option<u64>,
 }
 
-/// The paced wait of a start refused while a GLOBAL state sync installs.
+/// The paced wait of a start refused while a GLOBAL state sync installs, or
+/// for a re-anchor one of its checks could not see to for that reason.
 const GLOBAL_SYNC_WAIT: &str = "GLOBAL state sync installing";
 
 /// Whether a refused start is an expected wait whose end no start attempt
@@ -21711,7 +21901,12 @@ fn paced_start_wait(
     } else if quil_execution::global_intrinsic::handoff::global_sync_in_progress(error) {
         wait(GLOBAL_SYNC_WAIT, None)
     } else if error.to_string().contains(REANCHOR_IN_PROGRESS) {
-        wait("shard re-anchor in progress", None)
+        // The sync may have ended before the refusal: that wakes it too.
+        if context.global_waited {
+            wait(GLOBAL_SYNC_WAIT, None)
+        } else {
+            wait("shard re-anchor in progress", None)
+        }
     } else if proof_wait && crate::app_handoff::predecessor_unrecovered(error) {
         // The shard sync that recovers the state waits for the same proofs.
         wait("predecessor state waits for proof verification", None)
@@ -22530,6 +22725,9 @@ struct StartContext {
     /// The session's own frames past its fence, as the fence check found
     /// them, for the state check after it.
     own_chain: crate::app_handoff::HeldOwnChain,
+    /// The look at the committed tip, or the check whether an owed re-anchor
+    /// still applies, could not be made: GLOBAL's state was not ready.
+    global_waited: bool,
 }
 
 /// A refused start, as an operator reads it.
@@ -25339,8 +25537,22 @@ const INSTALL_REPLY_WARN: Duration = Duration::from_secs(10 * 60);
 /// committed tip because its state there is not proven whole.
 const TIP_REANCHOR_CAUSE: &str = "state at the committed tip not proven whole";
 
+/// The warning of an archive checkpoint refused before its trees are synced.
+const SYNC_ANCHOR_REJECTED: &str = "archive sync anchor rejected before tree writes";
+
 /// The warning of a failed [`AppConsensusEngine::reopen_at_tip`].
 const TIP_REOPEN_FAILED: &str = "could not check the shard's state at its committed tip";
+
+/// The warning of a running host whose look at its committed tip has waited
+/// [`GLOBAL_WAIT_OVERDUE`] for GLOBAL's state
+/// ([`AppConsensusEngine::host_shut_at_tip`]).
+const HOST_LOOK_WAITS: &str =
+    "the running consensus's check of its shard's committed tip still waits for GLOBAL's state";
+
+/// The warning of re-anchor attempts that keep ending in a wait for GLOBAL's
+/// state ([`FenceReanchor::withdraw`]).
+const REANCHOR_KEEPS_WAITING: &str =
+    "attempts of the shard re-anchor keep ending because GLOBAL's state is not ready";
 
 /// The warning of a marker that outlived the execution it was kept for
 /// ([`AppConsensusEngine::finish_reapplied_tip`]).
@@ -25352,6 +25564,19 @@ const REANCHOR_UNTAKEN: &str = "no shard sync took the requested attempt";
 
 /// Why an owed re-anchor waits when its attempt runs past [`FENCE_REANCHOR_HUNG`].
 const REANCHOR_HUNG: &str = "the attempt has run for over 30 minutes";
+
+/// How long the start checks may find GLOBAL's state not ready before they
+/// warn about it, as a shard sync does ([`crate::prover_tree_syncer`]).
+const GLOBAL_WAIT_OVERDUE: Duration = Duration::from_secs(10 * 60);
+
+/// A start check's wait for GLOBAL's state: its first frame, or the end of
+/// its sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobalWait {
+    Expected,
+    /// It has lasted [`GLOBAL_WAIT_OVERDUE`].
+    Overdue,
+}
 
 /// The re-anchor at its session fence a shard owes: the durable marker
 /// ([`crate::app_handoff::ReanchorMarker`]), and the pacing of attempts and
@@ -25380,8 +25605,18 @@ struct FenceReanchor {
     evicted_check_warned: Option<std::time::Instant>,
     /// When an evicted lineage that cannot re-anchor yet was last logged.
     evicted_wait_logged: Option<std::time::Instant>,
-    /// An evicted lineage could not re-anchor yet: checked again each
-    /// minute while consensus is not running.
+    /// Since when the start checks, or a running host's look at its tip,
+    /// have found GLOBAL's state not ready.
+    global_wait: Option<std::time::Instant>,
+    /// When a running host's overdue wait was last warned about.
+    host_wait_warned: Option<std::time::Instant>,
+    /// Attempts given back in a row ([`Self::withdraw`]), and since when.
+    given_back: Option<(std::time::Instant, u32)>,
+    /// When attempts that keep being given back were last warned about.
+    given_back_warned: Option<std::time::Instant>,
+    /// An evicted lineage could not re-anchor yet, or not be checked while
+    /// GLOBAL's state was not ready: checked again each minute while
+    /// consensus is not running.
     evicted_waiting: bool,
     /// The owed re-anchor is an evicted lineage's
     /// ([`AppConsensusEngine::reanchor_cause_label`]).
@@ -25458,6 +25693,27 @@ impl FenceReanchor {
         true
     }
 
+    /// Whether `error`, met by a start check at `now`, is GLOBAL's state not
+    /// being ready, and for how long it has not been.
+    fn waits_for_global(
+        &mut self,
+        error: &QuilError,
+        now: std::time::Instant,
+    ) -> Option<GlobalWait> {
+        if !global_state_not_ready(error) {
+            self.global_wait = None;
+            return None;
+        }
+        let since = *self.global_wait.get_or_insert(now);
+        Some(
+            if now.saturating_duration_since(since) < GLOBAL_WAIT_OVERDUE {
+                GlobalWait::Expected
+            } else {
+                GlobalWait::Overdue
+            },
+        )
+    }
+
     /// The interval between requested attempts: [`FENCE_REANCHOR_RETRY`];
     /// after a persistent replay mismatch it starts there and doubles with
     /// each further attempt that installed nothing, up to
@@ -25486,9 +25742,26 @@ impl FenceReanchor {
         self.taken = None;
     }
 
+    /// The attempt ended at `now` in a wait for GLOBAL's state: the next
+    /// start check requests it. Returns how many in a row did, and for how
+    /// long, when that is warned about: once a second one or a later one ends
+    /// [`GLOBAL_WAIT_OVERDUE`] after the first, then every
+    /// [`FENCE_REANCHOR_WAIT_REPEAT`].
+    fn withdraw(&mut self, now: std::time::Instant) -> Option<(u32, Duration)> {
+        self.armed = false;
+        self.taken = None;
+        self.requested = None;
+        let (since, attempts) = self.given_back.get_or_insert((now, 0));
+        *attempts = attempts.saturating_add(1);
+        let (attempts, waited) = (*attempts, now.saturating_duration_since(*since));
+        (waited >= GLOBAL_WAIT_OVERDUE && repeat_due(&mut self.given_back_warned, now))
+            .then_some((attempts, waited))
+    }
+
     /// The running attempt ended without installing (its failure arrived).
     fn outcome(&mut self) {
         self.taken = None;
+        self.given_back = None;
         self.failures = self.failures.saturating_add(1);
     }
 
@@ -35073,6 +35346,62 @@ mod tests {
         assert!(global_sync_in_progress(&error), "{error}");
     }
 
+    /// Before GLOBAL's first frame here nothing tells whether it committed an
+    /// anchor without a certificate: that is a wait, named as one, and no
+    /// running sync's, which would be waited out within the attempt.
+    #[tokio::test]
+    async fn the_sync_anchor_check_before_globals_first_frame_is_a_wait() {
+        use quil_execution::global_intrinsic::handoff::{
+            global_state_not_ready, global_sync_in_progress,
+        };
+        let sealed = sealed_frame_eight(1);
+        let (mut engine, predecessor, _, _) =
+            engine_with_sessions_from_seven(0x43, Some((8, output_digest(&sealed))));
+        let (empty, _) = crate::app_handoff::successor_tests::global_state();
+        engine.global_hypergraph = Some(empty);
+        let error = engine
+            .validate_archive_sync_anchor(&sealed, Some(&predecessor), None)
+            .await
+            .unwrap_err();
+        assert!(
+            global_state_not_ready(&error) && !global_sync_in_progress(&error),
+            "anchor_wait_is_named: {error}"
+        );
+    }
+
+    /// A checkpoint that GLOBAL's state is not ready to check is not warned
+    /// about as rejected, and no refusal is kept; one it refuses is.
+    #[tokio::test]
+    async fn a_sync_anchor_waiting_for_globals_state_is_not_warned_about_as_rejected() {
+        use crate::outage::test_logs::CapturedLogs;
+        let sealed = sealed_frame_eight(1);
+        let (mut engine, predecessor, _, _) =
+            engine_with_sessions_from_seven(0x43, Some((8, output_digest(&sealed))));
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let (empty, _) = crate::app_handoff::successor_tests::global_state();
+        let global = engine.global_hypergraph.replace(empty);
+        let waits = engine.check_sync_anchor(&sealed, Some(&predecessor)).await;
+        let warned = logs.lines_with(SYNC_ANCHOR_REJECTED);
+        assert!(
+            warned.is_empty() && waits.is_err(),
+            "anchor_wait_is_no_rejection: {waits:?}, {warned:?}"
+        );
+        assert!(
+            engine.predecessor_block.refusal.is_none(),
+            "anchor_wait_is_no_refusal"
+        );
+        engine.global_hypergraph = global;
+        let refused = engine.check_sync_anchor(&sealed, Some(&predecessor)).await;
+        assert!(matches!(refused, Ok(false)), "{refused:?}");
+        let warned = logs.lines_with(SYNC_ANCHOR_REJECTED);
+        assert_eq!(
+            warned.len(),
+            1,
+            "anchor_refused_is_warned_about: {warned:?}"
+        );
+    }
+
     /// A certified anchor's certificate check reads its session's
     /// authorization from committed GLOBAL state, which this node's GLOBAL
     /// state sync withholds while it installs: the check answers the sync's
@@ -35125,6 +35454,18 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!("execution unavailable: {GLOBAL_SYNC_IN_PROGRESS}")
+        );
+        // The same before GLOBAL's first frame here.
+        let (empty, _) = crate::app_handoff::successor_tests::global_state();
+        engine.global_hypergraph = Some(empty);
+        engine.app_frame_validator = None;
+        let error = engine
+            .validate_archive_sync_anchor(&anchor, Some(&predecessor), None)
+            .await
+            .unwrap_err();
+        assert!(
+            global_state_not_ready(&error) && !global_sync_in_progress(&error),
+            "certified_anchor_wait_is_named: {error}"
         );
     }
 
