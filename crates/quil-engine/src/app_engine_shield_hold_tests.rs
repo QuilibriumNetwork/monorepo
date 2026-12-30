@@ -40,6 +40,8 @@ pub(super) const REFUTED_PROOF: &[u8] = b"REFUTEDPROOF";
 
 pub(super) struct Rig {
     pub(super) engine: AppConsensusEngine,
+    /// The manager's proof worker client, unless unconfigured.
+    worker: Option<WorkerVerifier>,
     pub(super) collector: Arc<MessageCollector>,
     pub(super) leader: AppLeaderProvider,
     pub(super) registry: Arc<crate::test_support::TestProverRegistry>,
@@ -75,6 +77,7 @@ pub(super) fn rig(filter: Vec<u8>, proofs: Proofs) -> Rig {
         false,
     );
     let mut slots = Vec::new();
+    let mut client = None;
     if proofs != Proofs::Unconfigured {
         let policy = quil_execution::token_intrinsic::dispatch::TokenPolicy::for_network(0);
         let timeout = std::time::Duration::from_secs(2);
@@ -131,6 +134,7 @@ pub(super) fn rig(filter: Vec<u8>, proofs: Proofs) -> Rig {
         } else {
             worker
         };
+        client = Some(worker.clone());
         manager = manager.with_token_worker(policy, worker).unwrap();
     }
     let manager = Arc::new(manager);
@@ -207,6 +211,7 @@ pub(super) fn rig(filter: Vec<u8>, proofs: Proofs) -> Rig {
     };
     Rig {
         engine,
+        worker: client,
         collector,
         leader,
         registry,
@@ -452,6 +457,14 @@ pub(super) fn unconverted(n: u32, count: usize) -> Vec<Vec<u8>> {
             inner
         })
         .collect()
+}
+
+/// A proof worker that does not start is logged with the shard it verifies for.
+#[tokio::test]
+async fn an_engine_names_its_shard_to_its_proof_worker() {
+    let rig = rig(half(true), Proofs::Absent);
+    let worker = rig.worker.as_ref().unwrap();
+    assert_eq!(worker.starts().shard(), Some(half(true)), "SHARD-UNNAMED");
 }
 
 /// A leader takes collected bundles while the frame has room, keeping room

@@ -639,6 +639,17 @@ impl ExecutionEngineManager {
         Ok(self)
     }
 
+    /// Name the app shard this manager executes, by its `filter`, in what it
+    /// logs of its proof worker's starts.
+    pub fn name_proof_shard(&self, filter: &[u8]) {
+        #[cfg(feature = "native-proof")]
+        if let Some((_, worker)) = self.token_verifier() {
+            worker.starts().name_shard(filter);
+        }
+        #[cfg(not(feature = "native-proof"))]
+        let _ = filter;
+    }
+
     /// Execute app-shard frames: the token engine runs in the application
     /// venue even when the global engine is also installed. A worker's frame
     /// numbers are app-shard numbers, so the global venue's "finalized global

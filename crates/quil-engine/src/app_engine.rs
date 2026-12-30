@@ -4846,6 +4846,9 @@ impl AppConsensusEngine {
         // matches no domain, so every app-shard tx fell through to the
         // hypergraph engine and `requests_root` diverged from Go.
         let app_address = filter.clone();
+        if let Some(manager) = deps.execution_engine.as_ref() {
+            manager.name_proof_shard(&filter);
+        }
 
         // A sub-shard's private block summary is outside its synced range.
         // Rebuild on restart too: a crash can occur after state import but

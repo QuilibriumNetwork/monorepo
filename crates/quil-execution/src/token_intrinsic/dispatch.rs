@@ -10,6 +10,7 @@ use quil_lattice_ct::confidential::relation::backend::{
     worker_client::{ClientError, WorkerVerifier},
     worker_process::{WorkerClock, WorkerError},
     worker_request::WorkerRequest,
+    worker_starts::StartReport,
 };
 #[cfg(test)]
 use quil_lattice_ct::confidential::relation::membership::IDENTITY_BYTES;
@@ -97,7 +98,7 @@ mod tests {
     }
 
     /// `LEVEL message field=value ...` of each event logged while `run` runs.
-    fn logged(run: impl FnOnce()) -> Vec<String> {
+    pub(super) fn logged(run: impl FnOnce()) -> Vec<String> {
         use std::sync::{Arc, Mutex};
         struct Recorder(Arc<Mutex<Vec<String>>>);
         impl tracing::Subscriber for Recorder {
@@ -1795,6 +1796,77 @@ impl VerdictRequest<'_> {
     }
 }
 
+/// Log a worker that did not start, or one that did after such failures, as
+/// often as [`WorkerVerifier::starts`] reports it. An outcome that says
+/// nothing of a start (a busy worker) logs nothing.
+fn report_start(
+    worker: &WorkerVerifier,
+    application: &[u8; 32],
+    outcome: &std::result::Result<bool, ClientError>,
+) {
+    let now = std::time::Instant::now();
+    let (report, error) = match outcome {
+        Err(ClientError::Process(WorkerError::Start(error))) => {
+            (worker.starts().failed(now), Some(error))
+        }
+        Ok(_)
+        | Err(ClientError::Process(
+            WorkerError::Timeout | WorkerError::UnexpectedExit(_) | WorkerError::MemoryLimit { .. },
+        )) => (worker.starts().started(now), None),
+        Err(_) => return,
+    };
+    let Some(report) = report else {
+        return;
+    };
+    // An execution manager that runs no app shard's engine executes GLOBAL
+    // frames.
+    let shard = worker
+        .starts()
+        .shard()
+        .map_or_else(|| "GLOBAL".to_owned(), hex::encode);
+    let path = worker.executable().display();
+    let application = hex::encode(&application[..8]);
+    match (report, error) {
+        (StartReport::Failing { failed, lasted }, Some(error)) => tracing::warn!(
+            scope = "this node's proof worker",
+            %path,
+            %shard,
+            %application,
+            reason = %error,
+            failed_starts = failed,
+            failing_secs = lasted.as_secs(),
+            action = start_action(worker.runs_own_image(), error),
+            "the proof worker does not start: this node cannot verify confidential operations"
+        ),
+        (StartReport::Recovered { failed, lasted }, _) => tracing::info!(
+            scope = "this node's proof worker",
+            %path,
+            %shard,
+            %application,
+            failed_starts = failed,
+            failing_secs = lasted.as_secs(),
+            "the proof worker starts again"
+        ),
+        (StartReport::Failing { .. }, None) => {}
+    }
+}
+
+/// What the operator does about a worker that failed to start with `error`:
+/// a file at fault is put back, anything else is the machine's limits.
+fn start_action(own_image: bool, error: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let file = matches!(error.kind(), NotFound | PermissionDenied)
+        // ENOEXEC: no program of this machine. ETXTBSY: still being written.
+        || matches!(error.raw_os_error(), Some(8 | 26));
+    match (file, own_image) {
+        (true, true) => "restart the node; if this returns, check that /proc is mounted and the node may run its file",
+        (true, false) => "put the program of this node's version back at path, executable by the node's user, or \
+                          correct proofWorker.path and restart the node",
+        (false, _) => "retried at each verification; if this repeats, free memory or raise the node's process and \
+                       open-file limits, then restart the node",
+    }
+}
+
 /// One worker verification within `timeout`; the wall time of an accepted one
 /// is recorded. Only accepted verdicts teach the estimates: a rejected
 /// operation may stop at any point of its verification (a decoding failure
@@ -1828,6 +1900,7 @@ fn worker_verdict(
             clock,
         )
     });
+    report_start(worker, application, &outcome);
     if matches!(outcome, Err(ClientError::Process(WorkerError::Timeout))) {
         note_timed_out(key, true);
         tracing::warn!(
@@ -1857,6 +1930,10 @@ mod estimate_tests;
 #[cfg(test)]
 #[path = "dispatch_timeout_tests.rs"]
 mod timeout_tests;
+
+#[cfg(test)]
+#[path = "dispatch_start_tests.rs"]
+mod start_tests;
 
 #[cfg(test)]
 #[path = "dispatch_hold_tests.rs"]
