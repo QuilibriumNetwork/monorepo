@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use quil_engine::frame_materializer::{
-    DueForkTarget, ForkTarget, FIRST_RECONCILE_WAIT, FORK_TARGET_AGE,
+    DeclaredState, DueForkTarget, ForkTarget, FIRST_RECONCILE_WAIT, FORK_TARGET_AGE,
+    LONE_FORK_TARGET_AGE,
 };
 use quil_types::proto::global::{FrameHeader, GlobalFrame};
 
 use super::fh_r1_tests::{single, Rig};
 use super::reconcile_hold_tests::{
-    execute_after_ingest, executed, install_prover_tree, shard_frames, Executed,
+    execute_after_ingest, executed, install_prover_tree, refuse_at, shard_frames, Executed,
 };
 use super::{
     adopt_synced_state, checked_pull_anchor, log_fork_pull, prover_tree_pull, prover_tree_pull_at,
@@ -353,7 +354,7 @@ async fn a_halt_ends_the_wait_for_a_state_no_peer_holds() {
         frame: 3,
     };
     assert_ne!(prover_root(here), declared.root, "SETUP: diverged");
-    here.source.flag_prover_root_mismatch_at(declared, expired);
+    refuse_at(&here.source, &declared, expired);
     let due = expired + FORK_TARGET_AGE;
     let anchor = anchor_at(here, due).await.unwrap();
     assert_eq!(anchor.pins()[1..], [&[] as &[u8]; 3], "phase 0 alone");
@@ -364,6 +365,91 @@ async fn a_halt_ends_the_wait_for_a_state_no_peer_holds() {
     adopt_synced_state(&here.source, &anchor);
     assert_eq!(executed(here), left);
     assert!(!here.source.prover_root_mismatch_detected());
+}
+
+/// GLOBAL halted after frame 3, which this archive executed right. One faulty
+/// leader proposes frame 4 over the state before frame 3, which peers still
+/// serve. It is not taken for the state after frame 3 after a minute, nor,
+/// once another leader declares the state here, after ten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_leaders_older_state_is_not_adopted_in_a_halt() {
+    let archive = Diverged::new();
+    let peer = &archive.peer;
+    let older = prover_root(peer);
+    let (_, left) = archive.third();
+    let right = prover_root(peer);
+    assert_ne!(older, right, "SETUP: frame 3 changed the prover tree");
+    let start = Instant::now();
+    let note = |declared: DeclaredState, now| peer.source.note_declared_state_at(declared, now);
+    let state = |root: &Vec<u8>| ForkTarget {
+        root: root.clone(),
+        frame: 3,
+    };
+    note(DeclaredState::refused(state(&older), Some([1; 32])), start);
+    let pull_at = |now| prover_tree_pull_at(Some(&peer.source), true, now);
+    assert_eq!(
+        pull_at(start + FORK_TARGET_AGE),
+        ProverTreePull::Healthy,
+        "ONE LEADER'S WORD: the state before frame 3 is pulled as the one after it"
+    );
+    // This archive's own proposal is no other leader's word.
+    note(DeclaredState::agreed(state(&right), Some([8; 32])), start);
+    assert_ne!(
+        pull_at(start + LONE_FORK_TARGET_AGE),
+        ProverTreePull::Healthy,
+        "OWN WORD: it holds back what a lone leader declares"
+    );
+    note(DeclaredState::agreed(state(&right), Some([2; 32])), start);
+    assert_eq!(
+        pull_at(start + LONE_FORK_TARGET_AGE),
+        ProverTreePull::Healthy,
+        "CONTESTED: another leader declares the state here"
+    );
+    assert_eq!(executed(peer), left);
+}
+
+/// A shard split is staged while a frame waits, and the next header's state is
+/// past it: the pull is refused for good, and the wait ends on that refusal,
+/// long before its limit. A pull refused for a frame not checked yet ends
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shard_grid_change_ends_the_wait_its_pull_is_refused_for() {
+    use quil_types::proto::global::{
+        message_request::Request, MessageBundle, MessageRequest, ShardSplit,
+    };
+    let archive = Diverged::new();
+    let source = &archive.here.source;
+    let (mut third, _) = archive.third();
+    let (fourth, _) = archive.fourth(&third);
+    archive.store(&fourth);
+    let start = Instant::now();
+    assert!(source.awaits_reconcile_at(&third, start), "SETUP");
+    let refusal = anchor_at(&archive.here, start).await.err().unwrap();
+    refusal.end_futile_wait(Some(source));
+    assert!(
+        source.awaits_reconcile_at(&third, start + SECOND),
+        "ENDS EARLY: frame 3 is still to be checked: {refusal:?}"
+    );
+
+    third.requests.push(MessageBundle {
+        requests: vec![MessageRequest {
+            request: Some(Request::ShardSplit(ShardSplit::default())),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    archive.store(&third);
+    let refusal = anchor_at(&archive.here, start).await.err().unwrap();
+    assert!(
+        matches!(&refusal, ReconcileRefusal::GridChange { change, .. } if change.at == Some(3)),
+        "SETUP: {refusal:?}"
+    );
+    refusal.end_futile_wait(Some(source));
+    assert!(
+        !source.awaits_reconcile_at(&third, start + SECOND * 2),
+        "WAITS FOR NOTHING: no pull is adopted until frame 3 has executed"
+    );
+    assert!(!source.take_reconcile_wake(start + SECOND * 2));
 }
 
 /// When the next frame executes, around the install of a pulled tree.
@@ -388,7 +474,7 @@ async fn a_refused_state_meets(executes: Executes) {
         root: prover_root(&archive.peer),
         frame: 2,
     };
-    here.source.flag_prover_root_mismatch_at(declared, refused);
+    refuse_at(&here.source, &declared, refused);
     let pull_at = |now| prover_tree_pull_at(Some(&here.source), true, now);
     assert_eq!(
         pull_at(refused + FORK_TARGET_AGE - SECOND),
@@ -501,6 +587,7 @@ fn the_pull_of_a_refused_state_says_what_it_pulls() {
         },
         age: FORK_TARGET_AGE,
         finalized: 4,
+        declarers: 2,
     };
     let captured = crate::util::log_capture::Capture::default();
     let _guard = captured.install();
@@ -514,6 +601,7 @@ fn the_pull_of_a_refused_state_says_what_it_pulls() {
         "frame=5",
         "age_secs=60",
         "highest_finalized=4",
+        "declarers=2",
         &hex::encode([7; 32]),
     ] {
         assert!(lines[0].contains(field), "{field}: {}", lines[0]);

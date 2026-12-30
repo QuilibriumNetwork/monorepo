@@ -35,7 +35,9 @@ use quil_cw_consensus::{
 use quil_engine::{
     archive_ingest::{lock_ingest, ArchiveAppShardIngest},
     cw_global_seams::GlobalSeamProposer,
-    frame_materializer::{FrameMaterializer, GlobalParentExecutor, GlobalParentLimits},
+    frame_materializer::{
+        FrameMaterializer, GlobalParentExecutor, GlobalParentLimits, FORK_TARGET_AGE,
+    },
     frame_validator::GlobalFrameVerifier,
     global_finalization::{
         FinalizationStep, FinalizedFrameAnnouncer, GlobalFinalizationLimits,
@@ -65,7 +67,7 @@ use quil_types::{
 
 use quil_lattice_ct::confidential::relation::backend::worker_client::WorkerVerifier;
 
-use super::{reconcile_hold_tests::refuse_long_ago, sequenced_ingest_hook, AppIngestCell};
+use super::{sequenced_ingest_hook, AppIngestCell};
 use crate::unified_consolidation::tests::FaultyShards;
 
 /// The frame number a forged copy claims: no committee will reach it.
@@ -687,7 +689,12 @@ impl Rig {
             verifier,
             Vec::new(),
             self.clock.clone(),
-            Some(Arc::new(move |declared| refuse_long_ago(&forked, declared))),
+            Some(Arc::new(move |declared| {
+                let long_ago = std::time::Instant::now()
+                    .checked_sub(FORK_TARGET_AGE)
+                    .unwrap();
+                forked.note_declared_state_at(declared, long_ago);
+            })),
         )
         .with_block_store(quil_cw_consensus::adapters::BlockStore::new())
         .with_selected_execution(executor);

@@ -40,7 +40,9 @@ mod finalized_proofs;
 pub use finalized_proofs::PROOF_WAIT_POLL;
 #[path = "frame_materializer_fork_refusals.rs"]
 mod fork_refusals;
-pub use fork_refusals::{DueForkTarget, FORK_TARGET_AGE};
+pub use fork_refusals::{
+    DeclaredState, DueForkTarget, CONTESTED_FORK_TARGET_AGE, FORK_TARGET_AGE, LONE_FORK_TARGET_AGE,
+};
 #[path = "frame_materializer_reconcile_wait.rs"]
 mod reconcile_wait;
 pub use reconcile_wait::{FIRST_RECONCILE_WAIT, LONGEST_RECONCILE_WAIT, RECONCILE_WAIT_POLL};
@@ -483,7 +485,7 @@ pub struct FrameMaterializer {
     prover_sync_in_progress: AtomicBool,
 
     /// This node's prover address.
-    _prover_address: Vec<u8>,
+    prover_address: Vec<u8>,
     /// Whether this node is in archive mode.
     archive_mode: bool,
 
@@ -865,7 +867,7 @@ impl FrameMaterializer {
             reconcile_wait: Default::default(),
             noted_finalized: AtomicU64::new(0),
             prover_sync_in_progress: AtomicBool::new(false),
-            _prover_address: prover_address,
+            prover_address,
             archive_mode,
             eviction_grace_frames: 360,
             evictions_enabled: false,
@@ -2683,23 +2685,32 @@ impl FrameMaterializer {
         Ok(true)
     }
 
-    /// A refused GLOBAL proposal declared another prover state than this
-    /// node's. The global vote seam calls this when it nullifies one: during
-    /// the halt a fork causes NO frame finalizes, so the materializer never
-    /// runs `verify_prover_root`, and only what the proposers declare can heal
-    /// the fork. One leader's declaration proves nothing, so this sets no
+    /// A GLOBAL proposal declared another prover state than this node's, and
+    /// the global vote seam refused it, or declared the same one. During the
+    /// halt a fork causes NO frame finalizes, so the materializer never runs
+    /// `verify_prover_root`, and only what the proposers declare can heal the
+    /// fork. One leader's declaration proves nothing, so this sets no
     /// mismatch: see [`Self::due_fork_target`].
     /// The seam also calls it on a partly pulled tree, which no proposal can be
     /// checked against: the state the notarized frame over the cursor declares,
     /// or enough leaders do, is then what the repair is pinned to when no
     /// finalized header over the cursor arrives.
-    pub fn flag_prover_root_mismatch(&self, declared: ForkTarget) {
-        self.flag_prover_root_mismatch_at(declared, std::time::Instant::now());
+    pub fn note_declared_state(&self, declared: DeclaredState) {
+        self.note_declared_state_at(declared, std::time::Instant::now());
     }
 
-    /// [`Self::flag_prover_root_mismatch`] at `now`.
-    pub fn flag_prover_root_mismatch_at(&self, declared: ForkTarget, now: std::time::Instant) {
-        let frame = declared.frame.saturating_add(1);
+    /// [`Self::note_declared_state`] at `now`.
+    pub fn note_declared_state_at(&self, declared: DeclaredState, now: std::time::Instant) {
+        // This node's own proposals say nothing of what others hold, and one
+        // that agrees counts only against a refused one.
+        if declared
+            .leader
+            .is_some_and(|leader| leader[..] == self.prover_address[..])
+            || (declared.agrees && self.fork_refusals.lock().unwrap().is_empty())
+        {
+            return;
+        }
+        let frame = declared.state.frame.saturating_add(1);
         let finalized = self.highest_finalized();
         let first = self.fork_refusals.lock().unwrap().record(
             declared,
@@ -2713,9 +2724,12 @@ impl FrameMaterializer {
                 frame,
                 age_secs = 0,
                 pull_after_secs = FORK_TARGET_AGE.as_secs(),
+                lone_pull_after_secs = LONE_FORK_TARGET_AGE.as_secs(),
+                contested_pull_after_secs = CONTESTED_FORK_TARGET_AGE.as_secs(),
                 highest_finalized = finalized,
                 "a refused GLOBAL proposal's prover root is held back: it is pulled only if \
-                 no GLOBAL frame finalizes at its number for that long"
+                 no GLOBAL frame finalizes at its number for that long, longer where one leader \
+                 alone declares it, and longest where another declared this node's"
             );
         }
     }
@@ -2741,7 +2755,8 @@ impl FrameMaterializer {
 
     /// The DECLARED state the archive reconcile should converge to at `now`:
     /// that of a proposal refused at a frame number above every finalized
-    /// one, [`FORK_TARGET_AGE`] after the first refusal there.
+    /// one, [`FORK_TARGET_AGE`] after the first refusal there where two
+    /// leaders declared it, and later where one did.
     pub fn due_fork_target(&self, now: std::time::Instant) -> Option<DueForkTarget> {
         if self.fork_refusals.lock().unwrap().is_empty() {
             return None;

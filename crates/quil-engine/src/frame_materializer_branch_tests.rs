@@ -395,10 +395,13 @@ fn a_held_back_state_is_one_line_a_frame_number() {
     let logs = crate::outage::test_logs::CapturedLogs::default();
     let _installed = logs.install();
     for (byte, parent) in [(7u8, 0u64), (8, 0), (7, 1), (7, 2)] {
-        fixture.source.flag_prover_root_mismatch(ForkTarget {
+        let state = ForkTarget {
             root: vec![byte; 32],
             frame: parent,
-        });
+        };
+        fixture
+            .source
+            .note_declared_state(DeclaredState::refused(state, None));
     }
     let held = logs.lines_with("prover root is held back");
     assert_eq!(held.len(), 3, "HELD_BACK_LINES: {held:?}");
@@ -440,9 +443,10 @@ fn a_finalized_auxiliary_root_a_refusal_named_proves_a_mismatch() {
             let header = input.header.as_mut().unwrap();
             header.prover_tree_aux_roots = committed;
             if refused {
-                fixture
-                    .source
-                    .flag_prover_root_mismatch(ForkTarget::declared_by(header));
+                fixture.source.note_declared_state(DeclaredState::refused(
+                    ForkTarget::declared_by(header),
+                    None,
+                ));
             }
             assert!(!fixture.source.prover_root_mismatch_detected());
             fixture.source.materialize(&input).unwrap();
@@ -473,9 +477,12 @@ fn captured_materializer_matches_durable_execution_without_publication() {
     };
     // A refused proposal's state due for a pull is no mismatch, and neither
     // the branch nor its execution touches it.
-    primary
-        .source
-        .flag_prover_root_mismatch_at(target.clone(), refused_long_ago());
+    for leader in [[1; 32], [2; 32]] {
+        primary.source.note_declared_state_at(
+            DeclaredState::refused(target.clone(), Some(leader)),
+            refused_long_ago(),
+        );
+    }
     primary
         .source
         .set_coverage_halt_durations(std::collections::HashMap::from([(vec![6; 32], 41)]));
