@@ -892,6 +892,10 @@ const STREAK_REPEAT: Duration = Duration::from_secs(10 * 60);
 /// The class of a failure that found no archive at all.
 pub(crate) const NO_ARCHIVE: &str = "no_archive_known";
 
+/// What a read's error says when every archive it tried failed to connect:
+/// [`failure_class`] reads it as "connect".
+pub const NO_CONNECTION_AT_ALL: &str = "no connection at all";
+
 /// The class of an attempt that stopped waiting for this node's own GLOBAL
 /// state sync to finish installing: committed GLOBAL state is withheld
 /// until its last chunk is in
@@ -1430,7 +1434,7 @@ pub fn failure_class(error: &str) -> &'static str {
         || error.contains("archive discovery")
     {
         NO_ARCHIVE
-    } else if error.contains("archive connect") {
+    } else if error.contains("archive connect") || error.contains(NO_CONNECTION_AT_ALL) {
         "connect"
     } else if error.contains("get app-shard frame")
         || error.contains("get_forest_head")
@@ -2499,6 +2503,12 @@ mod tests {
             ),
             (
                 "internal error: archive connect: invalid endpoint: invalid URI",
+                "connect",
+            ),
+            (
+                "execution unavailable: its certificate is not checked while its historical committee is \
+                    unavailable: execution unavailable: no archive gave the GLOBAL headers: no connection \
+                    at all 3 tried",
                 "connect",
             ),
             (

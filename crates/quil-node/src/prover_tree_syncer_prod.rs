@@ -47,6 +47,7 @@ pub struct ProdProverTreeSyncer {
     pub discover_archives_from_master: bool,
 }
 
+use crate::archive_failures::{ArchiveFailures, Failure};
 use crate::forest_sync::{is_empty_phase_root, phase_anchor, Removing};
 use crate::sync_spent::root_read;
 
@@ -2361,7 +2362,8 @@ impl ProdProverTreeSyncer {
                     .filter(|endpoint| *endpoint != first),
             );
         }
-        let mut failure =
+        let mut failures = ArchiveFailures::default();
+        let mut last_error =
             QuilError::ExecutionUnavailable("no archive retains the storage snapshot".into());
         for addr in endpoints {
             match self
@@ -2369,13 +2371,14 @@ impl ProdProverTreeSyncer {
                 .await
             {
                 Ok(synced) => return Ok(synced),
-                Err(error) => {
+                Err((failure, error)) => {
                     warn!(peer = %addr, filter = %hex::encode(filter), %error, "storage snapshot source not synced from this archive");
-                    failure = error;
+                    failures.note(failure);
+                    last_error = error;
                 }
             }
         }
-        Err(failure)
+        Err(failures.explain(last_error, "the storage snapshot"))
     }
 
     async fn sync_snapshot_source_from(
@@ -2386,7 +2389,7 @@ impl ProdProverTreeSyncer {
         app: &[u8; 32],
         bits: &[bool],
         roots: &[[u8; 32]; 4],
-    ) -> Result<quil_engine::storage_snapshot::Synced> {
+    ) -> std::result::Result<quil_engine::storage_snapshot::Synced, (Failure, QuilError)> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = scratch.join(format!(
             "{}-{}-{}",
@@ -2394,10 +2397,13 @@ impl ProdProverTreeSyncer {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         ));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| QuilError::Internal(format!("scratch store {}: {e}", dir.display())))?;
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            let error = format!("scratch store {}: {e}", dir.display());
+            (Failure::Scratch, QuilError::Internal(error))
+        })?;
         let guard = ScratchDir(dir.clone());
-        let db = Arc::new(quil_store::RocksDb::open(&dir)?);
+        let db = quil_store::RocksDb::open(&dir).map_err(|e| (Failure::Scratch, e))?;
+        let db = Arc::new(db);
         let crdt = crate::master_node::worker_manager::build_thread_worker_hypergraph(
             &db,
             Arc::new(quil_tries::ShaInclusionProver),
@@ -2406,7 +2412,13 @@ impl ProdProverTreeSyncer {
         crdt.set_unified_tree(true);
         let mut client = ArchiveClient::connect_mtls(addr, &self.falcon_signing_key)
             .await
-            .map_err(|e| QuilError::ExecutionUnavailable(format!("archive connect: {e}")))?;
+            .map_err(|e| {
+                let error = format!("archive connect: {e}");
+                (
+                    Failure::NoConnection,
+                    QuilError::ExecutionUnavailable(error),
+                )
+            })?;
         let handle = tokio::runtime::Handle::current();
         for (phase, root) in roots.iter().enumerate() {
             if is_empty_phase_root(root) {
@@ -2423,15 +2435,15 @@ impl ProdProverTreeSyncer {
             {
                 Ok(Some((version, _))) => version,
                 Ok(None) => {
-                    return Err(QuilError::ExecutionUnavailable(format!(
+                    let error = format!(
                         "{addr} does not retain phase {phase} of the storage snapshot of {}",
                         hex::encode(filter)
-                    )))
+                    );
+                    return Err((Failure::NotHeld, QuilError::ExecutionUnavailable(error)));
                 }
                 Err(e) => {
-                    return Err(QuilError::ExecutionUnavailable(format!(
-                        "resolve storage snapshot root: {e}"
-                    )))
+                    let error = format!("resolve storage snapshot root: {e}");
+                    return Err((Failure::from(&e), QuilError::ExecutionUnavailable(error)));
                 }
             };
             let got = crate::forest_sync::sync_subtree_one_phase(
@@ -2446,13 +2458,15 @@ impl ProdProverTreeSyncer {
                 Some(*root),
                 None,
             )
-            .await?;
+            .await
+            .map_err(|e| (Failure::SyncFailed, e))?;
             if got != *root {
-                return Err(QuilError::InvalidArgument(format!(
+                let error = format!(
                     "synced phase {phase} of {} to {} instead of its snapshot root",
                     hex::encode(filter),
                     hex::encode(got)
-                )));
+                );
+                return Err((Failure::Invalid, QuilError::InvalidArgument(error)));
             }
         }
         Ok(quil_engine::storage_snapshot::Synced {
@@ -3452,6 +3466,40 @@ mod archive_routing_tests {
         for _ in 0..3 {
             assert_eq!(syncer.resolve_addr().await.unwrap(), other);
         }
+    }
+
+    /// A storage snapshot two archives fail to give in different ways names
+    /// both, and no address.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_error_counts_every_archives_answer() {
+        // Bound and never listening: a dial is refused.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dead = closed.local_addr().unwrap().to_string();
+        let empty = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_store::RocksHypergraphStore::new(
+                quil_store::RocksDb::open_in_memory().unwrap().inner(),
+            )),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        ));
+        let holds_none = archive_of(empty).await;
+        let mut syncer = reading_from(std::time::Duration::ZERO, &[&dead, &holds_none]).await;
+        syncer.falcon_signing_key = quil_p2p::generate_falcon_signing_key();
+        let scratch = tempfile::tempdir().unwrap();
+        let synced = syncer
+            .sync_snapshot_source(scratch.path(), &[5; 33], &[5; 32], &[], &[[9; 32]; 4])
+            .await;
+        let Err(QuilError::ExecutionUnavailable(text)) = synced.map(|_| ()) else {
+            panic!("snapshot_answers: not unavailable");
+        };
+        assert!(
+            text.contains("of 2 tried, 1 no connection, 1 not held"),
+            "snapshot_answers: {text}"
+        );
+        assert!(
+            !text.contains("network-wide") && !text.contains("127.0.0.1"),
+            "snapshot_answers: {text}"
+        );
     }
 
     /// A syncer reading from a pool of `archives`.

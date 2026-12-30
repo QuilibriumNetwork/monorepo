@@ -19,6 +19,7 @@ use quil_types::error::{QuilError, Result};
 use quil_types::store::ShardKey;
 use tracing::{info, warn};
 
+use crate::archive_failures::Failure;
 use crate::sync_spent::{root_read, Spent};
 
 pub(crate) const EMPTY_PHASE_ROOT: [u8; 32] = *b"SPARSE_MERKLE_PLACEHOLDER_HASH__";
@@ -993,7 +994,7 @@ pub(crate) async fn sync_shard_phases(
     let mut client = ArchiveClient::connect_mtls(addr, falcon_signing_key)
         .await
         .map_err(|e| QuilError::Internal(format!("archive connect: {e}")))?;
-    sync_shard_phases_on(
+    let synced = sync_shard_phases_on(
         &mut client,
         crdt,
         shard_id,
@@ -1003,14 +1004,16 @@ pub(crate) async fn sync_shard_phases(
         pace,
         removing,
     )
-    .await
+    .await?;
+    Ok(synced.ok())
 }
 
 /// [`sync_shard_phases_verified`] over an already connected archive client;
 /// with `pinned_only`, only the phases `expected` pins are synced, and an
 /// unpinned phase is left as it is rather than taken from the peer's head.
 /// With `hold` and `pace`, see [`sync_prover_tree_paced`]; with `removing`,
-/// [`Removing`].
+/// [`Removing`]. The inner error is why this archive did not give the tree,
+/// where [`sync_shard_phases_verified`] returns `None`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_shard_phases_on(
     client: &mut ArchiveClient,
@@ -1021,7 +1024,7 @@ pub(crate) async fn sync_shard_phases_on(
     hold: bool,
     pace: Option<&Arc<PeerPace>>,
     removing: Option<&Removing>,
-) -> Result<Option<u64>> {
+) -> Result<std::result::Result<u64, Failure>> {
     for root in expected {
         phase_anchor(root)?;
     }
@@ -1044,16 +1047,23 @@ pub(crate) async fn sync_shard_phases_on(
         else {
             // The caller tries another archive, or retries at its next pass,
             // and logs its own outcome.
-            let reason = match phase_anchor(exp) {
-                Ok(Some(anchor)) if is_empty_phase_root(&anchor) => {
-                    "the committed phase is empty but this node's is not"
-                }
-                Ok(Some(_)) => "the archive does not hold the committed version of this phase",
-                _ => "the archive holds no data for this phase but this node does",
+            let (failure, reason) = match phase_anchor(exp) {
+                Ok(Some(anchor)) if is_empty_phase_root(&anchor) => (
+                    Failure::OwnTree,
+                    "the committed phase is empty but this node's is not",
+                ),
+                Ok(Some(_)) => (
+                    Failure::NotHeld,
+                    "the archive does not hold the committed version of this phase",
+                ),
+                _ => (
+                    Failure::NotHeld,
+                    "the archive holds no data for this phase but this node does",
+                ),
             };
             info!(phase, shard = %hex::encode(shard_id), anchor = %hex::encode(exp), reason,
                 "this archive cannot serve the shard tree this node needs; trying another archive");
-            return Ok(None);
+            return Ok(Err(failure));
         };
         let PhaseSource::Tree {
             version: source_version,
@@ -1090,7 +1100,7 @@ pub(crate) async fn sync_shard_phases_on(
                     expected = %hex::encode(exp),
                     "phase root != anchor after root-addressed pull — not committing",
                 );
-                return Ok(None);
+                return Ok(Err(Failure::Invalid));
             }
             // Index the just-synced anchor into this node's root→version map so it
             // can later SERVE `resolve_root` for it. The sync install path does not
@@ -1105,7 +1115,7 @@ pub(crate) async fn sync_shard_phases_on(
             }
         }
     }
-    Ok(Some(pinned_frame))
+    Ok(Ok(pinned_frame))
 }
 
 /// Pull ONE forest tree (all four phases + blobs) from `addr` into the CRDT,
