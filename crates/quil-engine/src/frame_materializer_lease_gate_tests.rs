@@ -122,6 +122,77 @@ fn a_leader_without_a_verifier_holds_a_confidential_message() {
     );
 }
 
+/// `rig`'s canonical registry.
+fn canonical(rig: &Rig) -> &quil_execution::SharedProverRegistry {
+    rig.source
+        .prover_registry
+        .as_any()
+        .and_then(|r| r.downcast_ref())
+        .unwrap()
+}
+
+/// REGISTRY-ERROR-RETRIES, a proposal: a leader that cannot tell which venue
+/// executes a message holds it and says what to do, at the first message and
+/// at every 100th; once it can tell, the message takes its usual gate.
+#[test]
+fn a_leader_with_an_unreadable_registry_holds_the_message() {
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let rig = Rig::over(
+        signer.clone(),
+        token_fixture_with(signer.public_key(), None),
+    );
+    let lane = GlobalProofLane::new(1, false);
+    let message = raw(shield());
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+
+    canonical(&rig).poison_for_tests();
+    for _ in 0..200 {
+        let gated = gate(&rig, &lane, &message);
+        assert!(
+            matches!(gated, ConfidentialGate::Hold(reason)
+                if reason.contains("prover registry unreadable")),
+            "ROUTED BLIND: {gated:?}"
+        );
+    }
+    let lines = logs
+        .lines_with("the frame or message is not at fault")
+        .len();
+    // The count is the process's, and nothing else here fails so.
+    assert_eq!(lines, 3, "UNBOUNDED OR SILENT: the 1st, 100th and 200th");
+
+    canonical(&rig).repair_for_tests();
+    assert_eq!(
+        gate(&rig, &lane, &message),
+        ConfidentialGate::Hold(NO_VERIFIER)
+    );
+}
+
+/// REGISTRY-ERROR-RETRIES, proof intake: an arriving message whose venue
+/// cannot be told is not offered to a verifier it may not need.
+#[test]
+fn an_unreadable_registry_offers_no_arrival() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let rig = Rig::over(
+        signer.clone(),
+        token_fixture(signer.public_key(), rejecting_worker(dir.path())),
+    );
+    let offer = || {
+        crate::global_proof_lane::offer_arrival(
+            &rig.source.execution_manager,
+            &*rig.source.prover_registry,
+            &raw(shield()),
+            2,
+            crate::global_proof_lane::Sender::Other,
+        )
+    };
+    canonical(&rig).poison_for_tests();
+    assert!(offer().is_none(), "OFFERED BLIND");
+    canonical(&rig).repair_for_tests();
+    assert!(offer().is_some(), "a readable registry offers it");
+}
+
 /// T10: the leader's route of a collected message agrees with the
 /// materializer's for a frame carrying it.
 #[test]
@@ -139,6 +210,7 @@ fn the_leader_routes_a_message_as_the_materializer_does() {
         rig.source.execution_manager.pricing_network(),
         &*rig.source.prover_registry,
     )
+    .unwrap()
     .expect("T10 SETUP: the message decodes");
     let frame = GlobalFrame {
         header: Some(GlobalFrameHeader {

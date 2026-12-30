@@ -182,7 +182,24 @@ pub enum QuilError {
 /// [`QuilError::missing_global_record`], and what follows it.
 const MISSING_GLOBAL_RECORD: (&str, &str) = ("anchored global frame ", " unavailable");
 
+/// What [`QuilError::prover_registry_unreadable`] says.
+const PROVER_REGISTRY_UNREADABLE: &str = "prover registry unreadable; restart this node";
+
 impl QuilError {
+    /// A writer of this node's prover registry panicked and left it half
+    /// changed, so no read can be trusted until the node restarts. It says
+    /// nothing about the frame or message that needed the read: every other
+    /// node can judge those.
+    pub fn prover_registry_unreadable() -> Self {
+        Self::ExecutionUnavailable(PROVER_REGISTRY_UNREADABLE.into())
+    }
+
+    /// Whether this is [`Self::prover_registry_unreadable`], wrapped or not.
+    pub fn is_prover_registry_unreadable(&self) -> bool {
+        matches!(self, Self::ExecutionUnavailable(reason)
+            if reason.contains(PROVER_REGISTRY_UNREADABLE))
+    }
+
     /// `reader` needs the record of GLOBAL frame `frame`, which this node
     /// lacks. An archive fetches the record this names
     /// ([`Self::missing_global_record_frame`]).
@@ -311,6 +328,21 @@ pub type Result<T> = std::result::Result<T, QuilError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_prover_registry_is_told_from_other_waits() {
+        let error = QuilError::prover_registry_unreadable();
+        assert!(error.is_execution_unavailable() && error.is_prover_registry_unreadable());
+        assert!(error.to_string().contains("restart this node"), "{error}");
+        let wrapped = QuilError::ExecutionUnavailable(format!("frame 7: {error}"));
+        assert!(wrapped.is_prover_registry_unreadable());
+        for other in [
+            QuilError::missing_global_record("storage beacon", 7),
+            QuilError::InvalidArgument(error.to_string()),
+        ] {
+            assert!(!other.is_prover_registry_unreadable(), "{other}");
+        }
+    }
 
     #[test]
     fn a_missing_global_record_names_its_frame() {

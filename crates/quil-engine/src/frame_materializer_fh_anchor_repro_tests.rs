@@ -88,7 +88,7 @@ fn check_setup(source: &FrameMaterializer, frame_number: u64) {
         let bytes = crate::consensus_wire::proto_message_bundle_to_canonical_bytes(&bundle)
             .unwrap_or_else(|error| panic!("FH SETUP: the header does not encode: {error}"));
         assert_eq!(
-            bundle_global_route(&bundle, false, |_| false),
+            bundle_global_route(&bundle, false, |_| Ok(false)).unwrap(),
             global.to_vec(),
             "FH SETUP: the header must take the GLOBAL route"
         );

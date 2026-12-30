@@ -102,6 +102,13 @@ impl RegistryCell {
         Some(RegistryEdit::count(writer, cache))
     }
 
+    /// Undo what a panicking writer did to the locks.
+    #[cfg(any(test, feature = "testing-stubs"))]
+    pub(super) fn clear_poison(&self) {
+        self.writer.clear_poison();
+        self.cache.clear_poison();
+    }
+
     /// Whether nobody reads or changes the cache now.
     #[cfg(test)]
     pub(super) fn is_free(&self) -> bool {
