@@ -1289,6 +1289,167 @@ async fn a_seed_follows_the_cutovers_consolidation() {
     stop(engine).await;
 }
 
+/// The node's cutover hook over the store of `fresh`: one tree of the
+/// application, unless a tree of it is there already.
+fn convert(fresh: &Fresh) {
+    let db = fresh.db.inner();
+    let forest = quil_forest::Forest::with_namespace(db.clone(), quil_store::FOREST_NAMESPACE);
+    let held = quil_forest::PHASES
+        .into_iter()
+        .any(|phase| forest.read_head_version(&APP, phase).unwrap().is_some());
+    if held {
+        return;
+    }
+    let key = quil_types::store::ShardKey {
+        l1: quil_hypergraph::addressing::get_bloom_filter_indices(&APP, 256, 3),
+        l2: APP,
+    };
+    let store = quil_store::RocksHypergraphStore::new(db);
+    quil_forest_migrate::convert_app_at_versions(&store, &forest, &key, [0; 4], &[Vec::new()])
+        .unwrap();
+}
+
+/// One start of the worker of `filter` past the cutover, in a new process.
+fn start_past_cutover(
+    fresh: &Arc<Fresh>,
+    filter: &[u8],
+    master: &Arc<quil_hypergraph::HypergraphCrdt>,
+) {
+    fresh.own.set_unified_tree(false);
+    let (mut engine, _base) = fresh.engine(filter.to_vec(), None, master);
+    let store = fresh.clone();
+    engine.unified_cutover_hook = Some(Arc::new(move |_: &[u8], _| {
+        convert(&store);
+        true
+    }));
+    engine.seed_from_storage_source();
+    assert!(!engine.seed_due, "seed_setup: the seed is made");
+}
+
+fn past_cutover() -> Arc<Fresh> {
+    let fresh = Arc::new(Fresh::new());
+    fresh.global_at(cutover() + 1);
+    fresh
+}
+
+fn roots_of(fresh: &Fresh, filter: &[u8]) -> [Vec<u8>; 4] {
+    fresh.own.proposal_state_roots(filter).unwrap()
+}
+
+/// The roots of a store seeded in the old layout and converted afterwards,
+/// as the builds before the scoped seed did.
+fn roots_seeded_before_the_conversion(
+    filter: &[u8],
+    master: &quil_hypergraph::HypergraphCrdt,
+) -> [Vec<u8>; 4] {
+    let older = Fresh::new();
+    crate::app_shard_metadata::sync_app_shard_to_own_crdt(master, &older.own, filter, 0).unwrap();
+    convert(&older);
+    older.own.set_unified_tree(true);
+    roots_of(&older, filter)
+}
+
+/// An empty store seeded past the cutover holds the roots a member seeded
+/// before its conversion holds, in all four phases.
+#[tokio::test]
+async fn a_seed_past_the_cutover_gives_the_roots_of_a_seed_before_it() {
+    let master = master_store(&[(1, b"low"), (0x81, b"high")]);
+    for filter in [APP.to_vec(), half(false)] {
+        let older = roots_seeded_before_the_conversion(&filter, &master);
+        assert_ne!(older[0], [0; 32], "seed_setup: there is data");
+        let fresh = past_cutover();
+        start_past_cutover(&fresh, &filter, &master);
+        assert_eq!(
+            roots_of(&fresh, &filter),
+            older,
+            "SEEDED-ROOTS-DIFFER-BY-ORDER"
+        );
+    }
+}
+
+/// With nothing to seed, the store keeps the empty trees of its conversion,
+/// as in the older order.
+#[tokio::test]
+async fn a_start_with_nothing_to_seed_keeps_the_conversions_roots() {
+    let master = master_store(&[]);
+    let older = roots_seeded_before_the_conversion(&APP, &master);
+    let empty = quil_forest::subtree_proof::EMPTY_ROOT.to_vec();
+    assert_eq!(older, [(); 4].map(|_| empty.clone()), "seed_setup");
+    let fresh = past_cutover();
+    for start in 1..3 {
+        start_past_cutover(&fresh, &APP, &master);
+        assert_eq!(
+            roots_of(&fresh, &APP),
+            older,
+            "UNSEEDED-ROOTS-CHANGED: start {start}"
+        );
+    }
+}
+
+/// A store seeded after its conversion, as an earlier build left it.
+fn seeded_after_the_conversion() -> Arc<Fresh> {
+    let fresh = past_cutover();
+    convert(&fresh);
+    fresh.own.set_unified_tree(true);
+    let at = quil_hypergraph::Location {
+        app_address: APP,
+        data_address: [1; 32],
+    };
+    fresh.own.add_vertex(&at, b"low").unwrap();
+    fresh.own.commit(0).unwrap();
+    assert_eq!(
+        roots_of(&fresh, &APP)[1],
+        quil_forest::subtree_proof::EMPTY_ROOT,
+        "seed_setup: the conversion's empty tree"
+    );
+    fresh
+}
+
+/// Once a frame of the shard materialized, a start changes neither its
+/// records nor its roots, whatever the master's store holds.
+#[tokio::test]
+async fn a_start_leaves_the_state_of_a_materialized_frame() {
+    let fresh = seeded_after_the_conversion();
+    let cursor = quil_store::encoding::consensus_materialized_cursor_key(&APP);
+    let one = 1u64.to_be_bytes();
+    fresh.db.inner().put(&cursor, one).unwrap();
+    assert_eq!(fresh.own.read_frame_cursor(&cursor).unwrap(), 1);
+    let before = roots_of(&fresh, &APP);
+    let master = master_store(&[(1, b"older"), (9, b"foreign")]);
+    start_past_cutover(&fresh, &APP, &master);
+    assert_eq!(
+        (fresh.held(1), fresh.held(9)),
+        (Some(b"low".to_vec()), None),
+        "COMMITTED-STATE-RESEEDED"
+    );
+    assert_eq!(roots_of(&fresh, &APP), before, "COMMITTED-ROOTS-CHANGED");
+}
+
+/// A store an earlier build converted while empty has the other members'
+/// roots after its next start, whether that build seeded it or not.
+#[tokio::test]
+async fn a_store_converted_while_empty_is_repaired_at_its_next_start() {
+    let master = master_store(&[(1, b"low")]);
+    let older = roots_seeded_before_the_conversion(&APP, &master);
+    let unseeded = past_cutover();
+    convert(&unseeded);
+    for (case, fresh) in [
+        ("unseeded", unseeded),
+        ("seeded", seeded_after_the_conversion()),
+    ] {
+        // The second start finds nothing to repair.
+        for start in 1..3 {
+            start_past_cutover(&fresh, &APP, &master);
+            assert_eq!(
+                roots_of(&fresh, &APP),
+                older,
+                "CONVERTED-STORE-NOT-REPAIRED: {case}, start {start}"
+            );
+        }
+        assert_eq!(fresh.held(1), Some(b"low".to_vec()), "{case}");
+    }
+}
+
 /// Before the cutover the seed is of the whole application, in the old
 /// layout, and nothing is consolidated.
 #[tokio::test]
