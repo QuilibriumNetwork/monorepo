@@ -211,3 +211,51 @@ async fn a_leader_proposes_splits_only_from_a_recent_state() {
         "REPLAY-SPLITS: a leader proposed splits from an old state"
     );
 }
+
+/// While a stopped pull leaves the prover tree partly written the worker
+/// neither ingests nor executes the finalized frame, but stores it, since the
+/// repair is pinned by the frames stored. Once a pull ends whole it goes on
+/// without another signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_worker_waits_for_a_whole_prover_tree_and_goes_on_by_itself() {
+    use super::super::partial_pull_tests::{pull, stopped, DyingArchive};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let rig = Rig::new();
+    let (archive, whole) = stopped(&rig).await;
+    let first = archive.next_frame(&rig.genesis, Vec::new());
+    let ingested = Arc::new(AtomicUsize::new(0));
+    let counted = ingested.clone();
+    let hook = quil_engine::global_finalization::SequencedIngest::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    });
+    let pipeline = Arc::new(rig.pipeline_with(hook.clone()));
+    assert!(pipeline.offer(first.clone()));
+    let mut held = worker(&rig);
+    held.ingest = Some(hook);
+    assert!(held.finalization.set(pipeline).is_ok());
+    let executed = || rig.source.last_materialized_frame();
+
+    let (signal, signals) = tokio::sync::mpsc::unbounded_channel();
+    let running = tokio::spawn(held.run(signals));
+    signal.send((first, 1)).unwrap();
+    while rig.clock.get_global_frame(1).is_err() && !running.is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!running.is_finished(), "the worker waits for the tree");
+    assert_eq!(
+        ingested.load(Ordering::SeqCst),
+        0,
+        "INGESTED_ON_MIX: the worker ran a frame's ingest on a partly pulled tree"
+    );
+    assert_eq!(executed(), 0);
+
+    let pulled = pull(&rig.crdt, DyingArchive::alive(&archive.crdt), whole).await;
+    assert!(matches!(pulled, Ok(Some(_))), "SETUP: whole: {pulled:?}");
+    while executed() < 1 && !running.is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(executed(), 1, "the tree is whole");
+    drop(signal);
+    running.await.unwrap().unwrap();
+}

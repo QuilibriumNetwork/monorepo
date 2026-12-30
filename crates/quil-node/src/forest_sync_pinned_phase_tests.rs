@@ -200,3 +200,31 @@ async fn an_archive_without_a_pinned_phase_serves_a_node_that_holds_it() {
     assert!(!pull(&mut client, &empty, &root, &committed).await);
     assert_eq!(roots(&empty), [[0; 32]; 4]);
 }
+
+/// A header that commits an empty prover tree pulls nothing into a node whose
+/// tree is not empty: that is the node's own tree, and no error of the pull,
+/// which would read as an application shard's leaves to remove.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_committed_tree_is_refused_as_the_nodes_own() {
+    let (_archive_dir, archive) = tree();
+    let (_dir, local) = tree();
+    fill(&local, 3, false);
+    let held = roots(&local);
+    let empty = [0u8; 32];
+    let refused = sync_shard_phases_on(
+        &mut served(&archive).await,
+        local.clone(),
+        &PROVER_SHARD,
+        prover_tree_pins(&empty, &[]),
+        false,
+        false,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(refused, Ok(Err(Failure::OwnTree))),
+        "READ_AS_A_SHARD: {refused:?}"
+    );
+    assert_eq!(roots(&local), held);
+}

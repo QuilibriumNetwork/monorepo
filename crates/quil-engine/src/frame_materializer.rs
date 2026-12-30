@@ -448,6 +448,9 @@ pub struct FrameMaterializer {
     /// The last execution was refused for its layouts, before it staged
     /// anything ([`Self::held_in_place`]).
     layouts_refused: AtomicBool,
+    /// Whether the last execution in place was refused for a partly pulled
+    /// prover tree, with nothing staged.
+    prover_tree_refused: AtomicBool,
     /// The tries of [`Self::retry_owed_layouts`] on the current state.
     layout_hold: std::sync::Mutex<LayoutHold>,
     /// Whether the local prover root matches the network.
@@ -850,6 +853,7 @@ impl FrameMaterializer {
             catchup_tx: std::sync::Mutex::new(None),
             layouts_owed: AtomicBool::new(false),
             layouts_refused: AtomicBool::new(false),
+            prover_tree_refused: AtomicBool::new(false),
             layout_hold: std::sync::Mutex::new(LayoutHold::default()),
             prover_root_synced: AtomicBool::new(false),
             prover_status: std::sync::Mutex::new(()),
@@ -1041,6 +1045,7 @@ impl FrameMaterializer {
         frame: &quil_types::proto::global::GlobalFrame,
     ) -> Result<MaterializeResult> {
         self.layouts_refused.store(false, Ordering::SeqCst);
+        self.prover_tree_refused.store(false, Ordering::SeqCst);
         let _execution = self.frame_execution.lock().map_err(|_| {
             QuilError::ExecutionUnavailable("materializer frame lock poisoned".into())
         })?;
@@ -1119,6 +1124,7 @@ impl FrameMaterializer {
             )));
         }
 
+        self.ensure_whole_prover_tree()?;
         let mut stages = FrameStages::start(frame_number, self.execution_role);
         self.prepare_layouts(frame_number)?;
 
@@ -1147,6 +1153,12 @@ impl FrameMaterializer {
         }
         stages.enter(Stage::ForestLock);
         let forest_guard = self.hypergraph.lock_forest_writes();
+        // Again under the guard: a pull may have written its first chunk
+        // since, and writes none while the guard is held.
+        if let Err(refused) = self.ensure_whole_prover_tree() {
+            self.withdraw_execution_checkpoint(execution_checkpoint.as_ref())?;
+            return Err(refused);
+        }
         stages.enter(Stage::Maintenance);
         if self.tentative_execution {
             let parent = self.hypergraph.current_forest_phase_root(&[0xff; 32], 0)?;
@@ -3000,10 +3012,12 @@ impl FrameMaterializer {
 
     /// Whether the frame that just failed waits, for a local fault, for a
     /// retry in this process: at its epoch boundary pass, or before it staged
-    /// anything, for its shard layouts. Any other failure leaves the frame's
-    /// mutations staged, which only a restart drops.
+    /// anything, for its shard layouts or a whole prover tree. Any other
+    /// failure leaves the frame's mutations staged, which only a restart drops.
     pub fn held_in_place(&self) -> bool {
-        self.boundary_held_frame().is_some() || self.layouts_refused.load(Ordering::SeqCst)
+        self.boundary_held_frame().is_some()
+            || self.layouts_refused.load(Ordering::SeqCst)
+            || self.prover_tree_refused.load(Ordering::SeqCst)
     }
 
     /// Settles a step whose failure the canonical path survives: a tentative

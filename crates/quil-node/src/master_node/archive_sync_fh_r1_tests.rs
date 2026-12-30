@@ -628,6 +628,14 @@ impl Rig {
     /// The finalization pipeline of an archive: the hook runs before each
     /// frame executes.
     pub(super) fn pipeline(&self) -> GlobalFinalizationPipeline {
+        self.pipeline_with(self.hook.clone())
+    }
+
+    /// [`Self::pipeline`] with `ingest` as the hook.
+    pub(super) fn pipeline_with(
+        &self,
+        ingest: quil_engine::global_finalization::SequencedIngest,
+    ) -> GlobalFinalizationPipeline {
         GlobalFinalizationPipeline::new(
             self.executor.clone(),
             self.verifier.clone(),
@@ -641,7 +649,7 @@ impl Rig {
                 max_ahead: 32,
             },
         )
-        .with_sequenced_ingest(self.hook.clone())
+        .with_sequenced_ingest(ingest)
     }
 
     /// Publish GLOBAL frames 1 through `through` with no requests, each after

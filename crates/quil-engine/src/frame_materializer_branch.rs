@@ -471,6 +471,9 @@ impl FrameMaterializer {
             ));
         }
         let crdt = execution.manager().crdt();
+        if crdt.prover_tree_unfinished()? {
+            return Err(unavailable("captured prover tree is partly pulled"));
+        }
         let root = crdt.current_forest_phase_root(&[0xff; 32], 0)?;
         match crdt.prover_root_at(cursor) {
             Some(recorded) if recorded.as_slice() != root => {

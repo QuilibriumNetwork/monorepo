@@ -1018,7 +1018,9 @@ const SYNC_HOLD_SCOPE: usize = 0xff;
 /// ([`ForestSyncPlan::part_of_install`]) lists at the shard's bit path, from
 /// its first chunk until [`HypergraphCrdt::settle_synced_subtree`] finds all
 /// four phases whole. No phase has this index. Between two phases the shard
-/// holds the state of no frame, and no phase of its own is listed.
+/// holds the state of no frame, and no phase of its own is listed. A pull of
+/// the GLOBAL prover tree lists it as well, until
+/// [`HypergraphCrdt::settle_prover_tree`].
 pub const SYNC_INSTALL_SCOPE: u8 = 0xfe;
 
 /// What [`mark_sync_scopes`] staged for a shard's incomplete scopes.
@@ -5908,6 +5910,55 @@ impl HypergraphCrdt {
         Ok(scopes)
     }
 
+    /// Whether a pull of the GLOBAL prover tree wrote part of it and none
+    /// since left it whole ([`SYNC_INSTALL_SCOPE`]): the tree then holds the
+    /// state of no frame. Kept across restarts. A held sync's hold
+    /// ([`ForestSyncPlan::hold_view`]) alone does not count: it stands over a
+    /// whole tree too.
+    pub fn prover_tree_unfinished(&self) -> Result<bool> {
+        let listed = self.read_execution_record(&sync_incomplete_key(&[0xff; 32]))?;
+        Ok(listed.is_some_and(|bytes| {
+            decode_sync_scopes(&bytes)
+                .iter()
+                .any(|(phase, _)| *phase == SYNC_INSTALL_SCOPE)
+        }))
+    }
+
+    /// End a pull of the GLOBAL prover tree whose phases reached `roots`:
+    /// unlist it ([`Self::prover_tree_unfinished`]) if the tree has all four
+    /// roots, each phase's blobs having been checked as it was installed.
+    /// False, with nothing written, if a phase changed meanwhile. A held
+    /// sync's hold stays for [`Self::checkpoint_synced_view`].
+    pub fn settle_prover_tree(&self, roots: &[[u8; 32]; 4]) -> Result<bool> {
+        if !self.prover_tree_unfinished()? {
+            return Ok(true);
+        }
+        let prover = [0xff; 32];
+        let _forest_guard = self.forest_write_lock.lock().unwrap();
+        let _guard = self.commit_lock.lock().unwrap();
+        let forest = self.forest.read().unwrap();
+        for (phase_idx, root) in roots.iter().enumerate() {
+            let local = self.read_shard_phase_root_checked(&forest, &prover, phase_idx)?;
+            if !same_root(root, &local) {
+                return Ok(false);
+            }
+        }
+        let whole: [(usize, &[bool], bool); 5] = [
+            (0, &[], false),
+            (1, &[], false),
+            (2, &[], false),
+            (3, &[], false),
+            (usize::from(SYNC_INSTALL_SCOPE), &[], false),
+        ];
+        let txn = self.store.new_transaction(false)?;
+        let change = mark_sync_scopes(txn.as_ref(), &prover, &whole)?;
+        txn.commit()?;
+        if change == ScopeChange::Completed {
+            self.sync_completed(&prover);
+        }
+        Ok(true)
+    }
+
     /// Whether the application subtree at `bit_path` holds the state whose
     /// per-phase roots are `roots`, whole: each phase has its root, and each
     /// leaf the blob it commits to. If so its incomplete scopes are settled
@@ -7018,7 +7069,14 @@ impl HypergraphCrdt {
         phase_idx: usize,
         expected: [u8; 32],
     ) -> Result<usize> {
-        self.wipe_shard_phase_inner(shard_id, phase_idx, expected, false)
+        self.wipe_shard_phase_inner(shard_id, phase_idx, expected, false, false)
+    }
+
+    /// [`Self::wipe_shard_phase`] as part of a pull of the GLOBAL prover
+    /// tree: the same commit lists the tree as partly pulled
+    /// ([`Self::prover_tree_unfinished`]).
+    pub fn wipe_pulled_prover_phase(&self, phase_idx: usize, expected: [u8; 32]) -> Result<usize> {
+        self.wipe_shard_phase_inner(&[0xff; 32], phase_idx, expected, false, true)
     }
 
     /// Resume an empty phase wipe only while its durable scope is active.
@@ -7034,7 +7092,7 @@ impl HypergraphCrdt {
                 "a phase wipe resume needs an empty phase".into(),
             ));
         }
-        self.wipe_shard_phase_inner(shard_id, phase_idx, expected, true)
+        self.wipe_shard_phase_inner(shard_id, phase_idx, expected, true, false)
     }
 
     fn wipe_shard_phase_inner(
@@ -7043,6 +7101,7 @@ impl HypergraphCrdt {
         phase_idx: usize,
         expected: [u8; 32],
         only_if_installing: bool,
+        install: bool,
     ) -> Result<usize> {
         let app: [u8; 32] = shard_id
             .try_into()
@@ -7118,6 +7177,11 @@ impl HypergraphCrdt {
             .unwrap_or_else(|| self.forest_version.load(Ordering::SeqCst));
         let txn = self.store.new_transaction(false)?;
         let leaves = self.stage_phase_wipe(&forest, txn.as_ref(), &shard, phase_idx, head)?;
+        if install {
+            let listed: [(usize, &[bool], bool); 1] =
+                [(usize::from(SYNC_INSTALL_SCOPE), &[], true)];
+            mark_sync_scopes(txn.as_ref(), shard_id, &listed)?;
+        }
         self.store.set_coin_changes_installing(&coin_scope, true)?;
         txn.commit()?;
         self.invalidate_local_observer_after_sync(&app, phase_idx);

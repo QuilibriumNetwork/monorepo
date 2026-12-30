@@ -563,6 +563,39 @@ impl GlobalFinalizationPipeline {
         }
     }
 
+    /// Store the finalized frame at `next` canonically without executing it
+    /// or ingesting what it rewards: a held execution's repair is pinned by
+    /// the records above the cursor. True once it is stored.
+    pub fn store_unexecuted(&self, next: u64) -> bool {
+        let queued = self.lock().queued.get(&next).cloned();
+        let (frame, implied) = match queued.or_else(|| self.load_durable(next)) {
+            Some(frame) => (frame, None),
+            None => match self.implied(next) {
+                Some((frame, chain, descendant)) => (frame, Some((chain, descendant))),
+                None => return false,
+            },
+        };
+        if let Some((chain, descendant)) = implied.as_ref() {
+            if let Err(error) = self.note_implied(&frame, chain, descendant) {
+                self.reject(next, frame, error);
+                return false;
+            }
+        }
+        let implied = implied
+            .as_ref()
+            .map(|(chain, descendant)| (chain.as_slice(), descendant));
+        match self
+            .executor
+            .authenticate_for_legacy(&frame, implied, &self.verifier)
+        {
+            Ok(()) => matches!(self.write_canonical(next, &frame), FinalizationStep::Legacy),
+            Err(error) => {
+                self.reject(next, frame, error);
+                false
+            }
+        }
+    }
+
     /// Try to publish the certified frame at `next` (the executed cursor + 1).
     /// The caller has already found no canonical clock record at `next`.
     pub fn step(&self, next: u64) -> FinalizationStep {

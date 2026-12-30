@@ -257,6 +257,38 @@ impl FrameMaterializer {
         Ok(())
     }
 
+    /// Whether a pull of the prover tree wrote part of it and none since left
+    /// it whole. No frame executes on such a tree, here or on a branch; only
+    /// a pull that ends whole lifts that, so [`Self::execution_held_frame`],
+    /// which holds the pulls back, does not name it.
+    pub fn prover_tree_unfinished(&self) -> Result<bool> {
+        Ok(self.checkpoint_store_available()? && self.hypergraph.prover_tree_unfinished()?)
+    }
+
+    /// Refuse an execution in place on a partly pulled prover tree.
+    pub(super) fn ensure_whole_prover_tree(&self) -> Result<()> {
+        if self.prover_tree_unfinished()? {
+            self.prover_tree_refused.store(true, Ordering::SeqCst);
+            return Err(unavailable(
+                "the prover tree is partly pulled; execution waits for a pull that ends whole",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Withdraw the marker of an execution refused before it staged anything.
+    pub(super) fn withdraw_execution_checkpoint(
+        &self,
+        checkpoint: Option<&GlobalExecutionCheckpoint>,
+    ) -> Result<()> {
+        if checkpoint.is_none() {
+            return Ok(());
+        }
+        let txn = self.hypergraph_store.new_transaction(false)?;
+        txn.delete(&quil_store::encoding::global_execution_pending_key())?;
+        txn.commit()
+    }
+
     /// The frame the unfinished-execution marker names, if one stands.
     pub(super) fn unfinished_execution_frame(&self) -> Result<Option<u64>> {
         if !self.checkpoint_store_available()? {
