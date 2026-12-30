@@ -1,7 +1,7 @@
 //! Where one GLOBAL frame's execution spent its time. Every execution takes
 //! the times (a clock read per stage, nothing per message); only one that
 //! ran longer than [`WARN_AFTER`] logs them, in one line that names the
-//! longest stage and what to check.
+//! longest stage, what to check, and whether the execution completed.
 
 use std::time::{Duration, Instant};
 
@@ -88,12 +88,14 @@ impl Stage {
 
 const STAGES: usize = Stage::ALL.len();
 
-/// The times of one execution, logged when it drops, on an error too. The
+/// The times of one execution, logged when it drops, on an error too: one
+/// dropped before [`Self::completed`] ended early in its running stage. The
 /// execution stays on the calling thread; work it hands to other threads
 /// counts as the stage's own.
 pub(crate) struct FrameStages {
     frame: u64,
-    role: ExecutionRole,
+    role: &'static str,
+    completed: bool,
     started: Instant,
     /// The running stage, and since when.
     stage: Stage,
@@ -112,12 +114,23 @@ pub(crate) struct FrameStages {
 impl FrameStages {
     /// Starts in [`Stage::Layouts`].
     pub(crate) fn start(frame: u64, role: ExecutionRole) -> Self {
+        Self::start_in(Stage::Layouts, frame, role.label())
+    }
+
+    /// Starts in [`Stage::EpochPass`], for the recovery of a frame whose state
+    /// landed before its execution stopped: it runs the stages from there on.
+    pub(crate) fn start_recovery(frame: u64) -> Self {
+        Self::start_in(Stage::EpochPass, frame, "recovery")
+    }
+
+    fn start_in(stage: Stage, frame: u64, role: &'static str) -> Self {
         let now = Instant::now();
         Self {
             frame,
             role,
+            completed: false,
             started: now,
-            stage: Stage::Layouts,
+            stage,
             entered: now,
             times: [Duration::ZERO; STAGES],
             rows: thread_row_reads(),
@@ -138,6 +151,11 @@ impl FrameStages {
         self.stage = next;
         #[cfg(test)]
         tracing::info!(stage = next.name(), "GLOBAL frame stage entered");
+    }
+
+    /// The execution ends without an error.
+    pub(crate) fn completed(&mut self) {
+        self.completed = true;
     }
 
     fn close(&mut self) {
@@ -232,6 +250,11 @@ impl Drop for FrameStages {
             .map(|(name, took)| (name, ms(took)))
             .collect();
         let longest = self.longest();
+        let outcome = if self.completed {
+            "completed".to_owned()
+        } else {
+            format!("ended early in {}", self.stage.name())
+        };
         let (rows, rows_time) = self
             .reads
             .iter()
@@ -241,7 +264,8 @@ impl Drop for FrameStages {
         let blocks = quil_forest::store_io::thread_block_counts().0;
         tracing::warn!(
             frame = self.frame,
-            role = self.role.label(),
+            role = self.role,
+            outcome = outcome.as_str(),
             total_ms = ms(total),
             longest_stage = longest.name(),
             longest_ms = ms(self.times[longest as usize]),
@@ -269,14 +293,19 @@ pub(crate) mod tests {
         /// Stages this thread's executions find slower by so much.
         static SLOWED: std::cell::Cell<Option<(Stage, Duration)>> =
             const { std::cell::Cell::new(None) };
+        /// How much longer the stage now running on this thread takes.
+        static DELAYED: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
         /// The stage times of the last execution on this thread.
         pub(super) static LAST_TIMES: std::cell::Cell<Option<[Duration; STAGES]>> =
             const { std::cell::Cell::new(None) };
     }
 
     impl FrameStages {
-        /// Makes the running stage's planted delay part of the past.
+        /// Makes the running stage's planted delays part of the past.
         pub(super) fn slow_down(&mut self) {
+            let by = DELAYED.take();
+            self.started -= by;
+            self.entered -= by;
             if let Some((stage, by)) = SLOWED.get() {
                 if stage == self.stage {
                     self.started -= by;
@@ -292,6 +321,11 @@ pub(crate) mod tests {
         let result = act();
         SLOWED.set(None);
         result
+    }
+
+    /// Makes whichever stage now runs on this thread slower by `by`.
+    pub(crate) fn delay_running(by: Duration) {
+        DELAYED.set(by);
     }
 
     /// What `stage` took in the last execution on this thread.
