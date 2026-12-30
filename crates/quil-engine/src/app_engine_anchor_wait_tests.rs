@@ -595,6 +595,104 @@ async fn a_start_over_a_foreign_head_without_the_first_frame_owes_a_reanchor() {
     }
 }
 
+/// A member of a session ended at its base, frame 4 lost, frame 5 certified,
+/// frame 6 lost and its cursor at 7 without a certificate: nothing it holds
+/// tells whose its head is, and each of the network's frames is refused as
+/// unlinked. The refusals, persisting, owe a re-anchor that keeps its frames;
+/// nothing starts while it is owed, and once rebased the next start decides.
+#[tokio::test]
+async fn unlinked_replays_end_the_wait_of_a_head_no_held_frame_tells_of() {
+    for sealed in [true, false] {
+        let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+        let ended = crate::app_handoff::successor_tests::ended_at_base(sealed);
+        ended.head_alone(Some(2));
+        ended.frame_of(7, None);
+        ended.applied_through(7);
+        let (mut engine, _base) = engine_on(
+            Arc::new(quil_store::RocksClockStore::new(ended._clock_db.inner())),
+            ended.filter.clone(),
+            Some(ended.global.clone()),
+            Some(ended.shard.clone()),
+            9,
+        );
+        engine.last_materialized_frame = 7;
+        engine.shard_frame_number = 7;
+        let marker =
+            || crate::app_handoff::read_reanchor_marker(&ended.clock, &ended.filter).unwrap();
+        assert!(!engine.rewind_past_fence().unwrap());
+        assert_eq!(marker(), None, "premise: undecided, sealed {sealed}");
+
+        // The network's next frame, of the successor (generation 3).
+        ended.frame_of(5, Some(3));
+        let own = ended
+            .clock
+            .get_shard_clock_frame(&ended.filter, 5, false)
+            .unwrap()
+            .header
+            .unwrap();
+        ended.frame_of(5, Some(2));
+        let network = quil_types::proto::global::AppShardFrame {
+            header: Some(quil_types::proto::global::FrameHeader {
+                address: ended.filter.clone(),
+                frame_number: 8,
+                rank: 12,
+                output: vec![0x78; 32],
+                parent_selector: vec![0x99; 32],
+                state_roots: vec![vec![0x11; 32]; 4],
+                global_frame_number: own.global_frame_number,
+                public_key_signature_bls48581: own.public_key_signature_bls48581,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        ended.executed_tip(9, [0x79; 32]);
+        for _ in 0..REPLAY_MISMATCH_FAILURES {
+            let refused = engine
+                .replay_archive_frame_with(network.clone(), None, |_| Ok(true))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains(UNLINKED), "{refused}");
+        }
+        assert_eq!(marker(), None, "not before it persists, sealed {sealed}");
+        if let Some(since) = engine.replay_mismatch.since.as_mut() {
+            *since -= REPLAY_MISMATCH_PERSISTS;
+        }
+        engine
+            .replay_archive_frame_with(network.clone(), None, |_| Ok(true))
+            .await
+            .unwrap_err();
+        let owed = marker();
+        assert_eq!(
+            owed.as_ref()
+                .map(|marker| (marker.generation, marker.fence, marker.from_cursor)),
+            Some((3, 7, 7)),
+            "UNLINKED-WAITS-ON: sealed {sealed}"
+        );
+        let refused = engine.rewind_past_fence().unwrap_err().to_string();
+        assert!(
+            refused.contains(REANCHOR_IN_PROGRESS),
+            "nothing starts while it is owed, sealed {sealed}: {refused}"
+        );
+
+        engine
+            .rebase_for_reanchor(&owed.unwrap(), 9, Some(&network))
+            .unwrap();
+        for number in [5, 7] {
+            assert!(
+                ended
+                    .clock
+                    .get_shard_clock_frame(&ended.filter, number, false)
+                    .is_ok(),
+                "CERTIFIED-DROPPED: frame {number}, sealed {sealed}"
+            );
+        }
+        assert_eq!(engine.last_materialized_frame, 8);
+        assert!(!engine.rewind_past_fence().unwrap());
+        assert_eq!(marker(), None, "the next start decides, sealed {sealed}");
+    }
+}
+
 /// A member at a fence whose clock store kept the fenced session's frames
 /// past it drops them at a consensus start, and with them the frames it
 /// held for their GLOBAL frame and buffered.
