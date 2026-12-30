@@ -255,6 +255,8 @@ fn score_shards(
     strategy: Strategy,
 ) -> Vec<Scored> {
     let mut scores = Vec::with_capacity(shards.len());
+    // The divisor a header anchored now would be paid at.
+    let divisor = quil_types::consensus::ShardRewardDivisor::at_head();
 
     for (i, s) in shards.iter().enumerate() {
         if s.filter.is_empty() || s.size == 0 {
@@ -271,6 +273,7 @@ fn score_shards(
                 world_bytes,
                 s.ring,
                 effective_shards,
+                divisor,
             ),
         };
 
@@ -3999,6 +4002,40 @@ mod tests {
 mod reward_arithmetic_tests {
     use super::*;
 
+    /// Reward-greedy scores take the share divisor in force at the latest
+    /// GLOBAL frame this process noted.
+    #[test]
+    fn proposer_scores_at_the_share_divisor_of_its_head() {
+        let shard = ShardDescriptor {
+            filter: vec![1],
+            size: 100,
+            ring: 0,
+            shards: 4,
+            active_on_ring: 8,
+            total_active_joining: 8,
+            active_count: 8,
+            activating_count: 0,
+        };
+        let score = |shard: &ShardDescriptor| {
+            score_shards(
+                std::slice::from_ref(shard),
+                &1600.into(),
+                &100.into(),
+                Strategy::RewardGreedy,
+            )[0]
+            .score
+            .clone()
+        };
+        quil_types::consensus::set_share_divisor_epoch_for_thread(Some(u64::MAX));
+        // 1600 x 100/100 / 2 / sqrt(4) / 8.
+        assert_eq!(score(&shard), BigInt::from(50));
+        quil_types::consensus::set_share_divisor_epoch_for_thread(Some(0));
+        // The whole world is 1024 chunks: 1600 / 2 / sqrt(1024) / 8.
+        let chunked = score(&shard);
+        quil_types::consensus::set_share_divisor_epoch_for_thread(None);
+        assert_eq!(chunked, BigInt::from(3));
+    }
+
     #[test]
     fn proposer_and_rpc_use_the_same_reward_arithmetic() {
         for (shards, expected) in [(1, 100), (2, 70), (3, 57), (5, 44), (7, 37)] {
@@ -4020,7 +4057,8 @@ mod reward_arithmetic_tests {
                     &100.into(),
                     &100.into(),
                     0,
-                    shards
+                    shards,
+                    quil_types::consensus::ShardRewardDivisor::at_head(),
                 ),
                 BigInt::from(expected)
             );

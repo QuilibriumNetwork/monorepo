@@ -37,7 +37,7 @@ use num_bigint::BigInt;
 use num_integer::Roots; // used via `BigInt::sqrt()` and `BigInt::nth_root()`
 use num_traits::{ToPrimitive, Zero};
 
-use quil_types::consensus::{ProverAllocation, RewardIssuance};
+use quil_types::consensus::{ProverAllocation, RewardIssuance, ShardRewardDivisor};
 use quil_types::error::Result;
 
 // Keep the existing engine API while execution, RPC and wallet code share one
@@ -57,6 +57,7 @@ impl RewardIssuance for OptRewardIssuance {
         world_state_bytes: u64,
         units: u64,
         provers: &[HashMap<String, ProverAllocation>],
+        divisor: ShardRewardDivisor,
     ) -> Result<Vec<BigInt>> {
         let basis = pomw_basis(difficulty, world_state_bytes, units);
         if world_state_bytes == 0 {
@@ -74,6 +75,7 @@ impl RewardIssuance for OptRewardIssuance {
                     &world_bi,
                     alloc.ring,
                     alloc.shards,
+                    divisor,
                 );
 
                 total += step3;
@@ -94,6 +96,8 @@ pub fn big_to_u64_saturating(n: &BigInt) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const OBJECTS: ShardRewardDivisor = ShardRewardDivisor::DataObjects;
 
     /// Generation 0: difficulty < 10000. Exponent is `1/1`, so
     /// `pomw_basis` reduces to `(POMW_NUMERATOR / world) * units`.
@@ -277,7 +281,9 @@ mod tests {
     fn opt_reward_zero_provers_returns_zeros() {
         let r = OptRewardIssuance;
         let provers: Vec<HashMap<String, ProverAllocation>> = vec![HashMap::new(), HashMap::new()];
-        let out = r.calculate(5_000, 1 << 30, 1_000, &provers).unwrap();
+        let out = r
+            .calculate(5_000, 1 << 30, 1_000, &provers, OBJECTS)
+            .unwrap();
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|v| v.is_zero()));
     }
@@ -298,7 +304,9 @@ mod tests {
                 state_size: 1 << 20, // 1 MB
             },
         );
-        let out = r.calculate(5_000, 1 << 30, 1_000_000, &[allocs]).unwrap();
+        let out = r
+            .calculate(5_000, 1 << 30, 1_000_000, &[allocs], OBJECTS)
+            .unwrap();
         assert_eq!(out.len(), 1);
         assert!(
             !out[0].is_zero(),
@@ -340,11 +348,11 @@ mod tests {
         };
 
         let small = r
-            .calculate(5_000, 1 << 30, 1_000_000, &[alloc_small])
+            .calculate(5_000, 1 << 30, 1_000_000, &[alloc_small], OBJECTS)
             .unwrap()[0]
             .clone();
         let big = r
-            .calculate(5_000, 1 << 30, 1_000_000, &[alloc_big])
+            .calculate(5_000, 1 << 30, 1_000_000, &[alloc_big], OBJECTS)
             .unwrap()[0]
             .clone();
         assert_eq!(&big, &(&small * 2), "big={} small={}", big, small);
@@ -379,8 +387,14 @@ mod tests {
         let r = OptRewardIssuance;
         // Large state so rewards stay non-zero through ring 2.
         let calc = |ring| {
-            r.calculate(5_000, 1 << 30, 1_000_000, &one_alloc(ring, 1, 1 << 28))
-                .unwrap()[0]
+            r.calculate(
+                5_000,
+                1 << 30,
+                1_000_000,
+                &one_alloc(ring, 1, 1 << 28),
+                OBJECTS,
+            )
+            .unwrap()[0]
                 .clone()
         };
         let r0 = calc(0);
@@ -416,8 +430,14 @@ mod tests {
         let r = OptRewardIssuance;
         // Perfect-square shard counts → exact integer sqrt, so reward ∝ 1/sqrt(shards).
         let calc = |shards| {
-            r.calculate(5_000, 1 << 30, 1_000_000, &one_alloc(0, shards, 1 << 28))
-                .unwrap()[0]
+            r.calculate(
+                5_000,
+                1 << 30,
+                1_000_000,
+                &one_alloc(0, shards, 1 << 28),
+                OBJECTS,
+            )
+            .unwrap()[0]
                 .clone()
         };
         let s1 = calc(1);
@@ -443,7 +463,7 @@ mod tests {
 
         // Data present (state_size > 0, world > 0) → positive reward.
         let with_data = r
-            .calculate(difficulty, world, units, &one_alloc(0, 1, 1 << 28))
+            .calculate(difficulty, world, units, &one_alloc(0, 1, 1 << 28), OBJECTS)
             .unwrap()[0]
             .clone();
         assert!(
@@ -454,7 +474,7 @@ mod tests {
         // Empty shard (state_size == 0) → zero. This is exactly the localnet:
         // no token/compute/hg data → state_size 0 → no PoMW reward.
         let empty_shard = r
-            .calculate(difficulty, world, units, &one_alloc(0, 1, 0))
+            .calculate(difficulty, world, units, &one_alloc(0, 1, 0), OBJECTS)
             .unwrap()[0]
             .clone();
         assert!(
@@ -464,7 +484,7 @@ mod tests {
 
         // Empty world (world_state_bytes == 0) → zero for everyone (early return).
         let empty_world = r
-            .calculate(difficulty, 0, units, &one_alloc(0, 1, 1 << 28))
+            .calculate(difficulty, 0, units, &one_alloc(0, 1, 1 << 28), OBJECTS)
             .unwrap()[0]
             .clone();
         assert!(
@@ -513,6 +533,7 @@ mod allocation_arithmetic_characterization {
                             world,
                             QUIL_TOKEN_UNITS,
                             &[allocations, HashMap::new()],
+                            ShardRewardDivisor::DataObjects,
                         )
                         .unwrap();
                     assert_eq!(

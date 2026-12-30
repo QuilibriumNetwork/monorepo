@@ -4,6 +4,7 @@
 
 use num_bigint::BigInt;
 use num_traits::{One, ToPrimitive, Zero};
+pub use quil_types::consensus::ShardRewardDivisor;
 use quil_types::error::Result;
 
 /// Shopspring-equivalent working precision: 53 bits.
@@ -109,9 +110,16 @@ pub fn frame_pomw_basis(difficulty: u64, world_state_bytes: u64) -> Result<u128>
         })
 }
 
+/// The world's byte chunks under [`ShardRewardDivisor::ByteChunks`]: a shard
+/// holding `S` of the world's `W` bytes holds `K x S / W` chunks, and its
+/// reward is divided by the square root of that, at least one.
+pub const SHARE_DIVISOR_CHUNKS: u64 = 1024;
+
 /// PoMW reward for one allocation's ring, before dividing among its eight
 /// prover slots. This is the issuance arithmetic: retain 53 fractional bits
-/// for sqrt(data_shards), fuse divisions, and truncate only at the end.
+/// for the divisor's square root, fuse divisions, and truncate only at the
+/// end. `DataObjects` divides by sqrt(data_shards); `ByteChunks` by
+/// max(1, sqrt(SHARE_DIVISOR_CHUNKS x state_size / world_bytes)).
 /// Rings above 62 retain issuance's historical clamp. Nonpositive sizes,
 /// basis or world size and zero data-shard counts have no reward.
 pub fn allocation_ring_reward(
@@ -120,6 +128,7 @@ pub fn allocation_ring_reward(
     world_bytes: &BigInt,
     ring: u8,
     data_shards: u64,
+    divisor: ShardRewardDivisor,
 ) -> BigInt {
     if basis <= &BigInt::zero()
         || state_size <= &BigInt::zero()
@@ -128,10 +137,19 @@ pub fn allocation_ring_reward(
     {
         return BigInt::zero();
     }
-    let divisor = BigInt::from(1u64 << (u32::from(ring.min(62)) + 1));
-    let sqrt = (BigInt::from(data_shards) << (2 * POMW_SCALE_BITS)).sqrt();
+    let ring_divisor = BigInt::from(1u64 << (u32::from(ring.min(62)) + 1));
+    let sqrt = match divisor {
+        ShardRewardDivisor::DataObjects => {
+            (BigInt::from(data_shards) << (2 * POMW_SCALE_BITS)).sqrt()
+        }
+        ShardRewardDivisor::ByteChunks => {
+            let scaled = BigInt::from(SHARE_DIVISOR_CHUNKS) * state_size;
+            let chunks = (scaled << (2 * POMW_SCALE_BITS)) / world_bytes;
+            chunks.sqrt().max(BigInt::one() << POMW_SCALE_BITS)
+        }
+    };
     let numerator = (state_size * basis) << POMW_SCALE_BITS;
-    numerator / (world_bytes * divisor * sqrt)
+    numerator / (world_bytes * ring_divisor * sqrt)
 }
 
 /// Project one prover slot's share using the same allocation arithmetic as
@@ -144,8 +162,9 @@ pub fn allocation_prover_reward(
     world_bytes: &BigInt,
     ring: u8,
     data_shards: u64,
+    divisor: ShardRewardDivisor,
 ) -> BigInt {
-    allocation_ring_reward(basis, state_size, world_bytes, ring, data_shards) / 8
+    allocation_ring_reward(basis, state_size, world_bytes, ring, data_shards, divisor) / 8
 }
 
 /// Scaled baseline fee. Mirror of
@@ -276,18 +295,128 @@ mod tests {
             (9, 266, 33),
         ] {
             assert_eq!(
-                allocation_ring_reward(&1600.into(), &100.into(), &100.into(), 0, shards),
+                allocation_ring_reward(&1600.into(), &100.into(), &100.into(), 0, shards, OBJECTS),
                 ring_reward.into()
             );
             assert_eq!(
-                allocation_prover_reward(&1600.into(), &100.into(), &100.into(), 0, shards),
+                allocation_prover_reward(
+                    &1600.into(),
+                    &100.into(),
+                    &100.into(),
+                    0,
+                    shards,
+                    OBJECTS
+                ),
                 prover_reward.into()
             );
         }
         // Dividing size*basis/world first loses a reward unit here.
         assert_eq!(
-            allocation_prover_reward(&229.into(), &1.into(), &10.into(), 0, 2),
+            allocation_prover_reward(&229.into(), &1.into(), &10.into(), 0, 2, OBJECTS),
             1.into()
+        );
+    }
+
+    const OBJECTS: ShardRewardDivisor = ShardRewardDivisor::DataObjects;
+    const CHUNKS: ShardRewardDivisor = ShardRewardDivisor::ByteChunks;
+
+    /// A snapshot of mainnet (2026-12-18): 81,496,773,413 bytes in 165 data
+    /// shards of 738,782 objects of 668 bytes on average, priced in the
+    /// square-root generation.
+    const SNAPSHOT_WORLD: u64 = 81_496_773_413;
+    const MEAN_OBJECTS: u64 = 738_782;
+    const OBJECT_BYTES: u64 = 668;
+
+    fn snapshot_basis() -> BigInt {
+        pomw_basis(50_000, SNAPSHOT_WORLD, QUIL_TOKEN_UNITS)
+    }
+
+    /// Below the share divisor epoch issuance is today's, to the unit: golden
+    /// values from the code before the divisor existed.
+    #[test]
+    fn data_objects_divisor_keeps_todays_issuance() {
+        let basis = snapshot_basis();
+        assert_eq!(basis, BigInt::from(940_307_004_511u64));
+        let world = BigInt::from(SNAPSHOT_WORLD);
+        let mean = BigInt::from(SNAPSHOT_WORLD / 165);
+        for (ring, expected) in [(0, 3_315_107u64), (3, 414_388)] {
+            assert_eq!(
+                allocation_ring_reward(&basis, &mean, &world, ring, MEAN_OBJECTS, OBJECTS),
+                BigInt::from(expected),
+                "ring {ring}"
+            );
+        }
+        assert_eq!(
+            allocation_prover_reward(&basis, &mean, &world, 0, MEAN_OBJECTS, OBJECTS),
+            BigInt::from(3_315_107u64 / 8)
+        );
+    }
+
+    /// The design's table at K = 1024: below one chunk (W/K bytes) a group
+    /// of k objects earns k times one object; a mean shard of the snapshot
+    /// earns 345 times what it earns by its object count.
+    #[test]
+    fn byte_chunk_divisor_matches_the_design_table() {
+        let basis = snapshot_basis();
+        let world = BigInt::from(SNAPSHOT_WORLD);
+        let pay =
+            |bytes: u64| allocation_ring_reward(&basis, &BigInt::from(bytes), &world, 0, 1, CHUNKS);
+        let one = pay(OBJECT_BYTES);
+        assert_eq!(one, BigInt::from(3_853));
+        for (k, expected) in [(4u64, 15_414u64), (16, 61_658), (64, 246_635)] {
+            let group = pay(k * OBJECT_BYTES);
+            assert_eq!(group, BigInt::from(expected), "k {k}");
+            // k times one object, up to one unit of truncation per object.
+            assert!(group >= &one * k && group <= (&one + 1) * k, "k {k}");
+        }
+
+        let mean = BigInt::from(SNAPSHOT_WORLD / 165);
+        let chunked = allocation_ring_reward(&basis, &mean, &world, 0, MEAN_OBJECTS, CHUNKS);
+        assert_eq!(chunked, BigInt::from(1_143_793_764u64));
+        let today = allocation_ring_reward(&basis, &mean, &world, 0, MEAN_OBJECTS, OBJECTS);
+        assert_eq!(&chunked / &today, BigInt::from(345), "x345 at the snapshot");
+        // Ring halving and the eight slots are unchanged.
+        assert_eq!(
+            allocation_ring_reward(&basis, &mean, &world, 3, MEAN_OBJECTS, CHUNKS),
+            BigInt::from(142_974_220u64)
+        );
+        assert_eq!(
+            allocation_prover_reward(&basis, &mean, &world, 0, MEAN_OBJECTS, CHUNKS),
+            chunked / 8
+        );
+    }
+
+    /// Below one chunk the divisor is one: pay is linear in the shard's
+    /// bytes and never above the undivided curve; from one chunk it grows as
+    /// the square root of the shard's bytes.
+    #[test]
+    fn byte_chunk_divisor_floors_at_one_chunk() {
+        let basis = BigInt::one() << 60;
+        // Half a chunk of a 2,048-byte world: basis x 1/2048 / 2.
+        assert_eq!(
+            allocation_ring_reward(&basis, &1.into(), &2048.into(), 0, 1, CHUNKS),
+            &basis / 4096
+        );
+        let world = BigInt::from(SNAPSHOT_WORLD);
+        let chunk = SNAPSHOT_WORLD / SHARE_DIVISOR_CHUNKS;
+        let pay = |bytes: u64| {
+            allocation_ring_reward(
+                &snapshot_basis(),
+                &BigInt::from(bytes),
+                &world,
+                0,
+                1,
+                CHUNKS,
+            )
+        };
+        assert_eq!(pay(chunk / 2) * 2 + 1, pay(chunk));
+        // Four chunks: four times the bytes, twice the pay.
+        assert_eq!(pay(chunk), BigInt::from(459_134_275u64));
+        assert_eq!(pay(4 * chunk), BigInt::from(918_268_554u64));
+        // Data objects never enter it.
+        assert_eq!(
+            allocation_ring_reward(&basis, &1.into(), &2048.into(), 0, u64::MAX, CHUNKS),
+            &basis / 4096
         );
     }
 
@@ -301,22 +430,31 @@ mod tests {
             (-1, 1, 1, 1),
             (1, 1, -1, 1),
         ] {
-            assert!(
-                allocation_ring_reward(&basis.into(), &size.into(), &world.into(), 0, shards)
-                    .is_zero()
-            );
+            for divisor in [OBJECTS, CHUNKS] {
+                assert!(allocation_ring_reward(
+                    &basis.into(),
+                    &size.into(),
+                    &world.into(),
+                    0,
+                    shards,
+                    divisor
+                )
+                .is_zero());
+            }
         }
         let basis = BigInt::one() << 100;
         // Preserve issuance's ring clamp, including unusual legacy inputs.
         for ring in [62, 63, 255] {
             assert_eq!(
-                allocation_ring_reward(&basis, &1.into(), &1.into(), ring, 1),
+                allocation_ring_reward(&basis, &1.into(), &1.into(), ring, 1, OBJECTS),
                 BigInt::one() << 37
             );
         }
-        let mut previous = allocation_prover_reward(&basis, &100.into(), &1000.into(), 0, 1);
+        let mut previous =
+            allocation_prover_reward(&basis, &100.into(), &1000.into(), 0, 1, OBJECTS);
         for count in 2..=256 {
-            let next = allocation_prover_reward(&basis, &100.into(), &1000.into(), 0, count);
+            let next =
+                allocation_prover_reward(&basis, &100.into(), &1000.into(), 0, count, OBJECTS);
             assert!(next <= previous, "count={count}");
             previous = next;
         }

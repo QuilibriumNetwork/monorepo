@@ -8,6 +8,7 @@ impl quil_types::consensus::RewardIssuance for TestIssuance {
         _: u64,
         _: u64,
         _: &[std::collections::HashMap<String, quil_types::consensus::ProverAllocation>],
+        _: quil_types::consensus::ShardRewardDivisor,
     ) -> Result<Vec<num_bigint::BigInt>> {
         unreachable!("dependency construction does not issue rewards")
     }

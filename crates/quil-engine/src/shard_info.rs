@@ -212,6 +212,7 @@ pub fn compute_shard_reward(
     world_bytes: &BigInt,
     ring: u8,
     data_shards: u64,
+    divisor: quil_types::consensus::ShardRewardDivisor,
 ) -> BigInt {
     quil_execution::pricing::allocation_prover_reward(
         basis,
@@ -219,6 +220,7 @@ pub fn compute_shard_reward(
         world_bytes,
         ring,
         data_shards,
+        divisor,
     )
 }
 
@@ -446,11 +448,22 @@ where
         QUIL_TOKEN_UNITS,
     );
 
+    // The divisor a header anchored to this frame would be paid at.
+    let divisor = quil_types::consensus::ShardRewardDivisor::at_epoch(
+        quil_types::consensus::epoch_for_frame(frame_number),
+    );
     let details: Vec<ShardDetail> = entries
         .iter()
         .map(|entry| {
             let est = entry.ring.map_or_else(BigInt::zero, |ring| {
-                compute_shard_reward(&basis, &entry.size, &world_bytes, ring, entry.data_shards)
+                compute_shard_reward(
+                    &basis,
+                    &entry.size,
+                    &world_bytes,
+                    ring,
+                    entry.data_shards,
+                    divisor,
+                )
             });
             ShardDetail {
                 allocation_reason: None,
@@ -962,6 +975,9 @@ mod tests {
         )
     }
 
+    const OBJECTS: quil_types::consensus::ShardRewardDivisor =
+        quil_types::consensus::ShardRewardDivisor::DataObjects;
+
     // ---- isqrt ----
 
     #[test]
@@ -1045,6 +1061,7 @@ mod tests {
             &BigInt::from(10000u64),
             0,
             1,
+            OBJECTS,
         );
         assert!(r.is_zero());
     }
@@ -1057,6 +1074,7 @@ mod tests {
             &BigInt::zero(),
             0,
             1,
+            OBJECTS,
         );
         assert!(r.is_zero());
     }
@@ -1069,6 +1087,7 @@ mod tests {
             &BigInt::from(10000u64),
             0,
             0,
+            OBJECTS,
         );
         assert!(r.is_zero());
     }
@@ -1086,6 +1105,7 @@ mod tests {
             &BigInt::from(1000u64),
             0,
             1,
+            OBJECTS,
         );
         assert_eq!(r, BigInt::from(31_250u64));
     }
@@ -1101,6 +1121,7 @@ mod tests {
             &BigInt::from(1000u64),
             1,
             1,
+            OBJECTS,
         );
         assert_eq!(r, BigInt::from(15_625u64));
     }
@@ -1118,6 +1139,7 @@ mod tests {
             &BigInt::from(1000u64),
             0,
             4,
+            OBJECTS,
         );
         assert_eq!(r, BigInt::from(31_250u64));
     }
@@ -1129,9 +1151,9 @@ mod tests {
         let size = BigInt::from(1000u64);
         let world = BigInt::from(1000u64);
 
-        let r0 = compute_shard_reward(&basis, &size, &world, 0, 1);
-        let r1 = compute_shard_reward(&basis, &size, &world, 1, 1);
-        let r2 = compute_shard_reward(&basis, &size, &world, 2, 1);
+        let r0 = compute_shard_reward(&basis, &size, &world, 0, 1, OBJECTS);
+        let r1 = compute_shard_reward(&basis, &size, &world, 1, 1, OBJECTS);
+        let r2 = compute_shard_reward(&basis, &size, &world, 2, 1, OBJECTS);
 
         // Each successive ring halves the reward (integer division).
         assert_eq!(&r0 / 2, r1, "ring 1 should be half of ring 0");
@@ -2021,6 +2043,65 @@ mod tests {
         }
     }
 
+    /// The estimate takes the share divisor of the frame it reports.
+    #[test]
+    fn estimate_takes_the_share_divisor_of_its_frame() {
+        use quil_types::consensus::{
+            epoch_for_frame, set_share_divisor_epoch_for_thread, ShardRewardDivisor,
+        };
+        let store = E2EShardsStore::new();
+        store.push(ShardInfo {
+            shard_key: vec![1; 35],
+            prefix: vec![],
+            size: vec![],
+            data_shards: 1,
+            commitment: vec![],
+        });
+        let owner = vec![77; 32];
+        let registry = StubRegistry {
+            ring_known: true,
+            prover_addr: owner.clone(),
+            prover_pubkey: vec![88; 74],
+        };
+        let allocated = HashSet::from([quil_forest::shard_prefix_to_filter(&[1; 32], &[])]);
+        let sizes = |_: &[u8], _: &ShardInfo| {
+            Ok(vec![ShardSizeEntry {
+                prefix: vec![],
+                size: BigInt::from(1000u64).to_bytes_be().1,
+                data_shards: 1,
+                materialized_frame: 0,
+                latest_frame: 0,
+            }])
+        };
+        let frame = 123;
+        let epoch = epoch_for_frame(frame);
+        let estimate = |first: u64| {
+            set_share_divisor_epoch_for_thread(Some(first));
+            let (details, _, basis, _, world) = get_shard_info(
+                false, &owner, &allocated, 10000, frame, &store, &registry, &sizes,
+            )
+            .unwrap();
+            set_share_divisor_epoch_for_thread(None);
+            (details[0].clone(), basis, world)
+        };
+        let (before, basis, world) = estimate(epoch + 1);
+        let (from, _, _) = estimate(epoch);
+        let (size, ring) = (before.shard_size.clone(), before.ring as u8);
+        assert_eq!(size, BigInt::from(1000u64));
+        let (before, from) = (before.estimated_reward, from.estimated_reward);
+        for (got, divisor) in [
+            (&before, ShardRewardDivisor::DataObjects),
+            (&from, ShardRewardDivisor::ByteChunks),
+        ] {
+            assert_eq!(
+                *got,
+                compute_shard_reward(&basis, &size, &world, ring, 1, divisor),
+                "{divisor:?}"
+            );
+        }
+        assert_ne!(before, from, "the divisors must differ at this size");
+    }
+
     /// PARITY: the TUI per-prover estimate (`compute_shard_reward`) must equal
     /// the actually-minted per-prover share (`OptRewardIssuance::calculate / 8`)
     /// for the same inputs. The two API paths must supply the same inputs and use the canonical
@@ -2028,39 +2109,45 @@ mod tests {
     #[test]
     fn estimate_matches_minted_per_prover_share() {
         use crate::rewards::{pomw_basis, OptRewardIssuance};
-        use quil_types::consensus::{ProverAllocation, RewardIssuance};
+        use quil_types::consensus::{ProverAllocation, RewardIssuance, ShardRewardDivisor};
         use std::collections::HashMap;
         let difficulty = 5_000u64;
         let world = 1u64 << 30;
         let units = 1_000_000u64;
         let size = 1u64 << 28;
         let basis = pomw_basis(difficulty, world, units);
-        for ring in [0u8, 1, 2, 62, 63, 255] {
-            for shards in [1u64, 2, 3, 4, 5, 7, 16, u64::MAX] {
-                let est = compute_shard_reward(
-                    &basis,
-                    &BigInt::from(size),
-                    &BigInt::from(world),
-                    ring,
-                    shards,
-                );
-                let mut m = HashMap::new();
-                m.insert(
-                    "s".to_string(),
-                    ProverAllocation {
+        for divisor in [
+            ShardRewardDivisor::DataObjects,
+            ShardRewardDivisor::ByteChunks,
+        ] {
+            for ring in [0u8, 1, 2, 62, 63, 255] {
+                for shards in [1u64, 2, 3, 4, 5, 7, 16, u64::MAX] {
+                    let est = compute_shard_reward(
+                        &basis,
+                        &BigInt::from(size),
+                        &BigInt::from(world),
                         ring,
                         shards,
-                        state_size: size,
-                    },
-                );
-                let mint = &OptRewardIssuance
-                    .calculate(difficulty, world, units, &[m])
-                    .unwrap()[0]
-                    / 8;
-                assert_eq!(
-                    est, mint,
-                    "ring={ring} shards={shards}: estimate != minted/8"
-                );
+                        divisor,
+                    );
+                    let mut m = HashMap::new();
+                    m.insert(
+                        "s".to_string(),
+                        ProverAllocation {
+                            ring,
+                            shards,
+                            state_size: size,
+                        },
+                    );
+                    let mint = &OptRewardIssuance
+                        .calculate(difficulty, world, units, &[m], divisor)
+                        .unwrap()[0]
+                        / 8;
+                    assert_eq!(
+                        est, mint,
+                        "{divisor:?} ring={ring} shards={shards}: estimate != minted/8"
+                    );
+                }
             }
         }
     }
