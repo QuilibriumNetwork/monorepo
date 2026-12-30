@@ -1080,7 +1080,7 @@ pub fn fence_frame(state: &impl Records, id: &[u8; 32]) -> Result<Option<u64>> {
 
 /// Whether `request` is a membership change of `filter`: its one source and
 /// its one target are that shard.
-pub(super) fn membership_request(request: &super::Request, filter: &[u8]) -> bool {
+pub fn membership_request(request: &super::Request, filter: &[u8]) -> bool {
     match (request.sources.as_slice(), request.targets.as_slice()) {
         ([source], [target]) => {
             source.filter == filter

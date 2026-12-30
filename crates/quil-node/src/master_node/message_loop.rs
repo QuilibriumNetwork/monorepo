@@ -2277,6 +2277,8 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                 // Gossip delivers the head, so the RPC poller backs off its
                 // redundant per-second fetch.
                 freshness.stamp(number);
+                quil_engine::global_view_refresh::shared()
+                    .note_head(number, std::time::Instant::now());
             }
         };
         if archive_mode_recv {
