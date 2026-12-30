@@ -1011,7 +1011,7 @@ fn a_reconcile_waits_out_a_held_boundary_frame_then_resumes() {
 
     // A reconcile converges to a later head meanwhile.
     let head = boundary + 5;
-    let adopted = restarted.adopt_reconciled_head(head);
+    let adopted = restarted.adopt_reconciled_head(head, [&[]; 4]);
     held.delete_record(&marker);
     let HeldBoundary::Retry(first) = restarted.retry_held_boundary_pass() else {
         panic!("SETUP: a held frame waits before its first retry");
@@ -1032,7 +1032,7 @@ fn a_reconcile_waits_out_a_held_boundary_frame_then_resumes() {
     assert_eq!(recovered, at_boundary);
 
     // The hold ended: the next reconcile adopts its head.
-    let adopted = restarted.adopt_reconciled_head(head).unwrap();
+    let adopted = restarted.adopt_reconciled_head(head, [&[]; 4]).unwrap();
     assert_eq!(
         adopted,
         ReconciledHead::Adopted {
@@ -1060,7 +1060,7 @@ fn a_reconcile_adopts_nothing_while_an_unfinished_execution_stands() {
     assert_eq!(restarted.boundary_held_frame(), None, "SETUP: nothing held");
     let head = boundary + 5;
     assert_eq!(
-        restarted.adopt_reconciled_head(head).unwrap(),
+        restarted.adopt_reconciled_head(head, [&[]; 4]).unwrap(),
         ReconciledHead::Held(boundary),
         "PAST_UNFINISHED: a reconcile adopted its head while an unfinished execution stood"
     );
@@ -1070,7 +1070,7 @@ fn a_reconcile_adopts_nothing_while_an_unfinished_execution_stands() {
         Some(UnfinishedExecution::Applied(boundary))
     );
     assert_eq!(
-        restarted.adopt_reconciled_head(head).unwrap(),
+        restarted.adopt_reconciled_head(head, [&[]; 4]).unwrap(),
         ReconciledHead::Adopted {
             from: boundary,
             to: head
@@ -1094,7 +1094,9 @@ fn a_reconcile_marks_the_boundary_pass_of_its_synced_epoch_done() {
     );
     let head = boundary + 5;
     assert_eq!(
-        node.materializer.adopt_reconciled_head(head).unwrap(),
+        node.materializer
+            .adopt_reconciled_head(head, [&[]; 4])
+            .unwrap(),
         ReconciledHead::Adopted { from: 0, to: head }
     );
     assert_eq!(
@@ -1138,7 +1140,9 @@ fn a_reconcile_records_the_synced_root_at_its_cursor() {
 
     let head = boundary + 5;
     let synced = sync(0x71);
-    node.materializer.adopt_reconciled_head(head).unwrap();
+    node.materializer
+        .adopt_reconciled_head(head, [&[]; 4])
+        .unwrap();
     assert_eq!(
         (
             node.crdt.prover_root_at(boundary),
@@ -1151,7 +1155,9 @@ fn a_reconcile_records_the_synced_root_at_its_cursor() {
     let again = sync(0x72);
     assert_ne!(again, synced, "SETUP: another state");
     assert_eq!(
-        node.materializer.adopt_reconciled_head(head).unwrap(),
+        node.materializer
+            .adopt_reconciled_head(head, [&[]; 4])
+            .unwrap(),
         ReconciledHead::Adopted {
             from: head,
             to: head

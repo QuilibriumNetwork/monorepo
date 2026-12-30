@@ -224,8 +224,8 @@ pub struct CwGlobalDeps {
     pub storage_directory: std::path::PathBuf,
     /// Wired to the frame materializer's `flag_prover_root_mismatch`; the vote
     /// seam invokes it on a prover-tree FORK so the archive prover-tree reconcile
-    /// fires during the resulting halt (nothing materializes then to set the flag
-    /// the normal way). `None` on non-archive nodes.
+    /// can target the declared root if the resulting halt lasts (nothing
+    /// materializes then to set the flag the normal way). `None` on non-archive nodes.
     pub on_prover_fork:
         Option<Arc<dyn Fn(quil_engine::frame_materializer::ForkTarget) + Send + Sync>>,
 }

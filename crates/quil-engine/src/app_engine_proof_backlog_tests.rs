@@ -837,6 +837,47 @@ fn the_queue_tells_the_memory_admission_which_check_a_frame_waits_on() {
     );
 }
 
+/// A shard frame's submission is verified as its frame executes it, at the
+/// GLOBAL frame it is anchored at: a coin holding its unmigrated owner is
+/// refused before its proof from the migrated owner frame, so the queue asks
+/// the proof worker for it only where the frame's anchor is below, or there
+/// is none. The gate is set for this thread, which runs the queue.
+#[test]
+fn a_frames_submission_is_verified_at_the_anchor_of_its_frame() {
+    use crate::admission_verify::{self, AdmissionQueue};
+    use quil_execution::token_intrinsic::legacy_migration::set_migrated_owner_frame_for_thread;
+    const GATE: u64 = 1_000;
+    let told = Arc::new(Mutex::new(0));
+    let seen = told.clone();
+    let voter = voter_with(move |dir| {
+        let worker = WorkerVerifier::new(dir.join("absent-worker"), 1, Duration::from_secs(2))
+            .unwrap()
+            .with_memory_admission(Arc::new(move |_, _| {
+                *seen.lock().unwrap() += 1;
+                None
+            }));
+        (worker, Vec::new())
+    });
+    set_migrated_owner_frame_for_thread(Some(GATE));
+    let asked = [None, Some(GATE - 1), Some(GATE)].map(|anchor| {
+        let n = 10 + anchor.unwrap_or(0) as u32;
+        let canonical = canonical(&shield_bundle(&voter, n));
+        let queue = AdmissionQueue::new(8, 1 << 20, false);
+        let (manager, filter) = (&voter.manager, &voter.filter);
+        assert!(admission_verify::offer_frame_submission(
+            &queue, manager, filter, &canonical, anchor
+        ));
+        assert!(queue.run_one());
+        std::mem::take(&mut *told.lock().unwrap()) > 0
+    });
+    set_migrated_owner_frame_for_thread(None);
+    assert_eq!(
+        asked,
+        [true, true, false],
+        "ANCHOR LOST: a shard frame's proofs are not verified at its own anchor"
+    );
+}
+
 /// What a submission's failed verifications mean for a frame that carries it:
 /// a worker that keeps failing on it gives no verdict to the timed retry
 /// either, and the frame does not execute here; one that recovers gives it

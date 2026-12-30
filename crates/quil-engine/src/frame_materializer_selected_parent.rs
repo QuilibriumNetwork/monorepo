@@ -545,6 +545,10 @@ pub enum GlobalFinalizationAttempt {
     /// provenance, an execution error or a storage conflict. A non-retryable
     /// input exceeds the private execution budget.
     Unavailable { error: QuilError, retryable: bool },
+    /// Authentic, but it waits for a proof verdict
+    /// ([`FrameMaterializer::finalized_proof_wait`]): not a failed attempt,
+    /// and executing it in place would not get past that either.
+    Unverified,
 }
 
 /// A GLOBAL frame's bundles as its execution routes them, each with its
@@ -1401,12 +1405,34 @@ impl GlobalParentExecutor {
                 retryable: false,
             };
         }
-        let Ok(_admission) = self.admit(frame) else {
-            return GlobalFinalizationAttempt::Busy;
+        self.attempt_authentic(frame, verifier, Some(parent_view))
+    }
+
+    /// Attempt to publish authenticated `frame`. A proof check it waits for
+    /// runs before it takes the execution lease, which votes and proposals
+    /// need.
+    fn attempt_authentic(
+        &self,
+        frame: &GlobalFrame,
+        verifier: &GlobalFrameVerifier,
+        parent_view: Option<u64>,
+    ) -> GlobalFinalizationAttempt {
+        if self.source.awaits_finalized_proofs(frame) {
+            return GlobalFinalizationAttempt::Unverified;
+        }
+        let published = {
+            let Ok(_admission) = self.admit(frame) else {
+                return GlobalFinalizationAttempt::Busy;
+            };
+            self.publish_finalization(frame, verifier, parent_view)
         };
-        match self.publish_finalization(frame, verifier, Some(parent_view)) {
+        let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+        match published {
             Ok(Some(result)) => GlobalFinalizationAttempt::Published(result),
             Ok(None) => GlobalFinalizationAttempt::Replayed,
+            Err(error) if self.source.stopped_unverified(number, &error) => {
+                GlobalFinalizationAttempt::Unverified
+            }
             Err(error) => GlobalFinalizationAttempt::Unavailable {
                 error,
                 retryable: true,
@@ -1459,17 +1485,7 @@ impl GlobalParentExecutor {
                 retryable: false,
             };
         }
-        let Ok(_admission) = self.admit(frame) else {
-            return GlobalFinalizationAttempt::Busy;
-        };
-        match self.publish_finalization(frame, verifier, None) {
-            Ok(Some(result)) => GlobalFinalizationAttempt::Published(result),
-            Ok(None) => GlobalFinalizationAttempt::Replayed,
-            Err(error) => GlobalFinalizationAttempt::Unavailable {
-                error,
-                retryable: true,
-            },
-        }
+        self.attempt_authentic(frame, verifier, None)
     }
 
     fn authenticate_implied(
@@ -1955,6 +1971,11 @@ impl GlobalParentExecutor {
         Ok((finalized > published).then_some((published, finalized)))
     }
 
+    /// The finalized frame this node's execution waits at for a proof check.
+    pub(crate) fn proof_awaited_frame(&self) -> Option<u64> {
+        self.source.proof_awaited_frame()
+    }
+
     /// Wait up to [`INGEST_SETTLE`] for the ingest of a finalized frame that
     /// is running, whoever runs it, or about to run: `Some((frame, why))` when
     /// application frames may still be missing afterwards. A frame whose
@@ -2100,6 +2121,7 @@ impl GlobalParentExecutor {
     /// The finalization pipeline holds `number`'s certified finalization.
     pub(crate) fn note_finalized(&self, number: u64) {
         self.finalized.fetch_max(number, Ordering::AcqRel);
+        self.source.note_finalized(number);
     }
 
     /// The highest frame noted as finalized ([`Self::note_finalized`]).

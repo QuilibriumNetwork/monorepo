@@ -146,10 +146,10 @@ impl Node {
         self.dir.join("gate").exists()
     }
 
-    /// Whether its publication of a finalized frame, which verifies what that
-    /// carries, waits behind its shut gate.
+    /// Whether its publication of a finalized frame waits for the check of
+    /// what that carries, behind its shut gate.
     fn is_held(&self) -> bool {
-        self.is_behind() && self.dir.join("run").exists() && self.rig.executor.busy()
+        self.is_behind() && self.rig.source.proof_awaited_frame().is_some()
     }
 
     /// Whether it cannot publish a finalized frame until its gate opens.
@@ -197,6 +197,7 @@ impl Node {
                     continue;
                 }
                 GlobalFinalizationAttempt::Busy => "busy".to_string(),
+                GlobalFinalizationAttempt::Unverified => "waits for its check".to_string(),
                 GlobalFinalizationAttempt::Unavailable {
                     error,
                     retryable: true,

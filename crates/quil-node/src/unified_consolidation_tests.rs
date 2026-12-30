@@ -61,6 +61,11 @@ impl FaultyShards {
     pub(crate) fn fail_reads(&self, after: usize, failures: usize) {
         self.reads.set(after, failures);
     }
+
+    /// How many reads are still to fail.
+    pub(crate) fn failing_reads(&self) -> usize {
+        self.reads.failures.load(Ordering::SeqCst)
+    }
 }
 
 impl ShardsStore for FaultyShards {
