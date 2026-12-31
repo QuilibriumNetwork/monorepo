@@ -47,6 +47,15 @@ fn unavailable(message: impl Into<String>) -> QuilError {
     QuilError::ExecutionUnavailable(format!("app history recovery: {}", message.into()))
 }
 
+/// How the refusal of a head that is not the network's ends.
+const FOREIGN_HEAD: &str = "is not the one the network's frames extend";
+
+/// Whether `error` is a walk's refusal of a member's head because the
+/// network's frames extend another one.
+pub(crate) fn foreign_head(error: &QuilError) -> bool {
+    matches!(error, QuilError::ExecutionUnavailable(reason) if reason.ends_with(FOREIGN_HEAD))
+}
+
 /// How often a running outgoing-history walk logs a batch at info; its
 /// first batch in this process and its last always do.
 const WALK_PROGRESS_REPEAT: Duration = Duration::from_secs(60);
@@ -256,9 +265,30 @@ struct Progress {
     /// excluding `m`, has `report` (see [`earlier_report`]).
     #[serde(default)]
     implied: Option<(u64, Vec<u8>)>,
+    /// The walk asked, before its first batch, whether the frame at its
+    /// cursor is the network's. False only on a record written before walks
+    /// asked, midway or finished: the next start asks it once.
+    #[serde(default)]
+    head_checked: bool,
 }
 
 impl Progress {
+    /// Nothing audited yet: the walk covers the whole session.
+    fn fresh(session: &Session) -> Result<Self> {
+        Ok(Self {
+            version: 1,
+            session: session.id()?,
+            done: session.base_frame,
+            target: session.base_frame,
+            next: session.base_frame,
+            carry: 0,
+            last_report: Vec::new(),
+            reports: Vec::new(),
+            implied: None,
+            head_checked: true,
+        })
+    }
+
     fn remember(&mut self, roots: Roots, report: Vec<u8>) -> Result<()> {
         if !report.is_empty() {
             shard_accumulator::ShardReport::decode(&report)?;
@@ -450,6 +480,12 @@ struct Headers<'a> {
 #[async_trait::async_trait]
 trait VerifiedHeaders: Sync {
     async fn get(&self, number: u64) -> Result<FrameHeader>;
+
+    /// Whether the local store holds another frame at `header`'s number: the
+    /// authenticated one then came from a peer ([`Headers::linked`]).
+    fn differs_locally(&self, _header: &FrameHeader) -> bool {
+        false
+    }
 
     /// What reading headers has cost so far.
     fn costs(&self) -> WalkCosts {
@@ -828,6 +864,14 @@ impl VerifiedHeaders for Headers<'_> {
         Ok(header)
     }
 
+    // A local frame that does not read shows no difference: a peer's stands in
+    // for it, as for one not held.
+    fn differs_locally(&self, header: &FrameHeader) -> bool {
+        self.clock
+            .get_shard_clock_frame_header(self.filter, header.frame_number)
+            .is_ok_and(|held| held.output != header.output)
+    }
+
     fn costs(&self) -> WalkCosts {
         WalkCosts {
             peer_fetches: self.peer_fetches.load(Ordering::Relaxed) as u64,
@@ -903,17 +947,7 @@ pub fn extend_audited(
         Some(bytes) if bytes.len() <= MAX_PROGRESS_BYTES => serde_json::from_slice(&bytes)
             .map_err(|_| unavailable("malformed recovery progress"))?,
         Some(_) => return Err(unavailable("oversized recovery progress")),
-        None => Progress {
-            version: 1,
-            session: session.id()?,
-            done: session.base_frame,
-            target: session.base_frame,
-            next: session.base_frame,
-            carry: 0,
-            last_report: Vec::new(),
-            reports: Vec::new(),
-            implied: None,
-        },
+        None => Progress::fresh(session)?,
     };
     progress.validate(session, frame)?;
     if progress.done + 1 != frame
@@ -1074,26 +1108,77 @@ async fn recover_with_headers(
             serde_json::from_slice(&bytes)
                 .map_err(|_| unavailable("malformed recovery progress"))?
         }
-        None => Progress {
-            version: 1,
-            session: session.id()?,
-            done: session.base_frame,
-            target: session.base_frame,
-            next: session.base_frame,
-            carry: 0,
-            last_report: Vec::new(),
-            reports: Vec::new(),
-            implied: None,
-        },
+        None => Progress::fresh(session)?,
     };
     progress.validate(session, expected_cursor)?;
-    if progress.done == expected_cursor {
+    let finished = progress.done == expected_cursor;
+    if finished && progress.head_checked {
         return Ok(true);
     }
-    if progress.next == progress.done {
+    let resting = progress.next == progress.done;
+    let tip = if resting || !progress.head_checked {
         // The durable cursor denotes locally executed post-state. Authenticate
         // its certified frame before deriving the report from this snapshot.
-        let anchor = headers.get(expected_cursor).await?.global_frame_number;
+        // Read from a peer in place of another local frame, it says nothing
+        // of the local state: a walk that went on let a member start on a head
+        // the network's frames do not extend, and a running one is never
+        // re-anchored (`AppConsensusEngine::note_unlinked_replay`).
+        match headers.get(expected_cursor).await {
+            Ok(tip) if headers.differs_locally(&tip) => {
+                // What was audited may have followed the local frame: after the
+                // re-anchor the walk covers the whole session again.
+                if progress.done > session.base_frame || !resting {
+                    let encoded = serde_json::to_vec(&Progress::fresh(session)?)
+                        .map_err(|e| unavailable(e.to_string()))?;
+                    shard.checkpoint_shard_records(
+                        &session.filter,
+                        &snapshot.roots,
+                        &cursor_key,
+                        expected_cursor,
+                        &[(progress_key, encoded)],
+                    )?;
+                }
+                return Err(unavailable(format!(
+                    "this member's frame {expected_cursor} {FOREIGN_HEAD}"
+                )));
+            }
+            Ok(tip) => {
+                progress.head_checked = true;
+                Some(tip)
+            }
+            // A walk past its first batch needs nothing else of this frame,
+            // and one no source serves any longer must not stop the member for
+            // good: the next start asks again.
+            Err(error) if finished || !resting => {
+                tracing::warn!(
+                    filter = hex::encode(&session.filter),
+                    generation = session.generation,
+                    frame = expected_cursor,
+                    %error,
+                    "could not check that this member's head is the network's; the next start checks again"
+                );
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    if finished {
+        if progress.head_checked {
+            let encoded = serde_json::to_vec(&progress).map_err(|e| unavailable(e.to_string()))?;
+            shard.checkpoint_shard_records(
+                &session.filter,
+                &snapshot.roots,
+                &cursor_key,
+                expected_cursor,
+                &[(progress_key, encoded)],
+            )?;
+        }
+        return Ok(true);
+    }
+    if let Some(tip) = tip.filter(|_| resting) {
+        let anchor = tip.global_frame_number;
         let manager = manager.clone();
         let records = snapshot.records.clone();
         let filter = session.filter.clone();
@@ -1415,6 +1500,7 @@ async fn recover_carry_window_with_headers(
         last_report: tip.clone(),
         reports: Vec::new(),
         implied: None,
+        head_checked: true,
     };
     progress.remember(snapshot.roots, tip)?;
     let mut records = Vec::new();
@@ -1537,6 +1623,7 @@ mod tests {
             last_report: vec![],
             reports: vec![],
             implied: None,
+            head_checked: true,
         }
     }
 
@@ -2677,6 +2764,170 @@ mod tests {
                 headers.get(94).await.unwrap(),
                 chain[4],
                 "the local frame {wrong} is another chain's"
+            );
+        }
+    }
+
+    /// A member whose frame at its cursor is not the one the network's frames
+    /// extend does not derive its history from the peers' frame there: the
+    /// walk completed, and the member started on a head no frame extends.
+    #[tokio::test]
+    async fn a_history_walk_refuses_a_cursor_frame_the_networks_frames_do_not_extend() {
+        let session = session();
+        let validator = validator();
+        for foreign in [true, false] {
+            let directory = Directory::new();
+            let (db, _store, manager) = open(&directory.0);
+            let clock = quil_store::RocksClockStore::new(db.inner());
+            let network = uncertified_chain(&session, 78, 96, [[0; 32]; 4]);
+            for header in &network[..18] {
+                store(&clock, header);
+            }
+            if foreign {
+                let other = uncertified_chain(&session, 78, 95, [[5; 32]; 4]);
+                store(&clock, other.last().unwrap());
+            }
+            let top = digest(network.last().unwrap());
+            let committed =
+                move |n: u64| -> Result<Option<[u8; 32]>> { Ok((n == 96).then_some(top)) };
+            let source = serving(&network, Arc::new(AtomicUsize::new(0)));
+            let cursor_key = encoding::consensus_materialized_cursor_key(&session.filter);
+            manager
+                .crdt()
+                .commit_with_frame_cursor_and_records(95, &cursor_key, &tip(&session, 95))
+                .unwrap();
+            let headers = Headers::new(
+                &session.filter,
+                Some(session.generation),
+                &clock,
+                &validator,
+                Some(&source),
+                &committed,
+            );
+            let walked = recover_with_headers(&session, manager.clone(), &headers, 95).await;
+            if foreign {
+                assert!(
+                    matches!(&walked, Err(QuilError::ExecutionUnavailable(reason))
+                        if reason.contains("frame 95 is not the one")),
+                    "FOREIGN-CURSOR-WALKED: {walked:?}"
+                );
+            } else {
+                walked.expect("the network's own frame at the cursor is walked from");
+            }
+        }
+    }
+
+    /// A progress record written before walks asked whether their head is the
+    /// network's, midway or finished, asks it at the next start: once when it
+    /// is, at each start while it is not, and again when no source tells. A
+    /// foreign head leaves nothing audited, for the walk after its re-anchor.
+    #[tokio::test]
+    async fn a_walk_recorded_before_heads_were_checked_checks_its_head_once() {
+        let session = session();
+        let validator = validator();
+        let cursor_key = encoding::consensus_materialized_cursor_key(&session.filter);
+        let progress_key =
+            encoding::app_history_recovery_key(&session.filter, &session.id().unwrap());
+        for (finished, foreign) in [(true, true), (true, false), (false, true), (false, false)] {
+            let state = if finished { "finished" } else { "midway" };
+            let directory = Directory::new();
+            let (db, _store, manager) = open(&directory.0);
+            let clock = quil_store::RocksClockStore::new(db.inner());
+            let network = uncertified_chain(&session, 78, 96, [[0; 32]; 4]);
+            for header in &network[..18] {
+                store(&clock, header);
+            }
+            if foreign {
+                let other = uncertified_chain(&session, 78, 95, [[5; 32]; 4]);
+                store(&clock, other.last().unwrap());
+            }
+            let mut old = progress(&session);
+            old.reports = vec![([[0; 32]; 4], vec![])];
+            if finished {
+                (old.done, old.next) = (95, 95);
+            }
+            let mut old = serde_json::to_value(&old).unwrap();
+            old.as_object_mut().unwrap().remove("head_checked").unwrap();
+            let mut records = tip(&session, 95);
+            records.push((progress_key.clone(), serde_json::to_vec(&old).unwrap()));
+            manager
+                .crdt()
+                .commit_with_frame_cursor_and_records(95, &cursor_key, &records)
+                .unwrap();
+            let saved = || -> Progress {
+                let snapshot = manager
+                    .crdt()
+                    .capture_committed_shard(&session.filter)
+                    .unwrap();
+                let bytes = snapshot.records.read_record(&progress_key).unwrap();
+                serde_json::from_slice(&bytes.unwrap()).unwrap()
+            };
+
+            if finished {
+                let nothing = VerifiedFixture {
+                    frames: BTreeMap::new(),
+                    fail_at: Mutex::new(None),
+                    reads: Mutex::new(vec![]),
+                };
+                let unread = recover_with_headers(&session, manager.clone(), &nothing, 95).await;
+                assert!(
+                    matches!(unread, Ok(true)),
+                    "UNREAD-HEAD-REFUSED: {unread:?}"
+                );
+                assert!(
+                    !saved().head_checked,
+                    "a head no source tells of stays owed"
+                );
+            }
+
+            let top = digest(network.last().unwrap());
+            let committed =
+                move |n: u64| -> Result<Option<[u8; 32]>> { Ok((n == 96).then_some(top)) };
+            let source = serving(&network, Arc::new(AtomicUsize::new(0)));
+            let headers = || {
+                Headers::new(
+                    &session.filter,
+                    Some(session.generation),
+                    &clock,
+                    &validator,
+                    Some(&source),
+                    &committed,
+                )
+            };
+            if foreign {
+                for start in 1..=2 {
+                    let refused =
+                        recover_with_headers(&session, manager.clone(), &headers(), 95).await;
+                    assert!(
+                        refused.as_ref().is_err_and(foreign_head),
+                        "OLD-WALK-UNCHECKED: {state}, start {start}: {refused:?}"
+                    );
+                    let saved = saved();
+                    assert_eq!(
+                        (saved.done, saved.next, saved.target),
+                        (77, 77, 77),
+                        "FOREIGN-AUDIT-KEPT: {state}"
+                    );
+                }
+                continue;
+            }
+            let walked = recover_with_headers(&session, manager.clone(), &headers(), 95).await;
+            assert!(walked.is_ok(), "{state}: {walked:?}");
+            assert!(saved().head_checked, "HEAD-CHECK-REPEATED: {state}");
+            let later = VerifiedFixture {
+                frames: network
+                    .iter()
+                    .map(|h| (h.frame_number, h.clone()))
+                    .collect(),
+                fail_at: Mutex::new(None),
+                reads: Mutex::new(vec![]),
+            };
+            recover_with_headers(&session, manager.clone(), &later, 95)
+                .await
+                .unwrap();
+            assert!(
+                !later.reads.lock().unwrap().contains(&95),
+                "HEAD-CHECK-REPEATED: {state}"
             );
         }
     }

@@ -7231,13 +7231,38 @@ impl AppConsensusEngine {
         now: std::time::Instant,
         empty_local: bool,
     ) {
-        let Some(streak) = self.replay_mismatch.failed(frame, now, empty_local) else {
-            return;
-        };
         let cause = if empty_local {
             MismatchCause::EmptyLocal
         } else {
             MismatchCause::Persistent
+        };
+        self.note_replay_failure(frame, phase, now, cause);
+    }
+
+    /// Authenticated archive frame `frame` names another parent than this
+    /// worker's frame below it, nor opens a session there: this worker's
+    /// head is not the network's, and no replay can extend it. Counted with
+    /// the same frame's pre-state mismatches ([`Self::note_replay_mismatch`]),
+    /// it owes the same re-anchor once it persists. It is what ends the wait
+    /// of a member whose head no held certificate tells the session of
+    /// (`app_handoff::earlier_sessions_head`): its frames through the head
+    /// stay, and nothing starts on them while the re-anchor is owed.
+    fn note_unlinked_replay(&mut self, frame: u64, now: std::time::Instant) {
+        self.note_replay_failure(frame, 0, now, MismatchCause::Unlinked);
+    }
+
+    /// Count one failed replay of `frame` and, when due, check whether it
+    /// owes a re-anchor.
+    fn note_replay_failure(
+        &mut self,
+        frame: u64,
+        phase: usize,
+        now: std::time::Instant,
+        cause: MismatchCause,
+    ) {
+        let at_once = cause == MismatchCause::EmptyLocal;
+        let Some(streak) = self.replay_mismatch.failed(frame, now, at_once) else {
+            return;
         };
         let running = self.cw_handle.is_some();
         let result = self.replay_mismatch_global().and_then(|global| {
@@ -7525,7 +7550,7 @@ impl AppConsensusEngine {
             MismatchCause::Evicted => {
                 crate::app_handoff::evicted_lineage_reanchor(generation, cursor, committed)
             }
-            MismatchCause::Persistent | MismatchCause::EmptyLocal => {
+            MismatchCause::Persistent | MismatchCause::EmptyLocal | MismatchCause::Unlinked => {
                 crate::app_handoff::replay_mismatch_reanchor(generation, cursor, committed)
             }
         }
@@ -7567,6 +7592,7 @@ impl AppConsensusEngine {
             };
             let committed =
                 committed.map_or_else(|| "unknown".to_string(), |frame| frame.to_string());
+            let phase = (cause != MismatchCause::Unlinked).then_some(phase);
             warn!(core_id = self.core_id, filter = hex::encode(&self.filter), generation, local_head = cursor,
                 frame = streak.frame, phase, failures = streak.failures, failing_secs = streak.duration.as_secs(),
                 committed_tip = %committed, reason, scope = "this node", action,
@@ -7597,6 +7623,14 @@ impl AppConsensusEngine {
                     after 5 minutes and then at doubling intervals up to hourly; the start waits for it; the re-anchor \
                     lines follow",
                 "archive replay keeps failing on this worker's shard state; re-anchoring the shard at the frame GLOBAL committed"),
+            MismatchCause::Unlinked => warn!(core_id = self.core_id, filter = hex::encode(&self.filter), generation,
+                local_head = cursor, frame = streak.frame, failures = streak.failures,
+                failing_secs = streak.duration.as_secs(), anchor_frame, scope = "this node",
+                action = "the network's next frame names another parent than this worker's head, which no replay can \
+                    extend; it keeps its frames through the local head and syncs the shard from an archive pinned to \
+                    the frame GLOBAL committed, retried after 5 minutes and then at doubling intervals up to hourly; \
+                    the start waits for it; the re-anchor lines follow",
+                "archive frames keep not linking to this worker's head; re-anchoring the shard at the frame GLOBAL committed"),
             MismatchCause::EmptyLocal => warn!(core_id = self.core_id, filter = hex::encode(&self.filter), generation,
                 local_head = cursor, frame = streak.frame, phase, anchor_frame, scope = "this node",
                 action = "this worker's store holds no data in the shard's subtree, which a payload eviction drops when \
@@ -9248,6 +9282,9 @@ impl AppConsensusEngine {
             }
             linked => linked,
         };
+        if linked == Err(UNLINKED) {
+            self.note_unlinked_replay(number, std::time::Instant::now());
+        }
         linked
             .map_err(|error| {
                 let short = |bytes: &[u8]| hex::encode(&bytes[..bytes.len().min(4)]);
@@ -14038,6 +14075,22 @@ impl AppConsensusEngine {
                 .history_walk_batch(manager.clone(), session, self.last_materialized_frame)
                 .await
                 .map(|batch| batch.complete);
+            // Only a shard sync's replays find that the network's frames do
+            // not link to this head, which re-anchors the shard
+            // (`note_unlinked_replay`); nothing else here requests one. Each
+            // start attempt asks once; the node runs one sync of a shard at a
+            // time, and once the re-anchor is owed a start is refused before
+            // this walk.
+            if recovered
+                .as_ref()
+                .is_err_and(crate::app_history_recovery::foreign_head)
+            {
+                let _ = self
+                    .event_tx
+                    .send(AppEngineEvent::ShardDataBootstrapRequested {
+                        filter: self.filter.clone(),
+                    });
+            }
             // The next header's accumulator field reads the carry window below
             // the tip, which a member that joined at the tip never executed.
             if matches!(recovered, Ok(true)) {
@@ -25492,8 +25545,8 @@ const REPLAY_MISMATCH_PERSISTS: Duration = Duration::from_secs(30 * 60);
 /// checked, and warned about, again.
 const REPLAY_MISMATCH_RECHECK: Duration = Duration::from_secs(30 * 60);
 
-/// Consecutive pre-state mismatches of one archive frame
-/// ([`AppConsensusEngine::note_replay_mismatch`]); any successful replay
+/// Consecutive pre-state mismatches or unlinked refusals of one archive
+/// frame ([`AppConsensusEngine::note_replay_failure`]); any successful replay
 /// or another frame starts over.
 #[derive(Default)]
 struct ReplayMismatch {
@@ -25521,6 +25574,8 @@ const EVICTED_REANCHOR_CAUSE: &str = "shard data evicted";
 enum MismatchCause {
     /// The same frame kept failing ([`ReplayMismatch::failed`]).
     Persistent,
+    /// The same frame kept naming another parent than the local head.
+    Unlinked,
     /// The local subtree holds no leaf where the certified pre-state does.
     EmptyLocal,
     /// A payload eviction dropped the subtree
@@ -41668,6 +41723,10 @@ mod moved_delivery_tests;
 #[cfg(test)]
 #[path = "app_engine_started_leader_tests.rs"]
 mod started_leader_tests;
+
+#[cfg(test)]
+#[path = "app_engine_foreign_head_tests.rs"]
+mod foreign_head_tests;
 
 #[cfg(test)]
 #[path = "app_engine_inherited_base_tests.rs"]
