@@ -266,7 +266,13 @@ impl GlobalMaterializer {
                         if let Some(pipeline) = pipeline.as_ref() {
                             tree_hold.store_records(&m, |next| pipeline.store_unexecuted(next));
                         }
-                        break Ok(Some(RECORD_WAIT_POLL));
+                        // That pull does not run while a proof
+                        // check holds the next frame: a wait
+                        // begun during the last pull ends with
+                        // its check, and one an earlier process
+                        // may have begun holds nothing here.
+                        m.finalized_proof_wait();
+                        break ahead_of_proofs(RECORD_WAIT_POLL);
                     }
                     // Shard layouts the last frame could not
                     // load are retried in place the same way,

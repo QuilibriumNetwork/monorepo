@@ -6,13 +6,14 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use quil_engine::frame_materializer::FORK_TARGET_AGE;
+use quil_engine::frame_materializer::{ForkTarget, FORK_TARGET_AGE};
 use quil_hypergraph::HypergraphCrdt;
 use quil_types::{proto::global::GlobalFrame, store::ClockStore as _};
 
 use super::{
-    adopt_synced_state, checked_pull_anchor, fh_r1_tests::Rig, prover_tree_pull, ProverTreePull,
-    ReconcileRefusal, RegistrySyncAnchor, TreeHold,
+    adopt_synced_state, checked_pull_anchor, fh_r1_tests::Rig, fork_settled, prover_tree_pull,
+    reconcile_hold_tests::refuse_long_ago, ProverTreePull, ReconcileRefusal, RegistrySyncAnchor,
+    TreeHold,
 };
 
 /// The GLOBAL prover tree.
@@ -873,6 +874,44 @@ async fn a_repair_waits_for_the_header_over_the_cursor() {
     assert_eq!((anchor.root[0], anchor.synced), (5, Some(1)));
     adopt_synced_state(&rig.source, &anchor);
     assert_eq!(rig.source.last_materialized_frame(), 1);
+}
+
+/// GLOBAL stands still, the state of a refused proposal was pulled, and that
+/// pull stopped partway. The repair goes to the cursor's own state, on a
+/// header's word, not to the refused one: that is no reason to skip it, as
+/// nothing else makes the tree whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_proposal_does_not_keep_back_the_repair() {
+    let rig = Rig::new();
+    let first = first_frame(&rig);
+    tokio::task::block_in_place(|| rig.source.materialize(&first)).unwrap();
+    let (archive, whole) = stopped(&rig).await;
+    let second = archive.next_frame(&first, Vec::new());
+    rig.clock.put_global_frame(&second, None).unwrap();
+    refuse_long_ago(
+        &rig.source,
+        ForkTarget {
+            root: vec![7; 32],
+            frame: 2,
+        },
+    );
+    let pull = prover_tree_pull(Some(&rig.source), true);
+    let ProverTreePull::Pull {
+        fork: Some(due), ..
+    } = pull
+    else {
+        panic!("SETUP: the refused state is due: {pull:?}");
+    };
+    let anchor = repair_anchor(&rig).await.unwrap();
+    assert_eq!(
+        (&anchor.root[..], anchor.synced),
+        (&whole[..], Some(1)),
+        "SETUP: the repair is pinned to the cursor's state"
+    );
+    assert!(
+        !fork_settled(&rig.source, &due, &anchor),
+        "SKIPPED_FOR_EVER: a due refusal kept back the repair of a partly pulled tree"
+    );
 }
 
 /// Past a shard-grid change no frame may be skipped: the repair is to the

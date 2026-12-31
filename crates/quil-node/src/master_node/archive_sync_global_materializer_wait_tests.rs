@@ -13,6 +13,7 @@ use quil_lattice_ct::confidential::relation::backend::worker_client::WorkerVerif
 use quil_types::proto::global::{GlobalFrame, MessageBundle};
 
 use super::super::fh_r1_tests::{single, Rig, StubFrameProver, Tokens};
+use super::super::partial_pull_tests::stopped;
 use super::super::reconcile_hold_tests::{
     execute_after_ingest, executed, install_prover_tree, refuse_long_ago, shard_frames,
 };
@@ -507,6 +508,57 @@ async fn a_frame_the_ingest_fails_at_does_not_hold_the_reconcile() {
     archive.ingest_fails.store(false, Ordering::SeqCst);
     until("the proof is not checked", || archive.checks() > 0).await;
     assert_eq!(m.execution_held_frame(), Some(3), "a wait that began holds");
+}
+
+// A pull stopped partway and the process restarted. Execution waits for the
+// pull that makes the tree whole, so it never asks for the next frame's
+// verdicts here, and that frame must not hold the pull back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_with_a_proof_does_not_hold_the_repair_of_a_partly_pulled_tree() {
+    let archive = Archive::new();
+    archive.store(&archive.second, vec![shield()]);
+    stopped(&archive.rig).await;
+    let m = archive.rig.reopened();
+    let held = prover_tree_pull(Some(m.as_ref()), true);
+    assert_eq!(held, ProverTreePull::Held(3), "setup: held at start");
+
+    let (_signals, live) = archive.worker(&m, &archive.rig.ingest, 3);
+    tokio::spawn(live);
+    until(
+        "HELD FOR EVER: the frame waits for the pull, and the pull for the frame's proof",
+        || m.execution_held_frame().is_none(),
+    )
+    .await;
+    assert_eq!(
+        prover_tree_pull(Some(m.as_ref()), true),
+        ProverTreePull::Pull {
+            mismatch_recovery: true,
+            fork: None,
+        }
+    );
+    assert_eq!((m.last_materialized_frame(), archive.checks()), (2, 0));
+}
+
+// The next frame came to wait for its proof during the pull that then stopped
+// partway: the wait ends with the check, though nothing executes yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proof_wait_ends_while_the_tree_is_partly_pulled() {
+    let archive = Archive::new();
+    let third = archive.store(&archive.second, vec![shield()]);
+    let m = archive.rig.source.clone();
+    assert!(m.awaits_finalized_proofs(&third), "setup: it waits");
+    until("setup: the proof is not checked", || archive.checks() == 1).await;
+    stopped(&archive.rig).await;
+
+    let (_signals, live) = archive.worker(&m, &archive.rig.ingest, 3);
+    tokio::spawn(live);
+    archive.refuse_the_proof();
+    until(
+        "WAIT NEVER ENDS: the proof is checked, and its frame still holds the pull back",
+        || m.execution_held_frame().is_none(),
+    )
+    .await;
+    assert_eq!(m.last_materialized_frame(), 2);
 }
 
 /// An archive that had the verdicts of GLOBAL frame 5, failed at it in place

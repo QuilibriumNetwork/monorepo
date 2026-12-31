@@ -2083,13 +2083,16 @@ fn prover_tree_pull_at(
 }
 
 /// Whether a frame finalized since `fork` was found due, so that `anchor` is
-/// a header's state, and no header proves a mismatch to reconcile.
+/// a header's state, and no header proves a mismatch to reconcile. Not on a
+/// partly pulled tree, whose repair a header pins while `fork` is still due.
 fn fork_settled(
     m: &quil_engine::frame_materializer::FrameMaterializer,
     fork: &DueForkTarget,
     anchor: &RegistrySyncAnchor,
 ) -> bool {
-    anchor.root != fork.target.root && !m.prover_root_mismatch_detected()
+    anchor.root != fork.target.root
+        && !m.prover_root_mismatch_detected()
+        && !m.prover_tree_unfinished().unwrap_or(true)
 }
 
 /// Log the start of a pull toward `due`, a refused proposal's state, unless
