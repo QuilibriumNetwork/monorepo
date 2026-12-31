@@ -3469,6 +3469,8 @@ pub fn restart_finalization(
     head_is_genesis: bool,
 ) -> quil_types::error::Result<Option<quil_cw_consensus::app_cert::VerifiedFinalization>> {
     use quil_types::error::QuilError;
+    #[cfg(test)]
+    crate::off_runtime::checks::note();
     let certificate = header
         .public_key_signature_bls48581
         .as_ref()

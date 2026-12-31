@@ -34,6 +34,7 @@ use crate::{
         app_frame_links_to_child, hold_linked, validate_archive_replay_chain, without_body,
         BlsAppFrameValidator, MAX_REPLAY_DESCENDANTS,
     },
+    off_runtime::checked,
 };
 
 const MAX_FRAMES: usize = 8;
@@ -686,41 +687,46 @@ impl<'a> Headers<'a> {
     /// Authenticate `frame` by itself: by its own certificate, or by the
     /// digest GLOBAL committed for it (a sealed checkpoint or an executed
     /// tip, whose certificate GLOBAL verified). False for a frame with
-    /// neither, which only a certified descendant can authenticate.
-    async fn authenticate(&self, frame: &AppShardFrame) -> Result<bool> {
+    /// neither, which only a certified descendant can authenticate. `frame` is
+    /// handed back.
+    async fn authenticate(&self, frame: AppShardFrame) -> Result<(AppShardFrame, bool)> {
         let header = frame
             .header
             .as_ref()
             .ok_or_else(|| unavailable("historical frame has no header"))?;
         let number = header.frame_number;
         if header.public_key_signature_bls48581.is_some() {
-            self.prepare(frame, true).await?;
+            self.prepare(&frame, true).await?;
             let began = Instant::now();
-            let valid =
-                crate::app_engine::validate_app_frame_panic_safe(self.validator, frame, false);
+            let validator = self.validator.clone();
+            let (frame, valid) = checked(frame, move |frame| {
+                crate::app_engine::validate_app_frame_panic_safe(&validator, frame, false)
+            })
+            .await;
             spent_since(&self.validate_us, began);
             if !valid? {
                 return Err(QuilError::InvalidSignature(format!(
                     "historical frame {number} rejected"
                 )));
             }
-            return Ok(true);
+            return Ok((frame, true));
         }
         let digest = quil_crypto::poseidon::hash_bytes_to_32(&header.output)?;
         if (self.committed)(number)? != Some(digest) {
-            return Ok(false);
+            return Ok((frame, false));
         }
         let body = header_only(header);
         self.prepare(&body, false).await?;
         let began = Instant::now();
-        let valid = validate_linked(self.validator, &body);
+        let validator = self.validator.clone();
+        let (_, valid) = checked(body, move |body| validate_linked(&validator, body)).await;
         spent_since(&self.validate_us, began);
         if !valid? {
             return Err(QuilError::InvalidSignature(format!(
                 "historical frame {number} rejected"
             )));
         }
-        Ok(true)
+        Ok((frame, true))
     }
 
     /// Why frame `number`, which has no certificate of its own, was not
@@ -794,7 +800,10 @@ impl<'a> Headers<'a> {
                     next - 1,
                 )));
             }
-            let authenticated = cached.is_some() || self.authenticate(&child).await?;
+            let (child, authenticated) = match cached.is_some() {
+                true => (child, true),
+                false => self.authenticate(child).await?,
+            };
             let child = if authenticated {
                 without_body(child)
             } else {
@@ -828,13 +837,17 @@ impl<'a> Headers<'a> {
             self.prepare(frame, false).await?;
         }
         let began = Instant::now();
-        let valid = validate_archive_replay_chain(
-            &frames[0],
-            &frames[1..],
-            // Authenticated above, by itself or earlier in this batch.
-            |frame| Ok(frame.header.as_ref() == Some(&terminal)),
-            |frame| validate_linked(self.validator, frame),
-        );
+        let (validator, certified) = (self.validator.clone(), terminal.clone());
+        let (frames, valid) = checked(frames, move |frames| {
+            validate_archive_replay_chain(
+                &frames[0],
+                &frames[1..],
+                // Authenticated above, by itself or earlier in this batch.
+                |frame| Ok(frame.header.as_ref() == Some(&certified)),
+                |frame| validate_linked(&validator, frame),
+            )
+        })
+        .await;
         spent_since(&self.validate_us, began);
         valid?;
         let mut linked = frames.into_iter().filter_map(|frame| frame.header);
@@ -855,7 +868,7 @@ impl VerifiedHeaders for Headers<'_> {
         }
         let (frame, stored) = self.fetch(number, false).await?;
         let header = frame.header.clone().expect("fetch checked the header");
-        if !self.authenticate(&frame).await? {
+        if !self.authenticate(frame).await?.1 {
             return self.linked(header, stored).await;
         }
         self.remember(header.clone());
@@ -2641,6 +2654,7 @@ mod tests {
             batches += 1;
             assert!(batches < 20, "recovery stalls");
         }
+        crate::off_runtime::checks::assert_off_the_runtime(2);
         let complete = manager
             .crdt()
             .capture_committed_shard(&session.filter)
@@ -2672,6 +2686,7 @@ mod tests {
         let headers = read(&session, &clock, &validator, &committed);
         assert_eq!(headers.get(93).await.unwrap(), chain[3]);
         assert_eq!(headers.get(96).await.unwrap(), chain[6]);
+        crate::off_runtime::checks::assert_off_the_runtime(2);
         let stranger = validator_trusting(&quil_crypto::FalconSigner::generate());
         assert!(
             read(&session, &clock, &stranger, &committed)

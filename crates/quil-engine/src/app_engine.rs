@@ -43,6 +43,7 @@ use crate::consensus_wire;
 use crate::frame_validator::BlsAppFrameValidator;
 use crate::message_collector::MessageCollector;
 use crate::message_router::{classify_consensus_message, ConsensusMessageKind};
+use crate::off_runtime::{checked, on_blocking_thread};
 pub use app_parent::{AppParentExecutor, PrivateAppParent};
 use app_parent::{PRIVATE_PARENT_MESSAGE_BYTES, PRIVATE_PARENT_MESSAGE_ITEMS};
 
@@ -8821,7 +8822,7 @@ impl AppConsensusEngine {
                 .timing_replay_prepare(prepare_replayed_frame(&validator, &frame))
                 .await;
             return self
-                .replay_archive_frame_with(frame, None, |frame| {
+                .replay_archive_frame_with(frame, None, move |frame| {
                     prepared.judge(
                         &validator,
                         frame,
@@ -8841,21 +8842,23 @@ impl AppConsensusEngine {
         let terminal = descendants.last().ok_or_else(|| {
             QuilError::InvalidSignature("archive replay frame has no certified descendant".into())
         })?;
-        let terminal_prepared = self
+        let prepared = self
             .timing_replay_prepare(prepare_replayed_frame(&validator, terminal))
             .await;
         let terminal_number = terminal
             .header
             .as_ref()
             .map_or(0, |header| header.frame_number);
-        let terminal_valid = terminal_prepared
-            .judge(
-                &validator,
-                terminal,
-                validate_certified_frame(&validator, terminal, terminal_prepared.retained()),
-            )
-            .map_err(|error| refusal_of(terminal_number, error))?
-            && self.body_matches_requests_root(terminal);
+        let (check, body) = (validator.clone(), self.body_check());
+        let (descendants, terminal_valid) = checked(descendants, move |descendants| {
+            let Some(terminal) = descendants.last() else {
+                return Ok(false);
+            };
+            let certified = validate_certified_frame(&check, terminal, prepared.retained());
+            Ok(prepared.judge(&check, terminal, certified)? && body.matches(terminal))
+        })
+        .await;
+        let terminal_valid = terminal_valid.map_err(|error| refusal_of(terminal_number, error))?;
         // A refusal names the frame it refuses (`refusal_of`).
         if !terminal_valid {
             return Err(QuilError::InvalidSignature(format!(
@@ -8871,20 +8874,26 @@ impl AppConsensusEngine {
             &descendants,
         ))
         .await?;
-        crate::frame_validator::validate_archive_replay_chain(
-            &frame,
-            &descendants,
-            |_| Ok(terminal_valid),
-            |linked| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Ok(validator.validate_linked_without_storage(linked)?
-                    && (!std::ptr::eq(linked, &frame) || self.body_matches_requests_root(linked)))
-            })) {
-                Ok(result) => result,
-                Err(_) => Err(QuilError::Internal(
-                    "linked ancestor validation panicked".into(),
-                )),
-            },
-        )?;
+        let (check, body) = (validator.clone(), self.body_check());
+        let ((frame, descendants), chain) =
+            checked((frame, descendants), move |(frame, descendants)| {
+                crate::frame_validator::validate_archive_replay_chain(
+                    frame,
+                    descendants,
+                    |_| Ok(terminal_valid),
+                    |linked| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Ok(check.validate_linked_without_storage(linked)?
+                            && (!std::ptr::eq(linked, frame) || body.matches(linked)))
+                    })) {
+                        Ok(result) => result,
+                        Err(_) => Err(QuilError::Internal(
+                            "linked ancestor validation panicked".into(),
+                        )),
+                    },
+                )
+            })
+            .await;
+        chain?;
         let retained = match self
             .timing_replay_prepare(validator.prepare_storage_history_of_linked(&frame))
             .await
@@ -8902,7 +8911,7 @@ impl AppConsensusEngine {
                 false
             }
         };
-        self.replay_archive_frame_with(frame, descendants.last(), |frame| {
+        self.replay_archive_frame_with(frame, descendants.last(), move |frame| {
             if retained {
                 return validate_app_frame_panic_safe(&validator, frame, true);
             }
@@ -9243,14 +9252,16 @@ impl AppConsensusEngine {
                 false
             }
         };
-        if !self.body_matches_requests_root(&frame) {
+        let body = self.body_check();
+        let (frame, body_matches) = checked(frame, move |frame| body.matches(frame)).await;
+        if !body_matches {
             return Err(QuilError::InvalidArgument(format!(
                 "archive replay frame {number}: body does not match its requests root"
             )));
         }
         let materialized = self.last_materialized_frame;
         let replayed = self
-            .replay_archive_frame_with(frame, None, |frame| {
+            .replay_archive_frame_with(frame, None, move |frame| {
                 if retained {
                     return validate_app_frame_panic_safe(&validator, frame, true);
                 }
@@ -9272,9 +9283,9 @@ impl AppConsensusEngine {
         Ok(replayed)
     }
 
-    /// Replay `frame`, authenticated by `validate`; `terminal` is the
-    /// certified descendant that authenticates a frame without a certificate
-    /// of its own ([`Self::first_frame_genesis`]).
+    /// Replay `frame`, authenticated by `validate` on a blocking thread;
+    /// `terminal` is the certified descendant that authenticates a frame
+    /// without a certificate of its own ([`Self::first_frame_genesis`]).
     async fn replay_archive_frame_with<F>(
         &mut self,
         frame: quil_types::proto::global::AppShardFrame,
@@ -9282,7 +9293,7 @@ impl AppConsensusEngine {
         validate: F,
     ) -> Result<u64>
     where
-        F: FnOnce(&quil_types::proto::global::AppShardFrame) -> Result<bool>,
+        F: FnOnce(&quil_types::proto::global::AppShardFrame) -> Result<bool> + Send + 'static,
     {
         let certified = |header: &quil_types::proto::global::FrameHeader| {
             header
@@ -9307,11 +9318,15 @@ impl AppConsensusEngine {
                 "archive replay would skip a materialization gap".into(),
             ));
         }
-        if !validate(&frame).map_err(|error| refusal_of(number, error))? {
+        let (frame, valid) = checked(frame, validate).await;
+        if !valid.map_err(|error| refusal_of(number, error))? {
             return Err(QuilError::InvalidSignature(format!(
                 "archive replay frame {number}: certificate rejected"
             )));
         }
+        let header = frame.header.as_ref().ok_or_else(|| {
+            QuilError::InvalidArgument("archive replay frame has no header".into())
+        })?;
         let previous = if number > 1 {
             Some(
                 self.clock_store
@@ -9548,103 +9563,108 @@ impl AppConsensusEngine {
         // shard sync waits out and asks again. Read as a refusal, it failed
         // the attempt, and its worker queued for another recovery turn behind
         // every other.
-        let global_wait = std::sync::OnceLock::new();
-        let committed = |frame: &quil_types::proto::global::AppShardFrame| -> bool {
-            let (Some(global), Some(header)) =
-                (self.global_hypergraph.as_ref(), frame.header.as_ref())
-            else {
-                return false;
-            };
-            let Ok(digest) = quil_crypto::poseidon::hash_bytes_to_32(&header.output) else {
-                return false;
-            };
-            match crate::app_handoff::committed_or_sealed_digest(
-                global,
-                &self.filter,
-                header.frame_number,
-            ) {
-                Ok(committed) => committed == Some(digest),
-                Err(error) => {
-                    if global_state_not_ready(&error) {
-                        let _ = global_wait.set(error);
+        let (filter, global) = (self.filter.clone(), self.global_hypergraph.clone());
+        let (anchor, predecessor) = (anchor.clone(), predecessor.cloned());
+        on_blocking_thread(move || {
+            let global_wait = std::sync::OnceLock::new();
+            let committed = |frame: &quil_types::proto::global::AppShardFrame| -> bool {
+                let (Some(global), Some(header)) =
+                    (global.as_ref(), frame.header.as_ref())
+                else {
+                    return false;
+                };
+                let Ok(digest) = quil_crypto::poseidon::hash_bytes_to_32(&header.output) else {
+                    return false;
+                };
+                match crate::app_handoff::committed_or_sealed_digest(
+                    global,
+                    &filter,
+                    header.frame_number,
+                ) {
+                    Ok(committed) => committed == Some(digest),
+                    Err(error) => {
+                        if global_state_not_ready(&error) {
+                            let _ = global_wait.set(error);
+                        }
+                        false
                     }
-                    false
                 }
-            }
-        };
-        let certified = |frame: &quil_types::proto::global::AppShardFrame| {
-            frame
-                .header
-                .as_ref()
-                .and_then(|header| header.public_key_signature_bls48581.as_ref())
-                .is_some_and(|signature| !signature.signature.is_empty())
-        };
-        let linked_from_anchor = |frame: &quil_types::proto::global::AppShardFrame| {
-            frame
-                .header
-                .as_ref()
-                .zip(anchor.header.as_ref())
-                .is_some_and(|(parent, child)| {
-                    crate::frame_validator::app_frame_links_to_child(parent, child)
-                })
-        };
-        let linked =
-            |frame: &quil_types::proto::global::AppShardFrame| match std::panic::catch_unwind(
-                std::panic::AssertUnwindSafe(|| validator.validate_linked_without_storage(frame)),
-            ) {
-                Ok(result) => result,
-                Err(_) => Err(QuilError::Internal(
-                    "linked frame validation panicked".into(),
-                )),
             };
-        let mut first = true;
-        let validated = validate_archive_sync_anchor_in(
-            &self.filter,
-            floor,
-            anchor,
-            predecessor,
-            genesis.as_ref(),
-            |frame| {
-                let is_anchor = std::mem::take(&mut first);
-                let role = if is_anchor { "anchor" } else { "predecessor" };
-                let number = frame
+            let certified = |frame: &quil_types::proto::global::AppShardFrame| {
+                frame
                     .header
                     .as_ref()
-                    .map_or(0, |header| header.frame_number);
-                let route = bootstrap_frame_route(
-                    is_anchor,
-                    certified(frame),
-                    certified(anchor),
-                    !is_anchor && linked_from_anchor(frame),
-                    || committed(frame),
-                );
-                let result = match route {
-                    BootstrapFrameRoute::Certified => {
-                        let retained = if is_anchor { anchor_history } else { predecessor_history };
-                        validate_certified_frame(&validator, frame, retained)
-                    }
-                    BootstrapFrameRoute::Linked | BootstrapFrameRoute::Committed => linked(frame),
-                    BootstrapFrameRoute::Refused => Err(QuilError::InvalidArgument(
-                        "has no certificate, and neither a certified frame after it nor a GLOBAL checkpoint authenticates it".into(),
+                    .and_then(|header| header.public_key_signature_bls48581.as_ref())
+                    .is_some_and(|signature| !signature.signature.is_empty())
+            };
+            let linked_from_anchor = |frame: &quil_types::proto::global::AppShardFrame| {
+                frame
+                    .header
+                    .as_ref()
+                    .zip(anchor.header.as_ref())
+                    .is_some_and(|(parent, child)| {
+                        crate::frame_validator::app_frame_links_to_child(parent, child)
+                    })
+            };
+            let linked =
+                |frame: &quil_types::proto::global::AppShardFrame| match std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| validator.validate_linked_without_storage(frame)),
+                ) {
+                    Ok(result) => result,
+                    Err(_) => Err(QuilError::Internal(
+                        "linked frame validation panicked".into(),
                     )),
                 };
-                result.map_err(|error| {
-                    // A check that read committed GLOBAL state (a session
-                    // certificate's authorization) while it is not ready is
-                    // that wait too: named as the frame's refusal, it was not
-                    // waited out, and the attempt failed as the archive's
-                    // checkpoint (2026-10-29).
-                    let refusal = QuilError::InvalidArgument(format!(
-                        "archive sync {role} frame {number}: {error}"
-                    ));
-                    if global_state_not_ready(&error) {
-                        let _ = global_wait.set(error);
-                    }
-                    refusal
-                })
-            },
-        );
-        validated.map_err(|refusal| global_wait.into_inner().unwrap_or(refusal))
+            let mut first = true;
+            let validated = validate_archive_sync_anchor_in(
+                &filter,
+                floor,
+                &anchor,
+                predecessor.as_ref(),
+                genesis.as_ref(),
+                |frame| {
+                    let is_anchor = std::mem::take(&mut first);
+                    let role = if is_anchor { "anchor" } else { "predecessor" };
+                    let number = frame
+                        .header
+                        .as_ref()
+                        .map_or(0, |header| header.frame_number);
+                    let route = bootstrap_frame_route(
+                        is_anchor,
+                        certified(frame),
+                        certified(&anchor),
+                        !is_anchor && linked_from_anchor(frame),
+                        || committed(frame),
+                    );
+                    let result = match route {
+                        BootstrapFrameRoute::Certified => {
+                            let retained = if is_anchor { anchor_history } else { predecessor_history };
+                            validate_certified_frame(&validator, frame, retained)
+                        }
+                        BootstrapFrameRoute::Linked | BootstrapFrameRoute::Committed => linked(frame),
+                        BootstrapFrameRoute::Refused => Err(QuilError::InvalidArgument(
+                            "has no certificate, and neither a certified frame after it nor a GLOBAL checkpoint authenticates it".into(),
+                        )),
+                    };
+                    result.map_err(|error| {
+                        // A check that read committed GLOBAL state (a session
+                        // certificate's authorization) while it is not ready is
+                        // that wait too: named as the frame's refusal, it was not
+                        // waited out, and the attempt failed as the archive's
+                        // checkpoint (2026-10-29).
+                        let refusal = QuilError::InvalidArgument(format!(
+                            "archive sync {role} frame {number}: {error}"
+                        ));
+                        if global_state_not_ready(&error) {
+                            let _ = global_wait.set(error);
+                        }
+                        refusal
+                    })
+                },
+            );
+            validated.map_err(|refusal| global_wait.into_inner().unwrap_or(refusal))
+        })
+        .await
     }
 
     /// Whether the shard sync may write its trees at `anchor`; a refusal is
@@ -9696,80 +9716,26 @@ impl AppConsensusEngine {
     /// that had staged no data would have certified those. `None` when the
     /// tip attests nothing. Recorded before they are returned: neither the
     /// sync of that state nor a later start drops an empty tree they name.
-    fn discarded_base_roots(
+    /// [`attested_base_roots`] checks it, on a blocking thread.
+    async fn discarded_base_roots(
         &mut self,
-        frame: &quil_types::proto::global::AppShardFrame,
+        frame: quil_types::proto::global::AppShardFrame,
     ) -> Result<Option<Vec<Vec<u8>>>> {
-        use quil_execution::global_intrinsic::handoff::frames;
-        let (Some(global), Some(header)) = (self.global_hypergraph.clone(), frame.header.as_ref())
-        else {
+        let Some(global) = self.global_hypergraph.clone() else {
             return Ok(None);
         };
-        if header.address != self.filter
-            || header.state_roots.len() != 4
-            || header.state_roots.iter().any(|root| root.len() != 32)
-            || header
-                .state_roots
-                .iter()
-                .all(|root| root.iter().all(|byte| *byte == 0))
-        {
-            return Ok(None);
+        let (filter, validator) = (self.filter.clone(), self.frame_validator());
+        let roots =
+            on_blocking_thread(move || attested_base_roots(&global, &filter, &validator, &frame))
+                .await?;
+        if let Some(roots) = roots.as_ref() {
+            crate::app_handoff::write_attested_base(
+                self.clock_store.as_ref(),
+                &self.filter,
+                roots,
+            )?;
         }
-        let Some(certificate) =
-            header
-                .public_key_signature_bls48581
-                .as_ref()
-                .and_then(|signature| {
-                    quil_cw_consensus::app_cert::unwrap_cert_from_header(&signature.signature)
-                })
-        else {
-            return Ok(None);
-        };
-        let Some(view) = crate::app_handoff::committed_view(&global)? else {
-            return Ok(None);
-        };
-        let claim = frames::FrameClaim {
-            filter: &header.address,
-            frame: header.frame_number,
-            view: header.rank,
-            parent: &header.parent_selector,
-            digest: quil_crypto::poseidon::hash_bytes_to_32(&header.output)?,
-        };
-        let ended = frames::verify_discarded_base_frame(&view, &claim, certificate)?;
-        if !crate::app_handoff::shares_unexecuted_base(&global, &self.filter, &ended)? {
-            return Ok(None);
-        }
-        // The certificate is verified above; the rest without it.
-        if !self.output_binds_header(frame)? {
-            return Ok(None);
-        }
-        crate::app_handoff::write_attested_base(
-            self.clock_store.as_ref(),
-            &self.filter,
-            &header.state_roots,
-        )?;
-        Ok(Some(header.state_roots.clone()))
-    }
-
-    /// Whether `frame`'s output, authenticated by the caller, is the one its
-    /// header produces, so that the header is authentic too.
-    fn output_binds_header(
-        &mut self,
-        frame: &quil_types::proto::global::AppShardFrame,
-    ) -> Result<bool> {
-        let mut bare = frame.clone();
-        if let Some(header) = bare.header.as_mut() {
-            header.public_key_signature_bls48581 = None;
-        }
-        let validator = self.frame_validator();
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            validator.validate_linked_without_storage(&bare)
-        }))
-        .unwrap_or_else(|_| {
-            Err(QuilError::Internal(
-                "base attestation validation panicked".into(),
-            ))
-        })
+        Ok(roots)
     }
 
     /// Keep why the shard sync's archive anchor was refused, for the warning
@@ -11116,7 +11082,7 @@ impl AppConsensusEngine {
                             let _ = reply.send(self.recovery_installs(std::time::Instant::now()));
                         }
                         Some(AppEngineMessage::DiscardedBaseRoots { frame, reply }) => {
-                            let roots = self.discarded_base_roots(&frame).unwrap_or_else(|error| {
+                            let roots = self.discarded_base_roots(frame).await.unwrap_or_else(|error| {
                                 debug!(core_id = self.core_id, %error, "refused archive tip attests no base state");
                                 None
                             });
@@ -14412,30 +14378,39 @@ impl AppConsensusEngine {
         // finalized floor. Once it validates under the committee that did
         // certify it, the instance starts from it as genesis, and a journal of
         // an older genesis is retired (see `cw_app_seams::restart_finalization`).
-        let adopt_head = match (session.as_ref(), recovered_head.as_ref()) {
+        let adopt_head = match (session.as_ref(), recovered_head.take()) {
             (None, Some(frame)) => {
                 let mut namespace = b"appshard".to_vec();
                 namespace.extend_from_slice(&filter);
-                let foreign = frame.header.as_ref().is_some_and(|header| {
-                    header.frame_number > 0
+                let (check, committee) = (self.frame_validator(), peers.clone());
+                let (frame, adopt) = checked(frame, move |frame| {
+                    let foreign = frame.header.as_ref().is_some_and(|header| {
+                        header.frame_number > 0
+                            && matches!(
+                                crate::cw_app_seams::restart_finalization(
+                                    header,
+                                    &committee,
+                                    &namespace,
+                                    APP_CW_EPOCH,
+                                    true
+                                ),
+                                Ok(None)
+                            )
+                    });
+                    foreign
                         && matches!(
-                            crate::cw_app_seams::restart_finalization(
-                                header,
-                                &peers,
-                                &namespace,
-                                APP_CW_EPOCH,
-                                true
-                            ),
-                            Ok(None)
+                            validate_app_frame_panic_safe(&check, frame, false),
+                            Ok(true)
                         )
-                });
-                foreign
-                    && matches!(
-                        validate_app_frame_panic_safe(&self.frame_validator(), frame, false),
-                        Ok(true)
-                    )
+                })
+                .await;
+                recovered_head = Some(frame);
+                adopt
             }
-            _ => false,
+            (_, head) => {
+                recovered_head = head;
+                false
+            }
         };
         if let Some(dir) = cw_app_storage_dir.as_ref().filter(|_| continues_legacy) {
             (genesis_id, genesis_frame_number) = prepare_app_cw_journal(
@@ -14841,33 +14816,39 @@ impl AppConsensusEngine {
             scheme.clone(),
             self.late_vote_census.clone(),
         ));
-        let handle = crate::cw_app_seams::activate_app_consensus_cw(
-            scheme,
-            peers,
-            leader_provider,
-            validator,
-            assemble,
-            on_notarized,
-            on_finalized,
-            filter,
-            partition,
-            epoch,
-            genesis_digest,
-            genesis_frame_number,
-            recovered_head,
-            30, // leader_timeout_secs (localnet default)
-            transport,
-            cw_app_storage_dir,
-            vote_ledger,
-            requests_root_check,
-            readiness,
-            self.data_ready.clone(),
-            session_host,
-            self.private_parents.clone(),
-            finalized_records,
-            reporting,
-            Some(late_finalizes.clone()),
-        )?;
+        let (data_ready, private_parents) = (self.data_ready.clone(), self.private_parents.clone());
+        let keeper = late_finalizes.clone();
+        // It checks the recovered head and opens this shard's stores.
+        let handle = on_blocking_thread(move || {
+            crate::cw_app_seams::activate_app_consensus_cw(
+                scheme,
+                peers,
+                leader_provider,
+                validator,
+                assemble,
+                on_notarized,
+                on_finalized,
+                filter,
+                partition,
+                epoch,
+                genesis_digest,
+                genesis_frame_number,
+                recovered_head,
+                30, // leader_timeout_secs (localnet default)
+                transport,
+                cw_app_storage_dir,
+                vote_ledger,
+                requests_root_check,
+                readiness,
+                data_ready,
+                session_host,
+                private_parents,
+                finalized_records,
+                reporting,
+                Some(keeper),
+            )
+        })
+        .await?;
         self.late_finalizes = Some(late_finalizes);
         if let Some(session) = session.as_ref() {
             info!(filter = %hex::encode(&self.filter), generation = session.generation,
@@ -15004,42 +14985,19 @@ impl AppConsensusEngine {
         self.add_app_message_by(data, via);
     }
 
-    /// Handle a frame message (AppShardFrame from another prover).
-    /// Materialize a simplex-FINALIZED app frame. The frame is already
-    /// certified by the CW committee quorum, so — unlike [`handle_frame_message`]
-    /// — this does NOT run the BLS-aggregate-signature gate (a CW frame carries a
-    /// Falcon certificate, not a BLS aggregate in its header). Whether this node
-    /// proposed the frame or received it, the flow is the same: apply the
-    /// requests, seal the shard clock head, advance + persist the durable cursor,
-    /// and publish the full frame for followers/archives on `shard_frame_bitmask`.
     /// Whether a frame's carried body hashes to its declared `requests_root`
     /// (always true without an execution engine, which has nothing to apply).
-    fn body_matches_requests_root(&self, frame: &quil_types::proto::global::AppShardFrame) -> bool {
-        let (Some(exec), Some(header)) = (self.execution_engine.as_ref(), frame.header.as_ref())
-        else {
-            return true;
-        };
-        let canonical: Vec<Vec<u8>> = frame
-            .requests
-            .iter()
-            .filter_map(|b| crate::consensus_wire::app_bundle_to_canonical_bytes(b).ok())
-            .collect();
-        let use_forest = self
-            .hypergraph
-            .as_ref()
-            .map(|h| h.has_forest())
-            .unwrap_or(false);
-        canonical.len() == frame.requests.len()
-            && compute_requests_root(
-                &canonical,
-                &self.app_address,
-                header.frame_number,
-                Some(exec.as_ref()),
-                self.inclusion_prover.as_deref(),
-                use_forest,
-            )
-            .map(|root| root == header.requests_root)
-            .unwrap_or(false)
+    /// Apart from the engine, for a blocking thread.
+    fn body_check(&self) -> BodyCheck {
+        BodyCheck {
+            app_address: self.app_address.clone(),
+            execution_engine: self.execution_engine.clone(),
+            inclusion_prover: self.inclusion_prover.clone(),
+            use_forest: self
+                .hypergraph
+                .as_ref()
+                .is_some_and(|hypergraph| hypergraph.has_forest()),
+        }
     }
 
     /// Commit, materialize and publish the ancestors a finalization makes
@@ -15142,41 +15100,60 @@ impl AppConsensusEngine {
             };
             ancestors.push((frame, verified));
         }
-        for (index, (frame, verified)) in ancestors.iter().enumerate() {
-            let child = ancestors
-                .get(index + 1)
-                .and_then(|(next, _)| next.header.as_ref());
-            let links = frame.header.as_ref().is_some_and(|header| {
-                header.address == self.app_address
-                    && child.map_or_else(
-                        || last(header),
-                        |child| crate::frame_validator::app_frame_links_to_child(header, child),
-                    )
-            });
-            let valid = *verified
-                || self.app_frame_validator.as_ref().is_some_and(|validator| {
-                    matches!(
-                        validate_app_frame_panic_safe(validator, frame, /* proposal */ true),
-                        Ok(true)
-                    )
-                });
-            if !links || !valid || !self.body_matches_requests_root(frame) {
-                if let Some(attempts) = bounded_warn::due(
-                    "implied app frame failed authentication — none",
-                    &self.filter,
-                    &[],
-                ) {
-                    warn!(
-                        attempts,
-                        core_id = self.core_id,
-                        frame = frame.header.as_ref().map_or(0, |h| h.frame_number),
-                        links,
-                        valid,
-                        "implied app frame failed authentication — none applied"
-                    );
-                }
-                return;
+        let links: Vec<bool> = ancestors
+            .iter()
+            .enumerate()
+            .map(|(index, (frame, _))| {
+                let child = ancestors
+                    .get(index + 1)
+                    .and_then(|(next, _)| next.header.as_ref());
+                frame.header.as_ref().is_some_and(|header| {
+                    header.address == self.app_address
+                        && child.map_or_else(
+                            || last(header),
+                            |child| crate::frame_validator::app_frame_links_to_child(header, child),
+                        )
+                })
+            })
+            .collect();
+        let (validator, body) = (self.app_frame_validator.clone(), self.body_check());
+        let (ancestors, refused) = checked(ancestors, move |ancestors| {
+            ancestors
+                .iter()
+                .zip(links)
+                .find_map(|((frame, verified), links)| {
+                    let valid = *verified
+                        || validator.as_ref().is_some_and(|validator| {
+                            matches!(
+                                validate_app_frame_panic_safe(
+                                    validator, frame, /* proposal */ true
+                                ),
+                                Ok(true)
+                            )
+                        });
+                    (!links || !valid || !body.matches(frame)).then(|| {
+                        let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+                        (number, links, valid)
+                    })
+                })
+        })
+        .await;
+        if let Some((frame, links, valid)) = refused {
+            if let Some(attempts) = bounded_warn::due(
+                "implied app frame failed authentication — none",
+                &self.filter,
+                &[],
+            ) {
+                warn!(
+                    attempts,
+                    core_id = self.core_id,
+                    frame,
+                    links,
+                    valid,
+                    "implied app frame failed authentication — none applied"
+                );
             }
+            return;
         }
         for (frame, _) in ancestors {
             let Some(header) = frame.header.clone() else {
@@ -15475,6 +15452,13 @@ impl AppConsensusEngine {
         }
     }
 
+    /// Materialize a simplex-FINALIZED app frame. The frame is already
+    /// certified by the CW committee quorum, so — unlike [`handle_frame_message`]
+    /// — this does NOT run the BLS-aggregate-signature gate (a CW frame carries a
+    /// Falcon certificate, not a BLS aggregate in its header). Whether this node
+    /// proposed the frame or received it, the flow is the same: apply the
+    /// requests, seal the shard clock head, advance + persist the durable cursor,
+    /// and publish the full frame for followers/archives on `shard_frame_bitmask`.
     async fn finalize_frame(
         &mut self,
         data: &[u8],
@@ -15537,37 +15521,43 @@ impl AppConsensusEngine {
         // reproduce it — catching a substituted/internally-inconsistent header.
         // One that fails only for a GLOBAL anchor frame missing here waits for
         // it, bounded, and is validated again ([`crate::anchor_waits`]).
-        if !locally_verified {
-            if let Some(v) = self.app_frame_validator.as_ref() {
-                match validate_app_frame_panic_safe(v, &frame, /* proposal */ true) {
-                    Ok(true) => {}
-                    other => {
-                        let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
-                        if let Some(anchor) = other.as_ref().err().and_then(|error| {
-                            crate::worker_execution::unavailable_anchor_frame(&error.to_string())
-                        }) {
-                            self.hold_for_anchor(number, anchor, data, cert, implied);
-                            return;
-                        }
-                        warn!(
-                            core_id = self.core_id,
-                            filter = hex::encode(&self.filter),
-                            frame = number,
-                            cursor = self.last_materialized_frame,
-                            result = ?other,
-                            scope = "this node's worker or the frame's proposer",
-                            action = "no action needed if 'this worker caught up with its shard' \
-                                      follows: the shard sync replaces the frame; if it repeats \
-                                      while this worker is caught up, report this line to the \
-                                      maintainer",
-                            "dropped a finalized shard frame this worker had not verified: it \
-                             fails validation against this worker's state; the shard sync \
-                             fetches it again",
-                        );
-                        return;
-                    }
-                }
+        let validator = match locally_verified {
+            true => None,
+            false => self.app_frame_validator.clone(),
+        };
+        let (checked_frame, valid, body_matches) = validated_with_body(
+            validator,
+            self.body_check(),
+            frame,
+            /* proposal */ true,
+        )
+        .await;
+        frame = checked_frame;
+        if !matches!(valid, Ok(true)) {
+            let other = valid;
+            let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+            if let Some(anchor) = other.as_ref().err().and_then(|error| {
+                crate::worker_execution::unavailable_anchor_frame(&error.to_string())
+            }) {
+                self.hold_for_anchor(number, anchor, data, cert, implied);
+                return;
             }
+            warn!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                frame = number,
+                cursor = self.last_materialized_frame,
+                result = ?other,
+                scope = "this node's worker or the frame's proposer",
+                action = "no action needed if 'this worker caught up with its shard' \
+                          follows: the shard sync replaces the frame; if it repeats \
+                          while this worker is caught up, report this line to the \
+                          maintainer",
+                "dropped a finalized shard frame this worker had not verified: it \
+                 fails validation against this worker's state; the shard sync \
+                 fetches it again",
+            );
+            return;
         }
         // SECURITY — body-root cross-check (also the body-swap case of the
         // substitution defense above). The re-validation above binds the
@@ -15579,7 +15569,7 @@ impl AppConsensusEngine {
         // materializes a body its certified root does not cover. (Dropping a
         // substituted body stalls at worst — recoverable via catch-up — whereas
         // materializing it would be an unrecoverable state divergence.)
-        if !self.body_matches_requests_root(&frame) {
+        if !body_matches {
             if let Some(attempts) =
                 bounded_warn::due("finalized body does not match its root", &self.filter, &[])
             {
@@ -15941,7 +15931,7 @@ impl AppConsensusEngine {
         }
 
         if !certified {
-            self.admit_uncertified_gossip_frame(&validator, frame, data)
+            self.admit_uncertified_gossip_frame(validator, frame, data)
                 .await;
             return;
         }
@@ -15953,7 +15943,9 @@ impl AppConsensusEngine {
         // validator before buffering for follower materialization.
         // Untrusted header fields (e.g. `fee_multiplier_vote`) are read
         // downstream.
-        match validate_app_frame_panic_safe(&validator, &frame, false) {
+        let (frame, valid, body_matches) =
+            validated_with_body(Some(validator.clone()), self.body_check(), frame, false).await;
+        match valid {
             Ok(true) => {}
             Ok(false) => {
                 self.refuse_gossip_frame("failed validation", frame_number, None);
@@ -15972,7 +15964,7 @@ impl AppConsensusEngine {
                 return;
             }
         }
-        if let Some(reason) = self.gossip_body_conflict(&frame) {
+        if let Some(reason) = self.gossip_body_conflict(&frame, body_matches) {
             self.refuse_gossip_frame(reason, frame_number, None);
             return;
         }
@@ -15991,7 +15983,7 @@ impl AppConsensusEngine {
     /// ancestor sync instead.
     async fn admit_uncertified_gossip_frame(
         &mut self,
-        validator: &BlsAppFrameValidator,
+        validator: Arc<BlsAppFrameValidator>,
         frame: quil_types::proto::global::AppShardFrame,
         data: &[u8],
     ) {
@@ -16043,7 +16035,9 @@ impl AppConsensusEngine {
             );
             return;
         }
-        match validate_app_frame_panic_safe(validator, &frame, true) {
+        let (frame, valid, body_matches) =
+            validated_with_body(Some(validator), self.body_check(), frame, true).await;
+        match valid {
             Ok(true) => {}
             Ok(false) => {
                 self.refuse_gossip_frame("failed validation", number, None);
@@ -16064,7 +16058,7 @@ impl AppConsensusEngine {
                 return;
             }
         }
-        if let Some(reason) = self.gossip_body_conflict(&frame) {
+        if let Some(reason) = self.gossip_body_conflict(&frame, body_matches) {
             self.refuse_gossip_frame(reason, number, None);
             return;
         }
@@ -16089,10 +16083,11 @@ impl AppConsensusEngine {
 
     /// Why a validated frame from a peer cannot be the body of its number:
     /// another root than the one this worker finalized there, or a body
-    /// that does not hash to its own root.
+    /// that does not hash to its own root (`body_matches` says whether).
     fn gossip_body_conflict(
         &self,
         frame: &quil_types::proto::global::AppShardFrame,
+        body_matches: bool,
     ) -> Option<&'static str> {
         let header = frame.header.as_ref()?;
         if self
@@ -16102,7 +16097,7 @@ impl AppConsensusEngine {
         {
             return Some("not the frame this worker finalized at its number");
         }
-        (!self.body_matches_requests_root(frame)).then_some("body does not match its requests root")
+        (!body_matches).then_some("body does not match its requests root")
     }
 
     /// Buffer an authenticated frame from a peer for the follower path.
@@ -22262,6 +22257,128 @@ fn without_certificate(
     bare
 }
 
+/// The roots `frame` attests of a session's unexecuted base
+/// ([`AppConsensusEngine::discarded_base_roots`]). Blocks: it verifies the
+/// frame's certificate and output.
+fn attested_base_roots(
+    global: &Arc<quil_hypergraph::HypergraphCrdt>,
+    filter: &[u8],
+    validator: &BlsAppFrameValidator,
+    frame: &quil_types::proto::global::AppShardFrame,
+) -> Result<Option<Vec<Vec<u8>>>> {
+    use quil_execution::global_intrinsic::handoff::frames;
+    let Some(header) = frame.header.as_ref() else {
+        return Ok(None);
+    };
+    if header.address != filter
+        || header.state_roots.len() != 4
+        || header.state_roots.iter().any(|root| root.len() != 32)
+        || header
+            .state_roots
+            .iter()
+            .all(|root| root.iter().all(|byte| *byte == 0))
+    {
+        return Ok(None);
+    }
+    let Some(certificate) = header
+        .public_key_signature_bls48581
+        .as_ref()
+        .and_then(|signature| {
+            quil_cw_consensus::app_cert::unwrap_cert_from_header(&signature.signature)
+        })
+    else {
+        return Ok(None);
+    };
+    let Some(view) = crate::app_handoff::committed_view(global)? else {
+        return Ok(None);
+    };
+    let claim = frames::FrameClaim {
+        filter: &header.address,
+        frame: header.frame_number,
+        view: header.rank,
+        parent: &header.parent_selector,
+        digest: quil_crypto::poseidon::hash_bytes_to_32(&header.output)?,
+    };
+    let ended = frames::verify_discarded_base_frame(&view, &claim, certificate)?;
+    if !crate::app_handoff::shares_unexecuted_base(global, filter, &ended)? {
+        return Ok(None);
+    }
+    // The certificate is verified above; the rest without it.
+    Ok(output_binds_header(validator, frame)?.then(|| header.state_roots.clone()))
+}
+
+/// Whether `frame`'s output, authenticated by the caller, is the one its
+/// header produces, so that the header is authentic too.
+fn output_binds_header(
+    validator: &BlsAppFrameValidator,
+    frame: &quil_types::proto::global::AppShardFrame,
+) -> Result<bool> {
+    let bare = without_certificate(frame);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        validator.validate_linked_without_storage(&bare)
+    }))
+    .unwrap_or_else(|_| {
+        Err(QuilError::Internal(
+            "base attestation validation panicked".into(),
+        ))
+    })
+}
+
+/// `frame`, its validation by `validator`, if any, and whether, once that
+/// passed, its body matches its requests root; from a blocking thread.
+async fn validated_with_body(
+    validator: Option<Arc<BlsAppFrameValidator>>,
+    body: BodyCheck,
+    frame: quil_types::proto::global::AppShardFrame,
+    proposal: bool,
+) -> (quil_types::proto::global::AppShardFrame, Result<bool>, bool) {
+    let (frame, (valid, body_matches)) = checked(frame, move |frame| {
+        let valid = validator.map_or(Ok(true), |validator| {
+            validate_app_frame_panic_safe(&validator, frame, proposal)
+        });
+        let body_matches = matches!(valid, Ok(true)) && body.matches(frame);
+        (valid, body_matches)
+    })
+    .await;
+    (frame, valid, body_matches)
+}
+
+/// Whether a frame's requests hash to its header's `requests_root`, as this
+/// engine executes them.
+struct BodyCheck {
+    app_address: Vec<u8>,
+    execution_engine: Option<Arc<quil_execution::ExecutionEngineManager>>,
+    inclusion_prover: Option<Arc<dyn quil_types::crypto::InclusionProver>>,
+    use_forest: bool,
+}
+
+impl BodyCheck {
+    fn matches(&self, frame: &quil_types::proto::global::AppShardFrame) -> bool {
+        #[cfg(test)]
+        crate::off_runtime::checks::note();
+        let (Some(exec), Some(header)) = (self.execution_engine.as_ref(), frame.header.as_ref())
+        else {
+            return true;
+        };
+        let canonical: Vec<Vec<u8>> = frame
+            .requests
+            .iter()
+            .filter_map(|b| crate::consensus_wire::app_bundle_to_canonical_bytes(b).ok())
+            .collect();
+        canonical.len() == frame.requests.len()
+            && compute_requests_root(
+                &canonical,
+                &self.app_address,
+                header.frame_number,
+                Some(exec.as_ref()),
+                self.inclusion_prover.as_deref(),
+                self.use_forest,
+            )
+            .map(|root| root == header.requests_root)
+            .unwrap_or(false)
+    }
+}
+
 /// Prepare a certified frame taken from an archive or the local store for
 /// validation: the historical committees a legacy certificate today's
 /// registry no longer reproduces needs, then the storage history its
@@ -22362,10 +22479,13 @@ pub(crate) async fn prepare_replayed_frame(
     // anchor) gets no committee rebuilt for it, and its validation refuses
     // it, or waits, as it is.
     let _ = validator.prepare_global_anchor(frame).await;
-    let bare = without_certificate(frame);
-    let sound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        validator.validate_linked_without_storage(&bare)
-    }));
+    let check = validator.clone();
+    let (_, sound) = checked(without_certificate(frame), move |bare| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check.validate_linked_without_storage(bare)
+        }))
+    })
+    .await;
     let committee = match sound {
         Ok(Ok(true)) => {
             let rebuild = {
@@ -35753,6 +35873,7 @@ mod tests {
             error, no_state,
             "authenticated, validated and linked; only the fixture's local state is missing"
         );
+        crate::off_runtime::checks::assert_off_the_runtime(2);
         let error = engine
             .replay_archive_frame(other, Vec::new())
             .await
@@ -35967,6 +36088,7 @@ mod tests {
                 && error.ends_with("deterministic output does not match header"),
             "{error}"
         );
+        crate::off_runtime::checks::assert_off_the_runtime(2);
     }
 
     /// A sealed last frame two sessions back, whose successor ran on and
@@ -36482,11 +36604,12 @@ mod tests {
 
         let frame_one = |roots: u8| ended.frame_one(vec![vec![roots; 32]; 4]);
         assert_eq!(
-            engine.discarded_base_roots(&frame_one(0x22)).unwrap(),
+            engine.discarded_base_roots(frame_one(0x22)).await.unwrap(),
             Some(vec![vec![0x22; 32]; 4])
         );
+        crate::off_runtime::checks::assert_off_the_runtime(1);
         assert_eq!(
-            engine.discarded_base_roots(&frame_one(0)).unwrap(),
+            engine.discarded_base_roots(frame_one(0)).await.unwrap(),
             None,
             "zero roots attest nothing"
         );
@@ -36496,11 +36619,14 @@ mod tests {
             .as_mut()
             .unwrap()
             .public_key_signature_bls48581 = None;
-        assert_eq!(engine.discarded_base_roots(&uncertified).unwrap(), None);
+        assert_eq!(
+            engine.discarded_base_roots(uncertified).await.unwrap(),
+            None
+        );
         let mut other_roots = frame_one(0x22);
         other_roots.header.as_mut().unwrap().state_roots = vec![vec![0x23; 32]; 4];
         assert!(
-            engine.discarded_base_roots(&other_roots).is_err(),
+            engine.discarded_base_roots(other_roots).await.is_err(),
             "the certified output binds the roots"
         );
 
@@ -36519,7 +36645,7 @@ mod tests {
         .unwrap();
         ended.commit(ended.due + 1);
         assert_eq!(
-            engine.discarded_base_roots(&frame_one(0x22)).unwrap(),
+            engine.discarded_base_roots(frame_one(0x22)).await.unwrap(),
             None,
             "GLOBAL executed a frame of generation 2"
         );
@@ -37900,6 +38026,7 @@ mod tests {
                 refused,
                 "REPLAY-BODY: frame {other:?} commits to another body: {error}"
             );
+            crate::off_runtime::checks::assert_off_the_runtime(2);
         }
     }
 
@@ -38112,8 +38239,8 @@ mod tests {
             .is_err());
         let mut bad_body = frame.clone();
         bad_body.header.as_mut().unwrap().requests_root = vec![9; 32];
-        assert!(engine.body_matches_requests_root(&frame));
-        assert!(!engine.body_matches_requests_root(&bad_body));
+        assert!(engine.body_check().matches(&frame));
+        assert!(!engine.body_check().matches(&bad_body));
         assert!(engine
             .replay_archive_frame_with(bad_body, None, |_| Ok(true))
             .await
@@ -40152,6 +40279,7 @@ mod tests {
                 .is_none(),
             "it has no certificate of its own"
         );
+        crate::off_runtime::checks::assert_off_the_runtime(2);
     }
 
     #[test]
@@ -41809,6 +41937,7 @@ mod gossip_frame_tests {
             )
             .await;
         assert_eq!(engine.last_materialized_frame, 1);
+        crate::off_runtime::checks::assert_off_the_runtime(1);
         // A decoy with the same body and another output digest.
         let decoy = unanchored(2, 1, roots[1].clone());
         let named = unanchored(2, 2, roots[1].clone());
@@ -41819,6 +41948,7 @@ mod gossip_frame_tests {
             "held aside until a certified child names it"
         );
         assert_eq!(engine.uncertified_frames.len(), 2);
+        crate::off_runtime::checks::assert_off_the_runtime(2);
         let selector =
             quil_crypto::poseidon::hash_bytes_to_32(&named.header.as_ref().unwrap().output)
                 .unwrap()
@@ -42060,6 +42190,23 @@ mod gossip_frame_repro_tests {
 
     fn encode(frame: &AppShardFrame) -> Vec<u8> {
         prost::Message::encode_to_vec(frame)
+    }
+
+    /// Any peer can send one, and its certificate need not verify.
+    #[tokio::test]
+    async fn a_certified_frame_from_a_peer_is_checked_off_the_runtime() {
+        let clock = Arc::new(quil_store::testing::InMemoryClockStore::new());
+        let (mut engine, _received) = build(clock, None, true);
+        engine.frame_validator();
+        let mut frame = planted(1, vec![0; 64]);
+        frame.header.as_mut().unwrap().public_key_signature_bls48581 =
+            Some(quil_types::proto::keys::Bls48581AggregateSignature {
+                signature: vec![1; 64],
+                ..Default::default()
+            });
+        crate::off_runtime::checks::forget();
+        engine.handle_frame_message(&encode(&frame)).await;
+        crate::off_runtime::checks::assert_off_the_runtime(1);
     }
 
     /// H7: a frame from a peer, certified or not, names a GLOBAL anchor

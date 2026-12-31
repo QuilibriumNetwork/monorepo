@@ -38,6 +38,7 @@ use crate::app_engine::{compute_requests_root, materialize_app_shard_requests};
 use crate::frame_validator::{has_certificate, BlsAppFrameValidator};
 use crate::leader_provider::ShardBodyNeed;
 use crate::missing_frames::{self, Outcome};
+use crate::off_runtime::checked;
 
 mod folded;
 mod held_frames;
@@ -6974,6 +6975,18 @@ fn link_of(header: quil_types::proto::global::FrameHeader) -> AppShardFrame {
     }
 }
 
+/// The certified descendant that ends a gap-fetched `run`, whose body may
+/// have been `dropped`, and the frames below it.
+fn descendant_of<'a>(
+    run: &'a [AppShardFrame],
+    dropped: Option<&'a AppShardFrame>,
+) -> (&'a AppShardFrame, &'a [AppShardFrame]) {
+    match dropped {
+        Some(descendant) => (descendant, run),
+        None => run.split_last().expect("the run holds the fetched frame"),
+    }
+}
+
 /// Prepare the historical storage registrations a gap-fetched frame's
 /// validation needs ([`BlsAppFrameValidator::prepare_storage_history`]),
 /// returning the frames to hand the ingest and whether preparing succeeded.
@@ -7070,22 +7083,29 @@ where
         dropped = if has_certificate(&child) {
             Some(child)
         } else {
-            if let Err(error) = check_dropped(validator, &child) {
+            let check = validator.clone();
+            let (child, sound) = checked(child, move |child| check_dropped(&check, child)).await;
+            if let Err(error) = sound {
                 return (run, Err(error));
             }
             child.header.map(link_of)
         };
     }
+    let check = validator.clone();
+    let ((run, dropped), certified) = checked((run, dropped), move |(run, dropped)| {
+        let (descendant, linked) = descendant_of(run, dropped.as_ref());
+        Ok::<_, QuilError>(
+            linked.is_empty() || check.validate_certified_without_storage(descendant)?,
+        )
+    })
+    .await;
     let prepared = async {
-        let (descendant, linked) = match &dropped {
-            Some(descendant) => (descendant, run.as_slice()),
-            None => run.split_last().expect("the run holds the fetched frame"),
-        };
-        if !linked.is_empty() && !validator.validate_certified_without_storage(descendant)? {
+        if !certified? {
             return Err(QuilError::InvalidSignature(
                 "certified descendant of a gap-fetched frame is invalid".into(),
             ));
         }
+        let (descendant, linked) = descendant_of(&run, dropped.as_ref());
         validator.prepare_storage_history(descendant).await?;
         for frame in linked.iter().rev() {
             validator.prepare_storage_history_of_linked(frame).await?;

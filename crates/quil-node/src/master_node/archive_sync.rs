@@ -2394,7 +2394,7 @@ async fn run_record_only_backfill(
     if let Some(anchor) = anchor {
         let (clock, validate) = (clock_store.clone(), frame_validate.clone());
         let cancel = cancel.clone();
-        promoted_local = on_blocking_thread(move || {
+        promoted_local = quil_engine::off_runtime::on_blocking_thread(move || {
             promote_local_candidates(&clock, &validate, anchor, lo, hi, &cancel)
         })
         .await;
@@ -2485,11 +2485,12 @@ async fn run_record_only_backfill(
                     // skipped by design (record-only). Re-queue so another
                     // endpoint may still serve the canonical record for `n`.
                     let (clock, validate) = (clock_store.clone(), frame_validate.clone());
-                    let (frame, canonical) = on_blocking_thread(move || {
-                        let canonical = canonical_hole_frame(&clock, n, &frame, &validate);
-                        (frame, canonical)
-                    })
-                    .await;
+                    let (frame, canonical) =
+                        quil_engine::off_runtime::on_blocking_thread(move || {
+                            let canonical = canonical_hole_frame(&clock, n, &frame, &validate);
+                            (frame, canonical)
+                        })
+                        .await;
                     if let Err(reason) = canonical {
                         debug!(%addr, frame = n, reason, "record-only backfill: frame rejected — skipping");
                         invalid += 1;
@@ -2544,24 +2545,6 @@ async fn run_record_only_backfill(
     BackfillOutcome {
         filled: promoted_local + filled,
         unresolved: remaining.len() as u64,
-    }
-}
-
-/// `work`'s result, from a blocking thread: verifying one frame's VDF takes
-/// long enough to hold up every other task of a runtime thread. A panic of
-/// `work` goes on here. Once started, `work` runs to its end even if this is
-/// dropped.
-pub(super) async fn on_blocking_thread<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> T {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(done) => done,
-        Err(error) => match error.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            // Never started: the runtime is shutting down, and this task ends
-            // with it.
-            Err(_) => std::future::pending().await,
-        },
     }
 }
 
@@ -3386,7 +3369,7 @@ async fn run_state_jump(
                 continue;
             }
             let validate = frame_validate.clone();
-            let (head, valid) = on_blocking_thread(move || {
+            let (head, valid) = quil_engine::off_runtime::on_blocking_thread(move || {
                 let valid = validate(&head);
                 (head, valid)
             })

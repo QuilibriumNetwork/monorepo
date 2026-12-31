@@ -63,6 +63,7 @@ pub mod message_router;
 pub mod metrics;
 pub mod missing_frames;
 pub mod multi_proof_cache;
+pub mod off_runtime;
 pub mod outage;
 pub mod own_prover_ops;
 pub(crate) mod own_votes;

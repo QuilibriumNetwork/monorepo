@@ -262,6 +262,7 @@ async fn a_frame_that_fits_after_a_dropped_one_is_kept() {
     assert_eq!(*fetched.borrow(), vec![11, 12, 13, 14]);
     let error = prepared.unwrap_err().to_string();
     assert!(error.contains("frame 14 not fetched"), "{error}");
+    crate::off_runtime::checks::assert_off_the_runtime(1);
 }
 
 /// A header is as large as the peer that serves it makes it. Past the budget

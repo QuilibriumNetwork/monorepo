@@ -469,13 +469,14 @@ impl HistoricalCommittees {
                 })?,
             };
             let (validate, verifier) = (self.frame_validate.clone(), self.verifier.clone());
-            let (frame, valid, certified) = super::archive_sync::on_blocking_thread(move || {
-                let valid =
-                    frame.header.as_ref().map(|h| h.frame_number) == Some(n) && validate(&frame);
-                let certified = valid && n >= hi && Self::self_certified(&verifier, &frame);
-                (frame, valid, certified)
-            })
-            .await;
+            let (frame, valid, certified) =
+                quil_engine::off_runtime::on_blocking_thread(move || {
+                    let valid = frame.header.as_ref().map(|h| h.frame_number) == Some(n)
+                        && validate(&frame);
+                    let certified = valid && n >= hi && Self::self_certified(&verifier, &frame);
+                    (frame, valid, certified)
+                })
+                .await;
             if !valid {
                 let error = format!("GLOBAL frame {n} failed validation");
                 return Err((Failure::Invalid, QuilError::InvalidArgument(error)));

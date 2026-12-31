@@ -4284,14 +4284,14 @@ mod gossip_frame_verifier {
             self.0.verify_global_finalization_cert(header)
         }
 
-        /// [`GlobalFrameVerifier::verify_global_requests_root`], on the
-        /// calling thread.
+        /// [`GlobalFrameVerifier::verify_global_requests_root`], waited for as
+        /// [`Self::validate`] is.
         pub(super) fn verify_global_requests_root(
             &self,
             header: &GlobalFrameHeader,
             requests: &[MessageBundle],
         ) -> bool {
-            self.0.verify_global_requests_root(header, requests)
+            tokio::task::block_in_place(|| self.0.verify_global_requests_root(header, requests))
         }
     }
 }
@@ -4579,9 +4579,21 @@ mod tests {
         assert_eq!(clock.get_global_frame(8).unwrap(), other);
     }
 
-    /// A `FrameProver` whose check of a frame at height 1 waits until another
-    /// task has run, and of any other panics.
-    struct WaitingProver(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+    /// A `FrameProver` whose check of a frame at height 1 tells that it began
+    /// and waits until another task has run, and of any other panics.
+    struct WaitingProver {
+        told: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        began: Arc<tokio::sync::Notify>,
+    }
+
+    impl WaitingProver {
+        fn new(told: std::sync::mpsc::Receiver<()>) -> Self {
+            Self {
+                told: std::sync::Mutex::new(told),
+                began: Arc::default(),
+            }
+        }
+    }
 
     impl quil_types::crypto::FrameProver for WaitingProver {
         fn prove_frame_header(
@@ -4621,7 +4633,8 @@ mod tests {
         ) -> quil_types::error::Result<Vec<u8>> {
             assert_eq!(header.frame_number, 1, "a malformed output");
             let bound = std::time::Duration::from_secs(30);
-            match self.0.lock().unwrap().recv_timeout(bound) {
+            self.began.notify_one();
+            match self.told.lock().unwrap().recv_timeout(bound) {
                 Ok(()) => Ok(Vec::new()),
                 Err(error) => Err(quil_types::error::QuilError::Internal(error.to_string())),
             }
@@ -4654,7 +4667,7 @@ mod tests {
         let checked = tokio::spawn(async {
             let (tell, told) = std::sync::mpsc::channel();
             tokio::spawn(async move { tell.send(()) });
-            let prover = Arc::new(WaitingProver(std::sync::Mutex::new(told)));
+            let prover = Arc::new(WaitingProver::new(told));
             let verifier = GossipFrameVerifier::new(Arc::new(
                 quil_engine::frame_validator::GlobalFrameVerifier::new(prover),
             ));
@@ -4665,6 +4678,220 @@ mod tests {
         let (ran, panicked) = checked.await.unwrap();
         assert!(ran, "TASKS-HELD-BY-THE-CHECK");
         assert!(panicked);
+    }
+
+    /// The arguments of a message loop over empty stores: an archive's, on
+    /// network 99, which checks the frames `inbound` brings with `verifier`,
+    /// takes them from `prover` only, and keeps the highest in `head`.
+    async fn loop_args(
+        sup: &mut Supervisor<anyhow::Error>,
+        db: &quil_store::RocksDb,
+        inbound: tokio::sync::mpsc::Receiver<quil_p2p::node::ReceivedMessage>,
+        loopback: tokio::sync::mpsc::Receiver<quil_p2p::node::ReceivedMessage>,
+        verifier: quil_engine::frame_validator::GlobalFrameVerifier,
+        prover: Vec<u8>,
+        head: Arc<std::sync::atomic::AtomicU64>,
+    ) -> MessageLoopArgs {
+        use quil_engine::test_support as fakes;
+        let clock_store = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+        let hg_store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let inclusion = Arc::new(quil_types::crypto::NoopInclusionProver);
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            hg_store.clone(),
+            inclusion.clone(),
+        ));
+        let exec_manager = Arc::new(quil_execution::ExecutionEngineManager::new(
+            inclusion,
+            Arc::new(quil_crypto::DefaultKeyManager::new()),
+            crdt.clone(),
+            Arc::new(quil_execution::testing::NoopCircuitCompiler),
+            clock_store.clone(),
+            Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
+            true,
+        ));
+        let prover_registry = Arc::new(quil_execution::SharedProverRegistry::new());
+        let worker_manager = Arc::new(fakes::TestWorkerManager::new());
+        let worker_allocator = Arc::new(quil_engine::worker_allocator::WorkerAllocator::new(
+            worker_manager.clone(),
+            prover_registry.clone(),
+            vec![0; 32],
+        ));
+        let current_frame = quil_engine::current_frame::CurrentFrame::new();
+        let prover_lifecycle = Arc::new(quil_engine::provers::lifecycle::ProverLifecycle::new(
+            vec![0; 32],
+            worker_allocator.clone(),
+            Arc::new(quil_engine::halt_state::HaltState::new()),
+            current_frame.clone(),
+            quil_engine::provers::proposer::Strategy::RewardGreedy,
+        ));
+        let prover_pipeline = Arc::new(quil_engine::prover_pipeline::ProverPipeline {
+            lifecycle: prover_lifecycle.clone(),
+            worker_manager: worker_manager.clone(),
+            frame_prover: Arc::new(fakes::NoVdfFrameProver),
+            key_manager: Arc::new(fakes::TestKeyManager::new(Vec::new(), Vec::new())),
+            bls_pubkey: Vec::new(),
+            prover_address: [0; 32],
+            multisig_ed448_seeds: Vec::new(),
+            delegate_address: Vec::new(),
+            transport: Arc::new(fakes::TestProverMessageTransport::new()),
+            hypergraph: None,
+            replica_store: None,
+            storage_for_filter: None,
+            remote_storage_confirm: None,
+            pending_shard_changes: None,
+            storage_snapshot: None,
+            local_message_collector: None,
+            current_frame: None,
+        });
+        let coverage_monitor = Arc::new(quil_engine::coverage::CoverageMonitor::new(
+            prover_registry.clone(),
+            Arc::new(quil_engine::event_distributor::InMemoryEventDistributor::new()),
+            quil_engine::coverage::CoverageThresholds::testnet(1),
+            Arc::default(),
+        ));
+        let config = quil_config::P2PConfig {
+            network: 99,
+            bootstrap_peers: Vec::new(),
+            direct_peers: Vec::new(),
+            ..Default::default()
+        };
+        let (p2p_handle, _) = quil_p2p::node::P2PNode::new_with_options(&config, true, None)
+            .unwrap()
+            .start(sup, "/ip4/127.0.0.1/udp/0/quic-v1")
+            .await
+            .unwrap();
+        MessageLoopArgs {
+            remote_workers: Arc::default(),
+            local_cw_tag: [0; quil_engine::bitmasks::SHARD_CW_ADDRESSEE_LEN],
+            clock_store,
+            exec_manager,
+            msg_rx: inbound,
+            consensus_loopback_rx: loopback,
+            remote_consensus: super::super::consensus_intake::ConsensusIntake::new(Arc::new(
+                |_: &[u8]| false,
+            ))
+            .1,
+            global_msg_tx: tokio::sync::broadcast::channel(1).0,
+            archive_pool: Arc::new(quil_rpc::ArchiveEndpointPool::new(
+                std::time::Duration::from_secs(1),
+            )),
+            mtls_seed: None,
+            prover_falcon_key: None,
+            hg_store,
+            frame_validator: verifier,
+            message_collector: Arc::new(quil_engine::message_collector::MessageCollector::new()),
+            coverage_monitor,
+            worker_allocator,
+            prover_pipeline,
+            cw_router: Arc::default(),
+            global_finalization: Arc::default(),
+            activation_waits: Arc::new(super::super::activation_wait::ActivationWaits::new(false)),
+            peer_info_cache: Arc::default(),
+            shard_engines: Arc::default(),
+            signer_registry: Arc::new(quil_p2p::SignerRegistry::new()),
+            current_frame,
+            last_global_head_frame: head,
+            gossip_freshness: quil_rpc::GossipFreshness::new(),
+            header_follow: None,
+            genesis_archive_peer_ids: Default::default(),
+            genesis_prover_addrs: [prover].into(),
+            alert_pubkey: Vec::new(),
+            network: 99,
+            crdt,
+            genesis_seed: String::new(),
+            inline_frames: Default::default(),
+            archive_mode: true,
+            prover_lifecycle,
+            prover_registry,
+            worker_manager,
+            prover_address: [0; 32],
+            p2p_handle,
+            time_reel: None,
+            spawner: sup.detached_spawner(),
+            archive_app_shard_ingest: None,
+            recent_messages: None,
+            config_brief: String::new(),
+        }
+    }
+
+    /// The message loop itself holds up no other task of its thread while it
+    /// checks a frame gossip brought, and then takes the frame.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn other_tasks_run_while_the_message_loop_checks_a_gossiped_frame() {
+        use quil_types::crypto::Signer as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let member = quil_crypto::FalconSigner::generate();
+        let author = vec![7u8; 32];
+        let mut frame = quil_engine::test_support::global_frame_finalized_at(&member, 1, 1);
+        let header = frame.header.as_mut().unwrap();
+        header.prover = author.clone();
+        header.requests_root = quil_engine::leader_provider::compute_global_requests_root(
+            &[],
+            &quil_tries::ShaInclusionProver,
+        );
+        let data = quil_engine::consensus_wire::encode_global_frame(&frame).unwrap();
+
+        let (tell, told) = std::sync::mpsc::channel();
+        let prover = Arc::new(WaitingProver::new(told));
+        let began = prover.began.clone();
+        // Another task of the loop's thread, due only once the check began.
+        let other = tokio::spawn(async move {
+            began.notified().await;
+            tell.send(())
+        });
+        let verifier = quil_engine::frame_validator::GlobalFrameVerifier::new(prover)
+            .with_global_committee(vec![member.public_key().to_vec()]);
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let head = Arc::new(AtomicU64::new(0));
+        let (gossip, inbound) = tokio::sync::mpsc::channel(1);
+        // The loop ends with either channel.
+        let (_loopback, own) = tokio::sync::mpsc::channel(1);
+        let mut sup = Supervisor::new();
+        let args = loop_args(&mut sup, &db, inbound, own, verifier, author, head.clone()).await;
+        spawn(&mut sup, args);
+        gossip
+            .send(quil_p2p::node::ReceivedMessage {
+                bitmask: quil_engine::bitmasks::GLOBAL_FRAME.to_vec(),
+                data,
+                from: Vec::new(),
+                via: Vec::new(),
+                direct: false,
+                ack: None,
+                received: Some(std::time::Instant::now()),
+            })
+            .await
+            .unwrap();
+
+        // Longer than the check waits for the other task.
+        let bound = std::time::Duration::from_secs(60);
+        let reached = tokio::time::timeout(bound, other).await;
+        assert!(reached.is_ok(), "premise: the loop checks the frame");
+        let taken = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while head.load(Ordering::Relaxed) != 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(taken.is_ok(), "TASKS-HELD-BY-THE-LOOP: the check timed out");
+        sup.token().cancel();
+        sup.run().await;
+    }
+
+    /// So does hashing a gossiped frame's requests: it hands over the other
+    /// tasks of its thread, which a runtime of one thread refuses.
+    #[tokio::test]
+    async fn a_gossiped_frames_requests_are_hashed_off_the_runtimes_tasks() {
+        let (_, told) = std::sync::mpsc::channel();
+        let prover = Arc::new(WaitingProver::new(told));
+        let verifier = GossipFrameVerifier::new(Arc::new(
+            quil_engine::frame_validator::GlobalFrameVerifier::new(prover),
+        ));
+        let frame = global_frame(1);
+        let header = frame.header.as_ref().unwrap();
+        let hashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            verifier.verify_global_requests_root(header, &frame.requests)
+        }));
+        assert!(hashed.is_err(), "TASKS-HELD-BY-THE-REQUESTS-ROOT");
     }
 
     /// Gossip's held check is the verifier's: the leader's copy of the block
