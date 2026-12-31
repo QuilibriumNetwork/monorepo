@@ -903,21 +903,20 @@ impl RocksTreeStore {
         Some(u)
     }
 
-    /// Delete EVERY key of this tree — nodes, values, stale index, preimages,
-    /// and the head-version marker all live under `self.prefix`, so a single
-    /// range delete wipes the tree back to empty (next commit rebuilds from
-    /// version 0). Used by the shard-scoped prover-tree reset. NOT for pruning
-    /// (which keeps the live version) — this discards the whole tree.
-    pub fn clear(&self) -> Result<()> {
-        let lower = self.prefix.clone();
-        // Empty prefix: nothing scoped to clear.
-        let Some(upper) = self.prefix_upper_bound() else {
-            return Ok(());
-        };
+    /// Delete EVERY key of this tree — nodes, values, stale index and
+    /// preimages, all under `self.prefix` — and its head marker `head_key`,
+    /// which lives outside it, so the tree is empty (next commit rebuilds from
+    /// version 0). One write: a stop leaves the whole tree or none of it, never
+    /// a marker without a root. NOT for pruning (which keeps the live version)
+    /// — this discards the whole tree.
+    pub fn clear(&self, head_key: &[u8]) -> Result<()> {
         let mut wb = self.db.batch();
-        wb.delete_range(&lower, &upper);
-        self.db.write(wb)?;
-        Ok(())
+        // An empty prefix scopes nothing to clear.
+        if let Some(upper) = self.prefix_upper_bound() {
+            wb.delete_range(&self.prefix, &upper);
+        }
+        wb.delete(head_key);
+        self.db.write(wb)
     }
 
     /// Delete this tree's entire `TAG_SIZE` Merkle-sum side index (leaving the

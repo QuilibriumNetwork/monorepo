@@ -48,13 +48,13 @@ pub fn tree_generation() -> u64 {
 }
 
 impl TreeStore {
-    /// Wipe this tree back to empty (all nodes/values/stale/preimages/head).
-    /// Used by the shard-scoped prover-tree reset; the next commit rebuilds
-    /// from version 0.
-    pub fn clear(&self) -> Result<()> {
+    /// Wipe this tree back to empty (all nodes/values/stale/preimages) with its
+    /// head marker `head_key`, in one write. Used by the shard-scoped
+    /// prover-tree reset; the next commit rebuilds from version 0.
+    pub fn clear(&self, head_key: &[u8]) -> Result<()> {
         TREE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         match self {
-            TreeStore::Rocks(s) => s.clear(),
+            TreeStore::Rocks(s) => s.clear(head_key),
             TreeStore::Mem(s) => {
                 s.clear();
                 Ok(())
@@ -1018,15 +1018,17 @@ impl Forest {
     /// [`Self::reset_shard_phase_trees`] for one phase: a shard rewound to a
     /// state that predates this phase's first commit.
     pub fn reset_shard_phase_tree(&self, shard_id: &[u8], phase: Phase) -> Result<()> {
-        self.store(&TreeId::shard_phase(shard_id, phase)).clear()?;
-        // Drop the persisted head-version marker with the tree. A marker that
-        // outlives its nodes names a version with no root, which the checked
-        // root read treats as unreadable state rather than an empty tree (boot
-        // prover-tree reset failed with "persisted phase head has no root").
-        if let Backend::Rocks { db, namespace } = &self.backend {
-            db.delete(Self::head_version_key(namespace, shard_id, phase))?;
-        }
-        Ok(())
+        // The persisted head-version marker goes in the same write as the
+        // tree. A marker that outlives its nodes names a version with no root,
+        // which the checked root read treats as unreadable state rather than
+        // an empty tree (boot prover-tree reset failed with "persisted phase
+        // head has no root").
+        let head_key = match &self.backend {
+            Backend::Rocks { namespace, .. } => Self::head_version_key(namespace, shard_id, phase),
+            Backend::Mem(_) => Vec::new(),
+        };
+        self.store(&TreeId::shard_phase(shard_id, phase))
+            .clear(&head_key)
     }
 
     /// Physical absence, including the head marker; a headless migrated tree
@@ -4399,6 +4401,59 @@ mod tests {
             .is_none());
     }
 
+    /// A reset removes a phase tree and its head marker in one write: when the
+    /// store refuses a part of it, all of the tree stays.
+    #[test]
+    fn a_reset_removes_a_tree_and_its_marker_in_one_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(dir.path());
+        let shard = [0x44u8; 32];
+        let phase = Phase::HyperedgeAdds;
+        let stored = Forest::new(db.clone());
+        let root = stored
+            .commit_shard_phase(&shard, phase, 3, leaves(4, 7))
+            .unwrap();
+        stored.write_head_version(&shard, phase, 3).unwrap();
+        // Room for the deletion of the tree's keys, not for the marker's.
+        let limits = crate::OverlayLimits {
+            max_delta_bytes: 1 << 20,
+            max_delta_entries: 1,
+            max_record_bytes: 1 << 20,
+            max_read_bytes: 1 << 20,
+            max_read_operations: 10_000,
+            max_cursors: 8,
+        };
+        let overlay = Arc::new(crate::ExecutionOverlay::capture(db, limits).unwrap());
+        let branch = Forest::on_overlay(overlay, Vec::new());
+        assert_eq!(
+            branch.shard_phase_root(&shard, phase, 3).unwrap(),
+            Some(root),
+            "reset_setup: the branch reads the tree"
+        );
+        assert!(
+            branch.reset_shard_phase_tree(&shard, phase).is_err(),
+            "reset_setup: a part is refused"
+        );
+        assert_eq!(
+            (
+                branch.read_head_version(&shard, phase).unwrap(),
+                branch.shard_phase_root(&shard, phase, 3).unwrap(),
+            ),
+            (Some(3), Some(root)),
+            "MARKER-LEFT-WITHOUT-ITS-TREE"
+        );
+
+        stored.reset_shard_phase_tree(&shard, phase).unwrap();
+        assert_eq!(
+            (
+                stored.read_head_version(&shard, phase).unwrap(),
+                stored.shard_phase_root(&shard, phase, 3).unwrap(),
+            ),
+            (None, None),
+            "RESET-LEFT-A-PART"
+        );
+    }
+
     /// An older reset could clear a phase tree but keep its head marker,
     /// leaving a GLOBAL prover tree with a head marker for an empty phase. The
     /// checked root read refuses it ("persisted phase head has no root").
@@ -4427,8 +4482,10 @@ mod tests {
 
         // The old reset: clear the tree's keys, keep the marker.
         forest
-            .store(&TreeId::shard_phase(&shard, Phase::VertexRemoves))
-            .clear()
+            .reset_shard_phase_tree(&shard, Phase::VertexRemoves)
+            .unwrap();
+        forest
+            .write_head_version(&shard, Phase::VertexRemoves, 3)
             .unwrap();
         assert_eq!(
             forest
