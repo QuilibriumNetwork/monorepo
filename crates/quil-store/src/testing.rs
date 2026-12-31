@@ -595,7 +595,7 @@ impl ClockStore for InMemoryClockStore {
         self.header_read()?;
         self.get_shard_clock_frame(filter, frame_number, true)?
             .header
-            .ok_or_else(|| QuilError::NotFound("shard frame header".into()))
+            .ok_or_else(|| QuilError::Serialization("shard frame without a header".into()))
     }
 
     fn get_shard_clock_frame(

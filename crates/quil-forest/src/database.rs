@@ -1347,8 +1347,8 @@ impl CoordinatedDb {
         self.0.state.arm_gate()
     }
 
-    /// Fail every [`Self::get`] of `key` with an I/O error, as a disk that
-    /// answers with one; of no key with `None`.
+    /// Fail every [`Self::get`] and [`Self::get_pinned`] of `key` with an I/O
+    /// error, as a disk that answers with one; of no key with `None`.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn fail_reads_of(&self, key: Option<&[u8]>) {
         self.0.state.fail_reads_of(key);
@@ -1583,6 +1583,10 @@ impl CoordinatedDb {
         &self,
         key: impl AsRef<[u8]>,
     ) -> Result<Option<rocksdb::DBPinnableSlice<'_>>, rocksdb::Error> {
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(error) = self.0.state.read_fault(key.as_ref()) {
+            return Err(error);
+        }
         self.0.db.get_pinned(key)
     }
     /// Whether `key` of `family` (`None`: the default one) may be stored: a

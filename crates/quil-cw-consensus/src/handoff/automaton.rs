@@ -163,14 +163,20 @@ pub const PARENT_STORE_FAULT: &str = "parent not readable from the store";
 /// checks of it.
 pub const PARENT_FAILS_CHECKS: &str = "notarized parent fails this node's checks";
 
+/// The refusal of a proposal whose selected parent this member's private
+/// execution stopped on, at a limit it sets itself or the age of its view of
+/// the store. Neither the store nor the parent is at fault.
+pub const PARENT_EXECUTION_LIMITED: &str = "parent execution stopped at this node's limit";
+
 /// The refusal of a re-seal whose checkpoint this member's proof worker
 /// crashed on, or could not run for.
 pub const CHECKPOINT_PROOF_WORKER_FAILED: &str = "proof worker failed on the seal checkpoint";
 
-/// The lasting fault of this member that failed a read of a selected parent
+/// The fault or limit of this member that failed a read of a selected parent
 /// with `error`; `None` when a wait may clear it.
 pub fn parent_fault(error: &QuilError) -> Option<&'static str> {
     match error {
+        QuilError::ExecutionLimited(_) => Some(PARENT_EXECUTION_LIMITED),
         QuilError::ProofWorkerFailed(_) => Some(PARENT_PROOF_WORKER_FAILED),
         QuilError::Store(_) | QuilError::Io(_) | QuilError::Serialization(_) => {
             Some(PARENT_STORE_FAULT)
@@ -194,7 +200,11 @@ fn parent_unread(error: &QuilError) -> &'static str {
 fn is_parent_unread(reason: &str) -> bool {
     matches!(
         reason,
-        PARENT_UNAVAILABLE | PARENT_PROOF_WORKER_FAILED | PARENT_STORE_FAULT | PARENT_FAILS_CHECKS
+        PARENT_UNAVAILABLE
+            | PARENT_PROOF_WORKER_FAILED
+            | PARENT_STORE_FAULT
+            | PARENT_FAILS_CHECKS
+            | PARENT_EXECUTION_LIMITED
     )
 }
 

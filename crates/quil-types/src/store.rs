@@ -679,8 +679,8 @@ pub trait ClockStore: Send + Sync {
     ) -> Result<proto::global::AppShardFrame>;
     /// The header of shard `filter`'s frame `frame_number`, without decoding
     /// its requests: an application frame can be megabytes, and a header
-    /// comparison needs none of them. `NotFound` when no frame (or no
-    /// header) is stored there.
+    /// comparison needs none of them. `NotFound` only when no frame is
+    /// stored there: a stored one without a header is damaged, an error.
     fn get_shard_clock_frame_header(
         &self,
         filter: &[u8],
@@ -688,7 +688,7 @@ pub trait ClockStore: Send + Sync {
     ) -> Result<proto::global::FrameHeader> {
         self.get_shard_clock_frame(filter, frame_number, true)?
             .header
-            .ok_or_else(|| QuilError::NotFound("shard frame header".into()))
+            .ok_or_else(|| QuilError::Serialization("shard frame without a header".into()))
     }
     fn commit_shard_clock_frame(
         &self,

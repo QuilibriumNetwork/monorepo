@@ -11,8 +11,9 @@ use super::*;
 use crate::cw_app_seams::{
     app_frame_digest, decode_app_frame, AppReadinessCheck, AppRequestsRootCheck,
 };
+use crate::cw_app_seams::{PRE_STATE_DIFFERS, RECORDS_UNREADABLE};
 use quil_cw_consensus::adapters::{digest_from_identity, BlockStore, Digest};
-use quil_cw_consensus::handoff::automaton::parent_fault;
+use quil_cw_consensus::handoff::automaton::{parent_fault, PARENT_EXECUTION_LIMITED};
 use quil_types::proto::global::AppShardFrame;
 
 use crate::private_wide::{HostSlot, WideSlots};
@@ -91,7 +92,7 @@ fn invalid_parent(message: impl Into<String>) -> QuilError {
 /// The reasons of a frame's checks that say what this node lacks, not that the
 /// frame fails them: its parent frame, its GLOBAL anchor, its own state, or its
 /// own record of a recent frame.
-const CHECK_WAITS: [&str; 8] = [
+const CHECK_WAITS: [&str; 9] = [
     "not at the parent frame",
     "anchored GLOBAL frame missing",
     "anchored GLOBAL frame not here yet",
@@ -100,16 +101,78 @@ const CHECK_WAITS: [&str; 8] = [
     crate::cw_app_seams::SETTLEMENTS_NOT_HELD,
     crate::cw_app_seams::ACCUMULATOR_NOT_HELD,
     crate::cw_app_seams::SPENDS_NOT_HELD,
+    RECORDS_UNREADABLE,
 ];
 
 /// The error of a selected parent whose check failed for `reason`: a wait for
-/// what this node lacks ([`CHECK_WAITS`]), else a parent that fails it.
+/// what this node lacks ([`CHECK_WAITS`]), a limit its branch stopped at
+/// ([`names_limit`]), else a parent that fails it.
 fn parent_check_failed(reason: &str, detail: &str) -> QuilError {
     let why = format!("selected parent fails proposal validation: {reason} ({detail})");
     if CHECK_WAITS.contains(&reason) {
         unavailable(why)
+    } else if reason == PARENT_EXECUTION_LIMITED {
+        QuilError::ExecutionLimited(why)
     } else {
         invalid_parent(why)
+    }
+}
+
+/// `error` of a private execution in the branch of `overlay`, or of a read of
+/// its result, as [`QuilError::ExecutionLimited`] where it names a limit the
+/// branch stopped at, which reaches here as an error of the store.
+fn limited(overlay: &quil_forest::ExecutionOverlay, error: QuilError) -> QuilError {
+    match error {
+        QuilError::Store(why) | QuilError::ExecutionUnavailable(why)
+            if overlay.refused_by_limit(&why) =>
+        {
+            QuilError::ExecutionLimited(why)
+        }
+        error => error,
+    }
+}
+
+/// `check`, which reads the branch of `overlay`, naming the limit that the
+/// branch stopped at where the refusal rests on its state or records: a root
+/// computed over a failed read differs from any.
+fn names_limit(
+    check: AppRequestsRootCheck,
+    overlay: Arc<quil_forest::ExecutionOverlay>,
+) -> AppRequestsRootCheck {
+    Arc::new(move |frame: &AppShardFrame| {
+        check(frame).map_err(|(reason, detail)| {
+            match overlay
+                .limit_met()
+                .filter(|_| [PRE_STATE_DIFFERS, RECORDS_UNREADABLE].contains(&reason))
+            {
+                Some(limit) => (
+                    PARENT_EXECUTION_LIMITED,
+                    format!("{reason}: {detail}; {limit}"),
+                ),
+                None => (reason, detail),
+            }
+        })
+    })
+}
+
+impl PrivateAppParent {
+    /// `error` of a read of this parent's branch, named by [`limited`].
+    pub(crate) fn limited(&self, error: QuilError) -> QuilError {
+        limited(self._branch.overlay(), error)
+    }
+}
+
+/// The error of a private execution as [`QuilError::Store`] when it waits for
+/// a record this node's store failed to give: no wait ends that. Every choice
+/// between bodies is made before this, on the wait.
+fn stored_fault(error: QuilError) -> QuilError {
+    match error {
+        QuilError::ExecutionUnavailable(why)
+            if why.contains(crate::frame_validator::STORE_READ_FAILED) =>
+        {
+            QuilError::Store(why)
+        }
+        error => error,
     }
 }
 
@@ -842,7 +905,7 @@ impl AppParentExecutor {
         // Another round follows only the tip's advance, new verdicts, or, once,
         // a refusal that wide limits lift.
         loop {
-            if let Some(prepared) = self.execute_round(&mut attempt)? {
+            if let Some(prepared) = self.execute_round(&mut attempt).map_err(stored_fault)? {
                 return Ok(prepared);
             }
         }
@@ -1071,13 +1134,12 @@ impl AppParentExecutor {
             .checked_add(1)
             .ok_or_else(|| unavailable("application frame number exhausted"))?;
         // A finalized frame is written to the clock before it executes; its
-        // canonical execution is then in progress.
+        // canonical execution is then in progress. A store that fails to say
+        // does not show that none is.
         if self
             .clock
-            .get_latest_shard_clock_frame(&self.filter)
-            .ok()
-            .and_then(|f| f.header)
-            .is_some_and(|h| h.frame_number > tip.cursor)
+            .get_latest_shard_clock_frame_number(&self.filter)?
+            .is_some_and(|latest| latest > tip.cursor)
         {
             return Err(executing(
                 "canonical execution of the next frame is in progress",
@@ -1296,7 +1358,7 @@ impl AppParentExecutor {
         if scope.residual() > 0 {
             return Ok(Ran::Residual(scope));
         }
-        let processed = match executed {
+        let processed = match executed.map_err(|error| limited(&overlay, error)) {
             Ok(processed) => processed,
             Err(error) if !wide && overlay.over_total() => return Ok(Ran::OverTotal(error)),
             Err(error) => return Err(error),
@@ -1315,6 +1377,7 @@ impl AppParentExecutor {
             self.leader.shard_drain.clone(),
             None,
         );
+        let check = names_limit(check, overlay.clone());
         let readiness = build_readiness_check(
             manager.clone(),
             self.app_address.clone(),
@@ -1431,6 +1494,7 @@ impl AppParentExecutor {
                     self.leader.shard_drain.clone(),
                     None,
                 );
+                let check = names_limit(check, branch.overlay().clone());
                 if let Err((reason, detail)) = check(&chain[offset]) {
                     // The walk may have found no body to pass without this
                     // branch: take a body held beside it that does.

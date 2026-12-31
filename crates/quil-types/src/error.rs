@@ -57,6 +57,13 @@ pub enum QuilError {
     #[error("execution unavailable: {0}")]
     SelectedParentInvalid(String),
 
+    /// The private execution of a selected parent, or a read of its result,
+    /// stopped at a limit this node sets on it, or its view of the store
+    /// reached its age: execution unavailable like
+    /// [`Self::ExecutionUnavailable`], and no fault of the store.
+    #[error("private execution limit: {0}")]
+    ExecutionLimited(String),
+
     /// Storage work done ahead of when it is needed stopped before its end
     /// when told to, keeping what it did: to give its memory back to more
     /// urgent work, or as its caller stops. Not a failure: it goes on from
@@ -208,6 +215,7 @@ impl QuilError {
                 | Self::ParentExecuting(_)
                 | Self::ProofWorkerFailed(_)
                 | Self::SelectedParentInvalid(_)
+                | Self::ExecutionLimited(_)
                 | Self::StorageWorkStopped(_)
                 | Self::StorageWaiting(_)
         )

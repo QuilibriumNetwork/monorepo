@@ -14,6 +14,16 @@ use quil_types::proto::global::{AppShardFrame, GlobalFrame, GlobalFrameHeader};
 #[path = "frame_validator_history_tests.rs"]
 pub(crate) mod history_tests;
 
+/// What precedes the store's error in the text of a check that a failed read
+/// of this node's store ended, unlike a record it does not hold.
+pub(crate) const STORE_READ_FAILED: &str = "store read failed: ";
+
+/// `error` of a store read after [`STORE_READ_FAILED`], unless it only says
+/// that the record is not held.
+fn read_failure(error: &QuilError) -> Option<String> {
+    (!matches!(error, QuilError::NotFound(_))).then(|| format!("{STORE_READ_FAILED}{error}"))
+}
+
 /// Whether the bundle `canonical` carries a delivery, which only the proposer
 /// of a shard frame builds.
 pub(crate) fn carries_delivery(canonical: &[u8]) -> bool {
@@ -967,13 +977,16 @@ impl GlobalFrameValidator for BlsGlobalFrameValidator {
     }
 }
 
-/// The latest GLOBAL frame number `clock` holds.
-fn latest_global_frame_number(clock: &dyn quil_types::store::ClockStore) -> Option<u64> {
-    clock
-        .get_latest_global_clock_frame()
-        .ok()?
-        .header
-        .map(|header| header.frame_number)
+/// The latest GLOBAL frame number `clock` holds, `None` when it holds none.
+/// A failed read is an error that says so ([`STORE_READ_FAILED`]).
+fn latest_global_frame_number(clock: &dyn quil_types::store::ClockStore) -> Result<Option<u64>> {
+    match clock.get_latest_global_clock_frame_header() {
+        Ok(header) => Ok(Some(header.frame_number)),
+        Err(QuilError::NotFound(_)) => Ok(None),
+        Err(error) => Err(QuilError::Store(format!(
+            "latest GLOBAL frame: {STORE_READ_FAILED}{error}"
+        ))),
+    }
 }
 
 /// Validates an `AppShardFrame` by:
@@ -1225,16 +1238,13 @@ impl BlsAppFrameValidator {
     /// No legacy certificate is accepted from the committee-handoff flag day
     /// on (`frames::refuse_legacy_after_flag_day`): neither a frame anchored
     /// at or after activation nor any legacy frame once this node's GLOBAL
-    /// chain has reached activation, when it discards its legacy history.
+    /// chain has reached activation, when it discards its legacy history. None
+    /// either while this node cannot read its latest GLOBAL frame.
     fn refuse_legacy_after_flag_day(
         &self,
         header: &quil_types::proto::global::FrameHeader,
     ) -> Result<()> {
-        let local = self
-            .clock_store
-            .as_ref()
-            .and_then(|clock| latest_global_frame_number(clock.as_ref()))
-            .unwrap_or(0);
+        let local = self.latest_global()?.unwrap_or(0);
         quil_execution::global_intrinsic::handoff::frames::refuse_legacy_after_flag_day(
             header.global_frame_number.max(local),
         )
@@ -1328,16 +1338,31 @@ impl BlsAppFrameValidator {
         self
     }
 
-    /// This node's latest GLOBAL frame when `frame` names no GLOBAL anchor
+    /// This node's latest GLOBAL frame, `None` without a clock or a frame. A
+    /// voter reads it once per proposal and hands it to each check below that
+    /// takes `latest`: without it, no such check can tell whether its rule
+    /// applies yet, so a failed read refuses the proposal.
+    pub fn latest_global(&self) -> Result<Option<u64>> {
+        match &self.clock_store {
+            Some(clock) => latest_global_frame_number(clock.as_ref()),
+            None => Ok(None),
+        }
+    }
+
+    /// This node's `latest` GLOBAL frame when `frame` names no GLOBAL anchor
     /// and that frame is in or past the required-anchor epoch
     /// ([`quil_types::consensus::MAINNET_REQUIRED_ANCHOR_EPOCH`]): GLOBAL
     /// refuses such a frame then, so a vote for it would certify a frame no
     /// GLOBAL frame can carry. `None` otherwise, and without a clock.
-    pub fn unanchored_after_activation(&self, frame: &AppShardFrame) -> Option<u64> {
+    pub fn unanchored_after_activation(
+        &self,
+        frame: &AppShardFrame,
+        latest: Option<u64>,
+    ) -> Option<u64> {
         if frame.header.as_ref()?.global_frame_number != 0 {
             return None;
         }
-        let latest = latest_global_frame_number(self.clock_store.as_ref()?.as_ref())?;
+        let latest = latest?;
         quil_types::consensus::required_anchor_active(latest).then_some(latest)
     }
 
@@ -1345,11 +1370,15 @@ impl BlsAppFrameValidator {
     /// it and `frame`'s vote lies outside them. A voter refuses such a
     /// proposal even when its anchor predates the bounds, which validation,
     /// judged by the anchor, lets pass.
-    pub fn fee_vote_out_of_bounds_now(&self, frame: &AppShardFrame) -> Option<u64> {
+    pub fn fee_vote_out_of_bounds_now(
+        &self,
+        frame: &AppShardFrame,
+        latest: Option<u64>,
+    ) -> Option<u64> {
         if crate::fees::fee_vote_in_bounds(frame.header.as_ref()?.fee_multiplier_vote) {
             return None;
         }
-        let latest = latest_global_frame_number(self.clock_store.as_ref()?.as_ref())?;
+        let latest = latest?;
         crate::fees::fee_vote_bounded_at(latest).then_some(latest)
     }
 
@@ -1362,7 +1391,11 @@ impl BlsAppFrameValidator {
     /// update signed before the replay frame again, or a replaced deploy. A
     /// voter refuses it, so no leader replays one by citing an older anchor.
     /// `None` otherwise, and without a clock.
-    pub fn config_replay_stale_now(&self, frame: &AppShardFrame) -> Option<u64> {
+    pub fn config_replay_stale_now(
+        &self,
+        frame: &AppShardFrame,
+        latest: Option<u64>,
+    ) -> Option<u64> {
         use quil_execution::config_replay::{carries_configuration_op, config_replay_guarded_at};
         let header = frame.header.as_ref()?;
         let judged = match header.global_frame_number {
@@ -1372,7 +1405,7 @@ impl BlsAppFrameValidator {
         if config_replay_guarded_at(judged) {
             return None;
         }
-        let latest = latest_global_frame_number(self.clock_store.as_ref()?.as_ref())?;
+        let latest = latest?;
         if !config_replay_guarded_at(latest) {
             return None;
         }
@@ -1391,7 +1424,7 @@ impl BlsAppFrameValidator {
     /// owner, at the address of an application nobody can update. A voter
     /// refuses it, so no leader makes one by citing an older anchor. `None`
     /// otherwise, and without a clock.
-    pub fn ownerless_deploy_now(&self, frame: &AppShardFrame) -> Option<u64> {
+    pub fn ownerless_deploy_now(&self, frame: &AppShardFrame, latest: Option<u64>) -> Option<u64> {
         use quil_execution::owner_key::{carries_owned_deploy, owner_key_stored_at};
         let header = frame.header.as_ref()?;
         let judged = match header.global_frame_number {
@@ -1401,7 +1434,7 @@ impl BlsAppFrameValidator {
         if owner_key_stored_at(judged) {
             return None;
         }
-        let latest = latest_global_frame_number(self.clock_store.as_ref()?.as_ref())?;
+        let latest = latest?;
         if !owner_key_stored_at(latest) {
             return None;
         }
@@ -1428,14 +1461,18 @@ impl BlsAppFrameValidator {
     /// here once the domain frame is reached: from the required-anchor
     /// epoch, which the domain frame follows, a voter refuses it first
     /// ([`Self::unanchored_after_activation`]).
-    pub fn cross_domain_compute_now(&self, frame: &AppShardFrame) -> Option<u64> {
+    pub fn cross_domain_compute_now(
+        &self,
+        frame: &AppShardFrame,
+        latest: Option<u64>,
+    ) -> Option<u64> {
         use quil_execution::compute_domain::{compute_domain_guarded_at, crosses_domain};
         let header = frame.header.as_ref()?;
         let anchor = header.global_frame_number;
         if anchor != 0 && compute_domain_guarded_at(anchor) {
             return None;
         }
-        let latest = latest_global_frame_number(self.clock_store.as_ref()?.as_ref())?;
+        let latest = latest?;
         if !compute_domain_guarded_at(latest) {
             return None;
         }
@@ -1462,14 +1499,18 @@ impl BlsAppFrameValidator {
     /// leader picks: such a frame would credit a consumed settlement again,
     /// or create an application below the floor. A voter refuses it. `None`
     /// otherwise, and without a clock.
-    pub fn payment_rule_escaped_now(&self, frame: &AppShardFrame) -> Option<(u64, &'static str)> {
+    pub fn payment_rule_escaped_now(
+        &self,
+        frame: &AppShardFrame,
+        latest: Option<u64>,
+    ) -> Option<(u64, &'static str)> {
         use quil_execution::token_intrinsic::settlement_claim::escaped_payment_rule;
         let header = frame.header.as_ref()?;
         let judged = match header.global_frame_number {
             0 => header.frame_number,
             anchor => anchor,
         };
-        let latest = latest_global_frame_number(self.clock_store.as_ref()?.as_ref())?;
+        let latest = latest?;
         frame
             .requests
             .iter()
@@ -1495,7 +1536,11 @@ impl BlsAppFrameValidator {
     /// follows the epoch from which voters refuse such a frame
     /// ([`Self::unanchored_after_activation`]); execution judges its vertex
     /// ops by its own number, and so does this.
-    pub fn content_rule_escaped_now(&self, frame: &AppShardFrame) -> Option<(u64, &'static str)> {
+    pub fn content_rule_escaped_now(
+        &self,
+        frame: &AppShardFrame,
+        latest: Option<u64>,
+    ) -> Option<(u64, &'static str)> {
         use crate::frame_bound::{
             deliveries_past_cap, delivery_cap_binds_at, proof_cap_binds_at, proof_units_past_cap,
         };
@@ -1509,7 +1554,7 @@ impl BlsAppFrameValidator {
             0 => header.frame_number,
             anchor => anchor,
         };
-        let latest = latest_global_frame_number(self.clock_store.as_ref()?.as_ref())?;
+        let latest = latest?;
         let escapes =
             |binds_at: fn(u64) -> bool| anchor != 0 && !binds_at(anchor) && binds_at(latest);
         let proofs = escapes(proof_cap_binds_at);
@@ -1583,7 +1628,7 @@ impl BlsAppFrameValidator {
         if clock.get_global_clock_frame_header(wanted).is_ok() {
             return None;
         }
-        Some((wanted, latest_global_frame_number(clock.as_ref())))
+        Some((wanted, self.latest_global().ok().flatten()))
     }
 
     fn storage_registration(
@@ -1838,22 +1883,21 @@ impl BlsAppFrameValidator {
             let global_anchor = self
                 .clock_store
                 .as_ref()
-                .and_then(|cs| {
-                    cs.get_global_clock_frame_header(header.global_frame_number)
-                        .ok()
-                })
-                .map(|h| (h.output, h.timestamp));
+                .map(|cs| cs.get_global_clock_frame_header(header.global_frame_number));
             let (global_output, global_timestamp) = match global_anchor {
-                Some(o) => o,
-                None => {
+                Some(Ok(h)) => (h.output, h.timestamp),
+                unread => {
                     // Which frame, and how far this node is from it, tells a
                     // GLOBAL view moments behind from a hole or a stalled one.
                     let latest = self
                         .clock_store
                         .as_ref()
-                        .and_then(|cs| latest_global_frame_number(cs.as_ref()));
+                        .and_then(|cs| latest_global_frame_number(cs.as_ref()).ok().flatten());
+                    let failed = unread
+                        .and_then(|read| read_failure(&read.err()?))
+                        .map_or_else(String::new, |failed| format!("; {failed}"));
                     return Err(QuilError::Crypto(format!(
-                        "storage frame: anchored global frame {} unavailable for ρ_N (latest local global frame: {})",
+                        "storage frame: anchored global frame {} unavailable for ρ_N (latest local global frame: {}){failed}",
                         header.global_frame_number,
                         latest.map_or_else(|| "none".to_string(), |n| n.to_string()),
                     )));
@@ -2176,7 +2220,8 @@ impl BlsAppFrameValidator {
                     .map_err(|e| {
                         QuilError::Crypto(format!(
                             "storage attestation: global frame {} unavailable: {}",
-                            header.global_frame_number, e
+                            header.global_frame_number,
+                            read_failure(&e).unwrap_or_else(|| e.to_string())
                         ))
                     })?;
                 let global_output = global.output.clone();
@@ -3220,6 +3265,76 @@ mod tests {
         quil_types::consensus::set_global_sync_authentication_frame_for_thread(None);
     }
 
+    /// A node that cannot read its latest GLOBAL frame cannot tell whether it
+    /// passed the committee-handoff flag day: it accepts no legacy certificate
+    /// until the read works, and says that its store failed.
+    /// Control: `QUIL_MUTATION_FLAG_DAY_READ_ERROR_IS_ZERO`.
+    #[test]
+    fn a_legacy_certificate_is_refused_while_the_latest_global_frame_cannot_be_read() {
+        use quil_types::consensus::{
+            set_committee_handoff_policy, CommitteeHandoffPolicy, LegacyHistory,
+        };
+        use quil_types::store::ClockStore as _;
+        set_committee_handoff_policy(Some(CommitteeHandoffPolicy {
+            activation_frame: 100,
+            chain_id: [7; 32],
+            legacy_history: LegacyHistory::Discard,
+            membership_boundary_frame: u64::MAX,
+            first_session_boundary_frame: u64::MAX,
+        }));
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+        let validator = BlsAppFrameValidator::new(
+            Arc::new(StubProverRegistry::default()),
+            Arc::new(StubBls::default()),
+            Arc::new(StubFrameProver),
+        )
+        .with_clock_store(clock.clone());
+        let legacy = quil_types::proto::global::FrameHeader {
+            address: vec![1; 32],
+            frame_number: 7,
+            global_frame_number: 99,
+            ..Default::default()
+        };
+        assert!(
+            validator.refuse_legacy_after_flag_day(&legacy).is_ok(),
+            "a node without a GLOBAL frame"
+        );
+        for (latest, accepted) in [(99, true), (100, false)] {
+            let txn = clock.new_transaction(false).unwrap();
+            clock
+                .put_global_clock_frame(
+                    &GlobalFrame {
+                        header: Some(GlobalFrameHeader {
+                            frame_number: latest,
+                            output: vec![100; 516],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    txn.as_ref(),
+                )
+                .unwrap();
+            txn.commit().unwrap();
+            let unreadable = quil_store::testing::UnreadableValue::new(
+                &db.inner(),
+                &quil_store::encoding::clock_global_latest_index(),
+            );
+            let error = validator
+                .refuse_legacy_after_flag_day(&legacy)
+                .expect_err("FLAG-DAY-SKIPPED: accepted without knowing the day")
+                .to_string();
+            assert!(error.contains(STORE_READ_FAILED), "{error}");
+            unreadable.repair();
+            assert_eq!(
+                validator.refuse_legacy_after_flag_day(&legacy).is_ok(),
+                accepted,
+                "at GLOBAL frame {latest}"
+            );
+        }
+        set_committee_handoff_policy(None);
+    }
+
     /// Without a GLOBAL anchor execution judges a shard frame by its own
     /// number, and so does a voter's config replay check: past the replay
     /// frame it refuses an unanchored frame numbered before it that carries
@@ -3295,12 +3410,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            validator.config_replay_stale_now(&frame(99)),
+            validator.config_replay_stale_now(&frame(99), validator.latest_global().unwrap()),
             Some(100),
             "an unanchored frame numbered before the replay frame replayed a configuration update"
         );
         assert_eq!(
-            validator.config_replay_stale_now(&frame(100)),
+            validator.config_replay_stale_now(&frame(100), validator.latest_global().unwrap()),
             None,
             "voter refused an unanchored frame numbered at the replay frame"
         );

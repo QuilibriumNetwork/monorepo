@@ -19,6 +19,19 @@ pub(crate) type RowOrDamage = std::result::Result<Option<Vec<u8>>, String>;
 pub(crate) struct OverlayDb(pub(crate) Arc<ExecutionOverlay>);
 
 impl OverlayDb {
+    /// Refuse a branch without a view of the store. A view may be released
+    /// between two uses, so that no read met the limit that ended it: it is
+    /// recorded here, and named.
+    pub(crate) fn ensure_open(&self) -> std::result::Result<(), String> {
+        if !self.0.stats().closed {
+            return Ok(());
+        }
+        // Records why the view is gone.
+        let _ = self.0.ensure_readable();
+        let limit = self.0.limit_met();
+        Err(limit.unwrap_or_else(|| "execution overlay closed".into()))
+    }
+
     pub(crate) fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>> {
         self.0.get(key.as_ref()).map_err(error)
     }
@@ -324,6 +337,8 @@ pub(crate) struct OverlayBatch {
     failure: Option<String>,
     /// The failure is one of the delta totals, which larger limits lift.
     over_total: bool,
+    /// The limit [`Self::admit`] refused a mutation at.
+    limit: Option<&'static str>,
     limits: OverlayLimits,
 }
 
@@ -345,6 +360,7 @@ impl OverlayBatch {
         };
         if let Some(problem) = problem {
             self.over_total = size.is_some_and(|size| size <= self.limits.max_record_bytes);
+            self.limit = Some(problem);
             self.failure = Some(problem.into());
             return false;
         }
@@ -382,6 +398,9 @@ impl OverlayBatch {
         if self.over_total {
             db.0.record_over_total();
         }
+        if let Some(limit) = self.limit {
+            db.0.record_limit(limit);
+        }
         Err(error(failure))
     }
 }
@@ -400,6 +419,7 @@ impl OverlayTxn {
                 bytes: 0,
                 failure: None,
                 over_total: false,
+                limit: None,
                 limits: db.0.limits(),
             }),
             db,

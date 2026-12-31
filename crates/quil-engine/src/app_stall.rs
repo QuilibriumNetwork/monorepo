@@ -25,11 +25,12 @@ use std::time::{Duration, Instant};
 
 use quil_cw_consensus::adapters::{Decisions, ViewSigners};
 use quil_cw_consensus::handoff::automaton::{
-    CHECKPOINT_PROOF_WORKER_FAILED, PARENT_EXECUTING, PARENT_FAILS_CHECKS,
-    PARENT_PROOF_WORKER_FAILED, PARENT_STORE_FAULT,
+    CHECKPOINT_PROOF_WORKER_FAILED, PARENT_EXECUTING, PARENT_EXECUTION_LIMITED,
+    PARENT_FAILS_CHECKS, PARENT_PROOF_WORKER_FAILED, PARENT_STORE_FAULT,
 };
 
 use crate::app_engine::SILENT_LISTED;
+use crate::cw_app_seams::is_store_fault;
 
 /// The shortest time without a finalization that is logged: shard frames
 /// finalize about every 10 s, and a gap past 40 s is rarer than one in a
@@ -93,11 +94,22 @@ const PROOF_WORKER_ACTION: &str = "own_refused counts votes refused because this
      explains it, report this line with its shard to the maintainer; holding_back also names the other members \
      that hold back";
 
-/// The same, when a refusal names a parent this node's store cannot give.
-const STORE_ACTION: &str = "own_refused counts votes refused because this node could not read the parent from its \
-     store; if it was the last refusal, last_refused gives the store's error; this is a fault of this node, not a \
-     wait: check the disk for errors, its free space and the store's file permissions; if all are in order, report \
-     this line with its shard to the maintainer; holding_back also names the other members that hold back";
+/// The same, when a refusal names a parent, a GLOBAL anchor or an own record
+/// this node's store cannot give.
+const STORE_ACTION: &str = "own_refused counts votes refused because this node could not read the parent, its GLOBAL \
+     anchor or its own records from its store; if it was the last refusal, last_refused gives the store's error; this \
+     is a fault of this node, not a wait: check the disk for errors, its free space and the store's file permissions; \
+     if all are in order, report this line with its shard to the maintainer; holding_back also names the other \
+     members that hold back";
+
+/// The same, when a refusal names a private execution of the parent that
+/// stopped at this node's own limit.
+const LIMIT_ACTION: &str = "own_refused counts votes refused because this worker's private execution of the parent \
+     stopped at a limit this node sets on it, or gave up its view of the store, at its age limit or for want of free \
+     space; if it was the last refusal, last_refused names the limit; neither a store error nor the proposal is the \
+     cause; it is tried again, with wider limits once a host slot and memory are free; if it repeats, check this \
+     node's free memory, CPU and the volume's free space, or run fewer workers; if none explains it, report this line \
+     with its shard to the maintainer; holding_back also names the other members that hold back";
 
 /// The same, when a refusal names a notarized parent failing this node's
 /// checks.
@@ -120,8 +132,11 @@ impl OwnDecisions {
         if named(PARENT_PROOF_WORKER_FAILED) || named(CHECKPOINT_PROOF_WORKER_FAILED) {
             return PROOF_WORKER_ACTION;
         }
-        if named(PARENT_STORE_FAULT) {
+        if named(PARENT_STORE_FAULT) || self.refused.keys().any(|reason| is_store_fault(reason)) {
             return STORE_ACTION;
+        }
+        if named(PARENT_EXECUTION_LIMITED) {
+            return LIMIT_ACTION;
         }
         if named(PARENT_FAILS_CHECKS) {
             return PARENT_CHECKS_ACTION;
@@ -936,6 +951,17 @@ mod tests {
             }
             assert_eq!(action(&[(fault, 1)]), own, "{fault}");
         }
+        for unread in [
+            crate::cw_app_seams::RECORDS_UNREADABLE,
+            crate::cw_app_seams::ANCHOR_UNREADABLE,
+        ] {
+            let beside = [(unread, 1), (PARENT_EXECUTION_LIMITED, 9)];
+            assert_eq!(action(&beside), STORE_ACTION, "{unread}");
+        }
+        // This node's own limit is neither a failed disk nor a mere wait.
+        let limited = [(PARENT_EXECUTION_LIMITED, 1), (PARENT_UNAVAILABLE, 9)];
+        assert_eq!(action(&limited), LIMIT_ACTION);
+        assert!(!LIMIT_ACTION.contains("check the disk"), "{LIMIT_ACTION}");
         // A busy or timed-out proof worker is counted under this reason.
         assert_eq!(action(&[(PARENT_EXECUTING, 3)]), PARENT_WAIT_ACTION);
     }
