@@ -237,6 +237,11 @@ pub enum AppEngineMessage {
     RecoveryInstalls {
         reply: tokio::sync::oneshot::Sender<Option<&'static str>>,
     },
+    /// The roots of this worker's state while records of it are missing
+    /// ([`AppConsensusEngine::unwhole_state`]).
+    UnwholeState {
+        reply: tokio::sync::oneshot::Sender<Option<Vec<Vec<u8>>>>,
+    },
     /// A worker with no local app-shard clock head fetched an archive anchor and
     /// synced its tree to that anchor's pre-state. The engine validates the
     /// certified frames, checkpoints the predecessor, replays the anchor itself
@@ -822,6 +827,22 @@ impl AppEngineHandle {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             self.msg_tx
                 .send(AppEngineMessage::RecoveryInstalls { reply })
+                .await
+                .ok()?;
+            receive.await.ok().flatten()
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// [`AppConsensusEngine::unwhole_state`]; `None` also when the engine
+    /// does not answer within 30 s: the next recovery asks again.
+    pub(crate) async fn unwhole_state(&self) -> Option<Vec<Vec<u8>>> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            self.msg_tx
+                .send(AppEngineMessage::UnwholeState { reply })
                 .await
                 .ok()?;
             receive.await.ok().flatten()
@@ -6439,11 +6460,12 @@ impl AppConsensusEngine {
     /// End the listing of an unfinished install over this worker's shard once
     /// `frame_number` passed the hold: its certified pre-state is this
     /// worker's state, so the shard is whole if each record of it is here. A
-    /// worker that follows the shard's frames gets no other end of it: an
-    /// archive's checkpoint is never above its cursor for long. Only while
-    /// the gate is shut, which the listing keeps so; a voting worker does not
-    /// stop to read its state. Found not whole, it is checked again after
-    /// [`DATA_IMPORT_HOLD_REPEAT`].
+    /// worker that follows the shard's frames is offered no checkpoint for it:
+    /// an archive's is never above its cursor for long. Only while the gate
+    /// is shut, which the listing keeps so; a voting worker does not stop to
+    /// read its state. Found not whole, it is checked again after
+    /// [`DATA_IMPORT_HOLD_REPEAT`], and the recovery fetches what is missing
+    /// ([`Self::unwhole_state`]).
     async fn settle_unfinished_install(&self, frame_number: u64, pre_state: &[Vec<u8>]) {
         let gated = !self.data_ready.load(std::sync::atomic::Ordering::Acquire);
         let listed = || {
@@ -6507,9 +6529,34 @@ impl AppConsensusEngine {
             .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
         warn!(core_id = self.core_id, filter = hex::encode(&self.filter), frame = frame_number, check_ms, %reason,
             scope = "this worker",
-            action = "this worker follows the shard's frames without voting until an archive sends what is missing; \
-                both are tried again by themselves; check this node's archive connectivity if it lasts past an epoch",
+            action = "this worker follows the shard's frames without voting while its recovery asks archives for \
+                what is missing; both are tried again by themselves; check this node's archive connectivity if it \
+                lasts past an epoch",
             "an unfinished install of this worker's shard is not whole");
+    }
+
+    /// The roots of this worker's state while its gate is shut because
+    /// records of it are missing: a frame's certified pre-state proved it to
+    /// be the shard's ([`Self::settle_unfinished_install`]), and none is held
+    /// for another state since. A sync pinned to these roots fetches the
+    /// records and moves no root, wherever the cursor is.
+    fn unwhole_state(&self) -> Option<Vec<Vec<u8>>> {
+        let proved = self
+            .install_not_whole
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let held = self
+            .data_import_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .since
+            .is_some();
+        let ready = self.data_ready.load(std::sync::atomic::Ordering::Acquire);
+        if !proved || held || ready || !self.install_unfinished() {
+            return None;
+        }
+        local_state_roots(self.hypergraph.as_ref()?, &self.filter)
     }
 
     /// Whether an install over this worker's shard runs, or began and did not
@@ -9563,8 +9610,12 @@ impl AppConsensusEngine {
             self.adopt_certified_relays(&header);
         }
         self.replay_mismatch = ReplayMismatch::default();
-        self.data_ready
-            .store(true, std::sync::atomic::Ordering::Release);
+        // Its roots can match while a record of the state is missing: the
+        // gate stays as it is until the install's listing ends.
+        if !self.install_unfinished() {
+            self.data_ready
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         Ok(self.last_materialized_frame)
     }
 
@@ -11197,6 +11248,9 @@ impl AppConsensusEngine {
                         }
                         Some(AppEngineMessage::RecoveryInstalls { reply }) => {
                             let _ = reply.send(self.recovery_installs(std::time::Instant::now()));
+                        }
+                        Some(AppEngineMessage::UnwholeState { reply }) => {
+                            let _ = reply.send(self.unwhole_state());
                         }
                         Some(AppEngineMessage::DiscardedBaseRoots { frame, reply }) => {
                             let roots = self.discarded_base_roots(&frame).unwrap_or_else(|error| {
@@ -26039,7 +26093,8 @@ pub(crate) const DATA_IMPORT_HOLD_INSTALL: &str =
 /// Why a recovery installs the checkpoint of a shard an earlier install left
 /// listed as partly installed: an install that finds it whole ends that, and
 /// so does a frame that starts from it
-/// ([`AppConsensusEngine::settle_unfinished_install`]).
+/// ([`AppConsensusEngine::settle_unfinished_install`]), once the records it
+/// lacks came from an archive ([`AppConsensusEngine::unwhole_state`]).
 pub(crate) const UNFINISHED_INSTALL: &str =
     "an earlier install of this worker's shard state did not finish";
 
@@ -39523,10 +39578,13 @@ mod tests {
         }
         async fn validate(
             &self,
-            _anchor: quil_types::proto::global::AppShardFrame,
+            anchor: quil_types::proto::global::AppShardFrame,
             _predecessor: Option<quil_types::proto::global::AppShardFrame>,
         ) -> Result<bool> {
-            Ok(true)
+            // As `validate_archive_sync_anchor_in`: none behind the cursor.
+            Ok(anchor
+                .header
+                .is_some_and(|header| header.frame_number > self.handle.materialized_frame()))
         }
         async fn install(
             &self,
@@ -39678,6 +39736,9 @@ mod tests {
                 .lock()
                 .await
                 .recovery_installs(std::time::Instant::now())
+        }
+        async fn unwhole_state(&self) -> Option<Vec<Vec<u8>>> {
+            self.0.engine.lock().await.unwhole_state()
         }
     }
 
@@ -39861,6 +39922,269 @@ mod tests {
         assert_eq!(engine.recovery_installs(now), None);
         engine.request_data_bootstrap_if_unstaged();
         assert!(engine.data_ready.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    /// An archive that serves a shard's frames as `frames` does, and the
+    /// records of its state in `source`, by the store's own phase syncs into
+    /// the worker's trees `into`.
+    struct RecordArchive {
+        frames: ChildArchive,
+        source: Arc<quil_hypergraph::HypergraphCrdt>,
+        into: Arc<quil_hypergraph::HypergraphCrdt>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::prover_tree_syncer::ProverTreeSyncer for RecordArchive {
+        async fn sync_prover_tree(&self, _: &[Vec<u8>]) -> Result<bool> {
+            unreachable!("a shard recovery syncs no prover tree")
+        }
+        async fn get_app_shard_frame(
+            &self,
+            filter: &[u8],
+            number: u64,
+        ) -> Result<Option<quil_types::proto::global::AppShardFrame>> {
+            crate::prover_tree_syncer::ProverTreeSyncer::get_app_shard_frame(
+                &self.frames,
+                filter,
+                number,
+            )
+            .await
+        }
+        async fn sync_shard_tree(&self, filter: &[u8], roots: &[Vec<u8>]) -> Result<bool> {
+            let app: [u8; 32] = filter[..32].try_into().unwrap();
+            let bits = self.into.canonical_bits_for_filter(filter).unwrap();
+            let shard = quil_types::store::ShardKey {
+                l1: quil_hypergraph::addressing::get_bloom_filter_indices(&app, 256, 3),
+                l2: app,
+            };
+            let mut pinned = [[0u8; 32]; 4];
+            for (phase, root) in roots.iter().enumerate() {
+                pinned[phase] = root[..].try_into().unwrap();
+                if empty_subtree_root(root) {
+                    continue;
+                }
+                let (version, _) = self.source.serve_forest_head(&app, phase).unwrap();
+                let reader = quil_hypergraph::testing::CrdtTreeReader {
+                    source: self.source.clone(),
+                    shard_id: app.to_vec(),
+                    phase,
+                };
+                let anchor = quil_forest::SubtreeSyncAnchor::SubtreeRoot(pinned[phase]);
+                let mut plan = self.into.prepare_phase_sync(
+                    &reader,
+                    version,
+                    &app,
+                    phase,
+                    &bits,
+                    Some(anchor),
+                    None,
+                )?;
+                let blobs: Vec<Vec<u8>> = plan
+                    .remaining()
+                    .iter()
+                    .map(|(key, _)| {
+                        let id = [app, *key].concat();
+                        self.source.peek_synced_blob(&shard, phase, &id).unwrap()
+                    })
+                    .collect();
+                if !blobs.is_empty() {
+                    self.into.apply_sync_chunk(&mut plan, &blobs)?;
+                }
+                self.into.finish_phase_sync(&plan)?;
+            }
+            self.into.settle_synced_subtree(&app, &bits, &pinned)
+        }
+    }
+
+    /// A worker of the sub-shard `filter` at frame 5 and an archive of the
+    /// shard's frames 5 and 6. Its install stopped, its roots are the shard's,
+    /// and the blob of one record is missing.
+    struct TornWorker {
+        worker: SubShardWorker,
+        archive: RecordArchive,
+        roots: Vec<Vec<u8>>,
+        _quorum_db: Arc<quil_store::RocksDb>,
+    }
+
+    async fn torn_worker(filter: &[u8], bits: &[bool]) -> TornWorker {
+        use quil_types::store::HypergraphStore as _;
+        let application = quil_execution::domains::QUIL_TOKEN;
+        let record = quil_hypergraph::Location {
+            app_address: application,
+            data_address: [2; 32],
+        };
+        let (quorum_db, _quorum_clock, quorum) = shared_db_manager();
+        quorum.crdt().add_vertex(&record, &[2; 48]).unwrap();
+        import_owned_coin_blocks(&quorum, application, filter, 5);
+
+        let mut worker = sub_shard_worker(filter);
+        let crdt = worker.manager.crdt();
+        let edge = quil_hypergraph::Location {
+            app_address: application,
+            data_address: [1; 32],
+        };
+        crdt.add_hyperedge(&edge, b"edge").unwrap();
+        crdt.add_vertex(&record, &[2; 48]).unwrap();
+        import_owned_coin_blocks(&worker.manager, application, filter, 5);
+        stopped_install(&crdt, &application, bits);
+        let store = quil_store::RocksHypergraphStore::new(worker._db.inner());
+        let shard = quil_types::store::ShardKey {
+            l1: quil_hypergraph::addressing::get_bloom_filter_indices(&application, 256, 3),
+            l2: application,
+        };
+        let id = [application, record.data_address].concat();
+        let txn = store.new_transaction(false).unwrap();
+        store
+            .delete_vertex_underlying_versions_from(txn.as_ref(), "vertex", "adds", &shard, &id, 0)
+            .unwrap();
+        txn.commit().unwrap();
+        assert!(crdt.peek_synced_blob(&shard, 0, &id).is_none(), "premise");
+        let roots = sub_shard_roots(&crdt, filter);
+        assert_eq!(roots, sub_shard_roots(&quorum.crdt(), filter), "premise");
+
+        let five = archived_frame(&worker.engine, &child_genesis(filter), 5, &roots).await;
+        let six = archived_frame(&worker.engine, &five, 6, &roots).await;
+        worker.engine.commit_shard_clock_head(&five, 5).unwrap();
+        worker.engine.set_materialized_frame(5);
+        let archive = RecordArchive {
+            frames: ChildArchive {
+                frames: vec![five, six],
+                manager: worker.manager.clone(),
+                cursor: 5,
+                serving: true.into(),
+                withheld: false.into(),
+            },
+            source: quorum.crdt(),
+            into: crdt,
+        };
+        TornWorker {
+            worker,
+            archive,
+            roots,
+            _quorum_db: quorum_db,
+        }
+    }
+
+    /// One recovery of `target`'s worker from `archive`, through a turn.
+    async fn recover_once(
+        archive: &dyn crate::prover_tree_syncer::ProverTreeSyncer,
+        filter: &[u8],
+        target: &Answering,
+        clock: &quil_store::RocksClockStore,
+    ) -> Result<crate::prover_tree_syncer::ShardRecoveryProgress> {
+        let turns: &'static crate::recovery_turns::RecoveryTurns =
+            Box::leak(Box::new(crate::recovery_turns::RecoveryTurns::new(1)));
+        crate::prover_tree_syncer::recover_in_turns(
+            turns,
+            archive,
+            filter,
+            1,
+            target,
+            &crate::worker_execution::SharedWorkerExecution::default(),
+            || Ok(clock.get_latest_shard_clock_frame(filter).ok()),
+            |_| false,
+        )
+        .await
+    }
+
+    /// A worker whose roots are the shard's but whose store lacks a record
+    /// replays its lineage when no archive holds the checkpoint's state, and
+    /// does not vote on what it lacks: the gate stays shut, and its recovery
+    /// goes on asking for the state.
+    #[tokio::test]
+    async fn a_replay_over_a_state_that_lacks_a_record_leaves_the_gate_shut() {
+        use crate::prover_tree_syncer::ShardRecoveryProgress;
+        let bits = [false, false, false];
+        let filter =
+            quil_forest::encode_shard_bit_path(&quil_execution::domains::QUIL_TOKEN, &bits);
+        let torn = torn_worker(&filter, &bits).await;
+        // Its archive serves frames alone.
+        let archive = torn.archive.frames;
+        archive
+            .withheld
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let clock = torn.worker.clock.clone();
+        let target = Answering(EngineWorker {
+            engine: tokio::sync::Mutex::new(torn.worker.engine),
+            handle: torn.worker.handle,
+            replays: Default::default(),
+        });
+        let progress = recover_once(&archive, &filter, &target, &clock).await;
+        assert!(
+            matches!(
+                progress,
+                Ok(ShardRecoveryProgress::Replayed {
+                    materialized: 6,
+                    ..
+                })
+            ),
+            "{progress:?}"
+        );
+        let mut engine = target.0.engine.lock().await;
+        engine.request_data_bootstrap_if_unstaged();
+        assert!(
+            !engine.data_ready.load(std::sync::atomic::Ordering::Acquire),
+            "GATE-OPEN-WITHOUT-A-RECORD: the replay opened the gate over a state that lacks a record"
+        );
+        assert_eq!(
+            engine.recovery_installs(std::time::Instant::now()),
+            Some(UNFINISHED_INSTALL)
+        );
+    }
+
+    /// A worker that follows the shard's frames is offered no checkpoint
+    /// above its cursor. One whose state lacks a record gets it from an
+    /// archive that holds the state at the cursor, and votes again.
+    #[tokio::test]
+    async fn a_worker_at_the_tip_gets_the_record_its_state_lacks_from_an_archive() {
+        use crate::prover_tree_syncer::ShardRecoveryProgress;
+        let bits = [false, false, false];
+        let filter =
+            quil_forest::encode_shard_bit_path(&quil_execution::domains::QUIL_TOKEN, &bits);
+        let torn = torn_worker(&filter, &bits).await;
+        let mut engine = torn.worker.engine;
+        assert_eq!(
+            engine.unwhole_state(),
+            None,
+            "no frame proved this state to be the shard's yet"
+        );
+        engine
+            .materialize_offloaded(vec![], 6, 50_000, 7, 0, &torn.roots)
+            .await
+            .expect("a frame on its certified pre-state is not held");
+        let six = torn.archive.frames.frames[1].clone();
+        engine.commit_shard_clock_head(&six, 6).unwrap();
+        engine.set_materialized_frame(6);
+        let clock = torn.worker.clock.clone();
+        let target = Answering(EngineWorker {
+            engine: tokio::sync::Mutex::new(engine),
+            handle: torn.worker.handle,
+            replays: Default::default(),
+        });
+        let progress = recover_once(&torn.archive, &filter, &target, &clock).await;
+        let mut engine = target.0.engine.lock().await;
+        engine.request_data_bootstrap_if_unstaged();
+        assert!(
+            engine.data_ready.load(std::sync::atomic::Ordering::Acquire),
+            "RECORD-NEVER-FETCHED: an archive holds this worker's state, and it stays gated: {progress:?}"
+        );
+        assert!(
+            matches!(
+                progress,
+                Ok(ShardRecoveryProgress::Replayed {
+                    materialized: 6,
+                    ..
+                })
+            ),
+            "{progress:?}"
+        );
+        assert_eq!(engine.recovery_installs(std::time::Instant::now()), None);
+        assert_eq!(engine.unwhole_state(), None);
+        assert_eq!(
+            sub_shard_roots(&torn.archive.into, &filter),
+            torn.roots,
+            "the records came without moving a root"
+        );
     }
 
     /// A data-import hold is bounded. A worker whose state is not the next

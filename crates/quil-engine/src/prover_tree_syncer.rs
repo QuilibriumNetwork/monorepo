@@ -941,6 +941,11 @@ pub(crate) trait ShardRecoveryTarget: Send + Sync {
     async fn installs_over_lineage(&self) -> Option<&'static str> {
         None
     }
+    /// The roots of the worker's state while records of it are missing after
+    /// an unfinished install (`app_engine::AppConsensusEngine::unwhole_state`).
+    async fn unwhole_state(&self) -> Option<Vec<Vec<u8>>> {
+        None
+    }
 }
 
 #[async_trait]
@@ -1030,6 +1035,9 @@ impl ShardRecoveryTarget for crate::app_engine::AppEngineHandle {
     }
     async fn installs_over_lineage(&self) -> Option<&'static str> {
         self.recovery_installs().await
+    }
+    async fn unwhole_state(&self) -> Option<Vec<Vec<u8>>> {
+        crate::app_engine::AppEngineHandle::unwhole_state(self).await
     }
 }
 
@@ -1540,8 +1548,9 @@ async fn replay_lineage(
 /// So does a worker whose lineage no replay brings to the shard's state: the
 /// target says so ([`ShardRecoveryTarget::installs_over_lineage`]), or the
 /// shard's first frame does not apply to the state of a worker that has
-/// materialized none. One whose earlier install is unfinished replays after
-/// all when no archive asked holds the checkpoint's state.
+/// materialized none. One whose earlier install is unfinished, and which no
+/// checkpoint could be installed over, fetches the records its own state
+/// lacks ([`ShardRecoveryTarget::unwhole_state`]) and replays after all.
 ///
 /// `keep_turn`: the successor-blocked and lagging-voter flags of a worker
 /// holding a recovery turn (none without one). A turn replays one batch, and
@@ -1720,6 +1729,31 @@ pub(crate) async fn recover_shard_from_latest(
             let Some(local) = fallback else {
                 return Ok(ShardRecoveryProgress::NotReady(reason));
             };
+            // A worker at the shard's tip is offered no checkpoint above its
+            // cursor, so this alone brings it what an install left out.
+            if let Some(roots) = target.unwhole_state().await {
+                recovery_phase("installing_leaves");
+                let fetched = syncer.sync_shard_tree(filter, &roots).await;
+                match &fetched {
+                    Err(error)
+                        if crate::worker_execution::turn_spent(error) || tree_syncs_full(error) =>
+                    {
+                        return handed_back(fetched.map(|_| ShardRecoveryProgress::Yielded));
+                    }
+                    Ok(true) => {
+                        tracing::info!(core_id = target.core_id(), filter = %hex::encode(filter),
+                            materialized = target.materialized(),
+                            "an archive sent the records this worker's state lacked after an unfinished install");
+                    }
+                    failed => {
+                        tracing::info!(core_id = target.core_id(), filter = %hex::encode(filter),
+                            materialized = target.materialized(),
+                            error = failed.as_ref().err().map(tracing::field::display),
+                            "no archive sent the records this worker's state lacks after an unfinished install; \
+                            the next recovery asks again");
+                    }
+                }
+            }
             tracing::info!(core_id = target.core_id(), filter = %hex::encode(filter), reason,
                 "archive recovery replays this worker's lineage: no checkpoint could be installed over its \
                 unfinished install, and a frame that starts from its state ends that");
