@@ -1676,6 +1676,119 @@ fn a_sync_never_undoes_a_frame_of_its_application() {
     }
 }
 
+/// A pinned sync of a shard whose path is no whole number of tree nibbles
+/// goes on past a local commit beside that path, keeping what it wrote, and
+/// reaches its root; one inside the path refuses it, and a plan made anew
+/// reaches the root only where it may remove the commit's leaf.
+#[test]
+fn a_pinned_sync_of_an_unaligned_path_meets_a_local_commit_between_chunks() {
+    use quil_forest::SubtreeSyncAnchor;
+    use quil_hypergraph::crdt::sync_phase_advanced;
+    let app = [0x73; 32];
+    let location = |key| Location {
+        app_address: app,
+        data_address: [key; 32],
+    };
+    // Keys 0x40 to 0x5f.
+    let path = [false, true, false];
+    let filter = quil_forest::encode_shard_bit_path(&app, &path);
+    let root_of = |crdt: &HypergraphCrdt| -> [u8; 32] {
+        crdt.sub_shard_commitment_for_filter("vertex", "adds", &filter)
+            .try_into()
+            .unwrap()
+    };
+    let source = fresh_crdt();
+    source.set_unified_tree(true);
+    for key in [0x41u8, 0x42, 0x51, 0x52, 0x61] {
+        source.add_vertex(&location(key), &[key; 48]).unwrap();
+    }
+    source.commit(5).unwrap();
+    let (version, _) = source.serve_forest_head(&app, 0).unwrap();
+    let root = root_of(&source);
+    let reader = InProcTreeReader {
+        source,
+        shard_id: app.to_vec(),
+        phase: 0,
+    };
+    let pinned = [root.to_vec(), vec![0; 32], vec![0; 32], vec![0; 32]];
+    for (wrote, inside, removes) in [
+        (0x62u8, false, false),
+        (0x61, false, false),
+        (0x81, false, true),
+        (0x53, true, false),
+        (0x41, true, false),
+        (0x53, true, true),
+    ] {
+        let case = format!("key {wrote:x} removes {removes}");
+        let target = fresh_crdt();
+        target.set_unified_tree(true);
+        for key in [0x41u8, 0x61] {
+            target.add_vertex(&location(key), &[key; 48]).unwrap();
+        }
+        target.commit(1).unwrap();
+        let prepare = || {
+            target.prepare_phase_sync(
+                &reader,
+                version,
+                &app,
+                0,
+                &path,
+                Some(SubtreeSyncAnchor::SubtreeRoot(root)),
+                removes.then_some(&pinned[..]),
+            )
+        };
+        let mut plan = prepare().unwrap();
+        // A first sync of a path checks the leaves it finds there too.
+        assert_eq!(plan.remaining().len(), 4, "{case}");
+        let first = vec![plan.remaining()[0].0[0]; 48];
+        target.apply_sync_chunk(&mut plan, &[first]).unwrap();
+        target.add_vertex(&location(wrote), b"local").unwrap();
+        target.commit(2).unwrap();
+        let finish = |plan: &mut quil_hypergraph::crdt::ForestSyncPlan| {
+            while let Some((key, value)) = plan.remaining().first() {
+                let blob = value.as_ref().map_or(Vec::new(), |_| vec![key[0]; 48]);
+                match target.apply_sync_chunk(plan, &[blob]) {
+                    Err(e) if sync_phase_advanced(&e) => {
+                        target.rebase_phase_sync(plan)?;
+                    }
+                    applied => applied?,
+                }
+            }
+            target.finish_phase_sync(plan)
+        };
+        let synced = finish(&mut plan);
+        if inside {
+            assert!(
+                synced.as_ref().is_err_and(sync_phase_advanced),
+                "{case}: {synced:?}"
+            );
+            // The store now holds a leaf the source lacks.
+            match prepare() {
+                Ok(mut again) => {
+                    finish(&mut again).unwrap();
+                }
+                Err(_) => {
+                    assert!(!removes, "{case}");
+                    assert_ne!(wrote, 0x41, "{case}: a changed leaf can be put back");
+                    continue;
+                }
+            }
+        } else {
+            synced.unwrap();
+            assert_eq!(
+                target.get_vertex_data_checked(&location(wrote)).unwrap(),
+                Some(b"local".to_vec()),
+                "{case}"
+            );
+        }
+        assert!(
+            !inside || removes || wrote == 0x41,
+            "{case}: a leaf was shed"
+        );
+        assert_eq!(root_of(&target), root, "{case}");
+    }
+}
+
 /// Outside a pinned GLOBAL add phase a sync never removes keys, so a local
 /// commit creating a key the source lacks cannot be rebased onto.
 #[test]

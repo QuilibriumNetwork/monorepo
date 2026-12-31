@@ -82,6 +82,7 @@ impl From<QuilError> for Refusal {
 }
 
 const INTERRUPTED_SYNC: &str = "application has an interrupted sync";
+const RUNNING_INSTALL: &str = "an install that reaches outside the served scopes runs";
 
 /// One `(phase, bit path)` scope of an interrupted-sync marker.
 type SyncScope = (u8, Vec<bool>);
@@ -158,6 +159,15 @@ fn narrowed_sync_scopes(
         }
     }
     Ok(narrowed)
+}
+
+/// `bits` as a log line names them.
+fn path_label(bits: &[bool]) -> String {
+    if bits.is_empty() {
+        return "(whole application)".into();
+    }
+    let digits = bits.iter().map(|&bit| if bit { '1' } else { '0' });
+    digits.collect()
 }
 
 /// The bit path of each protected filter, by application.
@@ -634,11 +644,7 @@ pub(crate) fn held_shards(crdt: &HypergraphCrdt) -> Result<HeldShards> {
     let count = lineages.len();
     let mut held = Vec::new();
     for (filter, cursor) in lineages {
-        let dropped = db
-            .get(quil_store::encoding::app_lineage_dropped_key(&filter))
-            .map_err(store_error)?
-            .is_some_and(|bytes| bytes == cursor.to_be_bytes());
-        if dropped
+        if lineage_dropped(&db, &filter, cursor)?
             || (crdt.unified_tree()
                 && crate::app_shard_metadata::has_committed_shard_data(crdt, &filter)
                     == Some(false))
@@ -651,6 +657,34 @@ pub(crate) fn held_shards(crdt: &HypergraphCrdt) -> Result<HeldShards> {
         lineages: count,
         held,
     })
+}
+
+/// Whether a confinement dropped the subtree of the lineage `filter` at
+/// `cursor`, the frame it still stands at.
+fn lineage_dropped(db: &CoordinatedDb, filter: &[u8], cursor: u64) -> Result<bool> {
+    let record = db
+        .get(quil_store::encoding::app_lineage_dropped_key(filter))
+        .map_err(store_error)?;
+    Ok(record.is_some_and(|bytes| bytes == cursor.to_be_bytes()))
+}
+
+/// Whether this store holds frames of no shard strictly inside `source`'s
+/// range but `filter`'s own: a lineage ([`lineages`]) there that no
+/// confinement dropped may be past the state `source` sealed.
+pub fn only_shard_within(crdt: &HypergraphCrdt, filter: &[u8], source: &[u8]) -> Result<bool> {
+    let Some(db) = crdt.forest_store() else {
+        return Ok(false);
+    };
+    for (other, cursor) in lineages(&db)? {
+        if other != filter
+            && other != source
+            && quil_forest::shard_filter_extends(&other, source, 32)
+            && !lineage_dropped(&db, &other, cursor)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// What [`held_shards`] read: the shards held and the lineages examined.
@@ -873,25 +907,15 @@ where
                 _ => "app manifest",
             });
             // `phase 0 path 0110`; the empty path is the whole application.
-            let sync_scope = refusal.sync_scope.as_ref().map(|(phase, bits)| {
-                let path: String = bits
-                    .iter()
-                    .map(|&bit| if bit { '1' } else { '0' })
-                    .collect();
-                format!(
-                    "phase {phase} path {}",
-                    if path.is_empty() {
-                        "(whole application)"
-                    } else {
-                        path.as_str()
-                    }
-                )
-            });
+            let sync_scope = refusal
+                .sync_scope
+                .as_ref()
+                .map(|(phase, bits)| format!("phase {phase} path {}", path_label(bits)));
             warn!(core_id, filter, error = %refusal.error, planned_records, planned_bytes,
                 blocking_index, blocking_tag, blocking_frame, sync_scope = sync_scope.as_deref(),
                 scope = "this node",
-                action = "the next pass retries within the hour; an interrupted sync of a kept scope stops \
-                    refusing once that shard's sync completes; a refusal that repeats for another reason, or a \
+                action = "the next pass retries within the hour; a running install or an interrupted sync of a kept \
+                    scope stops refusing once that sync completes; a refusal that repeats for another reason, or a \
                     store error, is a defect: report it with this line",
                 "worker payload eviction refused")
         }
@@ -922,6 +946,18 @@ where
             info!(core_id, filter, dropped = o.dropped_lineages.len(), shards = ?shards,
                 "evicted shards' lineage marked; a later binding to one of them re-anchors it at once");
         }
+    }
+    if let Ok(Ok(quil_hypergraph::ForestConfinement {
+        installing: Some(bits),
+        ..
+    })) = &outcome
+    {
+        info!(
+            core_id,
+            filter,
+            install = %path_label(bits),
+            "worker forest outside served scopes left to the next pass: a running install reaches there"
+        );
     }
     match outcome {
         Ok(Ok(o)) if o.commits > 0 || o.nodes > 0 || o.compaction_failed.is_some() => info!(
@@ -1037,6 +1073,16 @@ fn delete(
         .collect();
     let guard = crdt.lock_forest_writes();
     let written = crdt.maintain_forest(&guard, |_| {
+        // An install wider than the served scope writes into the gaps.
+        for app in &affected {
+            let kept = paths.get(app).map_or(&[][..], Vec::as_slice);
+            if let Some(bits) = crdt.install_outside(app, kept) {
+                return Ok(Err(Refusal {
+                    sync_scope: Some((quil_hypergraph::crdt::SYNC_INSTALL_SCOPE, bits)),
+                    ..Refusal::from(unavailable(RUNNING_INSTALL))
+                }));
+            }
+        }
         if !proceed() {
             return Ok(Ok(None));
         }
@@ -1399,6 +1445,121 @@ mod tests {
             target.get_vertex_data_checked(&location(130)).unwrap(),
             Some(vec![130; 48])
         );
+    }
+
+    /// The path of an install's origin, not a whole number of tree nibbles,
+    /// and the half of it the worker serves.
+    const ORIGIN: [bool; 3] = [false, true, false];
+    const SERVED: [bool; 4] = [false, true, false, false];
+
+    fn served() -> Vec<Vec<u8>> {
+        vec![quil_forest::encode_shard_bit_path(&APP, &SERVED)]
+    }
+
+    /// A worker takes its shard's state from an origin twice as wide. An
+    /// eviction pass between two chunks of that sync leaves the other half
+    /// in place, so the last chunk reaches the origin's root; the next pass
+    /// after the install drops that half and keeps the shard.
+    #[test]
+    fn an_eviction_pass_during_a_wider_install_leaves_it_whole() {
+        use quil_forest::{SubtreeSyncAnchor, PHASES};
+        use quil_hypergraph::crdt::sync_phase_advanced;
+        let origin = quil_forest::encode_shard_bit_path(&APP, &ORIGIN);
+        let root_of = |crdt: &HypergraphCrdt, filter: &[u8]| {
+            crdt.sub_shard_commitment_for_filter("vertex", "adds", filter)
+        };
+        let (source_db, _, source) = open();
+        for key in [0x41, 0x42, 0x51, 0x52, 0x81] {
+            source.add_vertex(&location(key), &[key; 48]).unwrap();
+        }
+        source.commit(1).unwrap();
+        let (version, _) = source.serve_forest_head(&APP, 0).unwrap();
+        let sealed = root_of(&source, &origin);
+        let forest =
+            quil_forest::Forest::with_namespace(source_db.inner(), quil_store::FOREST_NAMESPACE);
+        let reader = forest.shard_phase_reader(&APP, PHASES[0]);
+
+        let (_db, _, target) = open();
+        target.install_started(&APP, &ORIGIN);
+        let mut sync = target
+            .prepare_phase_sync(
+                &reader,
+                version,
+                &APP,
+                0,
+                &ORIGIN,
+                Some(SubtreeSyncAnchor::SubtreeRoot(
+                    sealed.clone().try_into().unwrap(),
+                )),
+                None,
+            )
+            .unwrap();
+        let mut chunks = 0;
+        while let Some((key, _)) = sync.remaining().first().cloned() {
+            if chunks == 3 {
+                chunks += 1;
+                let evicted = evict_outside(&target, &served());
+                let confined = target.confine_forest(&served(), 1);
+                assert!(
+                    evicted.is_err() && confined.is_ok_and(|c| c.commits + c.nodes == 0),
+                    "INSTALL-CUT: the pass dropped what the install wrote"
+                );
+            }
+            match target.apply_sync_chunk(&mut sync, &[vec![key[0]; 48]]) {
+                Ok(()) => chunks += 1,
+                Err(e) if sync_phase_advanced(&e) => {
+                    target.rebase_phase_sync(&mut sync).unwrap();
+                }
+                Err(e) => panic!("INSTALL-CUT: {e}"),
+            }
+        }
+        target.finish_phase_sync(&sync).unwrap();
+        assert_eq!(chunks, 5, "premise: the pass ran before the last of four");
+        assert_eq!(root_of(&target, &origin), sealed, "INSTALL-CUT");
+        assert_eq!(
+            target.get_vertex_data_checked(&location(0x51)).unwrap(),
+            Some(vec![0x51; 48]),
+            "INSTALL-CUT: its payload is gone"
+        );
+
+        target.install_ended(&APP, &ORIGIN);
+        assert!(evict_outside(&target, &served()).unwrap().removed_records > 0);
+        assert!(target.confine_forest(&served(), 1).unwrap().commits > 0);
+        assert_eq!(
+            root_of(&target, &served()[0]),
+            root_of(&source, &served()[0])
+        );
+        assert_eq!(
+            target.get_vertex_data_checked(&location(0x51)).unwrap(),
+            None
+        );
+    }
+
+    /// A sweep stops where a wider install begins, and a pass after the
+    /// install sweeps the rest.
+    #[test]
+    fn a_sweep_stops_where_a_wider_install_begins() {
+        let (_db, _, target) = open();
+        for key in [0x41, 0x42, 0x51, 0x52] {
+            target.add_vertex(&location(key), &[key; 48]).unwrap();
+        }
+        target.commit(1).unwrap();
+        // Asked before the confinement commit, then before each sweep batch.
+        let asked = std::cell::Cell::new(0);
+        let begins = || {
+            asked.set(asked.get() + 1);
+            if asked.get() == 2 {
+                target.install_started(&APP, &ORIGIN);
+            }
+            true
+        };
+        let confined = target
+            .confine_forest_recording(&served(), 1, &[], &begins)
+            .unwrap();
+        assert!(confined.commits > 0, "premise: {confined:?}");
+        assert_eq!(confined.nodes, 0, "SWEPT-UNDER-INSTALL");
+        target.install_ended(&APP, &ORIGIN);
+        assert!(target.confine_forest(&served(), 1).unwrap().nodes > 0);
     }
 
     /// A confinement that drops the subtree of a shard whose frames the

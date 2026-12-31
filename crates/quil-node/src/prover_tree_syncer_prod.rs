@@ -1871,6 +1871,15 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
         ShardHeight::read(&self.crdt, filter).map(Some)
     }
 
+    async fn only_shard_within(&self, filter: &[u8], source: &[u8]) -> Result<bool> {
+        let (crdt, filter, source) = (self.crdt.clone(), filter.to_vec(), source.to_vec());
+        tokio::task::spawn_blocking(move || {
+            quil_engine::worker_payload_eviction::only_shard_within(&crdt, &filter, &source)
+        })
+        .await
+        .map_err(|e| QuilError::Internal(format!("shards held: {e}")))?
+    }
+
     async fn sync_shard_tree_since(
         &self,
         filter: &[u8],
@@ -3487,11 +3496,21 @@ mod archive_routing_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_install_stopped_between_phases_is_incomplete_after_a_restart() {
         let app = [6u8; 32];
+        for bits in [&[][..], &[false, false, false]] {
+            assert_a_stopped_install_reads_incomplete(app, bits).await;
+        }
+    }
+
+    async fn assert_a_stopped_install_reads_incomplete(app: [u8; 32], bits: &[bool]) {
+        let filter = match bits {
+            [] => app.to_vec(),
+            bits => quil_forest::encode_shard_bit_path(&app, bits),
+        };
         let (_source_db, _, source) = versioned_tree();
         source.add_vertex(&leaf_at(app, 1, 1), b"one").unwrap();
         source.add_hyperedge(&leaf_at(app, 1, 3), b"edge").unwrap();
         source.commit(1).unwrap();
-        let roots = pinned_roots(&source, &app);
+        let roots = pinned_roots(&source, &filter);
         // The archive does not hold this state's hyperedges.
         let mut stopping = roots.clone();
         stopping[2] = vec![9; 32];
@@ -3501,10 +3520,10 @@ mod archive_routing_tests {
         crdt.commit(1).unwrap();
         let archive = archive_of(source).await;
         let stopped = tree_syncer(archive.clone(), store, &crdt)
-            .replace_shard_tree(&app, &stopping)
+            .replace_shard_tree(&filter, &stopping)
             .await;
         assert!(!matches!(stopped, Ok(Some(_))), "premise: {stopped:?}");
-        let held = pinned_roots(&crdt, &app);
+        let held = pinned_roots(&crdt, &filter);
         assert_eq!(held[0], roots[0], "premise: the first phase is whole");
         assert_ne!(held[2], roots[2], "premise: the third is not");
         drop(crdt);
@@ -3520,18 +3539,32 @@ mod archive_routing_tests {
         ));
         crdt.set_unified_tree(true);
         assert!(
-            crdt.sync_incomplete(&app, &[]).unwrap(),
+            crdt.sync_incomplete(&app, bits).unwrap(),
             "STOPPED-INSTALL-READS-WHOLE"
         );
         let replaced = tree_syncer(archive, store, &crdt)
-            .replace_shard_tree(&app, &roots)
+            .replace_shard_tree(&filter, &roots)
             .await;
         assert!(matches!(replaced, Ok(Some(_))), "{replaced:?}");
-        assert_eq!(pinned_roots(&crdt, &app), roots);
+        assert_eq!(pinned_roots(&crdt, &filter), roots);
         assert!(
-            !crdt.sync_incomplete(&app, &[]).unwrap(),
+            !crdt.sync_incomplete(&app, bits).unwrap(),
             "a finished install stays listed"
         );
+    }
+
+    /// A store tells a syncer of another shard's frames inside a wider range.
+    #[tokio::test]
+    async fn a_shard_with_frames_inside_a_wider_range_is_found() {
+        let app = [6u8; 32];
+        let (_db, store, crdt) = versioned_tree();
+        let halves = [false, true].map(|bit| quil_forest::encode_shard_bit_path(&app, &[bit]));
+        let syncer = tree_syncer("http://127.0.0.1:1".into(), store, &crdt);
+        assert!(syncer.only_shard_within(&halves[0], &app).await.unwrap());
+        let cursor = quil_store::encoding::consensus_materialized_cursor_key(&halves[1]);
+        crdt.checkpoint_frame_cursor(3, &cursor).unwrap();
+        assert!(!syncer.only_shard_within(&halves[0], &app).await.unwrap());
+        assert!(syncer.only_shard_within(&halves[1], &app).await.unwrap());
     }
 
     /// A frame of the shard that materialized since its install began keeps
