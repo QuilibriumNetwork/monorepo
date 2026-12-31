@@ -16,9 +16,9 @@ use super::{
     canonical_atomic_attempts, canonical_hole_frame, executed_record_gaps, execution_record_gaps,
     execution_refuses,
     fh_r1_tests::{frame_carrying, open_crdt, single, Rig},
-    gap_backfill_pass, records_to_fill, resume_execution, run_all_gap_backfill, run_state_jump,
-    LastFrameOfEpoch, RecordWait, UnservedRecord, EXECUTION_GAP_PASS, RUNTIME_GAP_CHECK,
-    STATE_JUMP_RETRY_BACKOFF,
+    gap_backfill_pass, records_to_fill, resume_execution, run_all_gap_backfill,
+    run_record_only_backfill, run_state_jump, LastFrameOfEpoch, RecordWait, UnservedRecord,
+    EXECUTION_GAP_PASS, RUNTIME_GAP_CHECK, STATE_JUMP_RETRY_BACKOFF,
 };
 
 fn output(number: u64) -> Vec<u8> {
@@ -1570,6 +1570,20 @@ async fn state_jump_over(
     retry: bool,
     cancel: tokio_util::sync::CancellationToken,
 ) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
+    let valid = Arc::new(|_: &GlobalFrame| true);
+    state_jump_checked(db, shards, pool, valid, inline_frames, retry, cancel).await
+}
+
+/// The same with `validate` as the check of a peer's head.
+async fn state_jump_checked(
+    db: Arc<quil_store::RocksDb>,
+    shards: Option<Arc<dyn quil_types::store::ShardsStore>>,
+    pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    validate: quil_rpc::frame_sync::FrameValidator,
+    inline_frames: crate::master_node::inline_frames::SharedInlineFrames,
+    retry: bool,
+    cancel: tokio_util::sync::CancellationToken,
+) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
     let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
     let all = shards.is_some();
     let jumped = run_state_jump(
@@ -1578,7 +1592,7 @@ async fn state_jump_over(
         clock.clone(),
         Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
         shards.unwrap_or_else(|| Arc::new(quil_store::RocksShardsStore::new(db.inner()))),
-        Arc::new(|_: &GlobalFrame| true),
+        validate,
         Arc::new(quil_execution::SharedProverRegistry::new()),
         open_crdt(&db),
         inline_frames,
@@ -1789,6 +1803,14 @@ const LAST: u64 = 12;
 
 /// A store whose record of [`LAST`] is damaged, with the one above it or not.
 fn with_a_damaged_last_frame(above: bool) -> Arc<quil_store::RocksClockStore> {
+    let db = db_with_a_damaged_last_frame(above);
+    // A store of its own: the one that wrote may still hold the header in
+    // memory.
+    Arc::new(quil_store::RocksClockStore::new(db))
+}
+
+/// The database of [`with_a_damaged_last_frame`].
+fn db_with_a_damaged_last_frame(above: bool) -> quil_forest::CoordinatedDb {
     let db = quil_store::RocksDb::open_in_memory().unwrap().inner();
     let clock = quil_store::RocksClockStore::new(db.clone());
     for number in LAST - 1..=LAST + u64::from(above) {
@@ -1797,8 +1819,7 @@ fn with_a_damaged_last_frame(above: bool) -> Arc<quil_store::RocksClockStore> {
     // No header decodes from it.
     let key = quil_store::encoding::clock_global_frame_key(LAST);
     db.put(key, [0xff]).unwrap();
-    // A store of its own: that one may still hold the header in memory.
-    Arc::new(quil_store::RocksClockStore::new(db))
+    db
 }
 
 /// That frame, of which the committee finalized [`committed`]'s copy;
@@ -2066,4 +2087,157 @@ async fn a_last_frame_is_checked_off_the_runtime() {
         "CHECKED-ON-THE-RUNTIME"
     );
     assert_eq!((certified, validated), (2, 1), "candidate, then the copy");
+}
+
+// Its header is proven by the copy, whatever this store does with it: GLOBAL
+// consensus waited on while every archive served the frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_last_frame_this_store_refuses_is_read_from_its_header() {
+    for above in [false, true] {
+        let db = db_with_a_damaged_last_frame(above);
+        let clock = Arc::new(quil_store::RocksClockStore::new(db.clone()));
+        db.refuse_writes("IO error: No space left on device");
+        let (pool, _) = shaped_pool(&[committed]).await;
+        let mut last = last_frame(&clock, pool, true);
+        assert!(last.refetch().await, "PROVEN-HEADER-DROPPED: above {above}");
+        assert_eq!(last.header().unwrap(), committed(LAST).header);
+        assert!(clock.get_global_frame(LAST).is_err(), "SETUP: refused");
+
+        let (pool, _) = shaped_pool(&[nullified]).await;
+        let mut last = last_frame(&clock, pool, true);
+        assert!(!last.refetch().await, "NULLIFIED-TAKEN: above {above}");
+        assert!(last.header().is_err());
+    }
+}
+
+/// The threads a check ran on.
+type CheckedOn = Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>;
+
+/// A check that answers `valid` and tells the thread it ran on.
+fn noting(valid: bool) -> (quil_rpc::frame_sync::FrameValidator, CheckedOn) {
+    let threads = CheckedOn::default();
+    let noted = threads.clone();
+    let check = move |_: &GlobalFrame| {
+        noted.lock().unwrap().push(std::thread::current().id());
+        valid
+    };
+    (Arc::new(check), threads)
+}
+
+/// Fails unless `checks` checks ran, none on this `current_thread` runtime.
+fn assert_off_the_runtime(threads: &CheckedOn, checks: usize) {
+    let threads = threads.lock().unwrap();
+    assert!(
+        !threads.contains(&std::thread::current().id()),
+        "CHECKED-ON-THE-RUNTIME"
+    );
+    assert_eq!(threads.len(), checks);
+}
+
+// Up to a chunk of candidates, one VDF each and no await between them, held a
+// runtime thread throughout.
+#[tokio::test(flavor = "current_thread")]
+async fn held_candidates_are_checked_off_the_runtime() {
+    use quil_types::store::ClockStore as _;
+    let db = quil_store::RocksDb::open_in_memory().unwrap();
+    let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+    let txn = clock.new_transaction(false).unwrap();
+    for number in [11, 12] {
+        clock
+            .put_global_clock_frame_candidate(&frame(number), txn.as_ref())
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    let (validate, threads) = noting(true);
+    let outcome = run_record_only_backfill(
+        shaped_pool(&[]).await.0,
+        clock.clone(),
+        validate,
+        Some(frame(13)),
+        vec![0; 32],
+        11,
+        12,
+        Default::default(),
+    )
+    .await;
+    assert_eq!((outcome.filled, outcome.unresolved), (2, 0));
+    assert_eq!(clock.get_global_frame(11).unwrap(), frame(11));
+    assert_off_the_runtime(&threads, 2);
+}
+
+// A shutdown ends the walk between two candidates, on whatever thread it is.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shutdown_ends_the_check_of_held_candidates() {
+    use quil_types::store::ClockStore as _;
+    let db = quil_store::RocksDb::open_in_memory().unwrap();
+    let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+    let txn = clock.new_transaction(false).unwrap();
+    for number in [11, 12] {
+        clock
+            .put_global_clock_frame_candidate(&frame(number), txn.as_ref())
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stop = cancel.clone();
+    let outcome = run_record_only_backfill(
+        shaped_pool(&[]).await.0,
+        clock.clone(),
+        Arc::new(move |_: &GlobalFrame| {
+            stop.cancel();
+            true
+        }),
+        Some(frame(13)),
+        vec![0; 32],
+        11,
+        12,
+        cancel,
+    )
+    .await;
+    assert_eq!(
+        (outcome.filled, outcome.unresolved),
+        (1, 1),
+        "WALK-OUTLIVES-SHUTDOWN"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_peers_missing_records_are_checked_off_the_runtime() {
+    let db = quil_store::RocksDb::open_in_memory().unwrap();
+    let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+    clock.put_global_frame(&committed(13), None).unwrap();
+    let (validate, threads) = noting(true);
+    let outcome = run_record_only_backfill(
+        shaped_pool(&[committed]).await.0,
+        clock.clone(),
+        validate,
+        None,
+        quil_p2p::generate_falcon_signing_key(),
+        11,
+        12,
+        Default::default(),
+    )
+    .await;
+    assert_eq!((outcome.filled, outcome.unresolved), (2, 0));
+    assert_eq!(clock.get_global_frame(11).unwrap(), committed(11));
+    assert_off_the_runtime(&threads, 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_state_jumps_head_is_checked_off_the_runtime() {
+    let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+    let (pool, _) = shaped_pool(&[committed]).await;
+    let (validate, threads) = noting(false);
+    let (_, jumped) = state_jump_checked(
+        db,
+        None,
+        pool,
+        validate,
+        Default::default(),
+        false,
+        Default::default(),
+    )
+    .await;
+    assert_eq!(jumped, None, "a refused head is not jumped to");
+    assert_off_the_runtime(&threads, 1);
 }

@@ -468,13 +468,18 @@ impl HistoricalCommittees {
                     (Failure::from(&e), QuilError::ExecutionUnavailable(error))
                 })?,
             };
-            if frame.header.as_ref().map(|h| h.frame_number) != Some(n)
-                || !(self.frame_validate)(&frame)
-            {
+            let (validate, verifier) = (self.frame_validate.clone(), self.verifier.clone());
+            let (frame, valid, certified) = super::archive_sync::on_blocking_thread(move || {
+                let valid =
+                    frame.header.as_ref().map(|h| h.frame_number) == Some(n) && validate(&frame);
+                let certified = valid && n >= hi && Self::self_certified(&verifier, &frame);
+                (frame, valid, certified)
+            })
+            .await;
+            if !valid {
                 let error = format!("GLOBAL frame {n} failed validation");
                 return Err((Failure::Invalid, QuilError::InvalidArgument(error)));
             }
-            let certified = n >= hi && self.self_certified(&frame);
             run.push(frame);
             if certified {
                 return linked_headers(run, hi - lo + 1).map_err(|e| (Failure::Invalid, e));
@@ -699,7 +704,10 @@ impl HistoricalCommittees {
 
     /// A frame carrying a GLOBAL finalization certificate that verifies
     /// against the GLOBAL committee.
-    fn self_certified(&self, frame: &GlobalFrame) -> bool {
+    fn self_certified(
+        verifier: &quil_engine::frame_validator::GlobalFrameVerifier,
+        frame: &GlobalFrame,
+    ) -> bool {
         let Some(header) = frame.header.as_ref() else {
             return false;
         };
@@ -709,8 +717,8 @@ impl HistoricalCommittees {
             .and_then(|s| quil_cw_consensus::app_cert::unwrap_cert_from_header(&s.signature))
             .is_some();
         has_cert
-            && self.verifier.knows_global_committee()
-            && self.verifier.verify_global_finalization_cert(header)
+            && verifier.knows_global_committee()
+            && verifier.verify_global_finalization_cert(header)
     }
 
     /// The registry built from the prover tree committed by `header`.
@@ -1135,6 +1143,26 @@ mod tests {
             text.contains("of 2 tried, 1 no connection, 1 not held"),
             "tree_answers: {text}"
         );
+    }
+
+    /// The headers under a committee are checked on a blocking thread: one
+    /// VDF each, they held up every other task of a runtime thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_committees_headers_are_checked_off_the_runtime() {
+        let (mut service, _clock, _stores) = anchor_service(AnchorArchive).await;
+        let threads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noted = threads.clone();
+        service.frame_validate = Arc::new(move |frame: &GlobalFrame| {
+            noted.lock().unwrap().push(std::thread::current().id());
+            frame.header.as_ref().unwrap().frame_number < 52
+        });
+        assert!(service.authenticated_headers(50, 53).await.is_err());
+        let threads = threads.lock().unwrap();
+        assert!(
+            !threads.contains(&std::thread::current().id()),
+            "CHECKED-ON-THE-RUNTIME"
+        );
+        assert_eq!(threads.len(), 3, "none past the first refused");
     }
 
     /// A committed root this node's own tree cannot take is not laid to the

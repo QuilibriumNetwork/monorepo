@@ -1410,7 +1410,8 @@ const LAST_FRAME_REFETCH: std::time::Duration = std::time::Duration::from_secs(6
 /// it, its record fetched again from another archive where it does not read:
 /// no backfill looks for that one, since it links down only from a record
 /// above, and there may be none. Its header is all that is read here, so where
-/// no archive serves its requests, pruned or damaged, the header alone is taken.
+/// no archive serves its requests, pruned or damaged, or this store refuses the
+/// copy, the header alone is taken.
 #[derive(Clone)]
 struct LastFrameOfEpoch {
     clock: Arc<quil_store::RocksClockStore>,
@@ -1426,8 +1427,8 @@ struct LastFrameOfEpoch {
     /// When the other archives are asked next, and what the last round met.
     refetch_at: Option<tokio::time::Instant>,
     refetch_failed: Option<String>,
-    /// The frame's header from an archive without its requests. It is no
-    /// record of the frame, so the store does not take it.
+    /// The frame's header from an archive without its requests, which is no
+    /// record of the frame, or of a copy the store refused.
     header_alone: Option<quil_types::proto::global::GlobalFrameHeader>,
 }
 
@@ -1492,8 +1493,8 @@ impl LastFrameOfEpoch {
     }
 
     /// Ask the known archives for the frame, each once, if that is due, and
-    /// store the first whole copy that is it. Without one, a header alone that
-    /// is it will do. Whether either was found.
+    /// store the first whole copy that is it. Where none is stored, a header
+    /// that is it will do. Whether either was found.
     async fn refetch(&mut self) -> bool {
         let now = tokio::time::Instant::now();
         if self.refetch_at.is_some_and(|at| now < at) {
@@ -1531,8 +1532,8 @@ impl LastFrameOfEpoch {
                 frame = self.number,
                 asked,
                 "read the last GLOBAL frame before the committee succession from another \
-                 archive's header: none served it whole, and this node's record of it stays \
-                 unreadable"
+                 archive's header: no whole copy was served and stored, so this node's record \
+                 of it stays unreadable"
             );
             self.refetch_failed = None;
             return true;
@@ -1541,7 +1542,8 @@ impl LastFrameOfEpoch {
         false
     }
 
-    /// Store the copy at `addr`, or return its header if no more of it is good.
+    /// Store the copy at `addr`, or return its header if no more of it is good
+    /// or the store refuses it.
     async fn refetch_from(
         &self,
         addr: &str,
@@ -1583,10 +1585,11 @@ impl LastFrameOfEpoch {
         if quil_store::lacks_its_requests(&frame) {
             return Ok(frame.header);
         }
+        // A store that refuses it says so there. The header is no less proven.
         if put_backfill_frame(&self.clock, BACKFILL_STORE, self.number, &frame) {
             Ok(None)
         } else {
-            Err("this store did not take its copy".into())
+            Ok(frame.header)
         }
     }
 
@@ -2388,67 +2391,13 @@ async fn run_record_only_backfill(
     // each one holds the missing frames locally as candidates. Walk first, then
     // fall back to peers only for whatever isn't present locally.
     let mut promoted_local = 0u64;
-    if let Some(mut cur) = anchor {
-        while !cancel.is_cancelled() {
-            let Some(h) = cur.header.as_ref() else { break };
-            let fnum = h.frame_number;
-            // Stop once we reach the bottom of the hole; `lo-1` (== canonical
-            // head) is already present, so there is nothing below to promote.
-            if fnum == 0 || fnum <= lo {
-                break;
-            }
-            let parent_num = fnum - 1;
-            let parent_sel = h.parent_selector.clone();
-            if parent_sel.is_empty() {
-                break;
-            }
-            // Candidate keyed by (frame_number, identity == Poseidon(output));
-            // `parent_selector` is exactly that identity for the parent. Falls
-            // back to the canonical record if the candidate key is absent.
-            let parent = match quil_types::store::ClockStore::get_global_clock_frame_candidate(
-                clock_store.as_ref(),
-                parent_num,
-                &parent_sel,
-            ) {
-                Ok(f) => f,
-                // Chain broken locally (neither candidate nor record present);
-                // we can't derive deeper parents without it — let the peer loop
-                // below recover the remaining heights.
-                Err(_) => break,
-            };
-            // The candidate lookup can fall back to a canonical record.
-            // Check the returned link and never descend through an invalid
-            // or unpersisted parent. Peers can still repair the suffix.
-            let Some(header) = parent.header.as_ref() else {
-                break;
-            };
-            if header.frame_number != parent_num || !matches_parent_selector(header, &parent_sel) {
-                warn!(
-                    frame = parent_num,
-                    "record-only backfill: local parent link mismatch"
-                );
-                break;
-            }
-            // The record it can fall back to may lack its requests: a peer
-            // has those.
-            if parent_num <= hi
-                && !record_filled(&clock_store, parent_num)
-                && !quil_store::lacks_its_requests(&parent)
-            {
-                if !frame_validate(&parent) {
-                    warn!(
-                        frame = parent_num,
-                        "record-only backfill: local candidate failed validation"
-                    );
-                    break;
-                }
-                if !put_backfill_frame(&clock_store, BACKFILL_PROMOTE, parent_num, &parent) {
-                    break;
-                }
-                promoted_local += 1;
-            }
-            cur = parent;
-        }
+    if let Some(anchor) = anchor {
+        let (clock, validate) = (clock_store.clone(), frame_validate.clone());
+        let cancel = cancel.clone();
+        promoted_local = on_blocking_thread(move || {
+            promote_local_candidates(&clock, &validate, anchor, lo, hi, &cancel)
+        })
+        .await;
         if promoted_local > 0 {
             info!(
                 promoted_local,
@@ -2535,9 +2484,13 @@ async fn run_record_only_backfill(
                     // Gate BEFORE persist. Execution side effects are already
                     // skipped by design (record-only). Re-queue so another
                     // endpoint may still serve the canonical record for `n`.
-                    if let Err(reason) =
-                        canonical_hole_frame(&clock_store, n, &frame, &frame_validate)
-                    {
+                    let (clock, validate) = (clock_store.clone(), frame_validate.clone());
+                    let (frame, canonical) = on_blocking_thread(move || {
+                        let canonical = canonical_hole_frame(&clock, n, &frame, &validate);
+                        (frame, canonical)
+                    })
+                    .await;
+                    if let Err(reason) = canonical {
                         debug!(%addr, frame = n, reason, "record-only backfill: frame rejected — skipping");
                         invalid += 1;
                         still.push(n);
@@ -2592,6 +2545,99 @@ async fn run_record_only_backfill(
         filled: promoted_local + filled,
         unresolved: remaining.len() as u64,
     }
+}
+
+/// `work`'s result, from a blocking thread: verifying one frame's VDF takes
+/// long enough to hold up every other task of a runtime thread. A panic of
+/// `work` goes on here. Once started, `work` runs to its end even if this is
+/// dropped.
+pub(super) async fn on_blocking_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(done) => done,
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // Never started: the runtime is shutting down, and this task ends
+            // with it.
+            Err(_) => std::future::pending().await,
+        },
+    }
+}
+
+/// Stores as records the candidates this node holds of the chain below
+/// `cur`, down to `lo`, and returns how many: up to a chunk of them, each
+/// with its VDF to verify. Blocks.
+fn promote_local_candidates(
+    clock_store: &quil_store::RocksClockStore,
+    frame_validate: &quil_rpc::frame_sync::FrameValidator,
+    mut cur: quil_types::proto::global::GlobalFrame,
+    lo: u64,
+    hi: u64,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> u64 {
+    let mut promoted = 0u64;
+    while !cancel.is_cancelled() {
+        let Some(h) = cur.header.as_ref() else { break };
+        let fnum = h.frame_number;
+        // Stop once we reach the bottom of the hole; `lo-1` (== canonical
+        // head) is already present, so there is nothing below to promote.
+        if fnum == 0 || fnum <= lo {
+            break;
+        }
+        let parent_num = fnum - 1;
+        let parent_sel = h.parent_selector.clone();
+        if parent_sel.is_empty() {
+            break;
+        }
+        // Candidate keyed by (frame_number, identity == Poseidon(output));
+        // `parent_selector` is exactly that identity for the parent. Falls
+        // back to the canonical record if the candidate key is absent.
+        let parent = match quil_types::store::ClockStore::get_global_clock_frame_candidate(
+            clock_store,
+            parent_num,
+            &parent_sel,
+        ) {
+            Ok(f) => f,
+            // Chain broken locally (neither candidate nor record present);
+            // we can't derive deeper parents without it — let the peer loop
+            // below recover the remaining heights.
+            Err(_) => break,
+        };
+        // The candidate lookup can fall back to a canonical record.
+        // Check the returned link and never descend through an invalid
+        // or unpersisted parent. Peers can still repair the suffix.
+        let Some(header) = parent.header.as_ref() else {
+            break;
+        };
+        if header.frame_number != parent_num || !matches_parent_selector(header, &parent_sel) {
+            warn!(
+                frame = parent_num,
+                "record-only backfill: local parent link mismatch"
+            );
+            break;
+        }
+        // The record it can fall back to may lack its requests: a peer
+        // has those.
+        if parent_num <= hi
+            && !record_filled(clock_store, parent_num)
+            && !quil_store::lacks_its_requests(&parent)
+        {
+            if !frame_validate(&parent) {
+                warn!(
+                    frame = parent_num,
+                    "record-only backfill: local candidate failed validation"
+                );
+                break;
+            }
+            if !put_backfill_frame(clock_store, BACKFILL_PROMOTE, parent_num, &parent) {
+                break;
+            }
+            promoted += 1;
+        }
+        cur = parent;
+    }
+    promoted
 }
 
 /// Whether `frame`, served by a peer for height `n` of a record hole, is the
@@ -3339,7 +3385,13 @@ async fn run_state_jump(
             if target <= local_head.saturating_add(state_jump_min_gap()) {
                 continue;
             }
-            if !frame_validate(&head) {
+            let validate = frame_validate.clone();
+            let (head, valid) = on_blocking_thread(move || {
+                let valid = validate(&head);
+                (head, valid)
+            })
+            .await;
+            if !valid {
                 debug!(%addr, target, "state-jump: peer head failed validation — trying another peer");
                 continue;
             }

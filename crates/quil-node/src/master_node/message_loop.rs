@@ -2298,6 +2298,8 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
             GossipFrameStore::regular(store, accepted)
         }
     };
+    // All the loop below has of the verifier.
+    let frame_validator_for_recv = GossipFrameVerifier::new(frame_validator_for_recv);
 
     // Global bitmasks for BlossomSub topic subscriptions.
     const GLOBAL_CONSENSUS: &[u8] = &[0x00];
@@ -3491,18 +3493,13 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                         let frame_num =
                                             frame.header.as_ref().map_or(0, |h| h.frame_number);
 
-                                        // Verify VDF proof before storing.
-                                        // Wrap in catch_unwind — the classgroup can panic
-                                        // on malformed VDF output from canonical decode bugs.
+                                        // Verify VDF proof before storing. The classgroup
+                                        // can panic on malformed VDF output from canonical
+                                        // decode bugs.
                                         let validate_result = if header_verified {
                                             Ok(Ok(true))
                                         } else {
-                                            std::panic::catch_unwind(
-                                                std::panic::AssertUnwindSafe(|| {
-                                                    let _validate = probe::section(ProbeSection::GlobalFrameValidation);
-                                                    frame_validator_for_recv.validate(&frame)
-                                                })
-                                            )
+                                            frame_validator_for_recv.validate(&frame)
                                         };
                                         match validate_result {
                                             Ok(Ok(true)) => {}
@@ -4251,6 +4248,55 @@ fn authenticate_gossip_global_frame(
     })
 }
 
+/// A module of its own, so that the message loop cannot reach the verifier
+/// behind [`GossipFrameVerifier`].
+mod gossip_frame_verifier {
+    use super::{probe, Arc, ProbeSection};
+    use quil_engine::frame_validator::GlobalFrameVerifier;
+    use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader, MessageBundle};
+
+    /// The GLOBAL frame verifier as the message loop has it.
+    pub(super) struct GossipFrameVerifier(Arc<GlobalFrameVerifier>);
+
+    impl GossipFrameVerifier {
+        pub(super) fn new(verifier: Arc<GlobalFrameVerifier>) -> Self {
+            Self(verifier)
+        }
+
+        /// [`GlobalFrameVerifier::validate`], its panic an error. The message
+        /// loop waits for it, as it takes its messages in order; the other
+        /// tasks of this runtime thread do not, but go to another.
+        pub(super) fn validate(
+            &self,
+            frame: &GlobalFrame,
+        ) -> std::thread::Result<quil_types::error::Result<bool>> {
+            tokio::task::block_in_place(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _check = probe::section(ProbeSection::GlobalFrameValidation);
+                    self.0.validate(frame)
+                }))
+            })
+        }
+
+        /// [`GlobalFrameVerifier::verify_global_finalization_cert`], about
+        /// 1 ms, on the calling thread.
+        pub(super) fn verify_global_finalization_cert(&self, header: &GlobalFrameHeader) -> bool {
+            self.0.verify_global_finalization_cert(header)
+        }
+
+        /// [`GlobalFrameVerifier::verify_global_requests_root`], on the
+        /// calling thread.
+        pub(super) fn verify_global_requests_root(
+            &self,
+            header: &GlobalFrameHeader,
+            requests: &[MessageBundle],
+        ) -> bool {
+            self.0.verify_global_requests_root(header, requests)
+        }
+    }
+}
+use gossip_frame_verifier::GossipFrameVerifier;
+
 /// Logs why gossiped GLOBAL frame `received` was dropped.
 fn log_gossip_frame_drop(dropped: &GossipFrameDrop, received: &quil_p2p::node::ReceivedMessage) {
     let from = bs58::encode(&received.from).into_string();
@@ -4531,6 +4577,94 @@ mod tests {
             "other block kept out"
         );
         assert_eq!(clock.get_global_frame(8).unwrap(), other);
+    }
+
+    /// A `FrameProver` whose check of a frame at height 1 waits until another
+    /// task has run, and of any other panics.
+    struct WaitingProver(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl quil_types::crypto::FrameProver for WaitingProver {
+        fn prove_frame_header(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: &[u8],
+            _: &[Vec<u8>],
+            _: &[u8],
+            _: i64,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: &[u8],
+            _: u64,
+        ) -> quil_types::error::Result<quil_types::proto::global::FrameHeader> {
+            unreachable!()
+        }
+        fn prove_global_frame_header(
+            &self,
+            _: &quil_types::proto::global::GlobalFrameHeader,
+            _: &[Vec<u8>],
+            _: &[u8],
+            _: &[Vec<u8>],
+            _: &[u8],
+            _: u64,
+            _: &dyn quil_types::crypto::Signer,
+            _: i64,
+            _: u32,
+            _: u8,
+        ) -> quil_types::error::Result<quil_types::proto::global::GlobalFrameHeader> {
+            unreachable!()
+        }
+        fn verify_global_frame_header(
+            &self,
+            header: &quil_types::proto::global::GlobalFrameHeader,
+        ) -> quil_types::error::Result<Vec<u8>> {
+            assert_eq!(header.frame_number, 1, "a malformed output");
+            let bound = std::time::Duration::from_secs(30);
+            match self.0.lock().unwrap().recv_timeout(bound) {
+                Ok(()) => Ok(Vec::new()),
+                Err(error) => Err(quil_types::error::QuilError::Internal(error.to_string())),
+            }
+        }
+        fn calculate_multi_proof(
+            &self,
+            _: &[u8; 32],
+            _: u32,
+            _: &[&[u8]],
+            _: u32,
+        ) -> quil_types::error::Result<Vec<u8>> {
+            unreachable!()
+        }
+        fn verify_multi_proof(
+            &self,
+            _: &[u8; 32],
+            _: u32,
+            _: &[&[u8]],
+            _: &[&[u8]],
+        ) -> quil_types::error::Result<bool> {
+            unreachable!()
+        }
+    }
+
+    /// A gossiped frame's check, by the only verifier the message loop has,
+    /// holds up the loop, not the other tasks of its thread, and its panic
+    /// ends neither.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn other_tasks_run_while_a_gossiped_frame_is_checked() {
+        let checked = tokio::spawn(async {
+            let (tell, told) = std::sync::mpsc::channel();
+            tokio::spawn(async move { tell.send(()) });
+            let prover = Arc::new(WaitingProver(std::sync::Mutex::new(told)));
+            let verifier = GossipFrameVerifier::new(Arc::new(
+                quil_engine::frame_validator::GlobalFrameVerifier::new(prover),
+            ));
+            let ran = verifier.validate(&global_frame(1));
+            let panicked = verifier.validate(&global_frame(2));
+            (ran.unwrap().unwrap(), panicked.is_err())
+        });
+        let (ran, panicked) = checked.await.unwrap();
+        assert!(ran, "TASKS-HELD-BY-THE-CHECK");
+        assert!(panicked);
     }
 
     /// Gossip's held check is the verifier's: the leader's copy of the block
