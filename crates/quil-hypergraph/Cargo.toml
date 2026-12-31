@@ -29,6 +29,7 @@ jmt = { version = "0.11", optional = true }
 borsh = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]
+quil-forest = { path = "../quil-forest", features = ["test-utils"] }
 # The store's prefix table, which declares this crate's text keys' first byte.
 quil-store = { path = "../quil-store" }
 proptest = "1"

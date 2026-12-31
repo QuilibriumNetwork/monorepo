@@ -16,7 +16,7 @@ use anyhow::Result;
 use jmt::storage::{
     LeafNode, NibblePath, Node, NodeBatch, NodeKey, TreeReader, TreeUpdateBatch, TreeWriter,
 };
-use jmt::{KeyHash, OwnedValue, Sha256Jmt, Version};
+use jmt::{KeyHash, OwnedValue, Sha256Jmt, ValueHash, Version};
 use sha2::{Digest, Sha256};
 
 use crate::commit_timing::{TimedReader, TreeCommitTiming};
@@ -713,6 +713,85 @@ pub fn subtree_leaf_count_checked<R: TreeReader>(
             }
         }
     }))
+}
+
+/// Whether the blob of a leaf is held, by the leaf's key, the version it is
+/// read at and its value there.
+pub type BlobHeld<'a> = &'a dyn Fn(&[u8; 32], u64, &[u8]) -> Result<bool>;
+
+/// The walk of [`Forest::app_subtree_pruned`].
+struct PrunedWalk<'a> {
+    store: &'a TreeStore,
+    version: u64,
+    head: u64,
+    bit_path: &'a [bool],
+    blob_held: BlobHeld<'a>,
+}
+
+impl PrunedWalk<'_> {
+    /// Whether a part at or under `key` is pruned. `at_head` is the node the
+    /// head names at the same path.
+    fn node(&self, key: &NodeKey, at_head: Option<&NodeKey>) -> Result<bool> {
+        if at_head == Some(key) {
+            return Ok(false);
+        }
+        let node = match self.store.get_node_option(key)? {
+            None => return Ok(true),
+            Some(Node::Null) => return Ok(false),
+            Some(Node::Leaf(leaf)) => return self.leaf(&leaf),
+            Some(Node::Internal(node)) => node,
+        };
+        let head_node = match at_head {
+            Some(key) => Some((key, referenced_node(self.store, key)?)),
+            None => None,
+        };
+        for (nibble, child) in node.children_sorted() {
+            let child = key.gen_child_node_key(child.version, nibble);
+            let mut bits = child.nibble_path().bits().zip(self.bit_path);
+            if !bits.all(|(bit, wanted)| bit == *wanted) {
+                continue;
+            }
+            let at_head = match &head_node {
+                Some((key, Node::Internal(node))) => node
+                    .children_sorted()
+                    .find(|(at, _)| at.as_usize() == nibble.as_usize())
+                    .map(|(at, child)| key.gen_child_node_key(child.version, at)),
+                _ => None,
+            };
+            if self.node(&child, at_head.as_ref())? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the value or blob of `leaf` is pruned: missing, unless the head
+    /// has the same leaf and misses it too.
+    fn leaf(&self, leaf: &LeafNode) -> Result<bool> {
+        if leaf_count_if_under(leaf, self.bit_path) == 0 || self.data_held(leaf, self.version)? {
+            return Ok(false);
+        }
+        let key = leaf.key_hash().0;
+        let bits: Vec<bool> = (0..256)
+            .map(|i| key[i / 8] >> (7 - i % 8) & 1 == 1)
+            .collect();
+        Ok(match descend_checked(self.store, self.head, &bits)? {
+            Some((_, Node::Leaf(now)))
+                if now.key_hash() == leaf.key_hash() && now.value_hash() == leaf.value_hash() =>
+            {
+                self.data_held(&now, self.head)?
+            }
+            _ => true,
+        })
+    }
+
+    fn data_held(&self, leaf: &LeafNode, version: u64) -> Result<bool> {
+        let Some(value) = self.store.get_value_option(version, leaf.key_hash())? else {
+            return Ok(false);
+        };
+        Ok(ValueHash::with::<Sha256>(&value) == leaf.value_hash()
+            && (self.blob_held)(&leaf.key_hash().0, version, &value)?)
+    }
 }
 
 /// The leaf count and summed leaf size under `bit_path` in one descent:
@@ -1634,7 +1713,7 @@ impl Forest {
         let mut cur_key = NodeKey::new(version, NibblePath::new(vec![]));
         let mut cur_node = match store.get_node_option(&cur_key)? {
             Some(n) => n,
-            None => return Err(anyhow::anyhow!("committed subtree root node is missing")),
+            None => return Err(crate::NotHeld("committed subtree root node is missing").into()),
         };
 
         // Descend `full` whole nibbles.
@@ -1731,6 +1810,37 @@ impl Forest {
             version = older;
         }
         Ok(None)
+    }
+
+    /// Whether a prune removed a part of the subtree at `bit_path` in
+    /// `version`: a node on the way to it or in it, or a leaf's value or blob
+    /// ([`BlobHeld`]). A held root does not tell, as a prune can stop at any
+    /// record, nor does a size, as it trusts the memo of a node whose child is
+    /// gone.
+    ///
+    /// Only what the tree at `head` no longer names is read, as a prune
+    /// removes nothing else, so this costs the changes since `version`. A
+    /// missing part the head names is damage: it is not reported here, and a
+    /// read of it fails. One on the way to a changed part is an error.
+    pub fn app_subtree_pruned(
+        &self,
+        app_address: &[u8],
+        phase: Phase,
+        version: u64,
+        head: u64,
+        bit_path: &[bool],
+        blob_held: BlobHeld<'_>,
+    ) -> Result<bool> {
+        let store = self.store(&TreeId::shard_phase(app_address, phase));
+        let root = |version| NodeKey::new(version, NibblePath::new(vec![]));
+        let walk = PrunedWalk {
+            store: &store,
+            version,
+            head,
+            bit_path,
+            blob_held,
+        };
+        walk.node(&root(version), Some(&root(head)))
     }
 
     /// The number of leaves under `bit_path` in the app's phase tree — the COUNT
@@ -2716,6 +2826,175 @@ mod tests {
         let newest = borsh::to_vec(&tree.node(1, &[0])).unwrap();
         tree.lose(b'n', &newest);
         assert!(search().is_err(), "HEAD-LOSS-READ-AS-PRUNED");
+    }
+
+    /// A subtree read reads its version's root node twice. A prune that
+    /// removes the version between the two leaves one not held, not a tree
+    /// that is damaged.
+    #[test]
+    fn a_version_pruned_while_its_root_is_read_is_not_held() {
+        const READS: usize = 200_000;
+        let tree = SizedTree::new();
+        let bits = [false; 4];
+        let app = SizedTree::APP;
+        let phase = SizedTree::PHASE;
+        let past = tree.forest.app_subtree_root(&app, phase, 0, &bits).unwrap();
+        tree.commit(1, [(0x00, Some(9))]);
+        let rows = || -> Vec<_> {
+            tree.db
+                .iterator(rocksdb::IteratorMode::Start)
+                .map(|row| row.unwrap())
+                .collect()
+        };
+        let prune = || {
+            tree.forest
+                .prune_shard_phase_batch(&app, phase, 1, None, 64, &|| false)
+                .unwrap()
+        };
+        let mut lost = rows();
+        assert!(prune().0 > 0, "premise: version 0 is pruned");
+        let kept = rows();
+        lost.retain(|row| !kept.contains(row));
+
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (mut held, mut gone) = (0, 0);
+        let untyped = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    for (key, value) in &lost {
+                        tree.db.put(key, value).unwrap();
+                    }
+                    prune();
+                }
+            });
+            let untyped = (0..READS).find_map(|read| {
+                match tree.forest.app_subtree_root_changed(&app, phase, 0, &bits) {
+                    Ok((root, _)) if root == past => held += 1,
+                    Ok(_) => gone += 1,
+                    Err(error) if error.is::<crate::NotHeld>() => {}
+                    Err(error) => return Some(format!("read {read}: {error}")),
+                }
+                None
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            untyped
+        });
+        assert_eq!(untyped, None, "PRUNED-ROOT-UNTYPED");
+        assert!(held > 0 && gone > 0, "premise: {held} held, {gone} gone");
+    }
+
+    /// The same of the head's own root node, lost between its two reads: no
+    /// prune removes it, so the search fails and does not call it pruned.
+    #[test]
+    fn a_head_that_loses_its_root_while_it_is_read_is_damage() {
+        const READS: usize = 200_000;
+        let tree = SizedTree::new();
+        let bits = [false; 4];
+        let app = SizedTree::APP;
+        let phase = SizedTree::PHASE;
+        let past = tree.forest.app_subtree_root(&app, phase, 0, &bits).unwrap();
+        tree.commit(1, [(0x00, Some(9))]);
+        let root = borsh::to_vec(&tree.node(1, &[])).unwrap();
+        let (key, value) = tree.lose(b'n', &root);
+
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let damage = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    tree.db.put(&key, &value).unwrap();
+                    tree.db.delete(&key).unwrap();
+                }
+            });
+            let damage = (0..READS).find_map(|_| {
+                tree.forest
+                    .app_subtree_version_of(&app, phase, 1, &bits, past, 720)
+                    .err()
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            damage
+        });
+        let damage = damage.expect("HEAD-ROOT-LOSS-READ-AS-PRUNED");
+        assert!(damage.to_string().contains("root node is missing"));
+    }
+
+    /// A part only an older version names is pruned once it is gone, though
+    /// the version's root and sizes are held. One the head names too is
+    /// damage, and so is a value whose leaf the head only moved.
+    #[test]
+    fn a_part_is_pruned_only_if_the_head_does_not_name_it() {
+        type Lose = fn(&SizedTree);
+        type Case<'a> = (&'a str, Lose, (u8, Option<u64>), &'a [bool], bool);
+        let app = SizedTree::APP;
+        let phase = SizedTree::PHASE;
+        fn lose_node(tree: &SizedTree, version: u64, path: &[usize]) {
+            let key = borsh::to_vec(&tree.node(version, path)).unwrap();
+            tree.lose(b'n', &key);
+        }
+        let lose_value: Lose = |tree| drop(tree.lose_leaf(0, true));
+        let (changed, removed) = ((0x00, Some(9)), (0x01, None));
+        let whole: &[bool] = &[];
+        let elsewhere: &[bool] = &[false, false, false, true];
+        // What is lost, the head's change, where the part is looked for, and
+        // whether it is pruned.
+        let cases: [Case; 8] = [
+            ("nothing", |_| {}, changed, whole, false),
+            ("a branch", |t| lose_node(t, 0, &[0]), changed, whole, true),
+            ("a leaf", |t| lose_node(t, 0, &[0, 0]), changed, whole, true),
+            ("a value", lose_value, changed, whole, true),
+            (
+                "a leaf elsewhere",
+                |t| lose_node(t, 0, &[0, 0]),
+                changed,
+                elsewhere,
+                false,
+            ),
+            (
+                "the head's leaf",
+                |t| lose_node(t, 0, &[0, 1]),
+                changed,
+                whole,
+                false,
+            ),
+            (
+                "the head's branch",
+                |t| lose_node(t, 0, &[1]),
+                changed,
+                whole,
+                false,
+            ),
+            ("a moved leaf's value", lose_value, removed, whole, false),
+        ];
+        for (what, lose, change, bits, pruned) in cases {
+            let tree = SizedTree::new();
+            tree.commit(1, [change]);
+            lose(&tree);
+            let found = tree
+                .forest
+                .app_subtree_pruned(&app, phase, 0, 1, bits, &|_, _, _| Ok(true));
+            let side = if pruned {
+                "PRUNED-PART-HELD"
+            } else {
+                "DAMAGE-PRUNED"
+            };
+            assert_eq!(found.unwrap(), pruned, "{side}: {what}");
+        }
+
+        // Of the blobs only a changed leaf's older one is read.
+        let tree = SizedTree::new();
+        tree.commit(1, [changed]);
+        let pruned = |held: BlobHeld| {
+            tree.forest
+                .app_subtree_pruned(&app, phase, 0, 1, whole, held)
+        };
+        let old_lost = pruned(&|key, version, _| Ok((key[0], version) != (0, 0)));
+        assert!(old_lost.unwrap(), "PRUNED-PART-HELD: a blob");
+        let others_lost = pruned(&|key, _, _| Ok(key[0] == 0));
+        assert!(!others_lost.unwrap(), "DAMAGE-PRUNED: blobs");
+
+        // A node of the head's own is missing on the way to the change.
+        lose_node(&tree, 1, &[0]);
+        let damage = pruned(&|_, _, _| Ok(true));
+        assert!(damage.is_err(), "DAMAGE-PRUNED: {damage:?}");
     }
 
     /// A size read over a lost node or value is as small as ever, but it is
