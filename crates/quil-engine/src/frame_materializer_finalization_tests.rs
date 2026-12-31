@@ -112,10 +112,16 @@ fn finalized_deployment_adopts_live_state_and_supports_the_next_frame_and_replay
     let current = rig.source.current_frame.as_ref().unwrap().clone();
     let registry = rig.source.eviction_registry.as_ref().unwrap().clone();
     let fee_manager = rig.source.execution_manager.clone();
-    rig.source.flag_prover_root_mismatch(ForkTarget {
-        root: vec![77; 32],
-        frame: 0,
-    });
+    rig.source.flag_prover_root_mismatch_at(
+        ForkTarget {
+            root: vec![77; 32],
+            frame: 0,
+        },
+        std::time::Instant::now()
+            .checked_sub(FORK_TARGET_AGE)
+            .unwrap(),
+    );
+    assert!(rig.source.fork_target().is_some(), "SETUP: due");
     let result = rig
         .executor
         .finalize_frame(&input, &rig.verifier)

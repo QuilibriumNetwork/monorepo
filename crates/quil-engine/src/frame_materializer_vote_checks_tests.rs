@@ -169,7 +169,7 @@ fn an_operation_an_ancestor_admits_is_checked_once_that_is_published() {
 
 /// A deployable token, a voter, and the two messages of a sender who deploys
 /// the token and mints on it.
-fn deploying() -> (Pair, Voter, [Vec<u8>; 2]) {
+pub(super) fn deploying() -> (Pair, Voter, [Vec<u8>; 2]) {
     let pair = Pair::new();
     let dir = tempfile::tempdir().unwrap();
     let rig = pair.rig(answering_worker(dir.path()));

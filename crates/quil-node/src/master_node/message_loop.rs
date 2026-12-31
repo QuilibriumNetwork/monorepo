@@ -3367,13 +3367,13 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                                     let crdt_for_bootstrap = exec_mgr_for_recv.crdt();
                                                     spawner.detach("prover-tree-bootstrap", async move {
                                                         // Pin sync against the most-recent verified
-                                                        // frame's prover_tree_commitment (when
+                                                        // frame's prover-tree roots (when
                                                         // available). Empty during bootstrap before
                                                         // any frame is stored.
-                                                        let expected_root = cs
+                                                        let pinned = cs
                                                             .get_latest_global_frame()
                                                             .ok()
-                                                            .and_then(|f| f.header.map(|h| h.prover_tree_commitment))
+                                                            .and_then(|f| f.header)
                                                             .unwrap_or_default();
                                                         // Onboarding: swap the ephemeral in-memory
                                                         // forest for the persistent RocksDB one (+ QUIL
@@ -3388,8 +3388,12 @@ pub(crate) fn spawn(sup: &mut Supervisor<anyhow::Error>, args: MessageLoopArgs) 
                                                         }
                                                         // Forest sync of the global prover shard
                                                         // (single-shard, all 4 phases + blobs).
-                                                        match crate::forest_sync::sync_single_shard_verified(
-                                                            &addr, &seed, crdt_for_bootstrap, &[0xffu8; 32], &expected_root,
+                                                        match crate::forest_sync::sync_shard_phases_verified(
+                                                            &addr, &seed, crdt_for_bootstrap, &[0xffu8; 32],
+                                                            crate::forest_sync::prover_tree_pins(
+                                                                &pinned.prover_tree_commitment,
+                                                                &pinned.prover_tree_aux_roots,
+                                                            ),
                                                         ).await {
                                                             Ok(conv) => {
                                                                 info!(addr = %addr, match_ok = conv.is_some(), "prover tree bootstrap synced");

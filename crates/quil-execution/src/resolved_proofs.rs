@@ -178,6 +178,28 @@ impl MissesScope {
         #[cfg(not(feature = "native-proof"))]
         Vec::new()
     }
+
+    /// End the scope: the proof the execution stopped at, alone. What its
+    /// pre-verification saw besides may be refused by state, unchecked.
+    pub fn stopped(self) -> Option<MissedProof> {
+        #[cfg(feature = "native-proof")]
+        {
+            let Misses { seen, stopped_at } = MISSES.take()?;
+            let (seen, operation) = (seen?, stopped_at?);
+            Some(MissedProof {
+                digest: operation_digest(&operation),
+                bytes: operation.1.len(),
+                proofs: ResolvedProofs {
+                    policy: seen.policy,
+                    worker: seen.worker.clone(),
+                    operations: vec![operation],
+                    left_out: false,
+                },
+            })
+        }
+        #[cfg(not(feature = "native-proof"))]
+        None
+    }
 }
 
 impl Drop for MissesScope {
@@ -383,6 +405,17 @@ impl ExecutionEngineManager {
             operations,
             left_out: false,
         })
+    }
+
+    /// Whether confidential proofs are verified by a worker process here.
+    /// Without one no verdict on them is kept.
+    pub fn has_proof_worker(&self) -> bool {
+        #[cfg(feature = "native-proof")]
+        {
+            self.token_verifier().is_some()
+        }
+        #[cfg(not(feature = "native-proof"))]
+        false
     }
 
     /// The token engine's policy and worker.

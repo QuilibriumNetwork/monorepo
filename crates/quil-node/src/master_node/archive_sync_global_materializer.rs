@@ -20,6 +20,8 @@ pub(super) struct GlobalMaterializer {
     pub(super) finalization:
         Arc<std::sync::OnceLock<Arc<quil_engine::global_finalization::GlobalFinalizationPipeline>>>,
     pub(super) ingest: Option<quil_engine::global_finalization::SequencedIngest>,
+    /// What `ingest` runs on, once it is built.
+    pub(super) app_ingest: AppIngestCell,
     pub(super) records: IngestRecords,
     /// [`RecordWait::floor_frame`].
     pub(super) record_floor: Option<u64>,
@@ -47,6 +49,7 @@ impl GlobalMaterializer {
             registry,
             finalization,
             ingest,
+            app_ingest,
             records,
             record_floor,
             materializer_probe,
@@ -87,6 +90,7 @@ impl GlobalMaterializer {
             }
             let pipeline = finalization.get().cloned();
             let ingest = ingest.clone();
+            let app_ingest = app_ingest.clone();
             let m = m.clone();
             let cov = cov.clone();
             let mc = mc.clone();
@@ -161,6 +165,12 @@ impl GlobalMaterializer {
                             &inventory,
                         );
                     }
+                };
+                // Stop at the frame above the cursor for `wait`, with its
+                // proof checks not reached: they do not hold it.
+                let ahead_of_proofs = |wait| {
+                    m.execution_stopped_ahead_of_proofs();
+                    Ok(Some(wait))
                 };
                 // SINGLE-WRITER, IN-ORDER catch-up. Apply
                 // `[last+1..=target]` strictly in order, reading
@@ -255,8 +265,16 @@ impl GlobalMaterializer {
                     }
                     match record_wait.holds(&m) {
                         Ok(false) => {}
-                        Ok(true) => break Ok(Some(RECORD_WAIT_POLL)),
+                        Ok(true) => break ahead_of_proofs(RECORD_WAIT_POLL),
                         Err(e) => break Err(e),
+                    }
+                    // A frame whose proof check is not done
+                    // is not read again until it is. No
+                    // attempt is counted and the node stays
+                    // up: the check's own retries do what a
+                    // restart would.
+                    if let Some(wait) = m.finalized_proof_wait() {
+                        break Ok(Some(wait));
                     }
                     if let Some(pipeline) = pipeline.as_ref() {
                         pipeline.prune_through(next - 1);
@@ -326,22 +344,39 @@ impl GlobalMaterializer {
                     // Never execute a body its header does not
                     // commit; retried, and warned, once a minute.
                     if execution_refuses(&frame) {
-                        break Ok(Some(std::time::Duration::from_secs(60)));
+                        break ahead_of_proofs(std::time::Duration::from_secs(60));
+                    }
+                    // Nor on a state its header refutes, for as
+                    // long as a pull may still replace that: the
+                    // pull adopts nothing below the cursor.
+                    if m.awaits_reconcile(&frame) {
+                        break ahead_of_proofs(quil_engine::frame_materializer::RECONCILE_WAIT_POLL);
                     }
                     // The application frames this frame rewards
                     // must be ingested first, on every path.
                     if let Some(ingest) = ingest.as_ref() {
                         probe::step(ProbeSection::MaterializerIngest);
+                        // One not built yet says nothing about the frame;
+                        // a startup that goes on builds it.
+                        let built = app_ingest.get().is_some();
                         let ready = ingest(&frame);
                         catch_up.note_ingest(std::time::Instant::now(), matches!(ready, Ok(true)));
                         match ready {
                             Ok(true) => quil_engine::bounded_warn::note_retry(FRAME_INGEST, frame_number, None::<&quil_types::error::QuilError>),
-                            Ok(false) => break Ok(Some(std::time::Duration::from_secs(1))),
+                            Ok(false) => {
+                                let wait = std::time::Duration::from_secs(1);
+                                break if built { ahead_of_proofs(wait) } else { Ok(Some(wait)) };
+                            }
                             Err(error) => {
                                 quil_engine::bounded_warn::note_retry(FRAME_INGEST, frame_number, Some(&error));
-                                break Ok(Some(std::time::Duration::from_secs(5)));
+                                break ahead_of_proofs(std::time::Duration::from_secs(5));
                             }
                         }
+                    }
+                    // Its proof verdicts next, while no lock
+                    // of execution is held.
+                    if m.awaits_finalized_proofs(&frame) {
+                        break Ok(Some(quil_engine::frame_materializer::PROOF_WAIT_POLL));
                     }
                     // Refresh halt durations right before
                     // materialize so the eviction step inside
@@ -386,6 +421,9 @@ impl GlobalMaterializer {
                             Some(CanonicalAttempt::Replayed) => {
                                 summary.record(ExecutionPath::Replayed);
                                 continue;
+                            }
+                            Some(CanonicalAttempt::Unverified) => {
+                                break Ok(Some(quil_engine::frame_materializer::PROOF_WAIT_POLL));
                             }
                             Some(CanonicalAttempt::Unavailable(error)) => {
                                 match record_wait.holds(&m) {
@@ -530,3 +568,6 @@ impl GlobalMaterializer {
 #[cfg(test)]
 #[path = "archive_sync_global_materializer_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "archive_sync_global_materializer_wait_tests.rs"]
+mod wait_tests;

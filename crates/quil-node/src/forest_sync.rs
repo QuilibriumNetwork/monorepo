@@ -67,6 +67,20 @@ pub(crate) fn phase_anchor(root: &[u8]) -> Result<Option<[u8; 32]>> {
     })
 }
 
+/// The root each phase of the GLOBAL prover tree is pinned to by a header
+/// committing `root` and `aux`, its `prover_tree_aux_roots`: phases 1 and 3
+/// where it commits one. Phase 2, the denormalized allocation index, is
+/// committed by no header. Empty: unpinned.
+pub(crate) fn prover_tree_pins<'a>(root: &'a [u8], aux: &'a [Vec<u8>]) -> [&'a [u8]; 4] {
+    let pin = |index: usize| -> &'a [u8] {
+        aux.get(index)
+            .filter(|_| !root.is_empty())
+            .filter(|committed| committed.len() == 32)
+            .map_or(&[], Vec::as_slice)
+    };
+    [root, pin(0), &[], pin(2)]
+}
+
 #[async_trait::async_trait]
 trait PhaseSourceLookup {
     async fn head(&mut self, shard: &[u8], phase: u32) -> Result<Option<(u64, Vec<u8>)>>;
@@ -110,6 +124,8 @@ impl PhaseSourceLookup for ArchiveClient {
 #[derive(Debug, PartialEq)]
 enum PhaseSource {
     Empty,
+    /// This node already holds the committed phase, whole.
+    Held,
     Tree {
         version: u64,
         root: [u8; 32],
@@ -157,6 +173,9 @@ async fn resolve_phase_source(
                     }));
                 }
             }
+            if shard == PROVER_SHARD.as_slice() && holds_whole_phase(crdt, shard, phase, anchor)? {
+                return Ok(Some(PhaseSource::Held));
+            }
         }
         return Ok(None);
     }
@@ -172,6 +191,51 @@ async fn resolve_phase_source(
             }))
         }
     }
+}
+
+/// Whether this node's `phase` has `root` and no interrupted sync left part of
+/// it uninstalled.
+fn holds_whole_phase(
+    crdt: &quil_hypergraph::HypergraphCrdt,
+    shard: &[u8],
+    phase: u32,
+    root: [u8; 32],
+) -> Result<bool> {
+    Ok(
+        crdt.current_forest_phase_root(shard, phase as usize)? == root
+            && !crdt
+                .incomplete_scopes(shard, &[])?
+                .iter()
+                .any(|(scope, _)| u32::from(*scope) == phase),
+    )
+}
+
+/// The first auxiliary phase of the GLOBAL prover tree pinned to a root that
+/// `source` cannot serve and this node does not hold. Asked before phase 0
+/// installs, so that a refusal leaves the tree as it was. An empty root needs
+/// no source.
+async fn unserved_pinned_phase(
+    source: &mut impl PhaseSourceLookup,
+    crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
+    shard: &[u8],
+    expected: [&[u8]; 4],
+) -> Result<Option<u32>> {
+    if shard != PROVER_SHARD.as_slice() {
+        return Ok(None);
+    }
+    for phase in 1u32..4 {
+        let root = expected[phase as usize];
+        if root.is_empty() || is_empty_phase_root(root) {
+            continue;
+        }
+        if resolve_phase_source(source, crdt, shard, phase, root)
+            .await?
+            .is_none()
+        {
+            return Ok(Some(phase));
+        }
+    }
+    Ok(None)
 }
 
 /// The source holds nothing in `phase`: in step when the local tree is empty
@@ -1066,10 +1130,9 @@ pub async fn sync_subtree_one_phase(
 
 /// Sync a SINGLE-shard forest tree (all four phases + blobs) from `addr`,
 /// anchoring ONLY phase 0 to `expected_va_root` (empty ⇒ trust the peer's latest
-/// snapshot). A thin wrapper over [`sync_shard_phases_verified`] — correct for
-/// the global prover tree (`[0xff; 32]`), whose phases 1-3 never change
-/// (allocations use delete-free `Historic` reassignment, not removes), so pinning
-/// only phase 0 keeps the whole tree consistent. Returns `Some(global_frame)`
+/// snapshot). A thin wrapper over [`sync_shard_phases_verified`]: phases 1-3 are
+/// the peer's word. A header of the global prover tree (`[0xff; 32]`) commits
+/// phases 1 and 3 too: a pull pinned to one uses [`prover_tree_pins`]. Returns `Some(global_frame)`
 /// (the frame the verified state is at, for cursor pinning) or `None` (retry).
 pub async fn sync_single_shard_verified(
     addr: &str,
@@ -1088,8 +1151,8 @@ pub async fn sync_single_shard_verified(
     .await
 }
 
-/// [`sync_single_shard_verified`] of the GLOBAL prover tree, pinned to
-/// `expected_va_root`, its archive reads and blob fetches counted in `pace`
+/// [`sync_shard_phases_verified`] of the GLOBAL prover tree, pinned to
+/// `expected` ([`prover_tree_pins`]), its archive reads and blob fetches counted in `pace`
 /// and failing once `pace` gives up on the archive
 /// ([`crate::archive_pace`]); chunks installed before that stay.
 ///
@@ -1104,7 +1167,7 @@ pub async fn sync_prover_tree_paced(
     addr: &str,
     falcon_signing_key: &[u8],
     crdt: Arc<quil_hypergraph::HypergraphCrdt>,
-    expected_va_root: &[u8],
+    expected: [&[u8]; 4],
     hold_view: bool,
     pace: Arc<PeerPace>,
 ) -> Result<Option<u64>> {
@@ -1113,7 +1176,7 @@ pub async fn sync_prover_tree_paced(
         falcon_signing_key,
         crdt,
         &PROVER_SHARD,
-        [expected_va_root, &[], &[], &[]],
+        expected,
         hold_view,
         Some(&pace),
         None,
@@ -1142,7 +1205,9 @@ pub async fn sync_prover_tree_paced(
 /// pruned/never-had it ⇒ retry another peer. An auxiliary phase (1-3) whose anchor
 /// is not in the version index but EQUALS the peer's current head is an
 /// empty/unchanged tree (its root was never separately committed) — sync the head;
-/// any other miss fails.
+/// any other miss fails, except that a phase of the prover tree this node already
+/// holds at its anchor needs no peer. The prover tree's anchored auxiliary phases
+/// are looked up before phase 0 installs.
 pub async fn sync_shard_phases_verified(
     addr: &str,
     falcon_signing_key: &[u8],
@@ -1226,6 +1291,12 @@ pub(crate) async fn sync_shard_phases_on(
     // `resolve_root`); 0 when phase 0 is unanchored (bootstrap/trust sync).
     let mut pinned_frame: u64 = 0;
     let mut reached = [[0u8; 32]; 4];
+    if let Some(phase) = unserved_pinned_phase(&mut client, &crdt, shard_id, expected).await? {
+        info!(phase, shard = %hex::encode(shard_id), anchor = %hex::encode(expected[phase as usize]),
+            reason = "the archive does not hold the committed version of this phase",
+            "this archive cannot serve the shard tree this node needs; trying another archive");
+        return Ok(Err(Failure::NotHeld));
+    }
     for phase in 0u32..4 {
         let exp = expected[phase as usize];
         if pinned_only && exp.is_empty() {
@@ -1351,6 +1422,10 @@ pub async fn pull_shard_from_peer(
     }
     Ok(synced)
 }
+
+#[cfg(test)]
+#[path = "forest_sync_pinned_phase_tests.rs"]
+mod pinned_phase_tests;
 
 #[cfg(test)]
 mod tests {

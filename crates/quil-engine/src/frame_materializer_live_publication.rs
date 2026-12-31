@@ -10,6 +10,10 @@ pub enum CanonicalAttempt {
     Replayed,
     /// Not published; nothing changed. The caller may use the in-place path.
     Unavailable(QuilError),
+    /// Not published: the frame waits for a proof verdict
+    /// ([`FrameMaterializer::finalized_proof_wait`]). The in-place path would
+    /// run the check under the frame lock.
+    Unverified,
 }
 
 impl FrameMaterializer {
@@ -86,6 +90,7 @@ impl FrameMaterializer {
         match attempt {
             Ok(Some(result)) => CanonicalAttempt::Published(result),
             Ok(None) => CanonicalAttempt::Replayed,
+            Err(error) if self.stopped_unverified(number, &error) => CanonicalAttempt::Unverified,
             Err(error) => CanonicalAttempt::Unavailable(error),
         }
     }
@@ -191,6 +196,8 @@ impl FrameMaterializer {
                 .as_ref()
                 .map_or(0, |header| header.frame_number),
         );
+        // Asked before the capture: the publication holds the engines locked.
+        let proof_worker = self.execution_manager.has_proof_worker();
         let capture_started = std::time::Instant::now();
         let captured = self.capture_execution_branch_with(
             limits,
@@ -231,7 +238,25 @@ impl FrameMaterializer {
             clock.put_global_clock_frame(frame, txn.as_ref())?;
             txn.commit()?;
         }
-        let result = branch.materialize(frame)?;
+        // An operation without a verdict stops the attempt, which holds the
+        // locks a check would keep: the gate ahead of it lets through only
+        // what this state refuses, which an earlier operation may lift.
+        // Without a proof worker no verdict would come to wait for.
+        let recorded = proof_worker.then(quil_execution::manager::recorded_misses_scope);
+        let result = match (branch.materialize(frame), recorded) {
+            (Err(error), Some(recorded))
+                if quil_execution::manager::is_not_verified_here_yet(&error) =>
+            {
+                if let (Some(stopped), Some(header)) = (recorded.stopped(), &frame.header) {
+                    self.await_stopped_proof(header.frame_number, stopped);
+                }
+                return Err(error);
+            }
+            (executed, recorded) => {
+                drop(recorded);
+                executed?
+            }
+        };
         #[cfg(test)]
         crate::frame_materializer::tests::observe_frame_lock(
             "after the branch's execution",
@@ -270,9 +295,6 @@ impl FrameMaterializer {
             .materializer
             .prover_root_verified_frame
             .load(Ordering::Relaxed);
-        let mut fork_target = quil_types::lock_patience::Patience::new()
-            .write("fork diagnostics", &self.fork_target)
-            .ok_or_else(|| unavailable("canonical fork diagnostics are busy or poisoned"))?;
         let mut snapshot = self.hypergraph.prepare_snapshot_publication(
             result.prover_root.to_vec(),
             // Forest versions represent the pre-state of the following frame.
@@ -295,10 +317,10 @@ impl FrameMaterializer {
         timing.mark("prepare snapshot");
         publication.publish(&mut branch.execution, context, registry, |read_view| {
             *coverage = private_coverage;
-            *fork_target = None;
             self.last_eviction_pass_epoch.store(epoch, Ordering::SeqCst);
             self.prover_root_synced.store(synced, Ordering::Relaxed);
             self.prover_root_mismatch.store(mismatch, Ordering::Relaxed);
+            self.prover_aux_mismatch.store(false, Ordering::Relaxed);
             self.prover_root_verified_frame
                 .store(verified, Ordering::Relaxed);
             self.last_materialized_frame.store(number, Ordering::SeqCst);
@@ -308,7 +330,6 @@ impl FrameMaterializer {
         // Observer callbacks may read engines, roots, clocks and the cursor.
         // Release every internal barrier before invoking them.
         drop(snapshot);
-        drop(fork_target);
         drop(status);
         drop(coverage);
         drop(publication);

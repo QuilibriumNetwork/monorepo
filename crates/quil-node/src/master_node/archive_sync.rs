@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use quil_engine::frame_materializer::ForkTarget;
+use quil_engine::frame_materializer::{DueForkTarget, ForkTarget};
 use quil_types::thread_probe::{self as probe, Section as ProbeSection};
 use tracing::{debug, info, warn};
 
@@ -38,8 +38,11 @@ struct RegistrySyncAnchor {
     /// The frame whose state `root` is, as the latest stored header commits it.
     cursor: Option<u64>,
     /// The frame whose state `root` is, on that header's word or, for a fork
-    /// target it does not cite, the proposal's.
+    /// target, the proposal's.
     synced: Option<u64>,
+    /// The auxiliary prover-tree roots that header commits with `root`; none
+    /// for a fork target. A proposal's own are never taken.
+    aux: Vec<Vec<u8>>,
 }
 
 impl RegistrySyncAnchor {
@@ -69,15 +72,29 @@ impl RegistrySyncAnchor {
             .unwrap_or_default();
         // A fork target without a matching authenticated header provides no
         // frame citation. Empty-root bootstrap likewise authenticates none.
-        let cursor = header
-            .filter(|header| !root.is_empty() && header.prover_tree_commitment == root)
+        let citing =
+            header.filter(|header| !root.is_empty() && header.prover_tree_commitment == root);
+        let cursor = citing
+            .as_ref()
             .map(|header| header.frame_number.saturating_sub(1));
-        let synced = cursor.or(target.map(|target| target.frame));
+        // A target left here is of a later frame than the header's state, also
+        // where that frame changed nothing and both name one root. The header's
+        // auxiliary roots are not of that frame then.
+        let synced = target.as_ref().map(|target| target.frame).or(cursor);
         Self {
             root,
             cursor,
             synced,
+            aux: citing
+                .filter(|_| target.is_none())
+                .map(|header| header.prover_tree_aux_roots)
+                .unwrap_or_default(),
         }
+    }
+
+    /// The root each phase of the pull is pinned to.
+    fn pins(&self) -> [&[u8]; 4] {
+        crate::forest_sync::prover_tree_pins(&self.root, &self.aux)
     }
 }
 
@@ -479,12 +496,16 @@ async fn settle_verified_sync(
 /// `refresh` is enabled checks for early pulls; its periodic pull waits for a
 /// session pass it would end just short of (`ViewRefresh::holds`). `clock`
 /// holds the received GLOBAL headers and, on a regular node, the cursor of the
-/// committed view the last verified pull recorded.
+/// committed view the last verified pull recorded. The periodic pull also runs,
+/// once a frame number, as soon as `materializer` may pull a refused proposal's
+/// state, and once a minute while a frame waits for the prover tree its header
+/// commits; neither waits for a session pass.
 async fn next_prover_tree_pull(
     periodic: &mut tokio::time::Interval,
     check: &mut tokio::time::Interval,
     refresh: &quil_engine::global_view_refresh::ViewRefresh,
     clock: &quil_store::RocksClockStore,
+    materializer: Option<&quil_engine::frame_materializer::FrameMaterializer>,
 ) -> Option<quil_engine::global_view_refresh::EarlyPull> {
     use quil_engine::global_view_refresh::Decision;
     let enabled = refresh.enabled();
@@ -505,7 +526,18 @@ async fn next_prover_tree_pull(
                 }
                 held = true;
             }
-            _ = check.tick(), if enabled => {
+            _ = check.tick(), if enabled || materializer.is_some() => {
+                let now = std::time::Instant::now();
+                // Both are taken: one pull serves them.
+                if materializer
+                    .is_some_and(|m| m.take_fork_target_wake(now) | m.take_reconcile_wake(now))
+                {
+                    periodic.reset();
+                    return None;
+                }
+                if !enabled {
+                    continue;
+                }
                 let head = latest();
                 let view = clock.get_global_materialized_cursor();
                 match refresh.decide(view, head, std::time::Instant::now()) {
@@ -984,6 +1016,23 @@ fn execution_record_gaps(clock: &quil_store::RocksClockStore, floor_frame: u64) 
         next = FROZEN_ERA_RECOVERY_CUTOFF;
     }
     clock.find_global_frame_record_gaps_within(next.max(floor_frame), window, EXECUTION_GAP_PASS)
+}
+
+/// The frame whose proof check GLOBAL execution waits for, if the clock has
+/// every record a gap window above the cursor: no backfill would help it.
+fn proof_wait_alone(
+    clock: &quil_store::RocksClockStore,
+    materializer: Option<&quil_engine::frame_materializer::FrameMaterializer>,
+) -> Option<u64> {
+    let materializer = materializer?;
+    let frame = materializer.proof_awaited_frame()?;
+    let head = clock.get_latest_frame_number()?;
+    let next = materializer.last_materialized_frame() + 1;
+    let last = head.min(next.saturating_add(archive_gap_window()));
+    clock
+        .find_global_frame_record_gaps_within(next, last, 1)
+        .is_empty()
+        .then_some(frame)
 }
 
 /// The holes at or below the execution cursor that a message may still anchor
@@ -1642,6 +1691,10 @@ enum ReconcileRefusal {
     /// The state to adopt is of a frame above the stored head: `from..=to`
     /// are still to arrive, and the grid check needs them.
     Awaits { cursor: u64, from: u64, to: u64 },
+    /// The state to pull is of `to`, below the cursor, and would not be
+    /// adopted. The next GLOBAL frame commits the cursor's state and waits for
+    /// its pull; while none finalizes, a refused proposal names that state.
+    Behind { cursor: u64, to: u64 },
     /// Adopting `to` would skip a shard-grid change, or a frame that cannot
     /// be checked for one.
     GridChange {
@@ -1671,6 +1724,25 @@ impl ReconcileRefusal {
                         "reconcile: the state to adopt is of a GLOBAL frame not stored \
                          yet; the prover tree is not pulled until the awaited frames are \
                          stored and checked for shard-grid changes",
+                    );
+                }
+            }
+            Self::Behind { cursor, to } => {
+                if let Some(attempts) = quil_engine::bounded_warn::due(
+                    "reconcile: the committed state is below the cursor",
+                    &[],
+                    &[],
+                ) {
+                    warn!(
+                        attempts,
+                        cursor,
+                        to,
+                        scope = "this node",
+                        action = "none once the next GLOBAL frame arrives; if this repeats, \
+                                  check that this archive receives GLOBAL frames",
+                        "reconcile: the latest GLOBAL header commits a state below the \
+                         frames executed here; the prover tree is pulled when a later one, \
+                         or a refused proposal held long enough, names the state to adopt",
                     );
                 }
             }
@@ -1704,6 +1776,9 @@ async fn checked_pull_anchor(
         return Ok(anchor);
     };
     let cursor = m.last_materialized_frame();
+    if to < cursor {
+        return Err(ReconcileRefusal::Behind { cursor, to });
+    }
     let clock = clock.clone();
     tokio::task::spawn_blocking(move || {
         let stored = clock.get_latest_frame_number().unwrap_or(0);
@@ -1732,17 +1807,21 @@ async fn checked_pull_anchor(
 }
 
 /// What a cycle of the prover-tree pull does, before any grid check.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ProverTreePull {
     /// An archive whose prover root matches the network: nothing to pull.
     Healthy,
-    /// GLOBAL execution holds this frame, at its epoch boundary pass or by
-    /// its unfinished-execution marker: its recovery runs on the state its
-    /// batch committed, and a synced head would not be adopted, so nothing is
-    /// pulled. The pull resumes at the first cycle after the hold ends.
+    /// GLOBAL execution holds this frame, at its epoch boundary pass, by its
+    /// unfinished-execution marker or for a proof check: it executes, or its
+    /// recovery runs, on the state here, which a pull would replace, so nothing
+    /// is pulled. The pull resumes at the first cycle after the hold ends.
     Held(u64),
-    /// Pull, reconciling a mismatched prover root on an archive.
-    Pull { mismatch_recovery: bool },
+    /// Pull, reconciling a mismatched prover root on an archive, toward `fork`
+    /// where a refused proposal's state is due and no header is newer.
+    Pull {
+        mismatch_recovery: bool,
+        fork: Option<DueForkTarget>,
+    },
 }
 
 /// The pull of this cycle on a node whose materializer is `materializer`.
@@ -1750,14 +1829,70 @@ fn prover_tree_pull(
     materializer: Option<&quil_engine::frame_materializer::FrameMaterializer>,
     archive_mode: bool,
 ) -> ProverTreePull {
-    let mismatch_recovery = materializer.is_some_and(|m| m.prover_root_mismatch_detected());
+    prover_tree_pull_at(materializer, archive_mode, std::time::Instant::now())
+}
+
+/// [`prover_tree_pull`] at `now`. A refused proposal's state still held back
+/// is no mismatch: only a finalized header or a due state is one.
+fn prover_tree_pull_at(
+    materializer: Option<&quil_engine::frame_materializer::FrameMaterializer>,
+    archive_mode: bool,
+    now: std::time::Instant,
+) -> ProverTreePull {
+    let fork = materializer.and_then(|m| m.due_fork_target(now));
+    let mismatch_recovery =
+        fork.is_some() || materializer.is_some_and(|m| m.prover_root_mismatch_detected());
     if archive_mode && !mismatch_recovery {
         return ProverTreePull::Healthy;
     }
     match materializer.and_then(|m| m.execution_held_frame()) {
         Some(held) => ProverTreePull::Held(held),
-        None => ProverTreePull::Pull { mismatch_recovery },
+        None => ProverTreePull::Pull {
+            mismatch_recovery,
+            fork,
+        },
     }
+}
+
+/// Whether a frame finalized since `fork` was found due, so that `anchor` is
+/// a header's state, and no header proves a mismatch to reconcile.
+fn fork_settled(
+    m: &quil_engine::frame_materializer::FrameMaterializer,
+    fork: &DueForkTarget,
+    anchor: &RegistrySyncAnchor,
+) -> bool {
+    anchor.root != fork.target.root && !m.prover_root_mismatch_detected()
+}
+
+/// Log the start of a pull toward `due`, a refused proposal's state, unless
+/// `anchor` follows a header finalized since.
+fn log_fork_pull(registry_sync: u64, due: &DueForkTarget, anchor: &RegistrySyncAnchor) {
+    if anchor.root != due.target.root {
+        return;
+    }
+    info!(
+        registry_sync,
+        frame = due.target.frame.saturating_add(1),
+        age_secs = due.age.as_secs(),
+        highest_finalized = due.finalized,
+        root = hex::encode(&anchor.root),
+        "pulling the prover root of a refused GLOBAL proposal: no GLOBAL frame \
+         finalized at its number since it was first refused"
+    );
+}
+
+/// One pull of the prover tree from `addr`, pinned to every root `anchor`
+/// commits.
+async fn pull_anchored(
+    addr: &str,
+    key: &[u8],
+    crdt: Arc<quil_hypergraph::HypergraphCrdt>,
+    anchor: &RegistrySyncAnchor,
+    record_view: bool,
+    pace: Arc<quil_rpc::sync_pace::PeerPace>,
+) -> quil_types::error::Result<Option<u64>> {
+    crate::forest_sync::sync_prover_tree_paced(addr, key, crdt, anchor.pins(), record_view, pace)
+        .await
 }
 
 /// Adopt the frame whose state a verified reconcile pinned to `anchor`
@@ -1770,7 +1905,7 @@ fn adopt_synced_state(
     anchor: &RegistrySyncAnchor,
 ) {
     if let Some(head) = anchor.synced {
-        return adopt_synced_head(m, head);
+        return adopt_synced_head(m, head, anchor.pins());
     }
     if let Some(attempts) =
         quil_engine::bounded_warn::due("reconcile: the synced state names no frame", &[], &[])
@@ -1788,13 +1923,40 @@ fn adopt_synced_state(
     }
 }
 
-/// Adopt `head`, the frame a verified prover-tree reconcile synced to
+/// Adopt `head`, the frame a verified prover-tree reconcile pinned to `pins`
+/// synced to
 /// ([`quil_engine::frame_materializer::FrameMaterializer::adopt_reconciled_head`]).
-/// While GLOBAL execution holds a frame nothing is adopted and the mismatch
-/// stays, so the next cycle after the hold reconciles again.
-fn adopt_synced_head(m: &quil_engine::frame_materializer::FrameMaterializer, head: u64) {
+/// Refused, nothing is adopted and the mismatch stays, so a later cycle
+/// reconciles again.
+fn adopt_synced_head(
+    m: &quil_engine::frame_materializer::FrameMaterializer,
+    head: u64,
+    pins: [&[u8]; 4],
+) {
     use quil_engine::frame_materializer::ReconciledHead;
-    match m.adopt_reconciled_head(head) {
+    let not_adopted = |cursor, reason| {
+        if let Some(attempts) =
+            quil_engine::bounded_warn::due("reconcile: the synced head is not adopted", &[], &[])
+        {
+            warn!(
+                attempts,
+                head,
+                cursor,
+                reason,
+                scope = "this node",
+                action = "none; a later cycle reconciles again",
+                "reconcile: GLOBAL execution moved on during the pull; the synced head \
+                 is not adopted",
+            );
+        }
+    };
+    match m.adopt_reconciled_head(head, pins) {
+        Ok(ReconciledHead::Behind { cursor }) => {
+            not_adopted(cursor, "a later frame executed before the adoption")
+        }
+        Ok(ReconciledHead::Replaced { cursor }) => {
+            not_adopted(cursor, "the prover tree is no longer the synced one")
+        }
         Ok(ReconciledHead::Held(held)) => {
             if let Some(attempts) = quil_engine::bounded_warn::due(
                 "reconcile: GLOBAL execution holds a frame",
@@ -1806,8 +1968,8 @@ fn adopt_synced_head(m: &quil_engine::frame_materializer::FrameMaterializer, hea
                     held,
                     head,
                     scope = "this node",
-                    action = "none while the held frame's retries are logged; \
-                              else see its recovery error",
+                    action = "none while the held frame's retries or its proof \
+                              check's wait are logged; else see its recovery error",
                     "reconcile: GLOBAL execution holds a frame; the synced \
                      head is not adopted until the hold ends, and the \
                      next cycle reconciles again",
@@ -3241,19 +3403,19 @@ async fn run_state_jump(
             // A forged prover tree would otherwise be written to local state and the
             // cursor advanced past it (suppressing re-materialization), poisoning
             // seniority / committee membership / reward balances until the periodic
-            // verified reconcile. `sync_single_shard_verified` returns `None` when the
+            // verified reconcile. `sync_shard_phases_verified` returns `None` when the
             // peer can't serve the anchored version → try another peer (a
             // partial/forged jump must NOT be committed). On success it returns the
             // frame `G` the anchored (pre-N) tree corresponds to — `anchor` binds
             // `prover_root_at(N-1)`, so `G == target - 1` — and the cursor is pinned
             // there so startup RE-MATERIALIZES frame `target` forward from the
             // authenticated pre-state (rather than skipping it, which would fork).
-            let prover_pinned_frame = match crate::forest_sync::sync_single_shard_verified(
+            let prover_pinned_frame = match crate::forest_sync::sync_shard_phases_verified(
                 &addr,
                 &seed,
                 crdt.clone(),
                 &[0xffu8; 32],
-                &anchor,
+                crate::forest_sync::prover_tree_pins(&anchor, &hdr.prover_tree_aux_roots),
             )
             .await
             {
@@ -5856,6 +6018,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             let sync_consensus_finalized = consensus_finalized.clone();
             let sync_finalization = global_finalization.clone();
             let sync_ingest = sequenced_ingest.clone();
+            let sync_app_ingest = app_ingest.clone();
             let sync_ingest_records = ingest_records.clone();
             let sync_bodies = body_availability.clone();
             let sync_fetch = body_fetch.clone();
@@ -6184,6 +6347,12 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                             break;
                                         }
                                     }
+                                    // Its proof verdicts next: startup does not
+                                    // wait for a check.
+                                    if m.awaits_finalized_proofs(&frame) {
+                                        info!(frame = n, "startup re-materialize: a proof check is not done — the live worker continues from here");
+                                        break;
+                                    }
                                     let now = std::time::Instant::now();
                                     catch_up.observe_and_log(now, n - 1, canonical_head, m.execution_counts());
                                     summary.observe_and_log(now, n - 1, canonical_head);
@@ -6206,6 +6375,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 summary.record(ExecutionPath::Replayed);
                                                 continue;
                                             }
+                                            Some(CanonicalAttempt::Unverified) => break,
                                             Some(CanonicalAttempt::Unavailable(error)) => match record_wait.holds(&m) {
                                                 Ok(true) => break,
                                                 Err(error) => {
@@ -6615,6 +6785,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             registry: sync_pr.clone(),
                             finalization: sync_finalization.clone(),
                             ingest,
+                            app_ingest: sync_app_ingest.clone(),
                             records: sync_ingest_records.clone(),
                             record_floor: sync_archive_mode
                                 .then(|| gap_backfill_floor(network as u32)),
@@ -6674,6 +6845,14 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 if previous.is_none() || executed == previous {
                                     if let (Some(last), Some(executed)) = (previous, executed) {
                                         let canonical = gap_cs.get_latest_frame_number().unwrap_or(0);
+                                        if let Some(frame) = proof_wait_alone(&gap_cs, materializer.as_deref()) {
+                                            warn!(executed, canonical, frame,
+                                                "GLOBAL execution waits for a proof check, not for a frame record; its own lines say how long and why");
+                                            tokio::select! {
+                                                _ = gap_cancel.cancelled() => return Ok(()),
+                                                _ = tokio::time::sleep(RUNTIME_GAP_CHECK) => continue,
+                                            }
+                                        }
                                         if execution_stalled_behind(last, executed, canonical) {
                                             warn!(executed, canonical,
                                                 "GLOBAL execution stalled behind the canonical head; backfilling frame-record holes");
@@ -7201,10 +7380,10 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 resolve_peer,
                                                 storage_directory: sync_cw_storage_dir.clone(),
                                                 // Route vote-time FORK detection to
-                                                // the SAME materializer flag the
-                                                // reconcile loop reads (`sync_mat` is
-                                                // a clone of this Arc), so a fork that
-                                                // halts consensus still wakes the
+                                                // the SAME materializer the reconcile
+                                                // loop reads (`sync_mat` is a clone of
+                                                // this Arc), so a fork that keeps
+                                                // consensus halted still wakes the
                                                 // archive prover-tree reconcile.
                                                 on_prover_fork: frame_materializer
                                                     .clone()
@@ -7367,6 +7546,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     tokio::select! {
                         early = next_prover_tree_pull(
                             &mut interval, &mut early_check, &early_refresh, sync_cs.as_ref(),
+                            sync_mat.as_deref().filter(|_| sync_archive_mode),
                         ) => {
                             let pull_started = std::time::Instant::now();
                             // Archives have full history locally — a HEALTHY
@@ -7388,21 +7568,23 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             // A frame held at its epoch boundary pass, or by its
                             // unfinished-execution marker, is recovered on the state
                             // its batch committed; a pull now would change that state
-                            // under it, and its head would not be adopted. The
-                            // reconcile resumes at the first cycle after the hold ends.
-                            let mismatch_recovery = match prover_tree_pull(sync_mat.as_deref(), sync_archive_mode) {
+                            // under it, and its head would not be adopted. Nor
+                            // under a frame that waits for a proof check: a pull
+                            // would pass over it unexecuted. The reconcile
+                            // resumes at the first cycle after the hold ends.
+                            let (mismatch_recovery, fork) = match prover_tree_pull(sync_mat.as_deref(), sync_archive_mode) {
                                 ProverTreePull::Healthy => continue,
                                 ProverTreePull::Held(held) => {
                                     if let Some(attempts) = quil_engine::bounded_warn::due("reconcile: waits for a held boundary frame", &[], &[]) {
                                         warn!(attempts, held, scope = "this node",
-                                            action = "none while the held frame's retries are logged; \
-                                                      else see its recovery error",
-                                            "reconcile: GLOBAL execution holds a frame, at its epoch boundary pass or \
-                                             by an unfinished execution; the prover tree is not pulled until the hold ends");
+                                            action = "none while the held frame's retries or its proof check's wait are \
+                                                      logged; else see its recovery error",
+                                            "reconcile: GLOBAL execution holds a frame, at its epoch boundary pass, \
+                                             by an unfinished execution or for a proof check; the prover tree is not pulled until the hold ends");
                                     }
                                     continue;
                                 }
-                                ProverTreePull::Pull { mismatch_recovery } => mismatch_recovery,
+                                ProverTreePull::Pull { mismatch_recovery, fork } => (mismatch_recovery, fork),
                             };
                             if sync_archive_mode && mismatch_recovery {
                                 if let Some(attempts) = quil_engine::bounded_warn::due("archive prover root diverged from network", &[], &[]) {
@@ -7429,14 +7611,14 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             // trusts archives are honest — the durable safeguard is #1
                             // (verify prover root BEFORE signing), which HALTS a future
                             // fork rather than letting it persist silently.
-                            // Target the DECLARED root #1 is nullifying against (the
-                            // proposers' lineage, set via the FORK callback) — a
-                            // forked OUTLIER must converge to the proposers, whose
-                            // root NO local finalized header holds (exactly the
-                            // "no reachable peer holds the finalized prover root"
-                            // case we hit). Fall back to the latest-finalized
-                            // commitment when no fork target is recorded yet
-                            // (bootstrap / healthy node).
+                            // While GLOBAL stays stopped, target the DECLARED root
+                            // #1 is nullifying against (the proposers' lineage, via
+                            // the FORK callback) — a forked OUTLIER must converge to
+                            // the proposers, whose root NO local finalized header
+                            // holds (exactly the "no reachable peer holds the
+                            // finalized prover root" case we hit). Otherwise the
+                            // latest-finalized commitment: one leader's word moves
+                            // no state while frames finalize.
                             // Numbered before the target is read: a sync counts
                             // for what the lifecycle saw before it began.
                             let registry_sync = sync_pl.begin_registry_sync();
@@ -7449,7 +7631,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             let anchor = match checked_pull_anchor(
                                 &sync_cs,
                                 sync_shards_store.clone(),
-                                sync_mat.as_ref().and_then(|m| m.fork_target()),
+                                fork.as_ref().map(|due| due.target.clone()),
                                 sync_mat.as_deref().filter(|_| sync_archive_mode && mismatch_recovery),
                             )
                             .await
@@ -7460,6 +7642,12 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     continue;
                                 }
                             };
+                            if let (Some(m), Some(due)) = (sync_mat.as_deref(), fork.as_ref()) {
+                                if sync_archive_mode && fork_settled(m, due, &anchor) {
+                                    continue;
+                                }
+                                log_fork_pull(registry_sync, due, &anchor);
+                            }
                             // Running until this pass ends: sessions asking for a
                             // later frame are told the next pull starts after it.
                             let _pull = early_refresh.pull(anchor.cursor.unwrap_or(0), early.map(|early| early.reason));
@@ -7467,9 +7655,6 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 info!(registry_sync, frame = frame.saturating_add(1),
                                     root = hex::encode(&anchor.root),
                                     "prover registry reconcile pinned snapshot");
-                            } else if let Some(state_of) = anchor.synced {
-                                info!(registry_sync, state_of, root = hex::encode(&anchor.root),
-                                    "prover registry reconcile pinned to the parent state a proposal declared");
                             }
                             let expected_root = anchor.root.clone();
                             // From a random archive, recently failed ones
@@ -7508,7 +7693,6 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 reconcile_peers.clone(),
                                 crate::archive_pace::MAX_SLOW_FAILOVERS,
                             );
-                            let (key, pinned): (&[u8], &[u8]) = (&seed[..], &expected_root);
                             while let Some(attempt) = archives.next_archive() {
                                 let addr = &attempt.addr;
                                 // Snapshot the local reward balance before the
@@ -7526,9 +7710,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 // tried again after the rest.
                                 let crdt = sync_crdt.clone();
                                 let Some(synced) = archives.pull(&attempt, |pace| {
-                                    crate::forest_sync::sync_prover_tree_paced(
-                                        addr, key, crdt, pinned, record_view, pace,
-                                    )
+                                    pull_anchored(addr, &seed[..], crdt, &anchor, record_view, pace)
                                 }).await else {
                                     continue;
                                 };
@@ -7660,10 +7842,12 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 // The same batch marks the boundary pass of the
                                                 // cursor's epoch done: the synced state holds it.
                                                 // Nothing is adopted while GLOBAL execution holds
-                                                // a frame: the cursor would pass the frame its
-                                                // marker names, and nothing then recovers it. The
-                                                // mismatch stays, so the next cycle after the
-                                                // hold reconciles again.
+                                                // a frame by a marker: the cursor would pass the
+                                                // frame it names, and nothing then recovers it.
+                                                // The mismatch stays, so the next cycle after the
+                                                // hold reconciles again. So it is where a frame
+                                                // executed during the pull: the synced state is
+                                                // then below the cursor, or no longer the live one.
                                                 adopt_synced_state(m, &anchor);
                                             }
                                         }
@@ -7957,6 +8141,9 @@ mod global_materializer;
 #[cfg(test)]
 #[path = "archive_sync_header_follow_tests.rs"]
 mod header_follow_tests;
+#[cfg(test)]
+#[path = "archive_sync_reconcile_adoption_tests.rs"]
+mod reconcile_adoption_tests;
 #[cfg(test)]
 #[path = "archive_sync_reconcile_hold_tests.rs"]
 mod reconcile_hold_tests;
@@ -8633,11 +8820,13 @@ mod validation_tests {
                 root: vec![],
                 cursor: Some(2159),
                 synced: Some(2159),
+                aux: Vec::new(),
             },
             RegistrySyncAnchor {
                 root: vec![9; 32],
                 cursor: None,
                 synced: None,
+                aux: Vec::new(),
             },
         ] {
             assert_eq!(
@@ -8724,6 +8913,7 @@ mod validation_tests {
             root: vec![9; 32],
             cursor: Some(3),
             synced: Some(3),
+            aux: Vec::new(),
         };
         reconcile_workers_after_registry_sync(&allocator, &anchor, false).unwrap();
         assert_eq!(workers.range_workers().unwrap()[0].filter, session.filter);
@@ -8752,6 +8942,7 @@ mod validation_tests {
                 root: vec![9; 32],
                 cursor: Some(4),
                 synced: Some(4),
+                aux: Vec::new(),
             },
             false,
         )
@@ -8833,6 +9024,7 @@ mod validation_tests {
             root: vec![9; 32],
             cursor: Some(frame),
             synced: Some(frame),
+            aux: Vec::new(),
         }
     }
 
@@ -8904,7 +9096,7 @@ mod validation_tests {
                 let mut periodic = tokio::time::interval(std::time::Duration::from_millis(10));
                 let mut check = tokio::time::interval(std::time::Duration::from_secs(1));
                 loop {
-                    next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock).await;
+                    next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock, None).await;
                     let sync = pulls.fetch_add(1, Ordering::SeqCst) + 1;
                     let _pull = refresh.pull(2159, None);
                     reconciles.owe(SyncPass {
@@ -9013,11 +9205,13 @@ mod validation_tests {
                 root: vec![],
                 cursor: Some(2101),
                 synced: Some(2101),
+                aux: Vec::new(),
             },
             RegistrySyncAnchor {
                 root: vec![9; 32],
                 cursor: None,
                 synced: None,
+                aux: Vec::new(),
             },
         ] {
             assert!(!reconciles.owe(SyncPass {
@@ -9653,7 +9847,7 @@ mod validation_tests {
             let mut check = tokio::time::interval(std::time::Duration::from_millis(20));
             tokio::time::timeout(
                 std::time::Duration::from_millis(500),
-                next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock),
+                next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock, None),
             )
             .await
         };
@@ -9714,13 +9908,13 @@ mod validation_tests {
         assert!(refresh.request_pass(b"shard", view, 0));
         let short = tokio::time::timeout(
             period + std::time::Duration::from_secs(30),
-            next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock),
+            next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock, None),
         )
         .await;
         assert!(short.is_err(), "held for the pass: {short:?}");
         let bound = early_pull_clock(pass + 1, view);
         assert_eq!(
-            next_prover_tree_pull(&mut periodic, &mut check, &refresh, &bound).await,
+            next_prover_tree_pull(&mut periodic, &mut check, &refresh, &bound, None).await,
             Some(EarlyPull {
                 reason: Reason::SealedSessionAwaitsSuccessor,
                 through: pass
@@ -9728,7 +9922,7 @@ mod validation_tests {
         );
         refresh.forget_pass(b"shard");
         assert_eq!(
-            next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock).await,
+            next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock, None).await,
             None,
             "no session waits"
         );
@@ -9747,7 +9941,7 @@ mod validation_tests {
         let mut check = tokio::time::interval(std::time::Duration::from_millis(20));
         let early = tokio::time::timeout(
             period,
-            next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock),
+            next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock, None),
         )
         .await
         .unwrap();
@@ -9760,7 +9954,7 @@ mod validation_tests {
         refresh.end(std::time::Instant::now());
         let periodic_pull = tokio::time::timeout(
             period * 3,
-            next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock),
+            next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock, None),
         )
         .await
         .unwrap();
@@ -9770,6 +9964,74 @@ mod validation_tests {
             "the period restarted at the early pull: {:?}",
             restarted.elapsed()
         );
+    }
+
+    /// An archive's pull loop does not wait for its period once a refused
+    /// proposal's state is due, and is woken for it once.
+    #[tokio::test(start_paused = true)]
+    async fn a_due_refused_state_wakes_an_archives_pull_once() {
+        let rig = fh_r1_tests::Rig::new();
+        rig.source.flag_prover_root_mismatch_at(
+            fork_target(7, 4).unwrap(),
+            std::time::Instant::now()
+                .checked_sub(quil_engine::frame_materializer::FORK_TARGET_AGE)
+                .unwrap(),
+        );
+        let refresh = early_refresh(false);
+        let clock = early_pull_clock(4, 4);
+        let mut periodic = tokio::time::interval(std::time::Duration::from_secs(300));
+        periodic.tick().await;
+        let mut check = tokio::time::interval(std::time::Duration::from_millis(20));
+        for wakes in [true, false] {
+            let pull = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                next_prover_tree_pull(
+                    &mut periodic,
+                    &mut check,
+                    &refresh,
+                    &clock,
+                    Some(&rig.source),
+                ),
+            )
+            .await;
+            assert_eq!(pull.is_ok(), wakes, "NOT_WOKEN_ONCE");
+        }
+    }
+
+    /// Only the header that commits the pulled root pins the other phases.
+    #[test]
+    fn a_pull_is_pinned_to_the_auxiliary_roots_of_the_header_it_follows() {
+        use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
+        let clock = early_pull_clock(4, 4);
+        let aux = vec![vec![2; 32], vec![3; 32], vec![4; 32]];
+        let frame = GlobalFrame {
+            header: Some(GlobalFrameHeader {
+                frame_number: 50,
+                prover_tree_commitment: vec![1; 32],
+                prover_tree_aux_roots: aux.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        clock.put_global_frame(&frame, None).unwrap();
+        let none: &[u8] = &[];
+        let header = RegistrySyncAnchor::capture(&clock, None);
+        assert_eq!(
+            header.pins(),
+            [&[1; 32][..], &aux[0][..], none, &aux[2][..]],
+            "UNPINNED: the header commits phases 1 and 3"
+        );
+        // A proposal declares the state after the header's own frame, the same
+        // root again where that frame changed nothing.
+        for root in [9, 1] {
+            let proposal = RegistrySyncAnchor::capture(&clock, fork_target(root, 50));
+            assert_eq!(
+                proposal.pins(),
+                [&[root; 32][..], none, none, none],
+                "OLDER PINS: root {root}"
+            );
+            assert_eq!(proposal.synced, Some(50), "OLDER FRAME: root {root}");
+        }
     }
 
     /// A fork target: the root of `byte`s as the state of `frame`.
@@ -10921,9 +11183,11 @@ mod publish_tests {
     fn every_publishing_arm_releases_the_seat_parts_it_applied() {
         let source = include_str!("archive_sync_global_materializer.rs");
         let code = &source[..source.find("\nmod tests;").unwrap()];
+        let beside = include_str!("archive_sync.rs");
+        let beside = &beside[..beside.find("\nmod fh_r1_tests;").unwrap()];
         assert_eq!(
-            code.matches("mc.learn_published(").count(),
-            ARMS.len(),
+            [code, beside].map(|code| code.matches("mc.learn_published(").count()),
+            [ARMS.len(), 0],
             "ARCHIVE-PUBLISH: a publishing arm was added or removed"
         );
         for (arm, parts, dropped) in ARMS {
@@ -10935,6 +11199,34 @@ mod publish_tests {
                 "{dropped}"
             );
         }
+    }
+
+    /// `steps` in the order `code` has them.
+    fn in_order(code: &str, steps: &[&str], broken: &str) {
+        let mut at = 0;
+        for step in steps {
+            let found = code[at..].find(step);
+            at += found.unwrap_or_else(|| panic!("{broken}: {step} is not in its place"));
+        }
+    }
+
+    /// The startup replay asks for a frame's verdicts before it executes the
+    /// frame, which in a catch-up would check a proof without one inline,
+    /// under the frame lock. The live worker's order has a run of its own
+    /// (`a_catch_up_checks_a_proof_outside_the_frame_lock`).
+    #[test]
+    fn a_replayed_frames_verdicts_are_asked_for_before_it_executes() {
+        let code = include_str!("archive_sync.rs");
+        let code = &code[..code.find("\nmod fh_r1_tests;").unwrap()];
+        let steps = [
+            "ingest(&frame)",
+            "if m.awaits_finalized_proofs(&frame) {",
+            "canonical_atomic_attempts(",
+            "Some(CanonicalAttempt::Unverified) =>",
+            "m.materialize(&frame)",
+        ];
+        let startup = &code[code.find("if m.retry_owed_layouts()").unwrap()..];
+        in_order(startup, &steps, "STARTUP CHECKS IN EXECUTION");
     }
 }
 

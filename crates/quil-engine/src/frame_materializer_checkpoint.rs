@@ -25,12 +25,21 @@ pub enum UnfinishedExecution {
 /// verified prover-tree reconcile synced to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReconciledHead {
-    /// GLOBAL execution holds this frame (at its epoch boundary pass, or its
-    /// unfinished-execution marker stands): nothing was recorded, and the
-    /// reconcile is retried once the hold ends.
+    /// GLOBAL execution holds this frame (at its epoch boundary pass, while
+    /// it waits for a proof check, or its unfinished-execution marker
+    /// stands): nothing was recorded, and the reconcile is retried once the
+    /// hold ends.
     Held(u64),
-    /// The durable cursor moved from `from` to `to` (equal when the head was
-    /// not past it), with the boundary-pass marker naming `to`'s epoch.
+    /// The synced state is of a frame below the cursor, here: the frames
+    /// between are not in it. Nothing was recorded, and only a pull of the
+    /// cursor's state or a later one is adopted.
+    Behind { cursor: u64 },
+    /// The tree here is no longer the one that was synced: a frame executed
+    /// on it, or another change replaced it, before the adoption. Nothing was
+    /// recorded.
+    Replaced { cursor: u64 },
+    /// The durable cursor moved from `from` to `to` (equal when the head is
+    /// at it), with the boundary-pass marker naming `to`'s epoch.
     Adopted { from: u64, to: u64 },
 }
 
@@ -266,7 +275,7 @@ impl FrameMaterializer {
 
     /// The frame the unfinished-execution marker names, if one stands
     /// (`u64::MAX`: a marker of a retired encoding, which names none).
-    fn standing_marker(&self) -> Result<Option<u64>> {
+    pub(super) fn standing_marker(&self) -> Result<Option<u64>> {
         let pending = self
             .hypergraph
             .read_execution_record(&quil_store::encoding::global_execution_pending_key())?;
@@ -278,13 +287,18 @@ impl FrameMaterializer {
             .transpose()
     }
 
-    /// The frame GLOBAL execution holds, for which
-    /// [`Self::adopt_reconciled_head`] adopts nothing: at its epoch boundary
-    /// pass, or by an unfinished-execution marker nothing here is resolving.
-    /// Every execution in place writes that marker while it runs, so none is
-    /// reported while the frame lock is taken.
+    /// The frame GLOBAL execution holds, for which no pull of the prover tree
+    /// starts: at its epoch boundary pass, while it waits for a proof check,
+    /// or by an unfinished-execution marker nothing here is resolving. What a
+    /// pull that ran already does with a hold is
+    /// [`Self::adopt_reconciled_head`]'s. Every execution in place writes that
+    /// marker while it runs, so no marker is reported while the frame lock is
+    /// taken; the other two are, whoever has the lock.
     pub fn execution_held_frame(&self) -> Option<u64> {
-        if let Some(frame) = self.boundary_held_frame() {
+        if let Some(frame) = self
+            .boundary_held_frame()
+            .or_else(|| self.proof_held_frame())
+        {
             return Some(frame);
         }
         let _idle = self.frame_execution.try_lock().ok()?;
@@ -412,7 +426,8 @@ impl FrameMaterializer {
     }
 
     /// Adopt the state a verified prover-tree reconcile left in the forest,
-    /// which is the state after `head`: in one store batch, move the durable
+    /// which is the state after `head`, if each non-empty root of `pins`, by
+    /// phase, is still the live tree's: in one store batch, move the durable
     /// cursor up to `head` and mark the boundary pass of the cursor's epoch
     /// done, then record the live prover root at the cursor (the vote gate
     /// and the next frame's check read it there). The synced state already
@@ -426,23 +441,55 @@ impl FrameMaterializer {
     /// again after the hold ends. Runs under the frame lock, so no frame
     /// executes meanwhile.
     ///
+    /// No pull starts while a frame waits for a proof check
+    /// ([`Self::execution_held_frame`]), so one that waits now came to it
+    /// during the pull and left nothing behind yet. What the synced state
+    /// holds decides:
+    /// - the frame itself: the cursor moves past it, which ends its wait.
+    ///   Refused, it would execute a second time, on a tree it is part of.
+    /// - the frame's parent and no more: the frame goes on waiting, and
+    ///   executes on that state.
+    /// - less than its parent, as the cursor is above `head`: nothing is
+    ///   adopted, and the next reconcile follows the frame.
+    ///
+    /// With no frame held, a state below the cursor is not adopted either: the
+    /// cursor would name frames the tree lacks. The next frame's header refutes
+    /// that tree, and the frame waits for the pull its own header pins
+    /// ([`Self::awaits_reconcile`]).
+    ///
+    /// Whatever is refused, the pull replaced the tree already: the live root
+    /// is recorded at the cursor in place of the old tree's, which the next
+    /// frame's check and the vote gate would otherwise pass on.
+    ///
     /// The shard sessions sealed in the frames passed over are recorded
     /// first, so a crash before the cursor moves adopts and records again.
-    pub fn adopt_reconciled_head(&self, head: u64) -> Result<ReconciledHead> {
+    pub fn adopt_reconciled_head(&self, head: u64, pins: [&[u8]; 4]) -> Result<ReconciledHead> {
         let _execution = self
             .frame_execution
             .lock()
             .map_err(|_| unavailable("materializer frame lock poisoned"))?;
         let _named = self.name_frame_lock("prover tree reconcile", head);
-        if let Some(frame) = self.boundary_held_frame() {
-            return Ok(ReconciledHead::Held(frame));
+        // A wait for a proof check begins under this lock too.
+        let waits_above = self
+            .proof_held_frame()
+            .filter(|&frame| frame > head.saturating_add(1));
+        if let Some(frame) = self.boundary_held_frame().or(waits_above) {
+            return self.refuse_reconciled(ReconciledHead::Held(frame));
         }
         if let Some(frame) = self.standing_marker()? {
-            return Ok(ReconciledHead::Held(frame));
+            return self.refuse_reconciled(ReconciledHead::Held(frame));
         }
         let cursor_key = quil_store::encoding::global_materialized_cursor_key();
-        self.index_passed_over_seals(self.hypergraph.read_frame_cursor(&cursor_key)?, head);
+        let cursor = self.hypergraph.read_frame_cursor(&cursor_key)?;
+        if head < cursor {
+            return self.refuse_reconciled(ReconciledHead::Behind { cursor });
+        }
+        self.index_passed_over_seals(cursor, head);
         let forest = self.hypergraph.lock_forest_writes();
+        if !self.holds_pinned_roots(pins)? {
+            drop(forest);
+            return self.refuse_reconciled(ReconciledHead::Replaced { cursor });
+        }
         let txn = self.hypergraph_store.new_transaction(false)?;
         let from = match txn.get(&cursor_key)? {
             None => 0,
@@ -469,10 +516,43 @@ impl FrameMaterializer {
         drop(forest);
         self.last_materialized_frame.fetch_max(to, Ordering::SeqCst);
         self.record_current_prover_root();
+        self.reconcile_wait.lock().unwrap().adopted();
         if let Some(cf) = &self.current_frame {
             cf.materialize(to);
         }
         Ok(ReconciledHead::Adopted { from, to })
+    }
+
+    /// Nothing is adopted of a pulled state, for `refusal`; the live root
+    /// replaces the one recorded at the cursor. Not while the cursor in memory
+    /// is behind the store's: a frame is being finished then, which records its
+    /// own root.
+    fn refuse_reconciled(&self, refusal: ReconciledHead) -> Result<ReconciledHead> {
+        let cursor_key = quil_store::encoding::global_materialized_cursor_key();
+        if self.hypergraph.read_frame_cursor(&cursor_key)? == self.last_materialized_frame() {
+            self.record_current_prover_root();
+        }
+        Ok(refusal)
+    }
+
+    /// Whether the live prover tree has each root `pins` names, by phase; an
+    /// empty one names none.
+    fn holds_pinned_roots(&self, pins: [&[u8]; 4]) -> Result<bool> {
+        // An empty phase has either root.
+        let filled =
+            |root: &[u8]| *root != [0; 32] && *root != quil_forest::subtree_proof::EMPTY_ROOT;
+        for (phase, pin) in pins.into_iter().enumerate() {
+            if pin.is_empty() {
+                continue;
+            }
+            let live = self
+                .hypergraph
+                .current_forest_phase_root(&[0xff; 32], phase)?;
+            if *pin != live && (filled(pin) || filled(&live)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Index or record the shard sessions sealed in the GLOBAL frames above

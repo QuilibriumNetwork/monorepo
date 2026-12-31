@@ -380,6 +380,88 @@ impl PaidDeploy {
     }
 }
 
+/// A first refusal whose declared state may be pulled now.
+fn refused_long_ago() -> std::time::Instant {
+    std::time::Instant::now()
+        .checked_sub(FORK_TARGET_AGE)
+        .unwrap()
+}
+
+/// Each frame number's first refusal logs that its state is held back, later
+/// ones at that number nothing.
+#[test]
+fn a_held_back_state_is_one_line_a_frame_number() {
+    let fixture = Fixture::new(None);
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _installed = logs.install();
+    for (byte, parent) in [(7u8, 0u64), (8, 0), (7, 1), (7, 2)] {
+        fixture.source.flag_prover_root_mismatch(ForkTarget {
+            root: vec![byte; 32],
+            frame: parent,
+        });
+    }
+    let held = logs.lines_with("prover root is held back");
+    assert_eq!(held.len(), 3, "HELD_BACK_LINES: {held:?}");
+    for (line, frame) in held.iter().zip(1..) {
+        for field in [
+            format!("frame={frame}"),
+            "age_secs=0".into(),
+            "highest_finalized=0".into(),
+        ] {
+            assert!(line.contains(&field), "HELD_BACK_LINES: {field}: {line}");
+        }
+    }
+}
+
+/// A frame finalizes whose proposal this node refused for an auxiliary root:
+/// phase 0 matches, and the header proves the other phase's mismatch. It
+/// stands until a header's auxiliary roots match or a pull converges.
+#[test]
+fn a_finalized_auxiliary_root_a_refusal_named_proves_a_mismatch() {
+    let key = quil_crypto::FalconSigner::generate().public_key().to_vec();
+    let root = |fixture: &Fixture, phase| {
+        fixture
+            .source
+            .hypergraph
+            .current_forest_phase_root(&[0xff; 32], phase)
+            .unwrap()
+    };
+    for index in [0usize, 2] {
+        for refused in [true, false] {
+            let fixture = Fixture::new(Some(&key));
+            let mut input = frame(1, root(&fixture, 0));
+            let mut committed = vec![
+                root(&fixture, 1).to_vec(),
+                vec![0xee; 32],
+                root(&fixture, 3).to_vec(),
+            ];
+            let matching = committed.clone();
+            committed[index] = vec![0x5a; 32];
+            let header = input.header.as_mut().unwrap();
+            header.prover_tree_aux_roots = committed;
+            if refused {
+                fixture
+                    .source
+                    .flag_prover_root_mismatch(ForkTarget::declared_by(header));
+            }
+            assert!(!fixture.source.prover_root_mismatch_detected());
+            fixture.source.materialize(&input).unwrap();
+            assert_eq!(
+                fixture.source.prover_root_mismatch_detected(),
+                refused,
+                "MISSES_AUX: phase {} refused={refused}",
+                index + 1
+            );
+            if refused {
+                let mut next = frame(2, root(&fixture, 0));
+                next.header.as_mut().unwrap().prover_tree_aux_roots = matching;
+                fixture.source.materialize(&next).unwrap();
+                assert!(!fixture.source.prover_root_mismatch_detected());
+            }
+        }
+    }
+}
+
 #[test]
 fn captured_materializer_matches_durable_execution_without_publication() {
     let key = quil_crypto::FalconSigner::generate().public_key().to_vec();
@@ -389,7 +471,11 @@ fn captured_materializer_matches_durable_execution_without_publication() {
         root: vec![77; 32],
         frame: 0,
     };
-    primary.source.flag_prover_root_mismatch(target.clone());
+    // A refused proposal's state due for a pull is no mismatch, and neither
+    // the branch nor its execution touches it.
+    primary
+        .source
+        .flag_prover_root_mismatch_at(target.clone(), refused_long_ago());
     primary
         .source
         .set_coverage_halt_durations(std::collections::HashMap::from([(vec![6; 32], 41)]));
@@ -441,7 +527,7 @@ fn captured_materializer_matches_durable_execution_without_publication() {
     assert_eq!(primary.current.materialized(), 0);
     assert_eq!(primary.notifications.load(Ordering::SeqCst), notifications);
     assert!(primary.catchup.try_recv().is_err());
-    assert!(primary.source.prover_root_mismatch_detected());
+    assert!(!primary.source.prover_root_mismatch_detected());
     assert_eq!(primary.source.fork_target(), Some(target));
     assert!(primary
         .source

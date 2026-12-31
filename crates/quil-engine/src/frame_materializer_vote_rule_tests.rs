@@ -300,3 +300,9 @@ fn executed(rig: &Rig, frame: &GlobalFrame) -> Fixture {
 
 #[path = "frame_materializer_vote_checks_tests.rs"]
 mod vote_checks_tests;
+
+#[path = "frame_materializer_finalized_slot_tests.rs"]
+mod finalized_slot_tests;
+
+#[path = "frame_materializer_finalized_wait_tests.rs"]
+mod finalized_wait_tests;

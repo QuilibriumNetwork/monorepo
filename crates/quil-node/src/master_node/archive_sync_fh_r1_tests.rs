@@ -62,7 +62,10 @@ use quil_types::{
     store::ClockStore,
 };
 
+use quil_lattice_ct::confidential::relation::backend::worker_client::WorkerVerifier;
+
 use super::{sequenced_ingest_hook, AppIngestCell};
+use crate::unified_consolidation::tests::FaultyShards;
 
 /// The frame number a forged copy claims: no committee will reach it.
 const REWRITTEN: u64 = 1 << 60;
@@ -255,12 +258,33 @@ pub(super) fn open_crdt(db: &Arc<quil_store::RocksDb>) -> Arc<quil_hypergraph::H
     crdt
 }
 
+/// What a test's archive verifies proofs with, and holds beside its provers.
+#[derive(Clone)]
+pub(super) struct Tokens {
+    pub(super) worker: WorkerVerifier,
+    /// Writes into the genesis state.
+    pub(super) seed: fn(&Arc<quil_hypergraph::HypergraphCrdt>),
+}
+
+impl Default for Tokens {
+    fn default() -> Self {
+        // Construction spawns no worker; a coin delivery verifies no proof.
+        let unused = std::path::PathBuf::from("/unused/archive-rig-worker");
+        Self {
+            worker: WorkerVerifier::new(unused, 10, Duration::from_secs(10)).unwrap(),
+            seed: |_| {},
+        }
+    }
+}
+
 /// The execution of GLOBAL frames over `crdt`, as `spawn_all` builds it.
 fn open_source(
     db: &Arc<quil_store::RocksDb>,
     clock: &Arc<quil_store::RocksClockStore>,
     crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
     resolver: &Arc<dyn HypergraphConfigResolver>,
+    shards: &Arc<FaultyShards>,
+    tokens: &Tokens,
 ) -> (
     Arc<quil_execution::ExecutionEngineManager>,
     Arc<SharedProverRegistry>,
@@ -278,19 +302,13 @@ fn open_source(
             clock.clone(),
             resolver.clone(),
             true,
-            Some(Arc::new(quil_store::RocksShardsStore::new(db.inner()))),
+            Some(shards.clone()),
             Some(db.clone()),
         )
         .with_pricing_network(1)
-        // Construction spawns no worker; a coin delivery verifies no proof.
         .with_token_worker(
             quil_execution::token_intrinsic::dispatch::TokenPolicy::for_network(1),
-            quil_lattice_ct::confidential::relation::backend::worker_client::WorkerVerifier::new(
-                std::path::PathBuf::from("/unused/archive-rig-worker"),
-                10,
-                Duration::from_secs(10),
-            )
-            .unwrap(),
+            tokens.worker.clone(),
         )
         .unwrap(),
     );
@@ -305,21 +323,31 @@ fn open_source(
             Arc::new(StubFrameProver),
         )
         .unwrap();
-    let source = Arc::new(
+    let source = open_materializer(db, clock, crdt, &manager, &registry);
+    (manager, registry, source)
+}
+
+fn open_materializer(
+    db: &Arc<quil_store::RocksDb>,
+    clock: &Arc<quil_store::RocksClockStore>,
+    crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
+    manager: &Arc<quil_execution::ExecutionEngineManager>,
+    registry: &Arc<SharedProverRegistry>,
+) -> Arc<FrameMaterializer> {
+    Arc::new(
         FrameMaterializer::new(
             manager.clone(),
             registry.clone(),
             clock.clone(),
             crdt.clone(),
-            store,
+            Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
             Arc::new(quil_engine::OptRewardIssuance),
             vec![8; 32],
             true,
         )
         .with_eviction_registry(registry.clone())
         .with_shard_admission_refresh(Arc::new(|_| Ok(()))),
-    );
-    (manager, registry, source)
+    )
 }
 
 /// An archive at the genesis of GLOBAL, its one-member GLOBAL committee, one
@@ -333,6 +361,9 @@ pub(super) struct Rig {
     pub(super) signer: Arc<quil_crypto::FalconSigner>,
     pub(super) keys: Vec<FalconPrivateKey>,
     resolver: Arc<dyn HypergraphConfigResolver>,
+    tokens: Tokens,
+    /// The shard rows execution reads.
+    pub(super) shards: Arc<FaultyShards>,
     pub(super) manager: Arc<quil_execution::ExecutionEngineManager>,
     pub(super) session: Session,
     pub(super) ingest: AppIngestCell,
@@ -358,21 +389,31 @@ impl Rig {
 
     /// The same with the session on shard `filter`.
     pub(super) fn on(filter: Vec<u8>) -> Self {
-        Self::at(filter, 1, no_resolver())
+        Self::at(filter, 1, no_resolver(), Tokens::default())
+    }
+
+    /// The same as [`Self::new`] with `tokens`.
+    pub(super) fn with_tokens(tokens: Tokens) -> Self {
+        Self::at(vec![0x68; 32], 1, no_resolver(), tokens)
     }
 
     /// The same with `resolver` authorizing the shard's writes.
     pub(super) fn resolving(filter: Vec<u8>, resolver: Arc<dyn HypergraphConfigResolver>) -> Self {
-        Self::at(filter, 1, resolver)
+        Self::at(filter, 1, resolver, Tokens::default())
     }
 
     /// The same with no session: GLOBAL records none for the shard, whose
     /// active provers certify its frames in the legacy namespace.
     pub(super) fn legacy() -> Self {
-        Self::at(vec![0x68; 32], 0, no_resolver())
+        Self::at(vec![0x68; 32], 0, no_resolver(), Tokens::default())
     }
 
-    fn at(filter: Vec<u8>, generation: u64, resolver: Arc<dyn HypergraphConfigResolver>) -> Self {
+    fn at(
+        filter: Vec<u8>,
+        generation: u64,
+        resolver: Arc<dyn HypergraphConfigResolver>,
+        tokens: Tokens,
+    ) -> Self {
         let members: Vec<_> = (0..4)
             .map(|_| quil_crypto::FalconSigner::generate())
             .collect();
@@ -385,6 +426,7 @@ impl Rig {
             filter,
             generation,
             resolver,
+            tokens,
         )
     }
 
@@ -397,6 +439,7 @@ impl Rig {
             self.session.filter.clone(),
             self.session.generation,
             self.resolver.clone(),
+            self.tokens.clone(),
         )
     }
 
@@ -407,6 +450,7 @@ impl Rig {
         filter: Vec<u8>,
         generation: u64,
         resolver: Arc<dyn HypergraphConfigResolver>,
+        tokens: Tokens,
     ) -> Self {
         crate::consensus_settings::initialize(1);
         let session = Session {
@@ -440,6 +484,7 @@ impl Rig {
             )
             .unwrap();
         }
+        (tokens.seed)(&crdt);
         let state = HypergraphState::new(crdt.clone());
         if generation > 0 {
             handoff::initialize(&state, 0, &session).unwrap();
@@ -451,7 +496,9 @@ impl Rig {
         let root = crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
         crdt.record_prover_root(0, root.to_vec());
         let stub_prover: Arc<dyn FrameProver> = Arc::new(StubFrameProver);
-        let (manager, registry, source) = open_source(&db, &clock, &crdt, &resolver);
+        let shards = Arc::new(FaultyShards::new(db.inner()));
+        let (manager, registry, source) =
+            open_source(&db, &clock, &crdt, &resolver, &shards, &tokens);
         let ingest = ArchiveAppShardIngest::new(
             registry.clone(),
             Arc::new(quil_crypto::FalconKeyConstructor),
@@ -511,6 +558,8 @@ impl Rig {
             signer,
             keys,
             resolver,
+            tokens,
+            shards,
             manager,
             session,
             ingest: cell,
@@ -530,10 +579,32 @@ impl Rig {
         &self,
     ) -> (Arc<quil_hypergraph::HypergraphCrdt>, Arc<FrameMaterializer>) {
         let crdt = open_crdt(&self.db);
-        let (_, _, source) = open_source(&self.db, &self.clock, &crdt, &self.resolver);
+        let (_, _, source) = open_source(
+            &self.db,
+            &self.clock,
+            &crdt,
+            &self.resolver,
+            &self.shards,
+            &self.tokens,
+        );
         source.seed_cursor(self.clock.get_global_materialized_cursor().unwrap());
         source.record_current_prover_root();
         (crdt, source)
+    }
+
+    /// The execution of this archive's next process, on the state and the
+    /// ingest it has now: nothing asked it for a frame yet.
+    pub(super) fn reopened(&self) -> Arc<FrameMaterializer> {
+        let source = open_materializer(
+            &self.db,
+            &self.clock,
+            &self.crdt,
+            &self.manager,
+            &self.registry,
+        );
+        source.seed_cursor(self.clock.get_global_materialized_cursor().unwrap());
+        source.record_current_prover_root();
+        source
     }
 
     /// `frame` with its GLOBAL committee's finalization.

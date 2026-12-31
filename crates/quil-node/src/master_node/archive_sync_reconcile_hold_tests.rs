@@ -2,13 +2,32 @@
 //! execution holds, and the frame it adopts.
 use std::sync::Arc;
 
-use quil_engine::frame_materializer::{ForkTarget, FrameMaterializer, HeldBoundary};
+use quil_engine::frame_materializer::{
+    DueForkTarget, ForkTarget, FrameMaterializer, HeldBoundary, FORK_TARGET_AGE,
+};
+use quil_types::proto::global::FrameHeader;
 use quil_types::store::HypergraphStore as _;
 
+use super::fh_r1_tests::Rig;
+use super::fh_r2_tests::named;
 use super::{
-    adopt_synced_head, adopt_synced_state, checked_pull_anchor, fh_r1_tests::Rig, prover_tree_pull,
-    ProverTreePull, ReconcileRefusal, RegistrySyncAnchor,
+    adopt_synced_head, adopt_synced_state, checked_pull_anchor, fork_settled, prover_tree_pull,
+    prover_tree_pull_at, ProverTreePull, ReconcileRefusal, RegistrySyncAnchor,
 };
+
+/// Refuse a proposal for the state it declares, long enough ago that it is
+/// due.
+pub(super) fn refuse_long_ago(materializer: &FrameMaterializer, declared: ForkTarget) {
+    let first = std::time::Instant::now()
+        .checked_sub(FORK_TARGET_AGE)
+        .unwrap();
+    materializer.flag_prover_root_mismatch_at(declared, first);
+}
+
+/// A finalized header commits another prover root than this archive's.
+fn diverge(materializer: &FrameMaterializer) {
+    assert!(!materializer.verify_prover_root(1, &[1; 32], &[2; 32], &[]));
+}
 
 /// An archive's materializer over an in-memory store, whose epoch boundary
 /// pass cannot complete there, and that store.
@@ -82,10 +101,7 @@ fn a_diverged_archive_reconciles_again_once_a_held_frame_recovers() {
         Some(boundary),
         "SETUP: held"
     );
-    materializer.flag_prover_root_mismatch(ForkTarget {
-        root: vec![7; 32],
-        frame: 4,
-    });
+    diverge(&materializer);
     assert_eq!(
         prover_tree_pull(Some(&materializer), true),
         ProverTreePull::Held(boundary),
@@ -95,7 +111,7 @@ fn a_diverged_archive_reconciles_again_once_a_held_frame_recovers() {
     // A reconcile whose pull converged as the hold began.
     let (durable, in_memory) = (cursor(), materializer.last_materialized_frame());
     let head = boundary + 5;
-    adopt_synced_head(&materializer, head);
+    adopt_synced_head(&materializer, head, [&[]; 4]);
     assert_eq!(
         (cursor(), materializer.last_materialized_frame()),
         (durable, in_memory),
@@ -121,11 +137,12 @@ fn a_diverged_archive_reconciles_again_once_a_held_frame_recovers() {
     assert_eq!(
         prover_tree_pull(Some(&materializer), true),
         ProverTreePull::Pull {
-            mismatch_recovery: true
+            mismatch_recovery: true,
+            fork: None,
         },
         "NO_RESUME: the reconcile did not pull again once the hold ended"
     );
-    adopt_synced_head(&materializer, head);
+    adopt_synced_head(&materializer, head, [&[]; 4]);
     assert_eq!(cursor(), Some(head.to_be_bytes().to_vec()));
     assert_eq!(materializer.last_materialized_frame(), head);
     assert!(
@@ -162,10 +179,7 @@ fn a_diverged_archive_pulls_nothing_while_an_unfinished_execution_stands() {
         )
         .unwrap();
     let (_crdt, source) = rig.restarted();
-    source.flag_prover_root_mismatch(ForkTarget {
-        root: vec![7; 32],
-        frame: 4,
-    });
+    diverge(&source);
     assert_eq!(
         source.boundary_held_frame(),
         None,
@@ -176,18 +190,19 @@ fn a_diverged_archive_pulls_nothing_while_an_unfinished_execution_stands() {
         ProverTreePull::Held(1),
         "PULLS_FOR_NOTHING: a diverged archive pulled a prover tree it cannot adopt"
     );
-    adopt_synced_head(&source, 5);
+    adopt_synced_head(&source, 5, [&[]; 4]);
     assert_eq!(source.last_materialized_frame(), 1, "SETUP: not adopted");
 
     assert!(source.recover_unfinished_execution().unwrap().is_some());
     assert_eq!(
         prover_tree_pull(Some(&source), true),
         ProverTreePull::Pull {
-            mismatch_recovery: true
+            mismatch_recovery: true,
+            fork: None,
         },
         "NO_RESUME: the reconcile did not pull again once the execution was recovered"
     );
-    adopt_synced_head(&source, 5);
+    adopt_synced_head(&source, 5, [&[]; 4]);
     assert_eq!(source.last_materialized_frame(), 5);
 }
 
@@ -211,7 +226,7 @@ fn a_reconcile_leaves_the_frame_of_its_pinned_header_to_execute() {
             .unwrap()
             .map(|marker| u64::from_be_bytes(marker[..8].try_into().unwrap()))
     };
-    rig.source.flag_prover_root_mismatch(ForkTarget::default());
+    diverge(&rig.source);
     let anchor = RegistrySyncAnchor::capture(rig.clock.as_ref(), rig.source.fork_target());
     let synced = rig.crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
     assert_eq!(anchor.root, synced, "SETUP: synced to the pinned root");
@@ -266,10 +281,13 @@ fn adopts_the_declared_parent_of_a_frame_at(offset: u64) {
     let latest = quil_types::consensus::epoch_start_frame(940) + offset - 1;
     let parent = latest_frame(&rig, latest, vec![7; 32]);
     let synced = rig.crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
-    rig.source.flag_prover_root_mismatch(ForkTarget {
-        root: synced.to_vec(),
-        frame: latest,
-    });
+    refuse_long_ago(
+        &rig.source,
+        ForkTarget {
+            root: synced.to_vec(),
+            frame: latest,
+        },
+    );
     let anchor = RegistrySyncAnchor::capture(rig.clock.as_ref(), rig.source.fork_target());
     assert_eq!(anchor.root, synced, "SETUP: pinned to the declared root");
     assert_eq!(anchor.cursor, None, "SETUP: no stored header cites it");
@@ -316,21 +334,28 @@ fn an_epoch_start_stored_during_a_reconcile_to_a_proposals_parent_still_executes
     adopts_the_declared_parent_of_a_frame_at(0);
 }
 
-/// Execution in place leaves the fork target standing. Once a header above the
-/// target's frame is stored, the reconcile follows that header: the old target
-/// would put an old state under the latest frames.
+/// Once a header above a due target's frame is stored, the reconcile follows
+/// that header, also where the target was read before: the old target would put
+/// an old state under the latest frames.
 #[test]
 fn a_reconcile_follows_a_stored_header_past_an_older_fork_target() {
     let rig = Rig::new();
     let target = quil_types::consensus::epoch_start_frame(940) + 9;
-    rig.source.adopt_reconciled_head(target + 2).unwrap();
+    refuse_long_ago(
+        &rig.source,
+        ForkTarget {
+            root: vec![7; 32],
+            frame: target,
+        },
+    );
+    let refused = rig.source.fork_target();
+    assert!(refused.is_some(), "SETUP: due");
+    let moved = rig.source.adopt_reconciled_head(target + 2, [&[]; 4]);
+    moved.unwrap();
     let synced = rig.crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
     latest_frame(&rig, target + 30, synced.to_vec());
-    rig.source.flag_prover_root_mismatch(ForkTarget {
-        root: vec![7; 32],
-        frame: target,
-    });
-    let anchor = RegistrySyncAnchor::capture(rig.clock.as_ref(), rig.source.fork_target());
+    assert_eq!(rig.source.fork_target(), None);
+    let anchor = RegistrySyncAnchor::capture(rig.clock.as_ref(), refused);
     adopt_synced_state(&rig.source, &anchor);
     assert_eq!(
         (
@@ -349,7 +374,7 @@ fn a_reconcile_follows_a_stored_header_past_an_older_fork_target() {
 fn a_reconcile_whose_state_names_no_frame_adopts_nothing() {
     let rig = Rig::new();
     latest_frame(&rig, 12, Vec::new());
-    rig.source.flag_prover_root_mismatch(ForkTarget::default());
+    diverge(&rig.source);
     let anchor = RegistrySyncAnchor::capture(rig.clock.as_ref(), rig.source.fork_target());
     adopt_synced_state(&rig.source, &anchor);
     assert_eq!(
@@ -412,10 +437,14 @@ async fn a_target_flagged_during_the_grid_check_waits_for_its_own_check() {
     };
     let rig = Rig::new();
     latest_frame(&rig, 1, vec![5; 32]);
-    rig.source.flag_prover_root_mismatch(ForkTarget {
-        root: vec![7; 32],
-        frame: 1,
-    });
+    let first = rig.crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
+    refuse_long_ago(
+        &rig.source,
+        ForkTarget {
+            root: first.to_vec(),
+            frame: 1,
+        },
+    );
     let mut splits = rig.genesis.clone();
     let header = splits.header.as_mut().unwrap();
     header.frame_number = 2;
@@ -430,10 +459,13 @@ async fn a_target_flagged_during_the_grid_check_waits_for_its_own_check() {
     let (clock, source) = (rig.clock.clone(), rig.source.clone());
     let moves = Arc::new(ReadDuringCheck(Box::new(move || {
         clock.put_global_frame(&splits, None).unwrap();
-        source.flag_prover_root_mismatch(ForkTarget {
-            root: vec![9; 32],
-            frame: 2,
-        });
+        refuse_long_ago(
+            &source,
+            ForkTarget {
+                root: vec![9; 32],
+                frame: 2,
+            },
+        );
     })));
 
     let anchor = checked_pull_anchor(
@@ -451,12 +483,20 @@ async fn a_target_flagged_during_the_grid_check_waits_for_its_own_check() {
     );
     assert_eq!(
         (hex::encode(&anchor.root), anchor.synced),
-        (hex::encode([7; 32]), Some(1)),
+        (hex::encode(first), Some(1)),
         "PULLS_UNCHECKED: the pull is pinned to a target the grid check did not cover"
     );
     adopt_synced_state(&rig.source, &anchor);
     assert_eq!(rig.source.last_materialized_frame(), 1);
 
+    // Later views refuse it again.
+    refuse_long_ago(
+        &rig.source,
+        ForkTarget {
+            root: vec![9; 32],
+            frame: 2,
+        },
+    );
     let shards = Arc::new(quil_store::RocksShardsStore::new(rig.db.inner()));
     let next = checked_pull_anchor(
         &rig.clock,
@@ -481,10 +521,14 @@ async fn a_target_flagged_during_the_grid_check_waits_for_its_own_check() {
 async fn a_reconcile_waits_for_a_target_frame_not_stored_yet() {
     let rig = Rig::new();
     latest_frame(&rig, 1, vec![5; 32]);
-    rig.source.flag_prover_root_mismatch(ForkTarget {
-        root: vec![7; 32],
-        frame: 2,
-    });
+    let live = rig.crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
+    refuse_long_ago(
+        &rig.source,
+        ForkTarget {
+            root: live.to_vec(),
+            frame: 2,
+        },
+    );
     let shards = Arc::new(quil_store::RocksShardsStore::new(rig.db.inner()));
     let check = || {
         checked_pull_anchor(
@@ -508,9 +552,168 @@ async fn a_reconcile_waits_for_a_target_frame_not_stored_yet() {
     let anchor = check().await.unwrap();
     assert_eq!(
         (hex::encode(&anchor.root), anchor.synced),
-        (hex::encode([7; 32]), Some(2)),
+        (hex::encode(live), Some(2)),
         "NO_RESUME: the pull did not proceed once the awaited frame was stored"
     );
     adopt_synced_state(&rig.source, &anchor);
     assert_eq!(rig.source.last_materialized_frame(), 2);
+}
+
+/// Install `from`'s GLOBAL prover tree in `into`, as a pull from a peer does.
+pub(super) fn install_prover_tree(from: &Rig, into: &Rig) {
+    use quil_hypergraph::crdt::{sync_blob_matches, MAX_SYNC_CHUNK_LEAVES};
+    let shard = [0xff; 32];
+    let key = crate::forest_sync::app_shard_key(&shard).unwrap();
+    for phase in 0..4 {
+        let Some((version, root)) = from.crdt.serve_forest_head(&shard, phase) else {
+            continue;
+        };
+        let source = quil_hypergraph::testing::CrdtTreeReader {
+            source: from.crdt.clone(),
+            shard_id: shard.to_vec(),
+            phase,
+        };
+        let anchor = Some(quil_forest::SubtreeSyncAnchor::AppRoot(root));
+        let mut plan = into
+            .crdt
+            .prepare_phase_sync(&source, version, &shard, phase, &[], anchor, None)
+            .unwrap();
+        while !plan.remaining().is_empty() {
+            let leaves = plan.remaining().iter().take(MAX_SYNC_CHUNK_LEAVES);
+            let blobs: Vec<_> = leaves
+                .map(|(id, leaf)| match leaf {
+                    Some(leaf) if !sync_blob_matches(phase, leaf, &[]).unwrap() => {
+                        let id = [&shard[..], id].concat();
+                        let blob = from.crdt.serve_vertex_blob(&key, phase, &id, None);
+                        blob.expect("SETUP: the peer holds what its tree names")
+                    }
+                    _ => Vec::new(),
+                })
+                .collect();
+            into.crdt.apply_sync_chunk(&mut plan, &blobs).unwrap();
+        }
+        assert_eq!(into.crdt.finish_phase_sync(&plan).unwrap(), root);
+    }
+}
+
+/// What an archive's execution left: its cursor, the prover root it recorded
+/// there and checks the next proposal's parent state against, its GLOBAL tree
+/// and the committee's reward balances.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Executed {
+    cursor: u64,
+    voted_root: Option<String>,
+    tree: [String; 3],
+    rewards: Vec<String>,
+}
+
+pub(super) fn executed(rig: &Rig) -> Executed {
+    use quil_execution::global_intrinsic::prover_shard_update::read_reward_balance_for;
+    let cursor = rig.source.last_materialized_frame();
+    let reward = |member: &Vec<u8>| {
+        let address = quil_crypto::poseidon::hash_bytes_to_32(member).unwrap();
+        let balance = read_reward_balance_for(&rig.crdt, &address);
+        balance.map_or_else(|error| error.to_string(), |balance| balance.to_string())
+    };
+    Executed {
+        cursor,
+        voted_root: rig.crdt.prover_root_at(cursor).map(hex::encode),
+        tree: [0, 1, 3].map(|phase| {
+            let root = rig.crdt.current_forest_phase_root(&[0xff; 32], phase);
+            hex::encode(root.unwrap())
+        }),
+        rewards: rig.session.members.iter().map(reward).collect(),
+    }
+}
+
+/// Two successive frames of the rig's shard, both anchored to GLOBAL frame 2.
+pub(super) fn shard_frames(rig: &Rig) -> (FrameHeader, FrameHeader) {
+    let first = rig.certified(1, 2);
+    let next = rig.certified_over(2, 2, named(&first).to_vec());
+    (first, next)
+}
+
+/// Execute the stored-first `frame`, which rewards `shard_frame`, in place.
+pub(super) fn execute_after_ingest(
+    rig: &Rig,
+    frame: &quil_types::proto::global::GlobalFrame,
+    shard_frame: &FrameHeader,
+) -> Executed {
+    rig.clock.put_global_frame(frame, None).unwrap();
+    rig.admit_body(shard_frame);
+    assert!(matches!((rig.hook)(frame), Ok(true)), "SETUP: ingested");
+    rig.source.materialize(frame).unwrap();
+    executed(rig)
+}
+
+/// One refused proposal starts no pull: its leader alone says the archive's
+/// state is wrong.
+#[test]
+fn a_refused_proposal_alone_starts_no_prover_tree_pull() {
+    let (materializer, _store) = archive_materializer();
+    materializer.flag_prover_root_mismatch(ForkTarget {
+        root: vec![7; 32],
+        frame: 4,
+    });
+    assert!(
+        prover_tree_pull(Some(&materializer), true) == ProverTreePull::Healthy,
+        "ONE_LEADERS_WORD: a refused proposal started a prover-tree pull"
+    );
+}
+
+/// GLOBAL stands still because this archive's state is the outlier: 60 s after
+/// the first refusal the pull targets the proposers' state, and adopting it
+/// ends the reconcile. A frame finalized at the proposal's number meanwhile
+/// ends it without a pull, unless a header proves a mismatch.
+#[test]
+fn a_stopped_global_reconciles_an_outlier_to_the_refused_state() {
+    let rig = Rig::new();
+    let latest = quil_types::consensus::epoch_start_frame(940) + 9;
+    let parent = latest_frame(&rig, latest, vec![7; 32]);
+    let synced = rig.crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
+    let declared = ForkTarget {
+        root: synced.to_vec(),
+        frame: latest,
+    };
+    let first = std::time::Instant::now();
+    rig.source
+        .flag_prover_root_mismatch_at(declared.clone(), first);
+    let second = std::time::Duration::from_secs(1);
+    assert_eq!(
+        prover_tree_pull_at(Some(&rig.source), true, first + FORK_TARGET_AGE - second),
+        ProverTreePull::Healthy
+    );
+    let due = DueForkTarget {
+        target: declared.clone(),
+        age: FORK_TARGET_AGE,
+        finalized: latest,
+    };
+    assert_eq!(
+        prover_tree_pull_at(Some(&rig.source), true, first + FORK_TARGET_AGE),
+        ProverTreePull::Pull {
+            mismatch_recovery: true,
+            fork: Some(due.clone()),
+        },
+        "NEVER_HEALS: the outlier did not pull the proposers' state"
+    );
+    let anchor = RegistrySyncAnchor::capture(rig.clock.as_ref(), Some(declared.clone()));
+    assert!(!fork_settled(&rig.source, &due, &anchor));
+
+    let mut next = rig.next_frame(&parent, Vec::new());
+    next.header.as_mut().unwrap().prover_tree_commitment = vec![8; 32];
+    rig.clock.put_global_frame(&next, None).unwrap();
+    let newer = RegistrySyncAnchor::capture(rig.clock.as_ref(), Some(declared));
+    assert!(
+        fork_settled(&rig.source, &due, &newer),
+        "PULLS_SETTLED: a frame finalized at the refused proposal's number"
+    );
+    diverge(&rig.source);
+    assert!(!fork_settled(&rig.source, &due, &newer));
+
+    adopt_synced_state(&rig.source, &anchor);
+    assert_eq!(rig.source.last_materialized_frame(), latest);
+    assert_eq!(
+        prover_tree_pull_at(Some(&rig.source), true, first + FORK_TARGET_AGE * 2),
+        ProverTreePull::Healthy
+    );
 }

@@ -639,6 +639,10 @@ impl GlobalFinalizationPipeline {
                 FinalizationStep::Idle
             }
             GlobalFinalizationAttempt::Busy => FinalizationStep::Retry(self.limits.retry / 2),
+            // No episode: the wait logs itself, and only a verdict ends it.
+            GlobalFinalizationAttempt::Unverified => {
+                FinalizationStep::Retry(crate::frame_materializer::PROOF_WAIT_POLL)
+            }
             GlobalFinalizationAttempt::Rejected(error) => self.reject(next, frame, error),
             GlobalFinalizationAttempt::Unavailable {
                 error,

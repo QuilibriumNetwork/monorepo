@@ -405,7 +405,10 @@ fn a_drained_seal_in_a_frame_a_reconcile_passed_over_is_indexed() {
     drained.archive.clock_store = Arc::new(clock);
     let head = SEAL_FRAME + 1;
     assert_eq!(
-        drained.archive.adopt_reconciled_head(head).unwrap(),
+        drained
+            .archive
+            .adopt_reconciled_head(head, [&[]; 4])
+            .unwrap(),
         ReconciledHead::Adopted { from: 0, to: head }
     );
     drained.restart_and_apply();

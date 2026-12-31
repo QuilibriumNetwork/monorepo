@@ -35,6 +35,18 @@ pub use execution_branch::{
 #[path = "frame_materializer_checkpoint.rs"]
 mod execution_checkpoint;
 pub use execution_checkpoint::{GlobalExecutionCheckpoint, ReconciledHead, UnfinishedExecution};
+#[path = "frame_materializer_finalized_proofs.rs"]
+mod finalized_proofs;
+pub use finalized_proofs::PROOF_WAIT_POLL;
+#[path = "frame_materializer_fork_refusals.rs"]
+mod fork_refusals;
+pub use fork_refusals::{DueForkTarget, FORK_TARGET_AGE};
+#[path = "frame_materializer_reconcile_wait.rs"]
+mod reconcile_wait;
+pub use reconcile_wait::{FIRST_RECONCILE_WAIT, LONGEST_RECONCILE_WAIT, RECONCILE_WAIT_POLL};
+/// How far below the latest stored frame a frame's parent state is still
+/// compared with its header.
+const PROVER_ROOT_CHECK_MARGIN: u64 = 4;
 #[path = "frame_materializer_selected_parent.rs"]
 mod selected_parent;
 pub use selected_parent::{
@@ -418,7 +430,7 @@ pub struct FrameMaterializer {
     coverage_halt_durations: Arc<std::sync::Mutex<std::collections::HashMap<Vec<u8>, u64>>>,
 
     /// Last materialized frame number (idempotency guard).
-    last_materialized_frame: AtomicU64,
+    last_materialized_frame: Arc<AtomicU64>,
     /// Signal channel into the single serial global-materializer worker: a
     /// `(frame, target)` message tells the worker to catch up `[last+1..=target]`
     /// in order from stored records. Fed by BOTH the CW-consensus finalize path
@@ -449,14 +461,21 @@ pub struct FrameMaterializer {
     /// Only the mismatch branch of `verify_prover_root` sets this; a match (or a
     /// successful reconcile) clears it. The archive recovery loop gates on THIS.
     prover_root_mismatch: AtomicBool,
+    /// The auxiliary prover-tree roots differ from a finalized header's
+    /// ([`Self::verify_refused_aux_roots`]). Apart from
+    /// `prover_root_mismatch`, which a phase-0 match clears.
+    prover_aux_mismatch: AtomicBool,
     /// Frame number at which prover root was last verified.
     prover_root_verified_frame: AtomicU64,
-    /// The DECLARED prover state from the most recent vote-time FORK nullify — the lineage
-    /// the proposers agree on. The archive reconcile pins its sync to THIS, not to
-    /// this node's own finalized-header root: a forked OUTLIER's finalized root is
-    /// a lineage no peer holds ("no reachable peer holds the finalized prover
-    /// root"), so it must instead converge to the proposers' root.
-    fork_target: std::sync::RwLock<Option<ForkTarget>>,
+    /// The prover states refused proposals declared. While GLOBAL finalizes
+    /// nothing, the archive reconcile pins its sync to one of them, not to the
+    /// latest finalized header's root: a forked OUTLIER's finalized root can
+    /// be a lineage no peer holds, so it must converge to the proposers'.
+    fork_refusals: std::sync::Mutex<fork_refusals::ForkRefusals>,
+    /// The wait of a frame whose header refutes the prover tree here.
+    reconcile_wait: std::sync::Mutex<reconcile_wait::ReconcileWait>,
+    /// The highest GLOBAL frame noted as finalized ([`Self::note_finalized`]).
+    noted_finalized: AtomicU64,
     /// Whether a prover sync is currently in progress.
     prover_sync_in_progress: AtomicBool,
 
@@ -565,6 +584,8 @@ pub struct FrameMaterializer {
     /// The last finalized frame whose execution failed for want of an older
     /// GLOBAL frame's record, and that older frame.
     missing_record: std::sync::Mutex<Option<(u64, u64)>>,
+    /// The proof verdicts a finalized frame waits for before it executes.
+    finalized_proofs: finalized_proofs::FinalizedProofs,
     /// What an archive remembers of the seals it settled, shared with the
     /// branches captured from this materializer.
     seal_notes: Arc<crate::sealed_shards::SealNotes>,
@@ -825,7 +846,7 @@ impl FrameMaterializer {
             coverage_halt_durations: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
-            last_materialized_frame: AtomicU64::new(0),
+            last_materialized_frame: Default::default(),
             catchup_tx: std::sync::Mutex::new(None),
             layouts_owed: AtomicBool::new(false),
             layouts_refused: AtomicBool::new(false),
@@ -833,8 +854,11 @@ impl FrameMaterializer {
             prover_root_synced: AtomicBool::new(false),
             prover_status: std::sync::Mutex::new(()),
             prover_root_mismatch: AtomicBool::new(false),
+            prover_aux_mismatch: AtomicBool::new(false),
             prover_root_verified_frame: AtomicU64::new(0),
-            fork_target: std::sync::RwLock::new(None),
+            fork_refusals: Default::default(),
+            reconcile_wait: Default::default(),
+            noted_finalized: AtomicU64::new(0),
             prover_sync_in_progress: AtomicBool::new(false),
             _prover_address: prover_address,
             archive_mode,
@@ -856,6 +880,7 @@ impl FrameMaterializer {
             execution_counters: Default::default(),
             registry_catch_up_failures: AtomicU64::new(0),
             missing_record: Default::default(),
+            finalized_proofs: Default::default(),
             seal_notes: Default::default(),
         }
     }
@@ -1269,14 +1294,7 @@ impl FrameMaterializer {
         let prover_root_matched = if self.tentative_execution {
             true
         } else {
-            let record_head = self
-                .clock_store
-                .get_latest_global_clock_frame()
-                .ok()
-                .and_then(|f| f.header.map(|h| h.frame_number))
-                .unwrap_or(frame_number);
-            const PROVER_ROOT_CHECK_MARGIN: u64 = 4;
-            if frame_number.saturating_add(PROVER_ROOT_CHECK_MARGIN) >= record_head {
+            if self.near_record_head(frame_number) {
                 // The header's `prover_tree_commitment` is the PARENT (N-1)
                 // prover-shard root — the deterministic post-materialize-(N-1) value
                 // the leader binds in via `prover_root_at(N-1)`. Compare our OWN
@@ -1294,7 +1312,7 @@ impl FrameMaterializer {
                     &header.prover_tree_commitment,
                     &local_root,
                     &header.prover,
-                )
+                ) && self.verify_refused_aux_roots(header)?
             } else {
                 true
             }
@@ -2588,43 +2606,153 @@ impl FrameMaterializer {
         self.prover_root_synced.store(synced, Ordering::Relaxed);
         if synced {
             self.prover_root_mismatch.store(false, Ordering::Relaxed);
+            self.prover_aux_mismatch.store(false, Ordering::Relaxed);
             self.prover_root_verified_frame
                 .store(frame_number, Ordering::Relaxed);
+            self.fork_refusals.lock().unwrap().settle();
         }
     }
 
-    /// Force the prover-root mismatch flag ON from OUTSIDE the materialize path.
-    /// The global vote seam calls this when it nullifies a proposal on a
-    /// prover-tree FORK: during such a halt NO frame finalizes, so the
-    /// materializer never runs `verify_prover_root` to set the flag itself — and
-    /// the archive reconcile loop (which gates on `prover_root_mismatch_detected`)
-    /// would sit idle forever, never healing the fork. This routes the vote-time
-    /// fork detection to the same flag so the reconcile fires DURING the halt.
+    /// Whether the auxiliary prover-tree roots a finalized `header` commits
+    /// match this node's, checked only from a frame whose proposal this node
+    /// refused for the state it declares until they match again:
+    /// [`Self::verify_prover_root`] compares phase 0 alone, and a finalized
+    /// frame ends that refusal. A difference is a mismatch the header proves.
+    /// Called before the frame executes.
+    fn verify_refused_aux_roots(
+        &self,
+        header: &quil_types::proto::global::GlobalFrameHeader,
+    ) -> Result<bool> {
+        let refused = self
+            .fork_refusals
+            .lock()
+            .unwrap()
+            .refused(header.frame_number, &header.prover_tree_commitment);
+        if !refused && !self.prover_aux_mismatch.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        for (index, committed) in header.prover_tree_aux_roots.iter().enumerate() {
+            // The hyperedge-adds phase is committed by no header.
+            if index == 1 || index > 2 || committed.len() != 32 {
+                continue;
+            }
+            let phase = index + 1;
+            let local = self
+                .hypergraph
+                .current_forest_phase_root(&[0xff; 32], phase)?;
+            if local.as_slice() == committed.as_slice() {
+                continue;
+            }
+            let _status = self.prover_status.lock().unwrap();
+            if let Some(attempts) =
+                crate::bounded_warn::due("finalized auxiliary prover root differs", &[], &[])
+            {
+                warn!(
+                    attempts,
+                    frame = header.frame_number,
+                    phase,
+                    expected = hex::encode(committed),
+                    local = hex::encode(local),
+                    "an auxiliary prover-tree root differs from the finalized header's — \
+                     triggering sync"
+                );
+            }
+            self.prover_root_synced.store(false, Ordering::Relaxed);
+            self.prover_aux_mismatch.store(true, Ordering::Relaxed);
+            self.prover_root_verified_frame.store(0, Ordering::Relaxed);
+            return Ok(false);
+        }
+        self.prover_aux_mismatch.store(false, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// A refused GLOBAL proposal declared another prover state than this
+    /// node's. The global vote seam calls this when it nullifies one: during
+    /// the halt a fork causes NO frame finalizes, so the materializer never
+    /// runs `verify_prover_root`, and only what the proposers declare can heal
+    /// the fork. One leader's declaration proves nothing, so this sets no
+    /// mismatch: see [`Self::due_fork_target`].
     pub fn flag_prover_root_mismatch(&self, declared: ForkTarget) {
-        let _status = self.prover_status.lock().unwrap();
-        self.prover_root_synced.store(false, Ordering::Relaxed);
-        self.prover_root_mismatch.store(true, Ordering::Relaxed);
-        self.prover_root_verified_frame.store(0, Ordering::Relaxed);
-        // The proposers' root — the lineage the reconcile should converge onto.
-        if !declared.root.is_empty() {
-            *self.fork_target.write().unwrap() = Some(declared);
+        self.flag_prover_root_mismatch_at(declared, std::time::Instant::now());
+    }
+
+    /// [`Self::flag_prover_root_mismatch`] at `now`.
+    pub fn flag_prover_root_mismatch_at(&self, declared: ForkTarget, now: std::time::Instant) {
+        let frame = declared.frame.saturating_add(1);
+        let finalized = self.highest_finalized();
+        let first = self.fork_refusals.lock().unwrap().record(
+            declared,
+            finalized,
+            self.last_materialized_frame(),
+            now,
+        );
+        // One line a frame number.
+        if first {
+            info!(
+                frame,
+                age_secs = 0,
+                pull_after_secs = FORK_TARGET_AGE.as_secs(),
+                highest_finalized = finalized,
+                "a refused GLOBAL proposal's prover root is held back: it is pulled only if \
+                 no GLOBAL frame finalizes at its number for that long"
+            );
         }
     }
 
-    /// The DECLARED state the archive reconcile should converge to (set by the
-    /// vote-time FORK nullify via [`Self::flag_prover_root_mismatch`]). `None` until a fork
-    /// is detected. Only an atomic publication clears it, so it can be older
-    /// than the stored frames.
-    pub fn fork_target(&self) -> Option<ForkTarget> {
-        self.fork_target.read().unwrap().clone()
+    /// Note GLOBAL frame `number` as finalized: a refused proposal's prover
+    /// state up to it is no longer a target.
+    pub fn note_finalized(&self, number: u64) {
+        self.noted_finalized.fetch_max(number, Ordering::AcqRel);
     }
 
-    /// Whether a prover-root mismatch has been positively detected and not yet
-    /// reconciled. The archive recovery loop gates its peer prover-tree sync on
-    /// this (NOT on `!is_prover_root_synced()`, which is also true on a fresh,
+    /// The highest finalized GLOBAL frame this node knows: noted, executed or
+    /// stored.
+    fn highest_finalized(&self) -> u64 {
+        let stored = self
+            .clock_store
+            .get_latest_global_clock_frame_header()
+            .map_or(0, |header| header.frame_number);
+        self.noted_finalized
+            .load(Ordering::Acquire)
+            .max(self.last_materialized_frame())
+            .max(stored)
+    }
+
+    /// The DECLARED state the archive reconcile should converge to at `now`:
+    /// that of a proposal refused at a frame number above every finalized
+    /// one, [`FORK_TARGET_AGE`] after the first refusal there.
+    pub fn due_fork_target(&self, now: std::time::Instant) -> Option<DueForkTarget> {
+        if self.fork_refusals.lock().unwrap().is_empty() {
+            return None;
+        }
+        let finalized = self.highest_finalized();
+        self.fork_refusals.lock().unwrap().due(finalized, now)
+    }
+
+    /// The state [`Self::due_fork_target`] names now.
+    pub fn fork_target(&self) -> Option<ForkTarget> {
+        self.due_fork_target(std::time::Instant::now())
+            .map(|due| due.target)
+    }
+
+    /// Whether, by `now`, a declared state became due that this did not
+    /// report yet: the pull loop then need not wait for its period.
+    pub fn take_fork_target_wake(&self, now: std::time::Instant) -> bool {
+        if self.fork_refusals.lock().unwrap().is_empty() {
+            return false;
+        }
+        let finalized = self.highest_finalized();
+        self.fork_refusals.lock().unwrap().take_wake(finalized, now)
+    }
+
+    /// Whether a finalized frame's header proved a prover-root mismatch not
+    /// yet reconciled. The archive recovery loop gates its peer prover-tree
+    /// sync on this and on [`Self::due_fork_target`] (NOT on
+    /// `!is_prover_root_synced()`, which is also true on a fresh,
     /// never-verified node → would sync spuriously). See `prover_root_mismatch`.
     pub fn prover_root_mismatch_detected(&self) -> bool {
         self.prover_root_mismatch.load(Ordering::Relaxed)
+            || self.prover_aux_mismatch.load(Ordering::Relaxed)
     }
 
     /// Trigger an asynchronous prover HyperSync to reconcile state.
@@ -6444,7 +6572,7 @@ pub(crate) mod tests {
         );
         let (durable, in_memory) = (cursor(), materializer.last_materialized_frame());
         let head = boundary + 5;
-        let adopted = materializer.adopt_reconciled_head(head).unwrap();
+        let adopted = materializer.adopt_reconciled_head(head, [&[]; 4]).unwrap();
         assert_eq!(
             (adopted, cursor(), materializer.last_materialized_frame()),
             (ReconciledHead::Held(boundary), durable, in_memory),
@@ -6458,7 +6586,7 @@ pub(crate) mod tests {
             materializer.retry_held_boundary_pass(),
             HeldBoundary::Recovered(_)
         ));
-        let adopted = materializer.adopt_reconciled_head(head).unwrap();
+        let adopted = materializer.adopt_reconciled_head(head, [&[]; 4]).unwrap();
         assert!(
             matches!(adopted, ReconciledHead::Adopted { to, .. } if to == head),
             "NO_RESUME: the reconcile after the hold did not adopt its head: {adopted:?}"

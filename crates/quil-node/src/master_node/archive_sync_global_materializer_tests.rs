@@ -87,6 +87,7 @@ fn worker(rig: &Rig) -> GlobalMaterializer {
         registry: rig.registry.clone(),
         finalization: Default::default(),
         ingest: None,
+        app_ingest: Default::default(),
         records: Default::default(),
         record_floor: None,
         materializer_probe: quil_types::thread_probe::ThreadProbe::new(),

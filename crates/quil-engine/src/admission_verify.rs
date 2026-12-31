@@ -196,7 +196,10 @@ pub enum Hold {
     /// Only a frame this node holds and has not published past carries it:
     /// another leader chose it.
     Frame,
-    /// Neither.
+    /// This node's GLOBAL execution waits for it at a finalized frame
+    /// ([`AdmissionQueue::offer_finalized`]).
+    Finalized,
+    /// None of them.
     Nothing,
 }
 
@@ -324,6 +327,10 @@ struct State {
     pending: HashSet<[u8; 32]>,
     /// Digests queued or verifying that a frame waits on.
     wanted: HashSet<[u8; 32]>,
+    /// Digest → the finalized GLOBAL frame this node's execution waits at for
+    /// it, of those queued, verifying or set aside. Nothing evicts them: the
+    /// wait ends on their verdict alone.
+    finalized: HashMap<[u8; 32], u64>,
     bytes: usize,
     /// Verifying threads started, and how many to run.
     threads: usize,
@@ -364,9 +371,14 @@ impl State {
     fn note_failure(&mut self, digest: [u8; 32], now: Instant, capacity: usize) -> u8 {
         if !self.failures.contains_key(&digest) {
             while self.failure_order.len() >= capacity.max(1) {
-                if let Some(oldest) = self.failure_order.pop_front() {
-                    self.failures.remove(&oldest);
-                }
+                let mut order = self.failure_order.iter();
+                let oldest = order.position(|digest| !self.finalized.contains_key(digest));
+                // Only what a finalized frame waits on is left: at most that
+                // frame's operations.
+                let Some(oldest) = oldest.and_then(|at| self.failure_order.remove(at)) else {
+                    break;
+                };
+                self.failures.remove(&oldest);
             }
             self.failure_order.push_back(digest);
         }
@@ -384,7 +396,9 @@ impl State {
     }
 
     /// Keep `item`, which failed [`MAX_FAILURES`] times, until its next
-    /// verification is due ([`AdmissionQueue::readmit_due`]).
+    /// verification is due ([`AdmissionQueue::readmit_due`]). Those over the
+    /// bounds leave, the ones only another leader's frame carries first; what
+    /// a finalized frame waits on stays.
     fn set_aside(&mut self, item: Item) {
         if self.aside.iter().any(|other| other.digest == item.digest) {
             return;
@@ -394,8 +408,12 @@ impl State {
             aside.len() >= MAX_SET_ASIDE || bytes + item.bytes > MAX_SET_ASIDE_BYTES
         };
         while !self.aside.is_empty() && over(&self.aside) {
-            let foreign = |other: &Item| other.ancestor && !other.ahead;
-            let index = self.aside.iter().position(foreign).unwrap_or(0);
+            let evictable = |other: &Item| !self.finalized.contains_key(&other.digest);
+            let foreign = |other: &Item| evictable(other) && other.ancestor && !other.ahead;
+            let index = self.aside.iter().position(foreign);
+            let Some(index) = index.or_else(|| self.aside.iter().position(evictable)) else {
+                break;
+            };
             if let Some(dropped) = self.aside.remove(index) {
                 self.holders.remove(&dropped.digest);
             }
@@ -780,6 +798,15 @@ impl State {
         self.pending.remove(digest);
         self.wanted.remove(digest);
         self.holders.remove(digest);
+        self.finalized.remove(digest);
+    }
+
+    /// `held` is what holds `digest` from now on, unless a finalized frame
+    /// waits on it: a vote or proposal asking for it too ends no wait.
+    fn held_by(&mut self, digest: [u8; 32], held: HeldBy) {
+        if !self.finalized.contains_key(&digest) {
+            self.holders.insert(digest, Holder::By(held));
+        }
     }
 
     /// `item` failed [`MAX_FAILURES`] times: nothing waits on it any longer,
@@ -1073,6 +1100,62 @@ impl AdmissionQueue {
         self.offer(digest, bytes, operations, job, true)
     }
 
+    /// Queue `proof`, which this node's GLOBAL execution waits for at
+    /// finalized frame `frame`, among the submissions frames wait on. It
+    /// stays in this queue until it has a verdict or `proof.held` holds it no
+    /// longer: no bound evicts it, and after [`MAX_FAILURES`] failures it is
+    /// verified again in the same lane once its pause passed.
+    pub(crate) fn offer_finalized(self: &Arc<Self>, frame: u64, proof: AncestorProof) {
+        let AncestorProof {
+            digest,
+            bytes,
+            job,
+            held,
+        } = proof;
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.finalized.insert(digest, frame);
+        state.holders.insert(digest, Holder::By(held));
+        if let Some(item) = state.aside.iter_mut().find(|item| item.digest == digest) {
+            // It paused for a vote or proposal: due when it was.
+            item.job = job;
+            item.ancestor = false;
+            return;
+        }
+        if state.failed(&digest) >= MAX_FAILURES && !state.pending.contains(&digest) {
+            state.set_aside(Item {
+                digest,
+                arrived: Instant::now(),
+                bytes,
+                attempts: 0,
+                operations: 1,
+                job,
+                warm: None,
+                seat: false,
+                undesignated: false,
+                ancestor: false,
+                ahead: false,
+            });
+            // All: the one that waits for the next due pause is not known.
+            self.wake_threads(state, true);
+            return;
+        }
+        if let Some(item) = state.queue.iter_mut().find(|item| item.digest == digest) {
+            item.job = job.clone();
+        }
+        drop(state);
+        self.offer(digest, bytes, 1, job, true);
+    }
+
+    /// Whether `digest`, offered for a finalized frame
+    /// ([`Self::offer_finalized`]), is still queued, verifying or paused.
+    pub(crate) fn keeps_finalized(&self, digest: &[u8; 32]) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .finalized
+            .contains_key(digest)
+    }
+
     /// Queue a vote-time warm-up of a proposal for `frame` of `shard`:
     /// behind the submissions frames wait on, ahead of arrivals, at most
     /// [`MAX_WARMUPS`] (the oldest is dropped), dropped once queued for
@@ -1269,7 +1352,9 @@ impl AdmissionQueue {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let failed = state.failed(&digest);
-        if bytes > self.max_bytes {
+        // A finalized frame's operation has the frame's own bound: refused
+        // here, GLOBAL execution would wait for it for good.
+        if bytes > self.max_bytes && !state.finalized.contains_key(&digest) {
             state.window.dropped += 1;
             return false;
         }
@@ -1355,7 +1440,7 @@ impl AdmissionQueue {
             if state.pending.contains(&digest) {
                 // Queued or verifying since an earlier attempt or view, which
                 // may have asked for another frame.
-                state.holders.insert(digest, Holder::By(proof.held));
+                state.held_by(digest, proof.held);
                 if first && !state.wanted.contains(&digest) {
                     let index = state.queue.iter().position(|item| item.digest == digest);
                     if let Some(item) = index.and_then(|index| state.queue.remove(index)) {
@@ -1391,7 +1476,7 @@ impl AdmissionQueue {
             };
             if state.failed(&digest) >= MAX_FAILURES {
                 // Verified again once due; the others do not wait for it.
-                state.holders.insert(digest, Holder::By(proof.held));
+                state.held_by(digest, proof.held);
                 state.set_aside(item);
                 continue;
             }
@@ -1458,8 +1543,9 @@ impl AdmissionQueue {
     }
 
     /// Take the submissions due for another verification after
-    /// [`MAX_FAILURES`] back into the queue, at the back of their lane; one
-    /// nothing here holds any longer is forgotten.
+    /// [`MAX_FAILURES`] back into the queue, at the back of their lane, what a
+    /// finalized frame waits on in the frames' lane; one nothing here holds
+    /// any longer is forgotten.
     fn readmit_due(&self) {
         let now = Instant::now();
         let due: Vec<_> = {
@@ -1485,12 +1571,16 @@ impl AdmissionQueue {
             }
             if hold == Hold::Nothing {
                 state.holders.remove(&digest);
+                state.finalized.remove(&digest);
                 continue;
             }
             state.pending.insert(digest);
             state.bytes += item.bytes;
             state.window.retried += 1;
-            if item.ancestor {
+            if state.finalized.contains_key(&digest) {
+                state.wanted.insert(digest);
+                state.queue_wanted(item);
+            } else if item.ancestor {
                 state.queue_ancestor(item, false);
             } else {
                 state.queue_arrival(item);
@@ -1604,6 +1694,7 @@ impl AdmissionQueue {
                 state.queue.clear();
                 state.pending.clear();
                 state.wanted.clear();
+                state.finalized.clear();
                 state.aside.clear();
                 state.holders.clear();
                 state.bytes = 0;
@@ -1831,7 +1922,22 @@ impl AdmissionQueue {
             let retry_secs = state
                 .due(&item.digest)
                 .map_or(0, |due| due.saturating_duration_since(now).as_secs());
-            if failures == MAX_FAILURES {
+            if let Some(frame) = state.finalized.get(&item.digest).copied() {
+                if failures == MAX_FAILURES {
+                    state.window.released += 1;
+                }
+                warn!(
+                    scope = "this process's proof worker",
+                    operation = %hex::encode(&item.digest[..8]),
+                    frame,
+                    failures,
+                    retry_secs,
+                    action = "this node's GLOBAL execution waits at this frame; the proof is verified again after \
+                              retry_secs, then after twice as long each time, up to 600 s; check this process's proof \
+                              worker (proofWorker settings, memory, CPU)",
+                    "a confidential proof of a finalized GLOBAL frame failed to verify in this process's proof worker"
+                );
+            } else if failures == MAX_FAILURES {
                 state.window.released += 1;
                 warn!(
                     scope = "this process's proof worker",
@@ -2333,6 +2439,33 @@ pub fn offer_missed_proofs(
         }
     });
     queue.offer_ancestor(proofs.collect(), stopped)
+}
+
+/// Queue operation `digest` of `bytes`, ready to verify as `proofs`, for the
+/// finalized GLOBAL `frame` this node's execution waits at
+/// ([`AdmissionQueue::offer_finalized`]). It takes the turn and the worker
+/// slot kept for frames.
+pub(crate) fn offer_finalized_proof(
+    queue: &Arc<AdmissionQueue>,
+    frame: u64,
+    (digest, bytes): ([u8; 32], usize),
+    proofs: Arc<quil_execution::manager::ResolvedProofs>,
+    held: HeldBy,
+) {
+    let job: AdmissionJob = Arc::new(move || {
+        proofs.verify(&queue_pacing(
+            quil_execution::manager::ExecutingFrame::Global(frame),
+        ))
+    });
+    queue.offer_finalized(
+        frame,
+        AncestorProof {
+            digest,
+            bytes,
+            job,
+            held,
+        },
+    );
 }
 
 /// A running seat prewarm of a shard ([`AdmissionQueue::begin_seat_prewarm`]).
@@ -3223,6 +3356,118 @@ mod tests {
         queue.end_pauses();
         while queue.run_one() {}
         assert_eq!(queue.pause_of(&[5; 32]), Some(FIRST_RETRY * 2));
+    }
+
+    /// Offer the check [250; 32], of `bytes`, for a finalized frame that waits
+    /// on it, `counts` its outcome each time; how often it ran.
+    fn offer_awaited(
+        queue: &Arc<AdmissionQueue>,
+        bytes: usize,
+        counts: PreverifyCounts,
+    ) -> Arc<AtomicUsize> {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let awaited = proofs(250..251, bytes, &job(&runs, counts), Hold::Finalized);
+        for proof in awaited {
+            queue.offer_finalized(1, proof);
+        }
+        runs
+    }
+
+    /// Offer `digest` and verify it until it is set aside.
+    fn spend(queue: &Arc<AdmissionQueue>, digest: [u8; 32]) {
+        let job = job(&Arc::new(AtomicUsize::new(0)), failed());
+        assert!(queue.offer(digest, 1, 1, job, false));
+        for _ in 0..MAX_FAILURES {
+            assert!(queue.run_one());
+        }
+        assert!(queue.pause_of(&digest).is_some(), "set aside");
+    }
+
+    /// However many proofs other leaders' frames bring, and whatever its size,
+    /// the check a finalized frame waits on stays queued, and first.
+    #[test]
+    fn a_finalized_frames_check_stays_queued_past_every_bound() {
+        let others = job(&Arc::new(AtomicUsize::new(0)), verified());
+        let queue = AdmissionQueue::new(MAX_BUNDLES, MAX_BYTES, false);
+        let runs = offer_awaited(&queue, 1, verified());
+        for start in (0..64).step_by(MAX_ANCESTOR_PROOFS) {
+            let end = start + MAX_ANCESTOR_PROOFS as u8;
+            queue.offer_ancestor(proofs(start..end, 1, &others, Hold::Pool), false);
+        }
+        assert_eq!(order(&queue).len(), MAX_HELD_PROOFS + 1);
+        assert_eq!(order(&queue)[0], [250; 32], "FINALIZED CHECK NOT FIRST");
+        assert!(queue.run_one());
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(!queue.keeps_finalized(&[250; 32]), "its verdict is in");
+
+        let small = AdmissionQueue::new(1, 8, false);
+        assert!(small.offer_for_frame([1; 32], 8, 1, others));
+        offer_awaited(&small, 9, verified());
+        assert!(
+            small.pending(&[250; 32]),
+            "FINALIZED CHECK REFUSED: over the queue's bytes"
+        );
+    }
+
+    /// Submissions set aside after it do not push out a finalized frame's
+    /// failing check: it is verified again once due.
+    #[test]
+    fn a_finalized_frames_failing_check_is_never_forgotten() {
+        let queue = AdmissionQueue::new(MAX_BUNDLES, MAX_BYTES, false);
+        let runs = offer_awaited(&queue, 1, failed());
+        while queue.run_one() {}
+        assert_eq!(runs.load(Ordering::SeqCst), MAX_FAILURES as usize);
+        for n in 0..MAX_SET_ASIDE as u8 {
+            spend(&queue, [n; 32]);
+        }
+        assert_eq!(
+            queue.pause_of(&[250; 32]),
+            Some(FIRST_RETRY),
+            "FINALIZED CHECK FORGOTTEN: others set aside pushed it out"
+        );
+        assert_eq!(queue.pause_of(&[0; 32]), None, "the oldest other left");
+        queue.end_pauses();
+        assert!(queue.run_one());
+        assert_eq!(runs.load(Ordering::SeqCst), MAX_FAILURES as usize + 1);
+    }
+
+    /// Nor do the failures of later submissions push out the count of its
+    /// own, by which each pause is twice as long as the last.
+    #[test]
+    fn a_finalized_frames_failures_are_never_forgotten() {
+        let queue = AdmissionQueue::build(8, 1 << 20, 2, MAX_WARMUPS, WARMUP_TTL, false);
+        offer_awaited(&queue, 1, failed());
+        while queue.run_one() {}
+        let mut state = queue.state.lock().unwrap();
+        for n in 0..4 {
+            state.note_failure([n; 32], Instant::now(), queue.failure_entries);
+        }
+        assert_eq!(state.failed(&[0; 32]), 0, "setup: the oldest other left");
+        assert_eq!(
+            state.failed(&[250; 32]),
+            MAX_FAILURES,
+            "FINALIZED FAILURES FORGOTTEN"
+        );
+    }
+
+    /// A vote that lacks the same proof and then loses interest in it does
+    /// not end a finalized frame's wait, whether its check is queued or
+    /// paused.
+    #[test]
+    fn a_vote_that_drops_a_proof_leaves_a_finalized_frames_check() {
+        let queue = AdmissionQueue::new(MAX_BUNDLES, MAX_BYTES, false);
+        let runs = offer_awaited(&queue, 1, failed());
+        let vote = || {
+            let job = job(&Arc::new(AtomicUsize::new(0)), failed());
+            proofs(250..251, 1, &job, Hold::Nothing)
+        };
+        queue.offer_ancestor(vote(), false);
+        while queue.run_one() {}
+        queue.offer_ancestor(vote(), false);
+        queue.end_pauses();
+        assert!(queue.run_one(), "FINALIZED CHECK DROPPED: the vote's hold");
+        assert_eq!(runs.load(Ordering::SeqCst), MAX_FAILURES as usize + 1);
+        assert!(queue.keeps_finalized(&[250; 32]));
     }
 
     fn warm_queue(max_bundles: usize, max_bytes: usize, max_warmups: usize) -> Arc<AdmissionQueue> {
