@@ -2687,8 +2687,9 @@ impl FrameMaterializer {
     /// the fork. One leader's declaration proves nothing, so this sets no
     /// mismatch: see [`Self::due_fork_target`].
     /// The seam also calls it on a partly pulled tree, which no proposal can be
-    /// checked against: the declared state is then what the repair is pinned to
-    /// when no header over the cursor arrives.
+    /// checked against: the state the notarized frame over the cursor declares,
+    /// or enough leaders do, is then what the repair is pinned to when no
+    /// finalized header over the cursor arrives.
     pub fn flag_prover_root_mismatch(&self, declared: ForkTarget) {
         self.flag_prover_root_mismatch_at(declared, std::time::Instant::now());
     }

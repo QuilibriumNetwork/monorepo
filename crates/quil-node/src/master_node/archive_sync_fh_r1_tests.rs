@@ -626,6 +626,51 @@ impl Rig {
         Arc<FrameMaterializer>,
         GlobalSeamProposer,
     ) {
+        self.voter_under(self.verifier.clone())
+    }
+
+    /// The same where the session's four members are the GLOBAL committee.
+    pub(super) fn restarted_voter_of_four(
+        &self,
+    ) -> (
+        Arc<quil_hypergraph::HypergraphCrdt>,
+        Arc<FrameMaterializer>,
+        GlobalSeamProposer,
+    ) {
+        self.voter_under(Arc::new(
+            GlobalFrameVerifier::new(Arc::new(StubFrameProver))
+                .with_global_committee(self.session.members.clone()),
+        ))
+    }
+
+    /// `frame`, over the genesis, finalized by three of the session's members.
+    pub(super) fn finalized_by_three(&self, mut frame: GlobalFrame) -> GlobalFrame {
+        let digest = identity(&frame);
+        let header = frame.header.as_mut().unwrap();
+        let certificate = sign_finalization(
+            b"global",
+            0,
+            &self.keys,
+            3,
+            header.rank,
+            0,
+            digest.as_ref().try_into().unwrap(),
+        );
+        header.public_key_signature_bls48581 = Some(Bls48581AggregateSignature {
+            signature: wrap_cert_for_header(&certificate),
+            ..Default::default()
+        });
+        frame
+    }
+
+    fn voter_under(
+        &self,
+        verifier: Arc<GlobalFrameVerifier>,
+    ) -> (
+        Arc<quil_hypergraph::HypergraphCrdt>,
+        Arc<FrameMaterializer>,
+        GlobalSeamProposer,
+    ) {
         let (crdt, manager, registry, source) = self.next_process();
         let leader = open_leader(&self.signer, &self.clock, &crdt, &registry, &manager);
         let executor = Arc::new(GlobalParentExecutor::new(
@@ -639,7 +684,7 @@ impl Rig {
         let forked = source.clone();
         let seam = GlobalSeamProposer::new(
             leader,
-            self.verifier.clone(),
+            verifier,
             Vec::new(),
             self.clock.clone(),
             Some(Arc::new(move |declared| refuse_long_ago(&forked, declared))),
@@ -656,19 +701,30 @@ impl Rig {
         parent: &GlobalFrame,
         proposal: &GlobalFrame,
     ) -> bool {
-        use quil_cw_consensus::adapters::{GlobalProposer, ProposalContext};
-        let rank = |frame: &GlobalFrame| frame.header.as_ref().unwrap().rank;
         seam.note_frame(
             identity(parent),
             parent.header.as_ref().unwrap().frame_number,
         );
+        self.votes_for(seam, parent, proposal, None)
+    }
+
+    /// The same for the proposal of `leader`, the parent's height not told.
+    pub(super) fn votes_for(
+        &self,
+        seam: &GlobalSeamProposer,
+        parent: &GlobalFrame,
+        proposal: &GlobalFrame,
+        leader: Option<[u8; 32]>,
+    ) -> bool {
+        use quil_cw_consensus::adapters::{GlobalProposer, ProposalContext};
+        let rank = |frame: &GlobalFrame| frame.header.as_ref().unwrap().rank;
         seam.verify_with_context(
             ProposalContext {
                 epoch: 0,
                 view: rank(proposal),
                 parent_view: rank(parent),
                 parent: identity(parent),
-                leader: None,
+                leader,
             },
             identity(proposal),
             Some(quil_engine::consensus_wire::encode_global_frame(proposal).unwrap()),

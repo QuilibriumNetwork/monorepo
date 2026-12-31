@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use quil_engine::frame_materializer::FORK_TARGET_AGE;
 use quil_hypergraph::HypergraphCrdt;
-use quil_types::proto::global::GlobalFrame;
+use quil_types::{proto::global::GlobalFrame, store::ClockStore as _};
 
 use super::{
     adopt_synced_state, checked_pull_anchor, fh_r1_tests::Rig, prover_tree_pull, ProverTreePull,
@@ -651,8 +651,20 @@ async fn a_proposal_pins_the_repair_when_no_frame_finalizes() {
         Some(1),
         "EXPIRED: the pin went by its age alone, before the tree is whole"
     );
+    repairs_to_the_pinned_state(&rig, &crdt, &source, &archive, &second).await;
+}
 
-    let pulls = prover_tree_pull(Some(&source), true);
+/// The pull pinned as `source` now names it leaves the state of frame 1,
+/// `archive`'s, on which `second` executes.
+async fn repairs_to_the_pinned_state(
+    rig: &Rig,
+    crdt: &Arc<HypergraphCrdt>,
+    source: &quil_engine::frame_materializer::FrameMaterializer,
+    archive: &Rig,
+    second: &GlobalFrame,
+) {
+    let whole = root_of(&archive.crdt);
+    let pulls = prover_tree_pull(Some(source), true);
     assert!(
         matches!(
             &pulls,
@@ -663,19 +675,180 @@ async fn a_proposal_pins_the_repair_when_no_frame_finalizes() {
         ),
         "the pinned state is due: {pulls:?}"
     );
-    let anchor = repair_anchor_of(&rig, &source).await.unwrap();
-    let pulled = pull(&crdt, DyingArchive::alive(&archive.crdt), whole).await;
+    let anchor = repair_anchor_of(rig, source).await.unwrap();
+    let pulled = pull(crdt, DyingArchive::alive(&archive.crdt), whole).await;
     assert!(matches!(pulled, Ok(Some(_))), "REPAIR_FAILED: {pulled:?}");
-    adopt_synced_state(&source, &anchor);
+    adopt_synced_state(source, &anchor);
     assert_eq!(
-        prover_tree_pull(Some(&source), true),
+        prover_tree_pull(Some(source), true),
         ProverTreePull::Healthy,
         "the repaired tree is not pulled again"
     );
-    rig.clock.put_global_frame(&second, None).unwrap();
-    let executed = tokio::task::block_in_place(|| source.materialize(&second)).unwrap();
+    rig.clock.put_global_frame(second, None).unwrap();
+    let executed = tokio::task::block_in_place(|| source.materialize(second)).unwrap();
     assert!(executed.prover_root_matched);
     assert_eq!(source.last_materialized_frame(), 2);
+}
+
+/// `frame` as its leader proposes it: no certificate yet.
+fn uncertified(mut frame: GlobalFrame) -> GlobalFrame {
+    frame.header.as_mut().unwrap().public_key_signature_bls48581 = None;
+    frame
+}
+
+/// The frame over the cursor was notarized, not finalized, and then too few
+/// archives were left to finalize: every proposal extends that frame, so none
+/// declares the cursor's state. The notarized frame does. `recovers`: this
+/// archive notarized it before it restarted, and restores it; otherwise only
+/// its body is here, and its height is not known.
+async fn repaired_by_the_notarized_frame(recovers: bool) {
+    let rig = Rig::new();
+    let first = first_frame(&rig);
+    tokio::task::block_in_place(|| rig.source.materialize(&first)).unwrap();
+    let (archive, whole) = stopped(&rig).await;
+    let second = uncertified(archive.next_frame(&first, Vec::new()));
+    // A frame changes the state, so the proposal over it declares another.
+    let mut third = uncertified(archive.next_frame(&second, Vec::new()));
+    third.header.as_mut().unwrap().prover_tree_commitment[0] ^= 1;
+    let (crdt, source, seam) = rig.restarted_voter();
+    let vote = || tokio::task::block_in_place(|| rig.votes_for(&seam, &second, &third, None));
+    assert!(!vote());
+    assert_eq!(
+        source.fork_target(),
+        None,
+        "SETUP: a parent without its body names no state"
+    );
+
+    let txn = rig.clock.new_transaction(false).unwrap();
+    rig.clock
+        .put_global_clock_frame_candidate(&second, txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+    if recovers {
+        let restored = seam
+            .recover_pending(
+                Some(rig.clock.get_latest_global_clock_frame().unwrap()),
+                &quil_cw_consensus::adapters::BlockStore::new(),
+            )
+            .unwrap();
+        assert_eq!(restored.len(), 1, "SETUP: the notarized frame is restored");
+    }
+    assert!(!vote(), "no vote from a partly pulled tree");
+    let anchor = repair_anchor_of(&rig, &source).await;
+    assert_eq!(
+        anchor.map(|anchor| (anchor.root[..].to_vec(), anchor.synced)),
+        Ok((whole.to_vec(), Some(1))),
+        "NOTARIZED_IGNORED: the notarized frame over the cursor did not pin the repair"
+    );
+    repairs_to_the_pinned_state(&rig, &crdt, &source, &archive, &second).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_notarized_frame_pins_the_repair() {
+    repaired_by_the_notarized_frame(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_notarized_frame_of_unknown_height_pins_the_repair() {
+    repaired_by_the_notarized_frame(false).await;
+}
+
+/// A leader may declare any state over the published frame, and nothing
+/// certified it: the repair is pinned once more leaders than can be faulty
+/// declared the same one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_forged_declaration_pins_nothing() {
+    let rig = Rig::new();
+    let first = rig.finalized_by_three(rig.next_frame(&rig.genesis, Vec::new()));
+    rig.clock.put_global_frame(&first, None).unwrap();
+    tokio::task::block_in_place(|| rig.source.materialize(&first)).unwrap();
+    let (archive, whole) = stopped(&rig).await;
+    let (_, source, seam) = rig.restarted_voter_of_four();
+    let honest = uncertified(archive.next_frame(&first, Vec::new()));
+    let mut forged = honest.clone();
+    forged.header.as_mut().unwrap().prover_tree_commitment = vec![7; 32];
+    let pinned = |proposal: &GlobalFrame, leader: u8| {
+        assert!(!tokio::task::block_in_place(|| {
+            rig.votes_for(&seam, &first, proposal, Some([leader; 32]))
+        }));
+        source.fork_target().map(|target| target.root)
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            pinned(&forged, 1),
+            None,
+            "FORGED: one leader's declaration pinned the repair"
+        );
+    }
+    assert_eq!(pinned(&honest, 2), None, "two leaders that differ");
+    assert_eq!(
+        pinned(&honest, 3),
+        Some(whole.to_vec()),
+        "WAITS_FOR_EVER: two of four leaders agree, so one is honest"
+    );
+    assert_eq!(
+        pinned(&forged, 1),
+        Some(whole.to_vec()),
+        "FORGED: a later forged declaration replaced the pinned state"
+    );
+}
+
+/// The same for an archive with a whole tree but no receipt for it, which
+/// reconciles toward the state the proposals declare.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_forged_declaration_starts_no_reconcile() {
+    let rig = Rig::new();
+    let first = rig.finalized_by_three(rig.next_frame(&rig.genesis, Vec::new()));
+    rig.clock.put_global_frame(&first, None).unwrap();
+    tokio::task::block_in_place(|| rig.source.materialize(&first)).unwrap();
+    rig.db
+        .inner()
+        .delete(quil_store::encoding::global_execution_checkpoint_key())
+        .unwrap();
+    let (_, source, seam) = rig.restarted_voter_of_four();
+    let mut other = uncertified(rig.next_frame(&first, Vec::new()));
+    other.header.as_mut().unwrap().prover_tree_commitment = vec![7; 32];
+    let flagged = |leader: u8| {
+        assert!(!tokio::task::block_in_place(|| {
+            rig.votes_for(&seam, &first, &other, Some([leader; 32]))
+        }));
+        source
+            .fork_target()
+            .map(|target| (target.root, target.frame))
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            flagged(1),
+            None,
+            "FORGED_FORK: one leader's declaration started a reconcile"
+        );
+    }
+    assert_eq!(
+        flagged(2),
+        Some((vec![7; 32], 1)),
+        "NO_RECONCILE: two of four leaders declare another state"
+    );
+}
+
+/// A header over the published frame that carries a later height declares the
+/// state of a frame the repair cannot adopt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proposal_that_skips_a_height_pins_nothing() {
+    let rig = Rig::new();
+    let first = first_frame(&rig);
+    tokio::task::block_in_place(|| rig.source.materialize(&first)).unwrap();
+    let (archive, _) = stopped(&rig).await;
+    let (_, source, seam) = rig.restarted_voter();
+    let mut skips = uncertified(archive.next_frame(&first, Vec::new()));
+    skips.header.as_mut().unwrap().frame_number = 3;
+    assert!(!tokio::task::block_in_place(|| {
+        rig.votes(&seam, &first, &skips)
+    }));
+    assert_eq!(
+        source.fork_target(),
+        None,
+        "SKIPS_A_HEIGHT: the state of frame 2 was pinned over frame 1"
+    );
 }
 
 /// The repair reaches the cursor's state or a later one: the latest stored

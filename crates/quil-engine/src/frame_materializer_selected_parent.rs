@@ -2125,6 +2125,53 @@ impl GlobalParentExecutor {
         self.source.prover_tree_unfinished().unwrap_or(false)
     }
 
+    /// The identity of the GLOBAL frame `number` in `clock`; the one this
+    /// consensus instance starts from needs no record.
+    pub(crate) fn identity_at(&self, clock: &dyn ClockStore, number: u64) -> Option<Digest> {
+        if number == self.genesis_number {
+            return Some(self.genesis);
+        }
+        let frame = clock.get_global_clock_frame(number).ok()?;
+        identity(frame.header.as_ref()?).ok()
+    }
+
+    /// The frame over `published` on the chain that `context`'s parent ends,
+    /// each frame authenticated ([`Self::resolve`]) and none executed. The
+    /// parent is found by its identity: its height need not be known. `None`
+    /// while a body is not held here, for a parent outside the execution
+    /// window and for a chain that does not descend from `published`.
+    pub(crate) fn notarized_over(
+        &self,
+        published: u64,
+        context: ProposalContext,
+        clock: &dyn ClockStore,
+        blocks: &BlockStore,
+        verifier: &GlobalFrameVerifier,
+    ) -> Option<GlobalFrame> {
+        let first = published.checked_add(1)?;
+        let last = published.saturating_add(self.limits.max_ancestors as u64);
+        let held = |number, digest, view, child_view| {
+            self.resolve(clock, blocks, number, digest, view, child_view, verifier)
+                .ok()
+        };
+        let mut frame = (first..=last).find_map(|number| {
+            held(
+                number,
+                context.parent,
+                Some(context.parent_view),
+                context.view,
+            )
+        })?;
+        loop {
+            let header = frame.header.as_ref()?;
+            let parent = digest_from_identity(header.parent_selector.as_slice().try_into().ok()?);
+            if header.frame_number == first {
+                return (self.identity_at(clock, published) == Some(parent)).then_some(frame);
+            }
+            frame = held(header.frame_number - 1, parent, None, header.rank)?;
+        }
+    }
+
     /// The finalization pipeline holds `number`'s certified finalization.
     pub(crate) fn note_finalized(&self, number: u64) {
         self.finalized.fetch_max(number, Ordering::AcqRel);
