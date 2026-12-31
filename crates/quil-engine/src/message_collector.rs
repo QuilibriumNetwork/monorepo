@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use sha3::{Digest, Sha3_256};
 
+use crate::left_out_headers::{HeaderKey, LeftOut, Reason};
 use crate::proposal_pool::Intake;
 use quil_execution::manager::ShieldClaim;
 use quil_hypergraph::trial_limit::TrialMessage;
@@ -30,6 +31,8 @@ mod held_carry_tests;
 mod held_seal_rank_fill_tests;
 #[cfg(test)]
 mod held_seal_tests;
+#[cfg(test)]
+mod left_out_tests;
 mod precommit_copy;
 #[cfg(test)]
 mod precommit_copy_tests;
@@ -4814,6 +4817,9 @@ pub struct MessageCollector {
     verify_gate: std::sync::OnceLock<&'static crate::spawn_gate::SpawnGate>,
     /// What the last GLOBAL proposal copy found ([`Self::take_proposal_pool`]).
     last_pool: std::sync::Mutex<Option<crate::proposal_pool::ProposalPool>>,
+    /// The shard headers dropped for a newer one, for a GLOBAL leader's line.
+    /// Locked last.
+    replaced: std::sync::Mutex<crate::left_out_headers::Replaced>,
     /// The unions of a shard frame's copies ([`cert_union`]).
     union: cert_union::UnionState,
     /// The coins pending and recently carried shields claim.
@@ -6206,6 +6212,7 @@ impl MessageCollector {
             intake: Default::default(),
             verify_gate: std::sync::OnceLock::new(),
             last_pool: std::sync::Mutex::new(None),
+            replaced: Default::default(),
             union: Default::default(),
             shield_claims: std::sync::Mutex::new(ShieldClaims::default()),
             late_seals: Default::default(),
@@ -6449,6 +6456,41 @@ impl MessageCollector {
                 None => *frame <= tip.frame,
             })
         })
+    }
+
+    /// Note those of `checks`, the shard headers of an arrival this drops,
+    /// that lie below a verified one of their shard. An arrival is dropped
+    /// before it is verified: only this node's and active provers' count.
+    fn note_late(&self, checks: &[ShardFrameCheck], provenance: Provenance) {
+        if !provenance.holds_unverified() {
+            return;
+        }
+        let next = self.next_seal_frame();
+        let tips = self.verified_tips.lock().unwrap();
+        let mut replaced = self.replaced.lock().unwrap();
+        for c in checks {
+            if tips
+                .get(&c.address)
+                .is_some_and(|tip| c.frame_number < tip.frame)
+            {
+                replaced.note(
+                    next,
+                    c.global_frame_number,
+                    (c.address.clone(), c.frame_number),
+                    Reason::ArrivedLate,
+                );
+            }
+        }
+    }
+
+    /// The shard headers this mempool dropped for a newer one that GLOBAL
+    /// frame `frame` could have carried, save those a finalized frame or its
+    /// executed ancestors (`consumed`) carried.
+    pub(crate) fn replaced_headers(&self, frame: u64, consumed: &HashSet<HeaderKey>) -> LeftOut {
+        let included = self.included_frames.lock().unwrap();
+        let mut left_out = self.replaced.lock().unwrap().of_frame(frame);
+        left_out.forget(|key| consumed.contains(key) || frame_included(&included, &key.0, key.1));
+        left_out
     }
 
     /// A frame in `keys` is one a finalized frame carried.
@@ -6947,6 +6989,7 @@ impl MessageCollector {
             .collect();
         let signers = message.shard.as_ref().map(|shard| shard.signers);
         if !keys.is_empty() && self.superseded(&keys, signers) {
+            self.note_late(&checks, provenance);
             return SubmitOutcome::Duplicate;
         }
         // A shard frame a finalized frame already carried, in another bundle.
@@ -7018,7 +7061,10 @@ impl MessageCollector {
                             _claim = Some(claim);
                             true
                         }
-                        Err(Unclaimed::Superseded) => return SubmitOutcome::Duplicate,
+                        Err(Unclaimed::Superseded) => {
+                            self.note_late(&checks, provenance);
+                            return SubmitOutcome::Duplicate;
+                        }
                         Err(Unclaimed::Busy) => false,
                     },
                     None => true,
@@ -7152,6 +7198,7 @@ impl MessageCollector {
         // Another copy may have been verified while this one was, or a
         // finalized frame carried it meanwhile.
         if (message.verified && self.superseded(&keys, signers)) || self.carries_included(&keys) {
+            self.note_late(&checks, provenance);
             return SubmitOutcome::Duplicate;
         }
         // A proof of a seat part a finalized frame applied is refused for
@@ -7480,7 +7527,17 @@ impl MessageCollector {
                     .copied()
                     .collect();
                 for key in below {
-                    buffer.take(&key);
+                    let Some(shard) = buffer.take(&key).and_then(|m| m.shard) else {
+                        continue;
+                    };
+                    if shard.frame < tip.frame {
+                        self.replaced.lock().unwrap().note(
+                            self.next_seal_frame(),
+                            shard.anchor,
+                            (shard.address, shard.frame),
+                            Reason::ReplacedHeld,
+                        );
+                    }
                 }
             }
         }
@@ -7821,6 +7878,18 @@ impl MessageCollector {
         // capacity messages ([`LARGE_BUNDLE_REQUESTS`]).
         let mut large: Vec<Candidate> = Vec::new();
         let mut applied_skipped = 0usize;
+        // The shard headers this leaves out of a GLOBAL proposal, for its
+        // leader's line.
+        let mut left_out = LeftOut::default();
+        let mut leave = |m: &CollectedMessage, reason: Reason| {
+            if frame.is_none() || !m.proof {
+                return;
+            }
+            match &m.shard {
+                Some(shard) => left_out.note((shard.address.clone(), shard.frame), reason),
+                None => left_out.note_bundle(&m.data, reason),
+            }
+        };
         // A GLOBAL proposal's held storage epoch proofs, for its line.
         let mut held = held_carry::HeldCarry::default();
         let mut tally = |m: &CollectedMessage, why: Option<held_carry::Left>| {
@@ -7845,6 +7914,7 @@ impl MessageCollector {
         for rank in ranks {
             for (arrival, m) in buffers[&rank].iter() {
                 if set_aside.contains(&m.hash) {
+                    leave(m, Reason::SetAside);
                     continue;
                 }
                 if let Some(why) = gone(m) {
@@ -7884,10 +7954,22 @@ impl MessageCollector {
                             .push((rank, arrival, m)),
                         None => bundles.push((rank, arrival, m)),
                     }
+                } else if frame.is_some_and(|frame| bundle_shard_frames_ahead(&m.data, frame)) {
+                    leave(m, Reason::AnchorAhead);
+                } else {
+                    leave(m, Reason::AnchorOut);
                 }
             }
         }
         if frame.is_some() {
+            for m in buffers
+                .iter()
+                .filter(|(r, _)| **r > rank)
+                .flat_map(|(_, buffer)| buffer.iter().map(|(_, m)| m))
+                .filter(|m| m.proof && carried(m) && gone(m).is_none())
+            {
+                leave(m, Reason::AboveRank);
+            }
             for m in buffers
                 .iter()
                 .filter(|(r, _)| **r > rank)
@@ -8001,7 +8083,8 @@ impl MessageCollector {
                         )
                     });
                     let (mut picks, mut unverified) = (Vec::new(), 0);
-                    for candidate in candidates {
+                    let mut candidates = candidates.into_iter();
+                    for candidate in candidates.by_ref() {
                         if candidate.2.verified {
                             picks.push(candidate);
                             break;
@@ -8009,7 +8092,12 @@ impl MessageCollector {
                         if unverified < MAX_TIP_VERIFICATIONS {
                             unverified += 1;
                             picks.push(candidate);
+                        } else {
+                            leave(candidate.2, Reason::Unchecked);
                         }
+                    }
+                    for candidate in candidates {
+                        leave(candidate.2, Reason::NewerSelected);
                     }
                     let last = if just_included.contains(address) {
                         u64::MAX
@@ -8127,8 +8215,12 @@ impl MessageCollector {
             .chain(groups.into_iter().map(|(_, picks)| picks))
         {
             let best = picks.first().copied();
+            let headers: Vec<&CollectedMessage> = picks.iter().map(|c| c.2).collect();
             if !copied.take(picks, max_bytes) {
                 proofs_left += 1;
+                for m in headers {
+                    leave(m, Reason::ProposalBudget);
+                }
                 if let Some(best) = best {
                     left.note(rank, &best);
                 }
@@ -8212,6 +8304,7 @@ impl MessageCollector {
                 others_left += 1;
                 left.note(rank, &candidate);
                 pass(&candidate, Skip::ProposalFull);
+                leave(candidate.2, Reason::ProposalBudget);
             }
         }
         if proofs_left + others_left + capacity_left > 0 {
@@ -8254,6 +8347,14 @@ impl MessageCollector {
                 held.left(held_carry::Left::Room(skip));
             }
             held.log(frame, rank);
+            let ancestors = crate::left_out_headers::headers_of(consumed);
+            {
+                let included = self.included_frames.lock().map_err(|_| unavailable())?;
+                left_out.forget(|key| {
+                    ancestors.contains(key) || frame_included(&included, &key.0, key.1)
+                });
+            }
+            left_out.merge(self.replaced_headers(frame, &ancestors));
             let carried = taken.iter().filter(|(_, _, m)| m.seal);
             let (seals, bytes) =
                 carried.fold((0, 0), |(n, b), (_, _, m)| (n + 1, b + m.data.len()));
@@ -8266,6 +8367,7 @@ impl MessageCollector {
             {
                 pool.seals = seals;
                 pool.seal_bytes = bytes;
+                pool.left_out = left_out;
             }
         }
         // Capacity messages last, as a leader validates them, and in the

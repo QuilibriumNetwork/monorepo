@@ -167,6 +167,8 @@ pub(crate) struct ProposalPool {
     /// Storage epoch proofs the proposal carries, and their bytes.
     pub seals: usize,
     pub seal_bytes: usize,
+    /// The shard headers the mempool or this copy left out.
+    pub left_out: crate::left_out_headers::LeftOut,
 }
 
 /// `Some(ms)` as the number, `None` as -1, for a log field.

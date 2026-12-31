@@ -56,6 +56,7 @@ pub mod halt_state;
 pub mod historical_committee;
 pub mod inclusion_summary;
 pub mod leader_provider;
+mod left_out_headers;
 mod legacy_publications;
 pub mod message_collector;
 pub mod message_router;

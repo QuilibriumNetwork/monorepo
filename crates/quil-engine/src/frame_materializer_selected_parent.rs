@@ -1036,6 +1036,7 @@ impl PreparedGlobalParent {
             }
         }
         self.check()?;
+        leader.log_left_out(header.frame_number + 1, self.context.view);
         Ok(state)
     }
 
