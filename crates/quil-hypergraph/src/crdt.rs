@@ -1377,6 +1377,9 @@ pub struct ForestConfinement {
     pub stale_records: usize,
     pub key_ranges: usize,
     pub dropped_lineages: Vec<Vec<u8>>,
+    /// The path of a running install that reaches outside the kept shards:
+    /// its application was left as it was, for a later pass.
+    pub installing: Option<Vec<bool>>,
     /// The caller's condition to go on failed before the confinement
     /// finished; the rest waits for a later pass.
     pub stopped: bool,
@@ -2176,6 +2179,19 @@ impl HypergraphCrdt {
         installs.iter().any(|(shard, bits)| {
             shard == shard_id && (bits.starts_with(bit_path) || bit_path.starts_with(bits))
         })
+    }
+
+    /// The path of an install of `shard_id` that runs now and writes outside
+    /// the kept `paths`: a shard's origin may be wider than the shard. What
+    /// lies outside them must stay until it ends.
+    pub fn install_outside(&self, shard_id: &[u8], paths: &[Vec<bool>]) -> Option<Vec<bool>> {
+        let installs = self.installs.lock().unwrap_or_else(|e| e.into_inner());
+        installs
+            .iter()
+            .find(|(shard, bits)| {
+                shard == shard_id && !paths.iter().any(|kept| bits.starts_with(kept))
+            })
+            .map(|(_, bits)| bits.clone())
     }
 
     /// A commit completed a sync of `shard_id` ([`Self::sync_completions`]).
@@ -7120,7 +7136,10 @@ impl HypergraphCrdt {
     /// under the forest locks before each confinement commit and sweep
     /// batch; once it says no, the confinement stops
     /// ([`ForestConfinement::stopped`]), as when the store's binding changed
-    /// to a shard `keep` does not protect.
+    /// to a shard `keep` does not protect. An application is left to a later
+    /// pass while an install of it reaches outside the kept shards
+    /// ([`ForestConfinement::installing`]): dropping what it installed would
+    /// fail it at its last chunk.
     pub fn confine_forest_recording(
         &self,
         keep: &[Vec<u8>],
@@ -7154,7 +7173,7 @@ impl HypergraphCrdt {
                 (None, _) => paths.push(Vec::new()),
             }
         }
-        for (app, paths) in apps {
+        'apps: for (app, paths) in apps {
             if paths.iter().any(|bits| bits.is_empty()) {
                 continue;
             }
@@ -7172,6 +7191,10 @@ impl HypergraphCrdt {
                 if !proceed() {
                     outcome.stopped = true;
                     return Ok(outcome);
+                }
+                if let Some(installing) = self.install_outside(&app, &paths) {
+                    outcome.installing = Some(installing);
+                    continue 'apps;
                 }
                 if self
                     .pending
@@ -7265,6 +7288,11 @@ impl HypergraphCrdt {
                     if !proceed() {
                         outcome.stopped = true;
                         return Ok(outcome);
+                    }
+                    // The marker has a later pass sweep the rest.
+                    if let Some(installing) = self.install_outside(&app, &paths) {
+                        outcome.installing = Some(installing);
+                        continue 'apps;
                     }
                     let forest = self.forest.read().unwrap();
                     let Some(head) =

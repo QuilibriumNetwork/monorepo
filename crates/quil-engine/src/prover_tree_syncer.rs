@@ -115,6 +115,14 @@ pub trait ProverTreeSyncer: Send + Sync {
         Ok(synced.then_some(0))
     }
 
+    /// Whether a sync of `source`'s range, wider than the shard `filter`,
+    /// may remove leaves: no other shard inside it has frames in this store,
+    /// which the state of `source` could be behind. Default for syncers that
+    /// cannot tell.
+    async fn only_shard_within(&self, _filter: &[u8], _source: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Fetch an app-shard frame from an archive. `frame_number == 0` requests
     /// the latest frame and is used to seed an empty worker's clock lineage.
     async fn get_app_shard_frame(
@@ -1337,6 +1345,9 @@ impl ProverTreeSyncer for CountedSyncs<'_> {
         self.syncer
             .sync_shard_tree_since(filter, expected_roots, removes, since)
             .await
+    }
+    async fn only_shard_within(&self, filter: &[u8], source: &[u8]) -> Result<bool> {
+        self.syncer.only_shard_within(filter, source).await
     }
     async fn get_app_shard_frame(
         &self,
@@ -2844,7 +2855,8 @@ where
         recovery_phase("installing_leaves");
         for (source, roots) in origin_anchors {
             let pinned: Vec<Vec<u8>> = roots.iter().map(|root| root.to_vec()).collect();
-            let synced = syncer.sync_shard_tree_since(source, &pinned, false, since);
+            let removes = removes_for_origin(syncer, source, since).await?;
+            let synced = syncer.sync_shard_tree_since(source, &pinned, removes, since);
             if synced.await?.is_none() {
                 return Ok(ShardSyncResult::NotReady(
                     "the archive does not hold the session's certified base state, or its roots differ",
@@ -2862,7 +2874,8 @@ where
         ));
     };
     recovery_phase("installing_leaves");
-    let synced = syncer.sync_shard_tree_since(filter, &roots, false, since);
+    let removes = since.is_some_and(at_session_base);
+    let synced = syncer.sync_shard_tree_since(filter, &roots, removes, since);
     if synced.await?.is_none() {
         return Ok(ShardSyncResult::NotReady(
             "the archive does not hold the session's attested base state, or its roots differ",
@@ -2942,6 +2955,32 @@ fn log_bootstrapped(filter: &[u8], origin_anchors: &[(Vec<u8>, [[u8; 32]; 4])]) 
         "shard bootstrapped from its origins' sealed state");
 }
 
+/// Whether no frame of the shard materialized here: a certified state of its
+/// session's base is then not behind it, a leaf that state lacks is foreign,
+/// and one kept fails its roots for good.
+fn at_session_base(height: &ShardHeight) -> bool {
+    height.frame == 0
+}
+
+/// Whether the sync of the sealed state of `source`, an origin of the shard
+/// whose height is `since`, removes the local leaves it lacks: only for an
+/// origin wider than the shard, whose range no other shard with frames here
+/// shares.
+async fn removes_for_origin(
+    syncer: &dyn ProverTreeSyncer,
+    source: &[u8],
+    since: Option<&ShardHeight>,
+) -> Result<bool> {
+    let Some(height) = since.filter(|height| at_session_base(height)) else {
+        return Ok(false);
+    };
+    let filter = height.filter.as_slice();
+    if source == filter || !quil_forest::shard_filter_extends(filter, source, 32) {
+        return Ok(false);
+    }
+    syncer.only_shard_within(filter, source).await
+}
+
 /// Sync each origin's range pinned to its sealed roots, which the sync
 /// verifies; the first an archive did not supply ends it. `since`: the height
 /// of the shard they are for, before its origins were looked up.
@@ -2952,7 +2991,8 @@ async fn sync_pinned_origins<'a>(
 ) -> Result<Option<UnsyncedOrigin<'a>>> {
     for (source, roots) in origin_anchors {
         let pinned_roots: Vec<Vec<u8>> = roots.iter().map(|root| root.to_vec()).collect();
-        let synced = syncer.sync_shard_tree_since(source, &pinned_roots, false, since);
+        let removes = removes_for_origin(syncer, source, since).await?;
+        let synced = syncer.sync_shard_tree_since(source, &pinned_roots, removes, since);
         let failure = match synced.await {
             Ok(Some(_)) => continue,
             Ok(None) => "the archive does not hold it or the synced roots differ".to_string(),

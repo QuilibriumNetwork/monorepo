@@ -287,6 +287,9 @@ impl ProverTreeSyncer for Trees {
         let synced = self.sync_shard_tree(filter, roots).await?;
         Ok(synced.then_some(0))
     }
+    async fn only_shard_within(&self, filter: &[u8], source: &[u8]) -> Result<bool> {
+        crate::worker_payload_eviction::only_shard_within(&self.local, filter, source)
+    }
     async fn get_app_shard_frame(&self, _: &[u8], number: u64) -> Result<Option<AppShardFrame>> {
         // Frame 0 asks for the latest.
         let number = if number == 0 { TIP } else { number };
@@ -1035,6 +1038,112 @@ async fn the_other_syncs_of_a_shard_remove_nothing() {
     }
     let after = roots_of(&local);
     assert_eq!(after[1], before[1], "REMOVED: a removal was undone");
+}
+
+/// The base state a certified first frame attests replaces the shard's tree
+/// where no frame of the shard materialized; past one it only adds.
+#[tokio::test]
+async fn an_attested_base_sheds_the_leaves_its_state_lacks() {
+    let target = roots_of(&archive());
+    for (frame_here, call) in [(0, "replace"), (HEAD, "sync")] {
+        let store = db();
+        let local = crdt_on(&store);
+        add(&local, &[inside(1), inside(3), sibling(2)]);
+        commit(&local, HEAD);
+        local
+            .checkpoint_frame_cursor(
+                frame_here,
+                &encoding::consensus_materialized_cursor_key(&filter()),
+            )
+            .unwrap();
+        let since = ShardHeight::read(&local, &filter()).unwrap();
+        assert_eq!(since.frame, frame_here, "premise");
+        let syncer = Trees::new(&local, Some(archive()));
+        let synced = sync_unexecuted_base(
+            &syncer,
+            &filter(),
+            &[],
+            frame(TIP, &target),
+            Some(&since),
+            &mut |_| async { Ok(Some(listed(&target))) },
+        )
+        .await;
+        assert_eq!(syncer.calls(), [call], "BASE-CALL");
+        if frame_here == 0 {
+            assert!(
+                matches!(synced, Ok(ShardSyncResult::Inherited { pinned: true })),
+                "BASE-NOT-REPLACED"
+            );
+            assert_eq!(roots_of(&local), target, "BASE-NOT-REPLACED");
+        } else {
+            assert_eq!(local.get_vertex_data(&inside(3)), Some(blob(3)), "UNDONE");
+        }
+        assert_eq!(local.get_vertex_data(&sibling(2)), Some(blob(2)));
+    }
+}
+
+/// The sealed state of an origin wider than the shard replaces that range
+/// at the shard's session base, unless a frame of the shard or of another
+/// one inside the range materialized here, which it could undo.
+#[tokio::test]
+async fn a_wider_origin_sheds_the_leaves_its_state_lacks() {
+    let origin = filter_of(&BITS[..7]);
+    let beside = filter_of(&[false, false, false, false, false, true, false, true]);
+    let archive = || {
+        let archive = crdt_on(&RocksDb::open_in_memory().unwrap());
+        add(&archive, &[inside(1), inside(2), at(0x05, 1), sibling(1)]);
+        commit_of(&archive, &origin, 7);
+        archive
+    };
+    let sealed = roots_in(&archive(), &origin);
+    let origins = [(origin.clone(), sealed)];
+    for (case, own, other, call) in [
+        ("no frame here", 0, 0, "replace"),
+        ("a frame of the shard", 3, 0, "sync"),
+        ("a frame of the shard beside it", 0, 3, "sync"),
+    ] {
+        for refused in [false, true] {
+            let store = db();
+            let local = crdt_on(&store);
+            add(&local, &[inside(1), inside(3), at(0x05, 9), sibling(2)]);
+            commit_of(&local, &beside, 1);
+            for (shard, frame) in [(filter(), own), (beside.clone(), other)] {
+                let cursor = encoding::consensus_materialized_cursor_key(&shard);
+                local.checkpoint_frame_cursor(frame, &cursor).unwrap();
+            }
+            let since = ShardHeight::read(&local, &filter()).unwrap();
+            let trees = Trees::new(&local, Some(archive()));
+            let syncer = CountedSyncs {
+                syncer: &trees,
+                turn: None,
+            };
+            let whole = if refused {
+                let synced = sync_unexecuted_base(
+                    &syncer,
+                    &filter(),
+                    &origins,
+                    frame(TIP, &sealed),
+                    Some(&since),
+                    &mut |_| async { unreachable!("the origins are pinned") },
+                )
+                .await;
+                matches!(synced, Ok(ShardSyncResult::Inherited { pinned: true }))
+            } else {
+                let synced = sync_pinned_origins(&syncer, &origins, Some(&since)).await;
+                matches!(synced, Ok(None))
+            };
+            assert_eq!(trees.calls(), [call], "ORIGIN-CALL: {case}");
+            assert_eq!(whole, call == "replace", "ORIGIN-NOT-REPLACED: {case}");
+            if whole {
+                assert_eq!(roots_in(&local, &origin), sealed, "ORIGIN-NOT-REPLACED");
+            } else {
+                for leaf in [inside(3), at(0x05, 9)] {
+                    assert!(local.get_vertex_data(&leaf).is_some(), "UNDONE: {case}");
+                }
+            }
+            assert_eq!(local.get_vertex_data(&sibling(2)), Some(blob(2)));
+        }
+    }
 }
 
 /// A shard of six bits, a range of one node's children. [`BITS`] is a node.
