@@ -1779,12 +1779,15 @@ impl FrameMaterializer {
                     if e.is_execution_unavailable() {
                         return Err(e);
                     }
-                    info!(
-                        frame = frame_number,
-                        request_type = format!("0x{:08x}", request_type),
-                        error = %e,
-                        "skipping message that failed processing"
-                    );
+                    // The trial that stopped a message reports it itself.
+                    if !e.is_trial_stopped() {
+                        info!(
+                            frame = frame_number,
+                            request_type = format!("0x{:08x}", request_type),
+                            error = %e,
+                            "skipping message that failed processing"
+                        );
+                    }
                     skipped += 1;
                     let error = format!("{e}");
                     if let Some(tally) = proof_outcomes.as_mut() {

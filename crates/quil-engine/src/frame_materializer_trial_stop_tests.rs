@@ -501,6 +501,53 @@ fn a_members_execution_reads_no_trial_limit() {
     assert!(trimmed.requests.is_empty(), "the leader's own trial does");
 }
 
+/// A leader's trial stops a message for time and its frame leaves it out. This
+/// leader, a node whose trial met no limit and one that ran no trial at all
+/// execute that frame to the same state.
+#[test]
+fn a_frame_proposed_past_a_stop_leaves_one_state_on_every_node() {
+    let many = [0usize; 800];
+    let (rig, raw) = rig_with_paid_bundles(&[&many, &[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let work = work_of_proposal(&rig, &parent);
+    let step = LEADER_TIMEOUT.mul_f64(TRIAL_MESSAGE_SHARE * 2.0) / u32::try_from(work).unwrap();
+    let stopping = timed_executor(&rig, &Arc::new(WorkClock::default()), step);
+    let frame = proposed_frame(&rig, &stopping, &parent);
+    assert_eq!(
+        carried(&frame.requests),
+        raw[1..].to_vec(),
+        "the trial did not stop the first message"
+    );
+
+    rig.put(&frame);
+    let context = ProposalContext {
+        epoch: 0,
+        view: 74,
+        parent_view: frame.header.as_ref().unwrap().rank,
+        parent: id(&frame),
+        leader: None,
+    };
+    let (_, child) = rig
+        .seam(&frame)
+        .propose_with_context(context)
+        .expect("a leader without the stop proves on it");
+    let child = crate::consensus_wire::decode_global_frame(&child).unwrap();
+    let member = Arc::new(executor_within(&rig, |_| {}));
+    for (node, executor) in [("its leader", &stopping), ("a member", &member)] {
+        let lease = executor
+            .prepare(context, 2, &rig.blocks, &rig.verifier, false)
+            .expect("it executes the frame");
+        assert!(
+            lease.matches_child(child.header.as_ref().unwrap()),
+            "ONE-STATE: {node} executed the frame to another state"
+        );
+    }
+}
+
 /// The part of the leader timeout `readings` of `step` are.
 fn part_of_timeout(readings: u64, step: Duration) -> f64 {
     (step * u32::try_from(readings).unwrap()).as_secs_f64() / LEADER_TIMEOUT.as_secs_f64()

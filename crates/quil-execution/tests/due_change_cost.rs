@@ -854,51 +854,115 @@ fn a_due_split_on_a_stale_canonical_registry_leaves_the_state_of_the_full_scan()
     assert_split(false, &left);
 }
 
+/// Records the error lines it sees.
+#[derive(Clone, Default)]
+struct ErrorLines(Arc<Mutex<Vec<String>>>);
+struct Text<'a>(&'a mut String);
+impl tracing::field::Visit for Text<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!("{}={value:?} ", field.name()));
+    }
+}
+impl tracing::Subscriber for ErrorLines {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::ERROR
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = String::new();
+        event.record(&mut Text(&mut line));
+        self.0.lock().unwrap().push(line);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Run the due pass on `branch` in a trial's first message, out of time at its
+/// first write.
+fn stop_the_pass(branch: &ExecutionBranch) -> Arc<TrialLimit> {
+    let second = Duration::from_secs(1);
+    let now = Arc::new(AtomicU64::new(0));
+    let clock = now.clone();
+    let limit = Arc::new(TrialLimit::new(
+        TrialBudget {
+            bytes: 64 << 20,
+            writes: 100_000,
+            write_bytes: 0,
+            summed_bytes: 64 << 20,
+            summed_writes: 100_000,
+            time: second,
+            late: 100 * second,
+            end: 200 * second,
+        },
+        Arc::new(move || Duration::from_secs(clock.load(Ordering::SeqCst))),
+    ));
+    branch.manager().crdt().limit_trial(limit.clone());
+    limit.begin_message().unwrap();
+    now.store(5, Ordering::SeqCst);
+    let written = branch.overlay().stats().delta_entries;
+    // The stop fails the pass, and the trial drops its message.
+    let lines = ErrorLines::default();
+    let stopped = tracing::subscriber::with_default(lines.clone(), || {
+        branch.manager().apply_global_due_shard_changes(DUE)
+    });
+    let stopped = stopped.expect_err("the pass ran past its stop");
+    assert!(stopped.to_string().contains("Time"), "{stopped}");
+    let lines = lines.0.lock().unwrap();
+    assert!(
+        lines.is_empty(),
+        "STOP-REFUSED: the trial's stop was taken for a refusal: {lines:?}"
+    );
+    assert_eq!(limit.messages()[0].stop, Some(TrialStop::Time));
+    assert_eq!(branch.overlay().stats().delta_entries, written);
+    limit
+}
+
 /// A leader's trial runs the pass inside its first message. Stopped there for
-/// time, the pass leaves nothing, and the frame's own maintenance then
-/// schedules the split as an execution without the trial does.
-#[test]
-fn a_due_split_stopped_in_a_trial_leaves_the_state_of_the_full_scan() {
+/// time, the pass says so to its caller, refuses no change and leaves nothing.
+/// The frame's own maintenance then treats the split as an execution without
+/// the trial does, and so does this node's own execution of the frame.
+fn assert_stopped_split(sessions: bool) {
     let setup = Setup {
         change: split(),
+        sessions,
         ..SPLIT
     };
     let stopped = same_as_full_scan("TRIAL", &setup, |branch| {
-        let second = Duration::from_secs(1);
-        let now = Arc::new(AtomicU64::new(0));
-        let clock = now.clone();
-        let limit = Arc::new(TrialLimit::new(
-            TrialBudget {
-                bytes: 64 << 20,
-                writes: 100_000,
-                write_bytes: 0,
-                summed_bytes: 64 << 20,
-                summed_writes: 100_000,
-                time: second,
-                late: 100 * second,
-                end: 200 * second,
-            },
-            Arc::new(move || Duration::from_secs(clock.load(Ordering::SeqCst))),
-        ));
-        branch.manager().crdt().limit_trial(limit.clone());
-        limit.begin_message().unwrap();
-        now.store(5, Ordering::SeqCst);
-        let written = branch.overlay().stats().delta_entries;
-        // The stop fails the pass, and the trial drops its message.
-        let stopped = branch.manager().apply_global_due_shard_changes(DUE);
-        assert!(stopped.is_err(), "the pass ran past its stop");
-        assert_eq!(limit.messages()[0].stop, Some(TrialStop::Time));
-        assert_eq!(branch.overlay().stats().delta_entries, written);
-        limit.finish();
+        stop_the_pass(branch).finish();
         applied(branch);
     });
     let world = World::new(&setup);
-    let whole = world.fork(&world.registry());
-    applied(&whole);
-    assert_eq!(stopped.scheduled, Some(3));
+    let registry = world.registry();
+    let executed = || {
+        let frame = world.fork(&registry);
+        applied(&frame);
+        commit(&frame, &setup.change)
+    };
+    let member = executed();
+    assert_split(sessions, &member);
+    assert_eq!(member, stopped, "the stopped pass left something");
+    let trial = world.fork(&registry);
+    stop_the_pass(&trial);
+    drop(trial);
     assert_eq!(
-        commit(&whole, &setup.change),
-        stopped,
-        "the stopped pass left something"
+        executed(),
+        member,
+        "LEADER-STATE: a dropped trial's stop changed this node's own execution"
     );
+}
+
+/// The pass stops as it schedules the split.
+#[test]
+fn a_due_split_stopped_in_a_trial_leaves_the_state_of_the_full_scan() {
+    assert_stopped_split(true);
+}
+
+/// The pass stops as it moves the first member.
+#[test]
+fn a_due_split_no_session_governs_stopped_in_a_trial_leaves_the_state_of_the_full_scan() {
+    assert_stopped_split(false);
 }

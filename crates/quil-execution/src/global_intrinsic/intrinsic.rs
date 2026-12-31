@@ -5667,6 +5667,10 @@ impl GlobalIntrinsic {
                     self.reassign_shard_allocations(state, &va_disc, change, frame_number, scan)
                 });
             if let Err(e) = reassigned {
+                // A leader's trial out of room fails no frame.
+                if e.is_trial_stopped() {
+                    return Err(e);
+                }
                 tracing::error!(
                     frame = frame_number,
                     parent = hex::encode(&change.parent),
