@@ -287,9 +287,9 @@ fn indexed_rows_leave_what_a_scan_without_the_index_reads() {
 
             for registry in [&fresh, &updated] {
                 let indexed = registry.rows.as_ref().unwrap().committee_scan(None).unwrap();
-                assert!(archive || indexed.is_none());
+                assert!(archive || indexed.is_err());
                 // No scan: two rows name one seat, and the reader takes the tree.
-                let Some(indexed) = indexed else { continue };
+                let Ok(indexed) = indexed else { continue };
                 let full = CommittedProverScan::try_scan(&crdt).unwrap();
                 assert_eq!(indexed.addr_to_pubkey, full.addr_to_pubkey, "round {round}");
                 assert_eq!(indexed.seniority, full.seniority, "round {round}");

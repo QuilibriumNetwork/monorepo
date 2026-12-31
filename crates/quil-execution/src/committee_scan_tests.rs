@@ -7,6 +7,10 @@ use quil_hypergraph::HypergraphCrdt;
 use quil_types::crypto::NoopInclusionProver;
 
 const FILTER: &[u8] = &[0x31, 0x42, 0x53];
+const OTHER_STORE: &str = "the registry is of another store";
+const FOREIGN_ROW: &str = "the prover shard holds a row of another domain";
+const NOT_LATEST: &str = "the registry is not of the store's latest prover rows";
+const UNWATCHED: &str = "the store does not watch prover rows";
 
 fn physical(phase: &str, id: u8, version: Option<u64>) -> Vec<u8> {
     let shard = quil_store::encoding::prover_registry_shard();
@@ -127,6 +131,12 @@ impl Fixture {
     }
 }
 
+/// Why `registry` cannot stand for the committed rows of `crdt`.
+fn declined(registry: &SharedProverRegistry, crdt: &HypergraphCrdt) -> &'static str {
+    let scan = registry.committee_scan(crdt).unwrap();
+    scan.err().expect("the registry's rows were used")
+}
+
 // Compare all six inputs, including allocation order, and the actual sorted
 // public keys the committee scheduler would persist.
 fn compare(registry: &SharedProverRegistry, crdt: &HypergraphCrdt, members: &[u8]) {
@@ -142,9 +152,9 @@ fn compare_at(
     members: &[u8],
 ) {
     let (indexed, source) = CommittedProverScan::for_committee(crdt, Some(registry), true).unwrap();
-    assert_eq!(source, Some("indexed"));
+    assert_eq!(source, ScanSource::Indexed);
     let (full, source) = CommittedProverScan::for_committee(crdt, Some(registry), false).unwrap();
-    assert_eq!(source, None);
+    assert_eq!(source, ScanSource::Committed);
     assert_eq!(indexed.addr_to_pubkey, full.addr_to_pubkey);
     assert_eq!(indexed.seniority, full.seniority);
     assert_eq!(indexed.ring_keys, full.ring_keys);
@@ -210,7 +220,7 @@ fn archive_committee_matches_full_scan_across_writes_forks_and_rollback() {
         ])
         .unwrap();
     compare(&child_registry, &child_crdt, &[1]);
-    assert!(registry.committee_scan(&child_crdt).unwrap().is_none());
+    assert_eq!(declined(&registry, &child_crdt), OTHER_STORE);
     child.close();
     assert!(child_registry.committee_scan(&child_crdt).is_err());
     overlay.close();
@@ -358,7 +368,10 @@ fn archive_committee_rejects_stale_ranges_foreign_domains_and_ambiguous_seats() 
             f.seat.clone(),
         )])
         .unwrap();
-    assert!(registry.committee_scan(&crdt).unwrap().is_none());
+    assert_eq!(
+        declined(&registry, &crdt),
+        "two seats name one prover and shard"
+    );
     overlay
         .apply(&[OverlayMutation::Delete(physical("adds", 21, Some(1)))])
         .unwrap();
@@ -372,9 +385,9 @@ fn archive_committee_rejects_stale_ranges_foreign_domains_and_ambiguous_seats() 
         overlay
             .apply(&[OverlayMutation::Put(foreign.clone(), prover(7, 1))])
             .unwrap();
-        assert!(registry.committee_scan(&crdt).unwrap().is_none());
+        assert_eq!(declined(&registry, &crdt), FOREIGN_ROW);
         f.db.put(&foreign, prover(7, 1)).unwrap();
-        assert!(f.registry.committee_scan(&f.crdt).unwrap().is_none());
+        assert_eq!(declined(&f.registry, &f.crdt), FOREIGN_ROW);
         overlay
             .apply(&[OverlayMutation::Delete(foreign.clone())])
             .unwrap();
@@ -386,14 +399,16 @@ fn archive_committee_rejects_stale_ranges_foreign_domains_and_ambiguous_seats() 
             physical("adds", 4, None),
         )])
         .unwrap();
-    assert!(registry.committee_scan(&crdt).unwrap().is_none());
     let (fallback, source) =
         CommittedProverScan::for_committee(&crdt, Some(&registry), true).unwrap();
-    assert_eq!(source, Some("full"));
+    assert_eq!(
+        source,
+        ScanSource::Declined("the branch deleted a range of prover rows")
+    );
     assert!(desired_members(&fallback, FILTER, 100).is_empty());
     f.db.enable_watched_journal().unwrap();
     f.db.put(physical("removes", 8, None), b"deleted").unwrap();
-    assert!(f.registry.committee_scan(&f.crdt).unwrap().is_none());
+    assert_eq!(declined(&f.registry, &f.crdt), NOT_LATEST);
     let caught = f
         .registry
         .catch_up(f.store.as_ref(), |_, sequence| {
@@ -402,6 +417,114 @@ fn archive_committee_rejects_stale_ranges_foreign_domains_and_ambiguous_seats() 
         .unwrap();
     assert_eq!(caught, RegistryCatchUp::Updated { rows: 1 });
     compare(&f.registry, &f.crdt, &[2]);
+}
+
+/// The reasons `archive_committee_rejects_stale_ranges_foreign_domains_and_ambiguous_seats`
+/// does not reach. Two have no test, as nothing leads to them: an indexed row
+/// that does not match its record (the registry decodes both from one row), and
+/// a branch that is gone (the registry's store identity keeps it).
+#[test]
+fn archive_committee_names_why_it_reads_every_prover() {
+    let f = Fixture::new();
+    let expect = |registry: Option<&SharedProverRegistry>, crdt: &HypergraphCrdt, reason| {
+        let registry = registry.map(|registry| registry as &dyn ProverRegistryTrait);
+        let (scan, source) = CommittedProverScan::for_committee(crdt, registry, true).unwrap();
+        assert_eq!(source, ScanSource::Declined(reason));
+        let full = CommittedProverScan::try_scan(crdt).unwrap();
+        assert_eq!(
+            desired_members(&scan, FILTER, 100),
+            desired_members(&full, FILTER, 100),
+            "{reason}"
+        );
+    };
+    let refreshed = |store: &RocksHypergraphStore, archive: bool| {
+        let registry = SharedProverRegistry::new();
+        let snapshot = store.capture_tree_snapshot().unwrap().unwrap();
+        registry
+            .inner
+            .edit()
+            .unwrap()
+            .refresh_rows(snapshot.as_ref(), RegistryLimits::UNBOUNDED, archive, None)
+            .unwrap();
+        registry
+    };
+    expect(None, &f.crdt, "the execution has no shared registry");
+    expect(
+        Some(&SharedProverRegistry::new()),
+        &f.crdt,
+        "the registry was not read from rows",
+    );
+    expect(
+        Some(&refreshed(&f.store, false)),
+        &f.crdt,
+        "the registry keeps no committee rows",
+    );
+
+    let registry = refreshed(&f.store, true);
+    let edit = registry.inner.edit().unwrap();
+    expect(Some(&registry), &f.crdt, "the registry is locked");
+    drop(edit);
+    compare(&registry, &f.crdt, &[1, 2]);
+    registry.inner.edit().unwrap().scanned = None;
+    expect(Some(&registry), &f.crdt, "the registry has no scan point");
+    let registry = refreshed(&f.store, true);
+    registry.inner.edit().unwrap().diverged = true;
+    expect(
+        Some(&registry),
+        &f.crdt,
+        "the registry was edited past its rows",
+    );
+
+    // The state's side: no forest, a forest beside another store, no watch.
+    let state = HypergraphCrdt::new(f.store.clone(), Arc::new(NoopInclusionProver));
+    expect(
+        Some(&f.registry),
+        &state,
+        "the state has no forest database",
+    );
+    let other = Fixture::new();
+    state.set_forest(quil_forest::Forest::new(other.db.clone()));
+    expect(Some(&f.registry), &state, OTHER_STORE);
+    let dir = tempfile::tempdir().unwrap();
+    let db = quil_forest::CoordinatedDb::new(rocksdb::DB::open_default(dir.path()).unwrap());
+    for (id, data) in [(1, prover(1, 1)), (8, allocation(1, FILTER))] {
+        db.put(physical("adds", id, None), data).unwrap();
+    }
+    let store = Arc::new(RocksHypergraphStore::new(db.clone()));
+    let state = HypergraphCrdt::new(store.clone(), Arc::new(NoopInclusionProver));
+    state.set_forest(quil_forest::Forest::new(db.clone()));
+    expect(Some(&refreshed(&store, true)), &state, UNWATCHED);
+
+    // A branch: made elsewhere than by a materialization, and over an
+    // unwatched store.
+    let (_overlay, mut registry, state) = f.branch(None);
+    let source = registry.committee_overlay.take();
+    expect(
+        Some(&registry),
+        &state,
+        "the registry does not know its branch",
+    );
+    registry.committee_overlay = source;
+    compare(&registry, &state, &[1, 2]);
+    let overlay = Arc::new(ExecutionOverlay::capture(db, registry_overlay_limits()).unwrap());
+    let store = Arc::new(quil_store::OverlayHypergraphStore::new(overlay.clone()));
+    let registry = SharedProverRegistry::for_materialization_overlay(
+        store.as_ref(),
+        RegistryLimits::UNBOUNDED,
+        None,
+        &overlay,
+        true,
+    )
+    .unwrap();
+    let snapshot = store.capture_tree_snapshot().unwrap().unwrap();
+    registry
+        .inner
+        .edit()
+        .unwrap()
+        .refresh_rows(snapshot.as_ref(), RegistryLimits::UNBOUNDED, true, None)
+        .unwrap();
+    let state = HypergraphCrdt::new(store, Arc::new(NoopInclusionProver));
+    expect(Some(&registry), &state, UNWATCHED);
 }
 
 #[test]
@@ -529,14 +652,14 @@ fn archive_publication_batches_sparse_phases_across_multiple_pages() {
 fn archive_committee_keeps_publication_conflict_checks_for_cached_rows() {
     let f = Fixture::new();
     let (overlay, registry, crdt) = f.branch(None);
-    assert!(registry.committee_scan(&crdt).unwrap().is_some());
+    assert!(registry.committee_scan(&crdt).unwrap().is_ok());
     f.db.put(physical("adds", 17, Some(1)), allocation(1, FILTER))
         .unwrap();
     assert!(
         overlay.check_commit_base(&f.db).is_err(),
         "a concurrent committee-row insertion must conflict with the indexed scan"
     );
-    assert!(f.registry.committee_scan(&f.crdt).unwrap().is_none());
+    assert_eq!(declined(&f.registry, &f.crdt), NOT_LATEST);
 }
 
 #[test]

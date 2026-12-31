@@ -2535,56 +2535,64 @@ impl SharedProverRegistry {
     }
 
     /// Only raw, snapshot-backed rows participate. Logical registry edits,
-    /// untracked stores and ambiguous rows send the caller to the full scan.
+    /// untracked stores and ambiguous rows send the caller to the full scan;
+    /// the inner error says which.
     pub(crate) fn committee_scan(
         &self,
         hg: &quil_hypergraph::HypergraphCrdt,
-    ) -> QuilResult<Option<CommittedProverScan>> {
+    ) -> QuilResult<Result<CommittedProverScan, &'static str>> {
+        const OTHER_STORE: &str = "the registry is of another store";
         let (rows, scanned) = {
             let Ok(registry) = self.inner.try_read() else {
-                return Ok(None);
+                return Ok(Err("the registry is locked"));
             };
-            if registry.diverged || !registry.from_rows {
-                return Ok(None);
+            if registry.diverged {
+                return Ok(Err("the registry was edited past its rows"));
+            }
+            if !registry.from_rows {
+                return Ok(Err("the registry was not read from rows"));
             }
             let Some(rows) = registry
                 .rows
                 .as_ref()
                 .filter(|rows| rows.committee_indexed())
             else {
-                return Ok(None);
+                return Ok(Err(NO_COMMITTEE_ROWS));
             };
             (rows.clone(), registry.scanned)
         };
         let identity = hg.backing_store_identity();
         if let Some((expected, _)) = &self.execution_binding {
             let Some((weak, generation)) = &self.committee_overlay else {
-                return Ok(None);
+                return Ok(Err("the registry does not know its branch"));
             };
             let Some(overlay) = weak.upgrade() else {
-                return Ok(None);
+                return Ok(Err("the registry's branch is gone"));
             };
             if identity.as_ref() != Some(expected)
                 || identity != Some(quil_types::store::BackingStoreIdentity::of(&overlay))
             {
-                return Ok(None);
+                return Ok(Err(OTHER_STORE));
             }
             let store = quil_store::OverlayHypergraphStore::new(overlay);
-            let Some(view) = store.committee_rows(*generation)? else {
-                return Ok(None);
+            return match store.committee_rows(*generation)? {
+                Ok(view) => rows.committee_scan(Some(view)),
+                Err(reason) => Ok(Err(reason)),
             };
-            return rows.committee_scan(Some(view));
         }
-        let Some(scan) = scanned else { return Ok(None) };
+        let Some(scan) = scanned else {
+            return Ok(Err("the registry has no scan point"));
+        };
         let Some(db) = hg.forest_store() else {
-            return Ok(None);
+            return Ok(Err("the state has no forest database"));
         };
         if identity != Some(db.backing_store_identity()) {
-            return Ok(None);
+            return Ok(Err(OTHER_STORE));
         }
         match quil_store::committee_capture_point(&db)? {
-            Some(point) if point.sees_watched_keys_of(&scan) => rows.committee_scan(None),
-            _ => Ok(None),
+            Ok(point) if point.sees_watched_keys_of(&scan) => rows.committee_scan(None),
+            Ok(_) => Ok(Err("the registry is not of the store's latest prover rows")),
+            Err(reason) => Ok(Err(reason)),
         }
     }
 
@@ -4078,6 +4086,32 @@ pub struct CommittedProverScan {
     seats: HashMap<(Vec<u8>, Vec<u8>), Vec<u64>>,
 }
 
+/// Why a registry that keeps no committee rows gives no committee scan.
+const NO_COMMITTEE_ROWS: &str = "the registry keeps no committee rows";
+
+/// What a committee scan was built from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScanSource {
+    /// Every committed prover row, as on every node but an archive.
+    Committed,
+    /// An archive's decoded registry rows.
+    Indexed,
+    /// Every committed prover row, on an archive whose registry rows could
+    /// not stand for them, and why.
+    Declined(&'static str),
+}
+
+impl ScanSource {
+    /// How the committee session pass names an archive's source.
+    pub(crate) fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Committed => None,
+            Self::Indexed => Some("indexed"),
+            Self::Declined(_) => Some("full"),
+        }
+    }
+}
+
 impl CommittedProverScan {
     /// Select committee inputs for this execution. The archive projection is
     /// optional, so any view it cannot establish takes the full committed scan.
@@ -4085,18 +4119,21 @@ impl CommittedProverScan {
         hg: &quil_hypergraph::HypergraphCrdt,
         registry: Option<&dyn ProverRegistryTrait>,
         archive: bool,
-    ) -> QuilResult<(Self, Option<&'static str>)> {
-        if archive {
-            if let Some(registry) = registry
-                .and_then(|r| r.as_any())
-                .and_then(|r| r.downcast_ref::<SharedProverRegistry>())
-            {
-                if let Some(scan) = registry.committee_scan(hg)? {
-                    return Ok((scan, Some("indexed")));
-                }
-            }
+    ) -> QuilResult<(Self, ScanSource)> {
+        if !archive {
+            return Ok((Self::try_scan(hg)?, ScanSource::Committed));
         }
-        Ok((Self::try_scan(hg)?, archive.then_some("full")))
+        let indexed = match registry
+            .and_then(|r| r.as_any())
+            .and_then(|r| r.downcast_ref::<SharedProverRegistry>())
+        {
+            Some(registry) => registry.committee_scan(hg)?,
+            None => Err("the execution has no shared registry"),
+        };
+        match indexed {
+            Ok(scan) => Ok((scan, ScanSource::Indexed)),
+            Err(reason) => Ok((Self::try_scan(hg)?, ScanSource::Declined(reason))),
+        }
     }
 
     /// One destructive pass over the committed global prover shard, collecting

@@ -232,7 +232,7 @@ fn timed_prover_scan(
         .millis
         .set(timing.millis.get() + started.elapsed().as_millis() as u64);
     result.map(|(scan, source)| {
-        timing.source.set(source);
+        timing.source.set(source.label());
         scan
     })
 }
@@ -5360,10 +5360,9 @@ impl GlobalIntrinsic {
         // executed within the proposal budget).
         let prover_scan = std::cell::OnceCell::new();
         let cell = &prover_scan;
-        let scan = self
-            .hypergraph
-            .as_ref()
-            .map(|hg| move || committed_prover_scan(cell, self.prover_registry.as_deref(), hg));
+        let scan = self.hypergraph.as_ref().map(|hg| {
+            move || committed_prover_scan(cell, self.prover_registry.as_deref(), hg, frame_number)
+        });
         // Stage the local grid topology and pending-record consumption.
         // L1(3) || L2(32) grid key, matching genesis + the original immediate path.
         let grid_key = |l2: &[u8]| -> Vec<u8> {
@@ -7467,12 +7466,15 @@ pub fn log_local_shard_grid(store: &dyn ShardsStore, frame: Option<u64>) {
 }
 
 /// `cell`'s committed prover scan of `hg`, built on first use, and timed by
-/// what it was built from.
+/// what it was built from. `cell` lives for one pass, so the pass logs at most
+/// once that an archive's registry rows were declined.
 fn committed_prover_scan<'c>(
     cell: &'c std::cell::OnceCell<crate::prover_registry::CommittedProverScan>,
     registry: Option<&dyn quil_types::consensus::ProverRegistry>,
     hg: &quil_hypergraph::HypergraphCrdt,
+    frame: u64,
 ) -> Result<&'c crate::prover_registry::CommittedProverScan> {
+    use crate::prover_registry::ScanSource;
     if let Some(scan) = cell.get() {
         return Ok(scan);
     }
@@ -7482,11 +7484,21 @@ fn committed_prover_scan<'c>(
         registry,
         crate::archive_execution(),
     )?;
+    let elapsed = started.elapsed();
     let step = match source {
-        Some("indexed") => "topology: indexed prover scan",
-        _ => "topology: full prover scan",
+        ScanSource::Indexed => "topology: indexed prover scan",
+        ScanSource::Committed | ScanSource::Declined(_) => "topology: full prover scan",
     };
-    crate::step_timing::record_steps([(step, started.elapsed())]);
+    crate::step_timing::record_steps([(step, elapsed)]);
+    if let ScanSource::Declined(reason) = source {
+        tracing::info!(
+            frame,
+            reason,
+            ms = elapsed.as_millis() as u64,
+            allocations = scan.allocations.len(),
+            "apply_due_shard_changes: read every committed prover, not the registry's rows"
+        );
+    }
     Ok(cell.get_or_init(|| scan))
 }
 

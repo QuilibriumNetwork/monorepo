@@ -152,28 +152,31 @@ fn append_committee_row(
     scan: &mut CommittedProverScan,
     row: &DecodedRow,
     kind: &CommitteeRow,
-) -> Option<()> {
+) -> Result<(), &'static str> {
+    const MISMATCH: &str = "an indexed row does not match its record";
     match kind {
         CommitteeRow::Prover => {
             let FirstPass::Prover {
                 info: Some(info), ..
             } = &row.first
             else {
-                return None;
+                return Err(MISMATCH);
             };
             scan.seniority.insert(info.address.clone(), info.seniority);
             scan.addr_to_pubkey
                 .insert(info.address.clone(), info.public_key.clone());
         }
         CommitteeRow::Allocation(ring, release) => {
-            scan.allocations
-                .push(row.allocation.as_ref()?.as_ref()?.clone());
+            let Some(Some(allocation)) = &row.allocation else {
+                return Err(MISMATCH);
+            };
+            scan.allocations.push(allocation.clone());
             scan.ring_keys.push(*ring);
             scan.releases.push(*release);
         }
         CommitteeRow::Seat => {
             let FirstPass::Seat(Some((key, slots))) = &row.first else {
-                return None;
+                return Err(MISMATCH);
             };
             let epochs = crate::global_intrinsic::storage_seat::sealed_epochs(
                 slots
@@ -183,11 +186,11 @@ fn append_committee_row(
             // The full scan visits versioned seats before legacy seats.
             // Preserve its winner if two records name the same seat.
             if scan.seats.insert(key.clone(), epochs).is_some() {
-                return None;
+                return Err("two seats name one prover and shard");
             }
         }
     }
-    Some(())
+    Ok(())
 }
 
 fn vertex_key(address: &[u8; 32]) -> Vec<u8> {
@@ -281,12 +284,14 @@ impl RegistryRows {
         self.committee.is_some()
     }
 
+    /// The committee scan these rows give under `overlay`; the inner error
+    /// says why they give none.
     pub(super) fn committee_scan(
         &self,
         overlay: Option<quil_store::CommitteeOverlayRows>,
-    ) -> QuilResult<Option<CommittedProverScan>> {
+    ) -> QuilResult<Result<CommittedProverScan, &'static str>> {
         let Some(index) = self.committee.as_ref() else {
-            return Ok(None);
+            return Ok(Err(NO_COMMITTEE_ROWS));
         };
         let mut scan = CommittedProverScan::default();
         let mut cached = index.iter().peekable();
@@ -303,13 +308,13 @@ impl RegistryRows {
             if until.is_some_and(|end| cached.peek().is_some_and(|(address, _)| *address == end)) {
                 cached.next();
             }
-            Some(())
+            Ok(())
         };
         if let Some(overlay) = overlay {
             let shard = quil_store::encoding::prover_registry_shard();
             for (address, phases) in rows_of_keys(overlay.written) {
-                if append_before(Some(&address), &mut scan).is_none() {
-                    return Ok(None);
+                if let Err(reason) = append_before(Some(&address), &mut scan) {
+                    return Ok(Err(reason));
                 }
                 let read = |phase| {
                     overlay.snapshot.get_vertex_underlying_fixed(
@@ -333,16 +338,16 @@ impl RegistryRows {
                     // Removing a tombstone can reveal the cached add.
                     if let (Some(kind), Some(row)) = (index.get(&address), self.adds.get(&address))
                     {
-                        if append_committee_row(&mut scan, row.decoded(), kind).is_none() {
-                            return Ok(None);
+                        if let Err(reason) = append_committee_row(&mut scan, row.decoded(), kind) {
+                            return Ok(Err(reason));
                         }
                     }
                 } else if let Some(data) = read("adds")? {
                     let mut kind = None;
                     let row = decode_row(&vertex_key(&address), &data, Some(&mut kind));
                     if let Some(kind) = kind {
-                        if append_committee_row(&mut scan, &row, &kind).is_none() {
-                            return Ok(None);
+                        if let Err(reason) = append_committee_row(&mut scan, &row, &kind) {
+                            return Ok(Err(reason));
                         }
                     }
                 }
