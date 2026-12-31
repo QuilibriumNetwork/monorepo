@@ -8,7 +8,12 @@
 //! serve, waits longer: [`LONE_FORK_TARGET_AGE`], or
 //! [`CONTESTED_FORK_TARGET_AGE`] once another leader's proposal declared the
 //! state here. No wait is without an end: a halt may leave one leader up.
+//!
+//! Nor does another leader's state prolong a wait: a pull that converged
+//! restarts the age of the state it adopted alone, and of the states due the
+//! one waiting longest is pulled first, after those not pulled yet.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -28,6 +33,10 @@ pub const LONE_FORK_TARGET_AGE: Duration = Duration::from_secs(600);
 /// here: one word against another's.
 pub const CONTESTED_FORK_TARGET_AGE: Duration = Duration::from_secs(3600);
 
+/// How often the wait for a state one leader alone declares is logged, from
+/// [`FORK_TARGET_AGE`] on: until then a second leader is likely to come.
+const LONE_WAIT_LOG_EVERY: Duration = Duration::from_secs(300);
+
 /// The frame numbers kept at once: a proposal's parent is at most 32 frames
 /// above the executed one. Past it the least recently refused goes.
 const MAX_HEIGHTS: usize = 33;
@@ -35,6 +44,11 @@ const MAX_HEIGHTS: usize = 33;
 /// The prover address of a proposal's leader, as consensus authenticated it;
 /// `None` where the vote seam has no context. All such count as one leader.
 type Leader = Option<[u8; 32]>;
+
+/// `leader` as the log names it.
+pub(super) fn leader_name(leader: Leader) -> String {
+    leader.map_or_else(|| "unknown".to_string(), hex::encode)
+}
 
 /// What a GLOBAL proposal says of the prover state it builds on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,16 +77,31 @@ impl DeclaredState {
             agrees: true,
         }
     }
+
+    pub(super) fn leader_name(&self) -> String {
+        leader_name(self.leader)
+    }
 }
 
 /// The state one leader's latest refused proposal at a frame number declared.
 struct Declaration {
     root: Vec<u8>,
-    /// Since when it declares this root, without another in between.
-    since: Instant,
-    last: Instant,
+    /// Since when it declares this root, without another in between; `None`
+    /// once a pull adopted the root or the leader declared the state here.
+    since: Option<Instant>,
     /// No pull has converged since the latest of them.
     pending: bool,
+    /// When this leader's wait was last logged, for whatever root.
+    logged: Option<Instant>,
+}
+
+/// What the pull loop did for a root declared at a frame number.
+#[derive(Default)]
+struct Pulls {
+    /// It was woken for it.
+    woken: bool,
+    /// When it last chose the root to pull, whatever came of it.
+    tried: Option<Instant>,
 }
 
 /// The refusals at one proposed frame number.
@@ -82,45 +111,74 @@ struct Refusal {
     declared: BTreeMap<Leader, Declaration>,
     /// The leaders whose latest proposal declared the state here.
     agreed: BTreeSet<Leader>,
-    /// The pull loop was woken for it.
-    woken: bool,
+    /// By root, of those still declared.
+    pulls: BTreeMap<Vec<u8>, Pulls>,
 }
 
-/// A state that may be pulled now. Ordered by preference: one two leaders
-/// declared, then the one declared last.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+/// By preference: a state two leaders declared, then one not pulled yet or
+/// pulled longest ago, as no peer may serve the oldest, then the oldest.
+type Rank = (bool, Reverse<Option<Instant>>, Reverse<Instant>);
+
+/// A state that may be pulled now.
 struct Candidate<'a> {
-    vouched: bool,
-    last: Instant,
+    rank: Rank,
     root: &'a [u8],
     declarers: usize,
 }
 
+/// A wait for a state one leader alone declares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LoneWait {
+    /// The proposal's frame number.
+    pub(super) frame: u64,
+    pub(super) leader: Leader,
+    pub(super) root: Vec<u8>,
+    /// Another leader declared the state here.
+    pub(super) contested: bool,
+    pub(super) waited: Duration,
+    pub(super) left: Duration,
+}
+
 impl Refusal {
+    /// The leaders whose pending word is `root`.
+    fn declarers(&self, root: &[u8]) -> usize {
+        self.declared
+            .values()
+            .filter(|declared| declared.pending && declared.root == root)
+            .count()
+    }
+
+    /// How long a state one leader alone declares is held back.
+    fn lone_age(&self) -> Duration {
+        if self.agreed.is_empty() {
+            LONE_FORK_TARGET_AGE
+        } else {
+            CONTESTED_FORK_TARGET_AGE
+        }
+    }
+
     /// The state that may be pulled at `now`, if any.
     fn due(&self, now: Instant) -> Option<Candidate<'_>> {
-        let pending = || self.declared.values().filter(|declared| declared.pending);
-        pending()
+        self.declared
+            .values()
+            .filter(|declared| declared.pending)
             .filter_map(|declared| {
-                let declarers = pending()
-                    .filter(|other| other.root == declared.root)
-                    .count();
+                let declarers = self.declarers(&declared.root);
                 let vouched = declarers >= 2;
-                let (since, age) = if vouched {
+                let since = declared.since?;
+                let (from, age) = if vouched {
                     (self.first, FORK_TARGET_AGE)
-                } else if self.agreed.is_empty() {
-                    (declared.since, LONE_FORK_TARGET_AGE)
                 } else {
-                    (declared.since, CONTESTED_FORK_TARGET_AGE)
+                    (since, self.lone_age())
                 };
-                (now.saturating_duration_since(since) >= age).then_some(Candidate {
-                    vouched,
-                    last: declared.last,
+                let tried = self.pulls.get(&declared.root).and_then(|p| p.tried);
+                (now.saturating_duration_since(from) >= age).then_some(Candidate {
+                    rank: (vouched, Reverse(tried), Reverse(since)),
                     root: &declared.root,
                     declarers,
                 })
             })
-            .max()
+            .max_by_key(|candidate| candidate.rank)
     }
 }
 
@@ -173,6 +231,7 @@ impl ForkRefusals {
                 refusal.agreed.insert(leader);
                 if let Some(earlier) = refusal.declared.get_mut(&leader) {
                     earlier.pending = false;
+                    earlier.since = None;
                 }
             }
             return false;
@@ -189,36 +248,40 @@ impl ForkRefusals {
             last: now,
             declared: BTreeMap::new(),
             agreed: BTreeSet::new(),
-            woken: false,
+            pulls: BTreeMap::new(),
         });
         refusal.last = refusal.last.max(now);
         refusal.agreed.remove(&leader);
-        let since = refusal
-            .declared
-            .get(&leader)
-            .filter(|earlier| earlier.pending && earlier.root == state.root)
-            .map_or(now, |earlier| earlier.since);
+        let earlier = refusal.declared.get(&leader);
+        let since = earlier
+            .filter(|earlier| earlier.root == state.root)
+            .and_then(|earlier| earlier.since)
+            .unwrap_or(now);
+        let logged = earlier.and_then(|earlier| earlier.logged);
         refusal.declared.insert(
             leader,
             Declaration {
                 root: state.root,
-                since,
-                last: now,
+                since: Some(since),
                 pending: true,
+                logged,
             },
         );
+        let declared = &refusal.declared;
+        refusal
+            .pulls
+            .retain(|root, _| declared.values().any(|d| d.root == *root));
         first
     }
 
     /// The state to pull at `now`: of those due, one two leaders declared
-    /// before one that a single leader did, then the one declared last.
+    /// before one that a single leader did, then the one whose turn it is
+    /// ([`Rank`]), then that of the highest number.
     pub(super) fn due(&self, finalized: u64, now: Instant) -> Option<DueForkTarget> {
         self.heights
             .range(finalized.saturating_add(1)..)
             .filter_map(|(height, refusal)| Some((refusal.due(now)?, *height, refusal.first)))
-            .max_by(|(a, a_height, _), (b, b_height, _)| {
-                (a.vouched, a.last, a_height).cmp(&(b.vouched, b.last, b_height))
-            })
+            .max_by_key(|(due, height, _)| (due.rank, *height))
             .map(|(due, height, first)| DueForkTarget {
                 target: ForkTarget {
                     root: due.root.to_vec(),
@@ -230,24 +293,81 @@ impl ForkRefusals {
             })
     }
 
-    /// Whether a state became due that the pull loop was not woken for yet.
+    /// Whether the state to pull at `now` is one the pull loop was not woken
+    /// for yet. One not to pull now has its own wake when its turn comes.
     pub(super) fn take_wake(&mut self, finalized: u64, now: Instant) -> bool {
-        let mut wake = false;
-        for (_, refusal) in self.heights.range_mut(finalized.saturating_add(1)..) {
-            if refusal.due(now).is_some() {
-                wake |= !std::mem::replace(&mut refusal.woken, true);
-            }
-        }
-        wake
+        let Some(due) = self.due(finalized, now) else {
+            return false;
+        };
+        self.pulls_of(due.target)
+            .is_some_and(|pulls| !std::mem::replace(&mut pulls.woken, true))
     }
 
-    /// A pull converged: only a later refusal makes a state due again, and
-    /// what agreed did so with the state before it.
-    pub(super) fn settle(&mut self) {
+    /// `target` is the state chosen to pull at `now`: whether or not it
+    /// converges, the others due have their turn before it is chosen again.
+    pub(super) fn note_pull(&mut self, target: ForkTarget, now: Instant) {
+        if let Some(pulls) = self.pulls_of(target) {
+            pulls.tried = Some(now);
+        }
+    }
+
+    /// What was done for `target`, a state declared here.
+    fn pulls_of(&mut self, target: ForkTarget) -> Option<&mut Pulls> {
+        let refusal = self.heights.get_mut(&target.frame.saturating_add(1))?;
+        Some(refusal.pulls.entry(target.root).or_default())
+    }
+
+    /// The waits for a state one leader alone declares that are to be logged
+    /// at `now`: one a leader and frame number each [`LONE_WAIT_LOG_EVERY`].
+    pub(super) fn waits_to_log(&mut self, finalized: u64, now: Instant) -> Vec<LoneWait> {
+        let mut waits = Vec::new();
+        for (height, refusal) in self.heights.range_mut(finalized.saturating_add(1)..) {
+            let (contested, age) = (!refusal.agreed.is_empty(), refusal.lone_age());
+            let lone: Vec<Leader> = refusal
+                .declared
+                .iter()
+                .filter(|(_, d)| d.pending && refusal.declarers(&d.root) == 1)
+                .map(|(leader, _)| *leader)
+                .collect();
+            for leader in lone {
+                let Some(declared) = refusal.declared.get_mut(&leader) else {
+                    continue;
+                };
+                let waited = declared
+                    .since
+                    .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+                let logged = declared
+                    .logged
+                    .is_some_and(|at| now.saturating_duration_since(at) < LONE_WAIT_LOG_EVERY);
+                if waited < FORK_TARGET_AGE || waited >= age || logged {
+                    continue;
+                }
+                declared.logged = Some(now);
+                waits.push(LoneWait {
+                    frame: *height,
+                    leader,
+                    root: declared.root.clone(),
+                    contested,
+                    waited,
+                    left: age - waited,
+                });
+            }
+        }
+        waits
+    }
+
+    /// A pull converged on `adopted`: only a later refusal makes a state due
+    /// again, and what agreed did so with the state before it. The age of
+    /// `adopted` starts again; the leaders of the others waited in vain, and
+    /// theirs goes on.
+    pub(super) fn settle(&mut self, adopted: &[u8]) {
         for refusal in self.heights.values_mut() {
             refusal.agreed.clear();
             for declared in refusal.declared.values_mut() {
                 declared.pending = false;
+                if declared.root == adopted {
+                    declared.since = None;
+                }
             }
         }
     }

@@ -2628,7 +2628,12 @@ impl FrameMaterializer {
             self.prover_aux_mismatch.store(false, Ordering::Relaxed);
             self.prover_root_verified_frame
                 .store(frame_number, Ordering::Relaxed);
-            self.fork_refusals.lock().unwrap().settle();
+            // The adoption recorded the root it adopted at that frame.
+            let adopted = self.hypergraph.prover_root_at(frame_number);
+            self.fork_refusals
+                .lock()
+                .unwrap()
+                .settle(&adopted.unwrap_or_default());
         }
     }
 
@@ -2711,6 +2716,7 @@ impl FrameMaterializer {
             return;
         }
         let frame = declared.state.frame.saturating_add(1);
+        let leader = declared.leader_name();
         let finalized = self.highest_finalized();
         let first = self.fork_refusals.lock().unwrap().record(
             declared,
@@ -2722,7 +2728,10 @@ impl FrameMaterializer {
         if first {
             info!(
                 frame,
+                leader,
+                contested = false,
                 age_secs = 0,
+                left_secs = LONE_FORK_TARGET_AGE.as_secs(),
                 pull_after_secs = FORK_TARGET_AGE.as_secs(),
                 lone_pull_after_secs = LONE_FORK_TARGET_AGE.as_secs(),
                 contested_pull_after_secs = CONTESTED_FORK_TARGET_AGE.as_secs(),
@@ -2771,14 +2780,49 @@ impl FrameMaterializer {
             .map(|due| due.target)
     }
 
+    /// `due` is the state the pull loop chose at `now`: the other states due
+    /// have their turn before it is chosen again.
+    pub fn note_fork_pull(&self, due: &DueForkTarget, now: std::time::Instant) {
+        self.fork_refusals
+            .lock()
+            .unwrap()
+            .note_pull(due.target.clone(), now);
+    }
+
     /// Whether, by `now`, a declared state became due that this did not
-    /// report yet: the pull loop then need not wait for its period.
+    /// report yet: the pull loop then need not wait for its period. Also logs
+    /// the waits for a state one leader alone declares, which can last an
+    /// hour, at their start and at intervals.
     pub fn take_fork_target_wake(&self, now: std::time::Instant) -> bool {
         if self.fork_refusals.lock().unwrap().is_empty() {
             return false;
         }
         let finalized = self.highest_finalized();
-        self.fork_refusals.lock().unwrap().take_wake(finalized, now)
+        let (waits, wake) = {
+            let mut refusals = self.fork_refusals.lock().unwrap();
+            (
+                refusals.waits_to_log(finalized, now),
+                refusals.take_wake(finalized, now),
+            )
+        };
+        for wait in waits {
+            info!(
+                frame = wait.frame,
+                leader = fork_refusals::leader_name(wait.leader),
+                root = hex::encode(&wait.root),
+                contested = wait.contested,
+                waited_secs = wait.waited.as_secs(),
+                left_secs = wait.left.as_secs(),
+                highest_finalized = finalized,
+                scope = "this node or that leader",
+                action = "none while GLOBAL frames finalize; in a halt, compare this archive's \
+                          prover root with other archives'",
+                "waiting to pull the prover root one leader alone declares: it is pulled after \
+                 left_secs if no GLOBAL frame finalizes at its number, sooner if a second leader \
+                 declares it, later if another leader declares this node's (contested)"
+            );
+        }
+        wake
     }
 
     /// Whether a finalized frame's header proved a prover-root mismatch not

@@ -205,10 +205,10 @@ impl FrameMaterializer {
             return false;
         }
         let near_head = self.near_record_head(number);
-        let refuted = {
+        let (refuted, limit) = {
             let mut wait = self.reconcile_wait.lock().unwrap();
             let may_begin = near_head && wait.may_begin(number);
-            wait.refuted(may_begin, now)
+            (wait.refuted(may_begin, now), wait.last)
         };
         match refuted {
             Refuted::Waits { began } => {
@@ -217,6 +217,7 @@ impl FrameMaterializer {
                     self.verify_prover_root(number, expected, &live, &header.prover);
                     warn!(
                         frame = number,
+                        wait_at_most_secs = limit.map_or(0, |limit| limit.as_secs()),
                         scope = "this node",
                         action = "wait",
                         "GLOBAL execution waits for the prover tree: a finalized header commits \
@@ -259,8 +260,14 @@ impl FrameMaterializer {
                 refused_through = change,
                 reason,
                 scope = "this node",
-                action = "restore this archive's store from a healthy archive if the prover \
-                          root still differs after the refused frames",
+                action = concat!(
+                    "once the refused frames have executed, compare this archive with others: if \
+                     its prover root still differs, or if digest, pending_digest or quil_digest \
+                     in its next `local shard grid` line (at the first frame of an epoch) differs \
+                     from theirs at that frame (the grid can differ under a matching prover \
+                     root), stop the node and restore its store from a healthy archive: ",
+                    quil_forest::restore_keeps!()
+                ),
                 "GLOBAL execution no longer waits for the prover tree: the pull is refused \
                  until the frames through a shard-grid change have executed here, and they \
                  execute on the diverged one"

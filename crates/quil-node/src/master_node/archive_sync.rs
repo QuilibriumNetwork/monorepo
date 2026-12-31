@@ -512,9 +512,9 @@ async fn settle_verified_sync(
 /// session pass it would end just short of (`ViewRefresh::holds`). `clock`
 /// holds the received GLOBAL headers and, on a regular node, the cursor of the
 /// committed view the last verified pull recorded. The periodic pull also runs,
-/// once a frame number, as soon as `materializer` may pull a refused proposal's
-/// state, and once a minute while a frame waits for the prover tree its header
-/// commits; neither waits for a session pass.
+/// once a declared root, as soon as `materializer` may pull a refused
+/// proposal's state, and once a minute while a frame waits for the prover tree
+/// its header commits; neither waits for a session pass.
 async fn next_prover_tree_pull(
     periodic: &mut tokio::time::Interval,
     check: &mut tokio::time::Interval,
@@ -2092,12 +2092,25 @@ enum ProverTreePull {
     },
 }
 
-/// The pull of this cycle on a node whose materializer is `materializer`.
+/// The pull of this cycle on a node whose materializer is `materializer`. A
+/// refused proposal's state it chooses has had its turn, also where the pull is
+/// refused later or no peer serves it.
 fn prover_tree_pull(
     materializer: Option<&quil_engine::frame_materializer::FrameMaterializer>,
     archive_mode: bool,
 ) -> ProverTreePull {
-    prover_tree_pull_at(materializer, archive_mode, std::time::Instant::now())
+    let now = std::time::Instant::now();
+    let pull = prover_tree_pull_at(materializer, archive_mode, now);
+    if let (
+        Some(m),
+        ProverTreePull::Pull {
+            fork: Some(due), ..
+        },
+    ) = (materializer, &pull)
+    {
+        m.note_fork_pull(due, now);
+    }
+    pull
 }
 
 /// [`prover_tree_pull`] at `now`. A refused proposal's state still held back

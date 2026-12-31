@@ -356,6 +356,13 @@ async fn a_halt_ends_the_wait_for_a_state_no_peer_holds() {
     assert_ne!(prover_root(here), declared.root, "SETUP: diverged");
     refuse_at(&here.source, &declared, expired);
     let due = expired + FORK_TARGET_AGE;
+    // A third leader declares another state meanwhile.
+    let other = ForkTarget {
+        root: vec![0x3c; 32],
+        frame: 3,
+    };
+    let lone = DeclaredState::refused(other.clone(), Some([3; 32]));
+    here.source.note_declared_state_at(lone, due);
     let anchor = anchor_at(here, due).await.unwrap();
     assert_eq!(anchor.pins()[1..], [&[] as &[u8]; 3], "phase 0 alone");
     assert!(
@@ -365,6 +372,22 @@ async fn a_halt_ends_the_wait_for_a_state_no_peer_holds() {
     adopt_synced_state(&here.source, &anchor);
     assert_eq!(executed(here), left);
     assert!(!here.source.prover_root_mismatch_detected());
+
+    // Both are refused again. The adoption ended the age of the state it
+    // adopted, not of the other one.
+    let again = due + SECOND;
+    let refuse = |state: &ForkTarget, leader: u8, at| {
+        let state = DeclaredState::refused(state.clone(), Some([leader; 32]));
+        here.source.note_declared_state_at(state, at);
+    };
+    refuse(&declared, 1, again);
+    refuse(&other, 3, again);
+    let next = here.source.due_fork_target(due + LONE_FORK_TARGET_AGE);
+    assert_eq!(
+        next.map(|due| due.target),
+        Some(other),
+        "ADOPTED ROOT KEPT ITS AGE, OR THE OTHER LOST ITS OWN"
+    );
 }
 
 /// GLOBAL halted after frame 3, which this archive executed right. One faulty
@@ -606,4 +629,112 @@ fn the_pull_of_a_refused_state_says_what_it_pulls() {
     ] {
         assert!(lines[0].contains(field), "{field}: {}", lines[0]);
     }
+}
+
+/// GLOBAL halted, and two leaders each declare a state of their own. The pull
+/// loop takes them in turn: the one it chose last cycle may have no peer that
+/// serves it.
+#[test]
+fn the_pull_loop_takes_the_declared_states_in_turn() {
+    let archive = Diverged::new();
+    let source = &archive.peer.source;
+    let now = Instant::now();
+    for (leader, ago) in [(1, SECOND * 2), (2, SECOND)] {
+        let state = ForkTarget {
+            root: vec![leader; 32],
+            frame: 9,
+        };
+        source.note_declared_state_at(
+            DeclaredState::refused(state, Some([leader; 32])),
+            now.checked_sub(LONE_FORK_TARGET_AGE + ago).unwrap(),
+        );
+    }
+    let pulls = [(); 3].map(|()| match prover_tree_pull(Some(source), true) {
+        ProverTreePull::Pull {
+            fork: Some(due), ..
+        } => due.target.root[0],
+        other => panic!("SETUP: {other:?}"),
+    });
+    assert_eq!(pulls, [1, 2, 1], "ONE STATE ONLY: the other has no turn");
+}
+
+/// The wait for a state one leader alone declares lasts up to an hour. The log
+/// says at its start and every five minutes who declares it, whether another
+/// leader contradicts it, and how long it still lasts.
+#[test]
+fn the_wait_for_a_lone_leaders_state_says_for_whom_and_how_long() {
+    let archive = Diverged::new();
+    let source = &archive.peer.source;
+    let start = Instant::now();
+    let state = |byte: u8| ForkTarget {
+        root: vec![byte; 32],
+        frame: 9,
+    };
+    let captured = crate::util::log_capture::Capture::default();
+    let _guard = captured.install();
+    let leader = format!("leader=\"{}\"", hex::encode([1; 32]));
+    let has = |line: &String, fields: &[&str]| {
+        for field in fields {
+            assert!(line.contains(field), "{field}: {line}");
+        }
+    };
+
+    source.note_declared_state_at(DeclaredState::refused(state(7), Some([1; 32])), start);
+    let held = captured.lines_with("prover root is held back");
+    assert_eq!(held.len(), 1);
+    assert!(held[0].contains(&leader), "WHO: at the start: {}", held[0]);
+    has(&held[0], &["contested=false", "left_secs=600"]);
+
+    let checks = |secs: std::ops::Range<u32>| {
+        for at in secs.step_by(5) {
+            source.take_fork_target_wake(start + SECOND * at);
+        }
+        captured.lines_with("waiting to pull the prover root one leader alone declares")
+    };
+    assert_eq!(checks(0..60).len(), 0, "a second leader may still come");
+    let lines = checks(60..400);
+    assert_eq!(lines.len(), 2, "UNBOUNDED OR SILENT: {lines:?}");
+    let root = hex::encode([7; 32]);
+    has(
+        &lines[0],
+        &["contested=false", "waited_secs=60", "left_secs=540"],
+    );
+    has(&lines[0], &["frame=10", &leader, &root]);
+    has(&lines[1], &["contested=false", "left_secs=240"]);
+
+    source.note_declared_state_at(
+        DeclaredState::agreed(state(3), Some([2; 32])),
+        start + SECOND * 400,
+    );
+    let lines = checks(400..700);
+    assert_eq!(lines.len(), 3, "UNBOUNDED OR SILENT: {lines:?}");
+    has(&lines[2], &["contested=true", "left_secs=2940", &leader]);
+}
+
+/// The wait for the prover tree says how long it lasts at most. One that ends
+/// as its pull is refused says what to compare once the refused frames have
+/// executed: the prover root, and the shard grid, which can differ under a
+/// matching root.
+#[test]
+fn a_refused_wait_names_the_shard_grid_line_to_compare() {
+    let archive = Diverged::new();
+    let source = &archive.here.source;
+    let (third, _) = archive.third();
+    let captured = crate::util::log_capture::Capture::default();
+    let _guard = captured.install();
+    assert!(source.awaits_reconcile_at(&third, Instant::now()), "SETUP");
+    source.end_refused_reconcile_wait(3, "frame 3 stages a split");
+    let ended = captured.lines_with("no longer waits for the prover tree: the pull is refused");
+    assert_eq!(ended.len(), 1, "SETUP: {ended:?}");
+    for field in [
+        "prover root still differs",
+        "`local shard grid`",
+        "quil_digest",
+    ] {
+        assert!(ended[0].contains(field), "NO GRID: {field}: {}", ended[0]);
+    }
+    let began = captured.lines_with("GLOBAL execution waits for the prover tree");
+    assert_eq!(began.len(), 1);
+    let limit = format!("wait_at_most_secs={}", FIRST_RECONCILE_WAIT.as_secs());
+    assert!(began[0].contains(&limit), "{}", began[0]);
 }

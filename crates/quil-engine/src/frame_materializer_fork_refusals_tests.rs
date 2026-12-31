@@ -146,7 +146,7 @@ fn a_leaders_timestamp_does_not_change_the_age() {
     }
 }
 
-/// The pull loop is woken once a number, and a pull that converged leaves
+/// The pull loop is woken once a state, and a pull that converged leaves
 /// nothing due until the proposers declare again.
 #[test]
 fn a_due_state_wakes_the_pull_once_and_ends_with_a_converged_pull() {
@@ -158,7 +158,7 @@ fn a_due_state_wakes_the_pull_once_and_ends_with_a_converged_pull() {
     assert!(refusals.take_wake(100, due), "NOT_WOKEN");
     assert!(!refusals.take_wake(100, due + VIEW), "WOKEN_TWICE");
     assert!(refusals.due(100, due).is_some(), "a failed pull is retried");
-    refusals.settle();
+    refusals.settle(&[7; 32]);
     assert_eq!(refusals.due(100, due), None);
     both_declare(&mut refusals, declared(8, 100), (100, 100), due + VIEW);
     assert_eq!(
@@ -334,5 +334,118 @@ fn a_vouched_state_goes_before_a_later_lone_one() {
         due.map(|due| due.target),
         Some(declared(7, 100)),
         "LONE_FIRST"
+    );
+}
+
+/// `leader`'s proposal is refused for the state `byte` at `now`.
+fn refuse(refusals: &mut ForkRefusals, leader: u8, byte: u8, now: Instant) {
+    let state = DeclaredState::refused(declared(byte, 100), Some([leader; 32]));
+    refusals.record(state, 100, 100, now);
+}
+
+fn due_byte(refusals: &ForkRefusals, now: Instant) -> Option<u8> {
+    refusals.due(100, now).map(|due| due.target.root[0])
+}
+
+/// A faulty leader declares an older served state, and another one after each
+/// pull, always before the honest leader's next turn. The honest one's state
+/// does not wait anew for each: it is pulled after the first of them.
+#[test]
+fn a_pull_does_not_restart_the_wait_for_the_other_states() {
+    let start = Instant::now();
+    let mut refusals = ForkRefusals::default();
+    let (mut pulled, mut turn) = (Vec::new(), 0u32);
+    for view in 0..100 {
+        let now = start + VIEW * view;
+        if turn % 2 == 0 {
+            let another = 9 + u8::try_from(pulled.len()).unwrap();
+            refuse(&mut refusals, 2, another, now);
+        } else {
+            refuse(&mut refusals, 1, 7, now);
+        }
+        turn += 1;
+        if let Some(due) = refusals.due(100, now) {
+            refusals.note_pull(due.target.clone(), now);
+            refusals.settle(&due.target.root);
+            pulled.push(due.target.root[0]);
+            turn = 0;
+        }
+    }
+    assert_eq!(
+        pulled.get(..2),
+        Some(&[9, 7][..]),
+        "WAITS ANEW: the honest leader's state is held off by each pull of another: {pulled:?}"
+    );
+}
+
+/// The age of the state a pull adopted starts again, and so does that of a
+/// state its leader gave up in between.
+#[test]
+fn an_adopted_or_withdrawn_state_waits_anew() {
+    let start = Instant::now();
+    let end = start + LONE_FORK_TARGET_AGE;
+    for withdrawn in [false, true] {
+        let mut refusals = ForkRefusals::default();
+        refuse(&mut refusals, 1, 7, start);
+        if withdrawn {
+            refusals.record(DeclaredState::agreed(declared(3, 100), ONE), 100, 100, end);
+        } else {
+            assert_eq!(due_byte(&refusals, end), Some(7), "SETUP");
+        }
+        refusals.settle(if withdrawn { &[3; 32] } else { &[7; 32] });
+        refuse(&mut refusals, 1, 7, end + VIEW);
+        assert_eq!(
+            due_byte(&refusals, end + VIEW),
+            None,
+            "AGE KEPT: withdrawn {withdrawn}"
+        );
+        let anew = end + VIEW + LONE_FORK_TARGET_AGE;
+        assert_eq!(due_byte(&refusals, anew), Some(7));
+    }
+}
+
+/// The pull of a lone leader's state failed. The state two leaders declare
+/// after it wakes the pull loop too, once.
+#[test]
+fn each_state_due_wakes_the_pull_loop() {
+    let start = Instant::now();
+    let mut refusals = ForkRefusals::default();
+    refuse(&mut refusals, 3, 9, start);
+    let lone = start + LONE_FORK_TARGET_AGE;
+    assert!(refusals.take_wake(100, lone), "SETUP: a lone state is due");
+    refusals.note_pull(declared(9, 100), lone);
+    assert!(!refusals.take_wake(100, lone + VIEW), "WOKEN_TWICE: lone");
+    both_declare(&mut refusals, declared(7, 100), (100, 100), lone + VIEW);
+    assert_eq!(due_byte(&refusals, lone + VIEW), Some(7), "SETUP");
+    assert!(
+        refusals.take_wake(100, lone + VIEW),
+        "NOT WOKEN: the state two leaders declare waits for the period"
+    );
+    assert!(!refusals.take_wake(100, lone + VIEW * 2), "WOKEN_TWICE");
+}
+
+/// The oldest state goes first, and no peer may serve it: the pull that failed
+/// leaves the next one its turn, and its wake.
+#[test]
+fn a_state_no_peer_serves_does_not_keep_the_others_waiting() {
+    let start = Instant::now();
+    let mut refusals = ForkRefusals::default();
+    refuse(&mut refusals, 2, 9, start);
+    refuse(&mut refusals, 1, 7, start + VIEW);
+    // Later views do not make the oldest any younger.
+    refuse(&mut refusals, 2, 9, start + VIEW * 2);
+    let mut now = start + VIEW + LONE_FORK_TARGET_AGE;
+    let mut pulled = Vec::new();
+    for _ in 0..4 {
+        let woken = refusals.take_wake(100, now);
+        let due = refusals.due(100, now).expect("SETUP: both are due");
+        pulled.push((due.target.root[0], woken));
+        refusals.note_pull(due.target, now);
+        now += VIEW;
+    }
+    assert_eq!(
+        pulled,
+        [(9, true), (7, true), (9, false), (7, false)],
+        "NO TURN: the oldest first, then each in turn"
     );
 }
