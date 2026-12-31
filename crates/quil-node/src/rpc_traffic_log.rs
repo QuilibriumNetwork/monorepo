@@ -323,6 +323,9 @@ fn log_scans(scans: &ScanReport, snapshots_evicted: u64, interval: Duration) {
         scans_per_caller_p50 = scans.scans_per_caller_p50,
         scans_per_caller_max = scans.scans_per_caller_max,
         scans_at_once_max = scans.scans_at_once_max,
+        bytes_per_caller_p50 = scans.bytes_per_caller_p50,
+        bytes_per_caller_p90 = scans.bytes_per_caller_p90,
+        bytes_per_caller_max = scans.bytes_per_caller_max,
         scan_p50_s = scans.scan_p50.as_secs_f32(),
         scan_p95_s = scans.scan_p95.as_secs_f32(),
         scan_max_s = scans.scan_max.as_secs_f32(),
@@ -334,10 +337,13 @@ fn log_scans(scans: &ScanReport, snapshots_evicted: u64, interval: Duration) {
         delayed_pages = scans.delayed_pages,
         delayed_bytes = scans.delayed_bytes,
         delay_s = scans.delay.as_secs(),
+        delay_max_s = scans.delay_max.as_secs_f32(),
+        callers_delayed = scans.callers_delayed,
         unpaced_pages = scans.unpaced_pages,
         "wallet coin scans peers paged here; with pages_wait false (p2p.streamScanPacing: \
          count) the delays estimate what pages past a peer's budget would have waited, and \
-         nothing waited; scans_expired outlived their snapshot and must restart, as must those \
+         nothing waited; delay_s adds them up and delay_max_s is the longest of one page; \
+         scans_expired outlived their snapshot and must restart, as must those \
          of snapshots_evicted, released for newer scans; unpaced_pages never wait, for want of \
          room or of a scan's size or age"
     );

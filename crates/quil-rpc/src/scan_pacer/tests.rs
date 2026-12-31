@@ -582,6 +582,100 @@ async fn counting_reports_the_delays_and_makes_none() {
     }
 }
 
+/// The median, 90th percentile and largest of the bytes callers took.
+fn bytes_per_caller(report: &ScanReport) -> [u64; 3] {
+    [
+        report.bytes_per_caller_p50,
+        report.bytes_per_caller_p90,
+        report.bytes_per_caller_max,
+    ]
+}
+
+/// Bytes are added up by caller over all its pages, and each interval's
+/// figures are of its own callers and pages.
+#[tokio::test(start_paused = true)]
+async fn bytes_are_reported_by_caller() {
+    let pacer = no_burst(ScanPacing::Count, 0);
+    // The most coins, in five pages, of a caller neither first nor last.
+    for (caller, coins) in (1..).zip([3, 9, 1, 7, 50, 2, 8, 4, 6, 5]) {
+        let ended = scan(&pacer, visitor(caller), SNAPSHOT, coins, 10, |_| {
+            Duration::ZERO
+        });
+        assert!(ended.await.is_some(), "premise: the scan ends");
+    }
+    let uneven = pacer.take(&Traffic::new()).unwrap();
+    assert_eq!(uneven.callers, 10);
+    assert_eq!(
+        bytes_per_caller(&uneven),
+        [5, 9, 50].map(|coins| coins * COIN_BYTES),
+        "uneven callers"
+    );
+
+    // One of the same callers alone, which leaves its scan unfinished.
+    let first = pacer.turn(visitor(5), &page_after(0, SNAPSHOT, 8)).await;
+    let page = Page {
+        snapshot: SNAPSHOT,
+        cursor: Some(id(8)),
+        coins: 8,
+        total: Some(COINS),
+        bytes: 8 * COIN_BYTES,
+        has_more: true,
+    };
+    first.served(page, |_| Some(Duration::from_secs(10)));
+    let one = pacer.take(&Traffic::new()).unwrap();
+    assert_eq!(one.callers, 1);
+    assert_eq!(bytes_per_caller(&one), [8 * COIN_BYTES; 3], "one caller");
+
+    // No caller takes a page, and that scan expires.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let turn = pacer.turn(visitor(5), &page_after(8, SNAPSHOT, 8)).await;
+    turn.answered(&Err(Status::unavailable("expired")), |_| None);
+    let none = pacer.take(&Traffic::new()).unwrap();
+    assert_eq!((none.callers, none.scans_expired), (0, 1));
+    assert_eq!(bytes_per_caller(&none), [0; 3], "no caller");
+    assert_eq!((none.callers_delayed, none.delay_max), (0, Duration::ZERO));
+    assert_eq!(pacer.take(&Traffic::new()), None);
+}
+
+/// The longest delay is of one page, whichever caller's, and a caller is
+/// counted once however many of its pages were delayed.
+#[tokio::test(start_paused = true)]
+async fn the_longest_delay_and_the_callers_delayed_are_reported() {
+    for mode in [ScanPacing::Count, ScanPacing::On] {
+        // Eight coins take 2 s to refill.
+        let pacer = no_burst(mode, 8 * COIN_BYTES * 1_800);
+        // Each page past a scan's first waits for the one before it.
+        for (caller, coins, entries) in [(1, 32, 16), (2, 40, 8), (3, 8, 8)] {
+            let ended = scan(&pacer, visitor(caller), SNAPSHOT, coins, entries, |_| {
+                Duration::ZERO
+            });
+            assert!(ended.await.is_some(), "premise: the scan ends");
+        }
+        let report = pacer.take(&Traffic::new()).unwrap();
+        assert_eq!((report.callers, report.delayed_pages), (3, 5), "{report:?}");
+        assert_eq!(report.callers_delayed, 2, "callers delayed, {mode:?}");
+        let near = |delay: Duration, secs| {
+            delay.abs_diff(Duration::from_secs(secs)) < Duration::from_millis(50)
+        };
+        assert!(near(report.delay, 12), "premise: {report:?}");
+        assert!(
+            near(report.delay_max, 4),
+            "longest delay {:?}, {mode:?}",
+            report.delay_max
+        );
+
+        // The next interval starts both anew: a scan's first page never waits.
+        let ended = scan(&pacer, visitor(1), SNAPSHOT, 8, 8, |_| Duration::ZERO);
+        assert!(ended.await.is_some(), "premise: the scan ends");
+        let later = pacer.take(&Traffic::new()).unwrap();
+        assert_eq!(
+            (later.callers, later.callers_delayed, later.delay_max),
+            (1, 0, Duration::ZERO),
+            "the next interval, {mode:?}"
+        );
+    }
+}
+
 /// One caller's scans never delay another's, nor this node's own wallet.
 #[tokio::test(start_paused = true)]
 async fn callers_have_budgets_of_their_own_and_the_own_wallet_none() {

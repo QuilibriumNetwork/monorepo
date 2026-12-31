@@ -140,9 +140,12 @@ struct Account {
     used: Duration,
     scans: Vec<Scan>,
     source: Option<IpAddr>,
-    /// Since the last read: pages answered and scans started.
+    /// Since the last read: pages answered and their bytes, scans started,
+    /// and whether a page was delayed.
     pages: u64,
+    bytes: u64,
     started: u64,
+    delayed: bool,
 }
 
 impl Account {
@@ -192,6 +195,7 @@ struct Counts {
     delayed_pages: u64,
     delayed_bytes: u64,
     delay: Duration,
+    delay_max: Duration,
     unpaced_pages: u64,
 }
 
@@ -233,7 +237,9 @@ impl State {
                 scans: Vec::new(),
                 source: None,
                 pages: 0,
+                bytes: 0,
                 started: 0,
+                delayed: false,
             });
         account.source = visitor.source;
         Some(account)
@@ -429,12 +435,16 @@ impl ScanPacer {
         let mut callers = HashSet::new();
         let mut sources: HashMap<IpAddr, usize> = HashMap::new();
         let mut started = Vec::new();
+        let mut bytes = Vec::new();
+        let mut callers_delayed = 0;
         for (caller, account) in &mut state.accounts {
             if std::mem::take(&mut account.pages) == 0 {
                 continue;
             }
             callers.insert(caller.clone());
             started.push(std::mem::take(&mut account.started));
+            bytes.push(std::mem::take(&mut account.bytes));
+            callers_delayed += usize::from(std::mem::take(&mut account.delayed));
             if let Some(source) = account.source {
                 *sources.entry(source).or_default() += 1;
             }
@@ -449,6 +459,7 @@ impl ScanPacer {
         let mut durations = counts.durations;
         durations.sort_unstable();
         started.sort_unstable();
+        bytes.sort_unstable();
         Some(ScanReport {
             pages_wait: self.waits,
             callers: callers.len(),
@@ -458,6 +469,9 @@ impl ScanPacer {
             scans_per_caller_p50: percentile(&started, 50),
             scans_per_caller_max: started.last().copied().unwrap_or_default(),
             scans_at_once_max: counts.running_max,
+            bytes_per_caller_p50: percentile(&bytes, 50),
+            bytes_per_caller_p90: percentile(&bytes, 90),
+            bytes_per_caller_max: bytes.last().copied().unwrap_or_default(),
             scan_p50: percentile(&durations, 50),
             scan_p95: percentile(&durations, 95),
             scan_max: counts.duration_max,
@@ -468,6 +482,8 @@ impl ScanPacer {
             delayed_pages: counts.delayed_pages,
             delayed_bytes: counts.delayed_bytes,
             delay: counts.delay,
+            delay_max: counts.delay_max,
+            callers_delayed,
             unpaced_pages,
         })
     }
@@ -565,6 +581,7 @@ impl Turn {
             return;
         };
         account.pages += 1;
+        account.bytes += page.bytes;
         let late = account.late(now);
         account.owed = if self.first {
             account.late(self.asked)
@@ -577,6 +594,8 @@ impl Turn {
             counts.delayed_pages += 1;
             counts.delayed_bytes += page.bytes;
             counts.delay += self.pause;
+            counts.delay_max = counts.delay_max.max(self.pause);
+            account.delayed = true;
         }
         let mut current = self.scan;
         if self.first {
@@ -682,6 +701,10 @@ pub struct ScanReport {
     pub scans_per_caller_max: u64,
     /// The most scans one caller had running at once.
     pub scans_at_once_max: usize,
+    /// Bytes of the coin pages a caller took, by caller.
+    pub bytes_per_caller_p50: u64,
+    pub bytes_per_caller_p90: u64,
+    pub bytes_per_caller_max: u64,
     /// How long the finished scans took.
     pub scan_p50: Duration,
     pub scan_p95: Duration,
@@ -695,6 +718,10 @@ pub struct ScanReport {
     pub delayed_pages: u64,
     pub delayed_bytes: u64,
     pub delay: Duration,
+    /// The longest delay of one page.
+    pub delay_max: Duration,
+    /// Callers with at least one delayed page.
+    pub callers_delayed: usize,
     /// Pages answered at once because the pacer lacked room or knowledge to
     /// set a wait, or failed.
     pub unpaced_pages: u64,
