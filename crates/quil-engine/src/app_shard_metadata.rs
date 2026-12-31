@@ -3,6 +3,7 @@
 use num_bigint::BigInt;
 use num_traits::Zero;
 
+use quil_forest::subtree_proof::{same_root, EMPTY_ROOT};
 use quil_hypergraph::HypergraphCrdt;
 use quil_tries::{get_full_path, NodeMetadata};
 use quil_types::store::{ShardInfo, ShardKey};
@@ -353,7 +354,9 @@ pub fn sync_app_shard_to_own_crdt(
     });
     let mut outcome = listed.and(failure.map_or(Ok(()), Err));
     if outcome.is_ok() && copied > 0 {
-        outcome = own.commit(frame_number).map(|_| ());
+        outcome = own
+            .commit(frame_number)
+            .and_then(|_| drop_unframed_empty_trees(own, filter).map(|_| ()));
     }
     if let Err(error) = outcome {
         own.discard_staged_mutations()?;
@@ -385,6 +388,44 @@ pub fn seed_uncommitted_shard(
         }
     }
     sync_app_shard_to_own_crdt(source, own, filter, frame_number).map(Some)
+}
+
+/// Drop the empty phase trees the unified cutover's conversion wrote beside
+/// the data of `filter`, a whole application no frame of which materialized
+/// in `own`. A phase nothing was ever committed to has the root zeros, and a
+/// member refuses zeros against the root of an empty tree. Whether `own` holds
+/// such trees depends on whether it was converted before or after its seed;
+/// dropped, every member's first state is the same. An application without
+/// data keeps them: a store converted with nothing to seed holds them in
+/// either order. A part of an application reads zeros in both cases. Returns
+/// how many trees were dropped.
+pub(crate) fn drop_unframed_empty_trees(
+    own: &HypergraphCrdt,
+    filter: &[u8],
+) -> quil_types::error::Result<usize> {
+    let whole = own
+        .canonical_bits_for_filter(filter)
+        .is_some_and(|bits| bits.is_empty());
+    if !own.unified_tree() || !whole {
+        return Ok(0);
+    }
+    let app = &filter[..32];
+    let cursor = quil_store::encoding::consensus_materialized_cursor_key(filter);
+    let none = [0; 32];
+    if own.read_frame_cursor(&cursor)? > 0
+        || own.sync_incomplete(app, &[])?
+        || same_root(&own.current_forest_phase_root(app, 0)?, &none)
+    {
+        return Ok(0);
+    }
+    let mut dropped = 0;
+    for phase in 1..4 {
+        if own.current_forest_phase_root(app, phase)? == EMPTY_ROOT {
+            own.wipe_shard_phase(app, phase, EMPTY_ROOT)?;
+            dropped += 1;
+        }
+    }
+    Ok(dropped)
 }
 
 /// Whether `own` holds committed state of the shard `filter`: a frame of it

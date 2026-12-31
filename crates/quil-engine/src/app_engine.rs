@@ -10519,7 +10519,24 @@ impl AppConsensusEngine {
             own,
             &self.filter,
             0,
-        );
+        )
+        .and_then(|copied| {
+            // An earlier start may have seeded a store converted while empty,
+            // or stopped between the seed and the end of its clean-up.
+            if copied == Some(0) && !Arc::ptr_eq(source, own) {
+                let dropped =
+                    crate::app_shard_metadata::drop_unframed_empty_trees(own, &self.filter)?;
+                if dropped > 0 {
+                    info!(
+                        core_id = self.core_id,
+                        filter = hex::encode(&self.filter),
+                        dropped,
+                        "startup: dropped empty trees left beside the shard's seed; its first state now matches other members'"
+                    );
+                }
+            }
+            Ok(copied)
+        });
         match &seeded {
             Ok(Some(0)) => {}
             Ok(Some(copied)) => info!(
