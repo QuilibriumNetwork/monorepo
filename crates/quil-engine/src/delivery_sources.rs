@@ -54,8 +54,9 @@ use crate::{
     outage::{Outage, OutageEvent},
 };
 
-/// How long one fetch may take before it counts as failed.
-const FETCH_DEADLINE: Duration = Duration::from_secs(30);
+/// How long one fetch may take before it counts as failed. What it has by
+/// then is lost, so a source that asks several archives ends before it.
+pub const FETCH_DEADLINE: Duration = Duration::from_secs(30);
 /// The wait before a source frame that could not be obtained is asked for
 /// again; it doubles with each further failure.
 const FIRST_RETRY: Duration = Duration::from_secs(20);
@@ -184,8 +185,13 @@ impl Answer {
 
 impl Whence {
     /// The place's answer to `source`, of which the operations `wanted` are
-    /// still lacking.
-    async fn ask(self, (filter, number): Source, wanted: Vec<[u8; 32]>) -> Option<Answer> {
+    /// still lacking after `failures` failed attempts.
+    async fn ask(
+        self,
+        (filter, number): Source,
+        wanted: Vec<[u8; 32]>,
+        failures: u32,
+    ) -> Option<Answer> {
         let (filter, number, requests) = match self {
             Self::Shard(fetch) => {
                 let frame = fetch(filter, number).await?;
@@ -195,7 +201,7 @@ impl Whence {
                 (Some(filter), number, frame.requests)
             }
             Self::Global(fetch) => {
-                let frame = fetch(number, wanted).await?;
+                let frame = fetch(number, wanted, failures).await?;
                 let number = frame.header.map_or(0, |header| header.frame_number);
                 (None, number, frame.requests)
             }
@@ -1257,11 +1263,13 @@ async fn run_sweep(
 
 /// Fetch the `operations` of `source` from the places it may be in, each
 /// asked within [`FETCH_DEADLINE`], for those the places before it lacked,
-/// and hold what each has. Else why the last place asked was of no use, and
-/// the filter and number of what it answered with, if it answered.
+/// and hold what each has; `failures` attempts failed before. Else why the
+/// last place asked was of no use, and the filter and number of what it
+/// answered with, if it answered.
 async fn obtain(
     source: &Source,
     operations: Vec<[u8; 32]>,
+    failures: u32,
     fetch: &SourceFetch,
     delivers: &Delivers,
     order: &Order,
@@ -1270,7 +1278,8 @@ async fn obtain(
     let mut wanted = operations;
     let mut failure = ("no archive returned it in time", None);
     for place in fetch.places(source) {
-        let asked = tokio::time::timeout(FETCH_DEADLINE, place.ask(source.clone(), wanted.clone()));
+        let answer = place.ask(source.clone(), wanted.clone(), failures);
+        let asked = tokio::time::timeout(FETCH_DEADLINE, answer);
         let Some(answer) = asked.await.ok().flatten() else {
             failure = ("no archive returned it in time", None);
             continue;
@@ -1322,7 +1331,15 @@ async fn fetch_due(
         if !fetched.has_room(order.first(&source, &operations)) {
             break;
         }
-        let outcome = obtain(&source, operations, &fetch, &delivers, order, fetched).await;
+        let failures = unobtained
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&source)
+            .map_or(0, |waiting| waiting.failures);
+        let outcome = obtain(
+            &source, operations, failures, &fetch, &delivers, order, fetched,
+        )
+        .await;
         let now = Instant::now();
         let mut unobtained = unobtained
             .lock()
@@ -2509,7 +2526,7 @@ mod tests {
         answer: Option<GlobalFrame>,
     ) -> SourceFetch {
         let calls = calls.clone();
-        let global: GlobalDeliverySource = Arc::new(move |_, _| {
+        let global: GlobalDeliverySource = Arc::new(move |_, _, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             let answer = answer.clone();
             Box::pin(async move {
@@ -2627,7 +2644,7 @@ mod tests {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let global: GlobalDeliverySource = {
             let asked = asked.clone();
-            Arc::new(move |number, wanted| {
+            Arc::new(move |number, wanted, _| {
                 asked.lock().unwrap().push((number, wanted));
                 Box::pin(async { Some(global_frame(7, &[OTHER_OPERATION])) })
             })
@@ -2759,6 +2776,41 @@ mod tests {
         for field in ["head_source_filter=GLOBAL ", "head_source_frame=7 "] {
             assert!(backlog[0].contains(field), "{field}: {}", backlog[0]);
         }
+    }
+
+    /// Each source is asked for with the count of its own failed attempts,
+    /// whatever else is retried with it, and from none again once settled.
+    #[tokio::test(start_paused = true)]
+    async fn a_global_source_is_asked_with_its_own_attempts() {
+        let (_directory, _db, clock) = clock();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let global: GlobalDeliverySource = {
+            let asked = asked.clone();
+            Arc::new(move |number, _, attempt| {
+                asked.lock().unwrap().push((number, attempt));
+                Box::pin(async { None })
+            })
+        };
+        let fetch = SourceFetch {
+            shard: source(Arc::new(AtomicUsize::new(0)), None),
+            global: Some(global),
+        };
+        let eighth = item((APPLICATION.to_vec(), 8), 301, 0, OPERATION);
+        let settled = listing(std::slice::from_ref(&eighth), &[(301, 0)]);
+        let mut both = waiting_for_global();
+        both.items.push(eighth);
+        both.next.push((false, 301, 0));
+        let mut sources = DeliverySources::default();
+        // Asked at 0, 20 and 60 s; at 70 s only frame 8 is wanted, before its
+        // next turn; at 80 s both are again.
+        for census in [&both; 7].into_iter().chain([&settled, &both]) {
+            read(&mut sources, census, &fetch, delivering(), &clock).await;
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [(7, 0), (8, 0), (7, 1), (8, 1), (7, 2), (8, 2), (7, 0)],
+            "OWN-ATTEMPTS: frames asked for, with their attempts"
+        );
     }
 
     /// A GLOBAL frame whose operation was altered, or another GLOBAL frame,

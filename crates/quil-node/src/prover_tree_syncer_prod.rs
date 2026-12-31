@@ -1370,25 +1370,19 @@ impl ProdProverTreeSyncer {
         self: &Arc<Self>,
     ) -> quil_engine::app_engine::GlobalDeliverySource {
         let syncer = self.clone();
-        let rotation = Arc::new(crate::storage_history::Rotation::default());
-        Arc::new(move |number, wanted| {
-            let (syncer, rotation) = (syncer.clone(), rotation.clone());
-            Box::pin(async move {
+        let archives = move || {
+            let syncer = syncer.clone();
+            async move {
                 // Resolving discovers the master's archives on first use.
                 let addr = syncer.resolve_addr().await.ok()?;
-                let endpoints = match syncer.archive_pool.as_ref() {
+                Some(match syncer.archive_pool.as_ref() {
                     Some(pool) => pool.archives().await,
                     None => vec![addr],
-                };
-                crate::storage_history::global_requests_from_endpoints(
-                    rotation.next(&endpoints),
-                    &syncer.falcon_signing_key,
-                    number,
-                    wanted,
-                )
-                .await
-            })
-        })
+                })
+            }
+        };
+        let key = self.falcon_signing_key.clone();
+        crate::storage_history::global_requests_from_archives(archives, key)
     }
 
     /// Whom its archives' shares follow.
