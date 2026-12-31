@@ -71,6 +71,7 @@ pub(crate) const SNAPSHOT_BUSY: &str = "shard root snapshot skipped: commit lock
 pub(crate) const PARENT_ROOTS: &str =
     "read of the parent's roots for a shard proposal (this node skips its leader turns)";
 const OWN_STORE_SYNC: &str = "copy of the shard's data into the worker's own store";
+const SHARD_SEED_WAIT: &str = "the shard's seed waits for GLOBAL's view of its frames";
 const SELF_SEAL: &str = "storage self-seal (a frame proposed without it earns no storage reward)";
 const CONSENSUS_START: &str = "shard consensus start";
 const LEGACY_HISTORY: &str = "discard of the legacy app history";
@@ -1484,6 +1485,31 @@ fn proposer_storage_attestation(anchor_gfn: u64) -> ProposerStorageAttestation {
         ProposerStorageAttestation::Paused
     } else {
         ProposerStorageAttestation::Kzg
+    }
+}
+
+/// Log how one attempt at the seed of `filter`'s shard from the main store
+/// ended. A wait for GLOBAL to say whether it committed frames of the shard is
+/// information, in one line for all callers; any other error is a failure of
+/// this node's store.
+fn note_shard_seed(filter: &[u8], frame: u64, seeded: &Result<Option<usize>>) {
+    match seeded {
+        Err(reason) if crate::app_handoff::frames_not_known_yet(reason) => {
+            if let Some(attempts) = bounded_warn::due(SHARD_SEED_WAIT, filter, &[]) {
+                info!(
+                    attempts,
+                    filter = hex::encode(filter),
+                    frame,
+                    %reason,
+                    repeat_every_s = bounded_warn::WARN_REPEAT.as_secs(),
+                    "this shard's seed waits; it is tried again before each consensus start and \
+                     each storage proof without replicas"
+                );
+            }
+        }
+        seeded => {
+            bounded_warn::note_shard_retry(OWN_STORE_SYNC, filter, frame, seeded.as_ref().err())
+        }
     }
 }
 
@@ -3591,34 +3617,20 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 {
                     // (1) worker-side shard-data sync into its OWN store.
                     if let Some(source) = self.storage_source_hypergraph.as_ref() {
-                        match crate::app_shard_metadata::seed_uncommitted_shard(
+                        let seeded = crate::app_shard_metadata::seed_uncommitted_shard(
                             self.global_hypergraph.as_ref(),
                             source,
                             own_crdt,
                             &self.filter,
                             anchor_gfn,
-                        ) {
-                            Ok(n) => {
-                                bounded_warn::note_shard_retry(
-                                    OWN_STORE_SYNC,
-                                    &self.filter,
-                                    frame_number,
-                                    None::<&QuilError>,
-                                );
-                                if let Some(n @ 1..) = n {
-                                    tracing::info!(
-                                        frame = frame_number,
-                                        copied = n,
-                                        "worker-side shard-data sync into own store"
-                                    );
-                                }
-                            }
-                            Err(e) => bounded_warn::note_shard_retry(
-                                OWN_STORE_SYNC,
-                                &self.filter,
-                                frame_number,
-                                Some(&e),
-                            ),
+                        );
+                        note_shard_seed(&self.filter, frame_number, &seeded);
+                        if let Ok(Some(copied @ 1..)) = seeded {
+                            tracing::info!(
+                                frame = frame_number,
+                                copied,
+                                "worker-side shard-data sync into own store"
+                            );
                         }
                     }
                     // (2) SDR-seal from the worker's OWN crdt into its OWN replica_store,
@@ -6301,8 +6313,8 @@ impl AppConsensusEngine {
         }
     }
 
-    /// Hold frame `frame_number` of a sub-shard while this worker's data
-    /// import is incomplete and its state is not the frame's certified
+    /// Hold frame `frame_number` while this worker's data import is
+    /// incomplete and its state is not the frame's certified
     /// pre-state (`pre_state`, the header's `state_roots`). A split child
     /// starts from its parent's state, never from an empty one: a worker
     /// assigned to it before its data import executed the child's first
@@ -6311,8 +6323,14 @@ impl AppConsensusEngine {
     /// It then refused the shard's valid headers for the carry window once its
     /// data landed (mainnet, Nov 2026). A held frame stays buffered: the
     /// import fast-forwards past it, or it materializes once this worker's
-    /// state is its pre-state. A worker whose data is ready, and every
-    /// whole-application shard, is never held, so members that vote are not.
+    /// state is its pre-state. A sub-shard's import is incomplete until its
+    /// data is ready. Any shard's is, whatever was ready before, while an
+    /// install over its state runs or stopped midway
+    /// ([`Self::install_unfinished`]): its phases are then not those of one
+    /// frame, a frame executed on them commits what the quorum never
+    /// certified, and it would stop the install, whose keys it changes, each
+    /// time anew. No other worker is held, and a held one could not vote: its
+    /// roots are not those the next header declares.
     ///
     /// The hold is bounded: once [`DATA_IMPORT_HOLD_FAILED_IMPORTS`] archive
     /// recovery attempts ended during it, or it lasted
@@ -6333,8 +6351,10 @@ impl AppConsensusEngine {
         now: std::time::Instant,
     ) -> Option<QuilError> {
         let ready = self.data_ready.load(std::sync::atomic::Ordering::Acquire);
+        let unfinished = self.install_unfinished();
+        let running = unfinished && self.covered_by(|hg, app, bits| hg.install_running(app, bits));
         let differs = match self.hypergraph.as_ref() {
-            Some(hg) if !ready && sub_shard_filter(&self.filter) => {
+            Some(hg) if unfinished || (!ready && sub_shard_filter(&self.filter)) => {
                 first_root_difference(hg, &self.filter, pre_state)
             }
             _ => None,
@@ -6355,7 +6375,7 @@ impl AppConsensusEngine {
                     waited_secs = now.saturating_duration_since(since).as_secs(),
                     data_ready = ready,
                     install_forced = hold.install_forced,
-                    "sub-shard frames materialize again: this worker's state is the certified pre-state of the next frame"
+                    "held shard frames materialize again: this worker's state is the certified pre-state of the next frame"
                 );
                 *hold = DataImportHold::default();
             }
@@ -6377,6 +6397,14 @@ impl AppConsensusEngine {
         if due {
             let first_line = hold.logged.is_none();
             hold.logged = Some(now);
+            // A ready worker's own checks no longer ask for its data.
+            if ready && !running {
+                let _ = self
+                    .event_tx
+                    .send(AppEngineEvent::ShardDataBootstrapRequested {
+                        filter: self.filter.clone(),
+                    });
+            }
             warn!(
                 core_id = self.core_id,
                 filter = hex::encode(&self.filter),
@@ -6390,23 +6418,53 @@ impl AppConsensusEngine {
                 local = %local,
                 first_line,
                 install_forced = hold.install_forced,
+                install_unfinished = unfinished,
+                install_running = running,
                 scope = "this worker",
                 action = "an expected wait: the shard's data import (archive bootstrap or shard sync) ends it, and \
                           this worker neither votes nor records the frames' outgoing history meanwhile; past its \
                           bound the recovery installs the shard's checkpoint; if it lasts past an epoch, check this \
                           node's archive connectivity and report this line",
-                "a sub-shard frame waits for this worker's data import: its state is not the frame's certified pre-state"
+                "a shard frame waits for this worker's data import: its state is not the frame's certified pre-state"
             );
         }
         Some(QuilError::ExecutionUnavailable(AWAITS_DATA_IMPORT.into()))
     }
 
+    /// Whether an install over this worker's shard runs, or began and did not
+    /// finish ([`quil_hypergraph::HypergraphCrdt::sync_incomplete`]), also in
+    /// an earlier run of the node. Records that cannot be read say no: the
+    /// frame's own reads then report the store.
+    fn install_unfinished(&self) -> bool {
+        self.covered_by(|hg, app, bits| {
+            hg.install_running(app, bits) || hg.sync_incomplete(app, bits).unwrap_or(false)
+        })
+    }
+
+    /// `check` of this worker's store at its shard's application and bit
+    /// path; `false` where no unified tree holds the shard.
+    fn covered_by(
+        &self,
+        check: impl FnOnce(&quil_hypergraph::HypergraphCrdt, &[u8], &[bool]) -> bool,
+    ) -> bool {
+        self.hypergraph
+            .as_ref()
+            .filter(|hg| hg.unified_tree() && self.filter.len() >= 32)
+            .and_then(|hg| {
+                let bits = hg.canonical_bits_for_filter(&self.filter)?;
+                Some(check(hg, &self.filter[..32], &bits))
+            })
+            .unwrap_or(false)
+    }
+
     /// Whether frames held for this worker's data import passed the hold's
     /// bound ([`Self::pass_data_import_hold_bound`]), so its archive
     /// recovery installs the shard's checkpoint. Not once the import is
-    /// staged: the hold then ends at the next frame.
+    /// staged and no install is unfinished: the hold then ends at the next
+    /// frame.
     fn data_import_hold_bound(&self, now: std::time::Instant) -> bool {
-        if self.data_ready.load(std::sync::atomic::Ordering::Acquire) {
+        if self.data_ready.load(std::sync::atomic::Ordering::Acquire) && !self.install_unfinished()
+        {
             return false;
         }
         let mut hold = self
@@ -6464,7 +6522,7 @@ impl AppConsensusEngine {
                       its lineage, which cannot reach the shard's state; the frames stay held until the state is \
                       imported; if this repeats, check this node's archive connectivity and report this line with \
                       the archive recovery lines",
-            "sub-shard frames held for this worker's data import passed the hold's bound; installing the shard's checkpoint"
+            "shard frames held for this worker's data import passed the hold's bound; installing the shard's checkpoint"
         );
         let _ = self
             .event_tx
@@ -6485,7 +6543,9 @@ impl AppConsensusEngine {
     /// replaying its first frame onto the empty subtree failed its pre-state
     /// check at every attempt, and nothing installed the state (devnet,
     /// Nov 2026). Frames held past the hold's bound install too
-    /// ([`DATA_IMPORT_HOLD_INSTALL`], [`Self::data_import_hold_bound`]).
+    /// ([`DATA_IMPORT_HOLD_INSTALL`], [`Self::data_import_hold_bound`]), and
+    /// so does a worker whose gate an unfinished install keeps shut
+    /// ([`UNFINISHED_INSTALL`]): no replay ends its listing.
     fn recovery_installs(&self, now: std::time::Instant) -> Option<&'static str> {
         if self.holds_no_shard_state() {
             return Some(GENESIS_WITHOUT_STATE);
@@ -6493,8 +6553,11 @@ impl AppConsensusEngine {
         if self.lineage_before_recreation() {
             return Some(inherited_base::LINEAGE_BEFORE_RECREATION);
         }
-        self.data_import_hold_bound(now)
-            .then_some(DATA_IMPORT_HOLD_INSTALL)
+        if self.data_import_hold_bound(now) {
+            return Some(DATA_IMPORT_HOLD_INSTALL);
+        }
+        let ready = self.data_ready.load(std::sync::atomic::Ordering::Acquire);
+        (!ready && self.install_unfinished()).then_some(UNFINISHED_INSTALL)
     }
 
     /// A sub-shard worker at cursor 0, its data import not staged, whose
@@ -10568,7 +10631,7 @@ impl AppConsensusEngine {
     /// while GLOBAL's view, the cutover's consolidation or the copy itself
     /// is not through.
     fn seed_from_storage_source(&mut self) {
-        let first = !std::mem::replace(&mut self.seed_due, false);
+        self.seed_due = false;
         let (Some(source), Some(own)) = (&self.storage_source_hypergraph, &self.hypergraph) else {
             return;
         };
@@ -10602,8 +10665,10 @@ impl AppConsensusEngine {
             }
             Ok(copied)
         });
+        self.seed_due = seeded.is_err();
+        note_shard_seed(&self.filter, self.last_materialized_frame, &seeded);
         match &seeded {
-            Ok(Some(0)) => {}
+            Ok(Some(0)) | Err(_) => {}
             Ok(Some(copied)) => info!(
                 core_id = self.core_id,
                 filter = hex::encode(&self.filter),
@@ -10615,27 +10680,7 @@ impl AppConsensusEngine {
                 filter = hex::encode(&self.filter),
                 "startup: GLOBAL committed frames of this shard; not seeding it from the main store"
             ),
-            // Its own store refused is a failure, noted below.
-            Err(reason) if crate::app_handoff::frames_not_known_yet(reason) => {
-                self.seed_due = true;
-                if first {
-                    info!(
-                        core_id = self.core_id,
-                        filter = hex::encode(&self.filter),
-                        %reason,
-                        "startup: this shard's seed waits; it is tried again before each consensus start"
-                    );
-                }
-                return;
-            }
-            Err(_) => self.seed_due = true,
         }
-        bounded_warn::note_shard_retry(
-            OWN_STORE_SYNC,
-            &self.filter,
-            self.last_materialized_frame,
-            seeded.as_ref().err(),
-        );
     }
 
     /// Re-request the covered shard's data bootstrap while propose/vote is
@@ -25583,7 +25628,7 @@ enum MismatchCause {
     Evicted,
 }
 
-/// How often a sub-shard frame still held for this worker's data import is
+/// How often a shard frame still held for this worker's data import is
 /// logged again ([`AppConsensusEngine::hold_for_data_import`]).
 const DATA_IMPORT_HOLD_REPEAT: Duration = Duration::from_secs(300);
 
@@ -25611,10 +25656,15 @@ fn data_import_hold_limit() -> Duration {
 pub(crate) const GENESIS_WITHOUT_STATE: &str =
     "this worker has materialized no frame of the sub-shard and holds none of its state";
 
-/// Why a recovery installs the checkpoint of a sub-shard whose frames are
+/// Why a recovery installs the checkpoint of a shard whose frames are
 /// held for the data import past the hold's bound.
 pub(crate) const DATA_IMPORT_HOLD_INSTALL: &str =
     "frames held for this worker's data import passed the hold's bound";
+
+/// Why a recovery installs the checkpoint of a shard an earlier install left
+/// listed as partly installed: only an install that finds it whole ends that.
+pub(crate) const UNFINISHED_INSTALL: &str =
+    "an earlier install of this worker's shard state did not finish";
 
 /// The start of an archive replay's refusal of a frame whose certified
 /// pre-state is not this worker's state.
@@ -25631,7 +25681,7 @@ fn sub_shard_filter(filter: &[u8]) -> bool {
     quil_forest::decode_shard_filter_or_root(filter, 32).is_some_and(|(_, shard)| !shard.is_empty())
 }
 
-/// A sub-shard frame held because this worker's data import is incomplete.
+/// A shard frame held because this worker's data import is incomplete.
 const AWAITS_DATA_IMPORT: &str =
     "this worker's state is not the frame's certified pre-state: its shard data import is incomplete";
 
@@ -25640,7 +25690,7 @@ fn awaits_data_import(error: &QuilError) -> bool {
     matches!(error, QuilError::ExecutionUnavailable(message) if message == AWAITS_DATA_IMPORT)
 }
 
-/// Sub-shard frames held for this worker's data import.
+/// Shard frames held for this worker's data import.
 #[derive(Default)]
 struct DataImportHold {
     since: Option<std::time::Instant>,
@@ -38494,10 +38544,10 @@ mod tests {
     }
 
     /// The data-import hold never touches a worker that votes or a shard
-    /// whose state already is the frame's pre-state: a ready worker's
-    /// pre-state is checked by its vote, and a genuinely empty child starts
-    /// from the empty state. A previous-frame fee total a certified header
-    /// contradicts replaces the local record.
+    /// whose state already is the frame's pre-state: with no install under
+    /// way a ready worker's pre-state is checked by its vote, and a genuinely
+    /// empty child starts from the empty state. A previous-frame fee total a
+    /// certified header contradicts replaces the local record.
     #[tokio::test]
     async fn the_data_import_hold_spares_ready_workers_and_empty_children() {
         let application = quil_execution::domains::QUIL_TOKEN;
@@ -38570,6 +38620,198 @@ mod tests {
             .materialize_offloaded(vec![], 2, 50_000, 7, 0, &other)
             .await
             .expect("a ready worker is never held");
+    }
+
+    /// A sync that empties phase 0 of whole application `app`, planned.
+    fn emptying_sync(
+        crdt: &quil_hypergraph::HypergraphCrdt,
+        app: &[u8; 32],
+    ) -> quil_hypergraph::crdt::ForestSyncPlan {
+        crdt.prepare_phase_sync(
+            &quil_forest::Forest::in_memory().shard_phase_reader(app, quil_forest::PHASES[0]),
+            0,
+            app,
+            0,
+            &[],
+            Some(quil_forest::SubtreeSyncAnchor::SubtreeRoot([0; 32])),
+            Some(&vec![vec![0; 32]; 4]),
+        )
+        .unwrap()
+    }
+
+    /// A frame of a whole application that materializes between the plan and
+    /// the rebase of a sync removing leaves keeps its leaves, and the next
+    /// frame executes on the state the frame's quorum certified.
+    #[tokio::test]
+    async fn the_frame_after_one_under_a_removing_sync_executes_on_its_certified_state() {
+        use quil_hypergraph::crdt::sync_phase_advanced;
+        let app = quil_execution::domains::QUIL_TOKEN;
+        let leaf = |byte| quil_hypergraph::Location {
+            app_address: app,
+            data_address: [byte; 32],
+        };
+        let worker = sub_shard_worker(&app);
+        let engine = worker.engine;
+        let crdt = worker.manager.crdt();
+        engine
+            .data_ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        crdt.add_vertex(&leaf(1), &[1; 48]).unwrap();
+        crdt.commit(1).unwrap();
+        let mut plan = emptying_sync(&crdt, &app);
+        // Frame 2 materializes under the sync.
+        crdt.add_vertex(&leaf(2), &[2; 48]).unwrap();
+        crdt.commit(2).unwrap();
+        let certified = local_state_roots(&crdt, &app).unwrap();
+        while !plan.remaining().is_empty() {
+            let blobs = vec![Vec::new(); plan.remaining().len()];
+            match crdt.apply_sync_chunk(&mut plan, &blobs) {
+                Ok(()) => {}
+                Err(e) if sync_phase_advanced(&e) => {
+                    if crdt.rebase_phase_sync(&mut plan).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(
+            local_state_roots(&crdt, &app).unwrap(),
+            certified,
+            "FRAME-UNDONE: frame 3 would execute on another state"
+        );
+        assert_eq!(
+            crdt.get_vertex_data_checked(&leaf(2)).unwrap(),
+            Some(vec![2; 48]),
+            "FRAME-UNDONE"
+        );
+        engine
+            .materialize_offloaded(vec![], 3, 50_000, 7, 0, &certified)
+            .await
+            .expect("frame 3 executes on its certified pre-state");
+    }
+
+    /// While an install over a whole application runs, or stopped midway, a
+    /// frame whose pre-state is not the worker's state waits, though the
+    /// worker's data was ready before, and one whose pre-state it is
+    /// materializes. An install that stopped has the shard's recovery asked
+    /// for; past the hold's bound the recovery installs the checkpoint, and
+    /// once the install is whole no frame waits.
+    #[tokio::test]
+    async fn frames_wait_while_a_whole_applications_install_is_unfinished() {
+        let app = quil_execution::domains::QUIL_TOKEN;
+        let leaf = quil_hypergraph::Location {
+            app_address: app,
+            data_address: [1; 32],
+        };
+        let mut worker = sub_shard_worker(&app);
+        let engine = worker.engine;
+        let crdt = worker.manager.crdt();
+        engine
+            .data_ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        crdt.add_vertex(&leaf, &[1; 48]).unwrap();
+        crdt.add_hyperedge(&leaf, b"edge").unwrap();
+        crdt.commit(1).unwrap();
+        let certified = local_state_roots(&crdt, &app).unwrap();
+        let other = vec![vec![9; 32]; 4];
+        crdt.install_started(&app, &[]);
+        let held = engine
+            .materialize_offloaded(vec![], 2, 50_000, 7, 0, &other)
+            .await;
+        assert!(
+            held.as_ref().is_err_and(awaits_data_import),
+            "EXECUTED-UNDER-AN-INSTALL: {held:?}"
+        );
+        engine
+            .materialize_offloaded(vec![], 2, 50_000, 7, 0, &certified)
+            .await
+            .expect("a frame on the worker's own state is not held");
+        crdt.install_ended(&app, &[]);
+        let mut plan = emptying_sync(&crdt, &app);
+        plan.part_of_install();
+        let blobs = vec![Vec::new(); plan.remaining().len()];
+        crdt.apply_sync_chunk(&mut plan, &blobs).unwrap();
+        crdt.finish_phase_sync(&plan).unwrap();
+        while worker.events.try_recv().is_ok() {}
+
+        let held = engine
+            .materialize_offloaded(vec![], 2, 50_000, 7, 0, &certified)
+            .await;
+        assert!(
+            held.as_ref().is_err_and(awaits_data_import),
+            "EXECUTED-ON-PART-OF-AN-INSTALL: {held:?}"
+        );
+        let mut asked = 0;
+        while let Ok(event) = worker.events.try_recv() {
+            asked += usize::from(matches!(
+                event,
+                AppEngineEvent::ShardDataBootstrapRequested { .. }
+            ));
+        }
+        assert_eq!(asked, 1, "the hold asks for the shard's recovery once");
+        let now = std::time::Instant::now();
+        assert_eq!(engine.recovery_installs(now), None);
+        assert_eq!(
+            engine.recovery_installs(now + data_import_hold_limit()),
+            Some(DATA_IMPORT_HOLD_INSTALL),
+            "the hold is bounded"
+        );
+
+        let local = local_state_roots(&crdt, &app).unwrap();
+        engine
+            .materialize_offloaded(vec![], 2, 50_000, 7, 0, &local)
+            .await
+            .expect("a frame on its certified pre-state is not held");
+        let roots: Vec<[u8; 32]> = local.iter().map(|r| r[..].try_into().unwrap()).collect();
+        let whole = crdt.settle_synced_subtree(&app, &[], &roots.try_into().unwrap());
+        assert!(whole.unwrap(), "the install is whole");
+        engine
+            .materialize_offloaded(vec![], 3, 50_000, 7, 0, &certified)
+            .await
+            .expect("a ready worker with no install under way is never held");
+    }
+
+    /// A frame that passes the hold resets it, though the install before it
+    /// stays listed. With the gate shut the recovery then installs a
+    /// checkpoint, as a replay ends no listing; it replays again once the
+    /// listing ended.
+    #[tokio::test]
+    async fn a_frame_past_the_hold_leaves_an_unfinished_install_to_another_install() {
+        let app = quil_execution::domains::QUIL_TOKEN;
+        let leaf = quil_hypergraph::Location {
+            app_address: app,
+            data_address: [1; 32],
+        };
+        let worker = sub_shard_worker(&app);
+        let mut engine = worker.engine;
+        let crdt = worker.manager.crdt();
+        crdt.add_vertex(&leaf, &[1; 48]).unwrap();
+        crdt.commit(1).unwrap();
+        engine.set_materialized_frame(1);
+        let now = std::time::Instant::now();
+        assert_eq!(engine.recovery_installs(now), None, "nothing is listed");
+        let mut plan = emptying_sync(&crdt, &app);
+        plan.part_of_install();
+        let blobs = vec![Vec::new(); plan.remaining().len()];
+        crdt.apply_sync_chunk(&mut plan, &blobs).unwrap();
+        crdt.finish_phase_sync(&plan).unwrap();
+        let local = local_state_roots(&crdt, &app).unwrap();
+        engine
+            .materialize_offloaded(vec![], 2, 50_000, 7, 0, &local)
+            .await
+            .expect("a frame on its certified pre-state is not held");
+        assert!(engine.data_import_hold.lock().unwrap().since.is_none());
+        assert!(
+            engine.recovery_installs(now).is_some(),
+            "LISTED-INSTALL-REPLAYED: no replay ends the listing"
+        );
+
+        let local = local_state_roots(&crdt, &app).unwrap();
+        let roots: Vec<[u8; 32]> = local.iter().map(|r| r[..].try_into().unwrap()).collect();
+        let whole = crdt.settle_synced_subtree(&app, &[], &roots.try_into().unwrap());
+        assert!(whole.unwrap(), "the install is whole");
+        assert_eq!(engine.recovery_installs(now), None, "nothing is listed");
     }
 
     /// `filter`'s pre-state roots in `crdt` as voters and the archive replay

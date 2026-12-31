@@ -3,7 +3,7 @@ use super::tests::{import_owned_coin_blocks, shared_db_manager, sub_shard_roots}
 use super::*;
 use crate::app_handoff::successor_tests::{commit, global_state};
 use crate::prover_tree_syncer::{
-    recover_shard_from_latest, ProverTreeSyncer, ShardRecoveryProgress,
+    recover_shard_from_latest, ProverTreeSyncer, ShardHeight, ShardRecoveryProgress,
 };
 use quil_cw_consensus::handoff::{Checkpoint, Seal, Session};
 use quil_execution::global_intrinsic::handoff::{self, CertificateSubmission, DesiredCommittee};
@@ -463,6 +463,8 @@ struct Archives<'a> {
     copies: std::sync::Mutex<std::collections::VecDeque<Copy>>,
     /// Each sync: the copy asked, and whether it was pinned.
     asked: std::sync::Mutex<Vec<(Copy, bool)>>,
+    /// The height each sync was told its state was checked at.
+    since: std::sync::Mutex<Vec<Option<ShardHeight>>>,
 }
 
 impl<'a> Archives<'a> {
@@ -472,6 +474,7 @@ impl<'a> Archives<'a> {
             stores,
             copies: std::sync::Mutex::new(copies.iter().copied().collect()),
             asked: Default::default(),
+            since: Default::default(),
         }
     }
 
@@ -487,6 +490,20 @@ impl ProverTreeSyncer for Archives<'_> {
     }
     async fn get_app_shard_frame(&self, _: &[u8], number: u64) -> Result<Option<AppShardFrame>> {
         Ok((number == 0 || number == BASE).then(|| self.shard.old_frame.clone()))
+    }
+    fn shard_height(&self, filter: &[u8]) -> Result<Option<ShardHeight>> {
+        ShardHeight::read(self.stores.manager.crdt().as_ref(), filter).map(Some)
+    }
+    async fn sync_shard_tree_since(
+        &self,
+        filter: &[u8],
+        roots: &[Vec<u8>],
+        _: bool,
+        since: Option<&ShardHeight>,
+    ) -> Result<Option<usize>> {
+        self.since.lock().unwrap().push(since.cloned());
+        let synced = self.sync_shard_tree(filter, roots).await?;
+        Ok(synced.then_some(0))
     }
     async fn sync_shard_tree(&self, _: &[u8], roots: &[Vec<u8>]) -> Result<bool> {
         let mut copies = self.copies.lock().unwrap();
@@ -768,6 +785,25 @@ async fn a_failed_sync_of_the_sealed_state_installs_no_other_copy() {
     );
     assert!(waited_for_sealed(&outcomes, 1), "{outcomes:?}");
     assert_eq!(roots(&shard, &stores), sealed_roots(&shard));
+}
+
+/// The sealed state is installed only over the state the shard had when its
+/// base was looked up: the sync, which is of the origin's filter, is told the
+/// height of the shard itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_base_install_is_told_the_height_of_its_own_shard() {
+    let shard = recreated();
+    let stores = stores();
+    let before = ShardHeight::read(stores.manager.crdt().as_ref(), &shard.half).unwrap();
+    let archives = Archives::new(&shard, &stores, &[Copy::Sealed]);
+    let (engine, handle, _events) = engine(&shard, &stores);
+    let outcomes = recover(&archives, &shard.signers[0], engine, &handle, 1).await;
+    assert!(waited_for_sealed(&outcomes, 0), "{outcomes:?}");
+    assert_eq!(
+        *archives.since.lock().unwrap(),
+        [Some(before)],
+        "BASE-INSTALLED-UNGUARDED"
+    );
 }
 
 /// An archive that lags the seal, or no longer keeps its state, is not the

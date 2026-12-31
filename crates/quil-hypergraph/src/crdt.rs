@@ -647,6 +647,8 @@ pub struct ForestSyncPlan {
     bit_path: Vec<bool>,
     base_version: Option<u64>,
     target_root: [u8; 32],
+    /// The local root under `bit_path` this was planned against.
+    planned_from: [u8; 32],
     repair_existing: bool,
     // None removes a local leaf the source lacks. An add leaf's historical
     // blob versions remain available; the new version stores an absent/empty
@@ -659,6 +661,8 @@ pub struct ForestSyncPlan {
     removals: bool,
     /// See [`Self::hold_view`].
     hold: bool,
+    /// See [`Self::part_of_install`].
+    install: bool,
     /// Chunks installed and rebases taken since prepared; logged when the
     /// last chunk's subtree differs from the source.
     chunks: u32,
@@ -685,6 +689,16 @@ impl ForestSyncPlan {
     /// synced records with the cursor of the state before them.
     pub fn hold_view(&mut self) {
         self.hold = true;
+    }
+    /// The local root under the synced path when this was planned.
+    pub fn planned_from(&self) -> [u8; 32] {
+        self.planned_from
+    }
+    /// List the shard as partly installed ([`SYNC_INSTALL_SCOPE`]) in the
+    /// commit of the first chunk this plan installs: the phase is one of
+    /// four that only together are a frame's state.
+    pub fn part_of_install(&mut self) {
+        self.install = true;
     }
 }
 
@@ -999,6 +1013,13 @@ fn encode_sync_scopes(scopes: &[(u8, Vec<bool>)]) -> Vec<u8> {
 /// first chunk until [`HypergraphCrdt::checkpoint_synced_view`]: no phase
 /// has this index, and its empty bit path overlaps every scope.
 const SYNC_HOLD_SCOPE: usize = 0xff;
+
+/// The scope an install of a shard's four phases
+/// ([`ForestSyncPlan::part_of_install`]) lists at the shard's bit path, from
+/// its first chunk until [`HypergraphCrdt::settle_synced_subtree`] finds all
+/// four phases whole. No phase has this index. Between two phases the shard
+/// holds the state of no frame, and no phase of its own is listed.
+pub const SYNC_INSTALL_SCOPE: u8 = 0xfe;
 
 /// What [`mark_sync_scopes`] staged for a shard's incomplete scopes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1743,6 +1764,9 @@ pub struct HypergraphCrdt {
     /// Per shard, a counter of its syncs' completions, for
     /// [`Self::sync_completions`]; a shard is listed once subscribed.
     sync_completions: std::sync::Mutex<HashMap<Vec<u8>, tokio::sync::watch::Sender<u64>>>,
+    /// The application subtrees whose install runs now
+    /// ([`Self::install_started`]), once per install.
+    installs: std::sync::Mutex<Vec<(Vec<u8>, Vec<bool>)>>,
     /// The prover shard's rows as the store last committed them, kept
     /// across frames once enabled ([`Self::enable_committed_rows`]). They
     /// follow the store's database, which a CRDT never replaces. A branch
@@ -1926,6 +1950,7 @@ impl HypergraphCrdt {
             commit_lock: CommitLock::default(),
             unified_tree: AtomicBool::new(false),
             sync_completions: std::sync::Mutex::new(HashMap::new()),
+            installs: Default::default(),
             committed_rows: RwLock::new(None),
             global_sync_installs: Arc::new(AtomicU64::new(0)),
             app_sync_installs: AtomicU64::new(0),
@@ -2124,6 +2149,33 @@ impl HypergraphCrdt {
             .entry(shard_id.to_vec())
             .or_insert_with(|| tokio::sync::watch::channel(0).0)
             .subscribe()
+    }
+
+    /// An install of the application subtree at `bit_path` runs until
+    /// [`Self::install_ended`] of the same arguments. Kept in memory: what an
+    /// install leaves behind is listed by [`SYNC_INSTALL_SCOPE`].
+    pub fn install_started(&self, shard_id: &[u8], bit_path: &[bool]) {
+        let mut installs = self.installs.lock().unwrap_or_else(|e| e.into_inner());
+        installs.push((shard_id.to_vec(), bit_path.to_vec()));
+    }
+
+    /// See [`Self::install_started`].
+    pub fn install_ended(&self, shard_id: &[u8], bit_path: &[bool]) {
+        let mut installs = self.installs.lock().unwrap_or_else(|e| e.into_inner());
+        let ours = installs
+            .iter()
+            .position(|(shard, bits)| shard == shard_id && bits == bit_path);
+        if let Some(at) = ours {
+            installs.swap_remove(at);
+        }
+    }
+
+    /// Whether an install that covers a leaf under `bit_path` runs now.
+    pub fn install_running(&self, shard_id: &[u8], bit_path: &[bool]) -> bool {
+        let installs = self.installs.lock().unwrap_or_else(|e| e.into_inner());
+        installs.iter().any(|(shard, bits)| {
+            shard == shard_id && (bits.starts_with(bit_path) || bit_path.starts_with(bits))
+        })
     }
 
     /// A commit completed a sync of `shard_id` ([`Self::sync_completions`]).
@@ -5757,7 +5809,8 @@ impl HypergraphCrdt {
     }
 
     /// The scopes [`Self::sync_incomplete`] finds, as `(phase, bit path)`;
-    /// phase 255 is a held sync's.
+    /// phase 255 is a held sync's, [`SYNC_INSTALL_SCOPE`] that of an install
+    /// of the shard's four phases.
     pub fn incomplete_scopes(
         &self,
         shard_id: &[u8],
@@ -6058,11 +6111,13 @@ impl HypergraphCrdt {
             bit_path: bit_path.to_vec(),
             base_version,
             target_root,
+            planned_from: local_root,
             repair_existing,
             leaves,
             next: 0,
             removals,
             hold: false,
+            install: false,
             chunks: 0,
             rebases: 0,
         })
@@ -6082,6 +6137,14 @@ impl HypergraphCrdt {
     /// can be removed only where the plan removes keys; elsewhere the sync
     /// fails as before. The final root check still decides. Returns the
     /// leaves left to install.
+    ///
+    /// Only GLOBAL records are put back this way. A key of an application
+    /// shard changes under a sync because a frame of the shard materialized,
+    /// and putting it back would undo that frame while the cursor names it:
+    /// the rebase is refused with the plan and the store unchanged, and the
+    /// next recovery picks its checkpoint anew. A sibling shard's commit
+    /// moves the version alone, and a frame may have written what the sync
+    /// installs: neither is undone, and the sync goes on.
     pub fn rebase_phase_sync(&self, plan: &mut ForestSyncPlan) -> Result<usize> {
         use quil_forest::TreeReader as _;
         if !Arc::ptr_eq(&self.store, &plan.store) {
@@ -6110,6 +6173,34 @@ impl HypergraphCrdt {
             None,
         )
         .map_err(|e| QuilError::Internal(format!("local sync rebase diff: {e}")))?;
+        if plan.shard_id != [0xff; 32] {
+            let (dropped, _) = quil_forest::diff_leaves_under_prefix(
+                &reader,
+                base,
+                &reader,
+                now,
+                &plan.bit_path,
+                None,
+            )
+            .map_err(|e| QuilError::Internal(format!("local sync rebase diff: {e}")))?;
+            let wanted: HashMap<&[u8; 32], &Option<Vec<u8>>> =
+                plan.leaves.iter().map(|(key, want)| (key, want)).collect();
+            for (key, _) in changed.iter().chain(&dropped) {
+                let at = |version| {
+                    reader
+                        .get_value_option(version, *key)
+                        .map_err(|e| QuilError::Internal(format!("local sync rebase read: {e}")))
+                };
+                let after = at(now)?;
+                // The diff also lists a leaf that only moved in the tree.
+                if after != at(base)? && wanted.get(&key.0) != Some(&&after) {
+                    return Err(QuilError::ExecutionUnavailable(format!(
+                        "{SYNC_PHASE_ADVANCED} by a frame of the shard itself, which is kept; \
+                         retry from a current checkpoint"
+                    )));
+                }
+            }
+        }
         let mut target: std::collections::BTreeMap<[u8; 32], Option<Vec<u8>>> =
             std::mem::take(&mut plan.leaves).into_iter().collect();
         for (key, _) in changed {
@@ -6317,6 +6408,9 @@ impl HypergraphCrdt {
         let mut scopes = vec![scope];
         if plan.hold {
             scopes.push((SYNC_HOLD_SCOPE, &[][..], true));
+        }
+        if plan.install {
+            scopes.push((usize::from(SYNC_INSTALL_SCOPE), &plan.bit_path, true));
         }
         let change = mark_sync_scopes(txn.as_ref(), &plan.shard_id, &scopes)?;
         if leaves.iter().any(|(_, leaf)| leaf.is_none()) {
@@ -6765,9 +6859,10 @@ impl HypergraphCrdt {
     /// its vertex). Sync uses it for a phase its source holds nothing in, which
     /// a reset emptied on the source after this store last synced it. Refused
     /// while mutations of the shard are staged, and once the phase no longer
-    /// has the root `expected`. Size buckets are not rebuilt: an application
-    /// whose size accounting reads the phase needs [`Self::rebucket_app`] (the
-    /// prover shard has none). Returns how many leaves the phase held.
+    /// has the root `expected`, both as [`SYNC_PHASE_ADVANCED`]. Size buckets
+    /// are not rebuilt: an application whose size accounting reads the phase
+    /// needs [`Self::rebucket_app`] (the prover shard has none). Returns how
+    /// many leaves the phase held.
     pub fn wipe_shard_phase(
         &self,
         shard_id: &[u8],
@@ -6848,16 +6943,16 @@ impl HypergraphCrdt {
                 .iter()
                 .any(|((key, _), values)| key.l2 == app && !values.is_empty())
         {
-            return Err(QuilError::ExecutionUnavailable(
-                "cannot wipe a phase with staged shard mutations".into(),
-            ));
+            return Err(QuilError::ExecutionUnavailable(format!(
+                "{SYNC_PHASE_ADVANCED}: mutations of the shard are staged before its wipe; retry"
+            )));
         }
         let forest = self.forest.read().unwrap();
         let root = self.read_shard_phase_root_checked(&forest, &app, phase_idx)?;
         if root != expected {
-            return Err(QuilError::ExecutionUnavailable(
-                "phase changed before its wipe; retry".into(),
-            ));
+            return Err(QuilError::ExecutionUnavailable(format!(
+                "{SYNC_PHASE_ADVANCED} before its wipe; retry"
+            )));
         }
         if root == [0; 32] {
             if resuming || installing() {
@@ -10911,7 +11006,11 @@ mod phase_wipe_tests {
         assert_eq!(store.coin_change_resets(), 0);
 
         let root = hg.current_forest_phase_root(&app, 1).unwrap();
-        assert!(hg.wipe_shard_phase(&app, 1, [7; 32]).is_err());
+        let stale = hg.wipe_shard_phase(&app, 1, [7; 32]);
+        assert!(
+            stale.as_ref().is_err_and(sync_phase_advanced),
+            "STALE-WIPE-NOT-RETRYABLE: {stale:?}"
+        );
         assert_eq!(store.coin_change_resets(), 0, "a refused wipe is unchanged");
         hg.wipe_shard_phase(&app, 1, root).unwrap();
         let after_wipe = store.coin_change_resets();
@@ -12362,49 +12461,38 @@ mod sync_mismatch_log_tests {
         assert_one_line(&logs, STAGE_MISMATCH, &fields);
     }
 
-    /// After a local commit moved the tree under a sync and the sync was
+    /// After a sibling shard's commit moved the tree under a sync and it was
     /// rebased onto it, a last chunk differing from its source is logged
     /// with the rebase counted and the rebased plan's leaves.
     #[test]
     fn a_last_chunk_differing_after_a_rebase_is_logged_with_the_rebase() {
         let logs = capture_warnings();
-        let (source, version, root) = holding(&[0x10, 0x90]);
+        let (source, version, _) = holding(&[0x10, 0x20, 0x90]);
         let target = HypergraphCrdt::new(Arc::new(MemStore::new()), Arc::new(StubProver));
         let mut plan = target
-            .prepare_phase_sync(
-                &reader(&source),
-                version,
-                &APP,
-                0,
-                &[],
-                Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
-                None,
-            )
+            .prepare_phase_sync(&reader(&source), version, &APP, 0, &[false], None, None)
             .unwrap();
         let first = blobs(&source, &plan, 1);
         target.apply_sync_chunk(&mut plan, &first).unwrap();
         let before = plan.base_version;
-        // The node overwrites the installed leaf in a frame of its own.
+        // Another shard of the application commits a frame.
         target
-            .add_vertex(&location(APP, 0x10), b"local frame write")
+            .add_vertex(&location(APP, 0x90), b"local frame write")
             .unwrap();
         target.commit(2).unwrap();
-        assert_eq!(
-            target.rebase_phase_sync(&mut plan).unwrap(),
-            2,
-            "0x10 again, 0x90"
-        );
-        let base = plan.base_version.expect("the local commit's version");
+        assert_eq!(target.rebase_phase_sync(&mut plan).unwrap(), 1, "0x20");
+        let root = plan.target_root;
+        let base = plan.base_version.expect("the sibling commit's version");
         assert_ne!(Some(base), before, "the rebase moved the plan's base");
         plan.target_root = [0xee; 32];
-        let last = blobs(&source, &plan, 2);
+        let last = blobs(&source, &plan, 1);
         let error = target.apply_sync_chunk(&mut plan, &last).unwrap_err();
         assert!(error.to_string().contains(STAGE_MISMATCH), "{error}");
         let fields = mismatch_fields(
             "phase=0 ",
-            "bit_path_bits=0 ",
+            "bit_path_bits=1 ",
             base,
-            "chunk=1 chunk_leaves=2 planned_leaves=2 rebases=1 ",
+            "chunk=1 chunk_leaves=1 planned_leaves=1 rebases=1 ",
             "expected_root=eeeeeeeeeeeeeeee ".into(),
             &root,
         );

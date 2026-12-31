@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use quil_engine::prover_tree_syncer::ShardHeight;
 use quil_hypergraph::addressing::get_bloom_filter_indices;
 use quil_rpc::sync_pace::{PeerPace, Wait, PACE_GIVEN_UP};
 use quil_rpc::{ArchiveClient, RemoteTreeReader};
@@ -32,7 +33,7 @@ const PROVER_SHARD: [u8; 32] = [0xff; 32];
 /// gossip-bootstrap prover-tree syncs (and a state-jump) each walked the same
 /// tree from the same archives at once; a sync that waits here finds the
 /// tree already current and transfers little.
-async fn tree_sync_turn(
+pub(crate) async fn tree_sync_turn(
     crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
     shard_id: &[u8],
 ) -> tokio::sync::OwnedMutexGuard<()> {
@@ -210,56 +211,229 @@ async fn empty_source(
     Ok(Some(PhaseSource::Empty))
 }
 
-/// A sync that makes an application shard's state exactly the one of its four
-/// pinned phase roots: local leaves that state lacks are removed. Without one
-/// a sync keeps them.
-pub struct Removing {
+/// A shard's local root per phase; `None` where it could not be read.
+type PhaseRoots = [Option<[u8; 32]>; 4];
+
+/// A sync of an application shard's four phases, which only together are a
+/// frame's state: listed as partly installed from its first chunk until all
+/// four are whole ([`Self::finish`]), and refused once a frame of the shard
+/// materialized since [`Self::prepare`], whose writes it would undo. While it
+/// lives a worker of the shard holds the frames that do not start from its
+/// state ([`quil_hypergraph::HypergraphCrdt::install_running`]), so a shard
+/// that makes a frame every few seconds does not refuse each sync in turn.
+pub struct ShardInstall {
+    crdt: Arc<quil_hypergraph::HypergraphCrdt>,
+    app: Vec<u8>,
+    filter: Vec<u8>,
     roots: Vec<Vec<u8>>,
+    /// Remove the local leaves the pinned state lacks; a sync keeps them
+    /// otherwise.
+    removes: bool,
+    /// The shard's bit path, and its height when the pinned state was
+    /// checked. `None` where no unified application tree holds the shard:
+    /// such a sync is not guarded.
+    guards: Option<(Vec<bool>, ShardHeight)>,
+    /// The local phase roots at [`Self::begin`], `None` for a root that could
+    /// not be read.
+    began: std::sync::OnceLock<PhaseRoots>,
     removed: std::sync::atomic::AtomicUsize,
+    /// Called with each phase pinned empty between the two reads of its root,
+    /// where a test's frame lands.
+    #[cfg(test)]
+    pub(crate) between_reads: std::sync::OnceLock<Box<dyn Fn(u32) + Send + Sync>>,
 }
 
-impl Removing {
-    pub fn to(roots: &[Vec<u8>]) -> Self {
-        Self {
-            roots: roots.to_vec(),
-            removed: Default::default(),
+impl Drop for ShardInstall {
+    fn drop(&mut self) {
+        if let Some((bits, _)) = &self.guards {
+            self.crdt.install_ended(&self.app, bits);
         }
+    }
+}
+
+impl ShardInstall {
+    /// Prepare a sync of `filter` to the pinned phase `roots`, from which on
+    /// the shard's frames are held. Ask before the first wait of the sync: a
+    /// frame materialized before this is seen only from `since`, the height
+    /// read before `roots` were checked.
+    pub fn prepare(
+        crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
+        filter: &[u8],
+        roots: &[Vec<u8>],
+        removes: bool,
+        since: Option<&ShardHeight>,
+    ) -> Result<Self> {
+        let bits = (crdt.unified_tree() && filter.len() >= 32 && filter[..32] != PROVER_SHARD)
+            .then(|| crdt.canonical_bits_for_filter(filter))
+            .flatten();
+        let app = filter[..filter.len().min(32)].to_vec();
+        let guards = match bits {
+            Some(bits) => {
+                let height = match since {
+                    Some(since) => since.clone(),
+                    None => ShardHeight::read(crdt, filter)?,
+                };
+                crdt.install_started(&app, &bits);
+                Some((bits, height))
+            }
+            None => None,
+        };
+        Ok(Self {
+            crdt: crdt.clone(),
+            app,
+            filter: filter.to_vec(),
+            roots: roots.to_vec(),
+            removes,
+            guards,
+            began: Default::default(),
+            removed: Default::default(),
+            #[cfg(test)]
+            between_reads: Default::default(),
+        })
+    }
+
+    /// Read the state the sync starts from, once it is the only sync of this
+    /// tree ([`tree_sync_turn`]): what another one installed before is not a
+    /// frame's. Refused if a frame materialized since the pinned state was
+    /// checked.
+    pub(crate) fn begin(&self) -> Result<()> {
+        let Some((_, since)) = &self.guards else {
+            return Ok(());
+        };
+        // The roots before the height: a frame between the two moved it, and
+        // one after them changes a root.
+        self.began.get_or_init(|| {
+            std::array::from_fn(|phase| {
+                let (set, phase) = phase_strs(phase as u32);
+                self.crdt
+                    .sub_shard_commitment_for_filter(set, phase, &self.filter)
+                    .try_into()
+                    .ok()
+            })
+        });
+        let now = ShardHeight::read(&self.crdt, &since.filter)?;
+        if now == *since {
+            return Ok(());
+        }
+        Err(QuilError::ExecutionUnavailable(format!(
+            "{} from frame {} to frame {} of the shard itself before the install began; retry from \
+             a current checkpoint",
+            quil_hypergraph::crdt::SYNC_PHASE_ADVANCED,
+            since.frame,
+            now.frame
+        )))
+    }
+
+    /// The pinned roots, for a sync that removes.
+    fn removing(&self) -> Option<&[Vec<u8>]> {
+        self.removes.then_some(self.roots.as_slice())
+    }
+
+    /// Whether the sync removes the local leaves its pinned state lacks.
+    pub(crate) fn removes(&self) -> bool {
+        self.removes
     }
 
     /// How many local leaves were removed so far.
     pub fn removed(&self) -> usize {
         self.removed.load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    /// Take the plan of `phase`, unless the phase changed since the start:
+    /// the sync has not written it yet, so a frame did, and a plan made after
+    /// it would take that frame's leaves for foreign ones.
+    fn admit(&self, phase: u32, plan: &mut quil_hypergraph::crdt::ForestSyncPlan) -> Result<()> {
+        if self.guards.is_none() {
+            return Ok(());
+        }
+        let began = self
+            .began
+            .get()
+            .ok_or_else(|| QuilError::Internal("shard install planned before it began".into()))?;
+        let holds =
+            |root: [u8; 32]| quil_forest::subtree_proof::same_root(&root, &plan.planned_from());
+        // Another sync may have brought the phase to its pinned root already.
+        let pinned = self
+            .roots
+            .get(phase as usize)
+            .map(|root| phase_anchor(root));
+        let pinned = pinned.transpose()?.flatten();
+        if began[phase as usize].is_some_and(|began| !holds(began)) && !pinned.is_some_and(holds) {
+            return Err(QuilError::ExecutionUnavailable(format!(
+                "{} by a frame of the shard itself before phase {phase} was planned; retry from a \
+                 current checkpoint",
+                quil_hypergraph::crdt::SYNC_PHASE_ADVANCED
+            )));
+        }
+        plan.part_of_install();
+        Ok(())
+    }
+
+    /// End the sync once every phase is done at its root in `reached`: the
+    /// shard is no longer listed as partly installed if it holds all four,
+    /// and stays listed, with an error, if a frame changed one meanwhile.
+    pub(crate) async fn finish(&self, reached: [[u8; 32]; 4]) -> Result<()> {
+        let Some((bits, _)) = &self.guards else {
+            return Ok(());
+        };
+        let mut tries = 0;
+        loop {
+            if !self.crdt.sync_incomplete(&self.app, bits)? {
+                return Ok(());
+            }
+            let (c, app, bits) = (self.crdt.clone(), self.app.clone(), bits.clone());
+            let settled =
+                tokio::task::spawn_blocking(move || c.settle_synced_subtree(&app, &bits, &reached))
+                    .await
+                    .map_err(|e| QuilError::Internal(format!("shard install check: {e}")))?;
+            match settled {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    return Err(QuilError::ExecutionUnavailable(format!(
+                        "{} before all four phases were whole: the shard stays listed as partly \
+                         installed; retry from a current checkpoint",
+                        quil_hypergraph::crdt::SYNC_PHASE_ADVANCED
+                    )))
+                }
+                // A sibling shard's commit moved the tree under the check.
+                Err(e)
+                    if quil_hypergraph::crdt::sync_phase_advanced(&e)
+                        && tries < MAX_SYNC_REBASES =>
+                {
+                    tries += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
 }
 
 /// Remove every local leaf of `phase` under shard `filter` (`bit_path` in its
-/// application `app`), whose root `removing` pins as empty. No archive is
-/// read, and leaves outside the filter stay.
+/// application `app`), whose root `install` pins as empty. No archive is
+/// read, and leaves outside the filter stay. A leaf there once the removal is
+/// done is a frame's: it stays, and the install ends.
 pub(crate) async fn empty_subtree_phase(
     crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
     app: &[u8],
     filter: &[u8],
     phase: u32,
     bit_path: Vec<bool>,
-    removing: &Removing,
+    install: &ShardInstall,
 ) -> Result<()> {
-    let root = phase_anchor(
-        removing
-            .roots
-            .get(phase as usize)
-            .map_or(&[], Vec::as_slice),
-    )?
-    .filter(|root| is_empty_phase_root(root))
-    .ok_or_else(|| QuilError::InvalidArgument("the pinned phase is not empty".into()))?;
+    let root = phase_anchor(install.roots.get(phase as usize).map_or(&[], Vec::as_slice))?
+        .filter(|root| is_empty_phase_root(root))
+        .ok_or_else(|| QuilError::InvalidArgument("the pinned phase is not empty".into()))?;
     let (set, phase_name) = phase_strs(phase);
     let whole = bit_path.is_empty();
-    let local = if whole {
-        crdt.current_forest_phase_root(app, phase as usize)?
-            .to_vec()
-    } else {
-        crdt.sub_shard_commitment_for_filter(set, phase_name, filter)
+    let phase_root = || -> Result<Vec<u8>> {
+        Ok(if whole {
+            crdt.current_forest_phase_root(app, phase as usize)?
+                .to_vec()
+        } else {
+            crdt.sub_shard_commitment_for_filter(set, phase_name, filter)
+        })
     };
-    if !is_empty_phase_root(&local) {
+    if !is_empty_phase_root(&phase_root()?) {
         let nothing = quil_forest::Forest::in_memory()
             .shard_phase_reader(app, quil_forest::PHASES[phase as usize]);
         let anchor = Some(quil_forest::SubtreeSyncAnchor::SubtreeRoot(root));
@@ -278,21 +452,31 @@ pub(crate) async fn empty_subtree_phase(
             false,
             None,
             &Spent::for_install(),
-            Some(removing),
+            Some(install),
         )
         .await?;
     }
-    // A tree emptied leaf by leaf does not read as one never committed.
-    let left = if whole {
-        crdt.current_forest_phase_root(app, phase as usize)?
-    } else {
-        root
-    };
-    if left != root && root == [0; 32] {
+    #[cfg(test)]
+    if let Some(frame) = install.between_reads.get() {
+        frame(phase);
+    }
+    let left = phase_root()?;
+    if !is_empty_phase_root(&left) {
+        return Err(QuilError::ExecutionUnavailable(format!(
+            "{} by a frame of the shard itself while phase {phase} was emptied; retry from a \
+             current checkpoint",
+            quil_hypergraph::crdt::SYNC_PHASE_ADVANCED
+        )));
+    }
+    // A tree emptied leaf by leaf does not read as one never committed. The
+    // wipe refuses a tree a frame wrote to since.
+    if whole && root == [0; 32] && left != root {
         let (c, sid) = (crdt.clone(), app.to_vec());
-        tokio::task::spawn_blocking(move || c.wipe_shard_phase(&sid, phase as usize, left))
-            .await
-            .map_err(|e| QuilError::Internal(format!("phase wipe task: {e}")))??;
+        tokio::task::spawn_blocking(move || {
+            c.wipe_shard_phase(&sid, phase as usize, EMPTY_PHASE_ROOT)
+        })
+        .await
+        .map_err(|e| QuilError::Internal(format!("phase wipe task: {e}")))??;
     }
     Ok(())
 }
@@ -499,7 +683,7 @@ async fn sync_phase_data(
     anchor: Option<quil_forest::SubtreeSyncAnchor>,
     hold: bool,
     pace: Option<&Arc<PeerPace>>,
-    removing: Option<&Removing>,
+    install: Option<&ShardInstall>,
 ) -> Result<[u8; 32]> {
     let spent = Spent::for_install();
     let mut remote =
@@ -540,7 +724,7 @@ async fn sync_phase_data(
         hold,
         pace.map(Arc::as_ref),
         &spent,
-        removing,
+        install,
     )
     .await
 }
@@ -564,10 +748,11 @@ struct InstallLog {
 /// ([`quil_engine::worker_execution::recovery_turn_spent`]), never at a phase
 /// boundary: the chunk leaves its scope marked incomplete
 /// (`HypergraphCrdt::sync_incomplete`), so the shard's partial data never
-/// counts as staged between turns, while a phase it completed leaves no
-/// marker for the phases after it. Its installed chunks stay, and its next
-/// sync diffs against them. With `hold`, its chunks also withhold the
-/// committed view until the caller records its cursor
+/// counts as staged between turns. With `install`, the shard also stays listed
+/// from the first chunk until all four phases are whole
+/// ([`quil_hypergraph::crdt::SYNC_INSTALL_SCOPE`]). Its installed chunks stay,
+/// and its next sync diffs against them. With `hold`, its chunks also
+/// withhold the committed view until the caller records its cursor
 /// ([`quil_hypergraph::crdt::ForestSyncPlan::hold_view`]).
 #[allow(clippy::too_many_arguments)]
 async fn install_phase<R, F, Fut>(
@@ -583,7 +768,7 @@ async fn install_phase<R, F, Fut>(
     hold: bool,
     pace: Option<&PeerPace>,
     spent: &Arc<Spent>,
-    removing: Option<&Removing>,
+    install: Option<&ShardInstall>,
 ) -> Result<[u8; 32]>
 where
     R: quil_forest::BatchTreeReader + Send + 'static,
@@ -592,7 +777,7 @@ where
 {
     let c = crdt.clone();
     let sid = shard_id.to_vec();
-    let pinned = removing.map(|removing| removing.roots.clone());
+    let pinned = install.and_then(|install| install.removing().map(<[_]>::to_vec));
     let started = std::time::Instant::now();
     let applying = spent.applying();
     let mut plan = tokio::task::spawn_blocking(move || {
@@ -609,6 +794,9 @@ where
     .await
     .map_err(|e| QuilError::Internal(format!("sync preparation task: {e}")))??;
     drop(applying);
+    if let Some(install) = install {
+        install.admit(phase, &mut plan)?;
+    }
     if hold {
         plan.hold_view();
     }
@@ -620,7 +808,7 @@ where
         reported: None,
     };
     let finished = install_chunks(
-        crdt, &filter, phase, plan, fetch, pace, spent, removing, &mut log,
+        crdt, &filter, phase, plan, fetch, pace, spent, install, &mut log,
     )
     .await;
     if log.reported.is_some() {
@@ -649,7 +837,7 @@ async fn install_chunks<F, Fut>(
     mut fetch: F,
     pace: Option<&PeerPace>,
     spent: &Arc<Spent>,
-    removing: Option<&Removing>,
+    install: Option<&ShardInstall>,
     log: &mut InstallLog,
 ) -> Result<[u8; 32]>
 where
@@ -749,8 +937,8 @@ where
                 Ok(()) => {
                     staged_since = None;
                     spent.installed(take);
-                    if let Some(removing) = removing {
-                        removing
+                    if let Some(install) = install {
+                        install
                             .removed
                             .fetch_add(gone, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -845,7 +1033,7 @@ pub async fn sync_one_phase(
 
 /// Pull only the covered subtree of shard `filter` from a unified
 /// application, pinned to the subtree commitment carried in the trusted
-/// shard header. With `removing`, see [`Removing`].
+/// shard header. With `install`, see [`ShardInstall`].
 #[allow(clippy::too_many_arguments)]
 pub async fn sync_subtree_one_phase(
     client: &mut ArchiveClient,
@@ -857,7 +1045,7 @@ pub async fn sync_subtree_one_phase(
     source_version: u64,
     bit_path: Vec<bool>,
     pinned_subtree_root: Option<[u8; 32]>,
-    removing: Option<&Removing>,
+    install: Option<&ShardInstall>,
 ) -> Result<[u8; 32]> {
     sync_phase_data(
         client,
@@ -871,7 +1059,7 @@ pub async fn sync_subtree_one_phase(
         pinned_subtree_root.map(quil_forest::SubtreeSyncAnchor::SubtreeRoot),
         false,
         None,
-        removing,
+        install,
     )
     .await
 }
@@ -986,7 +1174,7 @@ pub(crate) async fn sync_shard_phases(
     expected: [&[u8]; 4],
     hold: bool,
     pace: Option<&Arc<PeerPace>>,
-    removing: Option<&Removing>,
+    install: Option<&ShardInstall>,
 ) -> Result<Option<u64>> {
     for root in expected {
         phase_anchor(root)?;
@@ -1002,7 +1190,7 @@ pub(crate) async fn sync_shard_phases(
         false,
         hold,
         pace,
-        removing,
+        install,
     )
     .await?;
     Ok(synced.ok())
@@ -1011,9 +1199,9 @@ pub(crate) async fn sync_shard_phases(
 /// [`sync_shard_phases_verified`] over an already connected archive client;
 /// with `pinned_only`, only the phases `expected` pins are synced, and an
 /// unpinned phase is left as it is rather than taken from the peer's head.
-/// With `hold` and `pace`, see [`sync_prover_tree_paced`]; with `removing`,
-/// [`Removing`]. The inner error is why this archive did not give the tree,
-/// where [`sync_shard_phases_verified`] returns `None`.
+/// With `hold` and `pace`, see [`sync_prover_tree_paced`]; with `install`,
+/// [`ShardInstall`]. The inner error is why this archive did not give the
+/// tree, where [`sync_shard_phases_verified`] returns `None`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_shard_phases_on(
     client: &mut ArchiveClient,
@@ -1023,24 +1211,29 @@ pub(crate) async fn sync_shard_phases_on(
     pinned_only: bool,
     hold: bool,
     pace: Option<&Arc<PeerPace>>,
-    removing: Option<&Removing>,
+    install: Option<&ShardInstall>,
 ) -> Result<std::result::Result<u64, Failure>> {
     for root in expected {
         phase_anchor(root)?;
     }
     let _turn = tree_sync_turn(&crdt, shard_id).await;
+    if let Some(install) = install {
+        install.begin()?;
+    }
     let mut client = client.clone();
     let handle = tokio::runtime::Handle::current();
     // The global frame the verified phase-0 tree corresponds to (from
     // `resolve_root`); 0 when phase 0 is unanchored (bootstrap/trust sync).
     let mut pinned_frame: u64 = 0;
+    let mut reached = [[0u8; 32]; 4];
     for phase in 0u32..4 {
         let exp = expected[phase as usize];
         if pinned_only && exp.is_empty() {
             continue;
         }
-        if let Some(removing) = removing.filter(|_| is_empty_phase_root(exp)) {
-            empty_subtree_phase(&crdt, shard_id, shard_id, phase, Vec::new(), removing).await?;
+        let emptying = install.filter(|install| install.removes() && is_empty_phase_root(exp));
+        if let Some(install) = emptying {
+            empty_subtree_phase(&crdt, shard_id, shard_id, phase, Vec::new(), install).await?;
             continue;
         }
         let Some(source) = resolve_phase_source(&mut client, &crdt, shard_id, phase, exp).await?
@@ -1088,9 +1281,10 @@ pub(crate) async fn sync_shard_phases_on(
             Some(quil_forest::SubtreeSyncAnchor::AppRoot(remote_root)),
             hold,
             pace,
-            removing,
+            install,
         )
         .await?;
+        reached[phase as usize] = got;
         if !exp.is_empty() {
             if got.as_slice() != exp {
                 warn!(
@@ -1114,6 +1308,9 @@ pub(crate) async fn sync_shard_phases_on(
                 crdt.index_synced_root(shard_id, phase as usize, exp, pinned_frame)?;
             }
         }
+    }
+    if let Some(install) = install {
+        install.finish(reached).await?;
     }
     Ok(Ok(pinned_frame))
 }

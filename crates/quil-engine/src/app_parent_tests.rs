@@ -1449,6 +1449,85 @@ fn a_leader_does_not_propose_over_a_root_it_cannot_read() {
     );
 }
 
+/// A proposer without replicas seeds its store before its storage proof. A
+/// seed that waits for GLOBAL's view of the shard is no failure and is told
+/// once; a store of its own that cannot be read is a failure.
+#[test]
+fn a_proposers_seed_tells_a_wait_for_global_from_a_failure() {
+    use quil_consensus::leader_provider::LeaderProvider as _;
+    const WAITS: &str = "this shard's seed waits";
+    const FAILED: &str = "copy of the shard's data into the worker's own store failed";
+    let _policy = HandoffPolicy::install();
+    for (case, damaged) in [("wait", false), ("damaged", true)] {
+        let rig = rig();
+        let (frame, _) = parent(&rig, 4);
+        commit_canonical_parent(&rig, &frame);
+        rig.materialized.store(1, Ordering::SeqCst);
+        put_global(&rig.clock, 5);
+        let parent_id: quil_consensus::models::Identity =
+            quil_crypto::poseidon::hash_bytes_to_32(&frame.header.as_ref().unwrap().output)
+                .unwrap()
+                .to_vec();
+        let mut led = leader_with(&rig, rig.clock.clone(), one_active_prover(&rig));
+        let provider = Arc::get_mut(&mut led).unwrap();
+        provider.kv_db = Some(rig.db.clone());
+        provider.storage_source_hypergraph = Some(Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(quil_hypergraph::testing::MemStore::new()),
+            Arc::new(quil_hypergraph::testing::StubProver),
+        )));
+        if damaged {
+            let cursor = quil_store::encoding::consensus_materialized_cursor_key(&rig.filter);
+            rig.db.inner().put(cursor, b"bad").unwrap();
+        } else {
+            // GLOBAL state that no frame has committed to yet.
+            provider.global_hypergraph =
+                Some(crate::app_handoff::successor_tests::global_state().0);
+        }
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let installed = logs.install();
+        for _ in 0..2 {
+            led.prove_next_state(RANK + 1, &rig.filter, 1, &parent_id)
+                .unwrap_or_else(|error| panic!("harness: {case}: no proposal: {error}"));
+        }
+        drop(installed);
+        let (waits, failures) = (logs.lines_with(WAITS), logs.lines_with(FAILED));
+        let (told, silent) = if damaged {
+            (&failures, &waits)
+        } else {
+            (&waits, &failures)
+        };
+        let level = if damaged { " WARN " } else { " INFO " };
+        assert!(
+            told.len() == 1 && told[0].contains(level) && silent.is_empty(),
+            "PROPOSER-SEED-MISREPORTED: {case}: waits {waits:?}, failures {failures:?}"
+        );
+    }
+}
+
+/// A committee handoff policy, the one before it back once dropped.
+struct HandoffPolicy(Option<quil_types::consensus::CommitteeHandoffPolicy>);
+
+impl HandoffPolicy {
+    fn install() -> Self {
+        use quil_types::consensus as rules;
+        let before = Self(rules::committee_handoff_policy());
+        rules::set_committee_handoff_policy(Some(rules::CommitteeHandoffPolicy {
+            activation_frame: 0,
+            chain_id: [7; 32],
+            legacy_history: rules::LegacyHistory::Migrate,
+            membership_boundary_frame: u64::MAX,
+            first_session_boundary_frame: u64::MAX,
+        }));
+        before
+    }
+}
+
+impl Drop for HandoffPolicy {
+    fn drop(&mut self) {
+        quil_types::consensus::set_committee_handoff_policy(self.0);
+    }
+}
+
 /// Commits a vertex the first time a proposal asks for its fee, which is after
 /// it has read its parent's roots.
 struct CommitsMeanwhile {

@@ -1584,6 +1584,98 @@ fn a_local_commit_mid_download_rebases_the_sync() {
         .is_none());
 }
 
+/// A frame of an application that materializes under a sync of it keeps its
+/// writes, a leaf it created and a value it changed, whether or not the sync
+/// removes leaves its source lacks: the rebase is refused with the store as
+/// the frame left it.
+#[test]
+fn a_sync_never_undoes_a_frame_of_its_application() {
+    use quil_forest::SubtreeSyncAnchor;
+    use quil_hypergraph::crdt::sync_phase_advanced;
+    let app = [0x72; 32];
+    let location = |key| Location {
+        app_address: app,
+        data_address: [key; 32],
+    };
+    let source = fresh_crdt();
+    source.set_unified_tree(true);
+    for key in [0x10u8, 0x20, 0x30] {
+        source.add_vertex(&location(key), &[key; 48]).unwrap();
+    }
+    source.commit(5).unwrap();
+    let (version, root) = source.serve_forest_head(&app, 0).unwrap();
+    let reader = InProcTreeReader {
+        source,
+        shard_id: app.to_vec(),
+        phase: 0,
+    };
+    let pinned = [root.to_vec(), vec![0; 32], vec![0; 32], vec![0; 32]];
+    for removes in [true, false] {
+        let target = fresh_crdt();
+        target.set_unified_tree(true);
+        target.add_vertex(&location(0x10), &[0x10; 48]).unwrap();
+        if removes {
+            target.add_vertex(&location(0x40), &[0x40; 48]).unwrap();
+        }
+        target.commit(1).unwrap();
+        let mut plan = target
+            .prepare_phase_sync(
+                &reader,
+                version,
+                &app,
+                0,
+                &[],
+                Some(SubtreeSyncAnchor::AppRoot(root)),
+                removes.then_some(&pinned[..]),
+            )
+            .unwrap();
+        // The frame changes a leaf that matched the source, and creates one.
+        target.add_vertex(&location(0x10), b"frame").unwrap();
+        if removes {
+            target.add_vertex(&location(0x60), b"frame").unwrap();
+        }
+        target.commit(2).unwrap();
+        let certified = target.current_forest_phase_root(&app, 0).unwrap();
+
+        // The sync as its caller runs it: rebased when the tree advanced.
+        let mut refused = None;
+        while let Some((key, value)) = plan.remaining().first() {
+            let blob = value.as_ref().map_or(Vec::new(), |_| vec![key[0]; 48]);
+            match target.apply_sync_chunk(&mut plan, &[blob]) {
+                Ok(()) => {}
+                Err(e) if sync_phase_advanced(&e) => {
+                    if let Err(e) = target.rebase_phase_sync(&mut plan) {
+                        refused = Some(e);
+                        break;
+                    }
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(
+            target.current_forest_phase_root(&app, 0).unwrap(),
+            certified,
+            "FRAME-UNDONE: removes {removes}"
+        );
+        let changed = if removes {
+            &[0x10u8, 0x60][..]
+        } else {
+            &[0x10]
+        };
+        for key in changed {
+            assert_eq!(
+                target.get_vertex_data_checked(&location(*key)).unwrap(),
+                Some(b"frame".to_vec()),
+                "FRAME-UNDONE: removes {removes}"
+            );
+        }
+        assert!(
+            refused.as_ref().is_some_and(sync_phase_advanced),
+            "removes {removes}: {refused:?}"
+        );
+    }
+}
+
 /// Outside a pinned GLOBAL add phase a sync never removes keys, so a local
 /// commit creating a key the source lacks cannot be rebased onto.
 #[test]

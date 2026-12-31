@@ -172,6 +172,8 @@ struct Trees {
     /// The archive goes away after this many removals.
     leaves_after: Mutex<Option<usize>>,
     calls: Mutex<Vec<&'static str>>,
+    /// The height each sync was told its state was checked at.
+    since: Mutex<Vec<Option<ShardHeight>>>,
 }
 
 impl Trees {
@@ -181,6 +183,7 @@ impl Trees {
             archive: Mutex::new(archive),
             leaves_after: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
+            since: Mutex::new(Vec::new()),
         }
     }
 
@@ -266,6 +269,23 @@ impl ProverTreeSyncer for Trees {
     async fn replace_shard_tree(&self, filter: &[u8], roots: &[Vec<u8>]) -> Result<Option<usize>> {
         self.calls.lock().unwrap().push("replace");
         self.sync(filter, roots, true)
+    }
+    fn shard_height(&self, filter: &[u8]) -> Result<Option<ShardHeight>> {
+        ShardHeight::read(&self.local, filter).map(Some)
+    }
+    async fn sync_shard_tree_since(
+        &self,
+        filter: &[u8],
+        roots: &[Vec<u8>],
+        removes: bool,
+        since: Option<&ShardHeight>,
+    ) -> Result<Option<usize>> {
+        self.since.lock().unwrap().push(since.cloned());
+        if removes {
+            return self.replace_shard_tree(filter, roots).await;
+        }
+        let synced = self.sync_shard_tree(filter, roots).await?;
+        Ok(synced.then_some(0))
     }
     async fn get_app_shard_frame(&self, _: &[u8], number: u64) -> Result<Option<AppShardFrame>> {
         // Frame 0 asks for the latest.
@@ -896,8 +916,88 @@ async fn a_rewind_that_cannot_read_the_root_index_does_not_take_its_state_for_ab
     assert_eq!(rewound, ShardRewind::Held { removed: 1 });
 }
 
-/// The callers that install a base or a checkpoint remove nothing: the
-/// local leaf past the state stays, and they ask for neither step.
+/// A bootstrap makes the shard's state its authenticated checkpoint's: leaves
+/// that state lacks go, and the sibling's stay.
+#[tokio::test]
+async fn a_checkpoint_install_sheds_the_leaves_its_state_lacks() {
+    let store = db();
+    let local = local(&store, false);
+    let target = roots_of(&archive());
+    let syncer = Trees::new(&local, Some(archive()));
+    let synced = sync_shard_from_latest(&syncer, &filter(), None, &[], Some(TIP), |_, _| async {
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(synced, ShardSyncResult::Anchored { .. }),
+        "EXTRA-LEAF-KEPT: the checkpoint is not installed"
+    );
+    assert_restored(&local, &target);
+}
+
+/// A checkpoint validation refuses removes nothing.
+#[tokio::test]
+async fn a_refused_checkpoint_removes_no_leaf() {
+    let store = db();
+    let local = local(&store, false);
+    let before = roots_of(&local);
+    let syncer = Trees::new(&local, Some(archive()));
+    let synced = sync_shard_from_latest(&syncer, &filter(), None, &[], Some(TIP), |_, _| async {
+        Ok(false)
+    })
+    .await
+    .unwrap();
+    assert_eq!(syncer.calls(), [""; 0], "REFUSED-CHECKPOINT-SYNCED");
+    assert!(matches!(synced, ShardSyncResult::NotReady(_)));
+    assert_eq!(roots_of(&local), before);
+}
+
+/// Each install is told the height the shard had before the state it installs
+/// was checked, whatever materializes during the check: the checkpoint's, and
+/// a base's, whose origins have filters of their own.
+#[tokio::test]
+async fn an_install_is_told_the_height_from_before_its_state_was_checked() {
+    let target = roots_of(&archive());
+    let cursor = quil_store::encoding::consensus_materialized_cursor_key(&filter());
+    let origins = [(filter_of(&[true]), target)];
+    for (case, accepted, origins, committed) in [
+        ("checkpoint", true, &[][..], Some(TIP)),
+        ("origins of a base", false, &origins[..], Some(0)),
+        ("attested base", false, &[][..], Some(0)),
+    ] {
+        let store = db();
+        let local = local(&store, false);
+        local.checkpoint_frame_cursor(HEAD, &cursor).unwrap();
+        let syncer = Trees::new(&local, Some(archive()));
+        let moves = || local.checkpoint_frame_cursor(HEAD + 1, &cursor).unwrap();
+        let _ = sync_shard_from_latest_attested(
+            &syncer,
+            &filter(),
+            None,
+            origins,
+            committed,
+            |_, _| async {
+                moves();
+                Ok(accepted)
+            },
+            |_| async { Ok(Some(listed(&target))) },
+        )
+        .await;
+        let checked_at = ShardHeight {
+            filter: filter(),
+            frame: HEAD,
+        };
+        assert_eq!(
+            *syncer.since.lock().unwrap(),
+            [Some(checked_at)],
+            "HEIGHT-READ-LATE: {case}"
+        );
+    }
+}
+
+/// The callers that install a base remove nothing: the local leaf past the
+/// state stays, and they ask for neither step.
 #[tokio::test]
 async fn the_other_syncs_of_a_shard_remove_nothing() {
     let store = db();
@@ -909,22 +1009,23 @@ async fn the_other_syncs_of_a_shard_remove_nothing() {
     let syncer = Trees::new(&local, Some(archive()));
     let filter = filter();
 
-    let _ = sync_unexecuted_base(&syncer, &filter, &origins, refused(), &mut |_| async {
-        unreachable!("the origins are pinned")
-    })
+    let _ = sync_unexecuted_base(
+        &syncer,
+        &filter,
+        &origins,
+        refused(),
+        None,
+        &mut |_| async { unreachable!("the origins are pinned") },
+    )
     .await;
-    let _ = sync_unexecuted_base(&syncer, &filter, &[], refused(), &mut |_| async {
+    let _ = sync_unexecuted_base(&syncer, &filter, &[], refused(), None, &mut |_| async {
         Ok(Some(listed(&target)))
     })
     .await;
-    let _ = sync_pinned_origins(&syncer, &origins).await;
-    let _ = sync_origins(&syncer, &filter, &[]).await;
-    let _ = sync_shard_from_latest(&syncer, &filter, None, &[], Some(TIP), |_, _| async {
-        Ok(true)
-    })
-    .await;
+    let _ = sync_pinned_origins(&syncer, &origins, None).await;
+    let _ = sync_origins(&syncer, &filter, &[], None).await;
 
-    assert_eq!(syncer.calls(), ["sync"; 5], "REMOVES");
+    assert_eq!(syncer.calls(), ["sync"; 4], "REMOVES");
     for leaf in [3, 4, 5] {
         assert_eq!(
             local.get_vertex_data(&inside(leaf)),
