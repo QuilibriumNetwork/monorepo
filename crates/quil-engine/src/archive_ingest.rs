@@ -4448,7 +4448,9 @@ impl ArchiveAppShardIngest {
     /// the prefetch depth, for a shard it already holds frames of: a header
     /// naming any other address may be forged (a bundle carrying several
     /// shards' headers rides without verification). What is held is
-    /// published for proposals ([`Self::held_bodies`]).
+    /// published for proposals ([`Self::held_bodies`]), and `through` read
+    /// back where it is held inside a folded run, so the next check of its
+    /// header follows its chain ([`Self::enter_folded_run_at`]).
     ///
     /// Buffered frames alone, a shard whose head ran more than the buffer
     /// bound past its cursor could never be held through a header GLOBAL can
@@ -4470,6 +4472,7 @@ impl ArchiveAppShardIngest {
         let last = self.materialized_height(address)?;
         let held = self.held_through_committed(address, last);
         self.publish_run(address, last, held);
+        self.enter_folded_run_at(address, through);
         if through <= held || (empty && through == held + 1) {
             if let Some((waited_secs, from)) = self.held_back_lines.end(address) {
                 info!(address = %hex::encode(address), missing_from = from, cursor = last, through,
