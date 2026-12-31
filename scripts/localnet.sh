@@ -30,6 +30,8 @@
 #   SPLIT_MAX_PROVERS=N  DEV: induce shard splits — a shard with >N Active provers
 #                     proposes a split (flips at epoch E+2). Pair with enough
 #                     REGULARS, e.g. `REGULARS=6 SPLIT_MAX_PROVERS=3`.
+#   MAX_SPLITS_PER_EPOCH=N  DEV: at most N splits are proposed for one epoch
+#                     (default 17, which a localnet's few shards never reach)
 #   SPLIT_ROOT_ONLY=1  DEV: propose one split of each whole app, then keep its children
 #   CLUSTER_REGULARS=N the first N regulars run in cluster mode: their CORES
 #                     workers are separate `--core` processes the master reaches
@@ -76,13 +78,13 @@ HEAP_PROF="${HEAP_PROF:-0}"
 # take precedence (e.g. MIN_PROVERS to exercise a merge).
 RUNTIME_KEYS=(QUIL_EPOCH_LENGTH_FRAMES QUIL_PROVER_TREE_SYNC_SECS
   QUIL_COMMITTEE_HANDOFF_FRAME
-  QUIL_SPLIT_MAX_PROVERS QUIL_SPLIT_ROOT_ONLY QUIL_MIN_PROVERS
+  QUIL_SPLIT_MAX_PROVERS QUIL_MAX_SPLITS_PER_EPOCH QUIL_SPLIT_ROOT_ONLY QUIL_MIN_PROVERS
   QUIL_UNIFIED_TREE_CUTOVER_FRAME QUIL_GRID_RESET_V2_FRAME
   QUIL_PROVER_RESET_V3_FRAME QUIL_PROVER_RESET_V4_FRAME QUIL_PROVER_RESET_V5_FRAME
   QUIL_ORPHAN_REPLACE_FRAME QUIL_FRAME_TIME_MS)
 # Settings a fixture saved before they existed may lack: they only pace the
 # network, so a resume without one runs at the default.
-OPTIONAL_RUNTIME_KEYS=" QUIL_FRAME_TIME_MS "
+OPTIONAL_RUNTIME_KEYS=" QUIL_FRAME_TIME_MS QUIL_MAX_SPLITS_PER_EPOCH "
 # A runtime value is a number, or for QUIL_FRAME_TIME_MS a schedule of
 # intervals keyed by start frame (2500,10000@240).
 runtime_value_valid() {
@@ -168,6 +170,9 @@ export QUIL_PROVER_TREE_SYNC_SECS="${QUIL_PROVER_TREE_SYNC_SECS:-5}"
 # ~3 provers per child. Only honored when set; mainnet is never affected.
 if [[ -n "${SPLIT_MAX_PROVERS:-}" ]]; then
   export QUIL_SPLIT_MAX_PROVERS="$SPLIT_MAX_PROVERS"
+fi
+if [[ -n "${MAX_SPLITS_PER_EPOCH:-}" ]]; then
+  export QUIL_MAX_SPLITS_PER_EPOCH="$MAX_SPLITS_PER_EPOCH"
 fi
 if [[ -n "${SPLIT_ROOT_ONLY:-}" ]]; then
   export QUIL_SPLIT_ROOT_ONLY="$SPLIT_ROOT_ONLY"
