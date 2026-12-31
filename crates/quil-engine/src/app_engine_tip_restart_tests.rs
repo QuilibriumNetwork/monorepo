@@ -1070,7 +1070,8 @@ async fn a_seed_into_a_damaged_store_is_reported_as_a_failure() {
             let cursor = quil_store::encoding::consensus_materialized_cursor_key(&filter);
             (cursor, b"bad".to_vec())
         } else {
-            // A head no root was written at.
+            // A head no root was written at, over a record of the lost tree.
+            store_record(&fresh, 7, b"lost");
             quil_forest::Forest::with_namespace(fresh.db.inner(), quil_store::FOREST_NAMESPACE)
                 .head_version_put(&APP, quil_forest::PHASES[0], 99)
                 .unwrap()
@@ -1396,12 +1397,7 @@ fn seeded_after_the_conversion() -> Arc<Fresh> {
     let fresh = past_cutover();
     convert(&fresh);
     fresh.own.set_unified_tree(true);
-    let at = quil_hypergraph::Location {
-        app_address: APP,
-        data_address: [1; 32],
-    };
-    fresh.own.add_vertex(&at, b"low").unwrap();
-    fresh.own.commit(0).unwrap();
+    store_data(&fresh, 1, b"low");
     assert_eq!(
         roots_of(&fresh, &APP)[1],
         quil_forest::subtree_proof::EMPTY_ROOT,
@@ -1485,6 +1481,433 @@ async fn a_store_converted_while_empty_is_repaired_at_its_next_start() {
         }
         assert_eq!(fresh.held(1), Some(b"low".to_vec()), "{case}");
     }
+}
+
+/// The roots of the shard as a commit reads them: a marker without its tree is
+/// an error.
+fn strict_roots(fresh: &Fresh) -> Result<Vec<[u8; 32]>> {
+    (0..4)
+        .map(|phase| fresh.own.current_forest_phase_root(&APP, phase))
+        .collect()
+}
+
+/// Commit `blob` at `address` of the shard, before its first frame.
+fn store_data(fresh: &Fresh, address: u8, blob: &[u8]) {
+    let at = quil_hypergraph::Location {
+        app_address: APP,
+        data_address: [address; 32],
+    };
+    fresh.own.add_vertex(&at, blob).unwrap();
+    fresh.own.commit(0).unwrap();
+}
+
+/// Remove the vertex at `address` of the shard, before its first frame.
+fn remove_data(fresh: &Fresh, address: u8) {
+    let at = quil_hypergraph::Location {
+        app_address: APP,
+        data_address: [address; 32],
+    };
+    fresh.own.remove_vertex(&at).unwrap();
+    fresh.own.commit(0).unwrap();
+    assert_ne!(
+        roots_of(fresh, &APP)[1],
+        quil_forest::subtree_proof::EMPTY_ROOT,
+        "remove_setup: the first removes tree holds the removal"
+    );
+}
+
+/// Store the record of an added vertex, which no tree holds.
+fn store_record(fresh: &Fresh, address: u8, blob: &[u8]) {
+    let store = quil_store::RocksHypergraphStore::new(fresh.db.inner());
+    let shard = quil_types::store::ShardKey {
+        l1: quil_hypergraph::addressing::get_bloom_filter_indices(&APP, 256, 3),
+        l2: APP,
+    };
+    let key = [APP, [address; 32]].concat();
+    store
+        .save_vertex_underlying("vertex", "adds", &shard, &key, blob)
+        .unwrap();
+}
+
+/// Remove the tree of `phase` with its marker, but no record of its leaves.
+fn reset_tree(fresh: &Fresh, phase: usize) -> quil_forest::Forest {
+    let forest =
+        quil_forest::Forest::with_namespace(fresh.db.inner(), quil_store::FOREST_NAMESPACE);
+    let tree = quil_forest::PHASES[phase];
+    forest.reset_shard_phase_tree(&APP, tree).unwrap();
+    forest
+}
+
+/// Leave the tree of `phase` as a kill midway through an earlier build's
+/// reset did: no key of it, but the marker of its newest version.
+fn stop_a_reset_of(fresh: &Fresh, phase: usize) {
+    reset_tree(fresh, phase)
+        .write_head_version(&APP, quil_forest::PHASES[phase], 0)
+        .unwrap();
+    assert!(
+        fresh.own.current_forest_phase_root(&APP, phase).is_err(),
+        "reset_setup: a commit refuses a marker without its tree"
+    );
+}
+
+/// [`stop_a_reset_of`] for the first removes tree.
+fn stop_a_reset_midway(fresh: &Fresh) {
+    stop_a_reset_of(fresh, 1);
+}
+
+/// A drop of the empty trees that was killed midway ends at the next start:
+/// commits read its roots again, and they are the other members'.
+#[tokio::test]
+async fn a_start_ends_a_drop_that_was_killed_midway() {
+    let master = master_store(&[(1, b"low")]);
+    let older = roots_seeded_before_the_conversion(&APP, &master)
+        .map(|root| <[u8; 32]>::try_from(root).unwrap())
+        .to_vec();
+    let fresh = seeded_after_the_conversion();
+    stop_a_reset_midway(&fresh);
+    for start in 1..3 {
+        fresh.own.set_unified_tree(true);
+        let (mut engine, _base) = fresh.engine(APP.to_vec(), None, &master);
+        engine.seed_from_storage_source();
+        assert_eq!(
+            (engine.seed_due, strict_roots(&fresh).ok()),
+            (false, Some(older.clone())),
+            "KILLED-DROP-NOT-ENDED: start {start}"
+        );
+    }
+    assert_eq!(fresh.held(1), Some(b"low".to_vec()));
+}
+
+/// The same once GLOBAL committed a frame of the shard: commits read the roots
+/// again, and the trees no drop reached stay for the archive's state.
+#[tokio::test]
+async fn a_killed_drop_ends_once_global_committed_a_frame() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let fresh = seeded_after_the_conversion();
+    let mut expected = strict_roots(&fresh).unwrap();
+    expected[1] = [0; 32];
+    stop_a_reset_midway(&fresh);
+    let master = master_store(&[(1, b"low")]);
+    let (mut engine, _base) = fresh.engine(APP.to_vec(), Some(past.global.clone()), &master);
+    engine.seed_from_storage_source();
+    assert!(!engine.seed_due, "KILLED-DROP-NOT-ENDED-PAST-A-FRAME");
+    assert_eq!(
+        strict_roots(&fresh).ok(),
+        Some(expected),
+        "KILLED-DROP-NOT-ENDED-PAST-A-FRAME"
+    );
+}
+
+/// A shard sync that emptied a tree of the shard, and was killed midway, ends
+/// at the next start: also past a materialized frame, and with the tree of the
+/// added vertices among those it emptied.
+#[tokio::test]
+async fn a_start_ends_a_syncs_wipe_that_was_killed_midway() {
+    let master = master_store(&[(1, b"low")]);
+    let run = seeded_after_the_conversion();
+    let mut as_it_was = strict_roots(&run).unwrap();
+    as_it_was[2] = [0; 32];
+    let cursor = quil_store::encoding::consensus_materialized_cursor_key(&APP);
+    run.db.inner().put(&cursor, 1u64.to_be_bytes()).unwrap();
+    stop_a_reset_of(&run, 2);
+    let emptied = past_cutover();
+    convert(&emptied);
+    for phase in 0..2 {
+        stop_a_reset_of(&emptied, phase);
+    }
+    let seeded = roots_seeded_before_the_conversion(&APP, &master)
+        .map(|root| <[u8; 32]>::try_from(root).unwrap())
+        .to_vec();
+    for (case, fresh, expected) in [
+        ("past a frame", run, as_it_was),
+        ("the added vertices", emptied, seeded),
+    ] {
+        fresh.own.set_unified_tree(true);
+        let (mut engine, _base) = fresh.engine(APP.to_vec(), None, &master);
+        engine.seed_from_storage_source();
+        assert_eq!(
+            (engine.seed_due, strict_roots(&fresh).ok()),
+            (false, Some(expected)),
+            "KILLED-WIPE-NOT-ENDED: {case}"
+        );
+    }
+}
+
+/// A marker over a lost tree whose records are still there is a damaged store,
+/// at any frame: a start leaves it to be reported. The record of a removal is
+/// empty and counts like any other.
+#[tokio::test]
+async fn a_start_keeps_the_marker_of_a_lost_tree() {
+    let key = quil_store::encoding::consensus_materialized_cursor_key(&APP);
+    for (phase, cursor) in [(0, 0), (0, 1), (1, 0), (1, 1u64)] {
+        let fresh = seeded_after_the_conversion();
+        if phase == 1 {
+            store_data(&fresh, 2, b"gone");
+            remove_data(&fresh, 2);
+        }
+        let frame = cursor.to_be_bytes();
+        fresh.db.inner().put(&key, frame).unwrap();
+        stop_a_reset_of(&fresh, phase);
+        let (mut engine, _base) = fresh.engine(APP.to_vec(), None, &master_store(&[(1, b"low")]));
+        engine.seed_from_storage_source();
+        assert!(
+            fresh.own.current_forest_phase_root(&APP, phase).is_err(),
+            "LOST-TREE-COUNTED-AS-EMPTY: phase {phase}, cursor {cursor}"
+        );
+    }
+}
+
+/// Store a certified frame `number` of the shard over the state `roots`.
+fn store_frame_over(fresh: &Fresh, number: u64, roots: &[Vec<u8>]) {
+    let header = quil_types::proto::global::FrameHeader {
+        address: APP.to_vec(),
+        frame_number: number,
+        state_roots: roots.to_vec(),
+        ..Default::default()
+    };
+    store_header(&quil_store::RocksClockStore::new(fresh.db.inner()), header);
+}
+
+/// A stored frame of the shard was certified over its members' roots. Before
+/// it is materialized a start keeps each empty tree it names, whether the
+/// start copies the seed or finds it, and drops one it names zeros for.
+#[tokio::test]
+async fn a_start_keeps_the_trees_a_stored_frame_was_certified_over() {
+    let master = master_store(&[(1, b"low")]);
+    let trees = roots_of(&seeded_after_the_conversion(), &APP);
+    let mut mixed = trees.clone();
+    mixed[2] = vec![0; 32];
+    let mut zeros = trees.clone();
+    zeros[1..].fill(vec![0; 32]);
+    for (case, number, named, expected) in [
+        ("first names the trees", 1, &trees, &trees),
+        ("first names one phase zeros", 1, &mixed, &mixed),
+        ("first names zeros", 1, &zeros, &zeros),
+        ("a later one alone", 3, &zeros, &trees),
+    ] {
+        for copies in [false, true] {
+            let fresh = if copies {
+                let fresh = past_cutover();
+                convert(&fresh);
+                fresh
+            } else {
+                seeded_after_the_conversion()
+            };
+            store_frame_over(&fresh, number, named);
+            start_past_cutover(&fresh, &APP, &master);
+            assert_eq!(fresh.held(1), Some(b"low".to_vec()), "{case}, {copies}");
+            assert_eq!(
+                &roots_of(&fresh, &APP),
+                expected,
+                "CERTIFIED-ROOTS-CHANGED: {case}, copied by this start: {copies}"
+            );
+        }
+    }
+}
+
+/// Run the engine of the whole application over `fresh`, whose start finds
+/// nothing to seed, through a sync that then brings its data. Returns the
+/// roots the data has as it comes and those after the sync's end.
+async fn roots_across_a_sync(
+    fresh: &Arc<Fresh>,
+    global: Option<Arc<quil_hypergraph::HypergraphCrdt>>,
+) -> [[Vec<u8>; 4]; 2] {
+    convert(fresh);
+    fresh.own.set_unified_tree(true);
+    let (engine, _base) = fresh.engine(APP.to_vec(), global, &master_store(&[]));
+    let (before, open) = sync_into(fresh, engine, || {}).await;
+    assert!(open, "sync_setup: the sync opened the gate");
+    [before, roots_of(fresh, &APP)]
+}
+
+/// Run `engine` over `fresh` through a sync that brings the shard's data,
+/// then `spoil`. Returns the roots the data has as it comes, and whether the
+/// sync's end opened the propose/vote gate.
+async fn sync_into(
+    fresh: &Arc<Fresh>,
+    mut engine: AppConsensusEngine,
+    spoil: impl FnOnce(),
+) -> ([Vec<u8>; 4], bool) {
+    // Its own channels: the fixture's handle is gone, which would end the run.
+    let (messages, received) = mpsc::channel(4);
+    engine.msg_rx = Some(received);
+    let ready = engine.data_ready.clone();
+    ready.store(false, std::sync::atomic::Ordering::Release);
+    let signer: Arc<dyn Fn() -> Box<dyn quil_types::crypto::Signer> + Send + Sync> =
+        Arc::new(|| {
+            let private = [7; 57];
+            let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+            Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap())
+        });
+    // Answered once the start and every message before it are through.
+    let handled = || async {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let message = AppEngineMessage::InheritedBase { reply };
+        assert!(messages.send(message).await.is_ok());
+        let _ = answer.await.unwrap();
+    };
+    let synced = async {
+        handled().await;
+        store_data(fresh, 1, b"synced");
+        let before = roots_of(fresh, &APP);
+        spoil();
+        let message = AppEngineMessage::ShardSyncCompleted { synced_to_frame: 0 };
+        assert!(messages.send(message).await.is_ok());
+        handled().await;
+        before
+    };
+    let before = tokio::select! {
+        () = engine.run(signer) => panic!("the engine stopped"),
+        before = synced => before,
+    };
+    (before, ready.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// Data a sync brings after a start that had nothing to seed gives the other
+/// members' roots at once, not at the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_synced_after_an_empty_seed_has_the_other_members_roots() {
+    let fresh = past_cutover();
+    let [before, after] = roots_across_a_sync(&fresh, None).await;
+    let empty = quil_forest::subtree_proof::EMPTY_ROOT.to_vec();
+    assert_eq!(before[1..], [(); 3].map(|_| empty.clone()), "sync_setup");
+    let mut expected = before.clone();
+    expected[1..].fill(vec![0; 32]);
+    assert_eq!(after, expected, "SYNCED-DATA-KEPT-EMPTY-TREES");
+}
+
+/// Once GLOBAL committed a frame of the shard, what a sync brought is that
+/// frame's state: its roots stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_synced_past_a_committed_frame_keeps_its_roots() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let fresh = past_cutover();
+    let [before, after] = roots_across_a_sync(&fresh, Some(past.global.clone())).await;
+    assert_eq!(after, before, "SYNCED-ROOTS-OF-A-RUN-SHARD-CHANGED");
+}
+
+/// An archive's certified first frame of the ended session names the empty
+/// trees beside the data at the base GLOBAL executed no frame past. The state
+/// synced from it keeps the roots it names, at the sync's end and after a
+/// restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_synced_from_an_attested_base_keeps_the_attested_roots() {
+    let archive = past_cutover();
+    convert(&archive);
+    archive.own.set_unified_tree(true);
+    store_data(&archive, 1, b"synced");
+    let attested = roots_of(&archive, &APP);
+    let ended = super::tests::EndedAtBase::new(APP.to_vec());
+
+    let fresh = past_cutover();
+    convert(&fresh);
+    fresh.own.set_unified_tree(true);
+    let master = master_store(&[]);
+    let (mut engine, _base) = fresh.engine(APP.to_vec(), Some(ended.global.clone()), &master);
+    assert_eq!(
+        engine
+            .discarded_base_roots(&ended.frame_one(attested.to_vec()))
+            .unwrap(),
+        Some(attested.to_vec()),
+        "attest_setup"
+    );
+    let (synced, open) = sync_into(&fresh, engine, || {}).await;
+    assert_eq!((&synced, open), (&attested, true), "sync_setup");
+    assert_eq!(
+        roots_of(&fresh, &APP),
+        attested,
+        "ATTESTED-ROOTS-CHANGED: at the sync's end"
+    );
+    start_past_cutover(&fresh, &APP, &master);
+    assert_eq!(
+        roots_of(&fresh, &APP),
+        attested,
+        "ATTESTED-ROOTS-CHANGED: after a restart"
+    );
+}
+
+/// Attested roots keep the trees they name, and no tree they name zeros for,
+/// nor any beside other data than they were attested over.
+#[tokio::test]
+async fn a_start_drops_what_the_attested_roots_name_zeros() {
+    let ended = super::tests::EndedAtBase::new(APP.to_vec());
+    let master = master_store(&[(1, b"low")]);
+    let trees = roots_of(&seeded_after_the_conversion(), &APP);
+    let mut mixed = trees.clone();
+    mixed[2] = vec![0; 32];
+    let mut other = trees.clone();
+    other[0] = vec![0x22; 32];
+    let mut zeros = trees.clone();
+    zeros[1..].fill(vec![0; 32]);
+    for (case, named, expected) in [
+        ("they name the trees", &trees, &trees),
+        ("they name one phase zeros", &mixed, &mixed),
+        ("they are of other data", &other, &zeros),
+    ] {
+        let fresh = seeded_after_the_conversion();
+        let (mut engine, _base) = fresh.engine(APP.to_vec(), Some(ended.global.clone()), &master);
+        let roots = engine.discarded_base_roots(&ended.frame_one(named.to_vec()));
+        assert_eq!(roots.unwrap(), Some(named.to_vec()), "attest_setup");
+        for start in 1..3 {
+            start_past_cutover(&fresh, &APP, &master);
+            assert_eq!(
+                &roots_of(&fresh, &APP),
+                expected,
+                "ATTESTED-ZEROS-NOT-FOLLOWED: {case}, start {start}"
+            );
+        }
+    }
+}
+
+/// While the empty trees beside synced data cannot be dropped, the member's
+/// roots are not the other members' and it does not vote. The periodic check
+/// drops them once it can, and opens the gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_drop_after_a_sync_keeps_the_gate_shut_until_it_ends() {
+    let fresh = past_cutover();
+    convert(&fresh);
+    fresh.own.set_unified_tree(true);
+    let master = master_store(&[]);
+    let (engine, _base) = fresh.engine(APP.to_vec(), None, &master);
+    let (mut expected, open) = sync_into(&fresh, engine, || stop_a_reset_midway(&fresh)).await;
+    assert!(!open, "GATE-OPENED-BY-A-FAILED-DROP");
+    reset_tree(&fresh, 1);
+    let (mut engine, _base) = fresh.engine(APP.to_vec(), None, &master);
+    let ready = engine.data_ready.clone();
+    ready.store(false, std::sync::atomic::Ordering::Release);
+    engine.request_data_bootstrap_if_unstaged();
+    expected[1..].fill(vec![0; 32]);
+    assert_eq!(
+        (
+            ready.load(std::sync::atomic::Ordering::Acquire),
+            roots_of(&fresh, &APP)
+        ),
+        (true, expected),
+        "GATE-NOT-OPENED-AFTER-THE-DROP"
+    );
+}
+
+/// The periodic check can find a sync's data before the sync's end is
+/// handled: it opens the gate over the other members' roots only.
+#[tokio::test]
+async fn the_periodic_check_drops_the_empty_trees_before_it_opens_the_gate() {
+    let master = master_store(&[(1, b"low")]);
+    let expected = roots_seeded_before_the_conversion(&APP, &master);
+    let fresh = seeded_after_the_conversion();
+    let (mut engine, _base) = fresh.engine(APP.to_vec(), None, &master_store(&[]));
+    let ready = engine.data_ready.clone();
+    ready.store(false, std::sync::atomic::Ordering::Release);
+    engine.request_data_bootstrap_if_unstaged();
+    assert_eq!(
+        (
+            ready.load(std::sync::atomic::Ordering::Acquire),
+            roots_of(&fresh, &APP)
+        ),
+        (true, expected),
+        "GATE-OPENED-BEFORE-THE-DROP"
+    );
 }
 
 /// A seed that first waited for the cutover's consolidation, then for GLOBAL's

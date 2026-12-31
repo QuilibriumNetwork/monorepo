@@ -740,9 +740,10 @@ fn execution_capture_rejects_stale_heads_and_roots_after_external_resets() {
         } else {
             quil_forest::TreeId::shard_phase(&APP, quil_forest::Phase::VertexAdds)
         };
-        // A reset may leave the old head marker but remove its actual root.
+        // An older build's reset could leave the head marker of the tree it
+        // removed: no marker is named here.
         quil_forest::RocksTreeStore::with_namespace(fixture.db.clone(), FOREST_NAMESPACE, &tree)
-            .clear()
+            .clear(&[])
             .unwrap();
         reject("head has no root");
         assert_eq!(

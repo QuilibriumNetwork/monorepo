@@ -6,7 +6,8 @@ use num_traits::Zero;
 use quil_forest::subtree_proof::{same_root, EMPTY_ROOT};
 use quil_hypergraph::HypergraphCrdt;
 use quil_tries::{get_full_path, NodeMetadata};
-use quil_types::store::{ShardInfo, ShardKey};
+use quil_types::error::QuilError;
+use quil_types::store::{ClockStore, ShardInfo, ShardKey};
 
 #[derive(Debug, Clone)]
 pub struct AppShardMetadata {
@@ -293,7 +294,6 @@ pub fn sync_app_shard_to_own_crdt(
     filter: &[u8],
     frame_number: u64,
 ) -> quil_types::error::Result<usize> {
-    use quil_types::error::QuilError;
     let app: [u8; 32] = filter
         .get(..32)
         .and_then(|a| a.try_into().ok())
@@ -354,9 +354,7 @@ pub fn sync_app_shard_to_own_crdt(
     });
     let mut outcome = listed.and(failure.map_or(Ok(()), Err));
     if outcome.is_ok() && copied > 0 {
-        outcome = own
-            .commit(frame_number)
-            .and_then(|_| drop_unframed_empty_trees(own, filter).map(|_| ()));
+        outcome = own.commit(frame_number).map(|_| ());
     }
     if let Err(error) = outcome {
         own.discard_staged_mutations()?;
@@ -370,8 +368,11 @@ pub fn sync_app_shard_to_own_crdt(
 /// records may be older than the committed state or foreign to it, and a
 /// store seeded with them would count as staged. An archive has that state.
 /// Without a handoff policy `global` records no shard's frames and is not
-/// asked. An error while `global` cannot tell.
+/// asked. An error while `global` cannot tell. `clock` holds the shard's
+/// frames, for the drop of the empty trees beside a copy
+/// ([`drop_unframed_empty_trees`]).
 pub fn seed_uncommitted_shard(
+    clock: &dyn ClockStore,
     global: Option<&std::sync::Arc<HypergraphCrdt>>,
     source: &HypergraphCrdt,
     own: &HypergraphCrdt,
@@ -381,13 +382,28 @@ pub fn seed_uncommitted_shard(
     if std::ptr::eq(source, own) {
         return Ok(Some(0));
     }
-    let policy = quil_types::consensus::committee_handoff_policy();
-    if let Some(global) = global.filter(|_| policy.is_some()) {
-        if crate::app_handoff::frames_committed(global, filter)? {
-            return Ok(None);
-        }
+    if global_committed_frames(global, filter)? {
+        return Ok(None);
     }
-    sync_app_shard_to_own_crdt(source, own, filter, frame_number).map(Some)
+    let copied = sync_app_shard_to_own_crdt(source, own, filter, frame_number)?;
+    if copied > 0 {
+        drop_unframed_empty_trees(clock, own, filter)?;
+    }
+    Ok(Some(copied))
+}
+
+/// Whether GLOBAL committed frames of the shard `filter`: `false` without a
+/// handoff policy, under which `global` records none.
+pub(crate) fn global_committed_frames(
+    global: Option<&std::sync::Arc<HypergraphCrdt>>,
+    filter: &[u8],
+) -> quil_types::error::Result<bool> {
+    let policy = quil_types::consensus::committee_handoff_policy();
+    global
+        .filter(|_| policy.is_some())
+        .map_or(Ok(false), |global| {
+            crate::app_handoff::frames_committed(global, filter)
+        })
 }
 
 /// Drop the empty phase trees the unified cutover's conversion wrote beside
@@ -397,35 +413,97 @@ pub fn seed_uncommitted_shard(
 /// such trees depends on whether it was converted before or after its seed;
 /// dropped, every member's first state is the same. An application without
 /// data keeps them: a store converted with nothing to seed holds them in
-/// either order. A part of an application reads zeros in both cases. Returns
-/// how many trees were dropped.
+/// either order. A part of an application reads zeros in both cases.
+///
+/// A frame `clock` holds was certified over the roots its members had: its
+/// first names them, and only a tree it names zeros for is dropped. So do the
+/// roots attested for this data at the shard's base
+/// ([`crate::app_handoff::attested_base`]), without a first frame. With later
+/// frames alone, whose first state is unknown, every tree stays. Returns how
+/// many trees were dropped.
 pub(crate) fn drop_unframed_empty_trees(
+    clock: &dyn ClockStore,
     own: &HypergraphCrdt,
     filter: &[u8],
 ) -> quil_types::error::Result<usize> {
-    let whole = own
-        .canonical_bits_for_filter(filter)
-        .is_some_and(|bits| bits.is_empty());
-    if !own.unified_tree() || !whole {
+    if !is_unframed_whole_application(own, filter)? {
         return Ok(0);
     }
     let app = &filter[..32];
-    let cursor = quil_store::encoding::consensus_materialized_cursor_key(filter);
-    let none = [0; 32];
-    if own.read_frame_cursor(&cursor)? > 0
-        || own.sync_incomplete(app, &[])?
-        || same_root(&own.current_forest_phase_root(app, 0)?, &none)
-    {
+    if own.sync_incomplete(app, &[])? {
         return Ok(0);
     }
+    let data = own.current_forest_phase_root(app, 0)?;
+    if same_root(&data, &[0; 32]) {
+        return Ok(0);
+    }
+    let first = match clock.get_shard_clock_frame_header(filter, 1) {
+        Ok(header) => Some(header.state_roots),
+        Err(QuilError::NotFound(_)) => {
+            // Roots attested over other data say nothing about this.
+            let attested =
+                crate::app_handoff::attested_base(clock, filter)?.filter(|roots| roots[0] == data);
+            if attested.is_none() && clock.get_latest_shard_clock_frame_number(filter)? > Some(0) {
+                return Ok(0);
+            }
+            attested
+        }
+        Err(error) => return Err(error),
+    };
     let mut dropped = 0;
     for phase in 1..4 {
-        if own.current_forest_phase_root(app, phase)? == EMPTY_ROOT {
+        let kept = first
+            .as_ref()
+            .is_some_and(|roots| roots.get(phase).is_none_or(|root| *root != [0; 32]));
+        if !kept && own.current_forest_phase_root(app, phase)? == EMPTY_ROOT {
             own.wipe_shard_phase(app, phase, EMPTY_ROOT)?;
             dropped += 1;
         }
     }
     Ok(dropped)
+}
+
+/// End a removal of phase trees of the whole application `filter` that stopped
+/// midway, a drop of its empty trees ([`drop_unframed_empty_trees`]) or a
+/// shard sync's, at any frame: an earlier build removed a tree before the
+/// marker of its newest version, and a marker alone makes every later drop and
+/// sync fail, and every commit that leaves the phase as it is. Such a phase is
+/// empty. One whose records are still there lost its tree: its marker stays,
+/// for the seed to report. Returns how many markers were dropped.
+pub(crate) fn finish_stopped_drop(
+    own: &HypergraphCrdt,
+    filter: &[u8],
+) -> quil_types::error::Result<usize> {
+    if !is_whole_application(own, filter) {
+        return Ok(0);
+    }
+    let app = &filter[..32];
+    let dropped = own.finish_stopped_phase_resets(app)?.len();
+    let lost = own.orphaned_phase_heads(app)?;
+    for phase in (0..4).filter(|phase| lost.iter().all(|(other, _)| other != phase)) {
+        // Only a wipe that did not end its clean-up has anything to do here.
+        if own.current_forest_phase_root(app, phase)? == [0; 32] {
+            own.resume_empty_shard_phase_wipe(app, phase, [0; 32])?;
+        }
+    }
+    Ok(dropped)
+}
+
+/// Whether `filter` is a whole application in one tree of `own`.
+fn is_whole_application(own: &HypergraphCrdt, filter: &[u8]) -> bool {
+    own.unified_tree()
+        && own
+            .canonical_bits_for_filter(filter)
+            .is_some_and(|bits| bits.is_empty())
+}
+
+/// [`is_whole_application`], no frame of which materialized in `own`.
+pub(crate) fn is_unframed_whole_application(
+    own: &HypergraphCrdt,
+    filter: &[u8],
+) -> quil_types::error::Result<bool> {
+    let cursor = quil_store::encoding::consensus_materialized_cursor_key(filter);
+    Ok(is_whole_application(own, filter) && own.read_frame_cursor(&cursor)? == 0)
 }
 
 /// Whether `own` holds committed state of the shard `filter`: a frame of it

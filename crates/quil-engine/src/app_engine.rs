@@ -1502,8 +1502,8 @@ fn note_shard_seed(filter: &[u8], frame: u64, seeded: &Result<Option<usize>>) {
                     frame,
                     %reason,
                     repeat_every_s = bounded_warn::WARN_REPEAT.as_secs(),
-                    "this shard's seed waits; it is tried again before each consensus start and \
-                     each storage proof without replicas"
+                    "this shard's seed waits; it is tried again before each consensus start, each \
+                     storage proof without replicas and, once a sync brought the data, periodically"
                 );
             }
         }
@@ -3618,6 +3618,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                     // (1) worker-side shard-data sync into its OWN store.
                     if let Some(source) = self.storage_source_hypergraph.as_ref() {
                         let seeded = crate::app_shard_metadata::seed_uncommitted_shard(
+                            self.clock_store.as_ref(),
                             self.global_hypergraph.as_ref(),
                             source,
                             own_crdt,
@@ -9693,7 +9694,8 @@ impl AppConsensusEngine {
     /// deterministic output, which bind its roots to the certified digest,
     /// are checked as for any frame. All-zero roots attest nothing: a quorum
     /// that had staged no data would have certified those. `None` when the
-    /// tip attests nothing.
+    /// tip attests nothing. Recorded before they are returned: neither the
+    /// sync of that state nor a later start drops an empty tree they name.
     fn discarded_base_roots(
         &mut self,
         frame: &quil_types::proto::global::AppShardFrame,
@@ -9738,9 +9740,15 @@ impl AppConsensusEngine {
             return Ok(None);
         }
         // The certificate is verified above; the rest without it.
-        Ok(self
-            .output_binds_header(frame)?
-            .then(|| header.state_roots.clone()))
+        if !self.output_binds_header(frame)? {
+            return Ok(None);
+        }
+        crate::app_handoff::write_attested_base(
+            self.clock_store.as_ref(),
+            &self.filter,
+            &header.state_roots,
+        )?;
+        Ok(Some(header.state_roots.clone()))
     }
 
     /// Whether `frame`'s output, authenticated by the caller, is the one its
@@ -10641,30 +10649,39 @@ impl AppConsensusEngine {
             self.seed_due = true;
             return;
         }
-        let seeded = crate::app_shard_metadata::seed_uncommitted_shard(
-            self.global_hypergraph.as_ref(),
-            source,
-            own,
-            &self.filter,
-            0,
-        )
-        .and_then(|copied| {
-            // An earlier start may have seeded a store converted while empty,
-            // or stopped between the seed and the end of its clean-up.
-            if copied == Some(0) && !Arc::ptr_eq(source, own) {
-                let dropped =
-                    crate::app_shard_metadata::drop_unframed_empty_trees(own, &self.filter)?;
-                if dropped > 0 {
-                    info!(
-                        core_id = self.core_id,
-                        filter = hex::encode(&self.filter),
-                        dropped,
-                        "startup: dropped empty trees left beside the shard's seed; its first state now matches other members'"
-                    );
+        let finished = if Arc::ptr_eq(source, own) {
+            Ok(0)
+        } else {
+            crate::app_shard_metadata::finish_stopped_drop(own, &self.filter)
+        };
+        if let Ok(markers @ 1..) = finished {
+            info!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                markers,
+                "startup: ended a removal of emptied trees that had stopped midway; the shard's \
+                 state can be committed again"
+            );
+        }
+        let seeded = finished
+            .and_then(|_| {
+                crate::app_shard_metadata::seed_uncommitted_shard(
+                    self.clock_store.as_ref(),
+                    self.global_hypergraph.as_ref(),
+                    source,
+                    own,
+                    &self.filter,
+                    0,
+                )
+            })
+            .and_then(|copied| {
+                // An earlier start may have seeded a store converted while empty,
+                // or stopped between the seed and the end of its clean-up.
+                if copied == Some(0) {
+                    self.drop_trees_beside_the_seed(source, own)?;
                 }
-            }
-            Ok(copied)
-        });
+                Ok(copied)
+            });
         self.seed_due = seeded.is_err();
         note_shard_seed(&self.filter, self.last_materialized_frame, &seeded);
         match &seeded {
@@ -10683,6 +10700,72 @@ impl AppConsensusEngine {
         }
     }
 
+    /// Drop the empty trees this worker's store holds beside data no frame
+    /// built ([`crate::app_shard_metadata::drop_unframed_empty_trees`]), for a
+    /// shard GLOBAL committed no frame of.
+    fn drop_trees_beside_the_seed(
+        &self,
+        source: &Arc<quil_hypergraph::HypergraphCrdt>,
+        own: &Arc<quil_hypergraph::HypergraphCrdt>,
+    ) -> Result<()> {
+        if Arc::ptr_eq(source, own) {
+            return Ok(());
+        }
+        let dropped = crate::app_shard_metadata::drop_unframed_empty_trees(
+            self.clock_store.as_ref(),
+            own,
+            &self.filter,
+        )?;
+        if dropped > 0 {
+            info!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                dropped,
+                "dropped empty trees left beside the shard's seed; its first state now matches other members'"
+            );
+        }
+        Ok(())
+    }
+
+    /// [`Self::drop_trees_beside_the_seed`] after a sync brought the data a
+    /// start's seed did not have. Whether it is through; until then the
+    /// shard's roots may not be the other members'.
+    fn drop_trees_beside_synced_data(&self) -> bool {
+        let (Some(source), Some(own)) = (&self.storage_source_hypergraph, &self.hypergraph) else {
+            return true;
+        };
+        if self.last_materialized_frame > 0 {
+            return true;
+        }
+        let global = self.global_hypergraph.as_ref();
+        let dropped = crate::app_shard_metadata::is_unframed_whole_application(own, &self.filter)
+            .and_then(|droppable| {
+                if !droppable
+                    || crate::app_shard_metadata::global_committed_frames(global, &self.filter)?
+                {
+                    return Ok(());
+                }
+                self.drop_trees_beside_the_seed(source, own)
+            });
+        let through = dropped.is_ok();
+        // The end of a failure is the seed's to tell while that is still due.
+        if !through || !self.seed_due {
+            let noted = dropped.map(|()| Some(0));
+            note_shard_seed(&self.filter, self.last_materialized_frame, &noted);
+        }
+        through
+    }
+
+    /// Open the propose/vote gate over the covered data now staged, once the
+    /// empty trees beside it are dropped. If they cannot be, the gate is shut
+    /// and [`Self::request_data_bootstrap_if_unstaged`] tries again.
+    fn open_over_staged_data(&self) {
+        self.data_ready.store(
+            self.drop_trees_beside_synced_data(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
     /// Re-request the covered shard's data bootstrap while propose/vote is
     /// gated on it.
     ///
@@ -10693,8 +10776,9 @@ impl AppConsensusEngine {
     /// node restarting into a SPLIT application has no stored frames for its
     /// child shard either, so it takes the bootstrap branch, fails it once, and
     /// sits gated indefinitely — every member doing the same leaves the shard
-    /// with no proposer at all. `data_ready` is sticky and the worker keeps one
-    /// sync in flight, so this is a no-op once the data lands.
+    /// with no proposer at all. The worker keeps one sync in flight, and this
+    /// is a no-op while the gate is open over the data that landed
+    /// ([`Self::open_over_staged_data`]).
     fn request_data_bootstrap_if_unstaged(&mut self) {
         let _probe = probe::section(probe::Section::StagedDataCheck);
         // An owed re-anchor requests its own attempts.
@@ -10706,8 +10790,7 @@ impl AppConsensusEngine {
         // A re-anchor recorded before this start may not be read yet: one
         // that is owed, or cannot be read, keeps the gate shut.
         if self.covered_data_staged() && matches!(self.owed_reanchor_now(), Ok(None)) {
-            self.data_ready
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.open_over_staged_data();
             return;
         }
         if !self.base_state_request_due() {
@@ -11129,7 +11212,7 @@ impl AppConsensusEngine {
                             }
                             // Covered data is now staged — un-gate propose/vote.
                             self.inherit_pending.store(false, std::sync::atomic::Ordering::Release);
-                            self.data_ready.store(true, std::sync::atomic::Ordering::Release);
+                            self.open_over_staged_data();
                         }
                         Some(AppEngineMessage::ShardBootstrapCompleted { anchor, predecessor, reply }) => {
                             let installed = self.install_synced_anchor(anchor, predecessor).await;
@@ -14489,11 +14572,13 @@ impl AppConsensusEngine {
         // reward (and producing on empty state forks the shard + churns the CW
         // re-seed). Re-evaluated on each committee (re)build. The check reads the
         // FOREST (`covered_data_staged`), NOT the write-time size bucket — a synced tree
-        // populates the forest but not that bucket. `data_ready` is STICKY: once set
-        // (forest has data, or a bootstrap converged — the latter covers a genuinely
-        // EMPTY shard, which has nothing to stage yet must still produce), a later
-        // rebuild never flips it back off. If not yet staged, kick off a PROACTIVE
-        // data bootstrap now (while Joining) so we're ready before Active.
+        // populates the forest but not that bucket. Once `data_ready` is set (forest
+        // has data, or a bootstrap converged — the latter covers a genuinely EMPTY
+        // shard, which has nothing to stage yet must still produce), a later rebuild
+        // shuts it only over staged data beside which the empty trees could not be
+        // dropped (`open_over_staged_data`); the periodic check then tries again. If
+        // not yet staged, kick off a PROACTIVE data bootstrap now (while Joining) so
+        // we're ready before Active.
         // A merged shard's first session: every member holds one source's data
         // and must inherit the whole merged range from an archive first, or the
         // members' pre-state roots disagree and no frame can be verified (the
@@ -14551,8 +14636,7 @@ impl AppConsensusEngine {
             }
         }
         if self.covered_data_staged() {
-            self.data_ready
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.open_over_staged_data();
         } else if !self.data_ready.load(std::sync::atomic::Ordering::Relaxed) {
             info!(
                 core_id = self.core_id,
@@ -36223,112 +36307,101 @@ mod tests {
         assert!(ended[0].contains("failures=3"), "{}", ended[0]);
     }
 
-    /// GLOBAL fenced generation 1 of QUIL_TOKEN at its base 0 without
-    /// executing a frame, and based generation 2 there. Generation 1's
-    /// certified frame 1 attests that base state by its pre-state roots. It
-    /// attests nothing with zero roots, without its certificate, or once
-    /// GLOBAL executed a frame of generation 2; roots that differ from those
-    /// its certified output binds are refused.
-    #[tokio::test]
-    async fn a_discarded_first_frame_attests_the_unexecuted_base_state() {
-        use quil_execution::global_intrinsic::handoff::{self, DesiredCommittee};
-        use quil_types::crypto::Signer as _;
-        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
-        let db = quil_store::RocksDb::open_in_memory().unwrap();
-        let global = Arc::new(quil_hypergraph::HypergraphCrdt::new(
-            Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
-            Arc::new(quil_hypergraph::testing::StubProver),
-        ));
-        global.set_forest(quil_forest::Forest::with_namespace(
-            db.inner(),
-            quil_store::FOREST_NAMESPACE,
-        ));
-        let signers: Vec<_> = (0..3)
-            .map(|_| quil_crypto::FalconSigner::generate())
-            .collect();
-        let mut members: Vec<Vec<u8>> = signers.iter().map(|s| s.public_key().to_vec()).collect();
-        members.sort();
-        let first = quil_cw_consensus::handoff::Session {
-            chain_id: [7; 32],
-            filter: filter.clone(),
-            generation: 1,
-            genesis: quil_crypto::poseidon::hash_bytes_to_32(&[0; 32]).unwrap(),
-            base_frame: 0,
-            authorization: [0; 32],
-            members: members.clone(),
-        };
-        let state = quil_execution::hypergraph_state::HypergraphState::new(global.clone());
-        let commit = |frame| {
-            state.commit().unwrap();
-            state.abort();
-            global
+    /// GLOBAL fenced generation 1 of a filter at its base 0 without executing
+    /// a frame, and based generation 2 there.
+    pub(super) struct EndedAtBase {
+        pub(super) global: Arc<quil_hypergraph::HypergraphCrdt>,
+        state: quil_execution::hypergraph_state::HypergraphState,
+        /// The frame GLOBAL fenced generation 1 at.
+        due: u64,
+        first: quil_cw_consensus::handoff::Session,
+        signers: Vec<quil_crypto::FalconSigner>,
+    }
+
+    impl EndedAtBase {
+        pub(super) fn new(filter: Vec<u8>) -> Self {
+            use quil_execution::global_intrinsic::handoff::{self, DesiredCommittee};
+            use quil_types::crypto::Signer as _;
+            let db = quil_store::RocksDb::open_in_memory().unwrap();
+            let global = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+                Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
+                Arc::new(quil_hypergraph::testing::StubProver),
+            ));
+            global.set_forest(quil_forest::Forest::with_namespace(
+                db.inner(),
+                quil_store::FOREST_NAMESPACE,
+            ));
+            let signers: Vec<_> = (0..3)
+                .map(|_| quil_crypto::FalconSigner::generate())
+                .collect();
+            let mut members: Vec<Vec<u8>> =
+                signers.iter().map(|s| s.public_key().to_vec()).collect();
+            members.sort();
+            let first = quil_cw_consensus::handoff::Session {
+                chain_id: [7; 32],
+                filter: filter.clone(),
+                generation: 1,
+                genesis: quil_crypto::poseidon::hash_bytes_to_32(&[0; 32]).unwrap(),
+                base_frame: 0,
+                authorization: [0; 32],
+                members: members.clone(),
+            };
+            let due = handoff::schedule::fence_due_frame(3);
+            let ended = Self {
+                state: quil_execution::hypergraph_state::HypergraphState::new(global.clone()),
+                global,
+                due,
+                first,
+                signers,
+            };
+            ended.commit(1);
+            handoff::initialize(&ended.state, 2, &ended.first).unwrap();
+            ended.commit(2);
+            let desired = DesiredCommittee {
+                filter: filter.clone(),
+                members,
+            };
+            handoff::schedule(&ended.state, 3, vec![filter.clone()], vec![desired]).unwrap();
+            ended.commit(3);
+            assert_eq!(
+                handoff::schedule::fence_stalled_sources(
+                    &ended.state,
+                    due,
+                    std::slice::from_ref(&filter),
+                    None
+                )
+                .unwrap(),
+                1
+            );
+            ended.commit(due);
+            let head = handoff::head(&ended.state, &filter).unwrap().unwrap();
+            assert_eq!((head.generation, head.base_frame), (2, 0));
+            ended
+        }
+
+        fn commit(&self, frame: u64) {
+            self.state.commit().unwrap();
+            self.state.abort();
+            self.global
                 .commit_with_global_cursor(
                     frame,
                     &quil_store::encoding::global_materialized_cursor_key(),
                 )
                 .unwrap();
-        };
-        commit(1);
-        handoff::initialize(&state, 2, &first).unwrap();
-        commit(2);
-        handoff::schedule(
-            &state,
-            3,
-            vec![filter.clone()],
-            vec![DesiredCommittee {
-                filter: filter.clone(),
-                members,
-            }],
-        )
-        .unwrap();
-        commit(3);
-        let due = handoff::schedule::fence_due_frame(3);
-        assert_eq!(
-            handoff::schedule::fence_stalled_sources(&state, due, &[filter.clone()], None).unwrap(),
-            1
-        );
-        commit(due);
-        let head = handoff::head(&state, &filter).unwrap().unwrap();
-        assert_eq!((head.generation, head.base_frame), (2, 0));
+        }
 
-        let (events, _received) = mpsc::unbounded_channel();
-        let private = [7; 57];
-        let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
-        let deps = AppEngineDeps {
-            delivery_frame_source: None,
-            clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
-            global_anchor_store: None,
-            global_hypergraph: Some(global.clone()),
-            prover_registry: Arc::new(crate::test_support::TestProverRegistry::new()),
-            frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
-            message_collector: Arc::new(MessageCollector::new()),
-            fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
-            local_prover_address: vec![1; 32],
-            local_bls_pubkey: vec![],
-            bls_signer: Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap()),
-            reward_greedy: false,
-            min_active_provers_for_propose: 1,
-            coverage_publish: None,
-            hypergraph: None,
-            storage_source_hypergraph: None,
-            topology: None,
-            execution_engine: None,
-            inclusion_prover: None,
-            kv_db: None,
-            db_config: Default::default(),
-            unified_cutover_hook: None,
-        };
-        let (mut engine, _handle) = AppConsensusEngine::new(1, filter.clone(), deps, events);
-
-        // Generation 1's frame 1 over its genesis, with pre-state roots
-        // `roots`, its deterministic output and its certificate.
-        let frame_one = |roots: u8| {
+        /// Generation 1's frame 1 over its genesis, with pre-state roots
+        /// `state_roots`, its deterministic output and its certificate.
+        pub(super) fn frame_one(
+            &self,
+            state_roots: Vec<Vec<u8>>,
+        ) -> quil_types::proto::global::AppShardFrame {
             let mut header = quil_types::proto::global::FrameHeader {
-                address: filter.clone(),
+                address: self.first.filter.clone(),
                 frame_number: 1,
                 rank: 1,
-                parent_selector: first.genesis.to_vec(),
-                state_roots: vec![vec![roots; 32]; 4],
+                parent_selector: self.first.genesis.to_vec(),
+                state_roots,
                 ..Default::default()
             };
             header.output = quil_crypto::porep::deterministic_app_frame_output(
@@ -36352,7 +36425,8 @@ mod tests {
             )
             .to_vec();
             let digest = quil_crypto::poseidon::hash_bytes_to_32(&header.output).unwrap();
-            let certificate = crate::test_support::certify_proposal(&first, &signers, 1, 0, digest);
+            let certificate =
+                crate::test_support::certify_proposal(&self.first, &self.signers, 1, 0, digest);
             header.public_key_signature_bls48581 =
                 Some(quil_types::proto::keys::Bls48581AggregateSignature {
                     signature: quil_cw_consensus::app_cert::wrap_cert_for_header(&certificate),
@@ -36362,7 +36436,51 @@ mod tests {
                 header: Some(header),
                 ..Default::default()
             }
+        }
+    }
+
+    /// GLOBAL fenced generation 1 of QUIL_TOKEN at its base 0 without
+    /// executing a frame, and based generation 2 there. Generation 1's
+    /// certified frame 1 attests that base state by its pre-state roots. It
+    /// attests nothing with zero roots, without its certificate, or once
+    /// GLOBAL executed a frame of generation 2; roots that differ from those
+    /// its certified output binds are refused.
+    #[tokio::test]
+    async fn a_discarded_first_frame_attests_the_unexecuted_base_state() {
+        use quil_execution::global_intrinsic::handoff;
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let ended = EndedAtBase::new(filter.clone());
+        let head = handoff::head(&ended.state, &filter).unwrap().unwrap();
+        let (events, _received) = mpsc::unbounded_channel();
+        let private = [7; 57];
+        let public = quil_crypto::Ed448Signer::derive_public(&private).unwrap();
+        let deps = AppEngineDeps {
+            delivery_frame_source: None,
+            clock_store: Arc::new(quil_store::testing::InMemoryClockStore::new()),
+            global_anchor_store: None,
+            global_hypergraph: Some(ended.global.clone()),
+            prover_registry: Arc::new(crate::test_support::TestProverRegistry::new()),
+            frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
+            message_collector: Arc::new(MessageCollector::new()),
+            fee_manager: Arc::new(crate::fees::InMemoryDynamicFeeManager::new(10)),
+            local_prover_address: vec![1; 32],
+            local_bls_pubkey: vec![],
+            bls_signer: Box::new(quil_crypto::Ed448Signer::from_bytes(&private, &public).unwrap()),
+            reward_greedy: false,
+            min_active_provers_for_propose: 1,
+            coverage_publish: None,
+            hypergraph: None,
+            storage_source_hypergraph: None,
+            topology: None,
+            execution_engine: None,
+            inclusion_prover: None,
+            kv_db: None,
+            db_config: Default::default(),
+            unified_cutover_hook: None,
         };
+        let (mut engine, _handle) = AppConsensusEngine::new(1, filter.clone(), deps, events);
+
+        let frame_one = |roots: u8| ended.frame_one(vec![vec![roots; 32]; 4]);
         assert_eq!(
             engine.discarded_base_roots(&frame_one(0x22)).unwrap(),
             Some(vec![vec![0x22; 32]; 4])
@@ -36387,8 +36505,8 @@ mod tests {
         );
 
         handoff::record_session_tip(
-            &state,
-            due + 1,
+            &ended.state,
+            ended.due + 1,
             &head.id().unwrap(),
             &quil_cw_consensus::handoff::Checkpoint {
                 frame: 1,
@@ -36399,7 +36517,7 @@ mod tests {
             },
         )
         .unwrap();
-        commit(due + 1);
+        ended.commit(ended.due + 1);
         assert_eq!(
             engine.discarded_base_roots(&frame_one(0x22)).unwrap(),
             None,

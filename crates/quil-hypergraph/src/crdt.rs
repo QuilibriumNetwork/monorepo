@@ -5776,6 +5776,74 @@ impl HypergraphCrdt {
         Ok(dropped)
     }
 
+    /// [`Self::drop_orphaned_phase_heads`] for the single-shard tree
+    /// `shard_id` (a 32-byte application address), of the phases a wipe
+    /// emptied: it deletes a phase's records before its tree. A phase with a
+    /// record left lost its tree instead, and keeps its marker.
+    pub fn finish_stopped_phase_resets(&self, shard_id: &[u8]) -> Result<Vec<(usize, u64)>> {
+        let app: [u8; 32] = shard_id.try_into().map_err(|_| {
+            QuilError::InvalidArgument("a phase reset needs a 32-byte shard".into())
+        })?;
+        let poisoned = |name| QuilError::ExecutionUnavailable(format!("{name} lock poisoned"));
+        let _forest_guard = self
+            .forest_write_lock
+            .lock()
+            .map_err(|_| poisoned("forest write"))?;
+        let _guard = self.commit_lock.lock().map_err(|_| poisoned("commit"))?;
+        let mut finished = Vec::new();
+        for (phase_idx, version) in self.orphaned_phase_heads(&app)? {
+            if self.holds_phase_record(&app, phase_idx)? {
+                continue;
+            }
+            if finished.is_empty() {
+                self.store.invalidate_coin_changes()?;
+            }
+            let forest = self.forest.read().map_err(|_| poisoned("forest"))?;
+            self.finish_phase_wipe(&forest, &app, phase_idx)?;
+            finished.push((phase_idx, version));
+        }
+        Ok(finished)
+    }
+
+    /// Whether the store holds a record of a leaf of the phase `phase_idx` of
+    /// `app`. In a removes phase every record is one, and all are empty: a
+    /// sync or rewind deletes those of the leaves it drops. In an adds phase
+    /// both leave an empty record for a dropped leaf, which does not count.
+    fn holds_phase_record(&self, app: &[u8; 32], phase_idx: usize) -> Result<bool> {
+        let shard = ShardKey {
+            l1: crate::addressing::get_bloom_filter_indices(app, 256, 3),
+            l2: *app,
+        };
+        let (set, kind) = PHASE_STR[phase_idx];
+        let mut after = None;
+        loop {
+            let limits = quil_types::store::VertexPageLimits {
+                max_entries: 64,
+                max_bytes: usize::MAX,
+            };
+            let page = self.store.page_vertex_underlying_fixed(
+                set,
+                kind,
+                &shard,
+                app,
+                after.as_ref(),
+                limits,
+            )?;
+            let removes = phase_idx % 2 == 1;
+            if page
+                .entries
+                .iter()
+                .any(|(_, blob)| removes || !blob.is_empty())
+            {
+                return Ok(true);
+            }
+            after = page.entries.last().map(|(address, _)| *address);
+            if !page.has_more || after.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+
     pub fn current_forest_phase_root(&self, shard_id: &[u8], phase_idx: usize) -> Result<[u8; 32]> {
         if shard_id.len() < 32 || phase_idx >= PHASES.len() {
             return Err(QuilError::InvalidArgument(

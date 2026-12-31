@@ -4274,6 +4274,27 @@ pub fn clear_reanchor_marker(clock: &dyn ClockStore, filter: &[u8]) -> Result<()
     txn.commit()
 }
 
+/// The roots attested for the base of `filter`'s shard, which GLOBAL executed
+/// no frame past ([`quil_store::encoding::CONSENSUS_APP_ATTESTED_BASE`]).
+pub fn attested_base(clock: &dyn ClockStore, filter: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
+    let txn = clock.new_transaction(false)?;
+    let value = txn.get(&quil_store::encoding::app_attested_base_key(filter));
+    let _ = txn.abort();
+    // Malformed roots name nothing.
+    let roots = value?.filter(|bytes| bytes.len() == 4 * 32);
+    Ok(roots.map(|bytes| bytes.chunks(32).map(<[u8]>::to_vec).collect()))
+}
+
+pub fn write_attested_base(clock: &dyn ClockStore, filter: &[u8], roots: &[Vec<u8>]) -> Result<()> {
+    let key = quil_store::encoding::app_attested_base_key(filter);
+    let txn = clock.new_transaction(false)?;
+    if let Err(error) = txn.set(&key, &roots.concat()) {
+        let _ = txn.abort();
+        return Err(error);
+    }
+    txn.commit()
+}
+
 /// The materialized cursor at which a payload eviction dropped `filter`'s
 /// subtree from this worker's store while its frames and cursor stayed
 /// ([`quil_store::encoding::CONSENSUS_APP_LINEAGE_DROPPED`]), while that

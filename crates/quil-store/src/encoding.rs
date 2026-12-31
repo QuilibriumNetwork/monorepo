@@ -136,6 +136,10 @@ pub const CONSENSUS_GLOBAL_BOUNDARY_PASS: u8 = 0x0A;
 /// not applied yet, at most one per sealed session
 /// (`HypergraphCrdt::settle_sealed_shards`). Absent when none is.
 pub const CONSENSUS_OWED_SEALED_SHARDS: u8 = 0x0B;
+/// `[CONSENSUS, 0x0E] ‖ filter` → the four 32-byte roots an archive's certified
+/// first frame of an ended session attested for the shard's base, which GLOBAL
+/// executed no frame past: this store synced, or is to sync, that state.
+pub const CONSENSUS_APP_ATTESTED_BASE: u8 = 0x0E;
 
 // Worker store sub-prefixes (second byte) — Go parity with
 // `node/store/constants.go:172-173`.
@@ -1124,6 +1128,14 @@ pub fn app_lineage_dropped_key(filter: &[u8]) -> Vec<u8> {
     key
 }
 
+/// Key of `filter`'s attested base roots. See
+/// [`CONSENSUS_APP_ATTESTED_BASE`].
+pub fn app_attested_base_key(filter: &[u8]) -> Vec<u8> {
+    let mut key = vec![CONSENSUS, CONSENSUS_APP_ATTESTED_BASE];
+    key.extend_from_slice(filter);
+    key
+}
+
 /// The key ranges that hold application-shard frame chains (as opposed to
 /// application state and GLOBAL frames), each `[start, end)`:
 /// - clock: shard frames, staged shard frames, prover-trie and total-distance
@@ -1134,8 +1146,8 @@ pub fn app_lineage_dropped_key(filter: &[u8]) -> Vec<u8> {
 ///   GLOBAL request candidates `0xF8`);
 /// - consensus: per-filter legacy state and liveness (a GLOBAL row has no
 ///   filter and is kept), application materialized cursors, history
-///   recovery progress, pending re-anchors, dropped-lineage records and the
-///   sealed shard states still to index.
+///   recovery progress, pending re-anchors, dropped-lineage records, the
+///   sealed shard states still to index and attested base roots.
 pub fn app_frame_history_ranges() -> Vec<(Vec<u8>, Vec<u8>)> {
     let clock = |from: u8, to: u8| (vec![CLOCK_FRAME, from], vec![CLOCK_FRAME, to]);
     vec![
@@ -1192,6 +1204,10 @@ pub fn app_frame_history_ranges() -> Vec<(Vec<u8>, Vec<u8>)> {
         (
             vec![CONSENSUS, CONSENSUS_OWED_SEALED_SHARDS],
             vec![CONSENSUS, CONSENSUS_OWED_SEALED_SHARDS + 1],
+        ),
+        (
+            vec![CONSENSUS, CONSENSUS_APP_ATTESTED_BASE],
+            vec![CONSENSUS, CONSENSUS_APP_ATTESTED_BASE + 1],
         ),
     ]
 }
