@@ -1265,23 +1265,30 @@ where
     }
 }
 
-/// `local`, the lineage of the shard the worker holds, as its recovery
-/// replays it: `None` when the worker installs the shard's checkpoint over
-/// it ([`ShardRecoveryTarget::installs_over_lineage`]), which is logged.
+/// `local`, the lineage of the shard the worker holds, as its recovery uses
+/// it: the one it replays first, and the one it replays only if no archive
+/// asked holds the shard's state. The first is none when the worker installs
+/// the shard's checkpoint over it
+/// ([`ShardRecoveryTarget::installs_over_lineage`]), which is logged. The
+/// second is there after an unfinished install: its state may be whole, and
+/// the first frame that starts from it then ends the listing.
 async fn replayed_lineage(
     filter: &[u8],
     local: Option<AppShardFrame>,
     target: &dyn ShardRecoveryTarget,
-) -> Option<AppShardFrame> {
-    let local = local?;
+) -> (Option<AppShardFrame>, Option<AppShardFrame>) {
+    let Some(local) = local else {
+        return (None, None);
+    };
     let Some(reason) = target.installs_over_lineage().await else {
-        return Some(local);
+        return (Some(local), None);
     };
     tracing::info!(core_id = target.core_id(), filter = %hex::encode(filter),
         local_head = local.header.as_ref().map_or(0, |header| header.frame_number),
         materialized = target.materialized(), reason,
         "archive recovery installs the shard's checkpoint instead of replaying this worker's lineage");
-    None
+    let fallback = (reason == crate::app_engine::UNFINISHED_INSTALL).then_some(local);
+    (None, fallback)
 }
 
 /// The archives as one recovery attempt reads them: every tree sync it
@@ -1386,13 +1393,155 @@ impl ProverTreeSyncer for CountedSyncs<'_> {
     }
 }
 
+/// Replay the shard's frames above `local`, the lineage the worker holds, in
+/// batches while `keep_turn` says so ([`recover_shard_from_latest`]). `None`:
+/// the worker has materialized no frame, and the shard's first one does not
+/// apply to its state.
+async fn replay_lineage(
+    syncer: &CountedSyncs<'_>,
+    filter: &[u8],
+    local: AppShardFrame,
+    target: &dyn ShardRecoveryTarget,
+    keep_turn: &[&AtomicBool],
+    sync_wait: &GlobalSyncWait,
+) -> Result<Option<ShardRecoveryProgress>> {
+    use crate::worker_execution::recovery_phase;
+    recovery_phase("replaying_frames");
+    let committed_tip = target.committed_tip().await;
+    let (started, from, replay_us) = (Instant::now(), target.materialized(), &AtomicU64::new(0));
+    let load = syncer
+        .turn
+        .as_ref()
+        .map(crate::recovery_turns::Turn::replay_load)
+        .unwrap_or_default();
+    let costs_before = target.replay_costs();
+    // Replaying reads no archive: the turn serves the queue meanwhile.
+    let (lending, took_back_us) = (syncer.turn.as_ref(), &AtomicU64::new(0));
+    let (mut materialized, mut batches) = (from, 0);
+    // A batch short of its target replayed all its frames: each frame
+    // advances the replay or fails it.
+    let verify = CarriedVerifierSource::of(target);
+    // The anchor of the frame the last batch ended on, which `local`
+    // no longer is: at first, that of the frame materialized, from the
+    // worker's own store, as an earlier recovery may have rebuilt it from
+    // its carried header, which no archive serves.
+    let mut known = match local.header.as_ref().map(|header| header.frame_number) == Some(from) {
+        true => None,
+        false => target
+            .materialized_anchor(from)
+            .await
+            .map(|anchor| (from, anchor)),
+    };
+    let replay = loop {
+        let replayed = replay_shard_from(
+            syncer,
+            filter,
+            local.clone(),
+            materialized,
+            known,
+            committed_tip,
+            &verify,
+            |frame, child| async move {
+                let at = tokio::time::Instant::now();
+                let number = frame
+                    .header
+                    .as_ref()
+                    .map_or(0, |header| header.frame_number);
+                let (advanced, took_back) = crate::recovery_turns::lent_during(lending, async {
+                    let advanced = waiting_out_global_sync(
+                        sync_wait,
+                        target,
+                        filter,
+                        number,
+                        "archive replay",
+                        move || target.replay(frame.clone(), child.clone()),
+                    )
+                    .await;
+                    replay_us.fetch_add(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    advanced
+                })
+                .await;
+                took_back_us.fetch_add(took_back.as_micros() as u64, Ordering::Relaxed);
+                advanced
+            },
+        )
+        .await;
+        // The frame is authenticated and committed, and materializes
+        // once its proofs verify: no failure of the recovery.
+        let (replay, last) = match replayed {
+            Err(error)
+                if crate::worker_execution::waits_for_proof_verification(&error.to_string()) =>
+            {
+                return Ok(Some(ShardRecoveryProgress::Deferred(
+                    PROOF_VERIFICATION_WAIT,
+                )));
+            }
+            Err(error)
+                if from == 0
+                    && target.materialized() == 0
+                    && crate::app_engine::replay_pre_state_mismatch(&error) =>
+            {
+                tracing::info!(core_id = target.core_id(), filter = %hex::encode(filter), %error,
+                    "archive recovery installs the shard's checkpoint: this worker has materialized no frame, \
+                    and the shard's first frame does not apply to its state");
+                return Ok(None);
+            }
+            replayed => replayed?,
+        };
+        known = last;
+        batches += 1;
+        if replay.materialized >= replay.target
+            || !crate::recovery_turns::holds_turn(keep_turn, started.elapsed())
+        {
+            break replay;
+        }
+        materialized = replay.materialized;
+    };
+    let replay_ms = replay_us.load(Ordering::Relaxed) / 1000;
+    let turn_back_ms = took_back_us.load(Ordering::Relaxed) / 1000;
+    let fetch_ms = (started.elapsed().as_millis() as u64)
+        .saturating_sub(replay_ms)
+        .saturating_sub(turn_back_ms);
+    let frames = replay.materialized.saturating_sub(from);
+    // The demand the node's turns follow.
+    if let Some(held) = syncer.turn.as_ref() {
+        held.replayed(
+            frames,
+            std::time::Duration::from_millis(fetch_ms),
+            replay.archive_tip,
+        );
+    }
+    let turn = ReplayTurn {
+        frames,
+        batches,
+        fetch_ms,
+        replay_ms,
+        turn_back_ms,
+        behind: replay.materialized < replay.target,
+        split: crate::replay_split::ReplaySplit::of(
+            replay_ms,
+            sync_wait.refused_us.load(Ordering::Relaxed) / 1000,
+            target.replay_costs().since(costs_before),
+        ),
+        load,
+    };
+    Ok(Some(ShardRecoveryProgress::Replayed {
+        materialized: replay.materialized,
+        archive_tip: replay.archive_tip,
+        committed_tip,
+        discarded_tip: replay.discarded_tip,
+        turn,
+    }))
+}
+
 /// Common recovery path for thread and separate-process workers. A saved
 /// lineage replays certified bodies; an empty worker fetches and authenticates
 /// the archive checkpoint before tree writes, then waits for actor installation.
 /// So does a worker whose lineage no replay brings to the shard's state: the
 /// target says so ([`ShardRecoveryTarget::installs_over_lineage`]), or the
 /// shard's first frame does not apply to the state of a worker that has
-/// materialized none.
+/// materialized none. One whose earlier install is unfinished replays after
+/// all when no archive asked holds the checkpoint's state.
 ///
 /// `keep_turn`: the successor-blocked and lagging-voter flags of a worker
 /// holding a recovery turn (none without one). A turn replays one batch, and
@@ -1472,143 +1621,15 @@ pub(crate) async fn recover_shard_from_latest(
         }
         Err(error) => return Err(error),
     }
-    let local = replayed_lineage(filter, local, target).await;
+    let (replayed, fallback) = replayed_lineage(filter, local, target).await;
     // A worker that has materialized no frame and whose state is not the
     // pre-state of the shard's first frame has nothing a replay can reach:
     // it installs the checkpoint below instead.
-    'replay: {
-        let Some(local) = local else {
-            break 'replay;
-        };
-        recovery_phase("replaying_frames");
-        let committed_tip = target.committed_tip().await;
-        let (started, from, replay_us) =
-            (Instant::now(), target.materialized(), &AtomicU64::new(0));
-        let load = syncer
-            .turn
-            .as_ref()
-            .map(crate::recovery_turns::Turn::replay_load)
-            .unwrap_or_default();
-        let costs_before = target.replay_costs();
-        // Replaying reads no archive: the turn serves the queue meanwhile.
-        let (lending, took_back_us) = (syncer.turn.as_ref(), &AtomicU64::new(0));
-        let (mut materialized, mut batches) = (from, 0);
-        // A batch short of its target replayed all its frames: each frame
-        // advances the replay or fails it.
-        let verify = CarriedVerifierSource::of(target);
-        // The anchor of the frame the last batch ended on, which `local`
-        // no longer is: at first, that of the frame materialized, from the
-        // worker's own store, as an earlier recovery may have rebuilt it from
-        // its carried header, which no archive serves.
-        let mut known = match local.header.as_ref().map(|header| header.frame_number) == Some(from)
-        {
-            true => None,
-            false => target
-                .materialized_anchor(from)
-                .await
-                .map(|anchor| (from, anchor)),
-        };
-        let replay = loop {
-            let replayed = replay_shard_from(
-                &syncer,
-                filter,
-                local.clone(),
-                materialized,
-                known,
-                committed_tip,
-                &verify,
-                |frame, child| async move {
-                    let at = tokio::time::Instant::now();
-                    let number = frame
-                        .header
-                        .as_ref()
-                        .map_or(0, |header| header.frame_number);
-                    let (advanced, took_back) =
-                        crate::recovery_turns::lent_during(lending, async {
-                            let advanced = waiting_out_global_sync(
-                                sync_wait,
-                                target,
-                                filter,
-                                number,
-                                "archive replay",
-                                move || target.replay(frame.clone(), child.clone()),
-                            )
-                            .await;
-                            replay_us.fetch_add(at.elapsed().as_micros() as u64, Ordering::Relaxed);
-                            advanced
-                        })
-                        .await;
-                    took_back_us.fetch_add(took_back.as_micros() as u64, Ordering::Relaxed);
-                    advanced
-                },
-            )
-            .await;
-            // The frame is authenticated and committed, and materializes
-            // once its proofs verify: no failure of the recovery.
-            let (replay, last) = match replayed {
-                Err(error)
-                    if crate::worker_execution::waits_for_proof_verification(
-                        &error.to_string(),
-                    ) =>
-                {
-                    return Ok(ShardRecoveryProgress::Deferred(PROOF_VERIFICATION_WAIT));
-                }
-                Err(error)
-                    if from == 0
-                        && target.materialized() == 0
-                        && crate::app_engine::replay_pre_state_mismatch(&error) =>
-                {
-                    tracing::info!(core_id = target.core_id(), filter = %hex::encode(filter), %error,
-                        "archive recovery installs the shard's checkpoint: this worker has materialized no frame, \
-                        and the shard's first frame does not apply to its state");
-                    break 'replay;
-                }
-                replayed => replayed?,
-            };
-            known = last;
-            batches += 1;
-            if replay.materialized >= replay.target
-                || !crate::recovery_turns::holds_turn(keep_turn, started.elapsed())
-            {
-                break replay;
-            }
-            materialized = replay.materialized;
-        };
-        let replay_ms = replay_us.load(Ordering::Relaxed) / 1000;
-        let turn_back_ms = took_back_us.load(Ordering::Relaxed) / 1000;
-        let fetch_ms = (started.elapsed().as_millis() as u64)
-            .saturating_sub(replay_ms)
-            .saturating_sub(turn_back_ms);
-        let frames = replay.materialized.saturating_sub(from);
-        // The demand the node's turns follow.
-        if let Some(held) = syncer.turn.as_ref() {
-            held.replayed(
-                frames,
-                std::time::Duration::from_millis(fetch_ms),
-                replay.archive_tip,
-            );
+    if let Some(local) = &replayed {
+        let replay = replay_lineage(&syncer, filter, local.clone(), target, keep_turn, sync_wait);
+        if let Some(progress) = replay.await? {
+            return Ok(progress);
         }
-        let turn = ReplayTurn {
-            frames,
-            batches,
-            fetch_ms,
-            replay_ms,
-            turn_back_ms,
-            behind: replay.materialized < replay.target,
-            split: crate::replay_split::ReplaySplit::of(
-                replay_ms,
-                sync_wait.refused_us.load(Ordering::Relaxed) / 1000,
-                target.replay_costs().since(costs_before),
-            ),
-            load,
-        };
-        return Ok(ShardRecoveryProgress::Replayed {
-            materialized: replay.materialized,
-            archive_tip: replay.archive_tip,
-            committed_tip,
-            discarded_tip: replay.discarded_tip,
-            turn,
-        });
     }
     // The origins' sealed state, read from committed GLOBAL state, which
     // this node's own GLOBAL state sync withholds while it installs: waited
@@ -1695,7 +1716,20 @@ pub(crate) async fn recover_shard_from_latest(
             target.inherited();
             Ok(ShardRecoveryProgress::Inherited { pinned })
         }
-        Ok(ShardSyncResult::NotReady(reason)) => Ok(ShardRecoveryProgress::NotReady(reason)),
+        Ok(ShardSyncResult::NotReady(reason)) => {
+            let Some(local) = fallback else {
+                return Ok(ShardRecoveryProgress::NotReady(reason));
+            };
+            tracing::info!(core_id = target.core_id(), filter = %hex::encode(filter), reason,
+                "archive recovery replays this worker's lineage: no checkpoint could be installed over its \
+                unfinished install, and a frame that starts from its state ends that");
+            crate::worker_execution::recovery_kind(crate::recovery_turns::RecoveryKind::Replay);
+            match replay_lineage(&syncer, filter, local, target, keep_turn, sync_wait).await {
+                Ok(Some(progress)) => Ok(progress),
+                Ok(None) => Ok(ShardRecoveryProgress::NotReady(reason)),
+                Err(error) => Err(error),
+            }
+        }
     }
 }
 
@@ -1926,14 +1960,13 @@ pub(crate) async fn recover_in_turns(
             tracing::warn!(core, filter = %hex::encode(filter), %error,
             "cannot determine local shard lineage for sync")
         })?;
-        let local = replayed_lineage(filter, local, target).await;
-        let installs = local.is_none();
+        let installs = local.is_none() || target.installs_over_lineage().await.is_some();
         let attempt = async {
             crate::worker_execution::recovery_phase("waiting_for_permit");
-            let kind = if local.is_some() {
-                RecoveryKind::Replay
-            } else {
+            let kind = if installs {
                 RecoveryKind::Install
+            } else {
+                RecoveryKind::Replay
             };
             let claim = Claim {
                 core,
