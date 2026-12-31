@@ -16,9 +16,9 @@ use super::{
     canonical_atomic_attempts, canonical_hole_frame, executed_record_gaps, execution_record_gaps,
     execution_refuses,
     fh_r1_tests::{frame_carrying, open_crdt, single, Rig},
-    gap_backfill_pass, records_to_fill, resume_execution, run_all_gap_backfill,
+    gap_backfill_pass, read_last_frame, records_to_fill, resume_execution, run_all_gap_backfill,
     run_record_only_backfill, run_state_jump, LastFrameOfEpoch, RecordWait, UnservedRecord,
-    EXECUTION_GAP_PASS, RUNTIME_GAP_CHECK, STATE_JUMP_RETRY_BACKOFF,
+    EXECUTION_GAP_PASS, LAST_FRAME_REFETCH, RUNTIME_GAP_CHECK, STATE_JUMP_RETRY_BACKOFF,
 };
 
 fn output(number: u64) -> Vec<u8> {
@@ -1843,7 +1843,7 @@ fn last_frame(
         number: LAST,
         refetch_at: None,
         refetch_failed: None,
-        header_alone: None,
+        unstored: None,
     }
 }
 
@@ -1912,6 +1912,110 @@ impl quil_rpc::FrameLookup for Pruned {
     }
     fn get_frame_header(&self, number: u64) -> Result<GlobalFrameHeader, String> {
         Ok((self.0)(number).header.unwrap())
+    }
+}
+
+/// [`read_last_frame`] of `last` in a node that runs until the token.
+async fn read_in_a_node(
+    last: LastFrameOfEpoch,
+) -> (
+    Option<GlobalFrameHeader>,
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
+    let mut node = quil_lifecycle::Supervisor::<anyhow::Error>::new();
+    let (spawner, token) = (node.detached_spawner(), node.token());
+    node.spawn("the node", |shutdown| async move {
+        shutdown.cancelled().await;
+        Ok(())
+    });
+    let node = tokio::spawn(async move {
+        node.run().await;
+    });
+    let limit = std::time::Duration::from_secs(30);
+    let header = tokio::time::timeout(limit, read_last_frame(last, &spawner)).await;
+    (header.unwrap().unwrap(), token, node)
+}
+
+/// Wait until the store holds [`LAST`] whole, or panic with `told`.
+async fn until_held(clock: &quil_store::RocksClockStore, told: &str) {
+    let held = async {
+        while clock.get_global_frame(LAST).ok() != Some(committed(LAST)) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let limit = std::time::Duration::from_secs(30);
+    assert!(tokio::time::timeout(limit, held).await.is_ok(), "{told}");
+}
+
+// With no record above, no backfill looks for it, and a header ended the only
+// wait that did: the record stayed unreadable until the next start.
+#[tokio::test]
+async fn a_last_frame_read_from_a_header_is_still_stored_once_served_whole() {
+    let pruned = serve(Pruned(committed)).await;
+    let bad_body = serve(Shaped(another_body, Default::default())).await;
+    for served in [pruned, bad_body] {
+        let clock = with_a_damaged_last_frame(false);
+        let (pool, _) = shaped_pool(&[]).await;
+        pool.add(served).await;
+        let (header, token, node) = read_in_a_node(last_frame(&clock, pool.clone(), true)).await;
+        assert_eq!(header, committed(LAST).header);
+        assert!(clock.get_global_frame(LAST).is_err(), "SETUP: unreadable");
+
+        pool.add(serve(Shaped(committed, Default::default())).await)
+            .await;
+        // The next round of asking is due.
+        tokio::time::pause();
+        tokio::time::advance(LAST_FRAME_REFETCH).await;
+        tokio::time::resume();
+        until_held(&clock, "RECORD-LEFT-UNREADABLE").await;
+        token.cancel();
+        node.await.unwrap();
+    }
+}
+
+// GLOBAL consensus goes on with the header, and the copy was dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_last_frame_the_store_refuses_once_is_stored_after_all() {
+    let db = db_with_a_damaged_last_frame(false);
+    let clock = Arc::new(quil_store::RocksClockStore::new(db.clone()));
+    let (pool, served) = shaped_pool(&[committed]).await;
+    db.refuse_next_write();
+    let (header, token, node) = read_in_a_node(last_frame(&clock, pool, true)).await;
+    assert_eq!(header, committed(LAST).header);
+    until_held(&clock, "REFUSED-COPY-DROPPED").await;
+    assert_eq!(served[0].load(Ordering::SeqCst), 1, "FETCHED-AGAIN");
+    token.cancel();
+    node.await.unwrap();
+}
+
+// Both what it waits for, a store that takes the copy and an archive that
+// serves one, may never come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_ends_the_repair_of_a_last_frame() {
+    for refused in [true, false] {
+        let db = db_with_a_damaged_last_frame(false);
+        let clock = Arc::new(quil_store::RocksClockStore::new(db.clone()));
+        let (pool, _) = shaped_pool(&[]).await;
+        if refused {
+            db.refuse_writes("IO error: No space left on device");
+            pool.add(serve(Shaped(committed, Default::default())).await)
+                .await;
+        } else {
+            pool.add(serve(Pruned(committed)).await).await;
+        }
+        let mut last = last_frame(&clock, pool, true);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let read = last.until_read(&cancel).await;
+        assert_eq!(read, Some(committed(LAST).header));
+        let mut repair = Box::pin(last.until_stored(&cancel));
+        let short = std::time::Duration::from_millis(200);
+        let ended = tokio::time::timeout(short, &mut repair).await;
+        assert!(ended.is_err(), "REPAIR-GIVEN-UP: refused {refused}");
+        cancel.cancel();
+        let limit = std::time::Duration::from_secs(30);
+        let ended = tokio::time::timeout(limit, repair).await;
+        assert!(ended.is_ok(), "REPAIR-OUTLIVES-SHUTDOWN: refused {refused}");
     }
 }
 

@@ -1347,6 +1347,12 @@ impl CoordinatedDb {
         self.0.state.arm_gate()
     }
 
+    /// Refuse the next write and none after it.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn refuse_next_write(&self) {
+        self.0.state.refuse_next_write();
+    }
+
     /// Fail every [`Self::get`] and [`Self::get_pinned`] of `key` with an I/O
     /// error, as a disk that answers with one; of no key with `None`.
     #[cfg(any(test, feature = "test-utils"))]
@@ -1886,6 +1892,10 @@ impl DatabaseWriteGuard<'_> {
     ) -> Result<(), DatabaseCommitError> {
         if self.database.0.state.is_latched() {
             return Err(self.database.refuse_write());
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.database.0.state.refuses_this_write() {
+            return Err(DatabaseCommitError::PriorWriteFailed);
         }
         if let Some(projection) = self.ledger.projection.clone() {
             let namespace = projection.namespace();
