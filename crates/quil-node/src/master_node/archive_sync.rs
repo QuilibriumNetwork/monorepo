@@ -2036,7 +2036,8 @@ enum ProverTreePull {
     /// GLOBAL execution holds this frame, at its epoch boundary pass, by its
     /// unfinished-execution marker or for a proof check: it executes, or its
     /// recovery runs, on the state here, which a pull would replace, so nothing
-    /// is pulled. The pull resumes at the first cycle after the hold ends.
+    /// is pulled. A recovery ends the hold at once if a pull wrote part of the
+    /// tree since. The pull resumes at the first cycle after the hold ends.
     Held(u64),
     /// Pull, reconciling a mismatched prover root on an archive, or a tree
     /// that an earlier pull left partly written, toward `fork` where a

@@ -151,7 +151,10 @@ pub struct GlobalSeamProposer {
     /// — still reaches the archive prover-tree reconcile, which targets the
     /// declared root once the halt has lasted (`FORK_TARGET_AGE`). Without it,
     /// the vote-time check halts on the fork but the reconcile never hears
-    /// about it → permanent stall. `None` in tests / non-archive nodes.
+    /// about it → permanent stall. Invoked as well when this archive's prover
+    /// tree is partly pulled and the proposal declares the state of the last
+    /// published frame, which that pull then repairs the tree to. `None` in
+    /// tests / non-archive nodes.
     on_prover_fork: Option<Arc<dyn Fn(ForkTarget) + Send + Sync>>,
     /// Proposals declaring a parent state other than this node's own
     /// execution of it ([`Self::note_own_parent_state`]).
@@ -1602,6 +1605,17 @@ impl GlobalProposer for GlobalSeamProposer {
                 ) {
                     tracing::warn!(attempts, view = context.view, parent = number, %error, "selected GLOBAL verification parent unavailable");
                 }
+                // A partly pulled tree executes no parent, so no fork shows
+                // here. If the archives that can vote are too few to finalize
+                // the next frame, no header arrives to pin the repair to, and
+                // only the proposals declare the published frame's state. One
+                // over another parent declares a state the repair cannot
+                // adopt yet, and must not replace that one.
+                if number == executor.published_frame() && executor.prover_tree_unfinished() {
+                    if let Some(cb) = self.on_prover_fork.as_ref() {
+                        cb(ForkTarget::declared_by(header));
+                    }
+                }
                 return Ok(false);
             }
         };
@@ -2623,7 +2637,8 @@ pub fn activate_global_consensus_cw(
     local_prover_address: Vec<u8>,
     // Called from the vote seam's `verify` when it nullifies on a prover-tree
     // FORK — wired to the materializer's `flag_prover_root_mismatch` so the
-    // archive reconcile can target its root if the halt lasts. `None` disables (tests/regulars).
+    // archive reconcile can target its root if the halt lasts, and when the
+    // prover tree is partly pulled. `None` disables (tests/regulars).
     on_prover_fork: Option<Arc<dyn Fn(ForkTarget) + Send + Sync>>,
     selected_execution: Arc<crate::frame_materializer::GlobalParentExecutor>,
     // Atomic finalization: the finalizer queues certified bodies for the

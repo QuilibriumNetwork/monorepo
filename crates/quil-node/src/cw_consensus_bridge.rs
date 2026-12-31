@@ -225,7 +225,8 @@ pub struct CwGlobalDeps {
     /// Wired to the frame materializer's `flag_prover_root_mismatch`; the vote
     /// seam invokes it on a prover-tree FORK so the archive prover-tree reconcile
     /// can target the declared root if the resulting halt lasts (nothing
-    /// materializes then to set the flag the normal way). `None` on non-archive nodes.
+    /// materializes then to set the flag the normal way), and on a partly pulled
+    /// tree, for the state to repair it to. `None` on non-archive nodes.
     pub on_prover_fork:
         Option<Arc<dyn Fn(quil_engine::frame_materializer::ForkTarget) + Send + Sync>>,
 }

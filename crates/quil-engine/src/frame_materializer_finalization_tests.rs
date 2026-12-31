@@ -1621,6 +1621,109 @@ fn a_boundary_frame_recovered_at_startup_completes_as_a_normal_run() {
     assert_recovery_completes_as_a_normal_run(Interrupted::AtStartup);
 }
 
+/// List `rig`'s GLOBAL prover tree as partly pulled, as the first write of a
+/// pull does, or unlist it, as a pull that ends whole does.
+fn list_partly_pulled(rig: &Rig, listed: bool) {
+    let mut key = b"quil/forest-sync/incomplete/v1/".to_vec();
+    key.extend_from_slice(&32u16.to_be_bytes());
+    key.extend_from_slice(&[0xff; 32]);
+    let store = rig.db.inner();
+    if listed {
+        store
+            .put(&key, [quil_hypergraph::crdt::SYNC_INSTALL_SCOPE, 0, 0])
+            .unwrap();
+    } else {
+        store.delete(&key).unwrap();
+    }
+    assert_eq!(
+        rig.source.prover_tree_unfinished().unwrap(),
+        listed,
+        "SETUP: the listing"
+    );
+}
+
+/// A boundary frame committed, a local fault held its pass, and a pull then
+/// wrote part of the prover tree. Its recovery, in place or by the next
+/// process at startup, ends the hold with no pass and no root of that mix, and
+/// the state a whole pull brings is adopted.
+fn assert_recovery_leaves_a_partly_pulled_tree(restarts: bool) {
+    use crate::frame_materializer::ReconciledHead;
+    let boundary = activate_penalties();
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let rig = Rig::over(signer.clone(), before_boundary(&signer, boundary, true));
+    let frame = boundary_frames(&rig, boundary);
+    save(rig.clock.as_ref(), &frame);
+    fail_boundary_stages(true);
+    let refused = rig.source.materialize(&frame).is_err();
+    fail_boundary_stages(false);
+    assert!(refused, "SETUP: the boundary pass fails");
+    assert_eq!(rig.source.boundary_held_frame(), Some(boundary));
+    list_partly_pulled(&rig, true);
+    let live_root = |rig: &Rig| {
+        rig.source
+            .hypergraph
+            .current_forest_phase_root(&[0xff; 32], 0)
+            .unwrap()
+    };
+    let mixed = live_root(&rig);
+    let rig = if restarts {
+        let db = rig.db.clone();
+        drop(rig);
+        let fixture = Fixture::restarted(db);
+        let recovered = fixture.source.recover_unfinished_execution().unwrap();
+        assert!(recovered.is_some(), "SETUP: the marker stood");
+        Rig::over(signer.clone(), fixture)
+    } else {
+        recover_held(&rig, boundary);
+        rig
+    };
+    assert_eq!(
+        live_root(&rig),
+        mixed,
+        "PASS_ON_MIX: the boundary pass ran on a partly pulled tree"
+    );
+    assert_eq!(
+        rig.source.hypergraph.prover_root_at(boundary),
+        None,
+        "ROOT_OF_MIX: the root of a partly pulled tree was recorded as the frame's"
+    );
+    assert_eq!(
+        rig.source.execution_held_frame(),
+        None,
+        "STILL_HELD: the hold keeps back the pull that repairs the tree"
+    );
+    assert_eq!(rig.source.last_materialized_frame(), boundary);
+    assert!(rig.source.prover_tree_unfinished().unwrap());
+
+    list_partly_pulled(&rig, false);
+    assert_eq!(
+        rig.source
+            .adopt_reconciled_head(boundary, [&live_root(&rig), &[], &[], &[]])
+            .unwrap(),
+        ReconciledHead::Adopted {
+            from: boundary,
+            to: boundary
+        }
+    );
+    assert_eq!(
+        rig.source.hypergraph.prover_root_at(boundary),
+        Some(live_root(&rig).to_vec()),
+        "the adoption records the root the pull brought"
+    );
+}
+
+/// The retry in place, which the worker runs before it waits for the pull.
+#[test]
+fn a_held_boundary_frame_recovered_in_place_runs_no_pass_on_a_partly_pulled_tree() {
+    assert_recovery_leaves_a_partly_pulled_tree(false);
+}
+
+/// The recovery at startup.
+#[test]
+fn a_held_boundary_frame_recovered_at_startup_runs_no_pass_on_a_partly_pulled_tree() {
+    assert_recovery_leaves_a_partly_pulled_tree(true);
+}
+
 /// A state that refuses the boundary pass refuses it however the frame
 /// executes: in place, published from a branch, or as the unfinalized parent
 /// of a proposal. Every way goes on with the same root, and the next frame is

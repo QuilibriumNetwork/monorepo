@@ -2118,6 +2118,13 @@ impl GlobalParentExecutor {
         self.source.last_materialized_frame()
     }
 
+    /// Whether this archive's prover tree is partly pulled
+    /// ([`FrameMaterializer::prover_tree_unfinished`]), so that it executes
+    /// no parent. An unreadable listing is not taken for one.
+    pub(crate) fn prover_tree_unfinished(&self) -> bool {
+        self.source.prover_tree_unfinished().unwrap_or(false)
+    }
+
     /// The finalization pipeline holds `number`'s certified finalization.
     pub(crate) fn note_finalized(&self, number: u64) {
         self.finalized.fetch_max(number, Ordering::AcqRel);

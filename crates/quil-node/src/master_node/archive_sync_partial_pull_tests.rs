@@ -6,6 +6,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use quil_engine::frame_materializer::FORK_TARGET_AGE;
 use quil_hypergraph::HypergraphCrdt;
 use quil_types::proto::global::GlobalFrame;
 
@@ -589,13 +590,92 @@ fn stored(
 
 /// The anchor of the pull that repairs `rig`'s tree.
 async fn repair_anchor(rig: &Rig) -> Result<RegistrySyncAnchor, ReconcileRefusal> {
+    repair_anchor_of(rig, &rig.source).await
+}
+
+/// The same for `source`, a process of `rig`'s archive.
+async fn repair_anchor_of(
+    rig: &Rig,
+    source: &quil_engine::frame_materializer::FrameMaterializer,
+) -> Result<RegistrySyncAnchor, ReconcileRefusal> {
     checked_pull_anchor(
         &rig.clock,
         Arc::new(quil_store::RocksShardsStore::new(rig.db.inner())),
-        rig.source.fork_target(),
-        Some(&rig.source),
+        source.fork_target(),
+        Some(source),
     )
     .await
+}
+
+/// Too few archives are left to finalize the next frame: the pull stopped,
+/// they restarted, and no header over the cursor arrives. A proposal declares
+/// the cursor's state, which the repair is then pinned to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proposal_pins_the_repair_when_no_frame_finalizes() {
+    let rig = Rig::new();
+    let first = first_frame(&rig);
+    tokio::task::block_in_place(|| rig.source.materialize(&first)).unwrap();
+    let (archive, whole) = stopped(&rig).await;
+    let (crdt, source, seam) = rig.restarted_voter();
+    assert_eq!(
+        repair_anchor_of(&rig, &source).await.err(),
+        Some(ReconcileRefusal::Awaits {
+            cursor: 1,
+            from: 2,
+            to: 2,
+        }),
+        "SETUP: no stored header names the cursor's state"
+    );
+
+    let second = archive.next_frame(&first, Vec::new());
+    let third = archive.next_frame(&second, Vec::new());
+    let votes = |parent: &GlobalFrame, proposal: &GlobalFrame| {
+        tokio::task::block_in_place(|| rig.votes(&seam, parent, proposal))
+    };
+    assert!(!votes(&first, &second), "no vote from a partly pulled tree");
+    let anchor = repair_anchor_of(&rig, &source).await;
+    assert_eq!(
+        anchor.map(|anchor| (anchor.root[..].to_vec(), anchor.synced)),
+        Ok((whole.to_vec(), Some(1))),
+        "WAITS_FOR_EVER: the proposal over the cursor did not pin the repair"
+    );
+    assert!(!votes(&second, &third));
+    assert_eq!(
+        source.fork_target().map(|target| target.frame),
+        Some(1),
+        "OVERWRITTEN: a proposal over a later parent replaced the usable state"
+    );
+    let later = std::time::Instant::now() + FORK_TARGET_AGE * 60;
+    assert_eq!(
+        source.due_fork_target(later).map(|due| due.target.frame),
+        Some(1),
+        "EXPIRED: the pin went by its age alone, before the tree is whole"
+    );
+
+    let pulls = prover_tree_pull(Some(&source), true);
+    assert!(
+        matches!(
+            &pulls,
+            ProverTreePull::Pull {
+                mismatch_recovery: true,
+                fork: Some(due),
+            } if due.target.root == whole
+        ),
+        "the pinned state is due: {pulls:?}"
+    );
+    let anchor = repair_anchor_of(&rig, &source).await.unwrap();
+    let pulled = pull(&crdt, DyingArchive::alive(&archive.crdt), whole).await;
+    assert!(matches!(pulled, Ok(Some(_))), "REPAIR_FAILED: {pulled:?}");
+    adopt_synced_state(&source, &anchor);
+    assert_eq!(
+        prover_tree_pull(Some(&source), true),
+        ProverTreePull::Healthy,
+        "the repaired tree is not pulled again"
+    );
+    rig.clock.put_global_frame(&second, None).unwrap();
+    let executed = tokio::task::block_in_place(|| source.materialize(&second)).unwrap();
+    assert!(executed.prover_root_matched);
+    assert_eq!(source.last_materialized_frame(), 2);
 }
 
 /// The repair reaches the cursor's state or a later one: the latest stored

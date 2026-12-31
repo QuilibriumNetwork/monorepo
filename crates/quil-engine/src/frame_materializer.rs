@@ -686,7 +686,8 @@ const BOUNDARY_PASS_RUNBOOK: &str = concat!(
 pub enum HeldBoundary {
     /// No frame is held at its boundary pass in this process.
     NotHeld,
-    /// The held frame's pass ran: execution goes on after this frame.
+    /// The held frame's pass ran, or a pull of the prover tree brings it
+    /// ([`UnfinishedExecution::PartlyPulled`]): this frame's hold ended.
     Recovered(RecoveredBoundary),
     /// Not retried yet, or the fault remains: retry after this wait.
     Retry(std::time::Duration),
@@ -2685,6 +2686,9 @@ impl FrameMaterializer {
     /// runs `verify_prover_root`, and only what the proposers declare can heal
     /// the fork. One leader's declaration proves nothing, so this sets no
     /// mismatch: see [`Self::due_fork_target`].
+    /// The seam also calls it on a partly pulled tree, which no proposal can be
+    /// checked against: the declared state is then what the repair is pinned to
+    /// when no header over the cursor arrives.
     pub fn flag_prover_root_mismatch(&self, declared: ForkTarget) {
         self.flag_prover_root_mismatch_at(declared, std::time::Instant::now());
     }
@@ -3442,7 +3446,8 @@ impl FrameMaterializer {
     /// Retry, in place, the frame a local fault holds at its epoch boundary
     /// pass ([`Self::boundary_attempts`]): resolve its unfinished execution
     /// ([`Self::recover_unfinished_execution`]), which runs the pass's
-    /// missing stages on that frame's state. No retry runs before its wait
+    /// missing stages on that frame's state, or none on a partly pulled
+    /// prover tree. No retry runs before its wait
     /// has passed, however often this is called: the first waits
     /// [`BOUNDARY_PASS_HOLD_FIRST_WAIT`], and each retry that fails warns
     /// with the frame and the error and doubles the wait, up to
@@ -3474,14 +3479,16 @@ impl FrameMaterializer {
             }
         }
         match self.recover_unfinished_execution() {
-            Ok(_) => {
+            Ok(outcome) => {
                 let retries = self.held_boundary_retries.swap(0, Ordering::SeqCst);
                 self.held_boundary_frame.store(u64::MAX, Ordering::SeqCst);
                 let held = std::mem::take(&mut *self.held_boundary_state());
-                info!(
-                    frame,
-                    retries, "epoch boundary pass recovered in place; GLOBAL execution resumes"
-                );
+                if !matches!(outcome, Some(UnfinishedExecution::PartlyPulled(_))) {
+                    info!(
+                        frame,
+                        retries, "epoch boundary pass recovered in place; GLOBAL execution resumes"
+                    );
+                }
                 HeldBoundary::Recovered(RecoveredBoundary {
                     frame,
                     ..held.recovered
