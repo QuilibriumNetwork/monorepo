@@ -16,7 +16,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tracing::{info, warn};
 
-use quil_engine::prover_tree_syncer::{ArchivePicker, ProverTreeSyncer, ShardRewind};
+use quil_engine::prover_tree_syncer::{ArchivePicker, ProverTreeSyncer, ShardHeight, ShardRewind};
 use quil_forest::subtree_proof::holds_phase_root;
 use quil_rpc::ArchiveClient;
 use quil_types::error::{QuilError, Result};
@@ -1836,12 +1836,8 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
     }
 
     async fn sync_shard_tree(&self, filter: &[u8], expected_roots: &[Vec<u8>]) -> Result<bool> {
-        let install = ShardInstall::begin(&self.crdt, filter, expected_roots, false);
-        crate::sync_spent::shard_sync(
-            filter,
-            self.install_shard_tree(filter, expected_roots, &install),
-        )
-        .await
+        let synced = self.sync_shard_tree_since(filter, expected_roots, false, None);
+        Ok(synced.await?.is_some())
     }
 
     async fn rewind_shard_tree(
@@ -1863,7 +1859,22 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
         filter: &[u8],
         expected_roots: &[Vec<u8>],
     ) -> Result<Option<usize>> {
-        let install = ShardInstall::begin(&self.crdt, filter, expected_roots, true);
+        self.sync_shard_tree_since(filter, expected_roots, true, None)
+            .await
+    }
+
+    fn shard_height(&self, filter: &[u8]) -> Result<Option<ShardHeight>> {
+        ShardHeight::read(&self.crdt, filter).map(Some)
+    }
+
+    async fn sync_shard_tree_since(
+        &self,
+        filter: &[u8],
+        expected_roots: &[Vec<u8>],
+        removes: bool,
+        since: Option<&ShardHeight>,
+    ) -> Result<Option<usize>> {
+        let install = ShardInstall::begin(&self.crdt, filter, expected_roots, removes, since)?;
         let synced = crate::sync_spent::shard_sync(
             filter,
             self.install_shard_tree(filter, expected_roots, &install),
@@ -3533,7 +3544,7 @@ mod archive_routing_tests {
         let (_db, store, crdt) = versioned_tree();
         crdt.add_vertex(&leaf_at(app, 0x81, 2), b"two").unwrap();
         crdt.commit(1).unwrap();
-        let install = ShardInstall::begin(&crdt, &app, &roots, true);
+        let install = ShardInstall::begin(&crdt, &app, &roots, true, None).unwrap();
         assert!(crdt.install_running(&app, &[]), "the shard's frames wait");
         crdt.add_vertex(&leaf_at(app, 0x81, 4), b"frame").unwrap();
         crdt.commit(2).unwrap();
@@ -3556,6 +3567,55 @@ mod archive_routing_tests {
         );
         drop(install);
         assert!(!crdt.install_running(&app, &[]), "no frame waits after it");
+    }
+
+    /// A frame that materialized after the height was read, while the state
+    /// to install was still being checked, refuses the sync before it writes:
+    /// a sync that replaces the state would undo that frame.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_frame_materialized_before_an_install_began_refuses_it() {
+        let app = [6u8; 32];
+        let (_source_db, _, source) = versioned_tree();
+        source.add_vertex(&leaf_at(app, 1, 1), b"one").unwrap();
+        source.commit(1).unwrap();
+        let archive = archive_of(source.clone()).await;
+        for filter in [
+            app.to_vec(),
+            quil_forest::encode_shard_bit_path(&app, &[false]),
+        ] {
+            let roots = pinned_roots(&source, &filter);
+            let cursor = quil_store::encoding::consensus_materialized_cursor_key(&filter);
+            let (_db, store, crdt) = versioned_tree();
+            crdt.add_vertex(&leaf_at(app, 1, 2), b"two").unwrap();
+            crdt.commit_with_frame_cursor(1, &cursor).unwrap();
+            let syncer = tree_syncer(archive.clone(), store, &crdt);
+            let checked_at = syncer.shard_height(&filter).unwrap().unwrap();
+            crdt.add_vertex(&leaf_at(app, 1, 4), b"frame").unwrap();
+            crdt.commit_with_frame_cursor(2, &cursor).unwrap();
+            let certified = pinned_roots(&crdt, &filter);
+
+            let synced = syncer
+                .sync_shard_tree_since(&filter, &roots, true, Some(&checked_at))
+                .await;
+            assert_eq!(pinned_roots(&crdt, &filter), certified, "FRAME-UNDONE");
+            assert!(
+                synced
+                    .as_ref()
+                    .is_err_and(quil_hypergraph::crdt::sync_phase_advanced),
+                "{synced:?}"
+            );
+            let bits = crdt.canonical_bits_for_filter(&filter).unwrap();
+            assert!(
+                !crdt.install_running(&app, &bits),
+                "no frame waits after it"
+            );
+
+            let height = syncer.shard_height(&filter).unwrap();
+            let synced = syncer
+                .sync_shard_tree_since(&filter, &roots, true, height.as_ref())
+                .await;
+            assert!(matches!(synced, Ok(Some(2))), "{synced:?}");
+        }
     }
 
     /// A failed GLOBAL prover-tree sync passes its archive over, as a failed

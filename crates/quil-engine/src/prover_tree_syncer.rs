@@ -15,6 +15,24 @@ use async_trait::async_trait;
 use quil_types::error::Result;
 use quil_types::proto::global::AppShardFrame;
 
+/// The last frame of the shard `filter` materialized in a store, as its state
+/// names it: the frame's commit writes both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardHeight {
+    pub filter: Vec<u8>,
+    pub frame: u64,
+}
+
+impl ShardHeight {
+    pub fn read(crdt: &quil_hypergraph::HypergraphCrdt, filter: &[u8]) -> Result<Self> {
+        let cursor = quil_store::encoding::consensus_materialized_cursor_key(filter);
+        Ok(Self {
+            filter: filter.to_vec(),
+            frame: crdt.read_frame_cursor(&cursor)?,
+        })
+    }
+}
+
 /// Syncs the global prover tree (vertex-adds set for the global
 /// intrinsic address) from an archive. Returns `true` if the
 /// locally-recomputed root matches `expected_root` after sync.
@@ -66,6 +84,33 @@ pub trait ProverTreeSyncer: Send + Sync {
         filter: &[u8],
         expected_roots: &[Vec<u8>],
     ) -> Result<Option<usize>> {
+        let synced = self.sync_shard_tree(filter, expected_roots).await?;
+        Ok(synced.then_some(0))
+    }
+
+    /// The last frame of `filter` materialized in the state the shard syncs
+    /// write, to be read before the state to install is checked
+    /// ([`Self::sync_shard_tree_since`]). Default for syncers without a local
+    /// state.
+    fn shard_height(&self, _filter: &[u8]) -> Result<Option<ShardHeight>> {
+        Ok(None)
+    }
+
+    /// [`Self::replace_shard_tree`] where `removes`, else
+    /// [`Self::sync_shard_tree`] (`Some(0)` once synced), refused with
+    /// nothing written if a frame materialized after `since` was read: what
+    /// was checked then may be behind the state it would replace. Default
+    /// for syncers without a local state.
+    async fn sync_shard_tree_since(
+        &self,
+        filter: &[u8],
+        expected_roots: &[Vec<u8>],
+        removes: bool,
+        _since: Option<&ShardHeight>,
+    ) -> Result<Option<usize>> {
+        if removes {
+            return self.replace_shard_tree(filter, expected_roots).await;
+        }
         let synced = self.sync_shard_tree(filter, expected_roots).await?;
         Ok(synced.then_some(0))
     }
@@ -1278,6 +1323,21 @@ impl ProverTreeSyncer for CountedSyncs<'_> {
         self.count()?;
         self.syncer.replace_shard_tree(filter, expected_roots).await
     }
+    fn shard_height(&self, filter: &[u8]) -> Result<Option<ShardHeight>> {
+        self.syncer.shard_height(filter)
+    }
+    async fn sync_shard_tree_since(
+        &self,
+        filter: &[u8],
+        expected_roots: &[Vec<u8>],
+        removes: bool,
+        since: Option<&ShardHeight>,
+    ) -> Result<Option<usize>> {
+        self.count()?;
+        self.syncer
+            .sync_shard_tree_since(filter, expected_roots, removes, since)
+            .await
+    }
     async fn get_app_shard_frame(
         &self,
         filter: &[u8],
@@ -1372,6 +1432,7 @@ pub(crate) async fn recover_shard_from_latest(
         return handed_back(install_sealed_state(&syncer, filter, mismatch, target).await);
     }
     let sync_wait = &GlobalSyncWait::default();
+    let height = syncer.shard_height(filter)?;
     // The latest frame archives hold of a re-created shard is its old one,
     // which GLOBAL sealed: installed as a checkpoint, it brings the state from
     // before the shard was split or merged away.
@@ -1387,7 +1448,9 @@ pub(crate) async fn recover_shard_from_latest(
     {
         Ok(None) => {}
         Ok(Some(base)) => {
-            return handed_back(install_inherited_base(&syncer, filter, base, target).await)
+            return handed_back(
+                install_inherited_base(&syncer, filter, base, height.as_ref(), target).await,
+            )
         }
         Err(error)
             if quil_execution::global_intrinsic::handoff::global_sync_in_progress(&error) =>
@@ -1676,10 +1739,12 @@ async fn install_sealed_state(
 /// Install what the session of a re-created shard starts from (`base`): the
 /// shard's own frame at the base, which numbers its chain, and its origins'
 /// state, which neither that frame nor any other of the shard attests.
+/// `since`: the shard's height before `base` was looked up.
 async fn install_inherited_base(
     syncer: &dyn ProverTreeSyncer,
     filter: &[u8],
     base: crate::app_handoff::InheritedBase,
+    since: Option<&ShardHeight>,
     target: &dyn ShardRecoveryTarget,
 ) -> Result<ShardRecoveryProgress> {
     use crate::worker_execution::recovery_phase;
@@ -1695,13 +1760,13 @@ async fn install_inherited_base(
     let pinned = if base.state_held {
         true
     } else if base.anchors.is_empty() {
-        match sync_origins(syncer, filter, &base.anchors).await? {
+        match sync_origins(syncer, filter, &base.anchors, since).await? {
             Ok(pinned) => pinned,
             Err(reason) => return Ok(ShardRecoveryProgress::NotReady(reason)),
         }
     } else {
         recovery_phase("installing_leaves");
-        if let Some(unsynced) = sync_pinned_origins(syncer, &base.anchors).await? {
+        if let Some(unsynced) = sync_pinned_origins(syncer, &base.anchors, since).await? {
             log_base_state_wait(filter, &base, &unsynced);
             return Ok(ShardRecoveryProgress::NotReady(BASE_STATE_UNAVAILABLE));
         }
@@ -2757,11 +2822,13 @@ where
 /// (`attest_base`). Otherwise refuse; never inherit the subtree unpinned. A
 /// shard whose sessions all ended at frame 0 kept every member unstaged and
 /// its committee nullifying every view (…a1a80, generation 13, 2026-10-22).
+/// `since`: the shard's height before `refused` was checked.
 async fn sync_unexecuted_base<A, AFut>(
     syncer: &dyn ProverTreeSyncer,
     filter: &[u8],
     origin_anchors: &[(Vec<u8>, [[u8; 32]; 4])],
     refused: AppShardFrame,
+    since: Option<&ShardHeight>,
     attest_base: &mut A,
 ) -> Result<ShardSyncResult>
 where
@@ -2777,7 +2844,8 @@ where
         recovery_phase("installing_leaves");
         for (source, roots) in origin_anchors {
             let pinned: Vec<Vec<u8>> = roots.iter().map(|root| root.to_vec()).collect();
-            if !syncer.sync_shard_tree(source, &pinned).await? {
+            let synced = syncer.sync_shard_tree_since(source, &pinned, false, since);
+            if synced.await?.is_none() {
                 return Ok(ShardSyncResult::NotReady(
                     "the archive does not hold the session's certified base state, or its roots differ",
                 ));
@@ -2794,7 +2862,8 @@ where
         ));
     };
     recovery_phase("installing_leaves");
-    if !syncer.sync_shard_tree(filter, &roots).await? {
+    let synced = syncer.sync_shard_tree_since(filter, &roots, false, since);
+    if synced.await?.is_none() {
         return Ok(ShardSyncResult::NotReady(
             "the archive does not hold the session's attested base state, or its roots differ",
         ));
@@ -2874,18 +2943,23 @@ fn log_bootstrapped(filter: &[u8], origin_anchors: &[(Vec<u8>, [[u8; 32]; 4])]) 
 }
 
 /// Sync each origin's range pinned to its sealed roots, which the sync
-/// verifies; the first an archive did not supply ends it.
+/// verifies; the first an archive did not supply ends it. `since`: the height
+/// of the shard they are for, before its origins were looked up.
 async fn sync_pinned_origins<'a>(
     syncer: &dyn ProverTreeSyncer,
     origin_anchors: &'a [(Vec<u8>, [[u8; 32]; 4])],
+    since: Option<&ShardHeight>,
 ) -> Result<Option<UnsyncedOrigin<'a>>> {
     for (source, roots) in origin_anchors {
         let pinned_roots: Vec<Vec<u8>> = roots.iter().map(|root| root.to_vec()).collect();
-        let failure = match syncer.sync_shard_tree(source, &pinned_roots).await {
-            Ok(true) => continue,
-            Ok(false) => "the archive does not hold it or the synced roots differ".to_string(),
+        let synced = syncer.sync_shard_tree_since(source, &pinned_roots, false, since);
+        let failure = match synced.await {
+            Ok(Some(_)) => continue,
+            Ok(None) => "the archive does not hold it or the synced roots differ".to_string(),
             Err(error)
-                if crate::worker_execution::turn_spent(&error) || tree_syncs_full(&error) =>
+                if crate::worker_execution::turn_spent(&error)
+                    || tree_syncs_full(&error)
+                    || quil_hypergraph::crdt::sync_phase_advanced(&error) =>
             {
                 return Err(error)
             }
@@ -2906,6 +2980,7 @@ async fn sync_origins(
     syncer: &dyn ProverTreeSyncer,
     filter: &[u8],
     origin_anchors: &[(Vec<u8>, [[u8; 32]; 4])],
+    since: Option<&ShardHeight>,
 ) -> Result<std::result::Result<bool, &'static str>> {
     // A new child without a certified frame of its own holds its origins'
     // state. Sync each origin's range pinned to its sealed roots, which the
@@ -2914,7 +2989,7 @@ async fn sync_origins(
     // inherit the covered archive subtree unpinned, as before.
     crate::worker_execution::recovery_phase("installing_leaves");
     if !origin_anchors.is_empty() {
-        let Some(unsynced) = sync_pinned_origins(syncer, origin_anchors).await? else {
+        let Some(unsynced) = sync_pinned_origins(syncer, origin_anchors, since).await? else {
             log_bootstrapped(filter, origin_anchors);
             return Ok(Ok(true));
         };
@@ -2941,10 +3016,10 @@ async fn sync_origins(
         tracing::info!(filter = %hex::encode(filter),
             "no certified origin state for this shard; inheriting the covered subtree unpinned");
     }
-    Ok(if syncer.sync_shard_tree(filter, &[]).await? {
-        Ok(false)
-    } else {
-        Err("the archive could not supply the covered subtree")
+    let synced = syncer.sync_shard_tree_since(filter, &[], false, since);
+    Ok(match synced.await? {
+        Some(_) => Ok(false),
+        None => Err("the archive could not supply the covered subtree"),
     })
 }
 
@@ -3000,6 +3075,10 @@ where
     AFut: std::future::Future<Output = Result<Option<Vec<Vec<u8>>>>>,
 {
     use crate::worker_execution::recovery_phase;
+    // Before the archive is asked and the anchor checked: a frame that
+    // materializes during either must end the install, not be undone by it.
+    let since = syncer.shard_height(filter)?;
+    let since = since.as_ref();
     let remote = syncer.get_app_shard_frame(filter, 0).await?;
     let height = |frame: &AppShardFrame| frame.header.as_ref().map_or(0, |h| h.frame_number);
     let anchor = match (local, remote) {
@@ -3008,7 +3087,8 @@ where
         (local, None) => local,
     };
     let Some(anchor) = anchor else {
-        return Ok(match sync_origins(syncer, filter, origin_anchors).await? {
+        let synced = sync_origins(syncer, filter, origin_anchors, since).await?;
+        return Ok(match synced {
             Ok(pinned) => ShardSyncResult::Inherited { pinned },
             Err(reason) => ShardSyncResult::NotReady(reason),
         });
@@ -3042,6 +3122,7 @@ where
                     filter,
                     origin_anchors,
                     refused,
+                    since,
                     &mut attest_base,
                 )
                 .await;
@@ -3076,7 +3157,9 @@ where
     recovery_phase("installing_leaves");
     // The anchor is authenticated and not behind the frame materialized here:
     // a leaf its state lacks is foreign, and one kept fails its roots for good.
-    let removed = syncer.replace_shard_tree(filter, &expected_roots).await?;
+    let removed = syncer
+        .sync_shard_tree_since(filter, &expected_roots, true, since)
+        .await?;
     if let Some(removed @ 1..) = removed {
         tracing::info!(filter = %hex::encode(filter), anchor_frame = height(&anchor), removed,
             "removed records the shard's checkpoint does not have from this worker's store");

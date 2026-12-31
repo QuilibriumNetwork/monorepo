@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use quil_engine::prover_tree_syncer::ShardHeight;
 use quil_hypergraph::addressing::get_bloom_filter_indices;
 use quil_rpc::sync_pace::{PeerPace, Wait, PACE_GIVEN_UP};
 use quil_rpc::{ArchiveClient, RemoteTreeReader};
@@ -244,13 +245,16 @@ impl Drop for ShardInstall {
 
 impl ShardInstall {
     /// Begin a sync of `filter` to the pinned phase `roots`. Ask before the
-    /// first wait of the sync: a frame materialized before this is not seen.
+    /// first wait of the sync: a frame materialized before this is seen only
+    /// from `since`, the height read before `roots` were checked, and
+    /// refuses the sync.
     pub fn begin(
         crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
         filter: &[u8],
         roots: &[Vec<u8>],
         removes: bool,
-    ) -> Self {
+        since: Option<&ShardHeight>,
+    ) -> Result<Self> {
         let bits = (crdt.unified_tree() && filter.len() >= 32 && filter[..32] != PROVER_SHARD)
             .then(|| crdt.canonical_bits_for_filter(filter))
             .flatten();
@@ -267,14 +271,35 @@ impl ShardInstall {
             });
             (bits, roots)
         });
-        Self {
+        let install = Self {
             crdt: crdt.clone(),
             app,
             roots: roots.to_vec(),
             removes,
             began,
             removed: Default::default(),
+        };
+        if install.began.is_some() {
+            if let Some(since) = since {
+                install.refuse_if_moved(since)?;
+            }
         }
+        Ok(install)
+    }
+
+    /// Refuse once a frame of the shard materialized after `since` was read.
+    fn refuse_if_moved(&self, since: &ShardHeight) -> Result<()> {
+        let now = ShardHeight::read(&self.crdt, &since.filter)?;
+        if now == *since {
+            return Ok(());
+        }
+        Err(QuilError::ExecutionUnavailable(format!(
+            "{} from frame {} to frame {} of the shard itself before the install began; retry from \
+             a current checkpoint",
+            quil_hypergraph::crdt::SYNC_PHASE_ADVANCED,
+            since.frame,
+            now.frame
+        )))
     }
 
     /// The pinned roots, for a sync that removes.
