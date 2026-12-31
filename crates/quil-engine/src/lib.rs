@@ -97,6 +97,7 @@ pub mod storage_labels;
 pub mod storage_ledger;
 pub mod storage_readiness;
 pub mod storage_snapshot;
+mod successor_wait;
 pub mod thread_worker;
 pub mod time_reel;
 mod tip_gate;

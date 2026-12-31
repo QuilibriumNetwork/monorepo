@@ -4798,6 +4798,9 @@ pub struct AppConsensusEngine {
     /// last published its seal: the copy lands by
     /// [`crate::seal_follow::SEAL_LANDS_WITHIN`] frames later.
     seal_published_head: Option<u64>,
+    /// This worker's way into its shard's next session, for its log lines
+    /// ([`crate::successor_wait`]).
+    session_start: crate::successor_wait::SessionStart,
     /// Whether the running session's committed status is unreadable.
     session_status_outage: crate::outage::Outage,
     /// The failed reads of the shard's committed GLOBAL tip
@@ -5059,6 +5062,7 @@ impl AppConsensusEngine {
             seal_drain_progress: Default::default(),
             seal_record: Default::default(),
             seal_published_head: None,
+            session_start: Default::default(),
             // Checked every 10 s: three unreadable checks in a row.
             session_status_outage: crate::outage::Outage::begin_after(3),
             committed_tip_reads: crate::committed_tip_reads::TipReadLog::new(
@@ -9898,6 +9902,10 @@ impl AppConsensusEngine {
     /// wait is named; the legacy passive retry stays at debug.
     fn note_start_refused(&mut self, error: &QuilError, now: std::time::Instant) {
         debug!(core_id = self.core_id, %error, "cw retry: app consensus not startable yet");
+        if !self.start_context.awaits_successor && self.start_context.not_seated.is_none() {
+            self.session_start
+                .refused(self.start_context.generation, start_phase(error), now);
+        }
         // A missing journal genesis ends only by the operator's resync.
         if quil_types::consensus::committee_handoff_policy().is_none()
             && !refused_while_joining(error, &self.start_context)
@@ -10815,6 +10823,7 @@ impl AppConsensusEngine {
         // is subscribed locally and a remote subscriber is present. The master
         // sends `CwTransportReady` after that condition becomes true.
         let mut cw_transport_ready = false;
+        self.session_start.connecting(std::time::Instant::now());
         info!(
             core_id = self.core_id,
             filter = hex::encode(&self.filter),
@@ -11097,6 +11106,7 @@ impl AppConsensusEngine {
                         Some(AppEngineMessage::CwTransportReady) => {
                             if !cw_transport_ready {
                                 cw_transport_ready = true;
+                                self.session_start.connected(std::time::Instant::now());
                                 let started = self.start_consensus_cw((bls_signer_factory)()).await;
                                 // A successor's first start may already wait on
                                 // its predecessor's state: its recoveries go first.
@@ -11360,12 +11370,14 @@ impl AppConsensusEngine {
                     }
                 }
 
-                // The GLOBAL state sync a start was refused for completed its
+                // The GLOBAL state sync a start was refused for, or whose view
+                // may show the awaited successor, completed its
                 // install: the next attempt runs now, not at the pace's end
                 // (a successor waited out up to a minute of it at each
                 // session handoff, its committee short of quorum meanwhile).
                 () = self.global_sync_installs.next(),
-                    if self.cw_handle.is_none() && self.start_pace.waits_for_global_sync() =>
+                    if self.cw_handle.is_none()
+                        && next_view_can_start(&self.start_pace, &self.start_context) =>
                 {
                     self.start_pace.global_sync_installed();
                     cw_retry_timer.reset_immediately();
@@ -12211,6 +12223,12 @@ impl AppConsensusEngine {
         let _probe = probe::section(probe::Section::OwnVotes);
         let now = std::time::Instant::now();
         self.log_own_first_vote();
+        if let Some(report) = self.session_start.report(now) {
+            self.log_session_start(
+                &report,
+                "this member has not voted in its committee session yet",
+            );
+        }
         let hosting = self.cw_session.is_some()
             && self.cw_handle.as_ref().is_some_and(|host| !host.is_dead());
         let log = if hosting {
@@ -12226,16 +12244,103 @@ impl AppConsensusEngine {
     /// session host sent it. Called each tick and before a host's count is
     /// dropped: a vote sent since the last tick would be lost with it, and a
     /// later host's logged as the first.
-    fn log_own_first_vote(&self) {
+    fn log_own_first_vote(&mut self) {
         let Some(at) = self.own_votes.first_sent() else {
             return;
         };
+        let started = self
+            .cw_session
+            .as_ref()
+            .and_then(|session| self.session_start.voted(session.generation, at));
+        if let Some(report) = started {
+            self.log_session_start(
+                &report,
+                "this member cast its first vote in its committee session",
+            );
+        }
         crate::own_votes::log_first_vote(self.core_id, &self.filter, at, || {
             (
                 self.execution.snapshot().materialized_frame,
                 self.seat_confirmed_ago(at),
             )
         });
+    }
+
+    /// Say how long each step of this member's start in a session took, with
+    /// the members it heard from since its consensus host started.
+    fn log_session_start(&self, report: &crate::successor_wait::StartReport, what: &'static str) {
+        use crate::successor_wait::Phase;
+        let hosted = self
+            .cw_session
+            .as_ref()
+            .filter(|session| session.generation == report.generation);
+        let members = hosted.map(|session| session.members.len());
+        let heard = hosted.map_or(0, |_| {
+            let heard = self.session_silent.heard.iter();
+            heard.filter(|(any, _)| *any).count()
+        });
+        let seat = match report.retained {
+            Some(true) => "retained",
+            Some(false) => "new",
+            None => "unknown",
+        };
+        info!(core_id = self.core_id, filter = %hex::encode(&self.filter), generation = report.generation, seat,
+            view_secs = report.secs(Phase::View), state_secs = report.secs(Phase::State),
+            history_secs = report.secs(Phase::History), connections_secs = report.secs(Phase::Connections),
+            start_wait_secs = report.secs(Phase::StartWait), members_heard = heard,
+            members = ?members.or(self.start_context.members), "{what}");
+    }
+
+    /// Say how the view of GLOBAL that seated this session's committee came,
+    /// when this worker had waited for it.
+    fn log_successor_view(&mut self, session: &quil_cw_consensus::handoff::Session) {
+        let refresh = crate::global_view_refresh::shared();
+        refresh.forget_pass(&self.filter);
+        let now = std::time::Instant::now();
+        let arrival = self
+            .session_start
+            .hosted(session.generation, now, |frame| refresh.reached(frame));
+        let Some(arrival) = arrival else { return };
+        let secs = |time: Option<Duration>| time.map(|time| time.as_secs());
+        let view = self.global_hypergraph.as_ref().and_then(handoff_view_frame);
+        info!(core_id = self.core_id, filter = %hex::encode(&self.filter), generation = session.generation,
+            authorized_frame = ?arrival.pass, committed_view = ?view,
+            header_to_pull_secs = ?secs(arrival.header_to_pull),
+            header_to_start_secs = ?secs(arrival.header_to_start),
+            pull_reason = arrival.pull_reason, pull_secs = ?secs(arrival.pull),
+            "successor session started from a refreshed GLOBAL view");
+    }
+
+    /// Whether this member sat in a session `session` succeeds, from committed
+    /// GLOBAL state; `None` when that names no predecessor.
+    fn retained_seat(&self, session: &quil_cw_consensus::handoff::Session) -> Option<bool> {
+        use quil_execution::global_intrinsic::handoff;
+        let view = handoff::CommittedView::capture(self.global_hypergraph.as_ref()?).ok()?;
+        let origin = handoff::origin_request(&view, &session.id().ok()?).ok()??;
+        let request = handoff::request(&view, &origin).ok()??;
+        let mut sources = request.sources.iter();
+        Some(sources.any(|source| source.members.contains(&self.local_bls_pubkey)))
+    }
+
+    /// Ask for the committed view that shows `session`'s successor, for a
+    /// member of it that saw it seal (`member`) or a worker only the
+    /// successor seats.
+    fn ask_for_successor(&mut self, session: &quil_cw_consensus::handoff::Session, member: bool) {
+        let Some(head) = self.latest_global_header_frame() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let ask = crate::successor_wait::SuccessorAsk::of(
+            self.global_hypergraph.as_ref(),
+            session,
+            &self.filter,
+            head,
+            self.seal_published_head.filter(|_| member),
+        );
+        self.start_context.awaits_successor = true;
+        self.session_start
+            .awaits(session.generation, member, ask, now);
+        ask.send(&crate::global_view_refresh::shared(), &self.filter, now);
     }
 
     /// Seconds from the GLOBAL frame that confirmed this worker's seat to
@@ -13607,10 +13712,11 @@ impl AppConsensusEngine {
             let my_pk = bls_signer.public_key();
             if !session.members.iter().any(|key| key.as_slice() == my_pk) {
                 let seat = self.local_seat(Some(session));
-                seat.ask_for_successor_view(
-                    &crate::global_view_refresh::shared(),
-                    std::time::Instant::now(),
-                );
+                if seat.awaits_successor() {
+                    self.ask_for_successor(session, false);
+                } else {
+                    self.session_start.unseated();
+                }
                 self.start_context.not_seated = Some(seat);
             }
         }
@@ -13623,26 +13729,24 @@ impl AppConsensusEngine {
                 .is_some_and(|(id, _)| *id == session_id)
             {
                 // The successor activates when GLOBAL applies the seal; this
-                // node sees it only in a refreshed committed view. Start
-                // retries ask often; the refresh takes one a minute.
-                if let Some(head) = self
-                    .global_anchor_store
-                    .get_latest_global_clock_frame()
-                    .ok()
-                    .and_then(|frame| frame.header)
-                    .map(|header| header.frame_number)
-                {
-                    // No earlier than the frame its last copy lands by:
-                    // a view before it cannot show the seal or its part.
-                    crate::global_view_refresh::shared().request(
-                        crate::global_view_refresh::Reason::SealedSessionAwaitsSuccessor,
-                        crate::seal_follow::successor_pull_through(head, self.seal_published_head),
-                        std::time::Instant::now(),
-                    );
-                }
+                // node sees it only in a refreshed committed view, no earlier
+                // than the frame its last copy lands by: a view before it
+                // cannot show the seal or its part. Start retries ask often;
+                // the refresh drops the repeats.
+                self.ask_for_successor(session, true);
                 return Err(QuilError::Consensus(
                     "app committee session is sealed; awaiting its successor".into(),
                 ));
+            }
+            let generation = session.generation;
+            if self.start_context.not_seated.is_none()
+                && self.session_start.unknown_seat(generation)
+            {
+                let retained = self.retained_seat(session);
+                let now = std::time::Instant::now();
+                self.session_start
+                    .enter(generation, crate::successor_wait::Phase::State, now);
+                self.session_start.seat(retained);
             }
             // The execution manager's CRDT is where state, cursor and outgoing
             // history commit together; checkpoints must come from that store.
@@ -14528,6 +14632,9 @@ impl AppConsensusEngine {
                 session = %hex::encode(session.id()?), "app committee session host started");
         }
         self.log_own_first_vote();
+        if let Some(session) = session.as_ref() {
+            self.log_successor_view(session);
+        }
         let ended = match session.as_ref() {
             Some(session) => self.own_votes.restart(
                 sent_votes,
@@ -21991,6 +22098,28 @@ impl StartPace {
     }
 }
 
+/// Whether the next GLOBAL state sync to complete can end what refused the
+/// last start: a sync that was installing, or a view without the successor.
+fn next_view_can_start(pace: &StartPace, context: &StartContext) -> bool {
+    pace.waits_for_global_sync() || context.awaits_successor
+}
+
+/// What a start refused with `error` waits on, for its log line.
+fn start_phase(error: &QuilError) -> crate::successor_wait::Phase {
+    use crate::successor_wait::Phase;
+    if quil_execution::global_intrinsic::handoff::global_sync_in_progress(error)
+        || error
+            .to_string()
+            .contains("app committee session unavailable")
+    {
+        Phase::View
+    } else if predecessor_history_pending(error) || own_history_pending(error) {
+        Phase::History
+    } else {
+        Phase::State
+    }
+}
+
 /// The completions of GLOBAL state sync installs into this engine's GLOBAL
 /// state ([`quil_hypergraph::HypergraphCrdt::sync_completions`]), which end
 /// a start's pace through one ([`StartPace::global_sync_installed`]) and
@@ -22683,26 +22812,17 @@ impl NotSeated {
         })
     }
 
-    /// Ask for an early view of GLOBAL when this worker waits for a successor
-    /// that seats it. Its session's members ask as their session seals; this
-    /// worker holds no such session, and it found its seat only at the next
-    /// periodic pull, up to five minutes after GLOBAL started the successor,
-    /// with the shard short of quorum meanwhile (2 of 6 members, 2026-10-30).
-    /// The same interval and budgets bound the asks of both.
-    fn ask_for_successor_view(
-        &self,
-        refresh: &crate::global_view_refresh::ViewRefresh,
-        now: std::time::Instant,
-    ) -> bool {
+    /// Whether this worker waits for a successor that seats it, and so asks
+    /// for an early view of GLOBAL. Its session's members ask as their session
+    /// seals; this worker holds no such session, and it found its seat only at
+    /// the next periodic pull, up to five minutes after GLOBAL started the
+    /// successor, with the shard short of quorum meanwhile (2 of 6 members,
+    /// 2026-10-30). The same rules and budgets bound the asks of both.
+    fn awaits_successor(&self) -> bool {
         matches!(
             self.awaits_seat(),
             Some(SessionWait::Seal { seats: true, .. })
         ) && self.global_frame > 0
-            && refresh.request(
-                crate::global_view_refresh::Reason::SealedSessionAwaitsSuccessor,
-                crate::seal_follow::successor_pull_through(self.global_frame, None),
-                now,
-            )
     }
 
     fn joining(&self) -> bool {
@@ -22729,6 +22849,8 @@ struct StartContext {
     generation: Option<u64>,
     members: Option<usize>,
     not_seated: Option<NotSeated>,
+    /// Whether it waits for the committed view that shows its successor.
+    awaits_successor: bool,
     /// The session's own frames past its fence, as the fence check found
     /// them, for the state check after it.
     own_chain: crate::app_handoff::HeldOwnChain,
@@ -23270,6 +23392,12 @@ mod start_block_tests {
             })
         };
         let now = std::time::Instant::now();
+        let ask = |seat: &NotSeated, refresh: &ViewRefresh, now| {
+            let through = crate::seal_follow::successor_pull_through(seat.global_frame, None);
+            seat.awaits_successor()
+                && crate::successor_wait::SuccessorAsk::SealFrame { through }
+                    .send(refresh, b"shard", now)
+        };
         for quiet in [
             seat(EffectiveStatus::Active, seats(false)),
             seat(
@@ -23281,7 +23409,7 @@ mod start_block_tests {
         ] {
             let refresh = ViewRefresh::default();
             refresh.enable(60);
-            assert!(!quiet.ask_for_successor_view(&refresh, now));
+            assert!(!ask(&quiet, &refresh, now));
             assert_eq!(
                 refresh.requested(Reason::SealedSessionAwaitsSuccessor),
                 None
@@ -23290,22 +23418,36 @@ mod start_block_tests {
         let refresh = ViewRefresh::default();
         refresh.enable(60);
         let waiting = seat(EffectiveStatus::Active, seats(true));
-        assert!(waiting.ask_for_successor_view(&refresh, now));
+        assert!(ask(&waiting, &refresh, now));
         assert_eq!(
             refresh.requested(Reason::SealedSessionAwaitsSuccessor),
             Some(242),
             "the frame below the head, whose prover root binds the state before it"
         );
         refresh.settle(242);
-        assert!(!waiting.ask_for_successor_view(&refresh, now + SUCCESSOR_INTERVAL / 2));
+        assert!(!ask(&waiting, &refresh, now + SUCCESSOR_INTERVAL / 2));
         assert_eq!(
             refresh.requested(Reason::SealedSessionAwaitsSuccessor),
             None
         );
-        assert!(waiting.ask_for_successor_view(&refresh, now + SUCCESSOR_INTERVAL));
+        assert!(ask(&waiting, &refresh, now + SUCCESSOR_INTERVAL));
         assert_eq!(
             refresh.requested(Reason::SealedSessionAwaitsSuccessor),
             Some(242)
+        );
+    }
+
+    /// A start that waits for its successor's view is retried when a GLOBAL
+    /// state sync completes, not only one refused while a sync installed.
+    #[test]
+    fn a_start_awaiting_its_successor_is_retried_when_a_view_arrives() {
+        let pace = StartPace::default();
+        let mut context = StartContext::default();
+        assert!(!next_view_can_start(&pace, &context));
+        context.awaits_successor = true;
+        assert!(
+            next_view_can_start(&pace, &context),
+            "the new view may show the successor"
         );
     }
 
@@ -34810,6 +34952,72 @@ mod tests {
                 seats: true
             })
         );
+    }
+
+    /// Only a membership change's successor waits for a session pass: a split,
+    /// a merge and a merge with a vacant range keep the ask at the seal's own
+    /// frame.
+    #[tokio::test]
+    async fn only_a_membership_changes_successor_is_asked_for_at_a_session_pass() {
+        use crate::successor_wait::SuccessorAsk;
+        use quil_execution::global_intrinsic::handoff::{self, DesiredCommittee};
+        handoff::set_seal_successor_eligibility_frame_for_thread(Some(9));
+        let parent = vec![0x77; 32];
+        let [left, right] =
+            [false, true].map(|bit| quil_forest::encode_shard_bit_path(&parent, &[bit]));
+        let ask = |sources: &[&Vec<u8>], vacant: &[&Vec<u8>], targets: &[&Vec<u8>], head| {
+            let (engine, _, _, global) = engine_with_session_based_at_seven(0x45);
+            let state = quil_execution::hypergraph_state::HypergraphState::new(global.clone());
+            let own = handoff::head(&state, &engine.filter).unwrap().unwrap();
+            let genesis = quil_crypto::poseidon::hash_bytes_to_32(&[0; 32]).unwrap();
+            for source in sources {
+                let session = quil_cw_consensus::handoff::Session {
+                    filter: source.to_vec(),
+                    generation: 1,
+                    genesis,
+                    base_frame: 0,
+                    authorization: [0; 32],
+                    ..own.clone()
+                };
+                handoff::initialize(&state, 7, &session).unwrap();
+            }
+            let filters = |of: &[&Vec<u8>]| of.iter().map(|filter| filter.to_vec()).collect();
+            let targets = targets.iter().map(|filter| DesiredCommittee {
+                filter: filter.to_vec(),
+                members: own.members.clone(),
+            });
+            let targets = targets.collect();
+            handoff::schedule_with_vacant(&state, 8, filters(sources), filters(vacant), targets)
+                .unwrap();
+            let closing = handoff::head(&state, sources[0]).unwrap().unwrap();
+            state.commit().unwrap();
+            state.abort();
+            let cursor = quil_store::encoding::global_materialized_cursor_key();
+            global.commit_with_global_cursor(8, &cursor).unwrap();
+            SuccessorAsk::of(Some(&global), &closing, sources[0], head, Some(8))
+        };
+        let at_seal = |head| SuccessorAsk::SealFrame {
+            through: crate::seal_follow::successor_pull_through(head, Some(8)),
+        };
+        assert_eq!(
+            ask(&[&parent], &[], &[&parent], 9),
+            SuccessorAsk::Pass {
+                view: 8,
+                landing: 10
+            },
+            "a membership change"
+        );
+        assert_eq!(
+            ask(&[&parent], &[], &[&parent], 8),
+            at_seal(8),
+            "before the frame passes seat successors from"
+        );
+        let split = ask(&[&parent], &[], &[&left, &right], 9);
+        assert_eq!(split, at_seal(9), "a split");
+        let merge = ask(&[&left, &right], &[], &[&parent], 9);
+        assert_eq!(merge, at_seal(9), "a merge");
+        let vacant = ask(&[&left], &[&right], &[&parent], 9);
+        assert_eq!(vacant, at_seal(9), "a merge with a vacant range");
     }
 
     /// Frame `number` of QUIL_TOKEN naming `parent`, without a certificate.

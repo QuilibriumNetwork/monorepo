@@ -476,9 +476,10 @@ async fn settle_verified_sync(
 
 /// The next prover-tree pull: `None` for the periodic one, else the early pull
 /// `refresh` decided on, after which the period restarts. Only a node whose
-/// `refresh` is enabled checks for early pulls. `clock` holds the received
-/// GLOBAL headers and, on a regular node, the cursor of the committed view the
-/// last verified pull recorded.
+/// `refresh` is enabled checks for early pulls; its periodic pull waits for a
+/// session pass it would end just short of (`ViewRefresh::holds`). `clock`
+/// holds the received GLOBAL headers and, on a regular node, the cursor of the
+/// committed view the last verified pull recorded.
 async fn next_prover_tree_pull(
     periodic: &mut tokio::time::Interval,
     check: &mut tokio::time::Interval,
@@ -487,12 +488,25 @@ async fn next_prover_tree_pull(
 ) -> Option<quil_engine::global_view_refresh::EarlyPull> {
     use quil_engine::global_view_refresh::Decision;
     let enabled = refresh.enabled();
+    let latest = || {
+        let frame = clock.get_latest_global_frame().ok()?;
+        frame.header.map(|header| header.frame_number)
+    };
+    let holds = |head: Option<u64>| {
+        enabled && head.is_some_and(|head| refresh.holds(head, std::time::Instant::now()))
+    };
+    // The period ended, and its pull waits for a session pass.
+    let mut held = false;
     loop {
         tokio::select! {
-            _ = periodic.tick() => return None,
+            _ = periodic.tick(), if !held => {
+                if !holds(latest()) {
+                    return None;
+                }
+                held = true;
+            }
             _ = check.tick(), if enabled => {
-                let head = clock.get_latest_global_frame().ok()
-                    .and_then(|frame| frame.header).map(|header| header.frame_number);
+                let head = latest();
                 let view = clock.get_global_materialized_cursor();
                 match refresh.decide(view, head, std::time::Instant::now()) {
                     Decision::Idle => {}
@@ -506,6 +520,9 @@ async fn next_prover_tree_pull(
                     Decision::Exhausted { epoch, wanted, max } => info!(epoch, reason = wanted.reason.as_str(),
                         through = wanted.through, max,
                         "early prover tree syncs used up for this epoch; the periodic sync continues"),
+                }
+                if held && !holds(head) {
+                    return None;
                 }
             }
         }
@@ -7183,7 +7200,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                             };
                             // Running until this pass ends: sessions asking for a
                             // later frame are told the next pull starts after it.
-                            let _pull = early_refresh.pull(anchor.cursor.unwrap_or(0));
+                            let _pull = early_refresh.pull(anchor.cursor.unwrap_or(0), early.map(|early| early.reason));
                             if let Some(frame) = anchor.cursor {
                                 info!(registry_sync, frame = frame.saturating_add(1),
                                     root = hex::encode(&anchor.root),
@@ -8627,7 +8644,7 @@ mod validation_tests {
                 loop {
                     next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock).await;
                     let sync = pulls.fetch_add(1, Ordering::SeqCst) + 1;
-                    let _pull = refresh.pull(2159);
+                    let _pull = refresh.pull(2159, None);
                     reconciles.owe(SyncPass {
                         anchor: cited_anchor(2159),
                         registry_sync: sync,
@@ -9415,6 +9432,43 @@ mod validation_tests {
             .await
             .is_err(),
             "an archive pulls only periodically"
+        );
+    }
+
+    /// The periodic pull, due just short of a session pass a sealed session
+    /// waits for, runs once the pass can be pulled; with no such session it
+    /// runs at the period's end.
+    #[tokio::test(start_paused = true)]
+    async fn the_periodic_pull_waits_for_a_session_pass_it_would_end_just_short_of() {
+        use quil_engine::global_view_refresh::{EarlyPull, Reason};
+        let view = 1281 * quil_types::consensus::epoch_length_frames();
+        let pass = quil_engine::global_view_refresh::next_pass(view, 0);
+        let refresh = early_refresh(true);
+        let clock = early_pull_clock(pass, view);
+        let period = std::time::Duration::from_secs(300);
+        let mut periodic = tokio::time::interval(period);
+        periodic.tick().await;
+        let mut check = tokio::time::interval(std::time::Duration::from_secs(5));
+        assert!(refresh.request_pass(b"shard", view, 0));
+        let short = tokio::time::timeout(
+            period + std::time::Duration::from_secs(30),
+            next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock),
+        )
+        .await;
+        assert!(short.is_err(), "held for the pass: {short:?}");
+        let bound = early_pull_clock(pass + 1, view);
+        assert_eq!(
+            next_prover_tree_pull(&mut periodic, &mut check, &refresh, &bound).await,
+            Some(EarlyPull {
+                reason: Reason::SealedSessionAwaitsSuccessor,
+                through: pass
+            })
+        );
+        refresh.forget_pass(b"shard");
+        assert_eq!(
+            next_prover_tree_pull(&mut periodic, &mut check, &refresh, &clock).await,
+            None,
+            "no session waits"
         );
     }
 

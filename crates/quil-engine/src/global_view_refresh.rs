@@ -10,13 +10,13 @@
 //!
 //! [`ViewRefresh`] lets the sync task pull early: when the GLOBAL head has
 //! passed an epoch boundary the committed view has not, when a seal arrives
-//! whose closing request the view lacks, and (at most every
-//! [`SUCCESSOR_INTERVAL`]) while a sealed session awaits its successor, also
-//! for a worker the closing session does not seat and the successor does, and
-//! while a hash storage proof record this node waits for is not in its view:
-//! its shard's snapshot, which a renewal encodes, its own registration, which
-//! it seals, the frames a settlement proves (all recorded by its window's
-//! start), or a seal or settlement it sent (its proposals commit roots only
+//! whose closing request the view lacks, while a sealed session awaits its
+//! successor, also for a worker the closing session does not seat and the
+//! successor does (the `successor_wait` module), and while a hash storage
+//! proof record this node waits for is not in its view: its shard's
+//! snapshot, which a renewal encodes, its own registration, which it seals,
+//! the frames a settlement proves (all recorded by its window's start), or
+//! a seal or settlement it sent (its proposals commit roots only
 //! once it sees its seal), and after this node's operator sends a prover
 //! operation, whose outcome the node and its operator read from this view. Early
 //! pulls are capped per epoch, with sub-caps for seals and successors; they
@@ -25,10 +25,17 @@
 //!
 //! A request the head can serve is not held back by later ones it cannot
 //! serve yet: up to [`EARLIER_PER_EPOCH`] pulls an epoch go for it at once.
+//!
+//! GLOBAL seats the successor of a membership change only at a session pass,
+//! every [`SESSION_PASS_FRAMES`]. Such a wait names its pass
+//! ([`ViewRefresh::request_pass`]), and a storage or periodic pull that would
+//! end just short of it waits for it ([`ViewRefresh::holds`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use quil_execution::global_intrinsic::handoff::schedule::SESSION_PASS_FRAMES;
 
 /// Idle time between the end of a pull and the start of an early one. A seal
 /// waiting for its vote skips it once for each frame it needs, whichever
@@ -51,8 +58,8 @@ pub const SUCCESSOR_PER_EPOCH: u32 = 12;
 /// epoch's boundary and successors.
 pub const SEAL_PER_EPOCH: u32 = 8;
 
-/// Shortest time between two requests of sealed sessions awaiting their
-/// successors (they ask on every start retry).
+/// Shortest time between two requests of sealed sessions awaiting successors
+/// that activate in the seal's own frame (they ask on every start retry).
 pub const SUCCESSOR_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Of [`MAX_PER_EPOCH`], the pulls hash storage proof records may use: a
@@ -74,12 +81,32 @@ pub const OPERATOR_PER_EPOCH: u32 = 4;
 /// more read from an archive.
 pub const EARLIER_PER_EPOCH: u32 = 4;
 
+/// The successors' place in [`State::reported`].
+const SUCCESSORS_SPENT: usize = 1;
+
 /// Frames one reason keeps waiting at most; past them, the highest two become
 /// one.
 const MAX_WAITING: usize = 64;
 
 /// How often the sync task checks whether an early pull is due.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A pull usually ends within this. A storage or periodic pull that would
+/// start short of a waited session pass by less would still run when the pass
+/// can be pulled, so it waits for the pass instead ([`ViewRefresh::holds`]).
+pub const USUAL_PULL: Duration = Duration::from_secs(40);
+
+/// Longest a pull waits for one session pass, however slow GLOBAL's frames
+/// are; the pull that reaches the pass serves it too. No storage deadline is
+/// that near: a record may settle over most of the next epoch, its senders
+/// repeat what they miss for minutes, and all of them already bear the
+/// periodic pull's interval.
+pub const HOLD_LIMIT: Duration = Duration::from_secs(60);
+
+/// GLOBAL heads and pulls kept for the start line of a successor session
+/// ([`ViewRefresh::reached`]).
+const KEPT_HEADS: usize = 64;
+const KEPT_PULLS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
@@ -123,6 +150,14 @@ impl Reason {
             Self::OperatorOpSent => "an operator's prover operation sent",
         }
     }
+}
+
+/// The first session pass at or after `landing` that a view at `view` does
+/// not hold.
+pub fn next_pass(view: u64, landing: u64) -> u64 {
+    landing
+        .max(view.saturating_add(1))
+        .next_multiple_of(SESSION_PASS_FRAMES)
 }
 
 /// An early pull: why, and the GLOBAL frame the committed view must reach
@@ -183,6 +218,30 @@ impl Waiting {
     }
 }
 
+/// A pull of the GLOBAL view, for the start line of a successor session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PullRecord {
+    /// The GLOBAL frame it reaches.
+    pub reach: u64,
+    /// Why it ran early; `None` for the periodic pull.
+    pub reason: Option<Reason>,
+    pub started: Instant,
+    /// `None` while it runs.
+    pub ended: Option<Instant>,
+    /// Whether the committed view reached its frame.
+    pub held: bool,
+}
+
+/// How the committed view came to hold a GLOBAL frame
+/// ([`ViewRefresh::reached`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reached {
+    /// When this node saw the header after that frame, whose prover root binds
+    /// the state a pull must reach.
+    pub header: Option<Instant>,
+    pub pull: Option<PullRecord>,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// Set once this process's sync task honours requests.
@@ -192,6 +251,14 @@ struct State {
     seal: Option<u64>,
     successor: Waiting,
     successor_asked: Option<Instant>,
+    /// The session pass each shard's sealed session waits for, by the shard.
+    passes: BTreeMap<Vec<u8>, u64>,
+    /// The pass storage and periodic pulls last waited for, and since when.
+    hold: Option<(u64, Instant)>,
+    /// When this node first saw each recent GLOBAL head.
+    heads: BTreeMap<u64, Instant>,
+    /// The latest pulls, oldest first.
+    pulls: VecDeque<PullRecord>,
     storage: Waiting,
     operator: Waiting,
     /// The frame the pull in progress reaches.
@@ -217,6 +284,49 @@ struct State {
     registry_pulled: bool,
     /// The highest committed view seen ([`ViewRefresh::committed_view`]).
     committed: Option<u64>,
+}
+
+impl State {
+    fn note_head(&mut self, frame: u64, now: Instant) {
+        self.heads.entry(frame).or_insert(now);
+        if self.heads.len() > KEPT_HEADS {
+            self.heads.pop_first();
+        }
+    }
+
+    /// The highest waited pass past `view` that a pull reaching `reach` serves.
+    fn pass_due(&self, view: u64, reach: u64) -> Option<u64> {
+        self.passes
+            .values()
+            .copied()
+            .filter(|pass| *pass > view && *pass <= reach)
+            .max()
+    }
+
+    /// Whether a pull reaching `reach` waits for the next waited pass
+    /// ([`USUAL_PULL`]), for [`HOLD_LIMIT`] from the first pull that asks.
+    /// Passes are further apart than a hold reaches back, so each is waited
+    /// for once.
+    fn holds(&mut self, reach: u64, now: Instant) -> bool {
+        let next = self.passes.values().copied().filter(|p| *p > reach).min();
+        let Some(pass) = next else {
+            return false;
+        };
+        let short = Duration::from_millis(
+            quil_types::consensus::ideal_frame_time_ms().saturating_mul(pass - reach),
+        );
+        if short >= USUAL_PULL {
+            return false;
+        }
+        let since = match self.hold {
+            Some((held, since)) if held == pass => since,
+            _ => {
+                self.hold = Some((pass, now));
+                now
+            }
+        };
+        now.saturating_duration_since(since) < HOLD_LIMIT
+    }
 }
 
 /// The sync task's early-pull state, shared with the sessions that ask.
@@ -312,6 +422,59 @@ impl ViewRefresh {
                     && (gap_over || state.seal > state.seal_skipped)))
     }
 
+    /// Ask for a pull whose committed view holds the session pass at which
+    /// GLOBAL can seat the successor of `shard`'s sealed session: the first at
+    /// or after `landing`, the frame the seal lands by, that `view`, the
+    /// committed view the asker read, does not hold. The shard's earlier ask
+    /// stands until a view holds its pass; a view that does without the
+    /// successor then leads to the next pass. Returns whether the ask is new.
+    pub fn request_pass(&self, shard: &[u8], view: u64, landing: u64) -> bool {
+        let pass = next_pass(view, landing);
+        let mut state = self.lock();
+        let held = state.committed.map_or(view, |seen| seen.max(view));
+        if state.epoch_length.is_none()
+            || pass <= held
+            || state.passes.get(shard).is_some_and(|asked| *asked > held)
+        {
+            // A view newer than the asker's holds the pass: its next look
+            // shows whether the successor is there.
+            return false;
+        }
+        state.passes.insert(shard.to_vec(), pass);
+        true
+    }
+
+    /// `shard`'s successor started: it waits for no pass any more.
+    pub fn forget_pass(&self, shard: &[u8]) {
+        self.lock().passes.remove(shard);
+    }
+
+    /// Whether a storage or periodic pull at `now`, with GLOBAL at `head`,
+    /// waits for the pass a sealed session waits for, because it would end
+    /// just short of it: at most [`HOLD_LIMIT`] once a pass.
+    pub fn holds(&self, head: u64, now: Instant) -> bool {
+        self.lock().holds(head.saturating_sub(1), now)
+    }
+
+    /// This node saw GLOBAL's header `frame` at `now`.
+    pub fn note_head(&self, frame: u64, now: Instant) {
+        self.lock().note_head(frame, now);
+    }
+
+    /// How the committed view came to hold GLOBAL `frame`: the first pull that
+    /// reached it, else the one now running for it.
+    pub fn reached(&self, frame: u64) -> Reached {
+        let state = self.lock();
+        let reaching = |held: bool| {
+            let mut pulls = state.pulls.iter().copied();
+            pulls.find(|pull| pull.reach >= frame && (pull.held || !held))
+        };
+        Reached {
+            header: state.heads.get(&frame.saturating_add(1)).copied(),
+            pull: reaching(true).or_else(|| reaching(false)),
+        }
+    }
+
     /// This process's prover registry now reflects the state after GLOBAL
     /// `frame`: the cursor a verified pull recorded, noted once the registry
     /// was refreshed from that pull. Never moves back.
@@ -354,7 +517,10 @@ impl ViewRefresh {
         match reason {
             Reason::EpochBoundary => None,
             Reason::SealBeforeClosingRequest => state.seal,
-            Reason::SealedSessionAwaitsSuccessor => state.successor.highest(),
+            Reason::SealedSessionAwaitsSuccessor => {
+                let pass = state.passes.values().copied().max();
+                state.successor.highest().max(pass)
+            }
             Reason::StorageRecordAwaited => state.storage.highest(),
             Reason::OperatorOpSent => state.operator.highest(),
         }
@@ -366,7 +532,11 @@ impl ViewRefresh {
         let waiting = match reason {
             Reason::EpochBoundary => return Vec::new(),
             Reason::SealBeforeClosingRequest => return state.seal.into_iter().collect(),
-            Reason::SealedSessionAwaitsSuccessor => &state.successor,
+            Reason::SealedSessionAwaitsSuccessor => {
+                let mut all = state.successor.0.clone();
+                all.extend(state.passes.values());
+                return all.into_iter().collect();
+            }
             Reason::StorageRecordAwaited => &state.storage,
             Reason::OperatorOpSent => &state.operator,
         };
@@ -380,6 +550,10 @@ impl ViewRefresh {
         state.committed = Some(state.committed.map_or(view, |seen| seen.max(view)));
         state.seal = state.seal.filter(|through| *through > view);
         state.successor.settle(view);
+        state.passes.retain(|_, pass| *pass > view);
+        if let Some(pull) = state.pulls.back_mut() {
+            pull.held |= pull.reach <= view;
+        }
         state.storage.settle(view);
         state.operator.settle(view);
     }
@@ -394,12 +568,32 @@ impl ViewRefresh {
         let mut state = self.lock();
         state.running = None;
         state.last_end = Some(now);
+        if let Some(pull) = state.pulls.back_mut() {
+            pull.ended.get_or_insert(now);
+        }
     }
 
-    /// [`Self::begin`], ended when the guard drops.
-    pub fn pull(self: &Arc<Self>, reach: u64) -> PullGuard {
+    /// [`Self::begin`] a pull for `reason` (`None`: the periodic one), ended
+    /// when the guard drops.
+    pub fn pull(self: &Arc<Self>, reach: u64, reason: Option<Reason>) -> PullGuard {
         self.begin(reach);
+        self.record_pull(reach, reason, Instant::now());
         PullGuard(self.clone())
+    }
+
+    /// A pull reaching `reach` started at `now`, for [`Self::reached`].
+    fn record_pull(&self, reach: u64, reason: Option<Reason>, now: Instant) {
+        let mut state = self.lock();
+        if state.pulls.len() == KEPT_PULLS {
+            state.pulls.pop_front();
+        }
+        state.pulls.push_back(PullRecord {
+            reach,
+            reason,
+            started: now,
+            ended: None,
+            held: false,
+        });
     }
 
     /// Whether an early pull should start now. `view` is the committed view's
@@ -417,6 +611,7 @@ impl ViewRefresh {
             return Decision::Idle;
         };
         state.committed = Some(state.committed.map_or(view, |seen| seen.max(view)));
+        state.note_head(head, now);
         let reach = head.saturating_sub(1);
         if state.running.is_some() || reach <= view {
             return Decision::Idle;
@@ -433,6 +628,13 @@ impl ViewRefresh {
             state.reported = [false; 5];
         }
         let boundary = epoch * length;
+        let gap_over = state
+            .last_end
+            .is_none_or(|end| now.saturating_duration_since(end) >= MIN_GAP);
+        // A spent budget is reported once; then the epoch's other pulls go on.
+        let pass_due = state.pass_due(view, reach).filter(|_| {
+            state.successor_used < SUCCESSOR_PER_EPOCH || !state.reported[SUCCESSORS_SPENT]
+        });
         let pending =
             |slot: Option<u64>| slot.filter(|through| *through > view && *through <= reach);
         let earlier_left = state.earlier_used < EARLIER_PER_EPOCH;
@@ -449,13 +651,20 @@ impl ViewRefresh {
                 reason: Reason::SealBeforeClosingRequest,
                 through,
             }
+        } else if let Some(through) = pass_due {
+            EarlyPull {
+                reason: Reason::SealedSessionAwaitsSuccessor,
+                through,
+            }
         } else if let Some((through, later)) = due(&state.successor) {
             earlier = later;
             EarlyPull {
                 reason: Reason::SealedSessionAwaitsSuccessor,
                 through,
             }
-        } else if let Some((through, later)) = due(&state.storage) {
+        } else if let Some((through, later)) =
+            due(&state.storage).filter(|_| !gap_over || !state.holds(reach, now))
+        {
             earlier = later;
             EarlyPull {
                 reason: Reason::StorageRecordAwaited,
@@ -478,9 +687,6 @@ impl ViewRefresh {
                     .seal_skipped
                     .map_or(true, |skipped| *through > skipped)
         });
-        let gap_over = state
-            .last_end
-            .map_or(true, |end| now.saturating_duration_since(end) >= MIN_GAP);
         if !gap_over && seal_skip.is_none() {
             return Decision::Idle;
         }
@@ -498,7 +704,7 @@ impl ViewRefresh {
             Some((0, MAX_PER_EPOCH))
         } else if successor && state.successor_used >= SUCCESSOR_PER_EPOCH {
             state.successor = Waiting::default();
-            Some((1, SUCCESSOR_PER_EPOCH))
+            Some((SUCCESSORS_SPENT, SUCCESSOR_PER_EPOCH))
         } else if seal && state.seal_used >= SEAL_PER_EPOCH {
             state.seal = None;
             Some((2, SEAL_PER_EPOCH))
@@ -1337,5 +1543,176 @@ mod tests {
             refresh.decide(Some(922315), Some(922322), ended + Duration::from_secs(1)),
             pull(Reason::EpochBoundary, 922320),
         );
+    }
+
+    const STORAGE: Reason = Reason::StorageRecordAwaited;
+
+    /// A pull for a storage record that would end just short of a session pass
+    /// a sealed session waits for waits for the pass, and one pull serves both.
+    #[test]
+    fn a_storage_pull_waits_for_a_session_pass_it_would_end_just_short_of() {
+        let refresh = enabled();
+        let now = Instant::now();
+        assert!(refresh.request_pass(b"shard", 1000, 0));
+        assert!(refresh.request(STORAGE, 1003, now));
+        assert_eq!(
+            refresh.decide(Some(1000), Some(1007), now),
+            Decision::Idle,
+            "two frames short of the pass"
+        );
+        assert!(refresh.holds(1008, now), "the periodic pull waits as well");
+        assert!(!refresh.holds(1009, now), "a pull now reaches the pass");
+        assert_eq!(
+            refresh.decide(Some(1000), Some(1009), now + Duration::from_secs(22)),
+            pull(SUCCESSOR, 1008)
+        );
+        refresh.settle(1008);
+        assert_eq!(refresh.requested(STORAGE), None);
+    }
+
+    /// A pull that can end before the pass is pullable goes at once.
+    #[test]
+    fn a_storage_pull_far_short_of_a_waited_pass_runs() {
+        let refresh = enabled();
+        let now = Instant::now();
+        assert!(refresh.request_pass(b"shard", 1000, 0));
+        assert!(refresh.request(STORAGE, 1003, now));
+        assert_eq!(
+            refresh.decide(Some(1000), Some(1004), now),
+            pull(STORAGE, 1003)
+        );
+    }
+
+    #[test]
+    fn a_storage_pull_runs_at_once_when_no_session_waits_for_a_pass() {
+        let refresh = enabled();
+        let now = Instant::now();
+        assert!(refresh.request(STORAGE, 1003, now));
+        assert!(refresh.request_pass(b"shard", 1000, 0));
+        refresh.forget_pass(b"shard");
+        assert!(!refresh.holds(1007, now));
+        assert_eq!(
+            refresh.decide(Some(1000), Some(1007), now),
+            pull(STORAGE, 1003),
+            "nothing waits for the pass"
+        );
+    }
+
+    /// With GLOBAL's frames stopped short of the pass, the pull runs once its
+    /// hold ends, and that pass holds no other.
+    #[test]
+    fn a_storage_pull_held_for_a_pass_runs_when_its_hold_ends() {
+        let refresh = enabled();
+        let now = Instant::now();
+        assert!(refresh.request_pass(b"shard", 1000, 0));
+        assert!(refresh.request(STORAGE, 1003, now));
+        let decide = |now| refresh.decide(Some(1000), Some(1007), now);
+        assert_eq!(decide(now), Decision::Idle);
+        assert_eq!(
+            decide(now + HOLD_LIMIT - Duration::from_secs(1)),
+            Decision::Idle
+        );
+        assert_eq!(
+            decide(now + HOLD_LIMIT),
+            pull(STORAGE, 1003),
+            "the hold is over"
+        );
+        assert!(!refresh.holds(1008, now + HOLD_LIMIT));
+    }
+
+    /// A view that holds the pass without the successor leads to one ask for
+    /// the next pass, however often the session asks.
+    #[test]
+    fn a_pass_without_the_successor_leads_to_the_next_pass_once() {
+        let refresh = enabled();
+        let now = Instant::now();
+        assert!(refresh.request_pass(b"shard", 1000, 1003));
+        assert!(!refresh.request_pass(b"shard", 1000, 1003));
+        assert_eq!(refresh.requested(SUCCESSOR), Some(1008));
+        assert_eq!(
+            refresh.decide(Some(1000), Some(1009), now),
+            pull(SUCCESSOR, 1008)
+        );
+        refresh.settle(1008);
+        refresh.end(now);
+        assert!(
+            !refresh.request_pass(b"shard", 1000, 1003),
+            "an asker that has not read the new view yet"
+        );
+        assert_eq!(refresh.requested(SUCCESSOR), None);
+        assert!(refresh.request_pass(b"shard", 1008, 0));
+        assert!(!refresh.request_pass(b"shard", 1008, 0));
+        assert_eq!(refresh.requested(SUCCESSOR), Some(1016), "the next pass");
+        assert_eq!(
+            refresh.decide(Some(1008), Some(1010), now + MIN_GAP),
+            Decision::Idle,
+            "nothing to pull before it"
+        );
+    }
+
+    /// Passes use the successors' pulls; past those, the epoch's other pulls
+    /// go on.
+    #[test]
+    fn waited_passes_stay_within_the_successors_pulls() {
+        let refresh = enabled();
+        let mut now = Instant::now();
+        let mut view = 1000;
+        for _ in 0..SUCCESSOR_PER_EPOCH {
+            assert!(refresh.request_pass(b"shard", view, 0));
+            assert_eq!(
+                refresh.decide(Some(view), Some(view + 9), now),
+                pull(SUCCESSOR, view + 8)
+            );
+            view += 8;
+            refresh.settle(view);
+            refresh.end(now);
+            now += MIN_GAP;
+        }
+        assert!(refresh.request_pass(b"shard", view, 0));
+        assert!(refresh.request(STORAGE, view + 1, now));
+        assert!(matches!(
+            refresh.decide(Some(view), Some(view + 9), now),
+            Decision::Exhausted {
+                max: SUCCESSOR_PER_EPOCH,
+                ..
+            }
+        ));
+        assert_eq!(
+            refresh.decide(Some(view), Some(view + 9), now),
+            pull(STORAGE, view + 1),
+            "the epoch's other pulls go on"
+        );
+    }
+
+    /// The start line of a successor names the first pull whose view reached
+    /// its pass, and when the header after the pass was first seen.
+    #[test]
+    fn a_reached_frame_names_the_pull_that_brought_it() {
+        let refresh = enabled();
+        let now = Instant::now();
+        let at = |secs| now + Duration::from_secs(secs);
+        refresh.note_head(1009, at(1));
+        refresh.note_head(1009, at(5));
+        for (reach, reason, start) in [(1007, None, 0), (1008, Some(SUCCESSOR), 40)] {
+            refresh.record_pull(reach, reason, at(start));
+            refresh.settle(reach);
+            refresh.end(at(start + 20));
+        }
+        refresh.record_pull(1015, None, at(80));
+        assert_eq!(
+            refresh.reached(1008),
+            Reached {
+                header: Some(at(1)),
+                pull: Some(PullRecord {
+                    reach: 1008,
+                    reason: Some(SUCCESSOR),
+                    started: at(40),
+                    ended: Some(at(60)),
+                    held: true,
+                }),
+            },
+            "the header's first sight and the first pull to reach it"
+        );
+        assert_eq!(refresh.reached(1020).pull, None);
     }
 }
