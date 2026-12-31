@@ -18,10 +18,18 @@ const APP: [u8; 32] = [2; 32];
 /// List `(phase, bit path)` as interrupted downloads of `past`'s shard, as
 /// a sync does: phase, bit length and packed bits of each.
 fn list_incomplete(past: &PastFence, scopes: &[(u8, &[bool])]) {
-    let app: [u8; 32] = past.filter.as_slice().try_into().unwrap();
+    list_incomplete_in(&past._clock_db, &past.filter, scopes);
+    assert!(
+        scopes.is_empty() || past.shard.sync_incomplete(&past.filter, &[]).unwrap(),
+        "tip_restart_setup: listed"
+    );
+}
+
+/// [`list_incomplete`] for the application `app` in `db`.
+fn list_incomplete_in(db: &quil_store::RocksDb, app: &[u8], scopes: &[(u8, &[bool])]) {
     let mut key = b"quil/forest-sync/incomplete/v1/".to_vec();
     key.extend_from_slice(&32u16.to_be_bytes());
-    key.extend_from_slice(&past.filter);
+    key.extend_from_slice(app);
     let mut value = Vec::new();
     for (phase, bits) in scopes {
         value.push(*phase);
@@ -32,14 +40,10 @@ fn list_incomplete(past: &PastFence, scopes: &[(u8, &[bool])]) {
         }
         value.extend_from_slice(&packed);
     }
-    let store = quil_store::RocksHypergraphStore::new(past._clock_db.inner());
+    let store = quil_store::RocksHypergraphStore::new(db.inner());
     let txn = store.new_transaction(false).unwrap();
     txn.set(&key, &value).unwrap();
     txn.commit().unwrap();
-    assert!(
-        scopes.is_empty() || past.shard.sync_incomplete(&app, &[]).unwrap(),
-        "tip_restart_setup: listed"
-    );
 }
 
 /// A worker on `past`'s stores as a restart leaves it: nothing in memory,
@@ -1424,6 +1428,38 @@ async fn a_start_leaves_the_state_of_a_materialized_frame() {
         "COMMITTED-STATE-RESEEDED"
     );
     assert_eq!(roots_of(&fresh, &APP), before, "COMMITTED-ROOTS-CHANGED");
+}
+
+/// A download of the shard that stopped midway left state no seed wrote: a
+/// start leaves its roots for the sync that finishes it.
+#[tokio::test]
+async fn a_start_leaves_the_state_of_an_unfinished_download() {
+    let fresh = seeded_after_the_conversion();
+    list_incomplete_in(&fresh.db, &APP, &[(0, &[])]);
+    assert!(fresh.own.sync_incomplete(&APP, &[]).unwrap(), "seed_setup");
+    let before = roots_of(&fresh, &APP);
+    start_past_cutover(&fresh, &APP, &master_store(&[(1, b"low")]));
+    assert_eq!(roots_of(&fresh, &APP), before, "DOWNLOAD-ROOTS-CHANGED");
+}
+
+/// Once GLOBAL committed a frame of the shard, a start leaves the roots of a
+/// store that holds none: that frame's state comes from an archive.
+#[tokio::test]
+async fn a_start_leaves_a_seeded_store_once_global_committed_a_frame() {
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    assert_eq!(past.filter, APP, "seed_setup");
+    let fresh = seeded_after_the_conversion();
+    let before = roots_of(&fresh, &APP);
+    let master = master_store(&[(1, b"low")]);
+    let (mut engine, _base) = fresh.engine(APP.to_vec(), Some(past.global.clone()), &master);
+    engine.seed_from_storage_source();
+    assert!(!engine.seed_due, "seed_setup: GLOBAL's view was read");
+    assert_eq!(
+        roots_of(&fresh, &APP),
+        before,
+        "ROOTS-OF-A-RUN-SHARD-CHANGED"
+    );
 }
 
 /// A store an earlier build converted while empty has the other members'
