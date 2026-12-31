@@ -342,6 +342,9 @@ fn a_head_that_does_not_read_is_not_an_empty_store() {
     node.db.inner().put(&key, b"\xff").unwrap();
     assert!(node.v5().is_err(), "a step was skipped on an unread head");
     assert!(node.consolidate().is_err());
+    node.db.inner().delete(&key).unwrap();
+    assert!(node.v5().is_err(), "a step was skipped on a missing head");
+    assert!(node.consolidate().is_err());
     node.db.inner().put(&key, &stored).unwrap();
     assert!(node.v5().unwrap());
 }

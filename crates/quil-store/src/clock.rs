@@ -531,10 +531,10 @@ impl RocksClockStore {
     }
 
     /// Whether the header is all this store holds of the frame at `height`:
-    /// it is below the request-retention boundary.
+    /// it is below the request-retention boundary. No where that does not
+    /// read: both callers then store the frame they have again.
     fn keeps_header_alone_at(&self, height: u64) -> bool {
-        self.global_requests_retained_from()
-            .is_some_and(|from| height < from)
+        matches!(self.global_requests_boundary(), Ok(Some(from)) if height < from)
     }
 
     /// Whether `stored`, read from this store, is `frame` as far as the
@@ -831,7 +831,7 @@ impl RocksClockStore {
     ) -> std::result::Result<(), StoreFrameError> {
         let header = Self::storable_header(frame)?;
         let frame_number = header.frame_number;
-        if self.lacks_kept_body(frame) {
+        if self.lacks_kept_body(frame)? {
             self.put_global_header_apart(header)?;
             return Err(StoreFrameError::HeaderOnly);
         }
@@ -900,8 +900,7 @@ impl RocksClockStore {
                 &Self::request_rows_end(frame_number),
             )?;
             let retained = encoding::clock_global_requests_retained_index();
-            if let Some(from) =
-                Self::raised_boundary(self.read_u64_index_checked(&retained)?, frame_number)
+            if let Some(from) = Self::raised_boundary(self.read_u64_index(&retained)?, frame_number)
             {
                 t.set(&retained, &from.to_be_bytes())?;
             }
@@ -932,7 +931,7 @@ impl RocksClockStore {
         frame: &global::GlobalFrame,
     ) -> std::result::Result<(), StoreFrameError> {
         let header = Self::storable_header(frame)?;
-        if self.lacks_kept_body(frame) {
+        if self.lacks_kept_body(frame)? {
             self.put_global_header_apart(header)?;
             return Err(StoreFrameError::HeaderOnly);
         }
@@ -1000,9 +999,7 @@ impl RocksClockStore {
             // Read or fail: a boundary lowered here would have the records
             // above it read as whole.
             let retained = encoding::clock_global_requests_retained_index();
-            if let Some(from) =
-                Self::raised_boundary(self.read_u64_index_checked(&retained)?, height)
-            {
+            if let Some(from) = Self::raised_boundary(self.read_u64_index(&retained)?, height) {
                 batch.put(retained, from.to_be_bytes());
             }
         } else {
@@ -1081,12 +1078,15 @@ impl RocksClockStore {
     /// never received the bundles stores such a frame. A body only partly
     /// present is the frame validators' to refuse: the store cannot
     /// recompute the root.
-    fn lacks_kept_body(&self, frame: &global::GlobalFrame) -> bool {
-        lacks_its_requests(frame)
-            && frame.header.as_ref().is_some_and(|header| {
-                self.global_requests_retained_from()
-                    .is_none_or(|from| header.frame_number >= from)
-            })
+    fn lacks_kept_body(&self, frame: &global::GlobalFrame) -> Result<bool> {
+        let Some(header) = frame.header.as_ref().filter(|_| lacks_its_requests(frame)) else {
+            return Ok(false);
+        };
+        // A damaged boundary counts as none: the header is kept apart, which
+        // claims no body.
+        Ok(self
+            .requests_boundary_to_write()?
+            .is_none_or(|from| header.frame_number >= from))
     }
 
     /// Keep `header`, of a frame whose body this store keeps but never
@@ -1146,7 +1146,7 @@ impl RocksClockStore {
     /// uses [`Self::keep_worker_global_headers_only`].
     pub fn keep_global_headers_only(&self) -> Result<()> {
         let _writes = self.global_memory.lock_writes("GLOBAL headers-only mark");
-        if self.global_requests_retained_from() == Some(u64::MAX) {
+        if self.requests_boundary_to_write()? == Some(u64::MAX) {
             return Ok(());
         }
         // A cursor that does not read is no mark's leave to delete bodies.
@@ -1166,7 +1166,7 @@ impl RocksClockStore {
     /// committee session reads need it.
     pub fn keep_worker_global_headers_only(&self) -> Result<()> {
         let _writes = self.global_memory.lock_writes("GLOBAL headers-only mark");
-        if self.global_requests_retained_from() == Some(u64::MAX) {
+        if self.requests_boundary_to_write()? == Some(u64::MAX) {
             return Ok(());
         }
         self.mark_global_headers_only()
@@ -1432,6 +1432,8 @@ impl RocksClockStore {
     ) -> Result<()> {
         let key = encoding::clock_quorum_certificate_key(qc.rank, filter);
         let data = qc.encode_to_vec();
+        let latest_key = encoding::clock_quorum_certificate_latest_index(filter);
+        let current = self.read_u64_index_to_write(&latest_key)?;
 
         if let Some(txn) = txn {
             txn.set(&key, &data)?;
@@ -1445,8 +1447,6 @@ impl RocksClockStore {
         // the very first stored QC (genesis at rank 0) actually sets
         // the index — `> unwrap_or(0)` collapses "no QC yet" to "rank
         // is 0" and silently drops the update for rank-0 genesis.
-        let latest_key = encoding::clock_quorum_certificate_latest_index(filter);
-        let current = self.read_u64_index(&latest_key);
         if current.is_none() || qc.rank > current.unwrap() {
             let val = qc.rank.to_be_bytes();
             if let Some(txn) = txn {
@@ -1468,7 +1468,7 @@ impl RocksClockStore {
     ) -> Result<global::QuorumCertificate> {
         let latest_key = encoding::clock_quorum_certificate_latest_index(filter);
         let rank = self
-            .read_u64_index(&latest_key)
+            .read_u64_index(&latest_key)?
             .ok_or_else(|| QuilError::NotFound("no quorum certificates stored".into()))?;
 
         let key = encoding::clock_quorum_certificate_key(rank, filter);
@@ -1776,24 +1776,25 @@ impl RocksClockStore {
             .map_err(|e| QuilError::Store(e.to_string()))
     }
 
-    fn read_u64_index(&self, key: &[u8]) -> Option<u64> {
-        self.db
-            .get(key)
-            .ok()?
-            .filter(|v| v.len() == 8)
-            .map(|v| u64::from_be_bytes(v[..8].try_into().unwrap()))
-    }
-
-    /// Like `read_u64_index` but distinguishes a genuine absence (`Ok(None)`)
-    /// from a DB read error (`Err`). Write paths that decide whether to
-    /// overwrite the latest/earliest cursor MUST use this: swallowing a
-    /// transient read error as `None` makes `update_latest` true and
-    /// overwrites the index with a lower frame number, regressing the cursor.
-    fn read_u64_index_checked(&self, key: &[u8]) -> Result<Option<u64>> {
+    /// The number `key` holds, `None` where it holds none. A failed read is
+    /// an error: taken for none, a reader answered as from a fresh store and
+    /// a writer put a lower number over the stored one.
+    fn read_u64_index(&self, key: &[u8]) -> Result<Option<u64>> {
         self.db
             .get(key)
             .map(Self::decode_u64_index)
             .map_err(|e| QuilError::Store(e.to_string()))
+    }
+
+    /// [`Self::read_u64_index`] for a caller that writes the index next. One
+    /// damaged on disk, which no retry reads, counts as none: that write puts
+    /// it anew.
+    fn read_u64_index_to_write(&self, key: &[u8]) -> Result<Option<u64>> {
+        match self.db.get(key) {
+            Ok(value) => Ok(Self::decode_u64_index(value)),
+            Err(error) if self.db.read_damage(error.as_ref()) => Ok(None),
+            Err(error) => Err(QuilError::Store(error.to_string())),
+        }
     }
 
     fn decode_u64_index(value: Option<Vec<u8>>) -> Option<u64> {
@@ -4397,14 +4398,14 @@ impl store::ClockStore for RocksClockStore {
     fn get_latest_certified_global_state(&self) -> Result<proto::global::GlobalProposal> {
         let key = encoding::clock_global_certified_state_latest_index();
         let rank = self
-            .read_u64_index(&key)
+            .read_u64_index(&key)?
             .ok_or_else(|| QuilError::NotFound("no certified global state".into()))?;
         <Self as store::ClockStore>::get_certified_global_state(self, rank)
     }
     fn get_earliest_certified_global_state(&self) -> Result<proto::global::GlobalProposal> {
         let key = encoding::clock_global_certified_state_earliest_index();
         let rank = self
-            .read_u64_index(&key)
+            .read_u64_index(&key)?
             .ok_or_else(|| QuilError::NotFound("no certified global state".into()))?;
         <Self as store::ClockStore>::get_certified_global_state(self, rank)
     }
@@ -4508,8 +4509,8 @@ impl store::ClockStore for RocksClockStore {
 
         let earliest_key = encoding::clock_global_certified_state_earliest_index();
         let latest_key = encoding::clock_global_certified_state_latest_index();
-        let current_earliest = self.read_u64_index(&earliest_key);
-        let current_latest = self.read_u64_index(&latest_key);
+        let current_earliest = self.read_u64_index_to_write(&earliest_key)?;
+        let current_latest = self.read_u64_index_to_write(&latest_key)?;
         let update_earliest = current_earliest.is_none() || rank < current_earliest.unwrap();
         let update_latest = current_latest.is_none() || rank > current_latest.unwrap();
 
@@ -4539,7 +4540,7 @@ impl store::ClockStore for RocksClockStore {
     fn get_latest_quorum_certificate(&self, f: &[u8]) -> Result<proto::global::QuorumCertificate> {
         let key = encoding::clock_quorum_certificate_latest_index(f);
         let rank = self
-            .read_u64_index(&key)
+            .read_u64_index(&key)?
             .ok_or_else(|| QuilError::NotFound("no QC".into()))?;
         let qc_key = encoding::clock_quorum_certificate_key(rank, f);
         let data = self
@@ -4575,9 +4576,9 @@ impl store::ClockStore for RocksClockStore {
         // same atomic commit as the frame it certifies.
         let key = encoding::clock_quorum_certificate_key(qc.rank, &[]);
         let data = qc.encode_to_vec();
+        let latest_key = encoding::clock_quorum_certificate_latest_index(&[]);
+        let current = self.read_u64_index_to_write(&latest_key)?;
         if with_clock_batch(t, |b| b.put(&key, &data)) {
-            let latest_key = encoding::clock_quorum_certificate_latest_index(&[]);
-            let current = self.read_u64_index(&latest_key);
             // `is_none() ||` form so genesis QC at rank 0 actually
             // sets the index. The `> unwrap_or(0)` form silently
             // dropped the index update for rank-0 — see line 249 for
@@ -4595,7 +4596,7 @@ impl store::ClockStore for RocksClockStore {
     ) -> Result<proto::global::TimeoutCertificate> {
         let idx = encoding::clock_timeout_certificate_latest_index(filter);
         let rank = self
-            .read_u64_index(&idx)
+            .read_u64_index(&idx)?
             .ok_or_else(|| QuilError::NotFound("no timeout certificates stored".into()))?;
         <Self as store::ClockStore>::get_timeout_certificate(self, filter, rank)
     }
@@ -4623,8 +4624,8 @@ impl store::ClockStore for RocksClockStore {
         let data = tc.encode_to_vec();
         let earliest_key = encoding::clock_timeout_certificate_earliest_index(filter);
         let latest_key = encoding::clock_timeout_certificate_latest_index(filter);
-        let current_earliest = self.read_u64_index(&earliest_key);
-        let current_latest = self.read_u64_index(&latest_key);
+        let current_earliest = self.read_u64_index_to_write(&earliest_key)?;
+        let current_latest = self.read_u64_index_to_write(&latest_key)?;
         let update_earliest = current_earliest.is_none() || tc.rank < current_earliest.unwrap();
         let update_latest = current_latest.is_none() || tc.rank > current_latest.unwrap();
 
@@ -4939,7 +4940,7 @@ impl store::ClockStore for RocksClockStore {
             .map_err(|e| QuilError::Store(e.to_string()))
     }
     fn app_frame_history_discarded(&self) -> Result<Option<u64>> {
-        self.read_u64_index_checked(&encoding::app_history_discarded_key())
+        self.read_u64_index(&encoding::app_history_discarded_key())
     }
     fn reset_shard_clock_frames(&self, filter: &[u8]) -> Result<()> {
         let lo = encoding::clock_shard_frame_key(filter, 0);
@@ -4964,7 +4965,7 @@ impl store::ClockStore for RocksClockStore {
     ) -> Result<proto::global::AppShardProposal> {
         let idx_key = encoding::clock_app_certified_state_latest_index(filter);
         let rank = self
-            .read_u64_index(&idx_key)
+            .read_u64_index(&idx_key)?
             .ok_or_else(|| QuilError::NotFound("no app state".into()))?;
         let key = encoding::clock_app_certified_state_key(filter, rank);
         let data = self

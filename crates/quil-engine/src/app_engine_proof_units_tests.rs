@@ -84,7 +84,11 @@ pub(super) fn anchor_at(rig: &Rig, frame: u64) {
         delegate_address: vec![],
     });
     global_frame(rig, frame);
-    assert_eq!(rig.leader.committee_anchor_gfn(), frame, "setup: anchor");
+    assert_eq!(
+        rig.leader.committee_anchor_gfn().unwrap(),
+        frame,
+        "setup: anchor"
+    );
 }
 
 /// Store GLOBAL frame `frame`, the latest.
@@ -490,7 +494,11 @@ async fn a_bundle_past_the_cap_still_arrives_while_no_frame_is_set() {
     let mut rig = rig(half(false), Proofs::Unconfigured);
     anchor_at(&rig, 99);
     global_frame(&rig, 103);
-    assert_eq!(rig.leader.committee_anchor_gfn(), 99, "setup: anchor");
+    assert_eq!(
+        rig.leader.committee_anchor_gfn().unwrap(),
+        99,
+        "setup: anchor"
+    );
     let large = bundle((0..65).map(|n| carrier(TRANSFER, n)).collect());
     rig.engine.handle_prover_message(&large);
     assert_eq!(

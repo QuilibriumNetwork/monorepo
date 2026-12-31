@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     committed_consensus_anchor, committed_global_head, detach_boot_state_jump,
-    global_recovery_head, record_state_jump_cursor, startup_execution_range, state_jump_local_head,
-    stored_consensus_marker, STATE_JUMP_MAX_FRAME,
+    finalized_global_header, global_recovery_head, record_state_jump_cursor,
+    startup_execution_range, state_jump_local_head, stored_consensus_marker, STATE_JUMP_MAX_FRAME,
 };
 
 /// Between the fork the frozen-era recovery seeds to and any later head.
@@ -273,4 +273,70 @@ async fn a_state_jump_waits_until_its_cursor_is_recorded() {
         Some(HEAD),
         "JUMP-CURSOR-LOST"
     );
+}
+
+/// A head whose record is gone is no fresh store's: consensus recovers from
+/// it once a stored frame answers for it, as after a sync.
+#[tokio::test]
+async fn a_missing_head_delays_the_recovery_of_consensus() {
+    let rig = rig(&[HEAD]);
+    let key = quil_store::encoding::clock_global_frame_key(HEAD);
+    let record = rig.db.get(&key).unwrap().unwrap();
+    rig.db.delete(&key).unwrap();
+    let clock = quil_store::RocksClockStore::new(rig.db.clone());
+    let cancel = CancellationToken::new();
+    let head = tokio::spawn(async move { global_recovery_head(&clock, &cancel).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rig.db.put(&key, record).unwrap();
+    let head = head.await.unwrap().expect("not cancelled");
+    let header = head.and_then(|frame| frame.header);
+    let number = header.map(|header| header.frame_number);
+    assert_eq!(number, Some(HEAD), "MISSING-AS-FRESH");
+}
+
+/// An archive that cannot read the last frame of a GLOBAL committee's epoch
+/// does not take it for a frame it lacks, which would run that epoch past
+/// its end; a candidate its own certificate finalizes still stands for it.
+#[tokio::test]
+async fn an_unreadable_last_frame_of_an_epoch_is_not_a_missing_one() {
+    use quil_types::store::ClockStore as _;
+    let rig = rig(&[HEAD]);
+    let clock = rig.clock.clone();
+    let number = |found: Option<GlobalFrameHeader>| found.map(|header| header.frame_number);
+    let read = |frame, certified| {
+        // A store of its own: this one may still hold the header in memory.
+        let clock = quil_store::RocksClockStore::new(rig.db.clone());
+        finalized_global_header(&clock, move |_| certified, frame).map(number)
+    };
+    assert_eq!(read(HEAD, false).unwrap(), Some(HEAD));
+    assert_eq!(read(HEAD + 1, true).unwrap(), None, "none stored");
+
+    let key = quil_store::encoding::clock_global_frame_key(HEAD);
+    rig.db.fail_reads_of(Some(&key));
+    let unread = read(HEAD, true);
+    rig.db.fail_reads_of(None);
+    assert!(unread.is_err(), "UNREAD-AS-MISSING: {unread:?}");
+
+    let candidate = GlobalFrame {
+        header: Some(GlobalFrameHeader {
+            frame_number: HEAD,
+            output: vec![8; 516],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let txn = clock.new_transaction(false).unwrap();
+    clock
+        .put_global_clock_frame_candidate(&candidate, txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+    rig.db.fail_reads_of(Some(&key));
+    let certified = read(HEAD, true);
+    let uncertified = read(HEAD, false);
+    rig.db.fail_reads_of(None);
+    assert!(
+        matches!(certified, Ok(Some(HEAD))),
+        "CANDIDATE-UNUSED: {certified:?}"
+    );
+    assert!(uncertified.is_err(), "UNREAD-AS-MISSING: {uncertified:?}");
 }

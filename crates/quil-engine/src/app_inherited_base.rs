@@ -138,6 +138,7 @@ impl AppConsensusEngine {
         if quil_types::consensus::committee_handoff_policy().is_none() {
             return Ok(());
         }
+        let mut records = 0;
         let Some(FenceRewind::Unapplied {
             fence,
             fenced,
@@ -148,6 +149,10 @@ impl AppConsensusEngine {
             &manager.crdt(),
             self.clock_store.as_ref(),
             &self.filter,
+            &mut |fence, fenced, generation| {
+                records += self.discard_unapplied_records(fence, fenced, generation)?;
+                Ok(())
+            },
         )?
         else {
             return Ok(());
@@ -158,7 +163,7 @@ impl AppConsensusEngine {
             self.drop_held_chain_state();
             let _ = self.fee_manager.rewind_to_frame(&self.filter, fence);
         }
-        let records = self.forget_unapplied(fence, &fenced, generation, dropped);
+        records += self.forget_unapplied(fence, &fenced, generation, dropped)?;
         if from > fence || dropped > 0 || records > 0 {
             info!(
                 core_id = self.core_id,

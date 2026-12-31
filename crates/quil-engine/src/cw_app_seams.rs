@@ -591,19 +591,25 @@ impl FinalizedRecords {
         Ok(records)
     }
 
+    /// Delete a record's file, if it is still there.
+    fn remove(path: &std::path::Path) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     /// Drop records above `frame_number`: frames a GLOBAL fence discarded,
-    /// after the shard rewound to the fence.
-    pub(crate) fn discard_above(&self, frame_number: u64) {
-        let Ok(entries) = std::fs::read_dir(&self.directory) else {
-            return;
-        };
-        for path in entries.flatten().map(|entry| entry.path()) {
-            let discarded =
-                Self::record_name(&path).is_some_and(|(number, _)| number > frame_number);
-            if discarded {
-                let _ = std::fs::remove_file(&path);
+    /// after the shard rewound to the fence. An error when one may be left,
+    /// which the next start would replay.
+    pub(crate) fn discard_above(&self, frame_number: u64) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(&self.directory)? {
+            let path = entry?.path();
+            if Self::record_name(&path).is_some_and(|(number, _)| number > frame_number) {
+                Self::remove(&path)?;
             }
         }
+        Ok(())
     }
 
     /// Whether a frame above `frame_number` is recorded as finalized here,
@@ -625,19 +631,17 @@ impl FinalizedRecords {
     /// `fenced` names, or a dropped one, and each whose certificate claims a
     /// generation other than `generation`, the session authorized from the
     /// fence. Its own records stay: its first frame names its genesis.
-    /// Returns how many were dropped.
+    /// Returns how many were dropped, or an error when one may be left.
     pub(crate) fn discard_unapplied_above(
         &self,
         fence: u64,
         fenced: &[[u8; 32]],
         generation: u64,
-    ) -> usize {
-        let Ok(records) = self.load_files_above(fence) else {
-            return 0;
-        };
+    ) -> std::io::Result<usize> {
+        let records = self.load_files_above(fence)?;
         let mut discarded: std::collections::HashSet<Vec<u8>> =
             fenced.iter().map(|digest| digest.to_vec()).collect();
-        let mut dropped = 0;
+        let mut paths = Vec::new();
         for (path, (_, bytes, cert, _)) in records {
             let Some(header) = decode_app_frame(&bytes).and_then(|frame| frame.header) else {
                 continue;
@@ -647,33 +651,37 @@ impl FinalizedRecords {
                     quil_cw_consensus::app_cert::unverified_finalization_epoch(cert)
                         != Some(generation)
                 });
-            if foreign && std::fs::remove_file(path).is_ok() {
-                dropped += 1;
+            if foreign {
+                paths.push(path);
                 if let Ok(selector) = quil_crypto::poseidon::hash_bytes_to_32(&header.output) {
                     discarded.insert(selector.to_vec());
                 }
             }
         }
-        dropped
+        // The highest first: stopped before all are gone, what is left still
+        // extends what `fenced` names, and the next call finds it.
+        for path in paths.iter().rev() {
+            Self::remove(path)?;
+        }
+        Ok(paths.len())
     }
 
     /// Drop records of frames anchored before GLOBAL frame `activation`: a
     /// committee-handoff flag day discarded that history, and every session
-    /// frame anchors at or after it. Returns how many were dropped.
-    pub(crate) fn discard_anchored_before(&self, activation: u64) -> usize {
-        let Ok(records) = self.load_files_above(0) else {
-            return 0;
-        };
+    /// frame anchors at or after it. Returns how many were dropped, or an
+    /// error when one may be left.
+    pub(crate) fn discard_anchored_before(&self, activation: u64) -> std::io::Result<usize> {
         let mut dropped = 0;
-        for (path, (_, bytes, _, _)) in records {
+        for (path, (_, bytes, _, _)) in self.load_files_above(0)? {
             let anchored = decode_app_frame(&bytes)
                 .and_then(|frame| frame.header)
                 .map_or(0, |h| h.global_frame_number);
-            if anchored < activation && std::fs::remove_file(path).is_ok() {
+            if anchored < activation {
+                Self::remove(&path)?;
                 dropped += 1;
             }
         }
-        dropped
+        Ok(dropped)
     }
 
     /// Drop records at or below a materialized frame.
@@ -5085,7 +5093,9 @@ mod tests {
         records.persist(9, &certificate(1), true, &below).unwrap();
         assert_eq!(records.load_above(10).unwrap().len(), 5, "SETUP");
 
-        let dropped = records.discard_unapplied_above(10, &[digest(&fenced)], 2);
+        let dropped = records
+            .discard_unapplied_above(10, &[digest(&fenced)], 2)
+            .unwrap();
         let left: Vec<(u64, Vec<u8>)> = records
             .load_above(0)
             .unwrap()
@@ -5103,7 +5113,9 @@ mod tests {
         );
         assert_eq!(dropped, 3);
         assert_eq!(
-            records.discard_unapplied_above(10, &[digest(&fenced)], 2),
+            records
+                .discard_unapplied_above(10, &[digest(&fenced)], 2)
+                .unwrap(),
             0,
             "once"
         );

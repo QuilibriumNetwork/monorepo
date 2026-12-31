@@ -458,7 +458,7 @@ async fn a_shard_crosses_the_payment_rules_without_a_refusal() {
     let mut waited = 0;
     for (rank, head) in (first..=FROM + margin + 2).enumerate() {
         global_frame(&rig, head);
-        let anchor = rig.leader.committee_anchor_gfn();
+        let anchor = rig.leader.committee_anchor_gfn().unwrap();
         assert_eq!(anchor, head - margin, "setup: the leader's anchor");
         assert!(!under_anchor_floor(anchor, 1, PARENT_ANCHOR));
         let other = free(head as u8);
@@ -521,7 +521,7 @@ async fn a_deploy_naming_an_owner_waits_for_the_owner_key_frame() {
     let mut waited = 0;
     for (rank, head) in (first..=FROM + margin + 2).enumerate() {
         global_frame(&rig, head);
-        let anchor = rig.leader.committee_anchor_gfn();
+        let anchor = rig.leader.committee_anchor_gfn().unwrap();
         assert_eq!(anchor, head - margin, "setup: the leader's anchor");
         let other = free(head as u8);
         assert!(rig.collector.add_message(rank as u64, other.clone()));

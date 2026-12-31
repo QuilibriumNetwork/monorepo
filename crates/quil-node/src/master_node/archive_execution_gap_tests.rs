@@ -17,7 +17,8 @@ use super::{
     execution_refuses,
     fh_r1_tests::{frame_carrying, open_crdt, single, Rig},
     gap_backfill_pass, records_to_fill, resume_execution, run_all_gap_backfill, run_state_jump,
-    RecordWait, UnservedRecord, EXECUTION_GAP_PASS, RUNTIME_GAP_CHECK, STATE_JUMP_RETRY_BACKOFF,
+    LastFrameOfEpoch, RecordWait, UnservedRecord, EXECUTION_GAP_PASS, RUNTIME_GAP_CHECK,
+    STATE_JUMP_RETRY_BACKOFF,
 };
 
 fn output(number: u64) -> Vec<u8> {
@@ -1557,18 +1558,31 @@ async fn state_jump_on(
     retry: bool,
     cancel: tokio_util::sync::CancellationToken,
 ) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
+    state_jump_over(db, None, pool, inline_frames, retry, cancel).await
+}
+
+/// The same of a node that also takes every application of `shards`, if any.
+async fn state_jump_over(
+    db: Arc<quil_store::RocksDb>,
+    shards: Option<Arc<dyn quil_types::store::ShardsStore>>,
+    pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    inline_frames: crate::master_node::inline_frames::SharedInlineFrames,
+    retry: bool,
+    cancel: tokio_util::sync::CancellationToken,
+) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
     let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+    let all = shards.is_some();
     let jumped = run_state_jump(
         pool,
         quil_p2p::generate_falcon_signing_key(),
         clock.clone(),
         Arc::new(quil_store::RocksHypergraphStore::new(db.inner())),
-        Arc::new(quil_store::RocksShardsStore::new(db.inner())),
+        shards.unwrap_or_else(|| Arc::new(quil_store::RocksShardsStore::new(db.inner()))),
         Arc::new(|_: &GlobalFrame| true),
         Arc::new(quil_execution::SharedProverRegistry::new()),
         open_crdt(&db),
         inline_frames,
-        false,
+        all,
         false,
         retry,
         cancel,
@@ -1665,6 +1679,57 @@ async fn a_state_jump_leaves_no_covered_frame_to_execute() {
     }
 }
 
+// A state jump reads its list of applications before it takes any state: with
+// a list that does not read it took the whole prover tree from every peer at
+// every pass, and threw it away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_jump_without_its_shard_list_takes_no_state() {
+    use crate::master_node::engine_start_tests::UnreadableShards;
+    use crate::master_node::inline_frames::{InlineSteps, SharedInlineFrames};
+    use quil_types::{error::QuilError, store::ShardsStore};
+    for readable in [false, true] {
+        let frames = SharedInlineFrames::default();
+        let executed = std::cell::RefCell::new(Vec::new());
+        let run = |number: u64, ready: bool| {
+            frames.run(
+                number,
+                &committed(number),
+                &InlineSteps {
+                    reset: &|_| {},
+                    prepare: &|_| match ready {
+                        true => Ok(()),
+                        false => Err(QuilError::Store("injected size fault".into())),
+                    },
+                    execute: &|number, _| {
+                        executed.borrow_mut().push(number);
+                        false
+                    },
+                    refresh_layouts: &|_| Ok(()),
+                    stored: &|number| Ok(committed(number)),
+                },
+            )
+        };
+        assert!(!run(SHAPED_HEAD, false), "SETUP: the frame waits");
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let shards: Arc<dyn ShardsStore> = match readable {
+            true => Arc::new(quil_store::RocksShardsStore::new(db.inner())),
+            false => Arc::new(UnreadableShards),
+        };
+        let (pool, _) = shaped_pool(&[committed]).await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (_, jumped) =
+            state_jump_over(db, Some(shards), pool, frames.clone(), false, cancel).await;
+        assert_eq!(jumped, readable.then_some(SHAPED_HEAD));
+        assert!(run(SHAPED_HEAD + 1, true));
+        let first = executed.borrow()[0];
+        assert_eq!(
+            first == SHAPED_HEAD + 1,
+            readable,
+            "STATE-TAKEN-WITHOUT-LIST: readable {readable}, first executed {first}"
+        );
+    }
+}
+
 // With no other peer the jump does not complete: the cursor stays, one line
 // says why however many passes follow, and each waits out the backoff.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1717,4 +1782,199 @@ async fn a_state_jump_reaching_no_archive_warns_of_it() {
     let lines = logs.lines_with("no known archive answers this node");
     assert_eq!(lines.len(), 1, "state_jump_unreachable_lines: {lines:?}");
     assert!(lines[0].contains("endpoints=2"), "{lines:?}");
+}
+
+/// The last frame of a GLOBAL epoch in the tests below.
+const LAST: u64 = 12;
+
+/// A store whose record of [`LAST`] is damaged, with the one above it or not.
+fn with_a_damaged_last_frame(above: bool) -> Arc<quil_store::RocksClockStore> {
+    let db = quil_store::RocksDb::open_in_memory().unwrap().inner();
+    let clock = quil_store::RocksClockStore::new(db.clone());
+    for number in LAST - 1..=LAST + u64::from(above) {
+        clock.put_global_frame(&committed(number), None).unwrap();
+    }
+    // No header decodes from it.
+    let key = quil_store::encoding::clock_global_frame_key(LAST);
+    db.put(key, [0xff]).unwrap();
+    // A store of its own: that one may still hold the header in memory.
+    Arc::new(quil_store::RocksClockStore::new(db))
+}
+
+/// That frame, of which the committee finalized [`committed`]'s copy;
+/// `certificates` says whether that copy carries its certificate.
+fn last_frame(
+    clock: &Arc<quil_store::RocksClockStore>,
+    pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    certificates: bool,
+) -> LastFrameOfEpoch {
+    LastFrameOfEpoch {
+        clock: clock.clone(),
+        pool,
+        seed: quil_p2p::generate_falcon_signing_key(),
+        frame_validate: Arc::new(|frame: &GlobalFrame| !quil_store::lacks_its_requests(frame)),
+        header_validate: Arc::new(|frame: &GlobalFrame| {
+            frame.header.as_ref().unwrap().prover_tree_commitment == [0; 32]
+        }),
+        certified: Arc::new(move |header: &GlobalFrameHeader| {
+            certificates && header.output == output(header.frame_number)
+        }),
+        number: LAST,
+        refetch_at: None,
+        refetch_failed: None,
+        header_alone: None,
+    }
+}
+
+/// Another frame of that height, whole and valid, that was not finalized.
+fn nullified(number: u64) -> GlobalFrame {
+    let mut frame = committed(number);
+    frame.header.as_mut().unwrap().output[9] ^= 1;
+    frame
+}
+
+// Only the committee succession reads it, and with no record above it no
+// backfill looks for it: GLOBAL consensus of the node waited forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_last_frame_of_an_epoch_is_fetched_from_another_archive() {
+    let clock = with_a_damaged_last_frame(false);
+    let (pool, served) = shaped_pool(&[bare, nullified, committed]).await;
+    let mut last = last_frame(&clock, pool, true);
+    assert!(last.header().is_err(), "setup: damaged");
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        last.until_read(&tokio_util::sync::CancellationToken::new()),
+    )
+    .await;
+    assert_eq!(
+        read,
+        Ok(Some(committed(LAST).header)),
+        "LAST-FRAME-NOT-REPAIRED"
+    );
+    assert_eq!(clock.get_global_frame(LAST).unwrap(), committed(LAST));
+    for served in served {
+        assert_eq!(served.load(Ordering::SeqCst), 1, "each archive once");
+    }
+}
+
+// A copy counts by its certificate or by the record above that names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_last_frame_that_was_not_finalized_repairs_nothing() {
+    for above in [false, true] {
+        let clock = with_a_damaged_last_frame(above);
+        let (pool, served) = shaped_pool(&[nullified]).await;
+        let mut last = last_frame(&clock, pool, true);
+        assert!(!last.refetch().await, "NULLIFIED-TAKEN: above {above}");
+        assert!(last.header().is_err());
+        assert!(!last.refetch().await);
+        let asked = served[0].load(Ordering::SeqCst);
+        assert_eq!(asked, 1, "the next round is not due yet");
+
+        // The finalized one, served without a certificate.
+        let (pool, _) = shaped_pool(&[committed]).await;
+        let mut last = last_frame(&clock, pool, false);
+        assert_eq!(last.refetch().await, above, "UNLINKED-TAKEN");
+        assert_eq!(last.header().is_ok(), above);
+    }
+}
+
+/// An archive that pruned the requests of `0`'s frames: it refuses those whole
+/// and serves their headers.
+struct Pruned(fn(u64) -> GlobalFrame);
+
+impl quil_rpc::FrameLookup for Pruned {
+    fn get_latest_frame(&self) -> Result<GlobalFrame, String> {
+        Err(quil_rpc::REQUESTS_NOT_RETAINED.into())
+    }
+    fn get_frame(&self, _: u64) -> Result<GlobalFrame, String> {
+        Err(quil_rpc::REQUESTS_NOT_RETAINED.into())
+    }
+    fn get_frame_header(&self, number: u64) -> Result<GlobalFrameHeader, String> {
+        Ok((self.0)(number).header.unwrap())
+    }
+}
+
+/// The finalized frame's output under another commitment: its certificate
+/// verifies, its VDF does not.
+fn altered(number: u64) -> GlobalFrame {
+    let mut frame = committed(number);
+    frame.header.as_mut().unwrap().prover_tree_commitment = vec![1; 32];
+    frame
+}
+
+// Only its header is read. Once every archive had pruned that frame's
+// requests, nothing but a restored store ended the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_last_frame_every_archive_pruned_is_read_from_its_header() {
+    for above in [false, true] {
+        let clock = with_a_damaged_last_frame(above);
+        let (pool, _) = shaped_pool(&[]).await;
+        pool.add(serve(Pruned(committed)).await).await;
+        let mut last = last_frame(&clock, pool.clone(), true);
+        assert!(last.refetch().await, "PRUNED-REFUSED: above {above}");
+        assert_eq!(last.header().unwrap(), committed(LAST).header);
+        assert!(
+            clock.get_global_frame(LAST).is_err(),
+            "HEADER-AS-RECORD: above {above}"
+        );
+
+        // A whole copy goes before a header, and is stored.
+        pool.add(serve(Shaped(committed, Default::default())).await)
+            .await;
+        let mut last = last_frame(&clock, pool, true);
+        assert!(last.refetch().await);
+        assert_eq!(clock.get_global_frame(LAST).unwrap(), committed(LAST));
+    }
+}
+
+// A header alone counts by the same proofs as a whole copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_header_that_is_not_the_finalized_last_frames_ends_no_wait() {
+    for above in [false, true] {
+        for (served, told) in [
+            (nullified as fn(u64) -> GlobalFrame, "NULLIFIED-HEADER"),
+            (altered, "ALTERED-HEADER"),
+        ] {
+            let clock = with_a_damaged_last_frame(above);
+            let (pool, _) = shaped_pool(&[]).await;
+            pool.add(serve(Pruned(served)).await).await;
+            let mut last = last_frame(&clock, pool, true);
+            assert!(!last.refetch().await, "{told}: above {above}");
+            assert!(last.header().is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_last_frame_no_archive_serves_is_waited_for_and_said() {
+    let logs = crate::util::log_capture::Capture::default();
+    let _logs = logs.install();
+    let clock = with_a_damaged_last_frame(false);
+    let (pool, _) = shaped_pool(&[]).await;
+    let mut last = last_frame(&clock, pool.clone(), true);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let short = std::time::Duration::from_millis(50);
+    let read = tokio::time::timeout(short, last.until_read(&cancel)).await;
+    assert!(read.is_err(), "LAST-FRAME-GUESSED: {read:?}");
+    let lines = logs.lines_with("the last GLOBAL frame before the committee succession");
+    assert!(
+        matches!(&lines[..], [line] if line.contains("WARN")
+            && line.contains(quil_forest::restore_keeps!())),
+        "LAST-FRAME-WAIT-UNSAID: {lines:?}"
+    );
+
+    // An archive that has it, known later, ends the wait.
+    pool.add(serve(Shaped(committed, Default::default())).await)
+        .await;
+    let read = last.until_read(&cancel).await;
+    assert_eq!(read, Some(committed(LAST).header));
+
+    // A shutdown ends one too.
+    let mut last = last_frame(
+        &with_a_damaged_last_frame(false),
+        shaped_pool(&[]).await.0,
+        true,
+    );
+    cancel.cancel();
+    assert_eq!(last.until_read(&cancel).await, None);
 }

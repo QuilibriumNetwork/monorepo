@@ -1012,3 +1012,23 @@ fn a_master_store_migrates_to_the_same_bytes() {
         "a master store's migrated rows changed"
     );
 }
+
+/// Whose store it is, is not known while the mark of a worker's does not read:
+/// taken for unmarked, a worker's store was converted as a master's.
+#[test]
+fn a_worker_store_whose_mark_does_not_read_is_not_a_masters() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path()).inner();
+    let clock = RocksClockStore::new(db.clone());
+    clock.keep_worker_global_headers_only().unwrap();
+    db.put(keys::clock_global_latest_index(), HEAD.to_be_bytes())
+        .unwrap();
+    assert!(super::is_worker_store(&db, &clock).unwrap());
+    let unreadable = quil_store::testing::UnreadableValue::new(
+        &db,
+        &keys::clock_global_requests_retained_index(),
+    );
+    let worker = super::is_worker_store(&db, &clock);
+    assert!(worker.is_err(), "AS-A-MASTERS: {worker:?}");
+    unreadable.repair();
+}

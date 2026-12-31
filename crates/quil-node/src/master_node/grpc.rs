@@ -2128,12 +2128,20 @@ impl quil_rpc::FrameLookup for ClockStoreFrameLookup {
 // A frame whose request bodies were pruned is only a header here; never
 // hand it to a peer as if it were complete.
 fn refuse_pruned_requests(store: &quil_store::RocksClockStore, n: u64) -> Result<(), String> {
-    match store.global_requests_retained_from() {
-        Some(from) if n != 0 && n < from => Err(format!(
+    if n == 0 {
+        return Ok(());
+    }
+    match store.global_requests_boundary() {
+        Ok(Some(from)) if n < from => Err(format!(
             "frame {n} {} (kept from {from})",
             quil_rpc::REQUESTS_NOT_RETAINED
         )),
-        _ => Ok(()),
+        Ok(_) => Ok(()),
+        // A damaged boundary leaves the frame's own record to tell.
+        Err(_) if matches!(store.holds_global_frame_whole(n), Ok(true)) => Ok(()),
+        Err(e) => Err(format!(
+            "frame {n}: this node cannot read whether it keeps the frame's requests: {e}"
+        )),
     }
 }
 // Nor a frame read as its header alone, from the store or from memory: the
@@ -8381,6 +8389,45 @@ mod anchor_lookup_tests {
             frame(8).header.unwrap()
         );
         assert!(lookup.get_frame_header(4).is_err());
+    }
+
+    /// A peer is refused a pruned frame also while the request boundary does
+    /// not read. Damaged for good, it leaves each frame's record to tell, and
+    /// the frames held whole are served.
+    #[test]
+    fn an_unread_request_boundary_serves_no_pruned_frame_as_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = quil_store::RocksDb::open(dir.path()).unwrap();
+        let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
+        let frame = |n: u64| quil_types::proto::global::GlobalFrame {
+            header: Some(quil_types::proto::global::GlobalFrameHeader {
+                frame_number: n,
+                ..Default::default()
+            }),
+            requests: vec![Default::default()],
+        };
+        for n in 1..=10 {
+            clock.put_global_frame(&frame(n), None).unwrap();
+        }
+        clock.prune_global_frame_requests(3).unwrap();
+        let lookup = ClockStoreFrameLookup(clock.clone());
+        let boundary = quil_store::encoding::clock_global_requests_retained_index();
+
+        let unreadable = quil_store::testing::UnreadableValue::new(clock.database(), &boundary);
+        let served = lookup.get_frame(5);
+        assert!(served.is_err(), "PRUNED-AS-WHOLE: {served:?}");
+        unreadable.repair();
+        assert_eq!(lookup.get_frame(8).unwrap(), frame(8));
+
+        // The damaged value must sort last while its table is written: the
+        // head index and the migration's version go.
+        quil_types::store::KvDb::delete_range(&db, &[&boundary[..], &[0]].concat(), &[0xff; 2])
+            .unwrap();
+        quil_store::testing::damage_value(clock.database(), &boundary);
+        let served = lookup.get_frame(5);
+        assert!(served.is_err(), "PRUNED-AS-WHOLE: {served:?}");
+        let served = lookup.get_frame(8);
+        assert_eq!(served, Ok(frame(8)), "WHOLE-REFUSED");
     }
 
     /// A node that stores headers alone serves its head whole while it is in

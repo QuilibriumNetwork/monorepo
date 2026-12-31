@@ -169,7 +169,11 @@ fn is_worker_store(
     db: &quil_forest::CoordinatedDb,
     clock: &quil_store::RocksClockStore,
 ) -> anyhow::Result<bool> {
-    if clock.global_requests_retained_from() == Some(u64::MAX) {
+    // Unread, it would have a worker's store converted as a master's.
+    let boundary = clock
+        .global_requests_boundary()
+        .map_err(|e| anyhow::anyhow!("read which GLOBAL request bodies the store keeps: {e}"))?;
+    if boundary == Some(u64::MAX) {
         return Ok(true);
     }
     for index in [
