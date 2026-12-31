@@ -1361,7 +1361,8 @@ const LAST_FRAME_REFETCH: std::time::Duration = std::time::Duration::from_secs(6
 /// it, its record fetched again from another archive where it does not read:
 /// no backfill looks for that one, since it links down only from a record
 /// above, and there may be none. Its header is all that is read here, so where
-/// every archive pruned the requests, the header alone is taken.
+/// no archive serves its requests, pruned or damaged, the header alone is taken.
+#[derive(Clone)]
 struct LastFrameOfEpoch {
     clock: Arc<quil_store::RocksClockStore>,
     pool: Arc<quil_rpc::ArchiveEndpointPool>,
@@ -1382,7 +1383,8 @@ struct LastFrameOfEpoch {
 }
 
 impl LastFrameOfEpoch {
-    /// Its header, `None` while it is not finalized here.
+    /// Its header, `None` while it is not finalized here. Blocks: it reads the
+    /// store and may verify certificates.
     fn header(
         &self,
     ) -> quil_types::error::Result<Option<quil_types::proto::global::GlobalFrameHeader>> {
@@ -1404,7 +1406,14 @@ impl LastFrameOfEpoch {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<Option<quil_types::proto::global::GlobalFrameHeader>> {
         loop {
-            let header = self.header();
+            let last = self.clone();
+            let header = tokio::task::spawn_blocking(move || last.header())
+                .await
+                .unwrap_or_else(|error| {
+                    Err(quil_types::error::QuilError::Store(format!(
+                        "its read stopped: {error}"
+                    )))
+                });
             quil_engine::bounded_warn::note_retry(
                 concat!(
                     "reading the last GLOBAL frame before the committee succession (GLOBAL \
@@ -1483,7 +1492,7 @@ impl LastFrameOfEpoch {
         false
     }
 
-    /// Store the copy at `addr`, or return its header if it has no more.
+    /// Store the copy at `addr`, or return its header if no more of it is good.
     async fn refetch_from(
         &self,
         addr: &str,
@@ -1502,7 +1511,26 @@ impl LastFrameOfEpoch {
         let frame = tokio::time::timeout(std::time::Duration::from_secs(30), fetch)
             .await
             .map_err(|_| "it did not answer in time")??;
-        self.is_the_frame(&frame)?;
+        let last = self.clone();
+        tokio::task::spawn_blocking(move || last.take_copy(frame))
+            .await
+            .unwrap_or_else(|error| Err(format!("the check of its frame stopped: {error}")))
+    }
+
+    /// [`Self::refetch_from`] once `frame` is fetched. A frame that fails its
+    /// checks may still have the finalized one's header, which is told without
+    /// the requests. Blocks: it verifies the frame's VDF and certificate.
+    fn take_copy(
+        &self,
+        mut frame: quil_types::proto::global::GlobalFrame,
+    ) -> std::result::Result<Option<quil_types::proto::global::GlobalFrameHeader>, String> {
+        if let Err(whole) = self.is_the_frame(&frame) {
+            if frame.requests.is_empty() {
+                return Err(whole.into());
+            }
+            frame.requests.clear();
+            self.is_the_frame(&frame).map_err(|_| whole)?;
+        }
         if quil_store::lacks_its_requests(&frame) {
             return Ok(frame.header);
         }

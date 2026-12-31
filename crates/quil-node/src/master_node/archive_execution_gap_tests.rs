@@ -1978,3 +1978,92 @@ async fn a_damaged_last_frame_no_archive_serves_is_waited_for_and_said() {
     cancel.cancel();
     assert_eq!(last.until_read(&cancel).await, None);
 }
+
+/// The finalized frame with requests its header does not commit to.
+fn another_body(number: u64) -> GlobalFrame {
+    let mut frame = committed(number);
+    frame.requests[0].timestamp += 1;
+    frame
+}
+
+/// [`another_body`] under a header that was not finalized.
+fn another_body_nullified(number: u64) -> GlobalFrame {
+    let mut frame = nullified(number);
+    frame.requests[0].timestamp += 1;
+    frame
+}
+
+// Only its header is read, and that one is good: where no archive served a
+// better body, the wait outlasted what would have ended it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_last_frame_with_a_bad_body_is_read_from_its_header() {
+    for above in [false, true] {
+        let clock = with_a_damaged_last_frame(above);
+        let (pool, _) = shaped_pool(&[another_body]).await;
+        let mut last = last_frame(&clock, pool, true);
+        assert!(last.refetch().await, "GOOD-HEADER-REFUSED: above {above}");
+        assert_eq!(last.header().unwrap(), committed(LAST).header);
+        assert!(
+            clock.get_global_frame(LAST).is_err(),
+            "BAD-BODY-STORED: above {above}"
+        );
+
+        // A whole copy, asked for after it, is still stored.
+        let (pool, _) = shaped_pool(&[another_body, committed]).await;
+        let mut last = last_frame(&clock, pool, true);
+        assert!(last.refetch().await);
+        assert_eq!(clock.get_global_frame(LAST).unwrap(), committed(LAST));
+
+        let clock = with_a_damaged_last_frame(above);
+        let (pool, _) = shaped_pool(&[another_body_nullified]).await;
+        let mut last = last_frame(&clock, pool, true);
+        assert!(!last.refetch().await, "NULLIFIED-TAKEN: above {above}");
+        assert!(last.header().is_err());
+    }
+}
+
+// A check takes a VDF or certificate verification: made on a runtime thread,
+// it held up every other task of that thread.
+#[tokio::test(flavor = "current_thread")]
+async fn a_last_frame_is_checked_off_the_runtime() {
+    use quil_types::store::ClockStore as _;
+    let runtime = std::thread::current().id();
+    let checks = Arc::new([const { AtomicUsize::new(0) }; 4]);
+    let note = |check: usize| {
+        let checks = checks.clone();
+        move || {
+            let inline = std::thread::current().id() == runtime;
+            checks[check + 2 * usize::from(inline)].fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    let clock = with_a_damaged_last_frame(false);
+    // Whose certificate only the read of the stored candidates verifies.
+    let txn = clock.new_transaction(false).unwrap();
+    clock
+        .put_global_clock_frame_candidate(&nullified(LAST), txn.as_ref())
+        .unwrap();
+    txn.commit().unwrap();
+    let (pool, _) = shaped_pool(&[committed]).await;
+    let mut last = last_frame(&clock, pool, true);
+    let (certified, validated) = (note(0), note(1));
+    last.certified = Arc::new(move |header: &GlobalFrameHeader| {
+        certified();
+        header.output == output(header.frame_number)
+    });
+    last.frame_validate = Arc::new(move |_: &GlobalFrame| {
+        validated();
+        true
+    });
+    let read = last
+        .until_read(&tokio_util::sync::CancellationToken::new())
+        .await;
+    assert_eq!(read, Some(committed(LAST).header));
+    let [certified, validated, inline_certified, inline_validated] =
+        [0, 1, 2, 3].map(|check| checks[check].load(Ordering::SeqCst));
+    assert_eq!(
+        (inline_certified, inline_validated),
+        (0, 0),
+        "CHECKED-ON-THE-RUNTIME"
+    );
+    assert_eq!((certified, validated), (2, 1), "candidate, then the copy");
+}
