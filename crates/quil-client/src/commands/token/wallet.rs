@@ -1305,6 +1305,10 @@ pub(crate) struct SkippedEscrows {
 /// serves each inline, so the check never adds more than this to its load.
 const LISTING_CHECK_READS: usize = 4;
 
+/// Listed pages waiting for their check: a scan further ahead of it waits,
+/// so the listing held in memory stays bounded.
+const LISTING_CHECK_PAGES: usize = 4;
+
 /// How a scan's listing compares with GLOBAL's delivery records, which
 /// bind each committed `(block, seq)` to one coin's (escrow's) address. A
 /// block's deliveries land in seq order and stay listed once spent, so an
@@ -1895,37 +1899,39 @@ impl RecipientWallet {
             .map_err(|e| anyhow::anyhow!("sequence record of block {block}: {e}"))
     }
 
-    /// Step 1 of a page's listing check: each listed coin
-    /// `(address, position, frame)` against GLOBAL's delivery record of
-    /// its place. A coin the record names counts toward its block's holes;
-    /// one it does not, or a re-placed one, contradicts GLOBAL; one with no
-    /// record contradicts it below the own node's sequence of the block and
-    /// is unchecked at or above it (the own node is behind). A failed read
-    /// makes its block's holes unknown. `sequences` caches each block's
-    /// sequence read.
+    /// Step 1 of a listing's check, beside the scan that sends `pages`, to
+    /// their end: each listed coin `(address, position, frame)` against
+    /// GLOBAL's delivery record of its place. A coin the record names counts
+    /// toward its block's holes; one it does not, or a re-placed one,
+    /// contradicts GLOBAL; one with no record contradicts it below the own
+    /// node's sequence of the block and is unchecked at or above it (the own
+    /// node is behind). A failed read makes its block's holes unknown. Each
+    /// block's sequence is read once.
     async fn check_listed_coins(
         &self,
         client: &quil_types::proto::node::node_service_client::NodeServiceClient<
             tonic::transport::Channel,
         >,
-        coins: Vec<([u8; 32], u64, u64)>,
-        sequences: &mut std::collections::HashMap<u64, Result<u64, String>>,
-        tally: &mut ListingTally,
-    ) {
+        pages: tokio::sync::mpsc::Receiver<Vec<([u8; 32], u64, u64)>>,
+    ) -> ListingTally {
         use futures::StreamExt;
         use quil_execution::token_intrinsic::coin_blocks;
         use std::collections::hash_map::Entry;
-        let reads: Vec<_> = futures::stream::iter(coins.into_iter().map(
-            |(address, position, frame)| async move {
+        let mut tally = ListingTally::default();
+        let mut sequences = std::collections::HashMap::<u64, Result<u64, String>>::new();
+        let coins = futures::stream::unfold(pages, |mut pages| async move {
+            pages.recv().await.map(|page| (page, pages))
+        })
+        .flat_map(futures::stream::iter);
+        let reads = coins
+            .map(|(address, position, frame)| async move {
                 let (block, seq) = coin_blocks::locate(position);
                 let record = self.delivery_record(client, false, block, seq).await;
                 (address, frame, block, seq, record)
-            },
-        ))
-        .buffered(LISTING_CHECK_READS)
-        .collect()
-        .await;
-        for (address, frame, block, seq, record) in reads {
+            })
+            .buffered(LISTING_CHECK_READS);
+        let mut reads = std::pin::pin!(reads);
+        while let Some((address, frame, block, seq, record)) = reads.next().await {
             match record {
                 Err(error) => tally.failed(block, &format!("{error:#}")),
                 Ok(Some(Some(delivery)))
@@ -1950,6 +1956,7 @@ impl RecipientWallet {
                 }
             }
         }
+        tally
     }
 
     /// The escrows GLOBAL committed into `block`, by address, with their
@@ -3866,129 +3873,131 @@ impl RecipientWallet {
         let mut by_image = std::collections::HashMap::<[u8; IDENTITY_BYTES], usize>::new();
         // Every listed coin, not only ours, against GLOBAL's delivery
         // records: a listing that leaves coins out of a block shows as a
-        // hole below a coin it lists.
-        let mut tally = ListingTally::default();
-        let mut sequences = std::collections::HashMap::new();
+        // hole below a coin it lists. The check runs beside the whole scan: a
+        // page that waited for its own reads would add them to its time.
+        let (to_check, to_be_checked) = tokio::sync::mpsc::channel(LISTING_CHECK_PAGES);
+        let check = async { anyhow::Ok(self.check_listed_coins(client, to_be_checked).await) };
         let mut next = Some(
             self.scan_next_records(client, &mut scan)
                 .await
                 .map_err(|error| report.stopped(error, scan.elapsed()))?,
         );
-        while let Some(records) = next.take() {
-            let listed: Vec<_> = if checking {
-                records
+        let pages = async {
+            // Dropped with the last page sent, which ends the check.
+            let to_check = to_check;
+            while let Some(records) = next.take() {
+                if checking && !records.is_empty() {
+                    let listed = records
+                        .iter()
+                        .map(|coin| (coin.address, coin.position, coin.frame))
+                        .collect();
+                    to_check
+                        .send(listed)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("the listing check ended before the scan"))?;
+                }
+                report.pages += 1;
+                report.coins += records.len();
+                report.opened += records.len();
+                if let Some(line) = scan.progress("coins") {
+                    super::output::err_line(line);
+                }
+                let frames: std::collections::HashMap<[u8; 32], u64> = records
                     .iter()
-                    .map(|coin| (coin.address, coin.position, coin.frame))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            report.pages += 1;
-            report.coins += records.len();
-            report.opened += records.len();
-            if let Some(line) = scan.progress("coins") {
-                super::output::err_line(line);
-            }
-            let frames: std::collections::HashMap<[u8; 32], u64> = records
-                .iter()
-                .map(|coin| (coin.address, coin.frame))
-                .collect();
-            let (page, records): (Vec<_>, _) = if collector.is_some() {
-                let page = records
-                    .iter()
-                    .map(|coin| (coin.address, coin.output.clone()))
+                    .map(|coin| (coin.address, coin.frame))
                     .collect();
-                (page, Some(records))
-            } else {
-                let page = records
-                    .into_iter()
-                    .map(|coin| (coin.address, coin.output))
-                    .collect();
-                (page, None)
-            };
-            let wallet = self.clone();
-            // Checks that ended, failed or not: when one fails, those still
-            // in flight are dropped, and the report counts none of them.
-            let ended = std::sync::atomic::AtomicUsize::new(0);
-            let checked = async {
-                let (owned, mismatched) =
-                    tokio::task::spawn_blocking(move || wallet.recover_page(page)).await??;
-                // Owned keys, not borrows: a stream of futures over
-                // borrowed items is not provably Send to a spawning caller.
-                let images: Vec<_> = owned.iter().map(|coin| coin.image).collect();
-                let (this, ended): (&Self, _) = (&self, &ended);
-                let hints = read_each(images, SCAN_RECORD_READS, |image| async move {
-                    let hint = this.is_unspent_hint(client, &image).await;
-                    ended.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    hint
-                })
-                .await;
-                anyhow::Ok((owned, mismatched, hints))
-            };
-            // This page's listing, checked against GLOBAL's delivery records
-            // beside the rest.
-            let listing = async {
-                if !listed.is_empty() {
-                    self.check_listed_coins(client, listed, &mut sequences, &mut tally)
-                        .await;
-                }
-            };
-            // The node's cursor orders the pages, so only their reads stay
-            // serial: the next page is read while this one is opened and its
-            // coins checked.
-            let read_ahead = async {
-                if scan.finished() {
-                    return None;
-                }
-                Some(self.scan_next_records(client, &mut scan).await)
-            };
-            let (checked, read_ahead, ()) = tokio::join!(checked, read_ahead, listing);
-            let (owned, mismatched, hints) = checked?;
-            for address in mismatched {
-                report.skip_mismatched(address);
-            }
-            report.spent_checks += ended.load(std::sync::atomic::Ordering::Relaxed);
-            let hints = hints.map_err(|error| report.stopped(error, scan.elapsed()))?;
-            let mut ours = std::collections::HashSet::new();
-            for (coin, unspent_hint) in owned.into_iter().zip(hints) {
-                if !unspent_hint {
-                    continue;
-                }
-                let frame = frames.get(&coin.address).copied().unwrap_or(u64::MAX);
-                ours.insert(coin.address);
-                if checking {
-                    awaiting.insert(coin.address, (coin, frame));
-                } else if stale && !keep {
-                    report.skip_unchecked(coin.address, UNCHECKED_STALE);
+                let (page, records): (Vec<_>, _) = if collector.is_some() {
+                    let page = records
+                        .iter()
+                        .map(|coin| (coin.address, coin.output.clone()))
+                        .collect();
+                    (page, Some(records))
                 } else {
-                    admit_coin(
-                        &mut unspent,
-                        &mut by_image,
-                        (coin, frame),
-                        max_owned,
-                        report,
-                    );
+                    let page = records
+                        .into_iter()
+                        .map(|coin| (coin.address, coin.output))
+                        .collect();
+                    (page, None)
+                };
+                let wallet = self.clone();
+                // Checks that ended, failed or not: when one fails, those still
+                // in flight are dropped, and the report counts none of them.
+                let ended = std::sync::atomic::AtomicUsize::new(0);
+                let checked = async {
+                    let (owned, mismatched) =
+                        tokio::task::spawn_blocking(move || wallet.recover_page(page)).await??;
+                    // Owned keys, not borrows: a stream of futures over
+                    // borrowed items is not provably Send to a spawning caller.
+                    let images: Vec<_> = owned.iter().map(|coin| coin.image).collect();
+                    let (this, ended): (&Self, _) = (&self, &ended);
+                    let hints = read_each(images, SCAN_RECORD_READS, |image| async move {
+                        let hint = this.is_unspent_hint(client, &image).await;
+                        ended.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        hint
+                    })
+                    .await;
+                    anyhow::Ok((owned, mismatched, hints))
+                };
+                // The node's cursor orders the pages, so only their reads stay
+                // serial: the next page is read while this one is opened and its
+                // coins checked.
+                let read_ahead = async {
+                    if scan.finished() {
+                        return None;
+                    }
+                    Some(self.scan_next_records(client, &mut scan).await)
+                };
+                let (checked, read_ahead) = tokio::join!(checked, read_ahead);
+                let (owned, mismatched, hints) = checked?;
+                for address in mismatched {
+                    report.skip_mismatched(address);
                 }
-            }
-            if let (Some(collector), Some(records)) = (collector.as_mut(), records) {
-                let batch = collector.take_page(records, &ours);
-                let leaves = hash_kept(collector.key.clone(), batch).await?;
-                collector.scan.kept.extend(leaves);
-                for (address, verdict) in collector.verdicts().await? {
-                    settle_coin(
-                        &mut awaiting,
-                        &mut unspent,
-                        &mut by_image,
-                        (address, verdict),
-                        max_owned,
-                        report,
-                    );
+                report.spent_checks += ended.load(std::sync::atomic::Ordering::Relaxed);
+                let hints = hints.map_err(|error| report.stopped(error, scan.elapsed()))?;
+                let mut ours = std::collections::HashSet::new();
+                for (coin, unspent_hint) in owned.into_iter().zip(hints) {
+                    if !unspent_hint {
+                        continue;
+                    }
+                    let frame = frames.get(&coin.address).copied().unwrap_or(u64::MAX);
+                    ours.insert(coin.address);
+                    if checking {
+                        awaiting.insert(coin.address, (coin, frame));
+                    } else if stale && !keep {
+                        report.skip_unchecked(coin.address, UNCHECKED_STALE);
+                    } else {
+                        admit_coin(
+                            &mut unspent,
+                            &mut by_image,
+                            (coin, frame),
+                            max_owned,
+                            report,
+                        );
+                    }
                 }
+                if let (Some(collector), Some(records)) = (collector.as_mut(), records) {
+                    let batch = collector.take_page(records, &ours);
+                    let leaves = hash_kept(collector.key.clone(), batch).await?;
+                    collector.scan.kept.extend(leaves);
+                    for (address, verdict) in collector.verdicts().await? {
+                        settle_coin(
+                            &mut awaiting,
+                            &mut unspent,
+                            &mut by_image,
+                            (address, verdict),
+                            max_owned,
+                            report,
+                        );
+                    }
+                }
+                next = read_ahead
+                    .transpose()
+                    .map_err(|error| report.stopped(error, scan.elapsed()))?;
             }
-            next = read_ahead
-                .transpose()
-                .map_err(|error| report.stopped(error, scan.elapsed()))?;
-        }
+            anyhow::Ok(())
+        };
+        // A failed scan drops the check's reads still in flight.
+        let ((), tally) = tokio::try_join!(pages, check)?;
         if let Some(collector) = collector.as_mut().filter(|_| !scan.rootless) {
             let batch = collector.finish();
             let leaves = hash_kept(collector.key.clone(), batch).await?;
