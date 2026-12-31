@@ -6859,9 +6859,10 @@ impl HypergraphCrdt {
     /// its vertex). Sync uses it for a phase its source holds nothing in, which
     /// a reset emptied on the source after this store last synced it. Refused
     /// while mutations of the shard are staged, and once the phase no longer
-    /// has the root `expected`. Size buckets are not rebuilt: an application
-    /// whose size accounting reads the phase needs [`Self::rebucket_app`] (the
-    /// prover shard has none). Returns how many leaves the phase held.
+    /// has the root `expected`, both as [`SYNC_PHASE_ADVANCED`]. Size buckets
+    /// are not rebuilt: an application whose size accounting reads the phase
+    /// needs [`Self::rebucket_app`] (the prover shard has none). Returns how
+    /// many leaves the phase held.
     pub fn wipe_shard_phase(
         &self,
         shard_id: &[u8],
@@ -6942,16 +6943,16 @@ impl HypergraphCrdt {
                 .iter()
                 .any(|((key, _), values)| key.l2 == app && !values.is_empty())
         {
-            return Err(QuilError::ExecutionUnavailable(
-                "cannot wipe a phase with staged shard mutations".into(),
-            ));
+            return Err(QuilError::ExecutionUnavailable(format!(
+                "{SYNC_PHASE_ADVANCED}: mutations of the shard are staged before its wipe; retry"
+            )));
         }
         let forest = self.forest.read().unwrap();
         let root = self.read_shard_phase_root_checked(&forest, &app, phase_idx)?;
         if root != expected {
-            return Err(QuilError::ExecutionUnavailable(
-                "phase changed before its wipe; retry".into(),
-            ));
+            return Err(QuilError::ExecutionUnavailable(format!(
+                "{SYNC_PHASE_ADVANCED} before its wipe; retry"
+            )));
         }
         if root == [0; 32] {
             if resuming || installing() {
@@ -11005,7 +11006,11 @@ mod phase_wipe_tests {
         assert_eq!(store.coin_change_resets(), 0);
 
         let root = hg.current_forest_phase_root(&app, 1).unwrap();
-        assert!(hg.wipe_shard_phase(&app, 1, [7; 32]).is_err());
+        let stale = hg.wipe_shard_phase(&app, 1, [7; 32]);
+        assert!(
+            stale.as_ref().is_err_and(sync_phase_advanced),
+            "STALE-WIPE-NOT-RETRYABLE: {stale:?}"
+        );
         assert_eq!(store.coin_change_resets(), 0, "a refused wipe is unchanged");
         hg.wipe_shard_phase(&app, 1, root).unwrap();
         let after_wipe = store.coin_change_resets();

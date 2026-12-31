@@ -3692,6 +3692,69 @@ mod archive_routing_tests {
         );
     }
 
+    /// A frame that lands in a phase pinned empty, after the install read it
+    /// as empty, keeps its leaf and ends the install; the next install, of a
+    /// state that holds the leaf, ends the listing the first one left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_frame_materialized_while_an_install_empties_a_phase_is_kept() {
+        let app = [6u8; 32];
+        for filter in [
+            app.to_vec(),
+            quil_forest::encode_shard_bit_path(&app, &[false]),
+        ] {
+            let (_source_db, _, source) = versioned_tree();
+            let leaf = leaf_at(app, 1, 1);
+            source.add_vertex(&leaf, b"one").unwrap();
+            source.commit(1).unwrap();
+            let roots = pinned_roots(&source, &filter);
+            assert_eq!(roots[1], [0; 32], "premise: a phase never committed");
+
+            let (_db, store, crdt) = versioned_tree();
+            let bits = crdt.canonical_bits_for_filter(&filter).unwrap();
+            crdt.add_vertex(&leaf, b"one").unwrap();
+            crdt.add_vertex(&leaf_at(app, 2, 2), b"two").unwrap();
+            crdt.commit(1).unwrap();
+            let install = ShardInstall::prepare(&crdt, &filter, &roots, true, None).unwrap();
+            let (worker, removed) = (crdt.clone(), leaf.clone());
+            let frame = move |phase| {
+                if phase == 1 {
+                    worker.remove_vertex(&removed).unwrap();
+                    worker.commit(2).unwrap();
+                }
+            };
+            assert!(install.between_reads.set(Box::new(frame)).is_ok());
+            let archive = archive_of(source.clone()).await;
+            let syncer = tree_syncer(archive.clone(), store.clone(), &crdt);
+            let synced = syncer.install_shard_tree(&filter, &roots, &install).await;
+            drop(install);
+            assert!(
+                !crate::forest_sync::is_empty_phase_root(&pinned_roots(&crdt, &filter)[1]),
+                "FRAME-WIPED: {synced:?}"
+            );
+            assert!(
+                synced
+                    .as_ref()
+                    .is_err_and(quil_hypergraph::crdt::sync_phase_advanced),
+                "FRAME-READ-AS-INSTALLED: {synced:?}"
+            );
+            assert!(!recently_failed(&archive), "the archive served all");
+            assert!(crdt.sync_incomplete(&app, &bits).unwrap());
+
+            source.remove_vertex(&leaf).unwrap();
+            source.commit(2).unwrap();
+            let roots = pinned_roots(&source, &filter);
+            let synced = tree_syncer(archive_of(source).await, store, &crdt)
+                .replace_shard_tree(&filter, &roots)
+                .await;
+            assert!(matches!(synced, Ok(Some(_))), "{synced:?}");
+            assert_eq!(pinned_roots(&crdt, &filter), roots);
+            assert!(
+                !crdt.sync_incomplete(&app, &bits).unwrap(),
+                "a finished install stays listed"
+            );
+        }
+    }
+
     /// A failed GLOBAL prover-tree sync passes its archive over, as a failed
     /// shard read does, so the next attempt asks another archive.
     #[tokio::test]

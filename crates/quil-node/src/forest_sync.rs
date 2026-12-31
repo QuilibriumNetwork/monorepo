@@ -237,6 +237,10 @@ pub struct ShardInstall {
     /// not be read.
     began: std::sync::OnceLock<PhaseRoots>,
     removed: std::sync::atomic::AtomicUsize,
+    /// Called with each phase pinned empty between the two reads of its root,
+    /// where a test's frame lands.
+    #[cfg(test)]
+    pub(crate) between_reads: std::sync::OnceLock<Box<dyn Fn(u32) + Send + Sync>>,
 }
 
 impl Drop for ShardInstall {
@@ -283,6 +287,8 @@ impl ShardInstall {
             guards,
             began: Default::default(),
             removed: Default::default(),
+            #[cfg(test)]
+            between_reads: Default::default(),
         })
     }
 
@@ -404,7 +410,8 @@ impl ShardInstall {
 
 /// Remove every local leaf of `phase` under shard `filter` (`bit_path` in its
 /// application `app`), whose root `install` pins as empty. No archive is
-/// read, and leaves outside the filter stay.
+/// read, and leaves outside the filter stay. A leaf there once the removal is
+/// done is a frame's: it stays, and the install ends.
 pub(crate) async fn empty_subtree_phase(
     crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
     app: &[u8],
@@ -418,13 +425,15 @@ pub(crate) async fn empty_subtree_phase(
         .ok_or_else(|| QuilError::InvalidArgument("the pinned phase is not empty".into()))?;
     let (set, phase_name) = phase_strs(phase);
     let whole = bit_path.is_empty();
-    let local = if whole {
-        crdt.current_forest_phase_root(app, phase as usize)?
-            .to_vec()
-    } else {
-        crdt.sub_shard_commitment_for_filter(set, phase_name, filter)
+    let phase_root = || -> Result<Vec<u8>> {
+        Ok(if whole {
+            crdt.current_forest_phase_root(app, phase as usize)?
+                .to_vec()
+        } else {
+            crdt.sub_shard_commitment_for_filter(set, phase_name, filter)
+        })
     };
-    if !is_empty_phase_root(&local) {
+    if !is_empty_phase_root(&phase_root()?) {
         let nothing = quil_forest::Forest::in_memory()
             .shard_phase_reader(app, quil_forest::PHASES[phase as usize]);
         let anchor = Some(quil_forest::SubtreeSyncAnchor::SubtreeRoot(root));
@@ -447,17 +456,27 @@ pub(crate) async fn empty_subtree_phase(
         )
         .await?;
     }
-    // A tree emptied leaf by leaf does not read as one never committed.
-    let left = if whole {
-        crdt.current_forest_phase_root(app, phase as usize)?
-    } else {
-        root
-    };
-    if left != root && root == [0; 32] {
+    #[cfg(test)]
+    if let Some(frame) = install.between_reads.get() {
+        frame(phase);
+    }
+    let left = phase_root()?;
+    if !is_empty_phase_root(&left) {
+        return Err(QuilError::ExecutionUnavailable(format!(
+            "{} by a frame of the shard itself while phase {phase} was emptied; retry from a \
+             current checkpoint",
+            quil_hypergraph::crdt::SYNC_PHASE_ADVANCED
+        )));
+    }
+    // A tree emptied leaf by leaf does not read as one never committed. The
+    // wipe refuses a tree a frame wrote to since.
+    if whole && root == [0; 32] && left != root {
         let (c, sid) = (crdt.clone(), app.to_vec());
-        tokio::task::spawn_blocking(move || c.wipe_shard_phase(&sid, phase as usize, left))
-            .await
-            .map_err(|e| QuilError::Internal(format!("phase wipe task: {e}")))??;
+        tokio::task::spawn_blocking(move || {
+            c.wipe_shard_phase(&sid, phase as usize, EMPTY_PHASE_ROOT)
+        })
+        .await
+        .map_err(|e| QuilError::Internal(format!("phase wipe task: {e}")))??;
     }
     Ok(())
 }

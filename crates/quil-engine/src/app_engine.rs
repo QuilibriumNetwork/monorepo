@@ -6545,7 +6545,9 @@ impl AppConsensusEngine {
     /// replaying its first frame onto the empty subtree failed its pre-state
     /// check at every attempt, and nothing installed the state (devnet,
     /// Nov 2026). Frames held past the hold's bound install too
-    /// ([`DATA_IMPORT_HOLD_INSTALL`], [`Self::data_import_hold_bound`]).
+    /// ([`DATA_IMPORT_HOLD_INSTALL`], [`Self::data_import_hold_bound`]), and
+    /// so does a worker whose gate an unfinished install keeps shut
+    /// ([`UNFINISHED_INSTALL`]): no replay ends its listing.
     fn recovery_installs(&self, now: std::time::Instant) -> Option<&'static str> {
         if self.holds_no_shard_state() {
             return Some(GENESIS_WITHOUT_STATE);
@@ -6553,8 +6555,11 @@ impl AppConsensusEngine {
         if self.lineage_before_recreation() {
             return Some(inherited_base::LINEAGE_BEFORE_RECREATION);
         }
-        self.data_import_hold_bound(now)
-            .then_some(DATA_IMPORT_HOLD_INSTALL)
+        if self.data_import_hold_bound(now) {
+            return Some(DATA_IMPORT_HOLD_INSTALL);
+        }
+        let ready = self.data_ready.load(std::sync::atomic::Ordering::Acquire);
+        (!ready && self.install_unfinished()).then_some(UNFINISHED_INSTALL)
     }
 
     /// A sub-shard worker at cursor 0, its data import not staged, whose
@@ -25560,6 +25565,11 @@ pub(crate) const GENESIS_WITHOUT_STATE: &str =
 pub(crate) const DATA_IMPORT_HOLD_INSTALL: &str =
     "frames held for this worker's data import passed the hold's bound";
 
+/// Why a recovery installs the checkpoint of a shard an earlier install left
+/// listed as partly installed: only an install that finds it whole ends that.
+pub(crate) const UNFINISHED_INSTALL: &str =
+    "an earlier install of this worker's shard state did not finish";
+
 /// The start of an archive replay's refusal of a frame whose certified
 /// pre-state is not this worker's state.
 pub(crate) const REPLAY_PRE_STATE_MISMATCH: &str = "archive replay pre-state mismatch";
@@ -38664,6 +38674,48 @@ mod tests {
             .materialize_offloaded(vec![], 3, 50_000, 7, 0, &certified)
             .await
             .expect("a ready worker with no install under way is never held");
+    }
+
+    /// A frame that passes the hold resets it, though the install before it
+    /// stays listed. With the gate shut the recovery then installs a
+    /// checkpoint, as a replay ends no listing; it replays again once the
+    /// listing ended.
+    #[tokio::test]
+    async fn a_frame_past_the_hold_leaves_an_unfinished_install_to_another_install() {
+        let app = quil_execution::domains::QUIL_TOKEN;
+        let leaf = quil_hypergraph::Location {
+            app_address: app,
+            data_address: [1; 32],
+        };
+        let worker = sub_shard_worker(&app);
+        let mut engine = worker.engine;
+        let crdt = worker.manager.crdt();
+        crdt.add_vertex(&leaf, &[1; 48]).unwrap();
+        crdt.commit(1).unwrap();
+        engine.set_materialized_frame(1);
+        let now = std::time::Instant::now();
+        assert_eq!(engine.recovery_installs(now), None, "nothing is listed");
+        let mut plan = emptying_sync(&crdt, &app);
+        plan.part_of_install();
+        let blobs = vec![Vec::new(); plan.remaining().len()];
+        crdt.apply_sync_chunk(&mut plan, &blobs).unwrap();
+        crdt.finish_phase_sync(&plan).unwrap();
+        let local = local_state_roots(&crdt, &app).unwrap();
+        engine
+            .materialize_offloaded(vec![], 2, 50_000, 7, 0, &local)
+            .await
+            .expect("a frame on its certified pre-state is not held");
+        assert!(engine.data_import_hold.lock().unwrap().since.is_none());
+        assert!(
+            engine.recovery_installs(now).is_some(),
+            "LISTED-INSTALL-REPLAYED: no replay ends the listing"
+        );
+
+        let local = local_state_roots(&crdt, &app).unwrap();
+        let roots: Vec<[u8; 32]> = local.iter().map(|r| r[..].try_into().unwrap()).collect();
+        let whole = crdt.settle_synced_subtree(&app, &[], &roots.try_into().unwrap());
+        assert!(whole.unwrap(), "the install is whole");
+        assert_eq!(engine.recovery_installs(now), None, "nothing is listed");
     }
 
     /// `filter`'s pre-state roots in `crdt` as voters and the archive replay
