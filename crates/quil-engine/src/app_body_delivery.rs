@@ -13,7 +13,7 @@
 //! hands it to a standalone worker sends the wait so far, so the call between
 //! the two is not counted; one that sends none leaves the wait unknown.
 
-use quil_cw_consensus::adapters::{Liveness, BODY_WAIT};
+use quil_cw_consensus::adapters::{Liveness, BODY_WAIT, CALL_OUTLASTED_VIEW, NO_CALL_SLOT};
 use quil_cw_consensus::handoff::automaton::{
     BLOCK_NOT_DELIVERED, CHECKPOINT_PROOF_WORKER_FAILED, PARENT_FAILS_CHECKS,
     PARENT_PROOF_WORKER_FAILED, PARENT_STORE_FAULT,
@@ -77,6 +77,11 @@ const STORE_ACTION: &str =
 const PARENT_CHECKS_ACTION: &str = "this worker refuses proposals mostly because their parent, as \
     this node holds it, fails this node's own checks: check that this node runs the current \
     release, then report this line with its shard to the maintainer";
+const SLOW_CALLS_ACTION: &str = "this worker refuses proposals mostly because their views end \
+    before this node's own proposal checks start or return: its checks or builds, which share its \
+    call slots, run too slowly: check this machine's CPU load and its seats per \
+    core (run fewer workers if it has too many), then its disk (fsync latency, free space); 'this \
+    worker refused' lines of this shard name the call that held a slot longest";
 const OTHER_ACTION: &str = "refused_mostly names a reason other than a missing body, this node's \
     GLOBAL view or a frame not applied yet: if it repeats, report this line with its shard to the \
     maintainer";
@@ -86,7 +91,7 @@ const NO_REFUSAL_ACTION: &str = "this worker refused no proposals in the window,
     this node's link from its load (arrived_late_held near arrived_late)";
 
 /// What a refusal reason points this node's operator at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Cause {
     /// A body that did not arrive in time: the link, or a wait in this node
     /// ([`LateBodies::held_here`]).
@@ -103,6 +108,8 @@ enum Cause {
     Store,
     /// A notarized parent that fails this node's checks.
     ParentChecks,
+    /// This node's own proposal checks or builds, which outlast their views.
+    SlowCalls,
     /// The proposal's contents or the session.
     Other,
 }
@@ -120,6 +127,7 @@ fn cause(reason: &str) -> Cause {
         PARENT_PROOF_WORKER_FAILED | CHECKPOINT_PROOF_WORKER_FAILED => Cause::ProofWorker,
         PARENT_STORE_FAULT => Cause::Store,
         PARENT_FAILS_CHECKS => Cause::ParentChecks,
+        NO_CALL_SLOT | CALL_OUTLASTED_VIEW => Cause::SlowCalls,
         reason if crate::cw_app_seams::is_record_not_held(reason) => Cause::Records,
         _ => Cause::Other,
     }
@@ -128,12 +136,47 @@ fn cause(reason: &str) -> Cause {
 /// This worker's refusals of one window, by reason.
 pub(crate) type Refusals = BTreeMap<&'static str, u64>;
 
-/// The reason refused most, with its count; a tie goes to the first by name.
-fn commonest(refused: &Refusals) -> Option<(&'static str, u64)> {
+/// `reasons` counted by what they point at. Every advice drawn from refusal
+/// reasons weighs these sums, never one reason's count: reasons of one cause
+/// need the same advice, however the count splits between them.
+fn by_cause<'a>(
+    reasons: impl IntoIterator<Item = (&'a &'static str, &'a u64)>,
+) -> BTreeMap<Cause, u64> {
+    let mut sums = BTreeMap::new();
+    for (reason, n) in reasons {
+        *sums.entry(cause(reason)).or_default() += n;
+    }
+    sums
+}
+
+/// The cause of the most refusals; a tie goes to the one with the commonest
+/// reason, then to the first reason by name.
+fn leading_cause(refused: &Refusals) -> Option<Cause> {
+    let sums = by_cause(refused);
     refused
         .iter()
-        .max_by_key(|(reason, n)| (**n, std::cmp::Reverse(**reason)))
-        .map(|(reason, n)| (*reason, *n))
+        .map(|(reason, n)| (sums[&cause(reason)], *n, std::cmp::Reverse(*reason)))
+        .max()
+        .map(|(_, _, reason)| cause(reason.0))
+}
+
+/// Whether any of `reasons` is that this node's own calls were too slow.
+pub(crate) fn names_slow_calls<'a>(
+    reasons: impl IntoIterator<Item = (&'a &'static str, &'a u64)>,
+) -> bool {
+    by_cause(reasons)
+        .get(&Cause::SlowCalls)
+        .is_some_and(|n| *n > 0)
+}
+
+/// Whether that is more than half of all counted in `reasons`: the lines that
+/// ask this otherwise give advice covering several causes.
+pub(crate) fn mostly_slow_calls<'a>(
+    reasons: impl IntoIterator<Item = (&'a &'static str, &'a u64)>,
+) -> bool {
+    let sums = by_cause(reasons);
+    let slow = sums.get(&Cause::SlowCalls).copied().unwrap_or_default();
+    slow * 2 > sums.values().sum::<u64>()
 }
 
 /// Bodies that arrived after this worker's vote gave up on them or after
@@ -581,11 +624,11 @@ pub(crate) fn log_summary(
         "app shard body delivery summary");
 }
 
-/// Which of this node's parts to check, by the reason this worker refused
-/// most in the window, `refused`, and by where the window's `late` bodies waited.
+/// Which of this node's parts to check, by the cause of most of this worker's
+/// refusals in the window, `refused`, and by where the window's `late` bodies waited.
 fn share_action(refused: &Refusals, late: &LateBodies) -> &'static str {
     let not_delivered = refused.get(BLOCK_NOT_DELIVERED).copied().unwrap_or(0);
-    match commonest(refused).map(|(reason, _)| cause(reason)) {
+    match leading_cause(refused) {
         None | Some(Cause::Link) if late.held_here(not_delivered) => HOST_ACTION,
         None => NO_REFUSAL_ACTION,
         Some(Cause::Link) => LINK_ACTION,
@@ -595,16 +638,28 @@ fn share_action(refused: &Refusals, late: &LateBodies) -> &'static str {
         Some(Cause::ProofWorker) => PROOF_WORKER_ACTION,
         Some(Cause::Store) => STORE_ACTION,
         Some(Cause::ParentChecks) => PARENT_CHECKS_ACTION,
+        Some(Cause::SlowCalls) => SLOW_CALLS_ACTION,
         Some(Cause::Other) => OTHER_ACTION,
     }
 }
 
-/// `<reason> <count> of <all refusals>`, or `none`.
+/// `<reason> <count> of <all refusals>`, or `none`: each reason of the cause
+/// [`share_action`] advises on, the commonest first.
 fn refused_mostly(refused: &Refusals) -> String {
-    commonest(refused).map_or_else(
-        || "none".to_string(),
-        |(reason, n)| format!("{reason} {n} of {}", refused.values().sum::<u64>()),
-    )
+    let Some(leading) = leading_cause(refused) else {
+        return "none".to_string();
+    };
+    let mut reasons: Vec<_> = refused
+        .iter()
+        .filter(|(reason, _)| cause(reason) == leading)
+        .collect();
+    reasons.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+    let reasons: Vec<_> = reasons
+        .iter()
+        .map(|(reason, n)| format!("{reason} {n}"))
+        .collect();
+    let all = refused.values().sum::<u64>();
+    format!("{} of {all}", reasons.join(", "))
 }
 
 /// `refused` counts this worker's refusals in the same window as `signal`, and
@@ -872,6 +927,13 @@ mod tests {
                 "{reason}"
             );
         }
+        for reason in [NO_CALL_SLOT, CALL_OUTLASTED_VIEW] {
+            assert!(
+                share_action(&mix(&[(reason, 3), (BLOCK_NOT_DELIVERED, 2)]), &none)
+                    == SLOW_CALLS_ACTION,
+                "share_slow_calls_unnamed: {reason}"
+            );
+        }
         assert_eq!(
             share_action(
                 &mix(&[("digest mismatch", 3), (BLOCK_NOT_DELIVERED, 2)]),
@@ -880,8 +942,8 @@ mod tests {
             OTHER_ACTION
         );
         assert_eq!(
-            commonest(&mix(&[(PARENT_UNAVAILABLE, 2), (BLOCK_NOT_DELIVERED, 2)])),
-            Some((BLOCK_NOT_DELIVERED, 2)),
+            refused_mostly(&mix(&[(PARENT_UNAVAILABLE, 2), (BLOCK_NOT_DELIVERED, 2)])),
+            "block not delivered 2 of 4",
             "a tie goes to the first by name"
         );
         let logs = CapturedLogs::default();
@@ -919,6 +981,43 @@ mod tests {
             &none,
         );
         assert!(logs.lines_with("under 1% of the last hour")[0].contains("INFO"));
+    }
+
+    /// Two reasons of one cause lead together over a commoner single reason,
+    /// in the advice and in the reasons named; half of all is not most.
+    #[test]
+    fn refusals_are_weighed_by_cause_not_by_the_commonest_reason() {
+        let none = LateBodies::default();
+        let slow = |n, other| {
+            Refusals::from([
+                (NO_CALL_SLOT, n),
+                (CALL_OUTLASTED_VIEW, 3),
+                ("digest mismatch", other),
+            ])
+        };
+        let split = slow(3, 4);
+        assert!(
+            share_action(&split, &none) == SLOW_CALLS_ACTION,
+            "share_advice_by_one_reason"
+        );
+        assert_eq!(
+            refused_mostly(&split),
+            "view ended waiting for a call slot 3, view ended while the call ran 3 of 10"
+        );
+        assert!(mostly_slow_calls(&split));
+        let half = slow(3, 6);
+        assert!(!mostly_slow_calls(&half), "half_is_not_most");
+        assert_eq!(share_action(&half, &none), OTHER_ACTION);
+        assert!(!mostly_slow_calls(&Refusals::new()));
+        assert!(names_slow_calls(&slow(0, 9)));
+        assert!(!names_slow_calls(&Refusals::from([("digest mismatch", 9)])));
+        // Another cause's reasons are summed the same way.
+        let apply = Refusals::from([
+            ("not at the parent frame", 3),
+            ("covered shard data not staged", 2),
+            (BLOCK_NOT_DELIVERED, 4),
+        ]);
+        assert_eq!(share_action(&apply, &none), DISK_ACTION);
     }
 
     /// Each host's refusals join the window once, a new host counting from

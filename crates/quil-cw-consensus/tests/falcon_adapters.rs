@@ -906,6 +906,85 @@ fn a_behind_give_up_says_where_its_wait_went() {
     );
 }
 
+/// Reads, from inside each of its calls, the calls that hold a slot 40 s
+/// after `started`.
+struct CallWatcher {
+    liveness: Arc<quil_cw_consensus::adapters::Liveness>,
+    started: std::time::SystemTime,
+    seen: std::sync::Mutex<Vec<quil_cw_consensus::adapters::HeldCalls>>,
+}
+impl CallWatcher {
+    fn look(&self) {
+        let held = self
+            .liveness
+            .take_held_calls(self.started + Duration::from_secs(40));
+        self.seen.lock().unwrap().push(held);
+    }
+}
+impl GlobalProposer for CallWatcher {
+    fn propose(&self, _: u64, _: Sha256Digest) -> Option<(Sha256Digest, Vec<u8>)> {
+        self.look();
+        Some((Sha256Digest([7; 32]), vec![7]))
+    }
+    fn verify(&self, _: u64, _: Sha256Digest, _: Sha256Digest, _: Option<Vec<u8>>) -> bool {
+        self.look();
+        true
+    }
+}
+
+/// A member's builds and checks count as holding their slot from inside the
+/// call on, each under its own step and view.
+#[test]
+fn a_members_running_calls_count_under_their_step_and_view() {
+    use commonware_consensus::{simplex::types::Context, Automaton as _};
+    use commonware_runtime::Clock as _;
+    use quil_cw_consensus::adapters::{Liveness, Step};
+    let leader = FalconPrivateKey::random(commonware_utils::test_rng()).public_key();
+    deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
+        let liveness = Arc::new(Liveness::default());
+        let watcher = Arc::new(CallWatcher {
+            liveness: liveness.clone(),
+            started: context.current(),
+            seen: Default::default(),
+        });
+        let store = BlockStore::new();
+        let digest = Sha256Digest([7; 32]);
+        store.put(digest, vec![7]);
+        let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+            context.child("automaton"),
+            watcher.clone(),
+            store,
+        )
+        .with_liveness(Some(liveness.clone()));
+        let at = |view: u64| Context {
+            round: Round::new(Epoch::new(1), View::new(view)),
+            leader: leader.clone(),
+            parent: (View::new(view - 1), Sha256Digest([1; 32])),
+        };
+        let built = automaton.propose(at(5)).await;
+        assert_eq!(built.await.ok(), Some(digest));
+        let checked = automaton.verify(at(6), digest).await;
+        assert_eq!(checked.await.ok(), Some(true));
+        let seen = watcher.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        for (held, step, view) in [(seen[0], Step::Propose, 5), (seen[1], Step::Verify, 6)] {
+            let longest = held.longest.expect("a call runs");
+            assert_eq!(
+                (longest.step, longest.view, longest.running),
+                (step, view, true)
+            );
+            assert!(
+                (39_000..=40_000).contains(&longest.held_ms),
+                "timed from its slot: {longest:?}"
+            );
+            assert_eq!(held.outlived, 0, "its view still runs");
+        }
+        let rest = liveness.take_held_calls(context.current());
+        assert_eq!((rest.calls, rest.outlived), (1, 0), "the check returned");
+        assert!(!rest.longest.unwrap().running);
+    });
+}
+
 /// Accepts only the leader's body, counting the bodies it is asked about.
 struct LeaderBodyVerifier {
     asked: std::sync::atomic::AtomicU32,

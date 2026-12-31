@@ -1504,10 +1504,10 @@ const CALL_SLOTS: usize = 2;
 
 /// The ledger's reason for a turn or vote whose view ended before it got a
 /// call slot.
-const NO_CALL_SLOT: &str = "view ended waiting for a call slot";
+pub const NO_CALL_SLOT: &str = "view ended waiting for a call slot";
 
 /// The ledger's reason for a turn or vote whose view ended while its call ran.
-const CALL_OUTLASTED_VIEW: &str = "view ended while the call ran";
+pub const CALL_OUTLASTED_VIEW: &str = "view ended while the call ran";
 
 /// The ledger's reason for a turn or vote whose call panicked or was refused
 /// by a stopping host.
@@ -1780,10 +1780,12 @@ impl<E: Spawner + Clock, Pr: GlobalProposer> FalconAutomaton<E, Pr> {
 /// and return its answer. The slot is held until the call returns. When the
 /// view ends first (`view` closes), a call not started yet never runs, and one
 /// running is left to end by itself. `Err` names why there is no answer.
-async fn on_own_thread<E: Spawner, T: Send + 'static, V>(
+/// `log` counts how long the call holds its slot.
+async fn on_own_thread<E: Spawner + Clock, T: Send + 'static, V>(
     context: E,
     slots: &Arc<tokio::sync::Semaphore>,
     view: &mut oneshot::Sender<V>,
+    log: Option<CallLog>,
     call: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, &'static str> {
     let slot = tokio::select! {
@@ -1791,14 +1793,170 @@ async fn on_own_thread<E: Spawner, T: Send + 'static, V>(
         _ = view.closed() => return Err(NO_CALL_SLOT),
         slot = slots.clone().acquire_owned() => slot.map_err(|_| CALL_FAILED)?,
     };
-    let running = context.dedicated().spawn(move |_| async move {
+    let since = context.current();
+    let held = log.clone();
+    let running = context.dedicated().spawn(move |ctx| async move {
         let _slot = slot;
+        // Dropped before the slot, so no call that gave its slot up still
+        // counts as running, also when the call panics.
+        let _held = held.map(|log| HeldSlot::begin(log, ctx, since));
         call()
     });
     tokio::select! {
         biased;
         answer = running => answer.map_err(|_| CALL_FAILED),
-        _ = view.closed() => Err(CALL_OUTLASTED_VIEW),
+        _ = view.closed() => {
+            if let Some(log) = log.as_ref() {
+                log.view_ended();
+            }
+            Err(CALL_OUTLASTED_VIEW)
+        }
+    }
+}
+
+/// Where one call on a thread of its own is counted
+/// ([`Liveness::take_held_calls`]).
+#[derive(Clone)]
+struct CallLog {
+    liveness: Arc<Liveness>,
+    step: Step,
+    view: u64,
+    /// [`CALL_RUNS`], [`CALL_OUTLIVED`], or [`CALL_ENDED`] and the interval.
+    stage: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// The call has not ended, nor has its view.
+const CALL_RUNS: u64 = 0;
+/// The view ended before the call.
+const CALL_OUTLIVED: u64 = 1;
+/// The call ended, in the interval ([`Calls::interval`]) added to this.
+const CALL_ENDED: u64 = 2;
+
+impl CallLog {
+    fn new(liveness: Option<&Arc<Liveness>>, step: Step, view: u64) -> Option<Self> {
+        liveness.map(|liveness| Self {
+            liveness: liveness.clone(),
+            step,
+            view,
+            stage: Arc::new(CALL_RUNS.into()),
+        })
+    }
+
+    /// The view ended with the call unanswered.
+    fn view_ended(&self) {
+        let before = self
+            .stage
+            .swap(CALL_OUTLIVED, std::sync::atomic::Ordering::AcqRel);
+        // It returned meanwhile, and was counted as in time. Once that count
+        // is taken it stays so: the next interval did not count the call.
+        if before >= CALL_ENDED {
+            if let Ok(mut state) = self.liveness.inner.lock() {
+                if before == CALL_ENDED + state.calls.interval {
+                    state.calls.ended.outlive(self.step);
+                }
+            }
+        }
+    }
+}
+
+/// A call holding its slot, on the call's own thread; dropped when it returns.
+struct HeldSlot<E: Clock> {
+    log: CallLog,
+    clock: E,
+}
+
+impl<E: Clock> HeldSlot<E> {
+    /// The call of `log` starts on this thread; it got its slot at `since`.
+    fn begin(log: CallLog, clock: E, since: std::time::SystemTime) -> Self {
+        let cpu = ThreadCpu::start();
+        if let Ok(mut state) = log.liveness.inner.lock() {
+            state.calls.running.push(RunningCall {
+                stage: log.stage.clone(),
+                step: log.step,
+                view: log.view,
+                since,
+                cpu,
+            });
+        }
+        Self { log, clock }
+    }
+}
+
+impl<E: Clock> Drop for HeldSlot<E> {
+    fn drop(&mut self) {
+        let now = self.clock.current();
+        let Ok(mut state) = self.log.liveness.inner.lock() else {
+            return;
+        };
+        let calls = &mut state.calls;
+        let Some(at) = calls
+            .running
+            .iter()
+            .position(|call| Arc::ptr_eq(&call.stage, &self.log.stage))
+        else {
+            return;
+        };
+        let call = calls.running.swap_remove(at);
+        let before = self.log.stage.swap(
+            CALL_ENDED + calls.interval,
+            std::sync::atomic::Ordering::AcqRel,
+        );
+        let held = call.held(now, false);
+        calls
+            .ended
+            .count(&mut calls.samples, held, before == CALL_OUTLIVED);
+    }
+}
+
+/// The CPU time of one thread, which any thread can read while it lives.
+#[derive(Clone, Copy)]
+struct ThreadCpu {
+    clock: libc::clockid_t,
+    start: std::time::Duration,
+}
+
+impl ThreadCpu {
+    /// The calling thread's, from now on; `None` where it cannot be read.
+    fn start() -> Option<Self> {
+        let clock = Self::own_clock()?;
+        let start = Self::read(clock)?;
+        Some(Self { clock, start })
+    }
+
+    /// CPU time used since the start.
+    fn used(self) -> Option<std::time::Duration> {
+        Self::read(self.clock).map(|now| now.saturating_sub(self.start))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn own_clock() -> Option<libc::clockid_t> {
+        let mut clock = 0;
+        // SAFETY: the calling thread is alive, and the call writes only
+        // `clock`.
+        let failed = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+        (failed == 0).then_some(clock)
+    }
+
+    /// Only Linux names another thread's CPU clock this way.
+    #[cfg(not(target_os = "linux"))]
+    fn own_clock() -> Option<libc::clockid_t> {
+        None
+    }
+
+    fn read(clock: libc::clockid_t) -> Option<std::time::Duration> {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime writes only the timespec it is given; a clock
+        // whose thread is gone is an error, not undefined.
+        if unsafe { libc::clock_gettime(clock, &mut now) } != 0 {
+            return None;
+        }
+        Some(std::time::Duration::new(
+            u64::try_from(now.tv_sec).ok()?,
+            u32::try_from(now.tv_nsec).ok()?,
+        ))
     }
 }
 
@@ -1868,6 +2026,7 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
         let store = self.store.clone();
         let liveness = self.liveness.clone();
         let slots = self.slots.clone();
+        let view = proposal_context.view;
         self.context.child("propose").spawn(move |ctx| async move {
             // How long the turn took, from this ask to its end; a declined
             // one ends in the view's nullify.
@@ -1904,7 +2063,8 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
                 split.attempts = split.attempts.saturating_add(1);
                 let answer = {
                     let (proposer, store) = (proposer.clone(), store.clone());
-                    on_own_thread(ctx.child("propose_call"), &slots, &mut tx, move || {
+                    let log = CallLog::new(liveness.as_ref(), Step::Propose, view);
+                    on_own_thread(ctx.child("propose_call"), &slots, &mut tx, log, move || {
                         let built = proposer.propose_or_defer(proposal_context)?;
                         // Locally-produced bytes came directly from the
                         // application proposer and are the value Simplex is
@@ -1985,6 +2145,7 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
         let store = self.store.clone();
         let liveness = self.liveness.clone();
         let slots = self.slots.clone();
+        let view = proposal_context.view;
         self.context.child("verify").spawn(move |ctx| async move {
             // The block bytes travel out-of-band (FrameSink → :8340) and may
             // arrive slightly after the vote-request digest. Poll the store a
@@ -2033,7 +2194,8 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
                     let answer = {
                         let (proposer, store) = (proposer.clone(), store.clone());
                         let body = candidate.clone();
-                        on_own_thread(ctx.child("verify_call"), &slots, &mut tx, move || {
+                        let log = CallLog::new(liveness.as_ref(), Step::Verify, view);
+                        on_own_thread(ctx.child("verify_call"), &slots, &mut tx, log, move || {
                             let verdict =
                                 proposer.verify_or_defer(proposal_context, payload, body.clone());
                             // On success, seal the EXACT bytes the application
@@ -2054,7 +2216,6 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
                         Err(reason) => {
                             busy.end(ctx.current(), tx.is_closed());
                             if let Some(liveness) = liveness.as_ref() {
-                                let view = proposal_context.view;
                                 liveness.note(Step::Verify, view, reason, "");
                                 liveness.settle(Step::Verify, view, false);
                             }
@@ -2193,6 +2354,11 @@ const BLOCKED_PEERS: usize = 256;
 /// maximum include every turn.
 const BEHIND_WAIT_SAMPLES: usize = 256;
 
+/// Calls [`Liveness`] keeps per interval for the median time a call held its
+/// slot ([`Liveness::take_held_calls`]), the latest ones; the count and the
+/// longest include every call.
+const HELD_CALL_SAMPLES: usize = 1024;
+
 /// What one consensus instance has seen, for operators: how far its views
 /// advanced, which of them ended in a certificate, how many members voted
 /// recently and for what, and why this member's own turns and votes went as
@@ -2230,6 +2396,46 @@ struct LivenessState {
     behind_give_ups: (u64, u64, Vec<u64>),
     /// Where the longest of those waits went.
     behind_longest: TurnWait,
+    calls: Calls,
+}
+
+/// The proposer calls that held a slot since the last
+/// [`Liveness::take_held_calls`].
+#[derive(Default)]
+struct Calls {
+    /// How many times they were taken.
+    interval: u64,
+    /// At most one per slot.
+    running: Vec<RunningCall>,
+    /// Those that returned; the median is told only when they are taken.
+    ended: HeldCalls,
+    /// The last [`HELD_CALL_SAMPLES`] hold times, in milliseconds.
+    samples: VecDeque<u64>,
+}
+
+struct RunningCall {
+    /// The stage of its [`CallLog`], which also tells it from the others.
+    stage: Arc<std::sync::atomic::AtomicU64>,
+    step: Step,
+    view: u64,
+    since: std::time::SystemTime,
+    cpu: Option<ThreadCpu>,
+}
+
+impl RunningCall {
+    fn held(&self, now: std::time::SystemTime, running: bool) -> HeldCall {
+        HeldCall {
+            step: self.step,
+            view: self.view,
+            held_ms: millis(now.duration_since(self.since).unwrap_or_default()),
+            cpu_ms: self.cpu.and_then(ThreadCpu::used).map(millis),
+            running,
+        }
+    }
+}
+
+fn millis(time: std::time::Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
 
 #[derive(Default)]
@@ -2371,6 +2577,93 @@ pub enum Step {
     Propose,
     /// Checking the leader's proposal before voting for it.
     Verify,
+}
+
+impl Step {
+    /// What the step's call to the proposer does, for log lines.
+    pub fn call(self) -> &'static str {
+        match self {
+            Step::Propose => "build",
+            Step::Verify => "check",
+        }
+    }
+}
+
+/// One proposer call that held a call slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldCall {
+    pub step: Step,
+    pub view: u64,
+    /// How long it held its slot, so far if it still runs.
+    pub held_ms: u64,
+    /// The CPU time of its own thread in that time; `None` where the system
+    /// does not tell it.
+    pub cpu_ms: Option<u64>,
+    /// It had not returned when the interval ended.
+    pub running: bool,
+}
+
+/// The proposer calls that held a call slot in one interval
+/// ([`Liveness::take_held_calls`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldCalls {
+    pub calls: u64,
+    /// Those whose view ended before they returned.
+    pub outlived: u64,
+    /// Those of `outlived` that were builds; the others were checks.
+    pub outlived_builds: u64,
+    /// The middle hold time (the upper one of an even count).
+    pub median_ms: u64,
+    pub longest: Option<HeldCall>,
+}
+
+impl HeldCalls {
+    fn count(&mut self, samples: &mut VecDeque<u64>, call: HeldCall, outlived: bool) {
+        self.calls += 1;
+        if outlived {
+            self.outlive(call.step);
+        }
+        if samples.len() == HELD_CALL_SAMPLES {
+            samples.pop_front();
+        }
+        samples.push_back(call.held_ms);
+        if self
+            .longest
+            .is_none_or(|longest| call.held_ms > longest.held_ms)
+        {
+            self.longest = Some(call);
+        }
+    }
+
+    /// A counted call of `step` outlived its view.
+    fn outlive(&mut self, step: Step) {
+        self.outlived += 1;
+        self.outlived_builds += u64::from(step == Step::Propose);
+    }
+
+    /// The steps whose calls kept the slots from other turns and votes, for
+    /// log lines: those of the calls that outlived their view, else that of
+    /// the longest call.
+    pub fn holders(&self) -> &'static str {
+        let (checks, builds) = if self.outlived > 0 {
+            (
+                self.outlived > self.outlived_builds,
+                self.outlived_builds > 0,
+            )
+        } else {
+            let longest = self.longest.map(|call| call.step);
+            (
+                longest == Some(Step::Verify),
+                longest == Some(Step::Propose),
+            )
+        };
+        match (checks, builds) {
+            (true, false) => "proposal checks",
+            (false, true) => "proposal builds",
+            (true, true) => "proposal checks and builds",
+            (false, false) => "proposal checks or builds",
+        }
+    }
 }
 
 /// A step that ended without success, and why.
@@ -2794,6 +3087,31 @@ impl Liveness {
             max_ms,
             longest: std::mem::take(&mut state.behind_longest),
         }
+    }
+
+    /// The proposer calls that held a call slot since the last take, which
+    /// starts a new interval at `now`. One still running counts with its time
+    /// so far, and again, with all its time, in the interval it ends in. One
+    /// that returned just before its view's end was seen counts as outliving
+    /// its view only if that was seen in the same interval, so `outlived`
+    /// never exceeds `calls`.
+    pub fn take_held_calls(&self, now: std::time::SystemTime) -> HeldCalls {
+        let Ok(mut state) = self.inner.lock() else {
+            return HeldCalls::default();
+        };
+        let calls = &mut state.calls;
+        calls.interval += 1;
+        let mut taken = std::mem::take(&mut calls.ended);
+        let mut samples = std::mem::take(&mut calls.samples);
+        for call in &calls.running {
+            let outlived = call.stage.load(std::sync::atomic::Ordering::Acquire) == CALL_OUTLIVED;
+            taken.count(&mut samples, call.held(now, true), outlived);
+        }
+        drop(state);
+        let samples = samples.make_contiguous();
+        samples.sort_unstable();
+        taken.median_ms = samples.get(samples.len() / 2).copied().unwrap_or_default();
+        taken
     }
 
     /// `step` of `view` ended, successfully or under its last note.
@@ -4781,6 +5099,187 @@ mod liveness_tests {
         assert!(
             liveness.notarized().is_empty(),
             "the bodies went with their store"
+        );
+    }
+
+    /// A call that held its slot counts with its step, view and time: so far
+    /// while it runs, in all once it returned, and as outliving its view in
+    /// every interval it ran past it. Each interval starts over.
+    #[test]
+    fn a_held_call_counts_while_it_runs_and_when_it_returned() {
+        use commonware_runtime::{deterministic, Runner as _, Supervisor as _};
+        let secs = std::time::Duration::from_secs;
+        deterministic::Runner::default().start(|context| async move {
+            let liveness = Arc::new(Liveness::default());
+            let call = |step, view| CallLog::new(Some(&liveness), step, view).unwrap();
+            let (check, build) = (call(Step::Verify, 7), call(Step::Propose, 8));
+            let start = context.current();
+            let checking = HeldSlot::begin(check.clone(), context.child("check"), start);
+            context.sleep(secs(10)).await;
+            let building =
+                HeldSlot::begin(build.clone(), context.child("build"), context.current());
+            check.view_ended();
+            context.sleep(secs(30)).await;
+            drop(building);
+            // It returned just before its view's end was seen.
+            build.view_ended();
+            let shown = |held: HeldCalls| {
+                let longest = held.longest.expect("a call held its slot");
+                assert_eq!(
+                    longest.cpu_ms.is_some(),
+                    cfg!(target_os = "linux"),
+                    "the CPU time is told where the system tells it"
+                );
+                (
+                    (held.calls, held.outlived, held.median_ms / 1_000),
+                    (longest.step, longest.view),
+                    (longest.held_ms / 1_000, longest.running),
+                )
+            };
+            assert_eq!(
+                shown(liveness.take_held_calls(context.current())),
+                ((2, 2, 40), (Step::Verify, 7), (40, true)),
+                "running_call_uncounted: a call still running counts with its time so far"
+            );
+            context.sleep(secs(20)).await;
+            drop(checking);
+            assert_eq!(
+                shown(liveness.take_held_calls(context.current())),
+                ((1, 1, 60), (Step::Verify, 7), (60, false)),
+                "a call that returned counts with all its time"
+            );
+            assert_eq!(
+                liveness.take_held_calls(context.current()),
+                HeldCalls::default(),
+                "each interval starts over"
+            );
+        });
+    }
+
+    /// The median keeps the latest calls of an interval, a bounded number;
+    /// the count and the longest include every call.
+    #[test]
+    fn the_calls_kept_for_the_median_are_bounded() {
+        let (mut held, mut samples) = (HeldCalls::default(), VecDeque::new());
+        let calls = HELD_CALL_SAMPLES as u64 + 10;
+        for view in 0..calls {
+            let call = HeldCall {
+                step: Step::Verify,
+                view,
+                held_ms: calls - view,
+                cpu_ms: None,
+                running: false,
+            };
+            held.count(&mut samples, call, false);
+        }
+        assert_eq!(samples.len(), HELD_CALL_SAMPLES, "held_samples_unbounded");
+        assert_eq!(samples.back(), Some(&1), "the latest stay");
+        assert_eq!(held.calls, calls);
+        assert_eq!(held.longest.map(|call| call.view), Some(0));
+    }
+
+    /// A call whose view ends before it returns is counted as outliving it,
+    /// and its slot is free once it returned.
+    #[test]
+    fn a_call_past_its_views_end_is_counted_as_outliving_it() {
+        use commonware_runtime::{deterministic, Runner as _, Supervisor as _};
+        deterministic::Runner::default().start(|context| async move {
+            let liveness = Arc::new(Liveness::default());
+            let slots = Arc::new(tokio::sync::Semaphore::new(1));
+            let (mut view, ended) = oneshot::channel::<()>();
+            {
+                let log = CallLog::new(Some(&liveness), Step::Propose, 9);
+                let call = on_own_thread(context.child("call"), &slots, &mut view, log, || ());
+                futures::pin_mut!(call);
+                // It takes the slot and starts its call, which this runtime
+                // runs only once this task waits.
+                assert!(futures::poll!(call.as_mut()).is_pending());
+                drop(ended);
+                assert_eq!(call.await, Err(CALL_OUTLASTED_VIEW));
+            }
+            context.sleep(std::time::Duration::from_secs(1)).await;
+            assert_eq!(slots.available_permits(), 1, "the call returned");
+            let held = liveness.take_held_calls(context.current());
+            assert_eq!((held.calls, held.outlived), (1, 1), "outlived_uncounted");
+            let longest = held.longest.expect("the call held its slot");
+            assert_eq!((longest.step, longest.view), (Step::Propose, 9));
+        });
+    }
+
+    /// A view's end seen only after its call returned and was taken is not
+    /// counted against the next interval, which has not counted the call.
+    #[test]
+    fn a_view_end_seen_after_its_call_was_taken_counts_nowhere() {
+        use commonware_runtime::{deterministic, Runner as _, Supervisor as _};
+        deterministic::Runner::default().start(|context| async move {
+            let liveness = Arc::new(Liveness::default());
+            let call = |step, view| CallLog::new(Some(&liveness), step, view).unwrap();
+            let late = call(Step::Verify, 7);
+            let checking = HeldSlot::begin(late.clone(), context.child("late"), context.current());
+            context.sleep(std::time::Duration::from_secs(10)).await;
+            drop(checking);
+            let taken = liveness.take_held_calls(context.current());
+            assert_eq!((taken.calls, taken.outlived), (1, 0));
+            late.view_ended();
+            let next = liveness.take_held_calls(context.current());
+            assert_eq!((next.calls, next.outlived), (0, 0), "outlived_beyond_calls");
+            // An end seen in the call's own interval still counts.
+            let build = call(Step::Propose, 8);
+            drop(HeldSlot::begin(
+                build.clone(),
+                context.child("build"),
+                context.current(),
+            ));
+            build.view_ended();
+            let last = liveness.take_held_calls(context.current());
+            assert_eq!((last.calls, last.outlived, last.outlived_builds), (1, 1, 1));
+        });
+    }
+
+    /// The steps named are those of the calls that outlived their view, not
+    /// of every call; without one, that of the longest.
+    #[test]
+    fn the_steps_that_held_the_slots_are_named() {
+        use commonware_runtime::{deterministic, Runner as _, Supervisor as _};
+        let secs = std::time::Duration::from_secs;
+        let (check, build) = (Step::Verify, Step::Propose);
+        let mut named = Vec::new();
+        for calls in [
+            // Each call's step, seconds and whether it outlived its view.
+            &[(check, 9, true), (build, 1, false)][..],
+            &[(build, 9, true), (check, 1, false)],
+            &[(check, 1, true), (build, 9, true)],
+            &[(check, 9, false), (build, 1, false)],
+            &[(check, 1, false), (build, 9, false)],
+            &[],
+        ] {
+            let held = deterministic::Runner::default().start(|context| async move {
+                let liveness = Arc::new(Liveness::default());
+                for (step, held, outlived) in calls {
+                    let log = CallLog::new(Some(&liveness), *step, 7).unwrap();
+                    let slot =
+                        HeldSlot::begin(log.clone(), context.child("call"), context.current());
+                    context.sleep(secs(*held)).await;
+                    if *outlived {
+                        log.view_ended();
+                    }
+                    drop(slot);
+                }
+                liveness.take_held_calls(context.current())
+            });
+            named.push(held.holders());
+        }
+        assert_eq!(
+            named,
+            [
+                "proposal checks",
+                "proposal builds",
+                "proposal checks and builds",
+                "proposal checks",
+                "proposal builds",
+                "proposal checks or builds",
+            ],
+            "holding_step_misnamed"
         );
     }
 
