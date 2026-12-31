@@ -11401,13 +11401,7 @@ impl AppConsensusEngine {
                         // floor committee to the real N-member set), tear down the
                         // old simplex instance (fixed validator set) and rebuild
                         // with the new committee.
-                        // None is known where its GLOBAL frame cannot be
-                        // read: the instance stays.
-                        let members = self.compute_committee_members();
-                        self.note_anchor_read(members.as_ref().err());
-                        let members = members.unwrap_or_default();
-                        let fp = Self::committee_fp(&members);
-                        if !members.is_empty() && Some(fp) != self.cw_committee_fp {
+                        if let Some(members) = self.changed_committee() {
                             info!(
                                 core_id = self.core_id,
                                 filter = hex::encode(&self.filter),
@@ -11576,6 +11570,18 @@ impl AppConsensusEngine {
             .get_active_provers(&self.filter, committee_frame)
             .map(|a| a.iter().map(|p| p.public_key.clone()).collect())
             .unwrap_or_default())
+    }
+
+    /// The committee's members where they are not those the running instance
+    /// was built with. None are known where the committee's GLOBAL frame
+    /// cannot be read: the instance stays.
+    fn changed_committee(&self) -> Option<Vec<Vec<u8>>> {
+        let members = self.compute_committee_members();
+        self.note_anchor_read(members.as_ref().err());
+        let members = members.unwrap_or_default();
+        let changed =
+            !members.is_empty() && Some(Self::committee_fp(&members)) != self.cw_committee_fp;
+        changed.then_some(members)
     }
 
     /// A finalized terminal seal: stop the closed session's host and submit the
