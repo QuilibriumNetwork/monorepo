@@ -221,19 +221,24 @@ jobs:
 
   # -----------------------------------------------------------------
   # test — `cargo nextest run` against the whole workspace, split
-  # across three runners: the run is CPU-bound (about 2,500
-  # test-seconds on a 4-vCPU runner), so each partition's share of the
-  # tests outweighs the compile it repeats. test-result below gathers
-  # them under the required check's name.
+  # across four runners: the run is CPU-bound (56-90 minutes in total
+  # on 4-vCPU runners), so each partition's share of the tests
+  # outweighs the 7-12 minute build it repeats. Add a partition by
+  # adding its number to the matrix: the total follows from it.
+  # test-result below gathers them under the required check's name.
   # -----------------------------------------------------------------
   test:
-    name: test (cargo nextest ${{ matrix.partition }}/3)
+    name: test (cargo nextest ${{ matrix.partition }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
     # A backstop for a hang that the slow-timeout in .nextest.toml does
     # not end, such as one outside a test. The merge queue times a
     # check out 90 minutes after the group's run is created, and a
     # shard starts some minutes later, so this ends the shard first.
-    # The longest green shard took 45 minutes.
+    # Of 108 shards in Dec 2026, a third of the tests each, the longest
+    # with cached dependencies took 49 minutes: setup 4, build 12, tests
+    # 33. Without them the build took 19-30 minutes, the longest green
+    # shard 67, and one was ended here at 75. A quarter of the tests
+    # brings those to about 41 and 65.
     timeout-minutes: 75
     needs: scope
     if: needs.scope.outputs.run == 'true'
@@ -243,7 +248,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3]
+        partition: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -296,14 +301,28 @@ jobs:
         env:
           TESTED: ${{ steps.tested.outputs.tested }}
           PARTITION: ${{ matrix.partition }}
+          PARTITIONS: ${{ strategy.job-total }}
         run: |
           if [ "$TESTED" = true ]; then
             [ "$PARTITION" != 1 ] ||
               cargo nextest run --workspace --locked --config-file .nextest.toml --no-run
           else
             cargo nextest run --workspace --locked --no-fail-fast --config-file .nextest.toml \
-              --partition "count:$PARTITION/3"
+              --partition "count:$PARTITION/$PARTITIONS"
           fi
+
+      # When a manifest or lockfile changed, rust-cache restores the
+      # previous cache but first deletes each file in it older than a
+      # week. A file keeps the time it was compiled through every later
+      # cache, so a week after a full build one changed line in a
+      # Cargo.toml rebuilt every dependency in every shard. Count the
+      # week from this save instead. All files get one time, so cargo
+      # sees none as older than what it was built from.
+      - name: date the build cache from this run
+        if: github.event_name == 'push' && matrix.partition == 1
+        run: |
+          now=$(date +%s)
+          find target/debug -exec touch --no-dereference --date="@$now" {} +
 
       # The space the build left, for sizing the step that frees it.
       - name: disk usage
@@ -342,7 +361,7 @@ jobs:
     runs-on: ubuntu-latest
     # A backstop for a hang that the slow-timeout in .nextest.toml does
     # not end; it only frees the runner, as this check is not required.
-    # The longest green run took 16 minutes.
+    # The longest green run took 39 minutes, 19 with cached dependencies.
     timeout-minutes: 60
     needs: scope
     if: needs.scope.outputs.run == 'true' && github.event_name != 'merge_group'
