@@ -1618,6 +1618,10 @@ impl ProdProverTreeSyncer {
             .await
             .map_err(|e| QuilError::Internal(format!("archive connect: {e}")))?;
         let handle = tokio::runtime::Handle::current();
+        let _turn = crate::forest_sync::tree_sync_turn(&self.crdt, filter).await;
+        if let Some(install) = install {
+            install.begin()?;
+        }
         let mut reached = [[0u8; 32]; 4];
         for phase in 0u32..4 {
             let pinned = phase_anchor(
@@ -1874,7 +1878,7 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
         removes: bool,
         since: Option<&ShardHeight>,
     ) -> Result<Option<usize>> {
-        let install = ShardInstall::begin(&self.crdt, filter, expected_roots, removes, since)?;
+        let install = ShardInstall::prepare(&self.crdt, filter, expected_roots, removes, since)?;
         let synced = crate::sync_spent::shard_sync(
             filter,
             self.install_shard_tree(filter, expected_roots, &install),
@@ -3544,7 +3548,8 @@ mod archive_routing_tests {
         let (_db, store, crdt) = versioned_tree();
         crdt.add_vertex(&leaf_at(app, 0x81, 2), b"two").unwrap();
         crdt.commit(1).unwrap();
-        let install = ShardInstall::begin(&crdt, &app, &roots, true, None).unwrap();
+        let install = ShardInstall::prepare(&crdt, &app, &roots, true, None).unwrap();
+        install.begin().unwrap();
         assert!(crdt.install_running(&app, &[]), "the shard's frames wait");
         crdt.add_vertex(&leaf_at(app, 0x81, 4), b"frame").unwrap();
         crdt.commit(2).unwrap();
@@ -3616,6 +3621,75 @@ mod archive_routing_tests {
                 .await;
             assert!(matches!(synced, Ok(Some(2))), "{synced:?}");
         }
+    }
+
+    /// What another sync of the shard installs while this one waits for it is
+    /// no frame of the shard: this sync goes on from there to its state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_install_that_waited_for_another_sync_goes_on_from_its_state() {
+        let app = [6u8; 32];
+        let (_source_db, _, source) = versioned_tree();
+        source.add_vertex(&leaf_at(app, 1, 1), b"one").unwrap();
+        source.add_vertex(&leaf_at(app, 1, 2), b"two").unwrap();
+        source.commit(1).unwrap();
+        let archive = archive_of(source.clone()).await;
+        for filter in [
+            app.to_vec(),
+            quil_forest::encode_shard_bit_path(&app, &[false]),
+        ] {
+            let roots = pinned_roots(&source, &filter);
+            let (_db, store, crdt) = versioned_tree();
+            let bits = crdt.canonical_bits_for_filter(&filter).unwrap();
+            let syncer = tree_syncer(archive.clone(), store, &crdt);
+            let turn = crate::forest_sync::tree_sync_turn(&crdt, &filter).await;
+            // On one task: the other sync writes only while this one waits.
+            let other = async {
+                while !crdt.install_running(&app, &bits) {
+                    tokio::task::yield_now().await;
+                }
+                crdt.add_vertex(&leaf_at(app, 1, 1), b"one").unwrap();
+                crdt.commit(1).unwrap();
+                drop(turn);
+            };
+            let (synced, ()) = tokio::join!(syncer.sync_shard_tree(&filter, &roots), other);
+            assert!(
+                matches!(synced, Ok(true)),
+                "OTHER-SYNC-READ-AS-A-FRAME: {synced:?}"
+            );
+            assert_eq!(pinned_roots(&crdt, &filter), roots);
+        }
+    }
+
+    /// A frame of the shard that lands while a sync waits for its turn is
+    /// seen once the turn comes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_frame_materialized_while_an_install_waited_is_kept() {
+        let app = [6u8; 32];
+        let (_source_db, _, source) = versioned_tree();
+        source.add_vertex(&leaf_at(app, 1, 1), b"one").unwrap();
+        source.commit(1).unwrap();
+        let roots = pinned_roots(&source, &app);
+        let cursor = quil_store::encoding::consensus_materialized_cursor_key(&app);
+        let (_db, store, crdt) = versioned_tree();
+        let syncer = tree_syncer(archive_of(source).await, store, &crdt);
+        let turn = crate::forest_sync::tree_sync_turn(&crdt, &app).await;
+        let frame = async {
+            while !crdt.install_running(&app, &[]) {
+                tokio::task::yield_now().await;
+            }
+            crdt.add_vertex(&leaf_at(app, 1, 4), b"frame").unwrap();
+            crdt.commit_with_frame_cursor(1, &cursor).unwrap();
+            drop(turn);
+            pinned_roots(&crdt, &app)
+        };
+        let (synced, certified) = tokio::join!(syncer.replace_shard_tree(&app, &roots), frame);
+        assert_eq!(pinned_roots(&crdt, &app), certified, "WAITED-FRAME-UNDONE");
+        assert!(
+            synced
+                .as_ref()
+                .is_err_and(quil_hypergraph::crdt::sync_phase_advanced),
+            "{synced:?}"
+        );
     }
 
     /// A failed GLOBAL prover-tree sync passes its archive over, as a failed

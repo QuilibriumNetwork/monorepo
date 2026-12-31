@@ -33,7 +33,7 @@ const PROVER_SHARD: [u8; 32] = [0xff; 32];
 /// gossip-bootstrap prover-tree syncs (and a state-jump) each walked the same
 /// tree from the same archives at once; a sync that waits here finds the
 /// tree already current and transfers little.
-async fn tree_sync_turn(
+pub(crate) async fn tree_sync_turn(
     crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
     shard_id: &[u8],
 ) -> tokio::sync::OwnedMutexGuard<()> {
@@ -217,38 +217,42 @@ type PhaseRoots = [Option<[u8; 32]>; 4];
 /// A sync of an application shard's four phases, which only together are a
 /// frame's state: listed as partly installed from its first chunk until all
 /// four are whole ([`Self::finish`]), and refused once a frame of the shard
-/// materialized since [`Self::begin`], whose writes it would undo. While it
+/// materialized since [`Self::prepare`], whose writes it would undo. While it
 /// lives a worker of the shard holds the frames that do not start from its
 /// state ([`quil_hypergraph::HypergraphCrdt::install_running`]), so a shard
 /// that makes a frame every few seconds does not refuse each sync in turn.
 pub struct ShardInstall {
     crdt: Arc<quil_hypergraph::HypergraphCrdt>,
     app: Vec<u8>,
+    filter: Vec<u8>,
     roots: Vec<Vec<u8>>,
     /// Remove the local leaves the pinned state lacks; a sync keeps them
     /// otherwise.
     removes: bool,
-    /// The shard's bit path and local phase roots at the start, `None` for a
-    /// root that could not be read. `None` where no unified application tree
-    /// holds the shard: such a sync is not guarded.
-    began: Option<(Vec<bool>, PhaseRoots)>,
+    /// The shard's bit path, and its height when the pinned state was
+    /// checked. `None` where no unified application tree holds the shard:
+    /// such a sync is not guarded.
+    guards: Option<(Vec<bool>, ShardHeight)>,
+    /// The local phase roots at [`Self::begin`], `None` for a root that could
+    /// not be read.
+    began: std::sync::OnceLock<PhaseRoots>,
     removed: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for ShardInstall {
     fn drop(&mut self) {
-        if let Some((bits, _)) = &self.began {
+        if let Some((bits, _)) = &self.guards {
             self.crdt.install_ended(&self.app, bits);
         }
     }
 }
 
 impl ShardInstall {
-    /// Begin a sync of `filter` to the pinned phase `roots`. Ask before the
-    /// first wait of the sync: a frame materialized before this is seen only
-    /// from `since`, the height read before `roots` were checked, and
-    /// refuses the sync.
-    pub fn begin(
+    /// Prepare a sync of `filter` to the pinned phase `roots`, from which on
+    /// the shard's frames are held. Ask before the first wait of the sync: a
+    /// frame materialized before this is seen only from `since`, the height
+    /// read before `roots` were checked.
+    pub fn prepare(
         crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
         filter: &[u8],
         roots: &[Vec<u8>],
@@ -259,36 +263,48 @@ impl ShardInstall {
             .then(|| crdt.canonical_bits_for_filter(filter))
             .flatten();
         let app = filter[..filter.len().min(32)].to_vec();
-        let began = bits.map(|bits| {
-            // Before the roots are read: a frame that is not held by this has
-            // begun by now, or starts from the state read here.
-            crdt.install_started(&app, &bits);
-            let roots = std::array::from_fn(|phase| {
-                let (set, phase) = phase_strs(phase as u32);
-                crdt.sub_shard_commitment_for_filter(set, phase, filter)
-                    .try_into()
-                    .ok()
-            });
-            (bits, roots)
-        });
-        let install = Self {
+        let guards = match bits {
+            Some(bits) => {
+                let height = match since {
+                    Some(since) => since.clone(),
+                    None => ShardHeight::read(crdt, filter)?,
+                };
+                crdt.install_started(&app, &bits);
+                Some((bits, height))
+            }
+            None => None,
+        };
+        Ok(Self {
             crdt: crdt.clone(),
             app,
+            filter: filter.to_vec(),
             roots: roots.to_vec(),
             removes,
-            began,
+            guards,
+            began: Default::default(),
             removed: Default::default(),
-        };
-        if install.began.is_some() {
-            if let Some(since) = since {
-                install.refuse_if_moved(since)?;
-            }
-        }
-        Ok(install)
+        })
     }
 
-    /// Refuse once a frame of the shard materialized after `since` was read.
-    fn refuse_if_moved(&self, since: &ShardHeight) -> Result<()> {
+    /// Read the state the sync starts from, once it is the only sync of this
+    /// tree ([`tree_sync_turn`]): what another one installed before is not a
+    /// frame's. Refused if a frame materialized since the pinned state was
+    /// checked.
+    pub(crate) fn begin(&self) -> Result<()> {
+        let Some((_, since)) = &self.guards else {
+            return Ok(());
+        };
+        // The roots before the height: a frame between the two moved it, and
+        // one after them changes a root.
+        self.began.get_or_init(|| {
+            std::array::from_fn(|phase| {
+                let (set, phase) = phase_strs(phase as u32);
+                self.crdt
+                    .sub_shard_commitment_for_filter(set, phase, &self.filter)
+                    .try_into()
+                    .ok()
+            })
+        });
         let now = ShardHeight::read(&self.crdt, &since.filter)?;
         if now == *since {
             return Ok(());
@@ -321,9 +337,13 @@ impl ShardInstall {
     /// the sync has not written it yet, so a frame did, and a plan made after
     /// it would take that frame's leaves for foreign ones.
     fn admit(&self, phase: u32, plan: &mut quil_hypergraph::crdt::ForestSyncPlan) -> Result<()> {
-        let Some((_, began)) = &self.began else {
+        if self.guards.is_none() {
             return Ok(());
-        };
+        }
+        let began = self
+            .began
+            .get()
+            .ok_or_else(|| QuilError::Internal("shard install planned before it began".into()))?;
         let holds =
             |root: [u8; 32]| quil_forest::subtree_proof::same_root(&root, &plan.planned_from());
         // Another sync may have brought the phase to its pinned root already.
@@ -347,7 +367,7 @@ impl ShardInstall {
     /// shard is no longer listed as partly installed if it holds all four,
     /// and stays listed, with an error, if a frame changed one meanwhile.
     pub(crate) async fn finish(&self, reached: [[u8; 32]; 4]) -> Result<()> {
-        let Some((bits, _)) = &self.began else {
+        let Some((bits, _)) = &self.guards else {
             return Ok(());
         };
         let mut tries = 0;
@@ -1178,6 +1198,9 @@ pub(crate) async fn sync_shard_phases_on(
         phase_anchor(root)?;
     }
     let _turn = tree_sync_turn(&crdt, shard_id).await;
+    if let Some(install) = install {
+        install.begin()?;
+    }
     let mut client = client.clone();
     let handle = tokio::runtime::Handle::current();
     // The global frame the verified phase-0 tree corresponds to (from
