@@ -682,10 +682,12 @@ mod tests {
     fn an_idle_worker_thread_is_marked_parked() {
         let probe = ThreadProbe::new();
         let worker_probe = probe.clone();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<()>();
         let worker = std::thread::spawn(move || {
             let rt = worker_runtime(5).unwrap();
             let _installed = install(worker_probe);
-            rt.block_on(async { tokio::time::sleep(Duration::from_millis(1500)).await });
+            // Idle until the mark was looked for, however late that is.
+            let _ = rt.block_on(seen_rx);
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut seen = String::new();
@@ -694,6 +696,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(seen, Section::ThreadParked.label());
+        drop(seen_tx);
         worker.join().unwrap();
     }
 
@@ -719,6 +722,7 @@ mod tests {
         watch.add(7, &probe);
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (reported_tx, reported_rx) = tokio::sync::oneshot::channel::<()>();
         // The worker thread holds the only reference, as in a node.
         let worker_probe = probe;
         let worker = std::thread::spawn(move || {
@@ -745,7 +749,9 @@ mod tests {
                     release_rx.recv().unwrap();
                 }));
                 engine.await.unwrap();
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                // Beats on until the stall's end is reported, however late the
+                // watchdog looks; a thread gone by then would read as exited.
+                let _ = reported_rx.await;
             });
             drop(installed);
         });
@@ -810,6 +816,7 @@ mod tests {
         release_tx.send(()).unwrap();
         let ended = await_report(&mut watch, |r| matches!(r, StallReport::Ended { .. }))
             .expect("the watchdog reports the end of the stall");
+        reported_tx.send(()).unwrap();
         let StallReport::Ended {
             core_id,
             blocked,
@@ -827,6 +834,8 @@ mod tests {
         // also see any place it unwinds through, the last with no task left.
         let blocked_place = "app engine / consensus retry timer / CRDT commit lock wait within successor state check";
         let unwound = [
+            // The innermost mark read before the unwind, the outermost after it.
+            "app engine / consensus retry timer / CRDT commit lock wait",
             "app engine / consensus retry timer / successor state check",
             // The guard clears the innermost mark before the outermost.
             "app engine / consensus retry timer within successor state check",
