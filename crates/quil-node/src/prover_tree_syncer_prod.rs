@@ -1620,7 +1620,7 @@ impl ProdProverTreeSyncer {
         let handle = tokio::runtime::Handle::current();
         let _turn = crate::forest_sync::tree_sync_turn(&self.crdt, filter).await;
         if let Some(install) = install {
-            install.begin()?;
+            install.begin().await?;
         }
         let mut reached = [[0u8; 32]; 4];
         for phase in 0u32..4 {
@@ -3553,6 +3553,124 @@ mod archive_routing_tests {
         );
     }
 
+    /// A worker's store and the wider origin its shard's install takes its
+    /// state from: that range also holds a leaf outside the served half.
+    async fn wider_install(app: [u8; 32], stopping: bool) -> (Vec<u8>, Vec<Vec<u8>>, String) {
+        let (_source_db, _, source) = versioned_tree();
+        source.add_vertex(&leaf_at(app, 1, 1), b"one").unwrap();
+        source
+            .add_vertex(&leaf_at(app, 0x81, 1), b"beside")
+            .unwrap();
+        source.add_hyperedge(&leaf_at(app, 1, 3), b"edge").unwrap();
+        source.commit(1).unwrap();
+        let mut roots = pinned_roots(&source, &app);
+        if stopping {
+            // The archive does not hold this state's hyperedges.
+            roots[2] = vec![9; 32];
+        }
+        let served = quil_forest::encode_shard_bit_path(&app, &[false]);
+        (served, roots, archive_of(source).await)
+    }
+
+    /// While a wider install of `app` runs, an eviction of what lies outside
+    /// the served half is refused for it.
+    fn assert_eviction_waits(crdt: &quil_hypergraph::HypergraphCrdt, served: &[u8]) {
+        use quil_engine::worker_payload_eviction::{evict_outside, RUNNING_INSTALL};
+        let refused = evict_outside(crdt, &[served.to_vec()]).unwrap_err();
+        assert!(refused.to_string().contains(RUNNING_INSTALL), "{refused}");
+    }
+
+    /// No eviction is refused for an install of `app` any more; one may be
+    /// for what else the store holds.
+    fn assert_eviction_waits_no_more(
+        crdt: &quil_hypergraph::HypergraphCrdt,
+        app: &[u8; 32],
+        served: &[u8],
+    ) {
+        use quil_engine::worker_payload_eviction::{evict_outside, RUNNING_INSTALL};
+        assert!(!crdt.install_running(app, &[]), "INSTALL-NEVER-ENDS");
+        let refused = evict_outside(crdt, &[served.to_vec()]).err();
+        assert!(
+            !refused.is_some_and(|e| e.to_string().contains(RUNNING_INSTALL)),
+            "INSTALL-NEVER-ENDS"
+        );
+    }
+
+    /// A shard sync that fails ends its install.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_install_no_longer_runs() {
+        let app = [6u8; 32];
+        let (served, roots, archive) = wider_install(app, true).await;
+        let (_db, store, crdt) = versioned_tree();
+        crdt.add_vertex(&leaf_at(app, 0x81, 2), b"two").unwrap();
+        crdt.commit(1).unwrap();
+        let syncer = tree_syncer(archive, store, &crdt);
+        let turn = crate::forest_sync::tree_sync_turn(&crdt, &app).await;
+        let held = async {
+            while !crdt.install_running(&app, &[]) {
+                tokio::task::yield_now().await;
+            }
+            assert_eviction_waits(&crdt, &served);
+            drop(turn);
+        };
+        let (synced, ()) = tokio::join!(syncer.replace_shard_tree(&app, &roots), held);
+        assert!(!matches!(synced, Ok(Some(_))), "premise: {synced:?}");
+        assert_eviction_waits_no_more(&crdt, &app, &served);
+    }
+
+    /// A shard sync dropped while it waits for its turn ends its install.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancelled_install_no_longer_runs() {
+        let app = [6u8; 32];
+        let (served, roots, archive) = wider_install(app, false).await;
+        let (_db, store, crdt) = versioned_tree();
+        crdt.add_vertex(&leaf_at(app, 0x81, 2), b"two").unwrap();
+        crdt.commit(1).unwrap();
+        let syncer = tree_syncer(archive, store, &crdt);
+        let _turn = crate::forest_sync::tree_sync_turn(&crdt, &app).await;
+        let running = async {
+            while !crdt.install_running(&app, &[]) {
+                tokio::task::yield_now().await;
+            }
+            assert_eviction_waits(&crdt, &served);
+        };
+        tokio::select! {
+            synced = syncer.replace_shard_tree(&app, &roots) => {
+                panic!("premise: the sync waits for its turn: {synced:?}")
+            }
+            () = running => {}
+        }
+        assert_eviction_waits_no_more(&crdt, &app, &served);
+    }
+
+    /// Another shard's frame inside an install's wider range, there since the
+    /// range was found to hold this shard alone, refuses the install before
+    /// it removes that frame's leaves.
+    #[tokio::test]
+    async fn a_removing_install_is_refused_once_another_shard_has_frames_in_its_range() {
+        let app = [6u8; 32];
+        let (_db, _, crdt) = versioned_tree();
+        let halves = [false, true].map(|bit| quil_forest::encode_shard_bit_path(&app, &[bit]));
+        let since = ShardHeight::read(&crdt, &halves[0]).unwrap();
+        let roots = vec![vec![0; 32]; 4];
+        let install =
+            |removes| ShardInstall::prepare(&crdt, &app, &roots, removes, Some(&since)).unwrap();
+        install(true).begin().await.expect("the shard is alone");
+        let waiting = [install(true), install(false)];
+        let cursor = quil_store::encoding::consensus_materialized_cursor_key(&halves[1]);
+        crdt.add_vertex(&leaf_at(app, 0x81, 1), b"frame").unwrap();
+        crdt.commit_with_frame_cursor(1, &cursor).unwrap();
+        let refused = waiting[0].begin().await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(quil_hypergraph::crdt::sync_phase_advanced),
+            "SIBLING-FRAME-UNSEEN: {refused:?}"
+        );
+        let kept = waiting[1].begin().await;
+        assert!(kept.is_ok(), "one that removes nothing goes on: {kept:?}");
+    }
+
     /// A store tells a syncer of another shard's frames inside a wider range.
     #[tokio::test]
     async fn a_shard_with_frames_inside_a_wider_range_is_found() {
@@ -3582,7 +3700,7 @@ mod archive_routing_tests {
         crdt.add_vertex(&leaf_at(app, 0x81, 2), b"two").unwrap();
         crdt.commit(1).unwrap();
         let install = ShardInstall::prepare(&crdt, &app, &roots, true, None).unwrap();
-        install.begin().unwrap();
+        install.begin().await.unwrap();
         assert!(crdt.install_running(&app, &[]), "the shard's frames wait");
         crdt.add_vertex(&leaf_at(app, 0x81, 4), b"frame").unwrap();
         crdt.commit(2).unwrap();
