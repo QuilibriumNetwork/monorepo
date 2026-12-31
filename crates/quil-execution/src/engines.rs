@@ -246,6 +246,7 @@ impl GlobalExecutionEngine {
         if let (Some(intrinsic), Some(state)) = (&self.intrinsic, &self.state) {
             let checkpoint = state.changeset_len();
             let start = std::time::Instant::now();
+            let sections = crate::step_timing::collect_alone();
             let result = (|| {
                 intrinsic.apply_due_shard_changes(frame_number, state)?;
                 // A cutover reset supersedes any topology applied in this frame.
@@ -261,6 +262,7 @@ impl GlobalExecutionEngine {
                     frame = frame_number,
                     ms = start.elapsed().as_millis() as u64,
                     changeset = state.changeset_len(),
+                    sections = %longest_sections(sections),
                     "shard maintenance staging is slow"
                 );
             }
@@ -270,6 +272,20 @@ impl GlobalExecutionEngine {
         }
         Ok(())
     }
+}
+
+/// The longest sections of a slow pass, as `name entered×ms`. Sections
+/// nest, so an outer section's time includes its inner ones. Empty when the
+/// frame's own collection holds them.
+fn longest_sections(sections: Option<crate::step_timing::Collection>) -> String {
+    let mut sections = sections.map(|s| s.finish()).unwrap_or_default();
+    sections.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+    sections
+        .iter()
+        .take(8)
+        .map(|(name, entered, total)| format!("{name} {entered}×{} ms", total.as_millis()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl GlobalExecutionEngine {

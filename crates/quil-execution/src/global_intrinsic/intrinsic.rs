@@ -5348,7 +5348,11 @@ impl GlobalIntrinsic {
         // N×full-scan cost that spikes to tens of seconds when a batch comes due at
         // an epoch boundary). Committed state, so reassignment stays deterministic
         // across nodes (do NOT swap for the async registry cache — that forks the
-        // prover tree). None when no hypergraph (reassign falls back to the cache).
+        // prover tree). An archive builds the same scan from its registry's raw
+        // rows once they are shown to be the ones this execution reads, as the
+        // committee session pass does (`CommittedProverScan::for_committee`); any
+        // other view reads them all. None when no hypergraph (reassign falls back
+        // to the cache).
         // Built on first use: a change waiting for its sources to seal stays due
         // on every frame and never needs it, and building it anyway made every
         // such frame read all of GLOBAL's committed state (8.6 GB on mainnet;
@@ -5358,8 +5362,8 @@ impl GlobalIntrinsic {
         let cell = &prover_scan;
         let scan = self
             .hypergraph
-            .as_deref()
-            .map(|hg| move || committed_prover_scan(cell, hg));
+            .as_ref()
+            .map(|hg| move || committed_prover_scan(cell, self.prover_registry.as_deref(), hg));
         // Stage the local grid topology and pending-record consumption.
         // L1(3) || L2(32) grid key, matching genesis + the original immediate path.
         let grid_key = |l2: &[u8]| -> Vec<u8> {
@@ -5652,6 +5656,7 @@ impl GlobalIntrinsic {
             if skip {
                 continue;
             }
+            let _timing = crate::step_timing::section("topology: reassignment");
             let reassigned = scan
                 .as_ref()
                 .map(|scan| scan())
@@ -6860,6 +6865,7 @@ impl GlobalIntrinsic {
     /// tree or without a hypergraph. A failed read of the leaves is an error:
     /// the frame must not apply on a guess.
     fn split_child_size(&self, filter: &[u8]) -> Result<u128> {
+        let _timing = crate::step_timing::section("topology: split sizes");
         let Some(hg) = self.hypergraph.as_ref() else {
             return Ok(0);
         };
@@ -7460,15 +7466,27 @@ pub fn log_local_shard_grid(store: &dyn ShardsStore, frame: Option<u64>) {
     }
 }
 
-/// `cell`'s committed prover scan of `hg`, read on first use.
+/// `cell`'s committed prover scan of `hg`, built on first use, and timed by
+/// what it was built from.
 fn committed_prover_scan<'c>(
     cell: &'c std::cell::OnceCell<crate::prover_registry::CommittedProverScan>,
+    registry: Option<&dyn quil_types::consensus::ProverRegistry>,
     hg: &quil_hypergraph::HypergraphCrdt,
 ) -> Result<&'c crate::prover_registry::CommittedProverScan> {
     if let Some(scan) = cell.get() {
         return Ok(scan);
     }
-    let scan = crate::prover_registry::CommittedProverScan::try_scan(hg)?;
+    let started = std::time::Instant::now();
+    let (scan, source) = crate::prover_registry::CommittedProverScan::for_committee(
+        hg,
+        registry,
+        crate::archive_execution(),
+    )?;
+    let step = match source {
+        Some("indexed") => "topology: indexed prover scan",
+        _ => "topology: full prover scan",
+    };
+    crate::step_timing::record_steps([(step, started.elapsed())]);
     Ok(cell.get_or_init(|| scan))
 }
 
