@@ -2002,7 +2002,13 @@ fn rewind_looked_through(
         .map(|frame| quil_crypto::poseidon::hash_bytes_to_32(&frame.output))
         .transpose()?;
     match at_checkpoint {
-        None => return unrewindable("no local frame at the checkpoint", None),
+        None => {
+            let reason = match held_header(clock, &session.filter, checkpoint.frame) {
+                Err(_) => "local frame at the checkpoint cannot be read",
+                Ok(_) => "no local frame at the checkpoint",
+            };
+            return unrewindable(reason, None);
+        }
         Some(digest) if digest != checkpoint.digest => {
             return unrewindable(
                 "local frame at the checkpoint is not the checkpoint's",
@@ -3679,22 +3685,36 @@ pub fn fence_rewind_held(
                 });
                 // A first frame that is held but cannot be read refuses the
                 // start only when nothing else tells whose the state is.
-                let foreign = || {
-                    let unread = match held_header(clock, &session.filter, checkpoint.frame + 1) {
-                        Ok(Some(first)) => return Ok(first.parent_selector != session.genesis),
-                        Ok(None) => None,
-                        Err(error) => Some(error),
+                let foreign = || -> Result<Option<&'static str>> {
+                    let first = held_header(clock, &session.filter, checkpoint.frame + 1);
+                    let (unread, reason) = match first {
+                        Ok(Some(first)) => {
+                            let other = first.parent_selector != session.genesis;
+                            let reason = "local frame after the checkpoint is not this session's";
+                            return Ok(other.then_some(reason));
+                        }
+                        Ok(None) => (
+                            None,
+                            "no local frame after the checkpoint; a later one is an earlier session's",
+                        ),
+                        Err(error) => (
+                            Some(error),
+                            "local frame after the checkpoint cannot be read; a later one is an earlier session's",
+                        ),
                     };
-                    earlier_sessions_head(clock, session, &checkpoint, cursor, unread)
+                    let earlier =
+                        earlier_sessions_head(clock, session, &checkpoint, cursor, unread)?;
+                    Ok(earlier.then_some(reason))
                 };
-                if !vouched && foreign()? {
+                let foreign = if vouched { None } else { foreign()? };
+                if let Some(reason) = foreign {
                     return Ok(FenceRewind::Unrewindable {
                         fence: UnrewindableFence {
                             generation: session.generation,
                             local_head: cursor,
                             fence: checkpoint.frame,
                             session_tip: executed.map(|tip| tip.frame),
-                            reason: "local frame after the checkpoint is not this session's",
+                            reason,
                         },
                         error: None,
                     });
@@ -3809,6 +3829,7 @@ pub fn fence_rewind_held(
                     }
                 };
                 let first_held = first.is_some();
+                let first_unread = unread.is_some();
                 let fenced_at = source
                     .id()
                     .ok()
@@ -3832,10 +3853,11 @@ pub fn fence_rewind_held(
                 if !discarded {
                     return Ok(FenceRewind::Untouched);
                 }
-                let reason = if fenced.is_err() {
-                    "no local frame at the fence"
-                } else {
-                    "no local frame after the fence"
+                let reason = match fenced {
+                    Err(QuilError::NotFound(_)) => "no local frame at the fence",
+                    Err(_) => "local frame at the fence cannot be read",
+                    Ok(_) if first_unread => "local frame after the fence cannot be read",
+                    Ok(_) => "no local frame after the fence",
                 };
                 return Ok(unrewindable(reason, None));
             }
@@ -9004,7 +9026,7 @@ pub(crate) mod successor_tests {
     fn a_foreign_head_without_the_frame_after_a_sealed_checkpoint_is_reanchored() {
         a_foreign_head_alone_is_reanchored(
             true,
-            "local frame after the checkpoint is not this session's",
+            "no local frame after the checkpoint; a later one is an earlier session's",
         );
     }
 
@@ -9300,10 +9322,18 @@ pub(crate) mod successor_tests {
         }
     }
 
-    // The same of a head certified by an ended session: a re-anchor is owed.
+    // The same of a head certified by an ended session: a re-anchor is owed,
+    // its reason a frame that cannot be read, not one absent or read as
+    // another session's.
     #[test]
     fn an_ended_sessions_head_over_an_unreadable_first_frame_is_reanchored() {
-        for sealed in [true, false] {
+        for (sealed, reason) in [
+            (
+                true,
+                "local frame after the checkpoint cannot be read; a later one is an earlier session's",
+            ),
+            (false, "local frame after the fence cannot be read"),
+        ] {
             let ended = ended_at_base(sealed);
             ended.head_alone(Some(ended.ended.generation));
             ended.unreadable(4);
@@ -9311,6 +9341,46 @@ pub(crate) mod successor_tests {
             assert!(
                 matches!(&outcome, Ok(outcome) if outcome.reanchor().is_some()),
                 "a foreign certificate settles it, sealed {sealed}: {outcome:?}"
+            );
+            assert!(
+                matches!(&outcome, Ok(FenceRewind::Unrewindable { fence, error: None })
+                if fence.reason == reason),
+                "the reason names the unreadable first frame, sealed {sealed}: {outcome:?}"
+            );
+        }
+    }
+
+    // A frame at the fence, or at the checkpoint an ended session's frames
+    // build on, that is stored but cannot be read is not named as absent.
+    #[test]
+    fn an_unreadable_frame_at_the_fence_is_not_named_absent() {
+        let past = past_fence();
+        past._clock_db
+            .inner()
+            .put(
+                quil_store::encoding::clock_shard_frame_key(&past.filter, 3),
+                [0xff; 16],
+            )
+            .unwrap();
+        let outcome = fence_rewind(&past.global, &past.shard, &past.clock, &past.successor);
+        assert!(
+            matches!(&outcome, Ok(FenceRewind::Unrewindable { fence, error: None })
+            if fence.reason == "local frame at the fence cannot be read"),
+            "the reason names the unreadable fence frame: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_frame_at_the_checkpoint_is_not_named_absent() {
+        for sealed in [true, false] {
+            let ended = ended_at_base(sealed);
+            ended.ended_frames();
+            ended.unreadable(3);
+            let outcome = fence_rewind(&ended.global, &ended.shard, &ended.clock, &ended.successor);
+            assert!(
+                matches!(&outcome, Ok(FenceRewind::Unrewindable { fence, error: None })
+                if fence.reason == "local frame at the checkpoint cannot be read"),
+                "the reason names the unreadable checkpoint frame, sealed {sealed}: {outcome:?}"
             );
         }
     }
