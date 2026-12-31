@@ -259,22 +259,31 @@ async fn idle_time_before_an_unpruned_scans_page_is_not_counted_as_refill() {
     scheduled_scans_are_counted_as_paced(Stale::Unpruned).await;
 }
 
+/// What the pacer knows of an older scan.
+#[derive(Clone, Copy, PartialEq)]
+enum Older {
+    Paceable,
+    /// Not when its snapshot is released, so it sets no wait.
+    Ageless,
+    /// Nothing: the caller had [`MAX_SCANS`] others running when it started.
+    Untracked,
+}
+
 /// A caller far behind after two scans goes on with an older one that is not
 /// late, a coin a page, each taking `takes` and followed by `gap`. That time
 /// goes into the waits as idle time does, so counting reports the delay pacing
-/// makes for the scan after it. `paceable` is whether the pacer learns when
-/// the older scan's snapshot is released, without which it sets no wait.
-async fn an_older_scans_pages_use_up_the_waits(paceable: bool, takes: Duration, gap: Duration) {
+/// makes for the scan after it.
+async fn an_older_scans_pages_use_up_the_waits(older: Older, takes: Duration, gap: Duration) {
     const COINS: u64 = 2_000;
     // A scan's bytes take 1,900 s to refill, and the burst holds one scan.
     const BYTES: u64 = COINS * COIN_BYTES;
     const OLDER: Id = [10; 32];
-    const LAST_START: Duration = Duration::from_secs(2_000);
+    const LAST_START: Duration = Duration::from_secs(2_100);
     let mut delays = Vec::new();
     for mode in [ScanPacing::Count, ScanPacing::On] {
         let pacer = ScanPacer::new(mode, BYTES, BYTES * 3_600 / 1_900).unwrap();
         let began = Instant::now();
-        let older = |read: u64| {
+        let page_older = |read: u64| {
             let pacer = pacer.clone();
             async move {
                 let turn = pacer.turn(visitor(1), &page_after(read, OLDER, 1)).await;
@@ -287,14 +296,25 @@ async fn an_older_scans_pages_use_up_the_waits(paceable: bool, takes: Duration, 
                     bytes: COIN_BYTES,
                     has_more: true,
                 };
-                turn.served(page, |_| paceable.then(|| SCAN_MAX_AGE - began.elapsed()));
+                turn.served(page, |_| {
+                    (older == Older::Paceable).then(|| SCAN_MAX_AGE - began.elapsed())
+                });
             }
         };
         let whole = || {
             let takes = |_| Duration::from_millis(350);
             scan(&pacer, visitor(1), SNAPSHOT, COINS, 8, takes)
         };
-        older(0).await;
+        if older == Older::Untracked {
+            for _ in 0..MAX_SCANS {
+                abandon_a_scan(&pacer).await;
+            }
+        }
+        page_older(0).await;
+        if older == Older::Untracked {
+            // The abandoned scans make room for the next ones.
+            tokio::time::sleep(RUNNING).await;
+        }
         for _ in 0..2 {
             assert!(whole().await.is_some(), "premise: the scan ends");
         }
@@ -305,12 +325,16 @@ async fn an_older_scans_pages_use_up_the_waits(paceable: bool, takes: Duration, 
         );
         let mut read = 1;
         while began.elapsed() + takes + gap + MAX_PAUSE < LAST_START {
-            older(read).await;
+            page_older(read).await;
             tokio::time::sleep(gap).await;
             read += 1;
         }
         if !pacer.waits {
-            assert!(holds(&pacer, OLDER), "premise: the older scan is known");
+            assert_eq!(
+                holds(&pacer, OLDER),
+                older != Older::Untracked,
+                "premise: whether the older scan is known"
+            );
         }
         tokio::time::sleep_until(began + LAST_START).await;
         pacer.take(&Traffic::new());
@@ -331,19 +355,25 @@ async fn an_older_scans_pages_use_up_the_waits(paceable: bool, takes: Duration, 
 #[tokio::test(start_paused = true)]
 async fn time_between_an_older_scans_pages_is_not_counted_as_refill() {
     let (takes, gap) = (Duration::from_millis(350), Duration::from_secs(60));
-    an_older_scans_pages_use_up_the_waits(true, takes, gap).await;
+    an_older_scans_pages_use_up_the_waits(Older::Paceable, takes, gap).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn time_between_pages_without_a_wait_is_not_counted_as_refill() {
     let (takes, gap) = (Duration::from_millis(350), Duration::from_secs(60));
-    an_older_scans_pages_use_up_the_waits(false, takes, gap).await;
+    an_older_scans_pages_use_up_the_waits(Older::Ageless, takes, gap).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn time_an_older_scans_pages_take_is_not_counted_as_refill() {
     let takes = Duration::from_secs(5);
-    an_older_scans_pages_use_up_the_waits(false, takes, Duration::ZERO).await;
+    an_older_scans_pages_use_up_the_waits(Older::Ageless, takes, Duration::ZERO).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn time_an_untracked_scans_pages_take_is_not_counted_as_refill() {
+    let takes = Duration::from_secs(5);
+    an_older_scans_pages_use_up_the_waits(Older::Untracked, takes, Duration::ZERO).await;
 }
 
 struct NoFrames;

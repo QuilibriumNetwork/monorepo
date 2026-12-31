@@ -566,9 +566,11 @@ impl Turn {
         };
         account.pages += 1;
         let late = account.late(now);
-        if self.first {
-            account.owed = account.late(self.asked);
-        }
+        account.owed = if self.first {
+            account.late(self.asked)
+        } else {
+            late
+        };
         account.used = now;
         counts.page_entries_max = counts.page_entries_max.max(self.entries);
         if !self.pause.is_zero() {
