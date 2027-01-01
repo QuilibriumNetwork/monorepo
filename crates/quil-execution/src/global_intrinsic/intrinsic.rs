@@ -213,7 +213,7 @@ fn classify_session_pass(
 #[derive(Default)]
 struct ScanTiming {
     millis: std::cell::Cell<u64>,
-    source: std::cell::Cell<Option<&'static str>>,
+    source: std::cell::Cell<Option<crate::prover_registry::ScanSource>>,
 }
 
 /// The prover scan, timed for the session pass.
@@ -232,7 +232,7 @@ fn timed_prover_scan(
         .millis
         .set(timing.millis.get() + started.elapsed().as_millis() as u64);
     result.map(|(scan, source)| {
-        timing.source.set(source.label());
+        timing.source.set(Some(source));
         scan
     })
 }
@@ -263,6 +263,9 @@ impl Drop for SessionPassTiming {
     fn drop(&mut self) {
         let total = self.started.elapsed().as_millis() as u64;
         let scan_ms = self.scan.millis.get();
+        let source = self.scan.source.get();
+        let scan_source = source.and_then(|source| source.label());
+        let scan_reason = source.and_then(|source| source.reason());
         let reconcile_ms = self
             .steps
             .iter()
@@ -271,10 +274,10 @@ impl Drop for SessionPassTiming {
         match classify_session_pass(total, scan_ms, self.allocations) {
             SessionPassLevel::Quiet => {}
             SessionPassLevel::Info => tracing::info!(frame = self.frame, total_ms = total,
-                scan_ms, scan_source = self.scan.source.get(), reconcile_ms, filters = self.filters, allocations = ?self.allocations,
+                scan_ms, scan_source, scan_reason, reconcile_ms, filters = self.filters, allocations = ?self.allocations,
                 "committee session pass scanned the prover shard"),
             SessionPassLevel::Warn => tracing::warn!(frame = self.frame, total_ms = total,
-                scan_ms, scan_source = self.scan.source.get(), reconcile_ms, filters = self.filters, allocations = ?self.allocations,
+                scan_ms, scan_source, scan_reason, reconcile_ms, filters = self.filters, allocations = ?self.allocations,
                 steps = ?self.steps, "committee session pass is slow"),
         }
     }
@@ -7866,6 +7869,72 @@ mod tests {
         // The floor holds for a small shard.
         assert_eq!(classify_session_pass(4_900, 4_850, Some(100)), Info);
         assert_eq!(classify_session_pass(5_100, 5_050, Some(100)), Warn);
+    }
+
+    /// Records the level and the scan fields of each session pass line.
+    #[derive(Clone, Default)]
+    struct PassLines(Arc<std::sync::Mutex<Vec<String>>>);
+    struct ScanFields<'a>(&'a mut String);
+    impl tracing::field::Visit for ScanFields<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if matches!(field.name(), "scan_source" | "scan_reason") {
+                self.0.push_str(&format!(" {}={value:?}", field.name()));
+            }
+        }
+    }
+    impl tracing::Subscriber for PassLines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().fields().field("scan_ms").is_some() {
+                let mut line = event.metadata().level().to_string();
+                event.record(&mut ScanFields(&mut line));
+                self.0.lock().unwrap().push(line);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// An archive's session pass that read every prover says, at either level,
+    /// why its registry's rows were declined. A node that is no archive has no
+    /// rows to decline, and its line names neither a source nor a reason.
+    #[test]
+    fn a_session_pass_logs_why_its_scan_was_declined() {
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(crate::hypergraph_state::InMemoryHypergraphStore::new()),
+            Arc::new(quil_types::crypto::NoopInclusionProver),
+        ));
+        let registry = crate::prover_registry::SharedProverRegistry::new();
+        // The line of a pass whose scan took `scan_ms`.
+        let line = |scan_ms: u64| {
+            let lines = PassLines::default();
+            tracing::subscriber::with_default(lines.clone(), || {
+                let timing = SessionPassTiming::start(720);
+                timed_prover_scan(Some(&registry), &crdt, &timing.scan).unwrap();
+                timing.scan.millis.set(scan_ms);
+            });
+            let lines = lines.0.lock().unwrap().clone();
+            lines.join("; ")
+        };
+        let slow = SESSION_SCAN_BASE_BUDGET_MS + 1;
+        assert_eq!(line(1), "INFO", "a regular node's pass");
+        assert_eq!(line(slow), "WARN", "a regular node's slow pass");
+        // Stays on for the process; nextest gives each test its own.
+        crate::enable_archive_execution();
+        let declined = r#" scan_source="full" scan_reason="the registry was not read from rows""#;
+        assert_eq!(line(1), format!("INFO{declined}"), "a declined scan's pass");
+        assert_eq!(
+            line(slow),
+            format!("WARN{declined}"),
+            "a declined scan's slow pass"
+        );
     }
 
     /// Switch on, for this thread, the header rule the fee total test expects
