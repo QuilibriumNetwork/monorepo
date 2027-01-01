@@ -15,7 +15,7 @@ const HEAD: u64 = 6;
 
 /// Frame `number` over `parent` at view `rank`, over an empty shard, its
 /// output the one its header produces.
-fn frame(filter: &[u8], number: u64, rank: u64, parent: [u8; 32]) -> AppShardFrame {
+pub(super) fn frame(filter: &[u8], number: u64, rank: u64, parent: [u8; 32]) -> AppShardFrame {
     let mut header = quil_types::proto::global::FrameHeader {
         address: filter.to_vec(),
         frame_number: number,
@@ -253,6 +253,7 @@ async fn a_start_refused_on_a_foreign_head_asks_for_the_sync_that_ends_it() {
     let waiting = refusal(engine.start_consensus_cw(falcon()).await);
     assert!(waiting.contains(REANCHOR_IN_PROGRESS), "{waiting}");
 
+    crate::off_runtime::checks::forget();
     engine
         .rebase_for_reanchor(&owed, HEAD + 1, Some(&at(HEAD)))
         .unwrap();
@@ -260,6 +261,7 @@ async fn a_start_refused_on_a_foreign_head_asks_for_the_sync_that_ends_it() {
         .start_consensus_cw(falcon())
         .await
         .unwrap_or_else(|error| panic!("refused on the network's own frame: {error}"));
+    crate::off_runtime::checks::assert_off_the_runtime(2);
     host.shutdown_and_join().await.unwrap();
 }
 

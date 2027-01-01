@@ -1808,7 +1808,8 @@ async fn data_synced_from_an_attested_base_keeps_the_attested_roots() {
     let (mut engine, _base) = fresh.engine(APP.to_vec(), Some(ended.global.clone()), &master);
     assert_eq!(
         engine
-            .discarded_base_roots(&ended.frame_one(attested.to_vec()))
+            .discarded_base_roots(ended.frame_one(attested.to_vec()))
+            .await
             .unwrap(),
         Some(attested.to_vec()),
         "attest_setup"
@@ -1848,7 +1849,9 @@ async fn a_start_drops_what_the_attested_roots_name_zeros() {
     ] {
         let fresh = seeded_after_the_conversion();
         let (mut engine, _base) = fresh.engine(APP.to_vec(), Some(ended.global.clone()), &master);
-        let roots = engine.discarded_base_roots(&ended.frame_one(named.to_vec()));
+        let roots = engine
+            .discarded_base_roots(ended.frame_one(named.to_vec()))
+            .await;
         assert_eq!(roots.unwrap(), Some(named.to_vec()), "attest_setup");
         for start in 1..3 {
             start_past_cutover(&fresh, &APP, &master);

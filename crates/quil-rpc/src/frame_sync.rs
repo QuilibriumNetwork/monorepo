@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use quil_engine::frame_validator::GlobalFrameVerifier;
+use quil_engine::off_runtime::checked;
 use quil_engine::outage::{Outage, OutageEvent, OUTAGE_LOG_EVERY};
 use quil_store::RocksClockStore;
 use quil_types::proto::global::GlobalFrame;
@@ -787,13 +788,48 @@ fn frame_identity(frame: &GlobalFrame) -> Option<[u8; 32]> {
     quil_crypto::poseidon::hash_bytes_to_32(&frame.header.as_ref()?.output).ok()
 }
 
+/// What the poller's gates say of a frame.
+struct Judged {
+    valid: bool,
+    /// Time from `began` to `valid`, the wait for a thread included.
+    validated: Duration,
+    /// Whether the valid frame certifies itself; `None` without a
+    /// certification predicate.
+    certified: Option<bool>,
+}
+
+/// `frame` and what the configured gates say of it, from a blocking thread:
+/// they verify its VDF and its certificate.
+async fn judge_frame(
+    config: &ArchivePollerConfig,
+    frame: GlobalFrame,
+    began: Instant,
+) -> (GlobalFrame, Judged) {
+    let (validate, certified) = (
+        config.frame_validator.clone(),
+        config.frame_certified.clone(),
+    );
+    checked(frame, move |frame| {
+        let valid = validate.is_none_or(|validate| validate(frame));
+        let validated = began.elapsed();
+        Judged {
+            valid,
+            validated,
+            certified: certified
+                .filter(|_| valid)
+                .map(|certified| certified(frame)),
+        }
+    })
+    .await
+}
+
 /// What to store now for a validated `frame`, lowest first: nothing while it is
-/// uncertified (it is held), else the held ancestors it links down to by parent
+/// not `certified` (it is held), else the held ancestors it links down to by parent
 /// selector and then the frame. Held frames at or below a certified frame that
 /// it does not link to are dropped: they are not on its chain. Without a
-/// certification predicate every frame is stored as before.
+/// certification predicate (`None`) every frame is stored.
 fn admit_frame(
-    certified: Option<&FrameCertified>,
+    certified: Option<bool>,
     held: &mut HeldUncertified,
     frame: GlobalFrame,
 ) -> Vec<GlobalFrame> {
@@ -803,7 +839,7 @@ fn admit_frame(
     let Some(number) = frame.header.as_ref().map(|h| h.frame_number) else {
         return Vec::new();
     };
-    if !certified(&frame) {
+    if !certified {
         held.hold(number, frame);
         return Vec::new();
     }
@@ -1783,20 +1819,15 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                         // unavailable frame: rotate to another endpoint (an
                         // honest archive may serve the real record at this
                         // height) rather than persisting forged data.
-                        if let Some(ref validate) = config.frame_validator {
-                            let valid = {
-                                let _validate = probe::section(ProbeSection::GlobalFrameValidation);
-                                validate(&frame)
-                            };
-                            if !valid {
-                                debug!(%addr, frame = fn_, "catchup frame failed validation — rotating endpoint");
-                                failed_frame = Some(fn_);
-                                failed_validation = true;
-                                break;
-                            }
+                        let (frame, judged) = judge_frame(&config, frame, processing).await;
+                        if !judged.valid {
+                            debug!(%addr, frame = fn_, "catchup frame failed validation — rotating endpoint");
+                            failed_frame = Some(fn_);
+                            failed_validation = true;
+                            break;
                         }
-                        let validated = processing.elapsed();
-                        let chain = admit_frame(config.frame_certified.as_ref(), &mut held, frame);
+                        let validated = judged.validated;
+                        let chain = admit_frame(judged.certified, &mut held, frame);
                         let admitted = processing.elapsed();
                         let stored = store_chain_noted(
                             CATCHUP_FRAME_STORE,
@@ -1971,18 +2002,13 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
         // last_frame (the next tick re-polls the head).
         probe::step(ProbeSection::PollerHeadFrame);
         let processing = Instant::now();
-        if let Some(ref validate) = config.frame_validator {
-            let valid = {
-                let _validate = probe::section(ProbeSection::GlobalFrameValidation);
-                validate(&head)
-            };
-            if !valid {
-                debug!(%addr, frame = new_number, "head frame failed validation — dropping");
-                continue;
-            }
+        let (head, judged) = judge_frame(&config, head, processing).await;
+        if !judged.valid {
+            debug!(%addr, frame = new_number, "head frame failed validation — dropping");
+            continue;
         }
-        let validated = processing.elapsed();
-        let admitted = admit_frame(config.frame_certified.as_ref(), &mut held, head);
+        let validated = judged.validated;
+        let admitted = admit_frame(judged.certified, &mut held, head);
         if admitted.is_empty() {
             debug!(frame = new_number, "head frame carries no certificate of its own — held until a certified frame links to it");
             last_frame = new_number;
@@ -2521,6 +2547,15 @@ mod admit_tests {
         }
     }
 
+    /// [`admit_frame`] with `certified`'s answer.
+    fn admit(
+        certified: Option<&FrameCertified>,
+        held: &mut HeldUncertified,
+        frame: GlobalFrame,
+    ) -> Vec<GlobalFrame> {
+        admit_frame(certified.map(|certified| certified(&frame)), held, frame)
+    }
+
     fn certified() -> FrameCertified {
         Arc::new(|frame: &GlobalFrame| frame.header.as_ref().is_some_and(|h| h.rank == 1))
     }
@@ -2537,7 +2572,7 @@ mod admit_tests {
     fn without_a_predicate_every_frame_is_stored() {
         let mut held = HeldUncertified::default();
         let one = frame(1, 1, None, false);
-        assert_eq!(numbers(&admit_frame(None, &mut held, one)), vec![1]);
+        assert_eq!(numbers(&admit(None, &mut held, one)), vec![1]);
         assert!(held.frames.is_empty());
     }
 
@@ -2551,14 +2586,11 @@ mod admit_tests {
         let five = frame(5, 5, Some(&four), false);
         let six = frame(6, 6, Some(&five), false);
         let seven = frame(7, 7, Some(&six), true);
+        assert_eq!(numbers(&admit(Some(&predicate), &mut held, four)), vec![4]);
+        assert!(admit(Some(&predicate), &mut held, five).is_empty());
+        assert!(admit(Some(&predicate), &mut held, six).is_empty());
         assert_eq!(
-            numbers(&admit_frame(Some(&predicate), &mut held, four)),
-            vec![4]
-        );
-        assert!(admit_frame(Some(&predicate), &mut held, five).is_empty());
-        assert!(admit_frame(Some(&predicate), &mut held, six).is_empty());
-        assert_eq!(
-            numbers(&admit_frame(Some(&predicate), &mut held, seven)),
+            numbers(&admit(Some(&predicate), &mut held, seven)),
             vec![5, 6, 7]
         );
         assert!(held.frames.is_empty());
@@ -2574,10 +2606,10 @@ mod admit_tests {
         let honest = frame(5, 5, Some(&four), false);
         let nullified = frame(5, 9, Some(&four), false);
         let six = frame(6, 6, Some(&honest), true);
-        admit_frame(Some(&predicate), &mut held, four);
-        assert!(admit_frame(Some(&predicate), &mut held, nullified).is_empty());
+        admit(Some(&predicate), &mut held, four);
+        assert!(admit(Some(&predicate), &mut held, nullified).is_empty());
         assert_eq!(
-            numbers(&admit_frame(Some(&predicate), &mut held, six)),
+            numbers(&admit(Some(&predicate), &mut held, six)),
             vec![6],
             "the certified frame does not link to the held one"
         );
@@ -2874,10 +2906,10 @@ mod admit_tests {
         for number in 2..=7 {
             let next = frame(number, number as u8, Some(&below), false);
             below = next.clone();
-            assert!(admit_frame(Some(&predicate), &mut held, filled(next, EACH)).is_empty());
+            assert!(admit(Some(&predicate), &mut held, filled(next, EACH)).is_empty());
         }
         let top = frame(8, 8, Some(&below), true);
-        let chain = numbers(&admit_frame(Some(&predicate), &mut held, top));
+        let chain = numbers(&admit(Some(&predicate), &mut held, top));
         eprintln!("MEASURE held frames of 32 MiB kept: {chain:?}");
         assert!(
             (chain.len() - 1) * EACH <= 128 << 20,
@@ -2899,9 +2931,9 @@ mod admit_tests {
         let one = frame(1, 1, None, false);
         let two = frame(2, 2, Some(&one), false);
         let three = frame(3, 3, Some(&two), true);
-        assert!(admit_frame(Some(&predicate), &mut held, one).is_empty());
-        assert!(admit_frame(Some(&predicate), &mut held, filled(two, 129 << 20)).is_empty());
-        let chain = numbers(&admit_frame(Some(&predicate), &mut held, three));
+        assert!(admit(Some(&predicate), &mut held, one).is_empty());
+        assert!(admit(Some(&predicate), &mut held, filled(two, 129 << 20)).is_empty());
+        let chain = numbers(&admit(Some(&predicate), &mut held, three));
         assert!(
             chain.ends_with(&[2, 3]),
             "HELD-ALONE: the frame past the bound was let go, stored {chain:?}"
@@ -2914,7 +2946,7 @@ mod admit_tests {
         let predicate = certified();
         let mut held = HeldUncertified::default();
         for number in 1..=(MAX_HELD_UNCERTIFIED as u64 + 10) {
-            assert!(admit_frame(
+            assert!(admit(
                 Some(&predicate),
                 &mut held,
                 frame(number, number as u8, None, false)
@@ -3487,12 +3519,30 @@ mod forward_fill_tests {
         assert!(ended[0] > warned[0]);
     }
 
+    type CheckedOn = Arc<std::sync::Mutex<Vec<(u64, &'static str, std::thread::ThreadId)>>>;
+
+    /// A `gate` that passes every frame and notes where it ran.
+    fn passing(
+        gate: &'static str,
+        checked_on: &CheckedOn,
+    ) -> Arc<dyn Fn(&GlobalFrame) -> bool + Send + Sync> {
+        let checked_on = checked_on.clone();
+        Arc::new(move |frame| {
+            let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+            let thread = std::thread::current().id();
+            checked_on.lock().unwrap().push((number, gate, thread));
+            true
+        })
+    }
+
     struct Rig {
         _tmp: tempfile::TempDir,
         store: Arc<RocksClockStore>,
         seen: Arc<std::sync::Mutex<Vec<u64>>>,
         /// The head target each `on_frame` saw.
         targets: Arc<std::sync::Mutex<Vec<u64>>>,
+        /// The gate and thread of each check of a frame, by its number.
+        checked_on: CheckedOn,
         cancel: CancellationToken,
         poller: tokio::task::JoinHandle<()>,
     }
@@ -3551,7 +3601,10 @@ mod forward_fill_tests {
         let head_target = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let head_cb = head_target.clone();
         let frame_hook = fake.on_frame.clone();
+        let checked_on = CheckedOn::default();
         let config = ArchivePollerConfig {
+            frame_validator: Some(passing("valid", &checked_on)),
+            frame_certified: Some(passing("certified", &checked_on)),
             poll_interval: Duration::from_millis(20),
             call_timeout: Duration::from_secs(1),
             forward_fill: true,
@@ -3592,6 +3645,7 @@ mod forward_fill_tests {
             store,
             seen,
             targets,
+            checked_on,
             cancel,
             poller,
         }
@@ -3616,6 +3670,33 @@ mod forward_fill_tests {
         }
         rig.cancel.cancel();
         reached
+    }
+
+    /// Both gates check frame `number` of a poller over `seeded` whose
+    /// archive serves up to 5, in order, and not on the runtime's thread.
+    async fn assert_polled_off_the_runtime(seeded: &[u64], number: u64) {
+        let rig = spawn_poller(FakeArchive::serving(1..=5), seeded, None).await;
+        assert!(await_head_then_stop(&rig, 5).await, "premise: head 5");
+        rig.poller.await.unwrap();
+        let checked = rig.checked_on.lock().unwrap();
+        let checks: Vec<_> = checked.iter().filter(|check| check.0 == number).collect();
+        let gates: Vec<_> = checks.iter().map(|check| check.1).collect();
+        assert_eq!(gates, ["valid", "certified"], "premise: frame {number}");
+        let runtime = std::thread::current().id();
+        assert!(
+            checks.iter().all(|check| check.2 != runtime),
+            "CHECKED-ON-THE-RUNTIME: frame {number}: {checks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_catch_up_frame_is_checked_off_the_runtime() {
+        assert_polled_off_the_runtime(&[0, 1, 2], 3).await;
+    }
+
+    #[tokio::test]
+    async fn a_polled_head_is_checked_off_the_runtime() {
+        assert_polled_off_the_runtime(&[0, 1, 2, 3, 4], 5).await;
     }
 
     /// The poller asks for the head whole only when it is newer than its own:

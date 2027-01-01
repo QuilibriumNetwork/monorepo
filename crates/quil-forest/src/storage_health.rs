@@ -461,6 +461,9 @@ pub(crate) struct StoreState {
     /// Run by [`Self::latch`] once the flag is set, before the record.
     #[cfg(test)]
     on_flag: Mutex<Option<FlagHook>>,
+    /// Whether the next write is refused, for tests of who repeats it.
+    #[cfg(any(test, feature = "test-utils"))]
+    refuse_next: AtomicBool,
     /// Where the next execution commit waits, for tests of what reads on.
     #[cfg(any(test, feature = "test-utils"))]
     gate: Mutex<Option<crate::commit_gate::GatedCommit>>,
@@ -485,10 +488,23 @@ impl StoreState {
             #[cfg(test)]
             on_flag: Mutex::new(None),
             #[cfg(any(test, feature = "test-utils"))]
+            refuse_next: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-utils"))]
             gate: Mutex::new(None),
             #[cfg(any(test, feature = "test-utils"))]
             read_fault: Mutex::new(None),
         }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn refuse_next_write(&self) {
+        self.refuse_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a test has this write refused.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn refuses_this_write(&self) -> bool {
+        self.refuse_next.swap(false, Ordering::SeqCst)
     }
 
     #[cfg(any(test, feature = "test-utils"))]

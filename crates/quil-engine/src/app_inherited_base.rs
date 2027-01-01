@@ -271,9 +271,16 @@ impl AppConsensusEngine {
             // Fetches the GLOBAL anchor the output check below reads; without
             // it, that check refuses the frame and names what is missing.
             let _ = storage_history_unavailable(&self.frame_validator(), &frame).await;
-            if !crate::app_handoff::is_frame(&frame, &self.filter, base.frame, &base.digest)?
-                || !self.output_binds_header(&frame)?
-            {
+            let (validator, filter) = (self.frame_validator(), self.filter.clone());
+            let (number, digest) = (base.frame, base.digest);
+            let (frame, sealed) = checked(frame, move |frame| {
+                Ok::<_, QuilError>(
+                    crate::app_handoff::is_frame(frame, &filter, number, &digest)?
+                        && output_binds_header(&validator, frame)?,
+                )
+            })
+            .await;
+            if !sealed? {
                 return Err(QuilError::Consensus(format!(
                     "the archive's shard frame {} is not the one GLOBAL sealed",
                     base.frame
@@ -388,6 +395,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(engine.last_materialized_frame, BASE);
+        crate::off_runtime::checks::assert_off_the_runtime(1);
         engine
             .admit_inherited_base()
             .await

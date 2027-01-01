@@ -1411,7 +1411,8 @@ const LAST_FRAME_REFETCH: std::time::Duration = std::time::Duration::from_secs(6
 /// no backfill looks for that one, since it links down only from a record
 /// above, and there may be none. Its header is all that is read here, so where
 /// no archive serves its requests, pruned or damaged, or this store refuses the
-/// copy, the header alone is taken.
+/// copy, the header alone is taken, and [`Self::until_stored`] goes on with the
+/// record.
 #[derive(Clone)]
 struct LastFrameOfEpoch {
     clock: Arc<quil_store::RocksClockStore>,
@@ -1427,9 +1428,26 @@ struct LastFrameOfEpoch {
     /// When the other archives are asked next, and what the last round met.
     refetch_at: Option<tokio::time::Instant>,
     refetch_failed: Option<String>,
-    /// The frame's header from an archive without its requests, which is no
-    /// record of the frame, or of a copy the store refused.
-    header_alone: Option<quil_types::proto::global::GlobalFrameHeader>,
+    /// The finalized frame while this store holds no record of it: whole where
+    /// the store refused it, without its requests where no archive served them.
+    unstored: Option<Arc<quil_types::proto::global::GlobalFrame>>,
+}
+
+/// [`LastFrameOfEpoch::until_read`], and a task of `spawner` for what is left
+/// to repair of the record: GLOBAL consensus waits for the header alone.
+async fn read_last_frame(
+    mut last: LastFrameOfEpoch,
+    spawner: &quil_lifecycle::DetachedSpawner<anyhow::Error>,
+) -> Option<Option<quil_types::proto::global::GlobalFrameHeader>> {
+    let cancel = spawner.token();
+    let header = last.until_read(&cancel).await?;
+    if header.is_some() {
+        spawner.detach("last-global-frame-repair", async move {
+            last.until_stored(&cancel).await;
+            Ok(())
+        });
+    }
+    Some(header)
 }
 
 impl LastFrameOfEpoch {
@@ -1439,7 +1457,10 @@ impl LastFrameOfEpoch {
         &self,
     ) -> quil_types::error::Result<Option<quil_types::proto::global::GlobalFrameHeader>> {
         finalized_global_header(&self.clock, |header| (self.certified)(header), self.number)
-            .or_else(|error| self.header_alone.clone().map(Some).ok_or(error))
+            .or_else(|error| {
+                let unstored = self.unstored.as_ref();
+                unstored.map(|frame| frame.header.clone()).ok_or(error)
+            })
             .map_err(|error| {
                 let refetch = self.refetch_failed.as_deref().unwrap_or("under way");
                 quil_types::error::QuilError::Store(format!(
@@ -1492,6 +1513,60 @@ impl LastFrameOfEpoch {
         }
     }
 
+    /// Repair the record until it reads or `cancel`: write the copy this store
+    /// refused again, and where there is none ask the archives for one.
+    async fn until_stored(mut self, cancel: &tokio_util::sync::CancellationToken) {
+        let mut wait = STORE_RETRY_INTERVAL;
+        loop {
+            let last = self.clone();
+            let stored = tokio::task::spawn_blocking(move || last.record_reads() || last.store());
+            if stored.await.unwrap_or(false) {
+                return;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(wait) => {}
+            }
+            wait = (wait * 2).min(LAST_FRAME_REFETCH);
+            if self.refused_copy().is_none() {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = self.refetch() => {}
+                }
+            }
+        }
+    }
+
+    /// Whether the record needs no repair. One that is missing needs none
+    /// either: the backfill looks for it.
+    fn record_reads(&self) -> bool {
+        match self.clock.get_global_frame_header(self.number) {
+            Ok(_) | Err(quil_types::error::QuilError::NotFound(_)) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// The whole copy that this store refused.
+    fn refused_copy(&self) -> Option<&quil_types::proto::global::GlobalFrame> {
+        let unstored = self.unstored.as_deref();
+        unstored.filter(|frame| !quil_store::lacks_its_requests(frame))
+    }
+
+    /// Write [`Self::refused_copy`] again, and say whether the store took it.
+    fn store(&self) -> bool {
+        let stored = self.refused_copy().is_some_and(|frame| {
+            put_backfill_frame(&self.clock, BACKFILL_STORE, self.number, frame)
+        });
+        if stored {
+            info!(
+                frame = self.number,
+                "stored the last GLOBAL frame before the committee succession, which this store \
+                 had refused"
+            );
+        }
+        stored
+    }
+
     /// Ask the known archives for the frame, each once, if that is due, and
     /// store the first whole copy that is it. Where none is stored, a header
     /// that is it will do. Whether either was found.
@@ -1506,10 +1581,16 @@ impl LastFrameOfEpoch {
             return false;
         }
         let asked = archives.len();
+        let known = self.unstored.is_some();
         let mut last = String::new();
         for addr in archives {
             match self.refetch_from(&addr).await {
-                Ok(Some(header)) => self.header_alone = Some(header),
+                // A whole copy can be written again, a header cannot.
+                Ok(Some(frame)) => {
+                    if self.refused_copy().is_none() {
+                        self.unstored = Some(Arc::new(frame));
+                    }
+                }
                 Ok(None) => {
                     info!(
                         frame = self.number,
@@ -1527,14 +1608,16 @@ impl LastFrameOfEpoch {
             }
         }
         self.refetch_at = Some(tokio::time::Instant::now() + LAST_FRAME_REFETCH);
-        if self.header_alone.is_some() {
-            info!(
-                frame = self.number,
-                asked,
-                "read the last GLOBAL frame before the committee succession from another \
-                 archive's header: no whole copy was served and stored, so this node's record \
-                 of it stays unreadable"
-            );
+        if self.unstored.is_some() {
+            if !known {
+                info!(
+                    frame = self.number,
+                    asked,
+                    "read the last GLOBAL frame before the committee succession from another \
+                     archive's header: no whole copy was served and stored, so this node's \
+                     record of it stays unreadable until one is; retried in the background"
+                );
+            }
             self.refetch_failed = None;
             return true;
         }
@@ -1542,12 +1625,12 @@ impl LastFrameOfEpoch {
         false
     }
 
-    /// Store the copy at `addr`, or return its header if no more of it is good
-    /// or the store refuses it.
+    /// Store the copy at `addr`, or return what of it is good but not stored:
+    /// all of it where the store refuses it, else its header.
     async fn refetch_from(
         &self,
         addr: &str,
-    ) -> std::result::Result<Option<quil_types::proto::global::GlobalFrameHeader>, String> {
+    ) -> std::result::Result<Option<quil_types::proto::global::GlobalFrame>, String> {
         let fetch = async {
             let mut client = quil_rpc::ArchiveClient::connect_mtls(addr, &self.seed)
                 .await
@@ -1574,7 +1657,7 @@ impl LastFrameOfEpoch {
     fn take_copy(
         &self,
         mut frame: quil_types::proto::global::GlobalFrame,
-    ) -> std::result::Result<Option<quil_types::proto::global::GlobalFrameHeader>, String> {
+    ) -> std::result::Result<Option<quil_types::proto::global::GlobalFrame>, String> {
         if let Err(whole) = self.is_the_frame(&frame) {
             if frame.requests.is_empty() {
                 return Err(whole.into());
@@ -1582,15 +1665,10 @@ impl LastFrameOfEpoch {
             frame.requests.clear();
             self.is_the_frame(&frame).map_err(|_| whole)?;
         }
-        if quil_store::lacks_its_requests(&frame) {
-            return Ok(frame.header);
-        }
-        // A store that refuses it says so there. The header is no less proven.
-        if put_backfill_frame(&self.clock, BACKFILL_STORE, self.number, &frame) {
-            Ok(None)
-        } else {
-            Ok(frame.header)
-        }
+        // A store that refuses it says so there. The frame is no less proven.
+        let stored = !quil_store::lacks_its_requests(&frame)
+            && put_backfill_frame(&self.clock, BACKFILL_STORE, self.number, &frame);
+        Ok((!stored).then_some(frame))
     }
 
     /// Whether `frame` is the finalized one here, as [`canonical_hole_frame`]
@@ -2394,7 +2472,7 @@ async fn run_record_only_backfill(
     if let Some(anchor) = anchor {
         let (clock, validate) = (clock_store.clone(), frame_validate.clone());
         let cancel = cancel.clone();
-        promoted_local = on_blocking_thread(move || {
+        promoted_local = quil_engine::off_runtime::on_blocking_thread(move || {
             promote_local_candidates(&clock, &validate, anchor, lo, hi, &cancel)
         })
         .await;
@@ -2485,11 +2563,12 @@ async fn run_record_only_backfill(
                     // skipped by design (record-only). Re-queue so another
                     // endpoint may still serve the canonical record for `n`.
                     let (clock, validate) = (clock_store.clone(), frame_validate.clone());
-                    let (frame, canonical) = on_blocking_thread(move || {
-                        let canonical = canonical_hole_frame(&clock, n, &frame, &validate);
-                        (frame, canonical)
-                    })
-                    .await;
+                    let (frame, canonical) =
+                        quil_engine::off_runtime::on_blocking_thread(move || {
+                            let canonical = canonical_hole_frame(&clock, n, &frame, &validate);
+                            (frame, canonical)
+                        })
+                        .await;
                     if let Err(reason) = canonical {
                         debug!(%addr, frame = n, reason, "record-only backfill: frame rejected — skipping");
                         invalid += 1;
@@ -2544,24 +2623,6 @@ async fn run_record_only_backfill(
     BackfillOutcome {
         filled: promoted_local + filled,
         unresolved: remaining.len() as u64,
-    }
-}
-
-/// `work`'s result, from a blocking thread: verifying one frame's VDF takes
-/// long enough to hold up every other task of a runtime thread. A panic of
-/// `work` goes on here. Once started, `work` runs to its end even if this is
-/// dropped.
-pub(super) async fn on_blocking_thread<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> T {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(done) => done,
-        Err(error) => match error.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            // Never started: the runtime is shutting down, and this task ends
-            // with it.
-            Err(_) => std::future::pending().await,
-        },
     }
 }
 
@@ -3386,7 +3447,7 @@ async fn run_state_jump(
                 continue;
             }
             let validate = frame_validate.clone();
-            let (head, valid) = on_blocking_thread(move || {
+            let (head, valid) = quil_engine::off_runtime::on_blocking_thread(move || {
                 let valid = validate(&head);
                 (head, valid)
             })
@@ -7076,12 +7137,12 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 number,
                                                 refetch_at: None,
                                                 refetch_failed: None,
-                                                header_alone: None,
+                                                unstored: None,
                                             };
                                             let succession_base = match last_of_epoch_0 {
                                                 None => None,
                                                 Some(last) => {
-                                                    let read = last_frame(last).until_read(&sync_token).await;
+                                                    let read = read_last_frame(last_frame(last), &spawner).await;
                                                     let Some(base) = read else {
                                                         return Ok(());
                                                     };

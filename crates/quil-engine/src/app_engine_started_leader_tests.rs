@@ -162,11 +162,15 @@ pub(super) fn seated(public_key: Vec<u8>, address: Vec<u8>, filter: Vec<u8>) -> 
     }
 }
 
-/// The leader of a started host proposes the delivery of an operation that
-/// only the engine's fetched operations hold.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_started_leader_reads_the_engines_fetched_operations() {
-    use quil_types::crypto::Signer as _;
+/// The stores and execution of a shard ([`seated_engine`]).
+struct Stores {
+    _db: quil_store::RocksDb,
+    clock: Arc<quil_store::RocksClockStore>,
+    crdt: Arc<quil_hypergraph::HypergraphCrdt>,
+    manager: Arc<quil_execution::ExecutionEngineManager>,
+}
+
+fn stores() -> Stores {
     let db = quil_store::RocksDb::open_in_memory().unwrap();
     let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
     let inclusion = Arc::new(quil_types::crypto::NoopInclusionProver);
@@ -180,7 +184,7 @@ async fn the_started_leader_reads_the_engines_fetched_operations() {
     ));
     let crypto = quil_execution::testing::NoopExecutionCrypto::new();
     let manager = Arc::new(quil_execution::ExecutionEngineManager::new(
-        inclusion.clone(),
+        inclusion,
         crypto.key_manager,
         crdt.clone(),
         crypto.circuit_compiler,
@@ -188,14 +192,25 @@ async fn the_started_leader_reads_the_engines_fetched_operations() {
         Arc::new(quil_execution::testing::NoopHypergraphConfigResolver),
         false,
     ));
-    let network =
-        quil_lattice_ct::confidential::transfer::network_identifier(manager.pricing_network());
-    let operation = shield(network, 4);
-    let source = [true];
-    commit_delivery(&crdt, &clock, network, &operation, &source);
+    Stores {
+        _db: db,
+        clock,
+        crdt,
+        manager,
+    }
+}
 
+/// An engine over `stores` whose shard's one seat is `signer`'s.
+fn seated_engine(
+    stores: &Stores,
+    signer: &quil_crypto::FalconSigner,
+) -> (
+    AppConsensusEngine,
+    AppEngineHandle,
+    mpsc::UnboundedReceiver<AppEngineEvent>,
+) {
+    use quil_types::crypto::Signer as _;
     let filter = APPLICATION.to_vec();
-    let signer = quil_crypto::FalconSigner::generate();
     let public_key = signer.public_key().to_vec();
     let address = quil_crypto::poseidon::hash_bytes_to_32(&public_key)
         .unwrap()
@@ -203,11 +218,11 @@ async fn the_started_leader_reads_the_engines_fetched_operations() {
     let registry = Arc::new(crate::test_support::TestProverRegistry::with_prover(
         seated(public_key.clone(), address.clone(), filter.clone()),
     ));
-    let (events, _received) = mpsc::unbounded_channel();
+    let (events, received) = mpsc::unbounded_channel();
     let deps = AppEngineDeps {
         delivery_frame_source: None,
-        clock_store: clock.clone(),
-        global_anchor_store: Some(clock),
+        clock_store: stores.clock.clone(),
+        global_anchor_store: Some(stores.clock.clone()),
         global_hypergraph: None,
         prover_registry: registry,
         frame_prover: Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)),
@@ -222,11 +237,11 @@ async fn the_started_leader_reads_the_engines_fetched_operations() {
         reward_greedy: false,
         min_active_provers_for_propose: 1,
         coverage_publish: None,
-        hypergraph: Some(crdt),
+        hypergraph: Some(stores.crdt.clone()),
         storage_source_hypergraph: None,
         topology: None,
-        execution_engine: Some(manager),
-        inclusion_prover: Some(inclusion),
+        execution_engine: Some(stores.manager.clone()),
+        inclusion_prover: Some(Arc::new(quil_types::crypto::NoopInclusionProver)),
         kv_db: None,
         // No journal on disk, so the seat votes at once.
         db_config: quil_config::DbConfig {
@@ -236,10 +251,27 @@ async fn the_started_leader_reads_the_engines_fetched_operations() {
         },
         unified_cutover_hook: None,
     };
-    let (mut engine, _handle) = AppConsensusEngine::new(1, filter, deps, events);
+    let (engine, handle) = AppConsensusEngine::new(1, filter, deps, events);
     engine
         .data_ready
         .store(true, std::sync::atomic::Ordering::Release);
+    (engine, handle, received)
+}
+
+/// The leader of a started host proposes the delivery of an operation that
+/// only the engine's fetched operations hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_started_leader_reads_the_engines_fetched_operations() {
+    let stores = stores();
+    let network = quil_lattice_ct::confidential::transfer::network_identifier(
+        stores.manager.pricing_network(),
+    );
+    let operation = shield(network, 4);
+    let source = [true];
+    commit_delivery(&stores.crdt, &stores.clock, network, &operation, &source);
+
+    let signer = quil_crypto::FalconSigner::generate();
+    let (mut engine, _handle, _received) = seated_engine(&stores, &signer);
     engine.delivery_sources.operations().hold_for_test(
         &quil_forest::encode_shard_bit_path(&APPLICATION, &source),
         SOURCE_FRAME,
@@ -274,4 +306,33 @@ async fn the_started_leader_reads_the_engines_fetched_operations() {
         )],
         "the started leader does not read the engine's fetched operations"
     );
+}
+
+/// A start over a head from before committee sessions checks it off the
+/// runtime, both for whether to adopt it and before it resumes from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_checks_its_legacy_head_off_the_runtime() {
+    let stores = stores();
+    let network = quil_lattice_ct::confidential::transfer::network_identifier(
+        stores.manager.pricing_network(),
+    );
+    commit_delivery(
+        &stores.crdt,
+        &stores.clock,
+        network,
+        &shield(network, 4),
+        &[true],
+    );
+    let head = super::foreign_head_tests::frame(&APPLICATION, 1, 1, [0; 32]);
+    crate::app_handoff::commit_clock_head(stores.clock.as_ref(), &APPLICATION, &head, 1).unwrap();
+    let signer = quil_crypto::FalconSigner::generate();
+    let (mut engine, _handle, _received) = seated_engine(&stores, &signer);
+    crate::off_runtime::checks::forget();
+    let refused = match engine.start_consensus_cw(Box::new(signer)).await {
+        Ok(_) => panic!("a head without a certificate was resumed from"),
+        Err(error) => error.to_string(),
+    };
+    println!("REACH legacy head refused: {refused}");
+    // Adoption: the certificate, then the frame. Resuming: the frame.
+    crate::off_runtime::checks::assert_off_the_runtime(3);
 }

@@ -299,7 +299,9 @@ async fn certified_storage_frame_recovers_an_aged_out_registration_without_skipp
         0,
         "authenticate before remote reads"
     );
+    crate::off_runtime::checks::forget();
     remote.prepare_storage_history(&frame).await.unwrap();
+    crate::off_runtime::checks::assert_off_the_runtime(1);
     assert!(remote.validate(&frame).unwrap());
     remote.prepare_storage_history(&frame).await.unwrap();
     assert_eq!(
@@ -643,6 +645,7 @@ async fn an_archive_gap_fetch_prepares_a_frame_final_through_its_certified_child
         "refused before its registration is prepared"
     );
 
+    crate::off_runtime::checks::forget();
     // No child, a child that does not link, one without a certificate and
     // one certified by a stranger authenticate nothing: no peer is asked.
     let mut stranger_parent = frame.clone();
@@ -677,6 +680,7 @@ async fn an_archive_gap_fetch_prepares_a_frame_final_through_its_certified_child
         prepare_gap_fetched(&validator, frame.clone(), fetched(Some(child.clone()))).await;
     prepared.unwrap();
     assert_eq!(frames, vec![frame.clone(), child.clone()]);
+    crate::off_runtime::checks::assert_off_the_runtime(2);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     for delivered in &frames {
         ingest.ingest(&prost::Message::encode_to_vec(delivered));
@@ -1237,8 +1241,10 @@ async fn a_legacy_certificate_verifies_under_its_rebuilt_historical_committee() 
     );
 
     let rebuilt = validator(Some(source_for(vec![then.public_key().to_vec()])));
+    crate::off_runtime::checks::forget();
     rebuilt.prepare_historical_committee(&frame).await.unwrap();
     rebuilt.prepare_historical_committee(&frame).await.unwrap();
+    crate::off_runtime::checks::assert_off_the_runtime(1);
     assert!(rebuilt.validate(&frame).unwrap());
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -1701,7 +1707,9 @@ async fn replay_waits_briefly_on_a_committee_being_rebuilt() {
         Box::pin(std::future::pending())
     });
     let validator = (legacy.validator)(never);
+    crate::off_runtime::checks::forget();
     let first = prepare_replayed_frame(&validator, &legacy.frame).await;
+    crate::off_runtime::checks::assert_off_the_runtime(2);
     assert!(
         first
             .committee

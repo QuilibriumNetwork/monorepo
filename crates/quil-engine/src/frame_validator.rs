@@ -10,6 +10,8 @@ use quil_types::crypto::{BlsConstructor, FrameProver};
 use quil_types::error::{QuilError, Result};
 use quil_types::proto::global::{AppShardFrame, GlobalFrame, GlobalFrameHeader};
 
+use crate::off_runtime::checked;
+
 #[cfg(test)]
 #[path = "frame_validator_history_tests.rs"]
 pub(crate) mod history_tests;
@@ -995,6 +997,10 @@ fn latest_global_frame_number(clock: &dyn quil_types::store::ClockStore) -> Resu
 /// 2. Recomputing its deterministic output against the selected global beacon.
 /// 3. Verifying committee authentication and the required storage attestation.
 /// App frames, including genesis, have no VDF.
+///
+/// A clone shares every cache with its original, for a check on another
+/// thread ([`crate::off_runtime`]).
+#[derive(Clone)]
 pub struct BlsAppFrameValidator {
     prover_registry: Arc<dyn ProverRegistryTrait>,
     bls_constructor: Arc<dyn BlsConstructor>,
@@ -1007,13 +1013,13 @@ pub struct BlsAppFrameValidator {
     /// Authenticated GLOBAL state, distinct from a worker's local app trees.
     /// Each finalized-frame check captures one committed authorization view.
     handoff_authority: Option<Arc<quil_hypergraph::HypergraphCrdt>>,
-    storage_history: crate::storage_history::StorageHistory,
+    storage_history: Arc<crate::storage_history::StorageHistory>,
     storage_history_source: Option<crate::storage_history::GlobalVertexProofSource>,
     global_anchor_source: Option<crate::global_anchor::GlobalAnchorSource>,
     /// Committees a legacy frame's certificate may have been signed by, when
     /// today's registry cannot reproduce it (see `historical_committee`).
     historical_committee_source: Option<crate::historical_committee::HistoricalCommitteeSource>,
-    historical_committees: crate::historical_committee::HistoricalCommittees,
+    historical_committees: Arc<crate::historical_committee::HistoricalCommittees>,
     /// Whether execution here routes a shard's messages to the compute
     /// engine ([`quil_execution::ExecutionEngineManager::routes_to_compute`]).
     compute_route: Option<ComputeRoute>,
@@ -1055,6 +1061,31 @@ impl BlsAppFrameValidator {
     ) -> Self {
         self.historical_committee_source = Some(source);
         self
+    }
+
+    /// Whether today's registry reproduces the committee that signed
+    /// `header`'s legacy certificate.
+    fn live_committee_certifies(
+        &self,
+        header: &quil_types::proto::global::FrameHeader,
+    ) -> Result<bool> {
+        #[cfg(test)]
+        crate::off_runtime::checks::note();
+        let Some(cert) = header
+            .public_key_signature_bls48581
+            .as_ref()
+            .and_then(|s| quil_cw_consensus::app_cert::unwrap_cert_from_header(&s.signature))
+        else {
+            return Ok(false);
+        };
+        let digest = quil_crypto::poseidon::hash_bytes_to_32(&header.output)?;
+        Ok(quil_cw_consensus::app_cert::verify_finalization_details(
+            cert,
+            &self.live_legacy_committee(header)?,
+            &legacy_namespace(header),
+            digest,
+        )
+        .is_some())
     }
 
     /// Before validating a certified legacy frame from an archive (recovery,
@@ -1104,16 +1135,12 @@ impl BlsAppFrameValidator {
                 "the historical committee of GLOBAL frame {anchor} could not be rebuilt {}s ago; tried again after {}s",
                 ago.as_secs(), crate::historical_committee::FAILED_KEPT_FOR.as_secs())));
         }
-        let digest = quil_crypto::poseidon::hash_bytes_to_32(&header.output)?;
-        let live = self.live_legacy_committee(header)?;
-        if quil_cw_consensus::app_cert::verify_finalization_details(
-            cert,
-            &live,
-            &legacy_namespace(header),
-            digest,
-        )
-        .is_some()
-        {
+        let validator = self.clone();
+        let (_, live) = checked(header.clone(), move |header| {
+            validator.live_committee_certifies(header)
+        })
+        .await;
+        if live? {
             return Ok(());
         }
         let _rebuilding = match self.historical_committees.begin(&header.address, anchor) {
@@ -1741,7 +1768,12 @@ impl BlsAppFrameValidator {
         };
         // Authenticate before local proof reads as well as before peer fetches.
         // Full possession verification follows after preparation.
-        self.validate_with_mode(frame, certified, false)?;
+        let validator = self.clone();
+        let (_, authenticated) = checked(frame.clone(), move |frame| {
+            validator.validate_with_mode(frame, certified, false)
+        })
+        .await;
+        authenticated?;
         let epoch = quil_types::consensus::epoch_for_frame(header.global_frame_number);
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             let mut attempted = std::collections::BTreeSet::new();
@@ -1832,6 +1864,8 @@ impl BlsAppFrameValidator {
         verify_storage: bool,
         bound_fee_vote: bool,
     ) -> Result<bool> {
+        #[cfg(test)]
+        crate::off_runtime::checks::note();
         let header = frame
             .header
             .as_ref()
