@@ -1394,7 +1394,8 @@ pub async fn sync_one_phase(
 
 /// Pull only the covered subtree of shard `filter` from a unified
 /// application, pinned to the subtree commitment carried in the trusted
-/// shard header. With `install`, see [`ShardInstall`].
+/// shard header. Its archive reads count in `pace` and fail once that gives
+/// up. With `install`, see [`ShardInstall`].
 #[allow(clippy::too_many_arguments)]
 pub async fn sync_subtree_one_phase(
     client: &mut ArchiveClient,
@@ -1406,6 +1407,7 @@ pub async fn sync_subtree_one_phase(
     source_version: u64,
     bit_path: Vec<bool>,
     pinned_subtree_root: Option<[u8; 32]>,
+    pace: Option<&Arc<PeerPace>>,
     install: Option<&ShardInstall>,
 ) -> Result<[u8; 32]> {
     sync_phase_data(
@@ -1419,7 +1421,7 @@ pub async fn sync_subtree_one_phase(
         bit_path,
         pinned_subtree_root.map(quil_forest::SubtreeSyncAnchor::SubtreeRoot),
         false,
-        None,
+        pace,
         install,
     )
     .await

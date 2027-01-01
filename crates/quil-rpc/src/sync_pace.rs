@@ -107,6 +107,14 @@ impl Default for PeerPace {
 }
 
 impl PeerPace {
+    /// The pace of a sync that also gives up once `unwanted` is cancelled.
+    pub fn until(unwanted: &CancellationToken) -> Self {
+        Self {
+            given_up: unwanted.child_token(),
+            ..Self::default()
+        }
+    }
+
     fn now_ms(&self) -> u64 {
         self.origin.elapsed().as_millis() as u64
     }

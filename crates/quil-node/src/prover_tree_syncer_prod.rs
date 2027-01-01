@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use tracing::{info, warn};
 
 use quil_engine::prover_tree_syncer::{ArchivePicker, ProverTreeSyncer, ShardHeight, ShardRewind};
+use quil_engine::storage_snapshot::SourceDownload;
 use quil_forest::subtree_proof::holds_phase_root;
 use quil_rpc::ArchiveClient;
 use quil_types::error::{QuilError, Result};
@@ -1743,6 +1744,7 @@ impl ProdProverTreeSyncer {
                 source_version,
                 bits.clone(),
                 pinned,
+                None,
                 install,
             )
             .await?;
@@ -2482,8 +2484,14 @@ impl ProdProverTreeSyncer {
         let _ = std::fs::remove_dir_all(&scratch);
         let syncer = self.clone();
         Arc::new(
-            move |filter: &[u8], app: &[u8; 32], bits: &[bool], roots: &[[u8; 32]; 4]| {
-                runtime.block_on(syncer.sync_snapshot_source(&scratch, filter, app, bits, roots))
+            move |filter: &[u8],
+                  app: &[u8; 32],
+                  bits: &[bool],
+                  roots: &[[u8; 32]; 4],
+                  download: &Arc<SourceDownload>| {
+                runtime.block_on(
+                    syncer.sync_snapshot_source(&scratch, filter, app, bits, roots, download),
+                )
             },
         )
     }
@@ -2495,6 +2503,7 @@ impl ProdProverTreeSyncer {
         app: &[u8; 32],
         bits: &[bool],
         roots: &[[u8; 32]; 4],
+        download: &Arc<SourceDownload>,
     ) -> Result<quil_engine::storage_snapshot::Synced> {
         let first = self.resolve_addr().await?;
         let mut endpoints = vec![first.clone()];
@@ -2511,10 +2520,11 @@ impl ProdProverTreeSyncer {
             QuilError::ExecutionUnavailable("no archive retains the storage snapshot".into());
         for addr in endpoints {
             match self
-                .sync_snapshot_source_from(&addr, scratch, filter, app, bits, roots)
+                .sync_snapshot_source_from(&addr, scratch, filter, app, bits, roots, download)
                 .await
             {
                 Ok(synced) => return Ok(synced),
+                Err((_, error)) if download.unwanted().is_cancelled() => return Err(error),
                 Err((failure, error)) => {
                     warn!(peer = %addr, filter = %hex::encode(filter), %error, "storage snapshot source not synced from this archive");
                     failures.note(failure);
@@ -2525,6 +2535,10 @@ impl ProdProverTreeSyncer {
         Err(failures.explain(last_error, "the storage snapshot"))
     }
 
+    /// What it wrote is removed before it answers an error: it ends by its
+    /// archive calls failing, never by being dropped while a blocking part of
+    /// it still writes.
+    #[allow(clippy::too_many_arguments)]
     async fn sync_snapshot_source_from(
         &self,
         addr: &str,
@@ -2533,7 +2547,14 @@ impl ProdProverTreeSyncer {
         app: &[u8; 32],
         bits: &[bool],
         roots: &[[u8; 32]; 4],
+        download: &Arc<SourceDownload>,
     ) -> std::result::Result<quil_engine::storage_snapshot::Synced, (Failure, QuilError)> {
+        use quil_rpc::sync_pace::{PeerPace, Wait};
+        let pace = Arc::new(PeerPace::until(download.unwanted()));
+        let unwanted = || {
+            let error = "the storage snapshot is no longer needed".into();
+            (Failure::SyncFailed, QuilError::ExecutionUnavailable(error))
+        };
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = scratch.join(format!(
             "{}-{}-{}",
@@ -2554,29 +2575,29 @@ impl ProdProverTreeSyncer {
             false,
         );
         crdt.set_unified_tree(true);
-        let mut client = ArchiveClient::connect_mtls(addr, &self.falcon_signing_key)
-            .await
-            .map_err(|e| {
-                let error = format!("archive connect: {e}");
-                (
-                    Failure::NoConnection,
-                    QuilError::ExecutionUnavailable(error),
-                )
-            })?;
+        let connect = ArchiveClient::connect_mtls(addr, &self.falcon_signing_key);
+        let connected = pace.remote(Wait::Walk, connect).await;
+        let mut client = connected.ok_or_else(unwanted)?.map_err(|e| {
+            let error = format!("archive connect: {e}");
+            (
+                Failure::NoConnection,
+                QuilError::ExecutionUnavailable(error),
+            )
+        })?;
         let handle = tokio::runtime::Handle::current();
         for (phase, root) in roots.iter().enumerate() {
             if is_empty_phase_root(root) {
                 continue;
             }
             let phase = phase as u32;
-            let version = match quil_rpc::forest_sync_reader::resolve_forest_root(
+            let resolve = quil_rpc::forest_sync_reader::resolve_forest_root(
                 &client,
                 filter.to_vec(),
                 phase,
                 root.to_vec(),
-            )
-            .await
-            {
+            );
+            let resolved = pace.remote(Wait::Walk, resolve).await;
+            let version = match resolved.ok_or_else(unwanted)? {
                 Ok(Some((version, _))) => version,
                 Ok(None) => {
                     let error = format!(
@@ -2600,6 +2621,7 @@ impl ProdProverTreeSyncer {
                 version,
                 bits.to_vec(),
                 Some(*root),
+                Some(&pace),
                 None,
             )
             .await
@@ -4475,7 +4497,14 @@ mod archive_routing_tests {
         syncer.falcon_signing_key = quil_p2p::generate_falcon_signing_key();
         let scratch = tempfile::tempdir().unwrap();
         let synced = syncer
-            .sync_snapshot_source(scratch.path(), &[5; 33], &[5; 32], &[], &[[9; 32]; 4])
+            .sync_snapshot_source(
+                scratch.path(),
+                &[5; 33],
+                &[5; 32],
+                &[],
+                &[[9; 32]; 4],
+                &Arc::default(),
+            )
             .await;
         let Err(QuilError::ExecutionUnavailable(text)) = synced.map(|_| ()) else {
             panic!("snapshot_answers: not unavailable");
@@ -4488,6 +4517,106 @@ mod archive_routing_tests {
             !text.contains("network-wide") && !text.contains("127.0.0.1"),
             "snapshot_answers: {text}"
         );
+    }
+
+    /// A tree's archive that answers no request for its leaves' data until
+    /// `answers`, and counts those requests.
+    struct BlobsHeldBack {
+        trees: crate::master_node::grpc::CrdtForestServer,
+        asked: tokio::sync::watch::Sender<usize>,
+        answers: std::sync::atomic::AtomicBool,
+    }
+
+    impl quil_rpc::global_service::ForestServer for BlobsHeldBack {
+        fn serve_node(&self, shard: &[u8], phase: u32, key: &[u8]) -> Option<Vec<u8>> {
+            self.trees.serve_node(shard, phase, key)
+        }
+        fn serve_value(
+            &self,
+            shard: &[u8],
+            phase: u32,
+            version: u64,
+            key: [u8; 32],
+        ) -> Option<Vec<u8>> {
+            self.trees.serve_value(shard, phase, version, key)
+        }
+        fn serve_head(&self, shard: &[u8], phase: u32) -> Option<(u64, [u8; 32])> {
+            self.trees.serve_head(shard, phase)
+        }
+        fn serve_preimage(&self, shard: &[u8], phase: u32, key: [u8; 32]) -> Option<Vec<u8>> {
+            self.trees.serve_preimage(shard, phase, key)
+        }
+        fn serve_vertex_blob(
+            &self,
+            shard: &[u8],
+            phase: u32,
+            id: &[u8],
+            version: Option<u64>,
+        ) -> Option<Vec<u8>> {
+            self.asked.send_modify(|asked| *asked += 1);
+            while !self.answers.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            self.trees.serve_vertex_blob(shard, phase, id, version)
+        }
+        fn resolve_root(&self, shard: &[u8], phase: u32, root: [u8; 32]) -> Option<(u64, u64)> {
+            self.trees.resolve_root(shard, phase, root)
+        }
+        fn serve_app_manifest(
+            &self,
+            app: &[u8],
+            phase: u32,
+            root: [u8; 32],
+        ) -> Option<Vec<(Vec<u8>, [u8; 32], u64)>> {
+            self.trees.serve_app_manifest(app, phase, root)
+        }
+    }
+
+    /// A download of a storage snapshot nothing needs any more ends while its
+    /// archive holds an answer back, asks no archive again and leaves no file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_snapshot_download_no_longer_needed_ends_and_leaves_no_file() {
+        let app = [0x5A; 32];
+        let (_source_db, _, source) = versioned_tree();
+        source.add_vertex(&leaf_at(app, 1, 1), b"one").unwrap();
+        source.commit(1).unwrap();
+        let roots = source.capture_committed_shard(&app).unwrap().roots;
+        let (asked, mut asks) = tokio::sync::watch::channel(0);
+        let held_back = Arc::new(BlobsHeldBack {
+            trees: crate::master_node::grpc::CrdtForestServer(source),
+            asked,
+            answers: false.into(),
+        });
+        // Were the first still asked for its data, or the next one at all,
+        // that would be counted.
+        let (first, next) = (
+            archive_serving(held_back.clone()).await,
+            archive_serving(held_back.clone()).await,
+        );
+        let mut syncer = reading_from(std::time::Duration::ZERO, &[&first, &next]).await;
+        syncer.falcon_signing_key = quil_p2p::generate_falcon_signing_key();
+        let scratch = tempfile::tempdir().unwrap();
+        let download = Arc::new(SourceDownload::default());
+        let (at, shared) = (scratch.path().to_owned(), download.clone());
+        let syncing = tokio::spawn(async move {
+            syncer
+                .sync_snapshot_source(&at, &app, &app, &[], &roots, &shared)
+                .await
+                .map(|_| ())
+        });
+        let stores = || std::fs::read_dir(scratch.path()).unwrap().count();
+        asks.wait_for(|asked| *asked > 0).await.unwrap();
+        assert_eq!(stores(), 1, "premise: a scratch store is written");
+        download.unwanted().cancel();
+        let hangs = std::time::Duration::from_secs(30);
+        let ended = tokio::time::timeout(hangs, syncing).await;
+        held_back
+            .answers
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let ended = ended.expect("GOES-ON: no longer needed").unwrap();
+        assert!(ended.is_err(), "nothing was synced");
+        assert_eq!(*asks.borrow(), 1, "ASKED-ON: {ended:?}");
+        assert_eq!(stores(), 0, "FILES-LEFT: {ended:?}");
     }
 
     /// A syncer reading from a pool of `archives`.

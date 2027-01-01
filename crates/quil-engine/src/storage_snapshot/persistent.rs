@@ -6054,7 +6054,7 @@ pub(super) mod tests {
             let syncs = Arc::new(AtomicU64::new(0));
             let (held, counted) = (holder.clone(), syncs.clone());
             super::super::install_remote(Arc::new(
-                move |_: &[u8], _: &[u8; 32], _: &[bool], _: &[[u8; 32]; 4]| {
+                move |_: &[u8], _: &[u8; 32], _: &[bool], _: &[[u8; 32]; 4], _: &Arc<_>| {
                     counted.fetch_add(1, Ordering::SeqCst);
                     Ok(super::super::Synced {
                         crdt: held.clone(),

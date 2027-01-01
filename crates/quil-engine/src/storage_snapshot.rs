@@ -46,6 +46,7 @@ mod downloads;
 mod leaves;
 mod persistent;
 mod seat_leaves;
+pub use downloads::SourceDownload;
 pub use leaves::merge_leaf_counter;
 pub use persistent::readiness::{
     measure_allocation, measure_snapshot, BenchmarkInput, BenchmarkOptions, RoundMeasurement,
@@ -67,9 +68,11 @@ pub struct Synced {
 }
 
 /// Sync the subtree of shard `filter` (`app`, `bits`) pinned to `roots` from
-/// a node that retains it. Called from a storage job's thread.
-pub type RemoteSnapshot =
-    dyn Fn(&[u8], &[u8; 32], &[bool], &[[u8; 32]; 4]) -> Result<Synced> + Send + Sync;
+/// a node that retains it, on a thread of its own, until it is no longer
+/// wanted ([`SourceDownload::unwanted`]).
+pub type RemoteSnapshot = dyn Fn(&[u8], &[u8; 32], &[bool], &[[u8; 32]; 4], &Arc<SourceDownload>) -> Result<Synced>
+    + Send
+    + Sync;
 
 static REMOTE: std::sync::OnceLock<Arc<RemoteSnapshot>> = std::sync::OnceLock::new();
 
@@ -174,18 +177,18 @@ pub fn capture_at(
     epoch: u64,
     sources: &[Source],
 ) -> Result<Captured> {
-    capture_until(crdt, filter, epoch, sources, None)
+    capture_until(crdt, filter, epoch, sources, &|| None)
 }
 
 /// [`capture_at`], where a source another node is asked for is waited for
-/// until `gave_up`, if given, answers an error, which is then this one's
+/// until `gave_up` answers an error, which is then this one's
 /// ([`downloads::sync_until`]).
 fn capture_until(
     crdt: &Arc<HypergraphCrdt>,
     filter: &[u8],
     epoch: u64,
     sources: &[Source],
-    gave_up: Option<&dyn Fn() -> Option<QuilError>>,
+    gave_up: &dyn Fn() -> Option<QuilError>,
 ) -> Result<Captured> {
     let invalid = |what: &str| {
         QuilError::InvalidArgument(format!(
@@ -230,10 +233,7 @@ fn capture_until(
                 let remote = REMOTE.get().ok_or_else(|| unavailable(format!(
                     "the epoch {epoch} snapshot of {} is not retained here", hex::encode(&source.filter)
                 )))?;
-                let synced = match gave_up {
-                    Some(gave_up) => downloads::sync_until(remote, epoch, source, &app, &source_bits, gave_up)?,
-                    None => remote(&source.filter, &app, &source_bits, roots)?,
-                };
+                let synced = downloads::sync_until(remote, epoch, source, &app, &source_bits, gave_up)?;
                 let versions = synced.crdt.snapshot_versions(&app, &source_bits, roots).ok_or_else(|| unavailable(format!(
                     "the synced subtree of {} does not have its epoch {epoch} snapshot roots", hex::encode(&source.filter)
                 )))?;
@@ -1791,6 +1791,8 @@ pub fn note_global_frame(frame: u64) {
     let ended = quil_types::consensus::epoch_for_frame(before);
     if epoch > ended {
         seat_leaves::epoch_began(epoch);
+        downloads::end_over();
+        drop_kept_before(epoch);
         // The first frame this process sees ends no epoch it saw.
         if before > 0 {
             crate::storage_jobs::epoch_ended(ended);
@@ -1895,19 +1897,44 @@ pub(crate) fn settlement_memory_in(
     )
 }
 
+/// Keep `captured` for its seal. The snapshots it replaces are dropped once the
+/// lock is released: an epoch's turn waits for it ([`drop_kept_before`]), and
+/// must not wait for the files of their scratch stores.
 fn keep(captured: Arc<Captured>) {
-    if let Ok(mut kept) = kept().lock() {
-        // A registration is sealed before its epoch begins.
-        let newest = kept
-            .keys()
-            .map(|(_, epoch)| *epoch)
-            .max()
-            .unwrap_or(0)
-            .max(captured.epoch);
-        kept.retain(|(_, epoch), _| epoch + 2 >= newest);
-        downloads::drop_before(newest.saturating_sub(2));
-        kept.insert((captured.filter.clone(), captured.epoch), captured);
-    }
+    let Ok(mut kept) = kept().lock() else { return };
+    let newest = kept
+        .keys()
+        .map(|(_, epoch)| *epoch)
+        .max()
+        .unwrap_or(0)
+        .max(captured.epoch);
+    let mut past = take_kept_before(&mut kept, newest);
+    past.extend(kept.insert((captured.filter.clone(), captured.epoch), captured));
+    drop(kept);
+    downloads::drop_apart(past);
+}
+
+/// Drop the snapshots kept of epochs [`keep`] would drop beside one of
+/// `epoch`, which has begun: without a new one they kept their scratch stores.
+fn drop_kept_before(epoch: u64) {
+    let Ok(mut kept) = kept().lock() else { return };
+    let past = take_kept_before(&mut kept, epoch);
+    drop(kept);
+    downloads::drop_apart(past);
+}
+
+/// Take out of `kept` the snapshots no seal reads once one of `epoch` is kept:
+/// a registration is sealed before its epoch begins.
+fn take_kept_before(
+    kept: &mut std::collections::HashMap<(Vec<u8>, u64), Arc<Captured>>,
+    epoch: u64,
+) -> Vec<Arc<Captured>> {
+    let past: Vec<_> = kept
+        .keys()
+        .filter(|(_, of)| of + 2 < epoch)
+        .cloned()
+        .collect();
+    past.iter().filter_map(|key| kept.remove(key)).collect()
 }
 
 /// The snapshot `filter`'s registration for `epoch` was encoded from: kept
@@ -1984,13 +2011,7 @@ fn capture_recorded(
         .and_then(|plan| plan.into_iter().find(|(shard, _)| shard == filter))
         .map(|(_, sources)| sources)
         .ok_or_else(|| QuilError::InvalidArgument("undecodable snapshot sources".into()))?;
-    let captured = Arc::new(capture_until(
-        crdt,
-        filter,
-        epoch,
-        &sources,
-        Some(&gave_up),
-    )?);
+    let captured = Arc::new(capture_until(crdt, filter, epoch, &sources, &gave_up)?);
     keep(captured.clone());
     Ok(captured)
 }
@@ -2059,7 +2080,7 @@ pub fn request_member(
             };
             Some(unavailable(why.into()))
         };
-        let captured = match capture_until(&crdt, &filter, epoch, &sources, Some(&gave_up)) {
+        let captured = match capture_until(&crdt, &filter, epoch, &sources, &gave_up) {
             Err(_) if grace_passed(&member, epoch) => return past_grace(),
             Err(_) if snapshot_given_up(&member, &filter, epoch) => return Ok(()),
             captured => captured?,
@@ -3969,7 +3990,19 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct Remotes {
         of: std::sync::Mutex<std::collections::HashMap<Vec<u8>, (Remote, u64)>>,
+        /// The downloads under way or whose synced source is held, by filter,
+        /// and how many ended.
+        live: std::sync::Mutex<std::collections::HashMap<Vec<u8>, (usize, usize)>>,
         changed: std::sync::Condvar,
+    }
+
+    /// Held by a download and by what it synced, as its scratch store is.
+    struct Scratch(Vec<u8>);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            remotes().live.lock().unwrap().get_mut(&self.0).unwrap().0 -= 1;
+        }
     }
 
     fn remotes() -> &'static Remotes {
@@ -3978,7 +4011,24 @@ pub(crate) mod tests {
     }
 
     impl Remotes {
-        fn ask(&self, filter: &[u8]) -> Result<Synced> {
+        fn ask(&self, filter: &[u8], download: &SourceDownload) -> Result<Synced> {
+            let scratch = Scratch(filter.to_vec());
+            let live = |of: fn(&mut (usize, usize)) -> &mut usize| {
+                let mut live = self.live.lock().unwrap();
+                *of(live.entry(filter.to_vec()).or_default()) += 1;
+            };
+            live(|(held, _)| held);
+            let synced = self.answer(filter, download, scratch);
+            live(|(_, ended)| ended);
+            synced
+        }
+
+        fn answer(
+            &self,
+            filter: &[u8],
+            download: &SourceDownload,
+            scratch: Scratch,
+        ) -> Result<Synced> {
             let none = || QuilError::ExecutionUnavailable("no holder".into());
             let mut of = self.of.lock().unwrap();
             of.get_mut(filter).ok_or_else(none)?.1 += 1;
@@ -3988,10 +4038,16 @@ pub(crate) mod tests {
                     Some(Remote::Holds(crdt)) => {
                         return Ok(Synced {
                             crdt,
-                            keep: Box::new(()),
+                            keep: Box::new(scratch),
                         })
                     }
-                    Some(Remote::Silent) => of = self.changed.wait(of).unwrap(),
+                    Some(Remote::Silent) if download.unwanted().is_cancelled() => {
+                        return Err(none())
+                    }
+                    Some(Remote::Silent) => {
+                        let look = std::time::Duration::from_millis(20);
+                        of = self.changed.wait_timeout(of, look).unwrap().0;
+                    }
                     Some(Remote::Fails) | None => return Err(none()),
                 }
             }
@@ -4008,6 +4064,26 @@ pub(crate) mod tests {
                 of = self.changed.wait(of).unwrap();
             }
         }
+
+        /// The scratch stores of `filter` there are, and its downloads that
+        /// ended.
+        fn scratch(&self, filter: &[u8]) -> (usize, usize) {
+            let live = self.live.lock().unwrap();
+            live.get(filter).copied().unwrap_or_default()
+        }
+
+        /// Whether `filter`'s scratch stores and ended downloads come to be
+        /// as `is` has them.
+        fn comes_to(&self, filter: &[u8], is: impl Fn((usize, usize)) -> bool) -> bool {
+            let started = std::time::Instant::now();
+            while !is(self.scratch(filter)) {
+                if started.elapsed() > HANGS {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            true
+        }
     }
 
     /// Have the remote answer as `remote` says when asked for `filter`.
@@ -4017,7 +4093,9 @@ pub(crate) mod tests {
         remotes().changed.notify_all();
         drop(of);
         install_remote(Arc::new(
-            |filter: &[u8], _: &[u8; 32], _: &[bool], _: &[[u8; 32]; 4]| remotes().ask(filter),
+            |filter: &[u8], _: &[u8; 32], _: &[bool], _: &[[u8; 32]; 4], download: &Arc<_>| {
+                remotes().ask(filter, download)
+            },
         ));
     }
 
@@ -4375,6 +4453,130 @@ pub(crate) mod tests {
         );
         note_global_frame(grace_frame);
         assert!(ends(0x45), "REGISTRATION-WAITS: GLOBAL passed the frame");
+    }
+
+    /// Have `lead`'s seat ask a node that does not answer for its snapshot
+    /// while its registration waits for it, in the lane `lead`.
+    fn registers(lead: u8) -> HeldElsewhere {
+        let node = HeldElsewhere::new([lead; 32]);
+        assert_eq!(node.prune(2), 2, "premise: cut");
+        remote_of(&node.app, Remote::Silent);
+        request_member(
+            node.crdt.clone(),
+            ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap())),
+            vec![lead; 32],
+            &[lead],
+            node.app.to_vec(),
+            HeldElsewhere::EPOCH,
+            vec![node.source.clone()],
+        );
+        remotes().wait_asked(&node.app, 1);
+        node
+    }
+
+    /// As an epoch begins, the downloads left of its snapshot end and what
+    /// they synced is removed, though no snapshot is kept anew: each epoch's
+    /// stayed until a restart where no download ended in time. One a seal
+    /// stops waiting for at that frame is not left either. Until then one
+    /// that ended keeps what it synced for the seal.
+    #[test]
+    fn downloads_left_end_and_are_removed_as_their_epoch_begins() {
+        let epoch = HeldElsewhere::EPOCH;
+        let begins = quil_types::consensus::epoch_start_frame(epoch);
+        note_global_frame(crate::app_shard_metadata::renewal_grace_frame(epoch) - 1);
+        let (silent, synced) = (registers(0x46), registers(0x47));
+        for lead in [0x46, 0x47] {
+            note_grace_passed(&[lead; 32], epoch);
+            assert!(crate::storage_jobs::wait_lane_idle(&[lead], HANGS));
+        }
+        held_remotely(&synced.app, &synced.holder);
+        assert!(remotes().comes_to(&synced.app, |(_, ended)| ended == 1));
+        let sealing = HeldElsewhere::new([0x48; 32]);
+        assert_eq!(sealing.prune(2), 2, "premise: cut");
+        remote_of(&sealing.app, Remote::Silent);
+        let replicas = sealing.recorded();
+        let read = sealing.seal_reads(&replicas);
+        remotes().wait_asked(&sealing.app, 1);
+        note_global_frame(begins - 1);
+        std::thread::sleep(STILL_WAITS);
+        assert_eq!(remotes().scratch(&silent.app), (1, 0), "ENDED-EARLY");
+        assert_eq!(remotes().scratch(&synced.app), (1, 1), "FINISHED-LOST");
+
+        note_global_frame(begins);
+        assert!(read.recv_timeout(HANGS).unwrap().is_err());
+        for (what, node) in [
+            ("LEFT-GOES-ON", &silent),
+            ("LEFT-FILES", &synced),
+            ("LEFT-AT-THE-TURN", &sealing),
+        ] {
+            assert!(
+                remotes().comes_to(&node.app, |scratch| scratch == (0, 1)),
+                "{what}: scratch stores and downloads ended {:?}",
+                remotes().scratch(&node.app)
+            );
+        }
+    }
+
+    /// The scratch store of a snapshot kept for its seal goes once its epoch
+    /// is over, though no other snapshot is kept since.
+    #[test]
+    fn a_kept_snapshots_scratch_store_goes_after_its_epoch() {
+        let node = HeldElsewhere::new([0x49; 32]);
+        let replicas = node.recorded();
+        assert_eq!(node.prune(2), 2, "premise: cut");
+        let starts = quil_types::consensus::epoch_start_frame;
+        drop(captured_for(&node.crdt, &replicas, &node.app, HeldElsewhere::EPOCH).unwrap());
+        note_global_frame(starts(HeldElsewhere::EPOCH + 2));
+        std::thread::sleep(STILL_WAITS);
+        assert_eq!(remotes().scratch(&node.app).0, 1, "KEPT-LOST");
+        note_global_frame(starts(HeldElsewhere::EPOCH + 3));
+        assert!(
+            remotes().comes_to(&node.app, |(held, _)| held == 0),
+            "KEPT-FILES"
+        );
+    }
+
+    /// Says, as it is dropped, whether the kept snapshots are locked then, and
+    /// on which thread.
+    struct SaysDropped(std::sync::Mutex<std::sync::mpsc::Sender<(bool, std::thread::ThreadId)>>);
+
+    impl Drop for SaysDropped {
+        fn drop(&mut self) {
+            let locked = super::kept().try_lock().is_err();
+            let dropped = (locked, std::thread::current().id());
+            let _ = self.0.lock().unwrap().send(dropped);
+        }
+    }
+
+    /// The scratch stores of the snapshots a new one drops, one of a past
+    /// epoch and the one it takes the place of, are removed after the lock on
+    /// the kept ones is released, and not by the caller: an epoch's turn waits
+    /// for that lock, and waited for the disk.
+    #[test]
+    fn a_snapshot_kept_anew_removes_no_scratch_store_under_the_lock() {
+        let node = HeldElsewhere::new([0x53; 32]);
+        let captured = |epoch| {
+            let mut captured = node.capture().unwrap();
+            captured.epoch = epoch;
+            let (says, dropped) = std::sync::mpsc::channel();
+            captured.sources[0].synced = Some(Box::new(SaysDropped(std::sync::Mutex::new(says))));
+            (Arc::new(captured), dropped)
+        };
+        let epoch = HeldElsewhere::EPOCH;
+        let ((past, past_dropped), (same, same_dropped)) = (captured(epoch), captured(epoch + 3));
+        let (new, new_dropped) = captured(epoch + 3);
+        keep(past);
+        for (what, next, dropped) in [
+            ("a past epoch's", same, past_dropped),
+            ("the replaced one's", new, same_dropped),
+        ] {
+            assert!(dropped.try_recv().is_err(), "premise: {what} is kept");
+            keep(next);
+            let (locked, by) = dropped.recv_timeout(HANGS).expect("KEPT-FILES");
+            assert!(!locked, "REMOVED-UNDER-LOCK: {what}");
+            assert_ne!(by, std::thread::current().id(), "REMOVED-BY-CALLER: {what}");
+        }
+        assert!(new_dropped.try_recv().is_err(), "the new one is kept");
     }
 
     /// A node the current state names is not removed by retention. Without it
