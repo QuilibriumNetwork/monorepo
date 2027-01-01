@@ -23,6 +23,7 @@ const INLINE_LAYOUTS: &str =
     "refresh of the application shard layouts after a GLOBAL frame (state roots keep the earlier ones)";
 const INLINE_PROCESSING: &str = "execution of a GLOBAL frame by the poller";
 const WORKER_ALLOCATION: &str = "worker allocation at a GLOBAL frame";
+const TREE_LISTING: &str = "read whether the prover tree is partly pulled";
 const FRAME_INGEST: &str = "ingest of the application frames a GLOBAL frame waits for";
 const VIEW_KEPT: &str = "hold on the GLOBAL view from before a sync \
      (committee-session reads may be refused while the sync installs)";
@@ -95,6 +96,20 @@ impl RegistrySyncAnchor {
     /// The root each phase of the pull is pinned to.
     fn pins(&self) -> [&[u8]; 4] {
         crate::forest_sync::prover_tree_pins(&self.root, &self.aux)
+    }
+}
+
+impl RegistrySyncAnchor {
+    /// The state after frame `frame`, as the stored header above it commits
+    /// it.
+    fn of_state(clock: &quil_store::RocksClockStore, frame: u64) -> Option<Self> {
+        let header = clock.get_global_frame_header(frame + 1).ok()?;
+        (!header.prover_tree_commitment.is_empty()).then_some(Self {
+            root: header.prover_tree_commitment,
+            cursor: Some(frame),
+            synced: Some(frame),
+            aux: header.prover_tree_aux_roots,
+        })
     }
 }
 
@@ -1766,6 +1781,92 @@ fn grid_change_between(
     None
 }
 
+/// Holds an archive's GLOBAL execution while its prover tree is partly
+/// pulled ([`quil_engine::frame_materializer::FrameMaterializer::prover_tree_unfinished`]):
+/// a frame executed on it would leave a state no other archive has. A pull
+/// that ends whole ends the hold, and every reconcile cycle pulls until one
+/// does ([`prover_tree_pull`]).
+struct TreeHold {
+    clock: Arc<quil_store::RocksClockStore>,
+    /// The frame that waits, and since when.
+    waiting: Option<(u64, std::time::Instant)>,
+    /// Every record above the cursor through this frame is stored.
+    recorded: u64,
+}
+
+impl TreeHold {
+    fn new(clock: Arc<quil_store::RocksClockStore>) -> Self {
+        Self {
+            clock,
+            waiting: None,
+            recorded: 0,
+        }
+    }
+
+    /// Whether execution waits; logs when a wait starts, repeats and ends.
+    fn holds(
+        &mut self,
+        m: &quil_engine::frame_materializer::FrameMaterializer,
+    ) -> quil_types::error::Result<bool> {
+        let cursor = m.last_materialized_frame();
+        if !m.prover_tree_unfinished()? {
+            if let Some((frame, since)) = self.waiting.take() {
+                info!(
+                    frame,
+                    cursor,
+                    waited_secs = since.elapsed().as_secs(),
+                    "GLOBAL execution continues: the prover tree is whole again"
+                );
+            }
+            return Ok(false);
+        }
+        let first = self.waiting.is_none();
+        let (frame, since) = *self
+            .waiting
+            .get_or_insert_with(|| (cursor + 1, std::time::Instant::now()));
+        let due =
+            quil_engine::bounded_warn::due("execution waits for a whole prover tree", &[], &[]);
+        if first || due.is_some() {
+            warn!(
+                frame,
+                attempts = due.unwrap_or(1),
+                waited_secs = since.elapsed().as_secs(),
+                phases_done = ?crate::forest_sync::prover_phases_done(),
+                phases = 4,
+                source = "archive peers",
+                scope = "this node",
+                action = "none while a pull completes within minutes; if this repeats, check that \
+                          this node reaches other archives and receives GLOBAL frames",
+                "GLOBAL execution waits: a prover tree pull runs or stopped partway, and no \
+                 frame executes until a pull leaves the tree whole"
+            );
+        }
+        Ok(true)
+    }
+
+    /// Store the finalized frames above the cursor while execution waits.
+    /// With atomic finalization a frame is otherwise stored only with its own
+    /// execution, and the pull that ends the hold is pinned by the header
+    /// after the cursor's.
+    fn store_records(
+        &mut self,
+        m: &quil_engine::frame_materializer::FrameMaterializer,
+        store: impl Fn(u64) -> bool,
+    ) {
+        self.recorded = self.recorded.max(m.last_materialized_frame());
+        for _ in 0..HELD_RECORDS_PER_PASS {
+            let next = self.recorded + 1;
+            if self.clock.get_global_frame_header(next).is_err() && !store(next) {
+                return;
+            }
+            self.recorded = next;
+        }
+    }
+}
+
+/// Records [`TreeHold::store_records`] stores or finds in one pass.
+const HELD_RECORDS_PER_PASS: usize = 256;
+
 /// Why a diverged archive's reconcile does not run this cycle.
 #[derive(Debug, PartialEq, Eq)]
 enum ReconcileRefusal {
@@ -1845,18 +1946,58 @@ impl ReconcileRefusal {
 /// are checked first ([`grid_change_between`]), through the frame that same
 /// anchor adopts: the target and the stored head can both move during the
 /// check, and what they move to is for the next cycle to check.
+///
+/// A partly pulled tree is of no frame, so its repair must reach the state of
+/// the cursor or a later frame: the stored head's, else the cursor's own, which
+/// skips no frame and so no shard-grid change, else a proposal's.
 async fn checked_pull_anchor(
     clock: &Arc<quil_store::RocksClockStore>,
     shards: Arc<dyn quil_types::store::ShardsStore>,
     fork_target: Option<ForkTarget>,
     reconciling: Option<&quil_engine::frame_materializer::FrameMaterializer>,
 ) -> Result<RegistrySyncAnchor, ReconcileRefusal> {
-    let anchor = RegistrySyncAnchor::capture(clock.as_ref(), fork_target);
-    // With no frame to adopt, the cursor does not move and nothing is skipped.
-    let (Some(m), Some(to)) = (reconciling, anchor.synced) else {
-        return Ok(anchor);
+    let Some(m) = reconciling else {
+        return Ok(RegistrySyncAnchor::capture(clock.as_ref(), fork_target));
     };
     let cursor = m.last_materialized_frame();
+    if !m.prover_tree_unfinished().unwrap_or(true) {
+        let anchor = RegistrySyncAnchor::capture(clock.as_ref(), fork_target);
+        return grid_checked(clock, shards, cursor, anchor).await;
+    }
+    let mut refusal = ReconcileRefusal::Awaits {
+        cursor,
+        from: cursor + 1,
+        to: cursor + 1,
+    };
+    let repairs = [
+        Some(RegistrySyncAnchor::capture(clock.as_ref(), None)),
+        RegistrySyncAnchor::of_state(clock, cursor),
+        Some(RegistrySyncAnchor::capture(clock.as_ref(), fork_target)),
+    ];
+    for anchor in repairs.into_iter().flatten() {
+        if anchor.synced.is_none_or(|synced| synced < cursor) {
+            continue;
+        }
+        match grid_checked(clock, shards.clone(), cursor, anchor).await {
+            Ok(anchor) => return Ok(anchor),
+            Err(refused) => refusal = refused,
+        }
+    }
+    Err(refusal)
+}
+
+/// `anchor`, unless adopting its frame from `cursor` would skip a shard-grid
+/// change or a frame not stored yet.
+async fn grid_checked(
+    clock: &Arc<quil_store::RocksClockStore>,
+    shards: Arc<dyn quil_types::store::ShardsStore>,
+    cursor: u64,
+    anchor: RegistrySyncAnchor,
+) -> Result<RegistrySyncAnchor, ReconcileRefusal> {
+    // With no frame to adopt, the cursor does not move and nothing is skipped.
+    let Some(to) = anchor.synced else {
+        return Ok(anchor);
+    };
     if to < cursor {
         return Err(ReconcileRefusal::Behind { cursor, to });
     }
@@ -1895,10 +2036,12 @@ enum ProverTreePull {
     /// GLOBAL execution holds this frame, at its epoch boundary pass, by its
     /// unfinished-execution marker or for a proof check: it executes, or its
     /// recovery runs, on the state here, which a pull would replace, so nothing
-    /// is pulled. The pull resumes at the first cycle after the hold ends.
+    /// is pulled. A recovery ends the hold at once if a pull wrote part of the
+    /// tree since. The pull resumes at the first cycle after the hold ends.
     Held(u64),
-    /// Pull, reconciling a mismatched prover root on an archive, toward `fork`
-    /// where a refused proposal's state is due and no header is newer.
+    /// Pull, reconciling a mismatched prover root on an archive, or a tree
+    /// that an earlier pull left partly written, toward `fork` where a
+    /// declared state is due and no header is newer.
     Pull {
         mismatch_recovery: bool,
         fork: Option<DueForkTarget>,
@@ -1921,8 +2064,12 @@ fn prover_tree_pull_at(
     now: std::time::Instant,
 ) -> ProverTreePull {
     let fork = materializer.and_then(|m| m.due_fork_target(now));
-    let mismatch_recovery =
-        fork.is_some() || materializer.is_some_and(|m| m.prover_root_mismatch_detected());
+    // An unreadable listing counts as one: a pull of a whole tree changes
+    // nothing, and a hold without a pull would never end.
+    let mismatch_recovery = fork.is_some()
+        || materializer.is_some_and(|m| {
+            m.prover_root_mismatch_detected() || m.prover_tree_unfinished().unwrap_or(true)
+        });
     if archive_mode && !mismatch_recovery {
         return ProverTreePull::Healthy;
     }
@@ -1936,13 +2083,16 @@ fn prover_tree_pull_at(
 }
 
 /// Whether a frame finalized since `fork` was found due, so that `anchor` is
-/// a header's state, and no header proves a mismatch to reconcile.
+/// a header's state, and no header proves a mismatch to reconcile. Not on a
+/// partly pulled tree, whose repair a header pins while `fork` is still due.
 fn fork_settled(
     m: &quil_engine::frame_materializer::FrameMaterializer,
     fork: &DueForkTarget,
     anchor: &RegistrySyncAnchor,
 ) -> bool {
-    anchor.root != fork.target.root && !m.prover_root_mismatch_detected()
+    anchor.root != fork.target.root
+        && !m.prover_root_mismatch_detected()
+        && !m.prover_tree_unfinished().unwrap_or(true)
 }
 
 /// Log the start of a pull toward `due`, a refused proposal's state, unless
@@ -6398,7 +6548,13 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 // Its own summary: the live worker's starts after it.
                                 let mut summary = ExecutionSummary::default();
                                 let mut record_wait = RecordWait::new(Some(gap_backfill_floor(network as u32)), cs.clone(), records);
+                                let mut tree_hold = TreeHold::new(cs.clone());
                                 for n in (durable_cursor + 1)..=canonical_head {
+                                    // The live worker waits for the pull that
+                                    // leaves the prover tree whole.
+                                    if tree_hold.holds(&m).unwrap_or(true) {
+                                        break;
+                                    }
                                     // The live worker waits for the record, or
                                     // stops the node.
                                     match record_wait.holds(&m) {
@@ -7703,8 +7859,8 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 if let Some(attempts) = quil_engine::bounded_warn::due("archive prover root diverged from network", &[], &[]) {
                                     warn!(
                                         attempts,
-                                        "archive prover root diverged from network — \
-                                         reconciling via peer prover-tree sync"
+                                        "archive prover root diverged from network, or its tree is \
+                                         partly pulled — reconciling via peer prover-tree sync"
                                     );
                                 }
                             }
@@ -8254,6 +8410,9 @@ mod global_materializer;
 #[cfg(test)]
 #[path = "archive_sync_header_follow_tests.rs"]
 mod header_follow_tests;
+#[cfg(test)]
+#[path = "archive_sync_partial_pull_tests.rs"]
+mod partial_pull_tests;
 #[cfg(test)]
 #[path = "archive_sync_reconcile_adoption_tests.rs"]
 mod reconcile_adoption_tests;

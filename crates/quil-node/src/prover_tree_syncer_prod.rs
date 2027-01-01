@@ -1791,7 +1791,8 @@ impl ProdProverTreeSyncer {
 
     /// The root half of [`Self::caught_up_to_anchor`]. `compute_shard_root`
     /// is a plain forest read and aggregates sub-shards, so this works for both a
-    /// single-shard app and a QUIL split.
+    /// single-shard app and a QUIL split. A GLOBAL prover tree listed as
+    /// partly pulled holds no anchor's roots, whatever its phases read.
     fn holds_anchor_roots(&self, filter: &[u8], expected_roots: &[Vec<u8>]) -> bool {
         if expected_roots.len() != 4 || expected_roots.iter().any(|r| r.len() != 32) {
             return false;
@@ -1799,6 +1800,10 @@ impl ProdProverTreeSyncer {
         let Some(sk) = crate::forest_sync::app_shard_key(filter) else {
             return false;
         };
+        // A pull that stopped after its last write is unlisted by the next.
+        if sk.l2 == [0xff; 32] && self.crdt.prover_tree_unfinished().unwrap_or(true) {
+            return false;
+        }
         (0u32..4).all(|phase| {
             let local = self.local_phase_root(filter, &sk, phase);
             // Unreadable/malformed state is not an authenticated empty tree.
@@ -3573,6 +3578,45 @@ mod archive_routing_tests {
             );
             assert!(!recently_failed(&archive), "ARCHIVE-BLAMED: {case}");
         }
+    }
+
+    /// A pull that stopped between its last write and its end holds the
+    /// anchor's roots, yet the prover tree is still listed as partly pulled:
+    /// the next sync is not skipped, and ends the listing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_listed_prover_tree_at_its_anchor_is_pulled_once_more() {
+        let global = [0xffu8; 32];
+        let (_source_db, _, source) = versioned_tree();
+        source.add_vertex(&leaf_at(global, 1, 1), b"one").unwrap();
+        source.commit(1).unwrap();
+        let roots = pinned_roots(&source, &global);
+        let (db, store, crdt) = versioned_tree();
+        let syncer = tree_syncer(archive_of(source).await, store, &crdt);
+        assert!(syncer.sync_prover_tree(&roots).await.unwrap());
+        assert!(syncer.caught_up_to_anchor(&global, &roots), "premise");
+
+        // The listing of another tree's pull, which only emptied a phase.
+        let (other_db, _, other) = versioned_tree();
+        other.add_vertex(&leaf_at(global, 1, 1), b"one").unwrap();
+        other.remove_vertex(&leaf_at(global, 1, 1)).unwrap();
+        other.commit(1).unwrap();
+        let removes = other.current_forest_phase_root(&global, 1).unwrap();
+        other.wipe_pulled_prover_phase(1, removes).unwrap();
+        let (key, listing) = other_db
+            .inner()
+            .prefix_iterator(b"quil/forest-sync/incomplete/v1/")
+            .map(|row| row.unwrap())
+            .find(|(key, _)| key.ends_with(&global))
+            .expect("premise: the pull is listed");
+        db.inner().put(&key, &listing).unwrap();
+        assert!(crdt.prover_tree_unfinished().unwrap(), "premise: listed");
+
+        assert!(syncer.sync_prover_tree(&roots).await.unwrap());
+        assert!(
+            !crdt.prover_tree_unfinished().unwrap(),
+            "LISTED-FOR-EVER: a sync at the anchor's roots skipped the listed tree"
+        );
+        assert!(syncer.caught_up_to_anchor(&global, &roots));
     }
 
     /// A shard whose bits end inside a nibble reads as an emptied tree, not

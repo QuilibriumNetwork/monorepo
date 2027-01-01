@@ -448,6 +448,9 @@ pub struct FrameMaterializer {
     /// The last execution was refused for its layouts, before it staged
     /// anything ([`Self::held_in_place`]).
     layouts_refused: AtomicBool,
+    /// Whether the last execution in place was refused for a partly pulled
+    /// prover tree, with nothing staged.
+    prover_tree_refused: AtomicBool,
     /// The tries of [`Self::retry_owed_layouts`] on the current state.
     layout_hold: std::sync::Mutex<LayoutHold>,
     /// Whether the local prover root matches the network.
@@ -683,7 +686,8 @@ const BOUNDARY_PASS_RUNBOOK: &str = concat!(
 pub enum HeldBoundary {
     /// No frame is held at its boundary pass in this process.
     NotHeld,
-    /// The held frame's pass ran: execution goes on after this frame.
+    /// The held frame's pass ran, or a pull of the prover tree brings it
+    /// ([`UnfinishedExecution::PartlyPulled`]): this frame's hold ended.
     Recovered(RecoveredBoundary),
     /// Not retried yet, or the fault remains: retry after this wait.
     Retry(std::time::Duration),
@@ -850,6 +854,7 @@ impl FrameMaterializer {
             catchup_tx: std::sync::Mutex::new(None),
             layouts_owed: AtomicBool::new(false),
             layouts_refused: AtomicBool::new(false),
+            prover_tree_refused: AtomicBool::new(false),
             layout_hold: std::sync::Mutex::new(LayoutHold::default()),
             prover_root_synced: AtomicBool::new(false),
             prover_status: std::sync::Mutex::new(()),
@@ -1041,6 +1046,7 @@ impl FrameMaterializer {
         frame: &quil_types::proto::global::GlobalFrame,
     ) -> Result<MaterializeResult> {
         self.layouts_refused.store(false, Ordering::SeqCst);
+        self.prover_tree_refused.store(false, Ordering::SeqCst);
         let _execution = self.frame_execution.lock().map_err(|_| {
             QuilError::ExecutionUnavailable("materializer frame lock poisoned".into())
         })?;
@@ -1119,6 +1125,7 @@ impl FrameMaterializer {
             )));
         }
 
+        self.ensure_whole_prover_tree()?;
         let mut stages = FrameStages::start(frame_number, self.execution_role);
         self.prepare_layouts(frame_number)?;
 
@@ -1147,6 +1154,12 @@ impl FrameMaterializer {
         }
         stages.enter(Stage::ForestLock);
         let forest_guard = self.hypergraph.lock_forest_writes();
+        // Again under the guard: a pull may have written its first chunk
+        // since, and writes none while the guard is held.
+        if let Err(refused) = self.ensure_whole_prover_tree() {
+            self.withdraw_execution_checkpoint(execution_checkpoint.as_ref())?;
+            return Err(refused);
+        }
         stages.enter(Stage::Maintenance);
         if self.tentative_execution {
             let parent = self.hypergraph.current_forest_phase_root(&[0xff; 32], 0)?;
@@ -2673,6 +2686,10 @@ impl FrameMaterializer {
     /// runs `verify_prover_root`, and only what the proposers declare can heal
     /// the fork. One leader's declaration proves nothing, so this sets no
     /// mismatch: see [`Self::due_fork_target`].
+    /// The seam also calls it on a partly pulled tree, which no proposal can be
+    /// checked against: the state the notarized frame over the cursor declares,
+    /// or enough leaders do, is then what the repair is pinned to when no
+    /// finalized header over the cursor arrives.
     pub fn flag_prover_root_mismatch(&self, declared: ForkTarget) {
         self.flag_prover_root_mismatch_at(declared, std::time::Instant::now());
     }
@@ -3000,10 +3017,12 @@ impl FrameMaterializer {
 
     /// Whether the frame that just failed waits, for a local fault, for a
     /// retry in this process: at its epoch boundary pass, or before it staged
-    /// anything, for its shard layouts. Any other failure leaves the frame's
-    /// mutations staged, which only a restart drops.
+    /// anything, for its shard layouts or a whole prover tree. Any other
+    /// failure leaves the frame's mutations staged, which only a restart drops.
     pub fn held_in_place(&self) -> bool {
-        self.boundary_held_frame().is_some() || self.layouts_refused.load(Ordering::SeqCst)
+        self.boundary_held_frame().is_some()
+            || self.layouts_refused.load(Ordering::SeqCst)
+            || self.prover_tree_refused.load(Ordering::SeqCst)
     }
 
     /// Settles a step whose failure the canonical path survives: a tentative
@@ -3428,7 +3447,8 @@ impl FrameMaterializer {
     /// Retry, in place, the frame a local fault holds at its epoch boundary
     /// pass ([`Self::boundary_attempts`]): resolve its unfinished execution
     /// ([`Self::recover_unfinished_execution`]), which runs the pass's
-    /// missing stages on that frame's state. No retry runs before its wait
+    /// missing stages on that frame's state, or none on a partly pulled
+    /// prover tree. No retry runs before its wait
     /// has passed, however often this is called: the first waits
     /// [`BOUNDARY_PASS_HOLD_FIRST_WAIT`], and each retry that fails warns
     /// with the frame and the error and doubles the wait, up to
@@ -3460,14 +3480,16 @@ impl FrameMaterializer {
             }
         }
         match self.recover_unfinished_execution() {
-            Ok(_) => {
+            Ok(outcome) => {
                 let retries = self.held_boundary_retries.swap(0, Ordering::SeqCst);
                 self.held_boundary_frame.store(u64::MAX, Ordering::SeqCst);
                 let held = std::mem::take(&mut *self.held_boundary_state());
-                info!(
-                    frame,
-                    retries, "epoch boundary pass recovered in place; GLOBAL execution resumes"
-                );
+                if !matches!(outcome, Some(UnfinishedExecution::PartlyPulled(_))) {
+                    info!(
+                        frame,
+                        retries, "epoch boundary pass recovered in place; GLOBAL execution resumes"
+                    );
+                }
                 HeldBoundary::Recovered(RecoveredBoundary {
                     frame,
                     ..held.recovered

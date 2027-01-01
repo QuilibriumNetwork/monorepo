@@ -265,9 +265,9 @@ async fn empty_source(
     if shard != PROVER_SHARD.as_slice() || phase == 0 {
         return Ok(None);
     }
-    let (c, sid) = (crdt.clone(), shard.to_vec());
+    let c = crdt.clone();
     let leaves =
-        tokio::task::spawn_blocking(move || c.wipe_shard_phase(&sid, phase as usize, local))
+        tokio::task::spawn_blocking(move || c.wipe_pulled_prover_phase(phase as usize, local))
             .await
             .map_err(|e| QuilError::Internal(format!("phase wipe task: {e}")))??;
     info!(shard = %hex::encode(shard), phase, leaves, reason,
@@ -305,10 +305,54 @@ pub struct ShardInstall {
     /// where a test's frame lands.
     #[cfg(test)]
     pub(crate) between_reads: std::sync::OnceLock<Box<dyn Fn(u32) + Send + Sync>>,
+    /// A pull of the GLOBAL prover tree ([`Self::prover_tree`]).
+    prover: Option<ProverPull>,
+}
+
+/// How far a pull of the GLOBAL prover tree got.
+#[derive(Default)]
+struct ProverPull {
+    phases_done: std::sync::atomic::AtomicU32,
+    whole: std::sync::atomic::AtomicBool,
+}
+
+/// The phases whole when a pull of the GLOBAL prover tree last stopped with
+/// the tree partly pulled; `None` when none did in this process since one
+/// ended whole.
+static PROVER_PHASES_DONE: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+/// See [`PROVER_PHASES_DONE`]; for the lines of the execution hold.
+pub(crate) fn prover_phases_done() -> Option<u32> {
+    *PROVER_PHASES_DONE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl Drop for ShardInstall {
     fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        // Failed, refused by its archive, or cancelled: all end here.
+        if let Some(pull) = &self.prover {
+            let phases_done = pull.phases_done.load(Ordering::Relaxed);
+            if !pull.whole.load(Ordering::Relaxed)
+                && self.crdt.prover_tree_unfinished().unwrap_or(true)
+            {
+                *PROVER_PHASES_DONE.lock().unwrap_or_else(|p| p.into_inner()) = Some(phases_done);
+                if let Some(attempts) =
+                    quil_engine::bounded_warn::due("prover tree pull stopped partway", &[], &[])
+                {
+                    warn!(
+                        attempts,
+                        phases_done,
+                        phases = 4,
+                        source = "an archive peer",
+                        scope = "this node",
+                        action = "none while a later pull completes it; if this repeats, check \
+                                  the connection to the archives",
+                        "prover tree pull stopped partway: the tree stays listed as partly \
+                         pulled until a pull ends whole"
+                    );
+                }
+            }
+        }
         if let Some((bits, _)) = &self.guards {
             self.crdt.install_ended(&self.app, bits);
         }
@@ -353,7 +397,36 @@ impl ShardInstall {
             removed: Default::default(),
             #[cfg(test)]
             between_reads: Default::default(),
+            prover: None,
         })
+    }
+
+    /// A pull of the GLOBAL prover tree's four phases: listed as partly
+    /// pulled from its first write until all four are whole, and GLOBAL
+    /// execution waits meanwhile
+    /// ([`quil_hypergraph::HypergraphCrdt::prover_tree_unfinished`]).
+    fn prover_tree(crdt: &Arc<quil_hypergraph::HypergraphCrdt>) -> Self {
+        Self {
+            crdt: crdt.clone(),
+            app: PROVER_SHARD.to_vec(),
+            filter: PROVER_SHARD.to_vec(),
+            roots: Vec::new(),
+            removes: false,
+            guards: None,
+            began: Default::default(),
+            removed: Default::default(),
+            #[cfg(test)]
+            between_reads: Default::default(),
+            prover: Some(ProverPull::default()),
+        }
+    }
+
+    /// A phase is whole.
+    fn phase_done(&self) {
+        if let Some(pull) = &self.prover {
+            pull.phases_done
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Read the state the sync starts from, once it is the only sync of this
@@ -424,6 +497,10 @@ impl ShardInstall {
     /// the sync has not written it yet, so a frame did, and a plan made after
     /// it would take that frame's leaves for foreign ones.
     fn admit(&self, phase: u32, plan: &mut quil_hypergraph::crdt::ForestSyncPlan) -> Result<()> {
+        if self.prover.is_some() {
+            plan.part_of_install();
+            return Ok(());
+        }
         if self.guards.is_none() {
             return Ok(());
         }
@@ -454,6 +531,22 @@ impl ShardInstall {
     /// shard is no longer listed as partly installed if it holds all four,
     /// and stays listed, with an error, if a frame changed one meanwhile.
     pub(crate) async fn finish(&self, reached: [[u8; 32]; 4]) -> Result<()> {
+        if let Some(pull) = &self.prover {
+            let c = self.crdt.clone();
+            let settled = tokio::task::spawn_blocking(move || c.settle_prover_tree(&reached))
+                .await
+                .map_err(|e| QuilError::Internal(format!("prover tree check: {e}")))??;
+            if !settled {
+                return Err(QuilError::ExecutionUnavailable(format!(
+                    "{} before all four phases were whole: the prover tree stays listed as \
+                     partly pulled",
+                    quil_hypergraph::crdt::SYNC_PHASE_ADVANCED
+                )));
+            }
+            pull.whole.store(true, std::sync::atomic::Ordering::Relaxed);
+            *PROVER_PHASES_DONE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            return Ok(());
+        }
         let Some((bits, _)) = &self.guards else {
             return Ok(());
         };
@@ -821,8 +914,11 @@ struct InstallLog {
     started: std::time::Instant,
     planned: usize,
     rebases: usize,
-    /// When a progress line was last logged; an install that logged one
-    /// also logs its end.
+    /// Chunks and leaves installed; they stay when the install fails.
+    chunks: usize,
+    installed: usize,
+    /// When a progress line was last logged; an install that logged one, or
+    /// failed after a chunk, also logs its end.
     reported: Option<std::time::Instant>,
 }
 
@@ -892,19 +988,22 @@ where
         started,
         planned: plan.remaining().len(),
         rebases: 0,
+        chunks: 0,
+        installed: 0,
         reported: None,
     };
     let finished = install_chunks(
         crdt, &filter, phase, plan, fetch, pace, spent, install, &mut log,
     )
     .await;
-    if log.reported.is_some() {
+    if log.reported.is_some() || (finished.is_err() && log.chunks > 0) {
         let outcome = match &finished {
             Ok(_) => "installed",
             Err(e) if quil_engine::worker_execution::turn_spent(e) => "turn handed back",
             Err(_) => "failed",
         };
-        info!(%filter, phase, leaves = log.planned, rebases = log.rebases,
+        info!(%filter, phase, leaves = log.planned, installed = log.installed,
+            chunks = log.chunks, rebases = log.rebases,
             elapsed_secs = started.elapsed().as_secs(), walk_ms = spent.walk_ms(),
             walk_bytes = spent.walk_bytes(), fetch_ms = spent.fetch_ms(),
             fetch_wait_ms = spent.fetch_wait_ms(), staged_wait_ms = spent.staged_wait_ms(),
@@ -1024,6 +1123,8 @@ where
                 Ok(()) => {
                     staged_since = None;
                     spent.installed(take);
+                    log.chunks += 1;
+                    log.installed += take;
                     if let Some(install) = install {
                         install
                             .removed
@@ -1320,6 +1421,9 @@ pub(crate) async fn sync_shard_phases_on(
     }
     let mut client = client.clone();
     let handle = tokio::runtime::Handle::current();
+    let prover = (shard_id == PROVER_SHARD.as_slice() && !pinned_only)
+        .then(|| ShardInstall::prover_tree(&crdt));
+    let install = prover.as_ref().or(install);
     // The global frame the verified phase-0 tree corresponds to (from
     // `resolve_root`); 0 when phase 0 is unanchored (bootstrap/trust sync).
     let mut pinned_frame: u64 = 0;
@@ -1345,7 +1449,10 @@ pub(crate) async fn sync_shard_phases_on(
             // The caller tries another archive, or retries at its next pass,
             // and logs its own outcome.
             let (failure, reason) = match phase_anchor(exp) {
-                Ok(Some(anchor)) if is_empty_phase_root(&anchor) && install.is_some() => {
+                Ok(Some(anchor))
+                    if is_empty_phase_root(&anchor)
+                        && install.is_some_and(|install| install.prover.is_none()) =>
+                {
                     return Err(phase_not_empty(phase));
                 }
                 Ok(Some(anchor)) if is_empty_phase_root(&anchor) => (
@@ -1371,6 +1478,13 @@ pub(crate) async fn sync_shard_phases_on(
             global_frame,
         } = source
         else {
+            // `finish` checks a phase held already at the root it has.
+            if source == PhaseSource::Held {
+                reached[phase as usize] = phase_anchor(exp)?.unwrap_or_default();
+            }
+            if let Some(install) = install {
+                install.phase_done();
+            }
             continue;
         };
         if phase == 0 {
@@ -1414,6 +1528,9 @@ pub(crate) async fn sync_shard_phases_on(
             if pinned_frame != 0 {
                 crdt.index_synced_root(shard_id, phase as usize, exp, pinned_frame)?;
             }
+        }
+        if let Some(install) = install {
+            install.phase_done();
         }
     }
     if let Some(install) = install {

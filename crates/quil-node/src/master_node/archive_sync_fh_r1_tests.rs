@@ -34,6 +34,7 @@ use quil_cw_consensus::{
 };
 use quil_engine::{
     archive_ingest::{lock_ingest, ArchiveAppShardIngest},
+    cw_global_seams::GlobalSeamProposer,
     frame_materializer::{FrameMaterializer, GlobalParentExecutor, GlobalParentLimits},
     frame_validator::GlobalFrameVerifier,
     global_finalization::{
@@ -64,7 +65,7 @@ use quil_types::{
 
 use quil_lattice_ct::confidential::relation::backend::worker_client::WorkerVerifier;
 
-use super::{sequenced_ingest_hook, AppIngestCell};
+use super::{reconcile_hold_tests::refuse_long_ago, sequenced_ingest_hook, AppIngestCell};
 use crate::unified_consolidation::tests::FaultyShards;
 
 /// The frame number a forged copy claims: no committee will reach it.
@@ -350,6 +351,31 @@ fn open_materializer(
     )
 }
 
+/// The GLOBAL leader of `signer`'s archive over the parts of its process.
+fn open_leader(
+    signer: &Arc<quil_crypto::FalconSigner>,
+    clock: &Arc<quil_store::RocksClockStore>,
+    crdt: &Arc<quil_hypergraph::HypergraphCrdt>,
+    registry: &Arc<SharedProverRegistry>,
+    manager: &Arc<quil_execution::ExecutionEngineManager>,
+) -> Arc<GlobalLeaderProvider> {
+    Arc::new(GlobalLeaderProvider::new(
+        registry.clone(),
+        Arc::new(StubFrameProver),
+        Arc::new(quil_engine::AsertDifficultyAdjuster::new(0, 0, 100)),
+        clock.clone(),
+        Arc::new(MessageCollector::new()),
+        quil_crypto::poseidon::hash_bytes_to_32(signer.public_key())
+            .unwrap()
+            .to_vec(),
+        signer.public_key().to_vec(),
+        signer.clone(),
+        Arc::new(quil_tries::ShaInclusionProver),
+        Some(manager.clone()),
+        Some(crdt.clone()),
+    ))
+}
+
 /// An archive at the genesis of GLOBAL, its one-member GLOBAL committee, one
 /// shard's authorized session of four members (generation 1, base frame 0),
 /// and the hook as `spawn_all` builds it.
@@ -504,7 +530,7 @@ impl Rig {
             Arc::new(quil_crypto::FalconKeyConstructor),
             stub_prover.clone(),
             manager.clone(),
-            inclusion.clone(),
+            inclusion,
             crdt.clone(),
             clock.clone(),
         )
@@ -520,22 +546,7 @@ impl Rig {
             clock.clone(),
             wanted.clone(),
         );
-        let collector = Arc::new(MessageCollector::new());
-        let leader = Arc::new(GlobalLeaderProvider::new(
-            registry.clone(),
-            stub_prover.clone(),
-            Arc::new(quil_engine::AsertDifficultyAdjuster::new(0, 0, 100)),
-            clock.clone(),
-            collector,
-            quil_crypto::poseidon::hash_bytes_to_32(signer.public_key())
-                .unwrap()
-                .to_vec(),
-            signer.public_key().to_vec(),
-            signer.clone(),
-            inclusion,
-            Some(manager.clone()),
-            Some(crdt.clone()),
-        ));
+        let leader = open_leader(&signer, &clock, &crdt, &registry, &manager);
         let verifier = Arc::new(
             GlobalFrameVerifier::new(stub_prover)
                 .with_global_committee(vec![signer.public_key().to_vec()]),
@@ -578,8 +589,21 @@ impl Rig {
     pub(super) fn restarted(
         &self,
     ) -> (Arc<quil_hypergraph::HypergraphCrdt>, Arc<FrameMaterializer>) {
+        let (crdt, _, _, source) = self.next_process();
+        (crdt, source)
+    }
+
+    /// The parts of this archive's next process.
+    fn next_process(
+        &self,
+    ) -> (
+        Arc<quil_hypergraph::HypergraphCrdt>,
+        Arc<quil_execution::ExecutionEngineManager>,
+        Arc<SharedProverRegistry>,
+        Arc<FrameMaterializer>,
+    ) {
         let crdt = open_crdt(&self.db);
-        let (_, _, source) = open_source(
+        let (manager, registry, source) = open_source(
             &self.db,
             &self.clock,
             &crdt,
@@ -589,7 +613,122 @@ impl Rig {
         );
         source.seed_cursor(self.clock.get_global_materialized_cursor().unwrap());
         source.record_current_prover_root();
-        (crdt, source)
+        (crdt, manager, registry, source)
+    }
+
+    /// [`Self::restarted`], with the seam that votes on GLOBAL proposals in
+    /// that process, wired to its execution as `spawn_all` wires it, each
+    /// state it passes on held back long enough to be due.
+    pub(super) fn restarted_voter(
+        &self,
+    ) -> (
+        Arc<quil_hypergraph::HypergraphCrdt>,
+        Arc<FrameMaterializer>,
+        GlobalSeamProposer,
+    ) {
+        self.voter_under(self.verifier.clone())
+    }
+
+    /// The same where the session's four members are the GLOBAL committee.
+    pub(super) fn restarted_voter_of_four(
+        &self,
+    ) -> (
+        Arc<quil_hypergraph::HypergraphCrdt>,
+        Arc<FrameMaterializer>,
+        GlobalSeamProposer,
+    ) {
+        self.voter_under(Arc::new(
+            GlobalFrameVerifier::new(Arc::new(StubFrameProver))
+                .with_global_committee(self.session.members.clone()),
+        ))
+    }
+
+    /// `frame`, over the genesis, finalized by three of the session's members.
+    pub(super) fn finalized_by_three(&self, mut frame: GlobalFrame) -> GlobalFrame {
+        let digest = identity(&frame);
+        let header = frame.header.as_mut().unwrap();
+        let certificate = sign_finalization(
+            b"global",
+            0,
+            &self.keys,
+            3,
+            header.rank,
+            0,
+            digest.as_ref().try_into().unwrap(),
+        );
+        header.public_key_signature_bls48581 = Some(Bls48581AggregateSignature {
+            signature: wrap_cert_for_header(&certificate),
+            ..Default::default()
+        });
+        frame
+    }
+
+    fn voter_under(
+        &self,
+        verifier: Arc<GlobalFrameVerifier>,
+    ) -> (
+        Arc<quil_hypergraph::HypergraphCrdt>,
+        Arc<FrameMaterializer>,
+        GlobalSeamProposer,
+    ) {
+        let (crdt, manager, registry, source) = self.next_process();
+        let leader = open_leader(&self.signer, &self.clock, &crdt, &registry, &manager);
+        let executor = Arc::new(GlobalParentExecutor::new(
+            source.clone(),
+            leader.clone(),
+            0,
+            0,
+            identity(&self.genesis),
+            GlobalParentLimits::default(),
+        ));
+        let forked = source.clone();
+        let seam = GlobalSeamProposer::new(
+            leader,
+            verifier,
+            Vec::new(),
+            self.clock.clone(),
+            Some(Arc::new(move |declared| refuse_long_ago(&forked, declared))),
+        )
+        .with_block_store(quil_cw_consensus::adapters::BlockStore::new())
+        .with_selected_execution(executor);
+        (crdt, source, seam)
+    }
+
+    /// `seam`'s vote on `proposal` over `parent`.
+    pub(super) fn votes(
+        &self,
+        seam: &GlobalSeamProposer,
+        parent: &GlobalFrame,
+        proposal: &GlobalFrame,
+    ) -> bool {
+        seam.note_frame(
+            identity(parent),
+            parent.header.as_ref().unwrap().frame_number,
+        );
+        self.votes_for(seam, parent, proposal, None)
+    }
+
+    /// The same for the proposal of `leader`, the parent's height not told.
+    pub(super) fn votes_for(
+        &self,
+        seam: &GlobalSeamProposer,
+        parent: &GlobalFrame,
+        proposal: &GlobalFrame,
+        leader: Option<[u8; 32]>,
+    ) -> bool {
+        use quil_cw_consensus::adapters::{GlobalProposer, ProposalContext};
+        let rank = |frame: &GlobalFrame| frame.header.as_ref().unwrap().rank;
+        seam.verify_with_context(
+            ProposalContext {
+                epoch: 0,
+                view: rank(proposal),
+                parent_view: rank(parent),
+                parent: identity(parent),
+                leader,
+            },
+            identity(proposal),
+            Some(quil_engine::consensus_wire::encode_global_frame(proposal).unwrap()),
+        )
     }
 
     /// The execution of this archive's next process, on the state and the
@@ -628,6 +767,14 @@ impl Rig {
     /// The finalization pipeline of an archive: the hook runs before each
     /// frame executes.
     pub(super) fn pipeline(&self) -> GlobalFinalizationPipeline {
+        self.pipeline_with(self.hook.clone())
+    }
+
+    /// [`Self::pipeline`] with `ingest` as the hook.
+    pub(super) fn pipeline_with(
+        &self,
+        ingest: quil_engine::global_finalization::SequencedIngest,
+    ) -> GlobalFinalizationPipeline {
         GlobalFinalizationPipeline::new(
             self.executor.clone(),
             self.verifier.clone(),
@@ -641,7 +788,7 @@ impl Rig {
                 max_ahead: 32,
             },
         )
-        .with_sequenced_ingest(self.hook.clone())
+        .with_sequenced_ingest(ingest)
     }
 
     /// Publish GLOBAL frames 1 through `through` with no requests, each after

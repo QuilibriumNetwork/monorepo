@@ -19,6 +19,10 @@ pub enum UnfinishedExecution {
     NotApplied(u64),
     /// Its state batch landed with the cursor.
     Applied(u64),
+    /// The same, and a pull of the prover tree wrote part of it since
+    /// ([`FrameMaterializer::prover_tree_unfinished`]): the frame's hold
+    /// ended without its boundary pass and with no root recorded.
+    PartlyPulled(u64),
 }
 
 /// What [`FrameMaterializer::adopt_reconciled_head`] did with the head a
@@ -257,6 +261,38 @@ impl FrameMaterializer {
         Ok(())
     }
 
+    /// Whether a pull of the prover tree wrote part of it and none since left
+    /// it whole. No frame executes on such a tree, here or on a branch; only
+    /// a pull that ends whole lifts that, so [`Self::execution_held_frame`],
+    /// which holds the pulls back, does not name it.
+    pub fn prover_tree_unfinished(&self) -> Result<bool> {
+        Ok(self.checkpoint_store_available()? && self.hypergraph.prover_tree_unfinished()?)
+    }
+
+    /// Refuse an execution in place on a partly pulled prover tree.
+    pub(super) fn ensure_whole_prover_tree(&self) -> Result<()> {
+        if self.prover_tree_unfinished()? {
+            self.prover_tree_refused.store(true, Ordering::SeqCst);
+            return Err(unavailable(
+                "the prover tree is partly pulled; execution waits for a pull that ends whole",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Withdraw the marker of an execution refused before it staged anything.
+    pub(super) fn withdraw_execution_checkpoint(
+        &self,
+        checkpoint: Option<&GlobalExecutionCheckpoint>,
+    ) -> Result<()> {
+        if checkpoint.is_none() {
+            return Ok(());
+        }
+        let txn = self.hypergraph_store.new_transaction(false)?;
+        txn.delete(&quil_store::encoding::global_execution_pending_key())?;
+        txn.commit()
+    }
+
     /// The frame the unfinished-execution marker names, if one stands.
     pub(super) fn unfinished_execution_frame(&self) -> Result<Option<u64>> {
         if !self.checkpoint_store_available()? {
@@ -321,6 +357,12 @@ impl FrameMaterializer {
     /// the state was not produced in one run: the next certified frame
     /// authenticates it.
     ///
+    /// On a partly pulled prover tree an applied frame is not completed
+    /// ([`UnfinishedExecution::PartlyPulled`]): the pass would run on the
+    /// state of no frame. Its marker clears, so that a pull can end whole;
+    /// the state that pull brings holds the pass, and its adoption records
+    /// the root ([`Self::adopt_reconciled_head`]).
+    ///
     /// The completed receipt is kept only while it still describes the state
     /// at the cursor (as [`read_completed`] judges it). Otherwise the store is
     /// left receipt-less, the state older stores already have: publication
@@ -378,7 +420,12 @@ impl FrameMaterializer {
                     marked,
                 )))
             } else if cursor == frame {
-                Ok(Some((UnfinishedExecution::Applied(frame), cursor, marked)))
+                let outcome = if self.prover_tree_unfinished()? {
+                    UnfinishedExecution::PartlyPulled(frame)
+                } else {
+                    UnfinishedExecution::Applied(frame)
+                };
+                Ok(Some((outcome, cursor, marked)))
             } else {
                 Err(QuilError::ExecutionUnavailable(format!(
                     "unfinished GLOBAL execution of frame {frame} does not match the cursor \
@@ -391,7 +438,9 @@ impl FrameMaterializer {
             return Ok(None);
         };
         let frame = match outcome {
-            UnfinishedExecution::NotApplied(frame) | UnfinishedExecution::Applied(frame) => frame,
+            UnfinishedExecution::NotApplied(frame)
+            | UnfinishedExecution::Applied(frame)
+            | UnfinishedExecution::PartlyPulled(frame) => frame,
         };
         let mut receipt_holds = false;
         let mut settle = || -> Result<()> {
@@ -416,6 +465,19 @@ impl FrameMaterializer {
                 let input = self.unfinished_input(&marked);
                 self.complete_frame(frame, input.as_ref(), Some(&mut stages), settle)?;
                 stages.completed();
+            }
+            UnfinishedExecution::PartlyPulled(_) => {
+                settle()?;
+                self.last_materialized_frame
+                    .fetch_max(cursor, Ordering::SeqCst);
+                warn!(
+                    frame,
+                    scope = "this node",
+                    action = "none while a prover tree pull completes",
+                    "ended the hold of a GLOBAL frame without its epoch boundary pass: the prover \
+                     tree is partly pulled, and the pull that ends whole brings that pass"
+                );
+                return Ok(Some(outcome));
             }
         }
         warn!(

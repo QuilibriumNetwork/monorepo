@@ -70,6 +70,7 @@ impl GlobalMaterializer {
             cs.clone(),
             records,
         )));
+        let tree_hold = std::sync::Arc::new(std::sync::Mutex::new(TreeHold::new(cs.clone())));
         loop {
             let signal = match retry.take() {
                 Some(delay) => match tokio::time::timeout(delay, rx.recv()).await {
@@ -104,6 +105,7 @@ impl GlobalMaterializer {
             let catch_up = catch_up.clone();
             let summary = summary.clone();
             let record_wait = record_wait.clone();
+            let tree_hold = tree_hold.clone();
             let pass_probe = materializer_probe.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 let _installed = probe::install(pass_probe);
@@ -120,6 +122,7 @@ impl GlobalMaterializer {
                 let mut summary = summary.lock().unwrap_or_else(|p| p.into_inner());
                 use quil_engine::global_catch_up::ExecutionPath;
                 let mut record_wait = record_wait.lock().unwrap_or_else(|p| p.into_inner());
+                let mut tree_hold = tree_hold.lock().unwrap_or_else(|p| p.into_inner());
                 // The freshest GLOBAL frame this node has evidence of.
                 // An inflated head only starts a catch-up early:
                 // frames then execute in place, as every frame
@@ -250,6 +253,26 @@ impl GlobalMaterializer {
                                 continue;
                             }
                         }
+                    }
+                    // Nothing executes, on any path, while a
+                    // pull has the prover tree partly written.
+                    let held = tree_hold.holds(&m);
+                    quil_engine::bounded_warn::note_retry(
+                        TREE_LISTING,
+                        m.last_materialized_frame() + 1,
+                        held.as_ref().err(),
+                    );
+                    if held.unwrap_or(true) {
+                        if let Some(pipeline) = pipeline.as_ref() {
+                            tree_hold.store_records(&m, |next| pipeline.store_unexecuted(next));
+                        }
+                        // That pull does not run while a proof
+                        // check holds the next frame: a wait
+                        // begun during the last pull ends with
+                        // its check, and one an earlier process
+                        // may have begun holds nothing here.
+                        m.finalized_proof_wait();
+                        break ahead_of_proofs(RECORD_WAIT_POLL);
                     }
                     // Shard layouts the last frame could not
                     // load are retried in place the same way,
