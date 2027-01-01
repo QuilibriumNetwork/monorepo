@@ -50,6 +50,7 @@ mod global_frame_size;
 pub mod global_proof_lane;
 mod global_proposal_pause;
 pub mod global_stall;
+mod global_turn;
 pub mod global_view_refresh;
 mod gossip_frames;
 pub mod halt_state;

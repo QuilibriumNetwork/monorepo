@@ -3898,3 +3898,208 @@ fn a_leader_proposes_no_alt_shard_update_its_verifier_refuses() {
         "a leader proposed an unauthenticated alt shard update"
     );
 }
+
+/// The value of `name` in `line`, if it is written.
+fn logged_field(line: &str, name: &str) -> Option<u64> {
+    let value = line
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))?;
+    Some(value.parse().unwrap())
+}
+
+/// Consensus notarizes and finalizes `frame` on this node, `voting` after the
+/// first vote.
+fn finalize_after(
+    finalizer: &crate::cw_global_seams::GlobalSeamFinalizer,
+    frame: &GlobalFrame,
+    voting: Duration,
+) -> u64 {
+    use quil_cw_consensus::adapters::FrameFinalizer as _;
+    let view = frame.header.as_ref().unwrap().rank;
+    let bytes = crate::consensus_wire::encode_global_frame(frame).unwrap();
+    let length = bytes.len() as u64;
+    finalizer.on_votes(view, false);
+    std::thread::sleep(voting);
+    finalizer.on_votes(view, true);
+    finalizer.on_finalized(view, id(frame), Some(bytes), None, true);
+    length
+}
+
+/// A published frame's line carries what each stage measured, from the
+/// proposer to the publication, and leaves out what this node did not see:
+/// frame 1 was not proposed by this process, frame 2 was.
+#[test]
+fn a_published_frame_logs_what_each_stage_of_its_turn_cost() {
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rewarded = RewardedParent::new();
+    let finalizer = finalizer_over(&rewarded.rig, &rewarded.pipeline);
+    let seam = rewarded
+        .rig
+        .seam(&rewarded.parent)
+        .with_finalizer(finalizer.clone());
+    let span = Duration::from_millis(40);
+
+    let parent_bytes = finalize_after(&finalizer, &rewarded.parent, span);
+    rewarded.publish();
+
+    rewarded
+        .prover
+        .while_proving(move || std::thread::sleep(span));
+    let context = rewarded.rig.context(&rewarded.parent);
+    let mut child = proposed(seam.propose_with_context(context)).expect("it proposes frame 2");
+    certify_parent(&mut child, &rewarded.rig.signer, 0, context.parent_view);
+    let child_bytes = finalize_after(&finalizer, &child, span);
+    assert!(matches!(
+        rewarded.pipeline.step(2),
+        FinalizationStep::Published { .. }
+    ));
+
+    let lines = logs.lines_with("GLOBAL frame published atomically");
+    assert_eq!(lines.len(), 2, "one line per frame: {lines:?}");
+    let (first, second) = (&lines[0], &lines[1]);
+    for (line, frame, bytes, headers) in [(first, 1, parent_bytes, 1), (second, 2, child_bytes, 0)]
+    {
+        assert!(
+            line.contains("INFO") && line.contains("role=\"leader\""),
+            "{line}"
+        );
+        for (name, want) in [
+            ("frame", frame),
+            ("bytes", bytes),
+            ("headers", headers),
+            ("storage_proofs", 0),
+            ("shield_batches", 0),
+        ] {
+            assert_eq!(logged_field(line, name), Some(want), "{name} in {line}");
+        }
+        for name in ["execute_ms", "publish_ms"] {
+            assert!(
+                logged_field(line, name).is_some(),
+                "UNMEASURED-PUBLICATION: no {name} in {line}"
+            );
+        }
+    }
+    assert!(
+        logged_field(first, "reward_ms").is_some(),
+        "UNMEASURED-REWARDS: {first}"
+    );
+    for name in ["build_ms", "vdf_ms", "quorum_ms"] {
+        assert_eq!(logged_field(first, name), None, "{name} in {first}");
+    }
+    assert_eq!(
+        logged_field(second, "reward_ms"),
+        None,
+        "no header, no rewards: {second}"
+    );
+    assert!(logged_field(second, "build_ms").is_some(), "{second}");
+    for name in ["vdf_ms", "quorum_ms"] {
+        assert!(
+            logged_field(second, name) >= Some(40),
+            "UNMEASURED-TURN: {name} below the 40 ms it took in {second}"
+        );
+    }
+}
+
+/// A finalized frame the worker executed in place has its line too, without
+/// the times of a publication it did not make.
+#[test]
+fn a_frame_executed_from_its_canonical_record_logs_its_turn() {
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rig = Rig::new();
+    let input = certified_deploy(&rig);
+    let (pipeline, _) = pipeline(&rig, prover(&input), 8);
+    assert!(pipeline.offer(input.clone()));
+    assert!(pipeline.finish_legacy(&input));
+    assert!(!pipeline.finish_legacy(&input));
+    let lines = logs.lines_with("GLOBAL frame executed from its canonical record");
+    assert_eq!(lines.len(), 1, "one line for the frame: {lines:?}");
+    assert_eq!(logged_field(&lines[0], "frame"), Some(1));
+    for name in ["execute_ms", "publish_ms", "reward_ms", "processed"] {
+        assert_eq!(logged_field(&lines[0], name), None, "{name}: {lines:?}");
+    }
+}
+
+/// A node asked to vote on another member's proposal: its line says so and
+/// times the quorum, which it knows only from having been asked.
+#[test]
+fn a_voters_published_frame_logs_its_role_and_time_to_quorum() {
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rewarded = RewardedParent::new();
+    let finalizer = finalizer_over(&rewarded.rig, &rewarded.pipeline);
+    let seam = rewarded
+        .rig
+        .seam(&rewarded.parent)
+        .with_finalizer(finalizer.clone());
+    finalize_after(&finalizer, &rewarded.parent, Duration::ZERO);
+    rewarded.publish();
+
+    let context = rewarded.rig.context(&rewarded.parent);
+    let mut child = rewarded.child(true);
+    assert_eq!(vote_on(&seam, context, &child), Ok(true));
+    certify_parent(&mut child, &rewarded.rig.signer, 0, context.parent_view);
+    finalize_after(&finalizer, &child, Duration::from_millis(40));
+    assert!(matches!(
+        rewarded.pipeline.step(2),
+        FinalizationStep::Published { .. }
+    ));
+
+    let lines = logs.lines_with("GLOBAL frame published atomically");
+    assert_eq!(lines.len(), 2, "one line per frame: {lines:?}");
+    let line = &lines[1];
+    assert_eq!(logged_field(line, "frame"), Some(2), "{line}");
+    assert!(line.contains("role=\"voter\""), "UNNAMED-VOTER: {line}");
+    assert!(
+        logged_field(line, "quorum_ms") >= Some(40),
+        "UNTIMED-QUORUM: below the 40 ms it took in {line}"
+    );
+    for name in ["build_ms", "vdf_ms"] {
+        assert_eq!(logged_field(line, name), None, "{name} in {line}");
+    }
+}
+
+/// A canonical record published atomically: the line has the publication's
+/// times and counts.
+#[test]
+fn a_canonical_record_published_atomically_logs_its_times_and_counts() {
+    use crate::frame_materializer::CanonicalAttempt;
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rewarded = RewardedParent::new();
+    let (pipeline, frame) = (&rewarded.pipeline, &rewarded.parent);
+    assert!(pipeline.offer(frame.clone()));
+    rewarded.write_canonically()();
+    assert!(matches!((rewarded.ingest)(frame), Ok(true)));
+    let result = match rewarded
+        .rig
+        .source
+        .materialize_canonical_atomically(frame, limits())
+    {
+        CanonicalAttempt::Published(result) => result,
+        other => panic!("not published atomically: {other:?}"),
+    };
+    assert!(pipeline.finish_canonical(frame, Some(&result)));
+
+    let lines = logs.lines_with("GLOBAL frame executed from its canonical record");
+    assert_eq!(lines.len(), 1, "one line for the frame: {lines:?}");
+    for (name, want) in [
+        ("processed", Some(result.processed as u64)),
+        ("skipped", Some(result.skipped as u64)),
+        ("execute_ms", result.times.execute_ms),
+        ("publish_ms", result.times.publish_ms),
+        ("reward_ms", result.times.reward_ms),
+    ] {
+        assert!(want.is_some(), "the publication measured no {name}");
+        assert_eq!(
+            logged_field(&lines[0], name),
+            want,
+            "UNLOGGED-RESULT: {name} in {lines:?}"
+        );
+    }
+}

@@ -38,6 +38,12 @@ pub fn domain(bytes: &[u8]) -> Result<[u8; 32]> {
     Ok(domain)
 }
 
+/// Whether `bytes` carry a batch of shielded legacy coins, not a single one.
+/// By its prefix and version only.
+pub fn is_shield_batch(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && bytes[..4] == 0x0516u32.to_be_bytes() && &bytes[4..12] == b"QCT3SH\0\x03"
+}
+
 /// Proof-bound QUIL fee carried by a token operation, read through the
 /// typed codecs against the envelope's own network/application. Custom-token
 /// issuance carries no QUIL fee. Structural only: admission verifies the proof.

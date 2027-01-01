@@ -552,3 +552,46 @@ fn quick_checks_of_certified_bodies_are_not_warned_of() {
     let lines = logs.lines_with(SLOW);
     assert!(lines.is_empty(), "QUICK-CHECKS-WARNED: {lines:?}");
 }
+
+/// What the reporter tells its finalizer of votes.
+#[derive(Default)]
+struct VoteLog(Mutex<Vec<(u64, bool)>>);
+
+impl FrameFinalizer for VoteLog {
+    fn on_votes(&self, view: u64, quorum: bool) {
+        self.0.lock().unwrap().push((view, quorum));
+    }
+    fn on_notarized(&self, _: u64, _: Digest, _: Option<Vec<u8>>) {}
+    fn on_finalized(&self, _: u64, _: Digest, _: Option<Vec<u8>>, _: Option<Vec<u8>>, _: bool) {}
+}
+
+/// The time from the first vote to quorum needs both: each vote and each
+/// certificate reaches the finalizer with its view.
+#[test]
+fn votes_and_certificates_reach_the_finalizer_with_their_view() {
+    let digest = Replica::new().digest;
+    let proposal = proposal(digest);
+    let attestation = committee()[0]
+        .sign::<SimplexFalconScheme, Digest>(Subject::Notarize {
+            proposal: &proposal,
+        })
+        .unwrap();
+    let votes = Arc::new(VoteLog::default());
+    let mut reporter = FalconReporter::new(votes.clone(), BlockStore::new());
+    for activity in [
+        Activity::Notarize(quil_cw_consensus::_consensus::simplex::types::Notarize {
+            proposal,
+            attestation,
+        }),
+        Activity::Notarization(notarization(digest)),
+        Activity::Finalization(finalization(digest)),
+    ] {
+        let _ = reporter.report(activity);
+    }
+    let seen = votes.0.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [(7, false), (7, true), (7, true)],
+        "UNREPORTED-VOTES: (view, quorum) as the finalizer saw them"
+    );
+}
