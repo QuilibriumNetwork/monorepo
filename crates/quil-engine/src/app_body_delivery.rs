@@ -146,9 +146,9 @@ fn cause(reason: &str) -> Cause {
 /// This worker's refusals of one window, by reason.
 pub(crate) type Refusals = BTreeMap<&'static str, u64>;
 
-/// `reasons` counted by what they point at. Every advice drawn from refusal
-/// reasons weighs these sums, never one reason's count: reasons of one cause
-/// need the same advice, however the count splits between them.
+/// `reasons` counted by what they point at, every refusal once. Reasons of one
+/// cause need the same advice, however the count splits between them, except
+/// those of [`Cause::Other`], which share none: see [`leading_cause`].
 fn by_cause<'a>(
     reasons: impl IntoIterator<Item = (&'a &'static str, &'a u64)>,
 ) -> BTreeMap<Cause, u64> {
@@ -159,13 +159,21 @@ fn by_cause<'a>(
     sums
 }
 
-/// The cause of the most refusals; a tie goes to the one with the commonest
-/// reason, then to the first reason by name.
+/// The cause of the most refusals, where [`Cause::Other`] weighs only as much
+/// as its commonest reason: its reasons are unrelated, so together they must not
+/// outvote a cause that has its own advice. A tie goes to the cause with the
+/// commonest reason, then to the first reason by name.
 fn leading_cause(refused: &Refusals) -> Option<Cause> {
     let sums = by_cause(refused);
     refused
         .iter()
-        .map(|(reason, n)| (sums[&cause(reason)], *n, std::cmp::Reverse(*reason)))
+        .map(|(reason, n)| {
+            let weight = match cause(reason) {
+                Cause::Other => *n,
+                cause => sums[&cause],
+            };
+            (weight, *n, std::cmp::Reverse(*reason))
+        })
         .max()
         .map(|(_, _, reason)| cause(reason.0))
 }
@@ -634,7 +642,7 @@ pub(crate) fn log_summary(
         "app shard body delivery summary");
 }
 
-/// Which of this node's parts to check, by the cause of most of this worker's
+/// Which of this node's parts to check, by the [`leading_cause`] of this worker's
 /// refusals in the window, `refused`, and by where the window's `late` bodies waited.
 fn share_action(refused: &Refusals, late: &LateBodies) -> &'static str {
     let not_delivered = refused.get(BLOCK_NOT_DELIVERED).copied().unwrap_or(0);
@@ -1032,6 +1040,41 @@ mod tests {
             (BLOCK_NOT_DELIVERED, 4),
         ]);
         assert_eq!(share_action(&apply, &none), DISK_ACTION);
+    }
+
+    /// Unrelated reasons do not add up against a cause with its own advice, but
+    /// each still counts where the share of all refusals is asked.
+    #[test]
+    fn unrelated_reasons_lead_only_by_the_commonest_of_them() {
+        let none = LateBodies::default();
+        let split = Refusals::from([
+            ("digest mismatch", 2),
+            ("fee vote out of range", 2),
+            (BLOCK_NOT_DELIVERED, 3),
+        ]);
+        assert!(
+            share_action(&split, &none) == LINK_ACTION,
+            "unrelated_reasons_outvote_the_link"
+        );
+        assert_eq!(refused_mostly(&split), "block not delivered 3 of 7");
+        let one = Refusals::from([("digest mismatch", 4), (BLOCK_NOT_DELIVERED, 3)]);
+        assert!(
+            share_action(&one, &none) == OTHER_ACTION,
+            "the_commonest_reason_does_not_lead"
+        );
+        assert_eq!(refused_mostly(&one), "digest mismatch 4 of 7");
+        // 3 of 7 is not most, whether the other 4 are one reason or two.
+        for others in [
+            vec![("digest mismatch", 4)],
+            vec![("digest mismatch", 2), ("fee vote out of range", 2)],
+        ] {
+            let mut refused = Refusals::from([(NO_CALL_SLOT, 3)]);
+            refused.extend(others);
+            assert!(
+                !mostly_slow_calls(&refused),
+                "the_total_lost_refusals: {refused:?}"
+            );
+        }
     }
 
     /// Each host's refusals join the window once, a new host counting from
