@@ -11033,6 +11033,14 @@ impl AppConsensusEngine {
         }
     }
 
+    /// Whether the check [`Self::run`] repeats while the propose/vote gate
+    /// is shut opens it over this worker's store
+    /// ([`crate::test_support::opens_vote_gate`]).
+    pub(crate) fn opens_gate(mut self) -> bool {
+        self.request_data_bootstrap_if_unstaged();
+        self.gate_shut().is_none()
+    }
+
     /// Start the app shard consensus loop. Runs on the worker thread's
     /// tokio runtime and processes messages until cancelled.
     ///
