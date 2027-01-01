@@ -1998,7 +1998,9 @@ fn capture_recorded(
 /// Capture `filter`'s snapshot for `epoch` from `sources` and encode
 /// `member`'s replicas of it into `replicas`, in the background ([`request`]),
 /// in `lane`: that of `member`'s seat on `filter`, a shard a change creates
-/// included (`crate::app_shard_metadata::request_storage_snapshots`).
+/// included (`crate::app_shard_metadata::request_storage_snapshots`). A source
+/// another node is asked for is waited for until the renewal's grace frame at
+/// most.
 pub fn request_member(
     crdt: Arc<HypergraphCrdt>,
     replicas: ReplicaStore,
@@ -2041,7 +2043,27 @@ pub fn request_member(
             }
             seat_leaves::forget(&member, &filter, epoch);
         }
-        let captured = capture_at(&crdt, &filter, epoch, &sources)?;
+        // A seat no longer bound notes no grace: its frame ends the wait too.
+        let gave_up = || {
+            let grace_frame = crate::app_shard_metadata::renewal_grace_frame(epoch);
+            let why = if crate::storage_jobs::stopping() {
+                "the node is stopping"
+            } else if grace_passed(&member, epoch)
+                || global_frame().is_some_and(|frame| frame >= grace_frame)
+            {
+                "its download has not ended and its renewal's grace frame passed"
+            } else if snapshot_given_up(&member, &filter, epoch) {
+                "its download has not ended and its snapshot was given up"
+            } else {
+                return None;
+            };
+            Some(unavailable(why.into()))
+        };
+        let captured = match capture_until(&crdt, &filter, epoch, &sources, Some(&gave_up)) {
+            Err(_) if grace_passed(&member, epoch) => return past_grace(),
+            Err(_) if snapshot_given_up(&member, &filter, epoch) => return Ok(()),
+            captured => captured?,
+        };
         leaves::note_seal_size(&member, &captured);
         // A seat waiting on its sectors logs only its wait, through its
         // job: each retry, once a minute, logged an encode start and end
@@ -4311,6 +4333,48 @@ pub(crate) mod tests {
             crate::storage_epoch_batch::names_window_closed(&error),
             "{error}"
         );
+    }
+
+    /// A seat's registration waits for a node that does not answer until its
+    /// renewal's grace frame, told by its renewal or, for a seat that renews no
+    /// more, by GLOBAL, and then ends: it held its lane for as long as that node
+    /// stayed silent.
+    #[test]
+    fn a_registration_stops_waiting_for_its_download_at_the_grace_frame() {
+        let epoch = HeldElsewhere::EPOCH;
+        let grace_frame = crate::app_shard_metadata::renewal_grace_frame(epoch);
+        note_global_frame(grace_frame - 1);
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let waiting = |lead: u8| {
+            let node = HeldElsewhere::new([lead; 32]);
+            assert_eq!(node.prune(2), 2, "premise: cut");
+            remote_of(&node.app, Remote::Silent);
+            request_member(
+                node.crdt.clone(),
+                replicas.clone(),
+                vec![lead; 32],
+                &[lead],
+                node.app.to_vec(),
+                epoch,
+                vec![node.source.clone()],
+            );
+            remotes().wait_asked(&node.app, 1);
+            assert!(
+                !crate::storage_jobs::wait_lane_idle(&[lead], STILL_WAITS),
+                "REGISTRATION-EARLY: the grace frame has not passed"
+            );
+        };
+        let ends = |lead: u8| crate::storage_jobs::wait_lane_idle(&[lead], HANGS);
+        waiting(0x44);
+        waiting(0x45);
+        note_grace_passed(&[0x44; 32], epoch);
+        assert!(ends(0x44), "REGISTRATION-WAITS: its renewal went without");
+        assert!(
+            crate::storage_jobs::lane_state(&[0x45]).is_some(),
+            "REGISTRATION-EARLY: another member's renewal"
+        );
+        note_global_frame(grace_frame);
+        assert!(ends(0x45), "REGISTRATION-WAITS: GLOBAL passed the frame");
     }
 
     /// A node the current state names is not removed by retention. Without it

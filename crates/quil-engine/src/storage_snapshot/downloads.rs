@@ -1,6 +1,7 @@
-//! Downloads of snapshot sources a seal waits for, for as long as its window
-//! lets it. One the seal stops waiting for goes on, and the seal's next
-//! attempt takes it up instead of starting another.
+//! Downloads of snapshot sources a seal or a seat's registration waits for,
+//! for as long as the seal's window or the renewal's grace lets it. One it
+//! stops waiting for goes on, and the next attempt takes it up instead of
+//! starting another.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -12,13 +13,13 @@ use tracing::info;
 use super::{unavailable, RemoteSnapshot, Source, Synced};
 use quil_types::error::{QuilError, Result};
 
-/// How often a waiting seal looks whether it is to stop waiting.
+/// How often a waiting caller looks whether it is to stop waiting.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 
 /// A source as of an epoch: the epoch, its filter and its roots.
 type Key = (u64, Vec<u8>, [[u8; 32]; 4]);
 
-/// The downloads no seal waits for now.
+/// The downloads nothing waits for now.
 fn left() -> MutexGuard<'static, HashMap<Key, Receiver<Result<Synced>>>> {
     static LEFT: OnceLock<Mutex<HashMap<Key, Receiver<Result<Synced>>>>> = OnceLock::new();
     LEFT.get_or_init(Default::default)
@@ -72,8 +73,9 @@ fn start(
 ) -> Result<Receiver<Result<Synced>>> {
     let (filter, roots) = (source.filter.clone(), source.snapshot.roots);
     info!(epoch, source = %hex::encode(&filter),
-        "a seal's snapshot source is not held in full here: its download from a node that \
-         retains it starts; the seal waits for it while its window allows");
+        "a storage snapshot's source is not held in full here: its download from a node that \
+         retains it starts; a seal waits for it while its window allows, a registration until \
+         its renewal's grace frame");
     let (ended, download) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("storage-snapshot-sync".into())
