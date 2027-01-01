@@ -36,6 +36,10 @@ pub(super) struct DyingArchive {
     /// Its own tree, and after how many lookups of a phase-0 root it executes
     /// a frame on it.
     moves_on: Option<(Arc<HypergraphCrdt>, AtomicU64)>,
+    /// The same after each of the first so many reads of its phase-0 head.
+    moves_on_heads: Option<(Arc<HypergraphCrdt>, AtomicU64)>,
+    /// The phase whose roots it keeps no record of.
+    unindexed: Option<u32>,
 }
 
 impl DyingArchive {
@@ -46,6 +50,8 @@ impl DyingArchive {
             ends_at,
             hangs: None,
             moves_on: None,
+            moves_on_heads: None,
+            unindexed: None,
         }
     }
 
@@ -89,6 +95,13 @@ impl quil_rpc::global_service::ForestServer for DyingArchive {
     }
     fn serve_head(&self, shard: &[u8], phase: u32) -> Option<(u64, [u8; 32])> {
         let head = self.trees.serve_head(shard, phase);
+        if let Some((crdt, moves)) = self.moves_on_heads.as_ref().filter(|_| phase == 0) {
+            let left = moves.load(Ordering::SeqCst);
+            if left > 0 {
+                moves.store(left - 1, Ordering::SeqCst);
+                executes_a_frame(crdt, left);
+            }
+        }
         head.or((phase >= self.ends_at).then_some((1, [7; 32])))
     }
     fn serve_preimage(&self, shard: &[u8], phase: u32, key_hash: [u8; 32]) -> Option<Vec<u8>> {
@@ -131,13 +144,10 @@ impl quil_rpc::global_service::ForestServer for DyingArchive {
         let held = self.trees.resolve_root(shard, phase, root);
         if let Some((crdt, lookups)) = self.moves_on.as_ref().filter(|_| phase == 0) {
             if lookups.fetch_sub(1, Ordering::SeqCst) == 1 {
-                crdt.add_vertex(&at(100), &at(100).data_address[..8].repeat(5))
-                    .unwrap();
-                crdt.remove_vertex(&at(1)).unwrap();
-                crdt.commit(2).unwrap();
+                executes_a_frame(crdt, 1);
             }
         }
-        held
+        held.filter(|_| self.unindexed != Some(phase))
     }
     fn serve_app_manifest(
         &self,
@@ -147,6 +157,17 @@ impl quil_rpc::global_service::ForestServer for DyingArchive {
     ) -> Option<Vec<(Vec<u8>, [u8; 32], u64)>> {
         self.trees.serve_app_manifest(app, phase, root)
     }
+}
+
+/// Commit frame `1 + nth` in `crdt`, which changes phases 0 to 2 of its GLOBAL
+/// tree.
+fn executes_a_frame(crdt: &HypergraphCrdt, nth: u64) {
+    let added = at(100 + nth as u16);
+    let blob = added.data_address[..8].repeat(5);
+    crdt.add_vertex(&added, &blob).unwrap();
+    crdt.add_hyperedge(&added, &blob).unwrap();
+    crdt.remove_vertex(&at(nth as u16)).unwrap();
+    crdt.commit(1 + nth).unwrap();
 }
 
 struct NoFrames;
@@ -188,12 +209,21 @@ pub(super) async fn pull(
     archive: DyingArchive,
     pinned: [u8; 32],
 ) -> quil_types::error::Result<Option<u64>> {
+    pull_pinned(crdt, archive, [&pinned, &[], &[], &[]]).await
+}
+
+/// The same pinned to `pins`, by phase.
+async fn pull_pinned(
+    crdt: &Arc<HypergraphCrdt>,
+    archive: DyingArchive,
+    pins: [&[u8]; 4],
+) -> quil_types::error::Result<Option<u64>> {
     let mut client = connected(archive).await;
     crate::forest_sync::sync_shard_phases_on(
         &mut client,
         crdt.clone(),
         &GLOBAL,
-        [&pinned, &[], &[], &[]],
+        pins,
         false,
         false,
         None,
@@ -661,7 +691,7 @@ async fn adopted_from_an_archive_that_moves_on(lookups: u64) -> bool {
     let adopted = crate::adopt_prover_root::tests::adopts(&rig.db, service, whole, true).await;
     let moved = phases_of(&archive.crdt);
     assert!(
-        moved[0] != target[0] && moved[1] != target[1],
+        (0..3).all(|phase| moved[phase] != target[phase]),
         "SETUP: the archive executed a frame"
     );
     let crdt = rig.restarted().0;
@@ -1307,4 +1337,331 @@ async fn finalized_frames_are_stored_while_execution_waits() {
     );
     assert_eq!(rig.source.last_materialized_frame(), 0, "none executed");
     assert_eq!(repair_anchor(&rig).await.unwrap().synced, Some(1));
+}
+
+/// An archive executes a frame while a node pulls from it, before the first
+/// phase is installed: the phases no header pins are still of the pinned
+/// root's frame, and the repaired archive can serve each of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_from_an_archive_that_moves_on_keeps_to_one_frame() {
+    for header in [false, true] {
+        let rig = Rig::new();
+        let (archive, whole) = ahead(&rig, 8, true);
+        let target = phases_of(&archive.crdt);
+        let mut moving = DyingArchive::alive(&archive.crdt);
+        moving.moves_on = Some((archive.crdt.clone(), AtomicU64::new(1)));
+        let pins: [&[u8]; 4] = match header {
+            true => [&whole, &target[1], &[], &target[3]],
+            false => [&whole, &[], &[], &[]],
+        };
+        let pulled = pull_pinned(&rig.crdt, moving, pins).await;
+        let moved = phases_of(&archive.crdt);
+        assert!(
+            (0..3).all(|phase| moved[phase] != target[phase]),
+            "SETUP: the archive executed a frame"
+        );
+        assert!(
+            matches!(pulled, Ok(Some(_))),
+            "REFUSED_AHEAD: the archive still holds every phase: {pulled:?}"
+        );
+        assert_eq!(
+            phases_of(&rig.crdt),
+            target,
+            "MIXED_PULL: phases of two frames, pinned by a header: {header}"
+        );
+        for (phase, root) in target.into_iter().enumerate() {
+            assert!(
+                root == [0; 32] || rig.crdt.resolve_root(&GLOBAL, phase, root).is_some(),
+                "UNINDEXED: phase {phase} cannot be served as of its frame"
+            );
+        }
+    }
+}
+
+/// A pull nothing pins takes the heads of an archive that executes a frame
+/// between two reads of them: it reads them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unpinned_pull_reads_the_heads_of_one_frame() {
+    let rig = Rig::new();
+    let (archive, whole) = ahead(&rig, 8, true);
+    let mut moving = DyingArchive::alive(&archive.crdt);
+    moving.moves_on_heads = Some((archive.crdt.clone(), AtomicU64::new(1)));
+    let pulled = pull_pinned(&rig.crdt, moving, [&[]; 4]).await;
+    assert!(matches!(pulled, Ok(Some(0))), "GAVE_UP: {pulled:?}");
+    let moved = phases_of(&archive.crdt);
+    assert_ne!(moved[0], whole, "SETUP: the archive executed a frame");
+    assert_eq!(
+        phases_of(&rig.crdt),
+        moved,
+        "MIXED_HEADS: phases of two frames"
+    );
+}
+
+/// An archive that executes a frame at every read is given up, and nothing of
+/// it is installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unpinned_pull_gives_up_an_archive_that_never_stands() {
+    let rig = Rig::new();
+    let (archive, _) = ahead(&rig, 8, true);
+    let before = phases_of(&rig.crdt);
+    let mut moving = DyingArchive::alive(&archive.crdt);
+    moving.moves_on_heads = Some((archive.crdt.clone(), AtomicU64::new(7)));
+    let pulled = pull_pinned(&rig.crdt, moving, [&[]; 4]).await;
+    assert!(matches!(pulled, Ok(None)), "NEVER_STANDS: {pulled:?}");
+    assert_eq!(phases_of(&rig.crdt), before);
+    assert!(!rig.source.prover_tree_unfinished().unwrap());
+}
+
+/// `rig`, its first frame executed, with the state two leaders declare pulled
+/// from `archive` and, if `adopt`, adopted, whatever that archive gave for the
+/// phases a declaration does not name; then restarted, which forgets the
+/// declarations.
+async fn restarted_after_a_declared_pull(
+    rig: &Rig,
+    archive: &Rig,
+    adopt: bool,
+) -> (
+    GlobalFrame,
+    Arc<HypergraphCrdt>,
+    Arc<quil_engine::frame_materializer::FrameMaterializer>,
+) {
+    let first = first_frame(rig);
+    tokio::task::block_in_place(|| rig.source.materialize(&first)).unwrap();
+    let whole = root_of(&archive.crdt);
+    let start = std::time::Instant::now();
+    declares(rig, 1, whole, start);
+    declares(rig, 2, whole, start);
+    let target = chosen(rig, start + FORK_TARGET_AGE).expect("SETUP: the state is due");
+    let anchor = pinned_to(rig, target).await;
+    let pulled = pull(&rig.crdt, DyingArchive::alive(&archive.crdt), whole).await;
+    assert!(matches!(pulled, Ok(Some(_))), "SETUP: {pulled:?}");
+    if adopt {
+        adopt_synced_state(&rig.source, &anchor);
+    }
+    assert_eq!(rig.source.last_materialized_frame(), 1, "SETUP");
+    let (crdt, source) = rig.restarted();
+    (first, crdt, source)
+}
+
+/// A node restarts between the pull of a declared state and the next header.
+/// That header commits other auxiliary phases than the archive gave: the
+/// restarted node finds it out before it executes, and pulls, also when it
+/// stopped before it adopted the pulled state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_does_not_hide_wrong_auxiliary_phases() {
+    for (in_place, adopt) in [(false, true), (true, true), (false, false)] {
+        let rig = Rig::new();
+        let (network, whole) = ahead(&rig, 8, true);
+        let (other, same) = ahead(&rig, 8, false);
+        assert_eq!(same, whole, "SETUP: phase 0 tells nothing");
+        assert_ne!(phases_of(&other.crdt)[1], phases_of(&network.crdt)[1]);
+        let (first, crdt, source) = restarted_after_a_declared_pull(&rig, &other, adopt).await;
+        let second = network.next_frame(&first, Vec::new());
+        rig.clock.put_global_frame(&second, None).unwrap();
+        if in_place {
+            let executed = tokio::task::block_in_place(|| source.materialize(&second)).unwrap();
+            assert!(
+                !executed.prover_root_matched,
+                "UNCHECKED_IN_PLACE: the frame passed on phases its header refutes"
+            );
+            continue;
+        }
+        assert!(
+            tokio::task::block_in_place(|| source.awaits_reconcile(&second)),
+            "UNCHECKED: adopted {adopt}: a frame executes on phases its header refutes"
+        );
+        assert_eq!(
+            prover_tree_pull(Some(&source), true),
+            ProverTreePull::Pull {
+                mismatch_recovery: true,
+                fork: None,
+            }
+        );
+        let anchor = repair_anchor_of(&rig, &source).await.unwrap();
+        let pulled = pull_pinned(&crdt, DyingArchive::alive(&network.crdt), anchor.pins()).await;
+        assert!(matches!(pulled, Ok(Some(_))), "REPAIR_FAILED: {pulled:?}");
+        adopt_synced_state(&source, &anchor);
+        goes_on(&source, &second);
+    }
+}
+
+/// `frame` does not wait, and executes on the state its header commits.
+fn goes_on(source: &quil_engine::frame_materializer::FrameMaterializer, frame: &GlobalFrame) {
+    tokio::task::block_in_place(|| {
+        assert!(
+            !source.awaits_reconcile(frame),
+            "HELD: an honest archive waits for a pull it does not need"
+        );
+        let executed = source.materialize(frame).unwrap();
+        assert!(executed.prover_root_matched);
+    });
+    assert_eq!(source.last_materialized_frame(), 2);
+}
+
+/// The same restart where the archive gave what the header commits, an empty
+/// phase named in either form: the node goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_after_an_honest_pull_goes_on() {
+    for empty in [[0; 32], quil_forest::subtree_proof::EMPTY_ROOT] {
+        let rig = Rig::new();
+        let (network, _) = ahead(&rig, 8, true);
+        let (first, _, source) = restarted_after_a_declared_pull(&rig, &network, true).await;
+        let mut second = network.next_frame(&first, Vec::new());
+        let aux = &mut second.header.as_mut().unwrap().prover_tree_aux_roots;
+        assert!(crate::forest_sync::is_empty_phase_root(&aux[2]), "SETUP");
+        aux[2] = empty.to_vec();
+        rig.clock.put_global_frame(&second, None).unwrap();
+        goes_on(&source, &second);
+    }
+}
+
+/// A restarted node whose receipt says that it executed the tree itself does
+/// not doubt it for an auxiliary root alone; a receipt of an earlier frame
+/// says nothing of the state adopted since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_receipt_of_the_cursor_vouches_for_the_tree() {
+    for adopted in [false, true] {
+        let rig = Rig::new();
+        let first = first_frame(&rig);
+        tokio::task::block_in_place(|| rig.source.materialize(&first)).unwrap();
+        let mut next = rig.next_frame(&first, Vec::new());
+        if adopted {
+            let anchor = RegistrySyncAnchor {
+                root: root_of(&rig.crdt).to_vec(),
+                cursor: None,
+                synced: Some(2),
+                aux: Vec::new(),
+            };
+            rig.clock.put_global_frame(&next, None).unwrap();
+            adopt_synced_state(&rig.source, &anchor);
+            assert_eq!(rig.source.last_materialized_frame(), 2, "SETUP");
+            next = rig.next_frame(&next, Vec::new());
+        }
+        next.header.as_mut().unwrap().prover_tree_aux_roots[0] = vec![7; 32];
+        rig.clock.put_global_frame(&next, None).unwrap();
+        let (_, source) = rig.restarted();
+        assert_eq!(
+            tokio::task::block_in_place(|| source.awaits_reconcile(&next)),
+            adopted,
+            "RECEIPT: the head is adopted: {adopted}"
+        );
+    }
+}
+
+/// The command tells an archive that changed a phase since the frame from one
+/// that keeps no record of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_command_tells_a_changed_phase_from_an_unrecorded_one() {
+    for (unindexed, answer) in [
+        (None, "that changed phase 1"),
+        (Some(1), "does not record which frame its phase 1 is of"),
+    ] {
+        let rig = Rig::new();
+        let (archive, whole) = stopped(&rig).await;
+        let mut serving = DyingArchive::alive(&archive.crdt);
+        let (_, head) =
+            quil_rpc::global_service::ForestServer::resolve_root(&serving, &GLOBAL, 0, whole)
+                .expect("SETUP: the archive holds the root");
+        stored(&rig, head, 7, Vec::new());
+        executes_a_frame(&archive.crdt, 1);
+        serving.unindexed = unindexed;
+        let service = quil_rpc::GlobalRpcServer::new(Arc::new(NoFrames))
+            .with_forest_server(Arc::new(serving));
+        let refused = crate::adopt_prover_root::tests::adopts(&rig.db, service, whole, true)
+            .await
+            .expect_err("a phase that may be of a later frame")
+            .to_string();
+        assert!(refused.contains(answer), "WRONG_REASON: {refused}");
+        assert!(refused.contains("once GLOBAL frames finalize"), "{refused}");
+    }
+}
+
+/// `rig`, its first frame executed, after the pull of the state `forger` alone
+/// declares stopped partway; that frame, that state, and when.
+async fn listed_by_a_forged_state(
+    rig: &Rig,
+    forger: &Rig,
+) -> (GlobalFrame, ForkTarget, std::time::Instant) {
+    let first = first_frame(rig);
+    tokio::task::block_in_place(|| rig.source.materialize(&first)).unwrap();
+    let forged = root_of(&forger.crdt);
+    let start = std::time::Instant::now();
+    declares(rig, 1, forged, start);
+    let now = start + LONE_FORK_TARGET_AGE;
+    let target = chosen(rig, now).expect("SETUP: a lone state is due");
+    let anchor = pinned_to(rig, target.clone()).await;
+    assert_eq!(anchor.root, forged, "SETUP");
+    let dying = DyingArchive::of(&forger.crdt, 1024, 1);
+    assert!(pull(&rig.crdt, dying, forged).await.is_err(), "SETUP");
+    assert!(rig.source.prover_tree_unfinished().unwrap(), "SETUP");
+    (first, target, now)
+}
+
+/// The forger serves its state in the end: the wait ends on the forged tree,
+/// and the next finalized header refutes it before a frame executes on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_state_served_whole_ends_the_wait_until_the_next_header() {
+    let rig = Rig::new();
+    let (forger, forged) = ahead(&rig, 3, false);
+    let (network, _) = ahead(&rig, 8, true);
+    let (first, target, now) = listed_by_a_forged_state(&rig, &forger).await;
+    assert_eq!(chosen(&rig, now + FORK_TARGET_AGE), Some(target.clone()));
+    let anchor = pinned_to(&rig, target).await;
+    let pulled = pull(&rig.crdt, DyingArchive::alive(&forger.crdt), forged).await;
+    assert!(matches!(pulled, Ok(Some(_))), "{pulled:?}");
+    adopt_synced_state(&rig.source, &anchor);
+    assert!(!rig.source.prover_tree_unfinished().unwrap());
+
+    let second = network.next_frame(&first, Vec::new());
+    rig.clock.put_global_frame(&second, None).unwrap();
+    assert!(
+        tokio::task::block_in_place(|| rig.source.awaits_reconcile(&second)),
+        "EXECUTED_ON_FORGED: the header commits another state"
+    );
+    let anchor = repair_anchor(&rig).await.unwrap();
+    let pulled = pull_pinned(&rig.crdt, DyingArchive::alive(&network.crdt), anchor.pins()).await;
+    assert!(matches!(pulled, Ok(Some(_))), "REPAIR_FAILED: {pulled:?}");
+    adopt_synced_state(&rig.source, &anchor);
+    goes_on(&rig.source, &second);
+}
+
+/// The forger withholds the rest: the tree stays partly pulled and the forged
+/// state stays the one pulled, also against one honest leader's word, until
+/// two leaders declare another or a finalized header names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_state_withheld_holds_until_more_leaders_or_a_header() {
+    for by_header in [false, true] {
+        let rig = Rig::new();
+        let (forger, forged) = ahead(&rig, 3, false);
+        let (network, whole) = ahead(&rig, 8, true);
+        let (first, target, now) = listed_by_a_forged_state(&rig, &forger).await;
+        declares(&rig, 2, whole, now);
+        for wait in [LONE_FORK_TARGET_AGE, CONTESTED_FORK_TARGET_AGE] {
+            assert_eq!(
+                chosen(&rig, now + wait),
+                Some(target.clone()),
+                "SETUP: one honest word does not replace it"
+            );
+            let dying = DyingArchive::of(&forger.crdt, 1024, 1);
+            assert!(pull(&rig.crdt, dying, forged).await.is_err());
+            assert!(rig.source.prover_tree_unfinished().unwrap());
+        }
+        let late = now + CONTESTED_FORK_TARGET_AGE + FORK_TARGET_AGE;
+        let second = network.next_frame(&first, Vec::new());
+        let anchor = if by_header {
+            rig.clock.put_global_frame(&second, None).unwrap();
+            repair_anchor(&rig).await.unwrap()
+        } else {
+            declares(&rig, 3, whole, late);
+            let target = chosen(&rig, late).expect("NEVER_ENDS: two leaders agree");
+            pinned_to(&rig, target).await
+        };
+        assert_eq!(anchor.root, whole, "NEVER_ENDS: by a header: {by_header}");
+        let pulled =
+            pull_pinned(&rig.crdt, DyingArchive::alive(&network.crdt), anchor.pins()).await;
+        assert!(matches!(pulled, Ok(Some(_))), "REPAIR_FAILED: {pulled:?}");
+        adopt_synced_state(&rig.source, &anchor);
+        rig.clock.put_global_frame(&second, None).unwrap();
+        goes_on(&rig.source, &second);
+    }
 }

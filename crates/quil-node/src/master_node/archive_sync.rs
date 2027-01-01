@@ -1829,7 +1829,8 @@ impl TreeHold {
                     frame,
                     cursor,
                     waited_secs = since.elapsed().as_secs(),
-                    "GLOBAL execution continues: the prover tree is whole again"
+                    "GLOBAL execution continues: the prover tree is whole again, and the next \
+                     finalized header is checked against it"
                 );
             }
             return Ok(false);
@@ -1850,9 +1851,11 @@ impl TreeHold {
                 source = "archive peers",
                 scope = "this node",
                 action = "none while a pull completes within minutes; if this repeats, check that \
-                          this node reaches other archives and receives GLOBAL frames; if none \
-                          come, stop it and adopt the prover root of an archive that is whole at \
-                          the same head with --adopt-prover-root",
+                          this node reaches other archives and receives GLOBAL frames; the state \
+                          it pulls may be one leader's word that no archive serves whole: a \
+                          finalized header, or more leaders declaring one state, replaces it; \
+                          if neither comes, stop it and adopt the prover root of an archive that \
+                          is whole at the same head with --adopt-prover-root",
                 "GLOBAL execution waits: a prover tree pull runs or stopped partway, and no \
                  frame executes until a pull leaves the tree whole"
             );

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use futures::stream::{self, StreamExt, TryStreamExt};
-use jmt::storage::{LeafNode, Node, NodeKey, TreeReader};
+use jmt::storage::{LeafNode, NibblePath, Node, NodeKey, TreeReader};
 use jmt::{KeyHash, OwnedValue, Version};
 
 use crate::archive_client::{ArchiveClient, ArchiveClientError};
@@ -69,6 +69,28 @@ pub async fn resolve_forest_root(
         async move { client.resolve_root(shard_id, phase, root).await }
     })
     .await
+}
+
+/// The root of `phase`'s tree at `version`, as the archive states it. `None`
+/// when the archive holds no such version.
+pub async fn forest_root_at(
+    client: &ArchiveClient,
+    shard_id: Vec<u8>,
+    phase: u32,
+    version: Version,
+) -> std::result::Result<Option<[u8; 32]>, ArchiveClientError> {
+    let key = borsh::to_vec(&NodeKey::new(version, NibblePath::new(vec![])))
+        .map_err(|_| ArchiveClientError::MissingField("forest root key"))?;
+    let node = retry_forest_read(|| {
+        let (mut client, shard_id, key) = (client.clone(), shard_id.clone(), key.clone());
+        async move { client.get_forest_node(shard_id, phase, key).await }
+    })
+    .await?;
+    match node.map(|node| borsh::from_slice::<Node>(&node)) {
+        None => Ok(None),
+        Some(Ok(node)) => Ok(Some(quil_forest::node_hash(&node))),
+        Some(Err(_)) => Err(ArchiveClientError::MissingField("forest root node")),
+    }
 }
 
 async fn retry_forest_read_within<T, F, Fut>(

@@ -90,6 +90,9 @@ trait PhaseSourceLookup {
         phase: u32,
         root: &[u8; 32],
     ) -> Result<Option<(u64, u64)>>;
+    /// The root of `phase` at `version`, `None` where the archive lacks it.
+    async fn root_at(&mut self, shard: &[u8], phase: u32, version: u64)
+        -> Result<Option<[u8; 32]>>;
 }
 
 #[async_trait::async_trait]
@@ -118,6 +121,22 @@ impl PhaseSourceLookup for ArchiveClient {
         ))
         .await
         .map_err(|e| QuilError::Internal(format!("resolve_root: {e}")))
+    }
+
+    async fn root_at(
+        &mut self,
+        shard: &[u8],
+        phase: u32,
+        version: u64,
+    ) -> Result<Option<[u8; 32]>> {
+        root_read(quil_rpc::forest_sync_reader::forest_root_at(
+            self,
+            shard.to_vec(),
+            phase,
+            version,
+        ))
+        .await
+        .map_err(|e| QuilError::Internal(format!("get_forest_node: {e}")))
     }
 }
 
@@ -236,6 +255,154 @@ async fn unserved_pinned_phase(
         }
     }
     Ok(None)
+}
+
+/// Times the heads of an unpinned pull are read again because the archive
+/// executed a frame between two of the reads.
+const HEAD_READS: usize = 3;
+
+/// What an unpinned phase of the GLOBAL prover tree is pulled from.
+#[derive(Debug, PartialEq)]
+enum Settled {
+    /// As [`resolve_phase_source`] finds it.
+    Unsettled,
+    Empty,
+    Tree {
+        version: u64,
+        root: [u8; 32],
+        global_frame: u64,
+    },
+}
+
+/// The tree a phase's head names, `None` for a phase the source lacks.
+async fn head_tree(
+    source: &mut impl PhaseSourceLookup,
+    shard: &[u8],
+    phase: u32,
+) -> Result<Option<(u64, [u8; 32])>> {
+    let Some((version, root)) = source.head(shard, phase).await? else {
+        return Ok(None);
+    };
+    let root = phase_anchor(&root)?
+        .ok_or_else(|| QuilError::InvalidArgument("peer forest head has no root".into()))?;
+    Ok(Some((version, root)))
+}
+
+/// Settle, before phase 0 installs, what each phase of the GLOBAL prover tree
+/// that `expected` does not pin is pulled from, so that all belong to the
+/// frame of phase 0. A source executes frames while it is pulled from: a head
+/// read after phase 0 installed can be a later frame's, and no header commits
+/// phase 2 to tell. `None` when this source cannot give such a set.
+async fn settle_unpinned_phases(
+    source: &mut impl PhaseSourceLookup,
+    shard: &[u8],
+    expected: [&[u8]; 4],
+) -> Result<Option<[Settled; 4]>> {
+    for _ in 0..HEAD_READS {
+        let mut settled = [const { Settled::Unsettled }; 4];
+        let first = match phase_anchor(expected[0])? {
+            Some(root) if is_empty_phase_root(&root) => return Ok(Some(settled)),
+            Some(root) => source
+                .resolve(shard, 0, &root)
+                .await?
+                .map(|(version, frame)| (version, root, Some(frame))),
+            None => head_tree(source, shard, 0)
+                .await?
+                .map(|(version, root)| (version, root, None)),
+        };
+        // `resolve_phase_source` refuses a phase 0 the source lacks.
+        let Some((version, root, frame)) = first else {
+            return Ok(Some(settled));
+        };
+        settled[0] = Settled::Tree {
+            version,
+            root,
+            global_frame: frame.unwrap_or(0),
+        };
+        for phase in 1u32..4 {
+            if expected[phase as usize].is_empty() {
+                settled[phase as usize] = match head_tree(source, shard, phase).await? {
+                    None => Settled::Empty,
+                    Some((version, root)) => Settled::Tree {
+                        version,
+                        root,
+                        global_frame: 0,
+                    },
+                };
+            }
+        }
+        // Still at phase 0's root after the heads were read: no frame came
+        // between.
+        if head_tree(source, shard, 0)
+            .await?
+            .is_some_and(|(_, head)| head == root)
+        {
+            return Ok(Some(settled));
+        }
+        let Some(frame) = frame else { continue };
+        for phase in 1u32..4 {
+            let settled = &mut settled[phase as usize];
+            if let Settled::Tree { version, root, .. } = *settled {
+                let Some(older) = phase_as_of(source, shard, phase, (version, root), frame).await?
+                else {
+                    return Ok(None);
+                };
+                *settled = older;
+            }
+        }
+        return Ok(Some(settled));
+    }
+    Ok(None)
+}
+
+/// The version of `phase` that `frame` left, of a source whose head is `head`
+/// and may be later. Each version is one frame's, so the last one no later
+/// than `frame` is found by halving, from the head back. `None` when the
+/// source no longer holds it or cannot tell.
+///
+/// A version with no frame on record counts as no later than `frame`: each
+/// executed frame records its versions, so that one was synced or its record
+/// is pruned.
+async fn phase_as_of(
+    source: &mut impl PhaseSourceLookup,
+    shard: &[u8],
+    phase: u32,
+    head: (u64, [u8; 32]),
+    frame: u64,
+) -> Result<Option<Settled>> {
+    let tree = |(version, root)| Settled::Tree {
+        version,
+        root,
+        global_frame: 0,
+    };
+    match source.resolve(shard, phase, &head.1).await? {
+        Some((_, changed)) if changed > frame => {}
+        _ => return Ok(Some(tree(head))),
+    }
+    // `later` is later than `frame`; no version below `first` is.
+    let (mut first, mut later, mut step) = (0, head.0, 1u64);
+    while first < later {
+        let mid = (first + (later - first) / 2).max(later.saturating_sub(step));
+        step = step.saturating_mul(2);
+        let changed = match source.root_at(shard, phase, mid).await? {
+            None => None,
+            Some(root) => source.resolve(shard, phase, &root).await?,
+        };
+        match changed {
+            Some((version, changed)) if changed > frame && version <= mid => later = mid,
+            Some((version, changed)) if changed <= frame && version >= mid => first = mid + 1,
+            None => first = mid + 1,
+            // The record is of another version with this root.
+            Some(_) => return Ok(None),
+        }
+    }
+    let Some(version) = later.checked_sub(1) else {
+        return Ok(Some(Settled::Empty));
+    };
+    Ok(source
+        .root_at(shard, phase, version)
+        .await?
+        .map(|root| tree((version, root))))
 }
 
 /// The source holds nothing in `phase`: in step when the local tree is empty
@@ -1255,8 +1422,9 @@ pub async fn sync_subtree_one_phase(
 /// Sync a SINGLE-shard forest tree (all four phases + blobs) from `addr`,
 /// anchoring ONLY phase 0 to `expected_va_root` (empty ⇒ trust the peer's latest
 /// snapshot). A thin wrapper over [`sync_shard_phases_verified`]: phases 1-3 are
-/// the peer's word. A header of the global prover tree (`[0xff; 32]`) commits
-/// phases 1 and 3 too: a pull pinned to one uses [`prover_tree_pins`]. Returns `Some(global_frame)`
+/// the peer's word, those of the prover tree as of phase 0's frame. A header of
+/// the global prover tree (`[0xff; 32]`) commits phases 1 and 3 too: a pull
+/// pinned to one uses [`prover_tree_pins`]. Returns `Some(global_frame)`
 /// (the frame the verified state is at, for cursor pinning) or `None` (retry).
 pub async fn sync_single_shard_verified(
     addr: &str,
@@ -1331,7 +1499,8 @@ pub async fn sync_prover_tree_paced(
 /// empty/unchanged tree (its root was never separately committed) — sync the head;
 /// any other miss fails, except that a phase of the prover tree this node already
 /// holds at its anchor needs no peer. The prover tree's anchored auxiliary phases
-/// are looked up before phase 0 installs.
+/// are looked up before phase 0 installs, and its unanchored ones are pulled as
+/// the peer held them at phase 0's frame, whatever it executes meanwhile.
 pub async fn sync_shard_phases_verified(
     addr: &str,
     falcon_signing_key: &[u8],
@@ -1434,6 +1603,16 @@ pub(crate) async fn sync_shard_phases_on(
             "this archive cannot serve the shard tree this node needs; trying another archive");
         return Ok(Err(Failure::NotHeld));
     }
+    let mut settled = [const { Settled::Unsettled }; 4];
+    if prover.is_some() {
+        let Some(found) = settle_unpinned_phases(&mut client, shard_id, expected).await? else {
+            info!(shard = %hex::encode(shard_id), anchor = %hex::encode(expected[0]),
+                reason = "the archive executed frames meanwhile and cannot give every phase as of one frame",
+                "this archive cannot serve the shard tree this node needs; trying another archive");
+            return Ok(Err(Failure::NotHeld));
+        };
+        settled = found;
+    }
     for phase in 0u32..4 {
         let exp = expected[phase as usize];
         if pinned_only && exp.is_empty() {
@@ -1444,8 +1623,25 @@ pub(crate) async fn sync_shard_phases_on(
             empty_subtree_phase(&crdt, shard_id, shard_id, phase, Vec::new(), install).await?;
             continue;
         }
-        let Some(source) = resolve_phase_source(&mut client, &crdt, shard_id, phase, exp).await?
-        else {
+        let source = match std::mem::replace(&mut settled[phase as usize], Settled::Unsettled) {
+            Settled::Tree {
+                version,
+                root,
+                global_frame,
+            } => Some(PhaseSource::Tree {
+                version,
+                root,
+                global_frame,
+            }),
+            Settled::Empty => {
+                let reason = "the archive holds no such phase";
+                empty_source(&crdt, shard_id, phase, reason).await?
+            }
+            Settled::Unsettled => {
+                resolve_phase_source(&mut client, &crdt, shard_id, phase, exp).await?
+            }
+        };
+        let Some(source) = source else {
             // The caller tries another archive, or retries at its next pass,
             // and logs its own outcome.
             let (failure, reason) = match phase_anchor(exp) {
@@ -1506,17 +1702,17 @@ pub(crate) async fn sync_shard_phases_on(
         )
         .await?;
         reached[phase as usize] = got;
-        if !exp.is_empty() {
-            if got.as_slice() != exp {
-                warn!(
-                    phase,
-                    shard = %hex::encode(shard_id),
-                    got = %hex::encode(got),
-                    expected = %hex::encode(exp),
-                    "phase root != anchor after root-addressed pull — not committing",
-                );
-                return Ok(Err(Failure::Invalid));
-            }
+        if !exp.is_empty() && got.as_slice() != exp {
+            warn!(
+                phase,
+                shard = %hex::encode(shard_id),
+                got = %hex::encode(got),
+                expected = %hex::encode(exp),
+                "phase root != anchor after root-addressed pull — not committing",
+            );
+            return Ok(Err(Failure::Invalid));
+        }
+        if !exp.is_empty() || prover.is_some() {
             // Index the just-synced anchor into this node's root→version map so it
             // can later SERVE `resolve_root` for it. The sync install path does not
             // touch the index `commit_inner` maintains, so without this a node that
@@ -1526,7 +1722,7 @@ pub(crate) async fn sync_shard_phases_on(
             // phase 0's resolved global frame (the same header frame for phases 1-3);
             // 0 ⇒ unanchored/bootstrap ⇒ nothing to index against a frame.
             if pinned_frame != 0 {
-                crdt.index_synced_root(shard_id, phase as usize, exp, pinned_frame)?;
+                crdt.index_synced_root(shard_id, phase as usize, &got, pinned_frame)?;
             }
         }
         if let Some(install) = install {
@@ -1925,6 +2121,106 @@ mod tests {
             self.resolve_calls += 1;
             Ok(self.resolved)
         }
+        async fn root_at(&mut self, _: &[u8], _: u32, _: u64) -> Result<Option<[u8; 32]>> {
+            unreachable!("a single phase's source is no older version")
+        }
+    }
+
+    /// A phase of a source by version: each version's root, `None` where it is
+    /// pruned, and the version and frame on record for a root.
+    struct History {
+        roots: Vec<Option<u8>>,
+        recorded: Vec<(u8, (u64, u64))>,
+        reads: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl PhaseSourceLookup for History {
+        async fn head(&mut self, _: &[u8], _: u32) -> Result<Option<(u64, Vec<u8>)>> {
+            unreachable!("the head is given")
+        }
+        async fn resolve(
+            &mut self,
+            _: &[u8],
+            _: u32,
+            root: &[u8; 32],
+        ) -> Result<Option<(u64, u64)>> {
+            let of_root = |(recorded, _): &&(u8, _)| [*recorded; 32] == *root;
+            Ok(self.recorded.iter().find(of_root).map(|(_, at)| *at))
+        }
+        async fn root_at(&mut self, _: &[u8], _: u32, version: u64) -> Result<Option<[u8; 32]>> {
+            self.reads += 1;
+            Ok(self.roots[version as usize].map(|root| [root; 32]))
+        }
+    }
+
+    /// The version a source that moved on gives for a phase as of frame 10.
+    #[tokio::test]
+    async fn a_phase_is_taken_as_of_the_frame() {
+        // Version `v` holds root `v + 1`, recorded at the frame given.
+        let history = |frames: &[u64]| History {
+            roots: (1..=frames.len() as u8).map(Some).collect(),
+            recorded: (1u8..).zip((0u64..).zip(frames.iter().copied())).collect(),
+            reads: 0,
+        };
+        let as_of = |mut source: History| async move {
+            let version = source.roots.len() as u64 - 1;
+            let root = [source.roots[version as usize].unwrap(); 32];
+            let found = phase_as_of(&mut source, &PROVER_SHARD, 2, (version, root), 10).await;
+            (found.unwrap(), source.reads)
+        };
+        let tree = |version: u64| {
+            Some(Settled::Tree {
+                version,
+                root: [version as u8 + 1; 32],
+                global_frame: 0,
+            })
+        };
+        assert_eq!(
+            as_of(history(&[3, 10])).await,
+            (tree(1), 0),
+            "AT_FRAME: the frame's own version"
+        );
+        assert_eq!(as_of(history(&[3, 10, 11])).await.0, tree(1));
+        assert_eq!(as_of(history(&[3, 7, 11, 12, 13, 14])).await.0, tree(1));
+        assert_eq!(
+            as_of(history(&[11, 12, 13])).await.0,
+            Some(Settled::Empty),
+            "BEGAN_LATER: the phase held nothing at the frame"
+        );
+
+        let mut synced = history(&[3, 10]);
+        synced.recorded.pop();
+        assert_eq!(
+            as_of(synced).await.0,
+            tree(1),
+            "UNRECORDED_HEAD: no frame since changed it"
+        );
+        let mut synced = history(&[3, 10, 11, 12]);
+        synced.recorded.remove(1);
+        assert_eq!(
+            as_of(synced).await.0,
+            tree(1),
+            "UNRECORDED: before the first record"
+        );
+
+        let mut pruned = history(&[3, 10, 11, 12]);
+        pruned.roots[0] = None;
+        pruned.roots[1] = None;
+        assert_eq!(as_of(pruned).await.0, None, "PRUNED: the version is gone");
+
+        let mut again = history(&[3, 10, 11, 12, 13]);
+        again.roots[1] = Some(4);
+        assert_eq!(
+            as_of(again).await.0,
+            None,
+            "SAME_ROOT: the record is of a later version with this root"
+        );
+
+        let long: Vec<u64> = (0..200).collect();
+        let (found, reads) = as_of(history(&long)).await;
+        assert_eq!(found, tree(10));
+        assert!(reads <= 2 * 8 + 1, "LINEAR: {reads} reads of 200 versions");
     }
 
     /// An in-memory tree.

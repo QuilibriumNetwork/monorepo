@@ -14,13 +14,15 @@
 //! The root must be the state after this store's head frame (the peer's
 //! `resolve_root` frame must equal the head), so a repair cannot move the store
 //! to another frame's state. All four phases are pinned to the peer's at that
-//! frame; a peer that has changed another phase since is refused before
-//! anything is written. Only the prover shard changes; the cursor, frames and
-//! every other shard stay.
+//! frame; a peer that has changed another phase since, or cannot tell whether
+//! it has, is refused before anything is written. Only the prover shard
+//! changes; the cursor, frames and every other shard stay.
 //!
 //! It is also the way out for an archive whose own pull of that tree stopped
 //! partway while no GLOBAL frame or proposal names the state to pull: this pull
-//! ends whole, so the tree is no longer listed as partly pulled.
+//! ends whole, so the tree is no longer listed as partly pulled. Once a GLOBAL
+//! frame over its cursor finalizes, that frame's header names the state, and
+//! the running node repairs the tree itself.
 //!
 //! - Without `--adopt-commit` nothing is written: the root is pulled into
 //!   memory and every record and phase that would change is listed.
@@ -198,8 +200,11 @@ async fn adopt(
                 .resolve_root(PROVER_SHARD.to_vec(), index as u32, root.to_vec())
                 .await
                 .map_err(|e| anyhow::anyhow!("resolve_root phase {index} on {}: {e}", args.from))?;
-            if committed.is_none_or(|(_, changed)| changed > frame) {
-                anyhow::bail!("{} has executed frames since frame {frame} that changed phase {index}; nothing written. Adopt from an archive stopped at frame {frame}", args.from);
+            const OTHERWISE: &str = "or, once GLOBAL frames finalize, start the node: their headers name the state to pull and it repairs the tree itself";
+            match committed {
+                None => anyhow::bail!("{} has executed frames since frame {frame} and does not record which frame its phase {index} is of; nothing written. Adopt from another archive, {OTHERWISE}", args.from),
+                Some((_, changed)) if changed > frame => anyhow::bail!("{} has executed frames since frame {frame} that changed phase {index}; nothing written. Adopt from an archive stopped at frame {frame}, {OTHERWISE}", args.from),
+                Some(_) => {}
             }
         }
     }
