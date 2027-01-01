@@ -20486,7 +20486,7 @@ impl LongHold {
 /// waits before this node proposes it again: this long after the first
 /// proposal, twice as long after each later one, at most [`MAX_PROOF_HOLD`].
 const FIRST_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
-/// The pauses kept per shard, the oldest leaving first.
+/// The pauses kept per shard: an ended one leaves first, then the oldest.
 const PAUSES_PER_SHARD: usize = 64;
 
 /// The proposals of a long bundle one shard's leaders made, as this node saw
@@ -20566,11 +20566,14 @@ impl LongHolds {
         }
         let of_shard = || self.paused.iter().filter(|((shard, _), _)| shard == filter);
         if of_shard().count() >= PAUSES_PER_SHARD {
-            let oldest = of_shard()
-                .min_by_key(|((_, digest), pause)| (pause.from, *digest))
+            let leaving = of_shard()
+                .min_by_key(|((_, digest), pause)| {
+                    let runs = now < pause.from + pause.length;
+                    (runs, pause.from, *digest)
+                })
                 .map(|(key, _)| key.clone());
-            if let Some(oldest) = oldest {
-                self.paused.remove(&oldest);
+            if let Some(leaving) = leaving {
+                self.paused.remove(&leaving);
             }
         }
         let pause = Pause {
