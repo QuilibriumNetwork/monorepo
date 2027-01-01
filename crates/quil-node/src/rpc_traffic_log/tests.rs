@@ -252,6 +252,43 @@ async fn the_scan_line_counts_callers_and_names_none() {
     }
 }
 
+/// Each per-caller figure is logged under its own name.
+#[test]
+fn the_scan_line_has_the_per_caller_figures() {
+    let report = ScanReport {
+        callers: 10,
+        bytes_per_caller_p50: 5_000,
+        bytes_per_caller_p90: 9_000,
+        bytes_per_caller_max: 50_000,
+        delayed_pages: 5,
+        delayed_bytes: 60_000,
+        delay: Duration::from_secs(12),
+        delay_max: Duration::from_millis(4_500),
+        callers_delayed: 2,
+        ..Default::default()
+    };
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || log_scans(&report, 0, EVERY));
+    let line = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    println!("{line}");
+    assert_eq!(line.lines().count(), 1, "more than one line: {line}");
+    for figure in [
+        " callers=10 ",
+        " bytes_per_caller_p50=5000 ",
+        " bytes_per_caller_p90=9000 ",
+        " bytes_per_caller_max=50000 ",
+        " delay_s=12 ",
+        " delay_max_s=4.5 ",
+        " callers_delayed=2 ",
+    ] {
+        assert!(line.contains(figure), "no{figure}in {line}");
+    }
+}
+
 /// The line of the busiest forest reader, as an operator sees it: every
 /// count, and nothing that names the reader.
 #[test]
