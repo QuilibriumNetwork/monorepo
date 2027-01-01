@@ -359,8 +359,9 @@ impl ShardInstall {
     /// Read the state the sync starts from, once it is the only sync of this
     /// tree ([`tree_sync_turn`]): what another one installed before is not a
     /// frame's. Refused if a frame materialized since the pinned state was
-    /// checked.
-    pub(crate) fn begin(&self) -> Result<()> {
+    /// checked, or if the sync removes leaves of a range wider than the shard
+    /// and another shard has frames in it by now: they are past that state.
+    pub(crate) async fn begin(&self) -> Result<()> {
         let Some((_, since)) = &self.guards else {
             return Ok(());
         };
@@ -376,15 +377,31 @@ impl ShardInstall {
             })
         });
         let now = ShardHeight::read(&self.crdt, &since.filter)?;
-        if now == *since {
+        if now != *since {
+            return Err(QuilError::ExecutionUnavailable(format!(
+                "{} from frame {} to frame {} of the shard itself before the install began; retry \
+                 from a current checkpoint",
+                quil_hypergraph::crdt::SYNC_PHASE_ADVANCED,
+                since.frame,
+                now.frame
+            )));
+        }
+        if !self.removes || self.filter == since.filter {
+            return Ok(());
+        }
+        let (crdt, shard, range) = (self.crdt.clone(), since.filter.clone(), self.filter.clone());
+        let alone = tokio::task::spawn_blocking(move || {
+            quil_engine::worker_payload_eviction::only_shard_within(&crdt, &shard, &range)
+        })
+        .await
+        .map_err(|e| QuilError::Internal(format!("shards held: {e}")))??;
+        if alone {
             return Ok(());
         }
         Err(QuilError::ExecutionUnavailable(format!(
-            "{} from frame {} to frame {} of the shard itself before the install began; retry from \
-             a current checkpoint",
-            quil_hypergraph::crdt::SYNC_PHASE_ADVANCED,
-            since.frame,
-            now.frame
+            "{} by frames of another shard in the range to install before the install began; the \
+             next attempt keeps their leaves",
+            quil_hypergraph::crdt::SYNC_PHASE_ADVANCED
         )))
     }
 
@@ -533,11 +550,17 @@ pub(crate) async fn empty_subtree_phase(
         )));
     }
     // A tree emptied leaf by leaf does not read as one never committed. The
-    // wipe refuses a tree a frame wrote to since.
-    if whole && root == [0; 32] && left != root {
+    // wipe refuses a tree a frame wrote to since. One that already reads so
+    // may be left of a wipe that stopped before its cleanup, which ends here.
+    if whole && root == [0; 32] {
+        let wiped = left == root;
         let (c, sid) = (crdt.clone(), app.to_vec());
         tokio::task::spawn_blocking(move || {
-            c.wipe_shard_phase(&sid, phase as usize, EMPTY_PHASE_ROOT)
+            if wiped {
+                c.resume_empty_shard_phase_wipe(&sid, phase as usize, root)
+            } else {
+                c.wipe_shard_phase(&sid, phase as usize, EMPTY_PHASE_ROOT)
+            }
         })
         .await
         .map_err(|e| QuilError::Internal(format!("phase wipe task: {e}")))??;
@@ -1293,7 +1316,7 @@ pub(crate) async fn sync_shard_phases_on(
     }
     let _turn = tree_sync_turn(&crdt, shard_id).await;
     if let Some(install) = install {
-        install.begin()?;
+        install.begin().await?;
     }
     let mut client = client.clone();
     let handle = tokio::runtime::Handle::current();
@@ -1495,6 +1518,52 @@ mod tests {
         );
         let snapshot = quil_store::RocksHypergraphSnapshot::capture(db.inner()).unwrap();
         assert!(quil_store::coin_changes::snapshot_cursor(&snapshot, &[3; 32]).is_ok());
+    }
+
+    /// The same crash under an application shard's phase: the next install
+    /// that pins it empty finishes the cleanup, for the phase reads empty and
+    /// no wipe runs again.
+    #[tokio::test]
+    async fn an_install_of_an_empty_phase_ends_the_wipe_that_stopped_in_it() {
+        use quil_types::store::HypergraphStore;
+        let app = [6u8; 32];
+        let db = quil_store::RocksDb::open_in_memory_with_coin_changes(true).unwrap();
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let stale = [0x7b; 32];
+        let txn = store.new_transaction(false).unwrap();
+        store
+            .put_root_version(txn.as_ref(), "vertex", "removes", &app, &stale, 1, 1)
+            .unwrap();
+        txn.commit().unwrap();
+        let scope = [b"wipe/".as_slice(), &app, &[1]].concat();
+        quil_store::coin_changes::begin_install(&db.inner(), &scope).unwrap();
+        let crdt = Arc::new(quil_hypergraph::HypergraphCrdt::new(
+            store.clone(),
+            Arc::new(quil_tries::ShaInclusionProver),
+        ));
+        crdt.set_unified_tree(true);
+        crdt.set_forest(quil_forest::Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        assert_eq!(crdt.current_forest_phase_root(&app, 1).unwrap(), [0; 32]);
+        let roots = vec![vec![0; 32]; 4];
+        let install = ShardInstall::prepare(&crdt, &app, &roots, true, None).unwrap();
+        install.begin().await.unwrap();
+        empty_subtree_phase(&crdt, &app, &app, 1, Vec::new(), &install)
+            .await
+            .unwrap();
+        assert!(
+            !store.is_coin_changes_installing(&scope).unwrap(),
+            "STOPPED-WIPE-LEFT: its scope still holds coin changes back"
+        );
+        assert_eq!(
+            store
+                .get_root_version("vertex", "removes", &app, &stale)
+                .unwrap(),
+            None,
+            "STOPPED-WIPE-LEFT: a wiped root still resolves"
+        );
     }
 
     #[tokio::test]

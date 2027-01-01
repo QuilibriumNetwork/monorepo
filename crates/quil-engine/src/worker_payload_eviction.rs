@@ -82,7 +82,9 @@ impl From<QuilError> for Refusal {
 }
 
 const INTERRUPTED_SYNC: &str = "application has an interrupted sync";
-const RUNNING_INSTALL: &str = "an install that reaches outside the served scopes runs";
+/// Why an eviction outside the served scopes is refused while a wider install
+/// runs ([`quil_hypergraph::HypergraphCrdt::install_outside`]).
+pub const RUNNING_INSTALL: &str = "an install that reaches outside the served scopes runs";
 
 /// One `(phase, bit path)` scope of an interrupted-sync marker.
 type SyncScope = (u8, Vec<bool>);
@@ -1501,9 +1503,11 @@ mod tests {
                 let evicted = evict_outside(&target, &served());
                 let confined = target.confine_forest(&served(), 1);
                 assert!(
-                    evicted.is_err() && confined.is_ok_and(|c| c.commits + c.nodes == 0),
+                    confined.is_ok_and(|c| c.commits + c.nodes == 0),
                     "INSTALL-CUT: the pass dropped what the install wrote"
                 );
+                let refused = evicted.unwrap_err().to_string();
+                assert!(refused.contains(RUNNING_INSTALL), "{refused}");
             }
             match target.apply_sync_chunk(&mut sync, &[vec![key[0]; 48]]) {
                 Ok(()) => chunks += 1,

@@ -1143,6 +1143,31 @@ pub async fn take_up_shard<F>(
 where
     F: FnOnce(u64) -> quil_types::proto::global::AppShardFrame,
 {
+    shard_engine(filter, manager, clock, global, frame_prover)
+        .take_up(network)
+        .await
+}
+
+/// Whether a worker's shard engine for `filter`, started over the stores of
+/// `manager` and `clock`, opens its propose/vote gate.
+pub fn opens_vote_gate(
+    filter: Vec<u8>,
+    manager: std::sync::Arc<quil_execution::ExecutionEngineManager>,
+    clock: std::sync::Arc<dyn quil_types::store::ClockStore>,
+    global: std::sync::Arc<quil_hypergraph::HypergraphCrdt>,
+    frame_prover: std::sync::Arc<dyn quil_types::crypto::FrameProver>,
+) -> bool {
+    shard_engine(filter, manager, clock, global, frame_prover).opens_gate()
+}
+
+/// A worker's shard engine over the given stores, not running.
+fn shard_engine(
+    filter: Vec<u8>,
+    manager: std::sync::Arc<quil_execution::ExecutionEngineManager>,
+    clock: std::sync::Arc<dyn quil_types::store::ClockStore>,
+    global: std::sync::Arc<quil_hypergraph::HypergraphCrdt>,
+    frame_prover: std::sync::Arc<dyn quil_types::crypto::FrameProver>,
+) -> crate::app_engine::AppConsensusEngine {
     use std::sync::Arc;
     let (events, _received) = tokio::sync::mpsc::unbounded_channel();
     let private = [7; 57];
@@ -1172,7 +1197,7 @@ where
         unified_cutover_hook: None,
     };
     let (engine, _handle) = crate::app_engine::AppConsensusEngine::new(1, filter, deps, events);
-    engine.take_up(network).await
+    engine
 }
 
 /// The forest confinement of a payload eviction, once a worker bound to

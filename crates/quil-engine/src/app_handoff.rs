@@ -2951,7 +2951,9 @@ pub struct InheritedBase {
     /// The origins' sealed state ([`origin_anchors`]); empty when any part
     /// has no certified roots.
     pub anchors: Vec<(Vec<u8>, [[u8; 32]; 4])>,
-    /// This member's committed state is the origins' sealed state.
+    /// This member's committed state is the origins' sealed state. A worker
+    /// with an unfinished install over the shard reads `false` here whatever
+    /// its roots are (`AppConsensusEngine::inherited_base`).
     pub state_held: bool,
     /// This member holds the filter's frame at the base, its clock head there
     /// or on the session's own frames past it.
@@ -2966,8 +2968,8 @@ impl InheritedBase {
         self.state_held && self.frame_held
     }
 
-    /// Whether GLOBAL sealed roots for all of the state, and this member's
-    /// differ from them.
+    /// Whether GLOBAL sealed roots for all of the state, and this member does
+    /// not hold the state they name.
     pub fn state_refused(&self) -> bool {
         !self.anchors.is_empty() && !self.state_held
     }
