@@ -243,7 +243,8 @@ fn at(i: u16) -> quil_hypergraph::Location {
 }
 
 /// Another archive of `rig`'s network, whose GLOBAL tree also holds `count`
-/// records and, with `removes`, has one of them removed; and its root.
+/// records and, with `removes`, has one of them removed and an edge at it; and
+/// its root.
 fn ahead(rig: &Rig, count: u16, removes: bool) -> (Rig, [u8; 32]) {
     let archive = rig.twin();
     for i in 0..count {
@@ -254,6 +255,8 @@ fn ahead(rig: &Rig, count: u16, removes: bool) -> (Rig, [u8; 32]) {
     }
     if removes {
         archive.crdt.remove_vertex(&at(0)).unwrap();
+        let blob = at(0).data_address[..8].repeat(5);
+        archive.crdt.add_hyperedge(&at(0), &blob).unwrap();
     }
     archive.crdt.commit(1).unwrap();
     let root = root_of(&archive.crdt);
@@ -1376,6 +1379,93 @@ async fn a_pull_from_an_archive_that_moves_on_keeps_to_one_frame() {
             );
         }
     }
+}
+
+/// Commit `frame` in `crdt`, which adds record `i` to its GLOBAL tree and leaves
+/// every phase but the first as it is.
+fn executes_a_frame_of_one_phase(crdt: &HypergraphCrdt, i: u16, frame: u64) {
+    let blob = at(i).data_address[..8].repeat(5);
+    crdt.add_vertex(&at(i), &blob).unwrap();
+    crdt.commit(frame).unwrap();
+}
+
+/// An archive and the network, `rig`'s, which executed the same frames, the
+/// last of them with no change to phase 2, and the roots they left.
+async fn in_step(rig: &Rig) -> (Rig, Rig, [[u8; 32]; 4]) {
+    let (network, whole) = ahead(rig, 8, true);
+    let archive = rig.twin();
+    // After a whole pull, the next one does not write an equal phase again.
+    let pulled = pull(&archive.crdt, DyingArchive::alive(&network.crdt), whole).await;
+    assert!(matches!(pulled, Ok(Some(_))), "SETUP: {pulled:?}");
+    for crdt in [&network.crdt, &archive.crdt] {
+        executes_a_frame(crdt, 1);
+        executes_a_frame_of_one_phase(crdt, 300, 3);
+    }
+    let left = phases_of(&network.crdt);
+    assert_eq!(phases_of(&archive.crdt), left, "SETUP: in step");
+    (network, archive, left)
+}
+
+/// `archive`, which executed another frame 4 than `network`, pulls its tree.
+async fn repaired(archive: &Rig, network: &Rig) {
+    executes_a_frame_of_one_phase(&archive.crdt, 302, 4);
+    let whole = root_of(&network.crdt);
+    let pulled = pull(&archive.crdt, DyingArchive::alive(&network.crdt), whole).await;
+    assert!(matches!(pulled, Ok(Some(4))), "SETUP: {pulled:?}");
+    assert_eq!(phases_of(&archive.crdt), phases_of(&network.crdt), "SETUP");
+}
+
+/// An archive repairs itself at a frame that left phases 1 and 2 alone: they
+/// stay of the frame that changed them, and it serves the frame before its
+/// repair whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repaired_archive_keeps_the_frame_of_an_unchanged_phase() {
+    for header in [false, true] {
+        let rig = Rig::new();
+        let (network, archive, target) = in_step(&rig).await;
+        executes_a_frame_of_one_phase(&network.crdt, 301, 4);
+        repaired(&archive, &network).await;
+        assert_eq!(phases_of(&archive.crdt)[1..], target[1..], "SETUP");
+        let pins: [&[u8]; 4] = match header {
+            true => [&target[0], &target[1], &[], &target[3]],
+            false => [&target[0], &[], &[], &[]],
+        };
+        let pulled = pull_pinned(&rig.crdt, DyingArchive::alive(&archive.crdt), pins).await;
+        assert!(
+            matches!(pulled, Ok(Some(3))),
+            "REFUSED_REPAIRED: the archive holds every phase: {pulled:?}"
+        );
+        assert_eq!(
+            phases_of(&rig.crdt),
+            target,
+            "RESTAMPED: a phase misses its last change, pinned by a header: {header}"
+        );
+    }
+}
+
+/// An archive installs the phase its repair changes in two chunks: the tree
+/// between them is no frame's, and a pull pinned to the frame before is
+/// refused with nothing installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_between_two_chunks_of_a_repair_is_not_pulled() {
+    let rig = Rig::new();
+    let (network, archive, target) = in_step(&rig).await;
+    let version = || archive.crdt.serve_forest_head(&GLOBAL, 2).unwrap().0;
+    let stood = version();
+    for i in 0..TWO_CHUNKS {
+        let edge = at(1000 + i);
+        let blob = edge.data_address[..8].repeat(5);
+        network.crdt.add_hyperedge(&edge, &blob).unwrap();
+    }
+    executes_a_frame_of_one_phase(&network.crdt, 301, 4);
+    repaired(&archive, &network).await;
+    assert_eq!(version(), stood + 2, "SETUP: two chunks");
+
+    let before = phases_of(&rig.crdt);
+    let pulled = pull(&rig.crdt, DyingArchive::alive(&archive.crdt), target[0]).await;
+    assert!(matches!(pulled, Ok(None)), "PARTIAL_CHUNK: {pulled:?}");
+    assert_eq!(phases_of(&rig.crdt), before);
+    assert!(!rig.source.prover_tree_unfinished().unwrap());
 }
 
 /// A pull nothing pins takes the heads of an archive that executes a frame

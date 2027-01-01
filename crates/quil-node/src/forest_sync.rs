@@ -360,9 +360,12 @@ async fn settle_unpinned_phases(
 /// than `frame` is found by halving, from the head back. `None` when the
 /// source no longer holds it or cannot tell.
 ///
-/// A version with no frame on record counts as no later than `frame`: each
-/// executed frame records its versions, so that one was synced or its record
-/// is pruned.
+/// Each executed frame records its versions. One with no frame on record was
+/// synced, or its record is pruned: as the head it is taken, for no frame
+/// changed it since. Below a later version it is refused, for a sync leaves
+/// one per chunk, and the tree between two chunks is no frame's. So is a phase
+/// whose first version is later: a sync can have written that version, and
+/// then it does not tell that the phase was empty before.
 async fn phase_as_of(
     source: &mut impl PhaseSourceLookup,
     shard: &[u8],
@@ -379,30 +382,33 @@ async fn phase_as_of(
         Some((_, changed)) if changed > frame => {}
         _ => return Ok(Some(tree(head))),
     }
-    // `later` is later than `frame`; no version below `first` is.
+    // `later` is later than `frame`; no version on record below `first` is.
+    // `below` is the tree before `first`, if it is on record.
     let (mut first, mut later, mut step) = (0, head.0, 1u64);
+    let mut below = None;
     while first < later {
         let mid = (first + (later - first) / 2).max(later.saturating_sub(step));
         step = step.saturating_mul(2);
-        let changed = match source.root_at(shard, phase, mid).await? {
+        let root = source.root_at(shard, phase, mid).await?;
+        let changed = match &root {
             None => None,
-            Some(root) => source.resolve(shard, phase, &root).await?,
+            Some(root) => source.resolve(shard, phase, root).await?,
         };
         match changed {
             Some((version, changed)) if changed > frame && version <= mid => later = mid,
-            Some((version, changed)) if changed <= frame && version >= mid => first = mid + 1,
-            None => first = mid + 1,
+            Some((version, changed)) if changed <= frame && version >= mid => {
+                below = root.map(|root| tree((mid, root)));
+                first = mid + 1;
+            }
+            None => {
+                below = None;
+                first = mid + 1;
+            }
             // The record is of another version with this root.
             Some(_) => return Ok(None),
         }
     }
-    let Some(version) = later.checked_sub(1) else {
-        return Ok(Some(Settled::Empty));
-    };
-    Ok(source
-        .root_at(shard, phase, version)
-        .await?
-        .map(|root| tree((version, root))))
+    Ok(below)
 }
 
 /// The source holds nothing in `phase`: in step when the local tree is empty
@@ -2185,8 +2191,8 @@ mod tests {
         assert_eq!(as_of(history(&[3, 7, 11, 12, 13, 14])).await.0, tree(1));
         assert_eq!(
             as_of(history(&[11, 12, 13])).await.0,
-            Some(Settled::Empty),
-            "BEGAN_LATER: the phase held nothing at the frame"
+            None,
+            "BEGAN_LATER: a sync can have written the first version"
         );
 
         let mut synced = history(&[3, 10]);
@@ -2200,8 +2206,15 @@ mod tests {
         synced.recorded.remove(1);
         assert_eq!(
             as_of(synced).await.0,
-            tree(1),
-            "UNRECORDED: before the first record"
+            None,
+            "UNRECORDED: a chunk of a sync can have left it"
+        );
+        let mut synced = history(&[3, 9, 10, 11]);
+        synced.recorded.remove(1);
+        assert_eq!(
+            as_of(synced).await.0,
+            tree(2),
+            "RECORDED_SINCE: a frame changed it after the sync"
         );
 
         let mut pruned = history(&[3, 10, 11, 12]);

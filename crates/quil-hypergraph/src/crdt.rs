@@ -8280,6 +8280,10 @@ impl HypergraphCrdt {
     /// The head-root equality guard makes it race-safe against a concurrent commit
     /// that moved the head to a different root: we index the version at which the
     /// synced root actually lives, or skip if the head no longer matches.
+    ///
+    /// A root already indexed at that version keeps its frame if that is no
+    /// later: the sync left the phase as it was, and a peer tells by the frame
+    /// whether the phase changed since the state it is pinned to.
     pub fn index_synced_root(
         &self,
         shard_id: &[u8],
@@ -8305,6 +8309,13 @@ impl HypergraphCrdt {
             return Ok(()); // head moved under us (concurrent commit) — don't mis-map
         }
         let Some(ver) = ver else { return Ok(()) };
+        let indexed = self
+            .store
+            .get_root_version(set, phase, shard_id, expect_root)?;
+        // Frame 0 names no frame.
+        if indexed.is_some_and(|(at, since)| at == ver && (1..=frame).contains(&since)) {
+            return Ok(());
+        }
         let txn = self.store.new_transaction(false)?;
         self.store
             .put_root_version(txn.as_ref(), set, phase, shard_id, expect_root, ver, frame)?;
