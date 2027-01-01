@@ -20572,8 +20572,13 @@ impl LongHolds {
                     (runs, pause.from, *digest)
                 })
                 .map(|(key, _)| key.clone());
-            if let Some(leaving) = leaving {
-                self.paused.remove(&leaving);
+            let left = leaving.and_then(|leaving| self.paused.remove(&leaving));
+            if left.is_some_and(|pause| now < pause.from + pause.length) {
+                crate::bounded_warn::note_full(
+                    "running proposal pauses of a shard",
+                    PAUSES_PER_SHARD,
+                    "a flood of long confidential bundles: one whose pause was dropped may be proposed again at once",
+                );
             }
         }
         let pause = Pause {
@@ -20700,6 +20705,11 @@ impl LongHolds {
             for (_, key) in by_seen.into_iter().take(excess) {
                 self.held.remove(&key);
             }
+            crate::bounded_warn::note_full(
+                "long bundle holds",
+                PROOF_HOLD_ENTRIES,
+                "a flood of long confidential bundles: a forgotten one starts its hold again",
+            );
         }
         // One carried here spaces those after it whether this turn collected
         // it or not, as its frame may not have finalized; the others only
@@ -20932,6 +20942,11 @@ impl ProofHolds {
             for (_, key) in by_seen.into_iter().take(excess) {
                 self.held.remove(&key);
             }
+            crate::bounded_warn::note_full(
+                "unverified bundle holds",
+                PROOF_HOLD_ENTRIES,
+                "a flood of long confidential bundles: a forgotten one is sent ahead for verification later",
+            );
         }
         if let Some(promoted) = self.promoted.get(filter) {
             if held.iter().any(|(digest, _)| digest == promoted) && pending(promoted) {

@@ -159,11 +159,12 @@ impl RejectedMessages {
     }
 
     fn remember(&mut self, context: &Option<ValidationContext>, hash: [u8; 32], reason: String) {
-        if context.is_some()
-            && self.context == *context
-            && self.reasons.len() < REJECTED_MESSAGES_KEPT
-        {
-            self.reasons.insert(hash, reason);
+        if context.is_some() && self.context == *context {
+            if self.reasons.len() < REJECTED_MESSAGES_KEPT {
+                self.reasons.insert(hash, reason);
+            } else {
+                Self::note_full("GLOBAL proposal refusals");
+            }
         }
     }
 
@@ -215,7 +216,17 @@ impl RejectedMessages {
                     reason,
                 },
             );
+        } else {
+            Self::note_full("committee-handoff copy refusals");
         }
+    }
+
+    fn note_full(table: &'static str) {
+        crate::bounded_warn::note_full(
+            table,
+            REJECTED_MESSAGES_KEPT,
+            "a flood of refused GLOBAL messages: each proposal validates the ones not remembered again",
+        );
     }
 }
 

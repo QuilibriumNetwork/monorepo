@@ -232,6 +232,9 @@ struct State {
     /// offered again or not ([`SETTLE_ENTRIES`] newest evictions).
     first_offers: HashMap<[u8; 32], Instant>,
     first_offer_order: VecDeque<[u8; 32]>,
+    /// The earliest and latest first offer, of a digest whose margin had
+    /// not passed, forgotten to make room ([`Self::note_lost`]).
+    lost: Option<(Instant, Instant)>,
     held: HashMap<[u8; 32], HeldEntry>,
     held_order: VecDeque<[u8; 32]>,
     held_bytes: usize,
@@ -242,6 +245,32 @@ struct State {
     rng: StdRng,
     window: LaneStats,
     summarized: Option<Instant>,
+}
+
+impl State {
+    /// A digest first offered at `offered` was forgotten before its margin
+    /// passed: anyone can force that with offers nobody verified.
+    fn note_lost(&mut self, offered: Instant) {
+        self.lost = Some(match self.lost {
+            Some((first, last)) if offered.saturating_duration_since(last) < HELD_LIMIT => {
+                (first.min(offered), last.max(offered))
+            }
+            _ => (offered, offered),
+        });
+    }
+
+    /// The first offer a digest unknown here is given at `now`: the earliest
+    /// forgotten one it may have had, at most [`HELD_LIMIT`] ago. `None`:
+    /// none was forgotten that lately, so it was never offered here or had
+    /// its margin.
+    fn lost_offer(&self, now: Instant) -> Option<Instant> {
+        let (first, last) = self.lost?;
+        if now.saturating_duration_since(last) >= HELD_LIMIT {
+            return None;
+        }
+        let bound = now.checked_sub(HELD_LIMIT).unwrap_or(first);
+        Some(first.max(bound))
+    }
 }
 
 /// The lane ([`global`] for this process's).
@@ -270,6 +299,7 @@ impl GlobalProofLane {
                 stamp_order: VecDeque::new(),
                 first_offers: HashMap::new(),
                 first_offer_order: VecDeque::new(),
+                lost: None,
                 held: HashMap::new(),
                 held_order: VecDeque::new(),
                 held_bytes: 0,
@@ -450,12 +480,23 @@ impl GlobalProofLane {
         }
     }
 
-    fn stamp(state: &mut State, digest: [u8; 32], stamp: Stamp) {
+    fn stamp(state: &mut State, digest: [u8; 32], stamp: Stamp, now: Instant) {
         if state.stamps.insert(digest, stamp).is_none() {
             state.stamp_order.push_back(digest);
             while state.stamp_order.len() > SETTLE_ENTRIES {
-                if let Some(oldest) = state.stamp_order.pop_front() {
-                    state.stamps.remove(&oldest);
+                let Some(oldest) = state.stamp_order.pop_front() else {
+                    break;
+                };
+                let Some(stamp) = state.stamps.remove(&oldest) else {
+                    continue;
+                };
+                if stamp.margin_at().is_none_or(|margin| now < margin) {
+                    state.note_lost(stamp.queued);
+                    crate::bounded_warn::note_full(
+                        "GLOBAL proof lane settlement stamps",
+                        SETTLE_ENTRIES,
+                        "more verdicts than it holds within one margin: a bundle it forgot waits again, 10 minutes at most",
+                    );
                 }
             }
         }
@@ -474,9 +515,18 @@ impl GlobalProofLane {
                 slot.insert(offered);
                 state.first_offer_order.push_back(digest);
                 while state.first_offer_order.len() > SETTLE_ENTRIES {
-                    if let Some(oldest) = state.first_offer_order.pop_front() {
-                        state.first_offers.remove(&oldest);
-                    }
+                    let Some(oldest) = state.first_offer_order.pop_front() else {
+                        break;
+                    };
+                    let Some(first) = state.first_offers.remove(&oldest) else {
+                        continue;
+                    };
+                    state.note_lost(first);
+                    crate::bounded_warn::note_full(
+                        "GLOBAL proof lane first offers",
+                        SETTLE_ENTRIES,
+                        "a flood of unverified confidential bundles: see evicted_o in the lane's summary; bundles verified elsewhere wait 10 minutes at most",
+                    );
                 }
             }
         }
@@ -489,6 +539,11 @@ impl GlobalProofLane {
                 if let Some(oldest) = state.turned_order.pop_front() {
                     state.turned.remove(&oldest);
                 }
+                crate::bounded_warn::note_full(
+                    "GLOBAL proof lane turned digests",
+                    TURNED_ENTRIES,
+                    "a forgotten digest offered again is verified again: see turns_o and rejected in the lane's summary",
+                );
             }
         }
     }
@@ -598,7 +653,7 @@ impl GlobalProofLane {
                             queued: entry.offered,
                             settled: Some(now),
                         };
-                        Self::stamp(&mut state, digest, stamp);
+                        Self::stamp(&mut state, digest, stamp, now);
                     }
                 }
                 Self::hold(&mut state, digest, entry.class, entry.bytes, now);
@@ -624,6 +679,11 @@ impl GlobalProofLane {
                             if let Some(oldest) = state.failure_order.pop_front() {
                                 state.failures.remove(&oldest);
                             }
+                            crate::bounded_warn::note_full(
+                                "GLOBAL proof lane worker failures",
+                                FAILURE_ENTRIES,
+                                "the proof worker fails many bundles: check its memory and CPU",
+                            );
                         }
                     }
                     let count = state.failures.entry(digest).or_insert(0);
@@ -805,21 +865,22 @@ impl GlobalProofLane {
     /// accepted, at `now`. A pending or evicted digest whose verdict
     /// another path cached (a GLOBAL frame carrying it, executed or warmed
     /// up here) is stamped settled now, from its first offer here. Without
-    /// a stamp, an entry or a remembered first offer it rides: it was
-    /// cached before any offer here, or [`SETTLE_ENTRIES`] newer verdicts
-    /// or evictions passed.
+    /// a stamp, an entry or a remembered first offer it rides, as it was
+    /// cached before any offer here; unless the lane lately forgot a first
+    /// offer, which may have been its own ([`State::lost_offer`]).
     pub fn settlement(&self, digest: &[u8; 32], now: Instant) -> Settlement {
         let mut state = self.lock();
         if !state.stamps.contains_key(digest) {
             let pending = state.entries.get(digest).map(|e| e.offered);
-            let Some(queued) = pending.or_else(|| state.first_offers.get(digest).copied()) else {
+            let first = pending.or_else(|| state.first_offers.get(digest).copied());
+            let Some(queued) = first.or_else(|| state.lost_offer(now)) else {
                 return Settlement::Settled;
             };
             let stamp = Stamp {
                 queued,
                 settled: None,
             };
-            Self::stamp(&mut state, *digest, stamp);
+            Self::stamp(&mut state, *digest, stamp, now);
         }
         let Some(stamp) = state.stamps.get_mut(digest) else {
             return Settlement::Settled;
@@ -839,7 +900,8 @@ impl GlobalProofLane {
     pub(crate) fn stamp_at(&self, digest: [u8; 32], queued: Instant, settled: Option<Instant>) {
         let mut state = self.lock();
         state.stamps.remove(&digest);
-        Self::stamp(&mut state, digest, Stamp { queued, settled });
+        let stamp = Stamp { queued, settled };
+        Self::stamp(&mut state, digest, stamp, Instant::now());
     }
 
     /// `digest`'s stamp: first offered, settled (tests of the margin).

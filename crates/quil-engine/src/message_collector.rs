@@ -1417,14 +1417,18 @@ struct FinalizedSet {
     set: HashSet<[u8; 32]>,
     order: VecDeque<[u8; 32]>,
     cap: usize,
+    /// Its name and what a drop from it means, for its line. `None`: old
+    /// entries leave in normal running.
+    full: Option<(&'static str, &'static str)>,
 }
 
 impl FinalizedSet {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, full: Option<(&'static str, &'static str)>) -> Self {
         Self {
             set: HashSet::new(),
             order: VecDeque::new(),
             cap,
+            full,
         }
     }
 
@@ -1438,6 +1442,9 @@ impl FinalizedSet {
             if self.order.len() > self.cap {
                 if let Some(old) = self.order.pop_front() {
                     self.set.remove(&old);
+                }
+                if let Some((table, check)) = self.full {
+                    crate::bounded_warn::note_full(table, self.cap, check);
                 }
             }
         }
@@ -1462,8 +1469,14 @@ struct ConsumedSet {
 impl ConsumedSet {
     fn new() -> Self {
         Self {
-            taken: FinalizedSet::new(MAX_FINALIZED_HASHES),
-            skipped: FinalizedSet::new(MAX_SKIPPED_HASHES),
+            taken: FinalizedSet::new(MAX_FINALIZED_HASHES, None),
+            skipped: FinalizedSet::new(
+                MAX_SKIPPED_HASHES,
+                Some((
+                    "skipped message hashes",
+                    "many messages frames skip: a forgotten one sent again is pooled again",
+                )),
+            ),
         }
     }
 
@@ -4519,6 +4532,11 @@ impl ShieldClaims {
             {
                 self.refuted.remove(&oldest);
             }
+            crate::bounded_warn::note_full(
+                "refuted shield statements",
+                REFUTED_STATEMENTS_KEPT,
+                "a flood of shields with false proofs: a forgotten one sent again holds its coin until its proof fails again",
+            );
         }
         self.refuted.insert(statement, now);
     }
@@ -5289,6 +5307,11 @@ impl RefusedKeys {
             if let Some(old) = self.order.pop_front() {
                 self.keys.remove(&old);
             }
+            crate::bounded_warn::note_full(
+                "GLOBAL messages refused for good",
+                REFUSED_KEYS_KEPT,
+                "a flood of refused GLOBAL messages: a forgotten one sent again is pooled and judged again",
+            );
         }
     }
 

@@ -240,6 +240,21 @@ pub(crate) fn due_at(
     Some(attempts)
 }
 
+/// `table`, which holds `limit` entries, dropped or refused one to stay in
+/// its bound: one line per table as [`due`] spaces them, with what to
+/// `check` or expect.
+pub fn note_full(table: &'static str, limit: usize, check: &'static str) {
+    if let Some(dropped) = due(table, &[], &[]) {
+        tracing::info!(
+            table,
+            limit,
+            dropped,
+            check,
+            "a bounded table is full and dropped entries"
+        );
+    }
+}
+
 /// `errors` in one line, or None without any: a step that goes on after a
 /// failure reports each one.
 pub(crate) fn joined<E: std::fmt::Display>(errors: impl IntoIterator<Item = E>) -> Option<String> {

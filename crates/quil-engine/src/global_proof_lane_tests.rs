@@ -583,6 +583,90 @@ fn an_evicted_digest_not_offered_again_keeps_its_margin() {
     assert_eq!(count.load(Ordering::SeqCst), 0, "T18: never verified here");
 }
 
+/// An O digest evicted by other offers, whose first offer further ones then
+/// push out too, still waits when another path caches its verdict: at most
+/// [`HELD_LIMIT`]. Fails with "FLOODED OUT RODE" when it rides at once.
+#[test]
+fn a_first_offer_pushed_out_by_a_flood_still_waits() {
+    let lane = GlobalProofLane::new(19, false);
+    let count = Arc::new(AtomicUsize::new(0));
+    let x = key(60_000);
+    let offered = lane.offer(
+        x,
+        10,
+        1,
+        counting(&count, LaneVerdict::Accepted),
+        Sender::Other,
+    );
+    assert_eq!(offered, Offered::Queued, "FLOOD SETUP: queued");
+    flood_out(&lane, &x);
+    flood(&lane, 20_000, SETTLE_ENTRIES + MAX_PENDING);
+    let at = Instant::now() + Duration::from_secs(10);
+    assert_eq!(
+        lane.settlement(&x, at),
+        Settlement::Unsettled,
+        "FLOODED OUT RODE: a verdict whose first offer was pushed out rode at once"
+    );
+    assert_eq!(
+        lane.settlement(&x, at + HELD_LIMIT),
+        Settlement::Settled,
+        "FLOOD: it rides within the held limit"
+    );
+}
+
+/// A digest never offered here rides at once while the lane forgot no first
+/// offer, and again once the last one it forgot is older than
+/// [`HELD_LIMIT`]; a flood that goes on holds it no longer than that.
+#[test]
+fn an_unknown_digest_waits_only_after_a_lost_offer() {
+    let lane = GlobalProofLane::new(20, false);
+    let now = Instant::now();
+    assert_eq!(
+        lane.settlement(&key(60_001), now),
+        Settlement::Settled,
+        "NO LOSS: it rides"
+    );
+    flood(&lane, 0, SETTLE_ENTRIES + MAX_PENDING + 8);
+    let later = Instant::now();
+    assert_eq!(
+        lane.settlement(&key(60_002), later + HELD_LIMIT),
+        Settlement::Settled,
+        "OLD LOSS HELD: it rides once the lost offers are old"
+    );
+    let at = later + HELD_LIMIT / 2;
+    assert_eq!(
+        lane.settlement(&key(60_003), at),
+        Settlement::Unsettled,
+        "FLOODED OUT RODE: an unknown digest rode right after a loss"
+    );
+    flood(&lane, 30_000, SETTLE_ENTRIES + MAX_PENDING);
+    assert_eq!(
+        lane.settlement(&key(60_003), at + HELD_LIMIT),
+        Settlement::Settled,
+        "FLOOD HELD FOREVER: a later flood moved its margin"
+    );
+}
+
+/// Full lane tables say so, once each however many entries they drop.
+/// Fails with "SILENT DROPS" without the line.
+#[test]
+fn a_full_lane_table_logs_one_line() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _guard = logs.install();
+    let lane = GlobalProofLane::new(21, false);
+    flood(&lane, 0, SETTLE_ENTRIES + MAX_PENDING + 64);
+    let lines = logs.lines_with("GLOBAL proof lane first offers");
+    assert_eq!(
+        lines.len(),
+        1,
+        "SILENT DROPS: a full table logs one bounded line: {lines:?}"
+    );
+    assert!(
+        lines[0].contains("limit=4096") && lines[0].contains("check="),
+        "SILENT DROPS: the line names the size and what to check: {lines:?}"
+    );
+}
+
 /// T17: busy waits that end, at any verdict, log no line per entry; the
 /// summary carries their count, longest wait and most busy turns. Fails
 /// with "PER-ENTRY LINE" when each logs its own line.
