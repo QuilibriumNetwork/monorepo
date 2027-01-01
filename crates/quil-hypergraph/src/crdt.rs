@@ -9688,10 +9688,11 @@ impl HypergraphCrdt {
 
     /// Whether retention removed a part of the added vertices or hyperedges
     /// under `bits` at `versions` ([`Self::snapshot_versions`], which reads
-    /// only the way to `bits`): a node, a value or a blob. Then this store does
-    /// not hold that state, and another node may. A missing part that the
-    /// phase's head names too is damage and not reported here: a read of the
-    /// state fails on it ([`Forest::app_subtree_pruned`], and its cost).
+    /// only the way to `bits`), a node, a value or a blob, or a wipe the whole
+    /// phase. Then this store does not hold that state, and another node may.
+    /// A missing part that the phase's head names too is damage and not
+    /// reported here: a read of the state fails on it
+    /// ([`Forest::app_subtree_pruned`], and its cost).
     pub fn snapshot_pruned(
         &self,
         app: &[u8; 32],
@@ -9712,9 +9713,10 @@ impl HypergraphCrdt {
             let Some(version) = versions[phase_idx] else {
                 continue;
             };
-            let head = self
-                .resolve_phase_version_checked(&forest, app, phase_idx)?
-                .unwrap_or(version);
+            // It had a head when `version` was found: the phase was wiped since.
+            let Some(head) = self.resolve_phase_version_checked(&forest, app, phase_idx)? else {
+                return Ok(true);
+            };
             let (set, phase) = PHASE_STR[phase_idx];
             let blob_held = |key: &[u8; 32], version: u64, value: &[u8]| {
                 let id = [app.as_slice(), key].concat();
@@ -12151,6 +12153,64 @@ mod phase_wipe_tests {
         hg.rewind_app_shard(&filter, &[[0; 32]; 4]).unwrap();
         assert!(store.coin_change_installing());
         assert_eq!(hg.current_forest_phase_root(&app, 0).unwrap(), root);
+    }
+
+    /// An app with a vertex and a hyperedge over `db`, and its versions.
+    fn snapshot_in(db: &quil_store::RocksDb, app: [u8; 32]) -> (HypergraphCrdt, [Option<u64>; 4]) {
+        let hg = snapshot_over(db);
+        hg.add_vertex(&at(app, 1), &[1; 40]).unwrap();
+        hg.add_hyperedge(&at(app, 2), &[2; 40]).unwrap();
+        hg.commit(1).unwrap();
+        let roots = hg.capture_committed_shard(&app).unwrap().roots;
+        let versions = hg.snapshot_versions(&app, &[], &roots).unwrap();
+        assert!(versions[0].is_some() && versions[2].is_some());
+        assert!(!hg.snapshot_pruned(&app, &[], &versions).unwrap());
+        (hg, versions)
+    }
+
+    fn snapshot_over(db: &quil_store::RocksDb) -> HypergraphCrdt {
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let hg = HypergraphCrdt::new(store, Arc::new(StubProver));
+        hg.set_forest(Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        hg.set_unified_tree(true);
+        hg
+    }
+
+    /// A snapshot one of whose phases was wiped since is not held here, though
+    /// the phase has no head left to compare with.
+    #[test]
+    fn a_snapshot_with_a_wiped_phase_is_pruned() {
+        for phase in [0, 2] {
+            let app = [5; 32];
+            let db = quil_store::RocksDb::open_in_memory().unwrap();
+            let (hg, versions) = snapshot_in(&db, app);
+            let root = hg.current_forest_phase_root(&app, phase).unwrap();
+            assert_eq!(hg.wipe_shard_phase(&app, phase, root).unwrap(), 1);
+            assert!(
+                hg.snapshot_pruned(&app, &[], &versions).unwrap(),
+                "WIPED-HELD: phase {phase} is gone and is taken for held"
+            );
+        }
+    }
+
+    /// A head that cannot be read is no wiped phase: the error is passed on.
+    #[test]
+    fn a_snapshot_whose_phase_head_cannot_be_read_is_not_taken_for_pruned() {
+        let app = [5; 32];
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let (_, versions) = snapshot_in(&db, app);
+        let forest = Forest::with_namespace(db.inner(), quil_store::FOREST_NAMESPACE);
+        let (key, _) = forest.head_version_put(&app, PHASES[0], 1).unwrap();
+        db.inner().put(key, b"torn").unwrap();
+        // Opened again: the first one remembers the head it wrote.
+        let pruned = snapshot_over(&db).snapshot_pruned(&app, &[], &versions);
+        assert!(
+            pruned.is_err(),
+            "UNREADABLE-PRUNED: {pruned:?} of a head that cannot be read"
+        );
     }
 
     /// A phase wipe empties one phase tree with the blobs of its leaves, so a
