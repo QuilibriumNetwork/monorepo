@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use quil_forest::subtree_proof::{holds_phase_root, holds_shard_roots, EMPTY_ROOT};
 use quil_types::error::{QuilError, Result};
 
 use crate::adapters::{
@@ -19,6 +20,40 @@ use super::{
     reseal_wait::{ResealWait, RESEAL_WAIT_POLL},
     Checkpoint, Seal, Session,
 };
+
+/// Whether `named` is the checkpoint a member of shard `filter` holds as
+/// `held`. An empty phase has two forms and the member's siblings choose its
+/// own ([`holds_phase_root`]), so a member compares with this and then signs
+/// or repeats the bytes of `named`, never its own.
+fn same_checkpoint(filter: &[u8], held: &Checkpoint, named: &Checkpoint) -> bool {
+    holds_shard_roots(filter, &held.state_roots, &named.state_roots) && same_but_roots(held, named)
+}
+
+/// Whether `named` and `held` agree in all but their state roots, which may
+/// agree too.
+fn same_but_roots(held: &Checkpoint, named: &Checkpoint) -> bool {
+    Checkpoint {
+        state_roots: held.state_roots,
+        ..named.clone()
+    } == *held
+}
+
+/// `held` of shard `filter` in every form another member may hold it: itself,
+/// then with its empty phases in the other form. Sixteen at most.
+fn root_forms(filter: &[u8], held: &[[u8; 32]; 4]) -> Vec<[[u8; 32]; 4]> {
+    let mut forms = vec![*held];
+    for (phase, root) in held.iter().enumerate() {
+        for other in [EMPTY_ROOT, [0; 32]] {
+            if other != *root && holds_phase_root(filter, root, &other) {
+                forms.extend(forms.clone().into_iter().map(|mut form| {
+                    form[phase] = other;
+                    form
+                }));
+            }
+        }
+    }
+    forms
+}
 
 /// One consistent, authorized view of the selected materialized data parent.
 /// A pending request causes leaders to propose a seal; previously proposed data
@@ -381,14 +416,8 @@ impl HandoffProposer {
         let Some(vote) = self.checkpoint_votes.as_ref() else {
             return;
         };
-        if proposed == local {
-            vote(true);
-        } else if (Checkpoint {
-            state_roots: local.state_roots,
-            ..proposed.clone()
-        }) == *local
-        {
-            vote(false);
+        if same_but_roots(local, proposed) {
+            vote(same_checkpoint(&self.session.filter, local, proposed));
         }
     }
 
@@ -583,18 +612,25 @@ impl HandoffProposer {
     /// The selected parent, when it is the seal of this member's own tip
     /// that it did not build or vote for (so holds no body of): the same
     /// request, session and checkpoint at the parent's view. Recognised by
-    /// its digest alone, which the parent's notarization certifies. A re-seal
-    /// of a re-seal still needs that parent's body.
+    /// its digest alone, which the parent's notarization certifies, in
+    /// whichever form its leader read an empty phase. A re-seal of a re-seal
+    /// still needs that parent's body.
     fn recognised_seal(&self, context: ProposalContext) -> Option<Seal> {
         let (_, read_tip) = self.seal_parents.as_ref()?;
         let tip = read_tip(context).ok()?;
-        let seal = Seal {
+        let mut seal = Seal {
             request: tip.closing_request?,
             session: self.session_id,
             view: context.parent_view,
             checkpoint: tip.checkpoint,
         };
-        (seal.digest() == context.parent.0).then_some(seal)
+        root_forms(&self.session.filter, &seal.checkpoint.state_roots)
+            .into_iter()
+            .any(|form| {
+                seal.checkpoint.state_roots = form;
+                seal.digest() == context.parent.0
+            })
+            .then_some(seal)
     }
 
     /// Note that `step` waits for a private execution, and wait. A turn's
@@ -697,7 +733,8 @@ impl HandoffProposer {
 
     /// The re-seal extending `parent`, a seal selected as the parent
     /// ([`Self::with_seal_parents`]): the same request, session and
-    /// checkpoint, at this view, with `checkpoint.view` naming the parent's.
+    /// checkpoint, in the parent's own bytes, at this view, with
+    /// `checkpoint.view` naming the parent's.
     /// When `voting`, a parent seal differing from the tip in its state roots
     /// alone counts as a disagreement ([`Self::with_checkpoint_votes`]).
     fn reseal(
@@ -763,19 +800,14 @@ impl HandoffProposer {
             return Err(refused("another request"));
         }
         let checkpoint = &tip.checkpoint;
-        if parent.checkpoint.frame != checkpoint.frame
-            || parent.checkpoint.digest != checkpoint.digest
-            || parent.checkpoint.state_roots != checkpoint.state_roots
-            || parent.checkpoint.history_root != checkpoint.history_root
-        {
+        // The seal's view apart: a re-seal's names its own parent's.
+        let sealed = Checkpoint {
+            view: checkpoint.view,
+            ..parent.checkpoint.clone()
+        };
+        if !same_checkpoint(&self.session.filter, checkpoint, &sealed) {
             if voting {
-                self.vote_roots(
-                    &Checkpoint {
-                        view: checkpoint.view,
-                        ..parent.checkpoint.clone()
-                    },
-                    checkpoint,
-                );
+                self.vote_roots(&sealed, checkpoint);
             }
             // The local frame tells a member behind the checkpoint from one
             // whose state differs at it.
@@ -801,7 +833,7 @@ impl HandoffProposer {
             view: context.view,
             checkpoint: Checkpoint {
                 view: context.parent_view,
-                ..checkpoint.clone()
+                ..sealed
             },
         })
     }
@@ -1187,9 +1219,14 @@ impl HandoffProposer {
             let valid = seal.request == request
                 && seal.session == self.session_id
                 && seal.view == context.view
-                && seal.checkpoint == parent.checkpoint
+                && same_checkpoint(&self.session.filter, &parent.checkpoint, &seal.checkpoint)
                 && seal.digest() == digest.0;
             if !valid {
+                let roots_match = holds_shard_roots(
+                    &self.session.filter,
+                    &parent.checkpoint.state_roots,
+                    &seal.checkpoint.state_roots,
+                );
                 tracing::debug!(view = context.view, parent_view = context.parent_view,
                     session = %digest_from_identity(self.session_id),
                     request_matches = (seal.request == request),
@@ -1199,7 +1236,7 @@ impl HandoffProposer {
                     proposed_frame = seal.checkpoint.frame, local_frame = parent.checkpoint.frame,
                     proposed_parent_view = seal.checkpoint.view, local_parent_view = parent.checkpoint.view,
                     parent_digest_matches = (seal.checkpoint.digest == parent.checkpoint.digest),
-                    state_roots_match = (seal.checkpoint.state_roots == parent.checkpoint.state_roots),
+                    state_roots_match = roots_match,
                     proposed_history = %digest_from_identity(seal.checkpoint.history_root),
                     local_history = %digest_from_identity(parent.checkpoint.history_root),
                     "handoff verify: seal differs from the authorized local checkpoint");
@@ -1213,7 +1250,7 @@ impl HandoffProposer {
                         seal.checkpoint.view,
                         parent.checkpoint.frame,
                         parent.checkpoint.view,
-                        seal.checkpoint.state_roots == parent.checkpoint.state_roots,
+                        roots_match,
                     ),
                 );
             }

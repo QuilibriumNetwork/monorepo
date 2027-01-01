@@ -5958,5 +5958,187 @@ fn a_session_turn_counts_its_waits_for_a_proof_worker() {
     );
 }
 
+/// The vertex-removes phase, as a header orders its state roots.
+const REMOVES: usize = 1;
+
+/// The first eighth of the application.
+fn first_eighth() -> Vec<u8> {
+    quil_forest::encode_shard_bit_path(&quil_execution::domains::QUIL_TOKEN, &[false; 3])
+}
+
+/// A member of `filter` at its frame 1, and that frame. The application's
+/// first eighth holds a vertex and removed none; two vertices outside it are
+/// removed. A `confined` member dropped every other shard's leaves, as a worker
+/// does once it left them.
+fn member_beside_removed(filter: Vec<u8>, confined: bool) -> (Rig, AppShardFrame) {
+    let mut rig = rig();
+    // A data worker's own store, as every store a worker evicts from is.
+    let role = quil_forest::StoreRole::Worker(9_601);
+    assert!(rig.db.inner().register_store(role));
+    rig.filter = filter;
+    hold_global_frames(&rig, 9);
+    let crdt = rig.manager.crdt();
+    let at = |first: u8| quil_hypergraph::Location {
+        app_address: quil_execution::domains::QUIL_TOKEN,
+        data_address: [first; 32],
+    };
+    for first in [0x01, 0x41, 0x81] {
+        crdt.add_vertex(&at(first), &[first; 48]).unwrap();
+    }
+    crdt.commit(0).unwrap();
+    for first in [0x41, 0x81] {
+        crdt.remove_vertex(&at(first)).unwrap();
+    }
+    let (tip, _) = parent(&rig, 4);
+    execute_empty(&rig, &tip);
+    if confined {
+        let keep = [first_eighth()];
+        crate::worker_payload_eviction::evict_outside(&crdt, &keep).unwrap();
+        crate::test_support::confine_to_shards(&crdt, &keep).unwrap();
+    }
+    (rig, tip)
+}
+
+/// [`member_beside_removed`] of the first eighth.
+fn member_beside_removed_siblings(confined: bool) -> (Rig, AppShardFrame) {
+    member_beside_removed(first_eighth(), confined)
+}
+
+/// The proposal of `rig`'s leader over `tip`, as its voters receive it.
+fn proposal_over(rig: &Rig, tip: &AppShardFrame) -> AppShardFrame {
+    use quil_consensus::leader_provider::LeaderProvider as _;
+    let above = tip.header.as_ref().unwrap();
+    let parent_id: quil_consensus::models::Identity =
+        quil_crypto::poseidon::hash_bytes_to_32(&above.output)
+            .unwrap()
+            .to_vec();
+    let state = leader_with(rig, rig.clock.clone(), one_active_prover(rig))
+        .prove_next_state(RANK + 1, &rig.filter, above.frame_number, &parent_id)
+        .unwrap();
+    crate::cw_app_seams::app_frame_from_state(&state, vec![], vec![])
+}
+
+/// Two members at the same frame with the same leaves of their shard, one of
+/// them `confined`: the leader's proposal gets the other's vote.
+fn a_vote_crosses_the_empty_forms(leader_confined: bool) {
+    let zeros = vec![0; 32];
+    let placeholder = quil_forest::subtree_proof::EMPTY_ROOT.to_vec();
+    let (leader, tip) = member_beside_removed_siblings(leader_confined);
+    let (voter, _) = member_beside_removed_siblings(!leader_confined);
+    let frame = proposal_over(&leader, &tip);
+    assert_eq!(
+        canonical_check(&leader)(&frame),
+        Ok(()),
+        "harness: a member with the leader's own siblings votes for it"
+    );
+
+    let declared = &frame.header.as_ref().unwrap().state_roots;
+    let held = voter
+        .manager
+        .crdt()
+        .proposal_state_roots(&voter.filter)
+        .unwrap();
+    let forms = if leader_confined {
+        (zeros, placeholder)
+    } else {
+        (placeholder, zeros)
+    };
+    assert_eq!(
+        (&declared[REMOVES], &held[REMOVES]),
+        (&forms.0, &forms.1),
+        "harness: the members read the empty phase in the two forms"
+    );
+    for phase in [0, 2, 3] {
+        assert_eq!(declared[phase], held[phase], "harness: phase {phase}");
+    }
+    assert_ne!(declared[0], forms.0, "harness: the shard holds a vertex");
+    assert!(
+        holds_phase_root(&voter.filter, &held[REMOVES], &declared[REMOVES]),
+        "harness: the replay takes the declared root for the held one"
+    );
+    assert_eq!(
+        canonical_check(&voter)(&frame),
+        Ok(()),
+        "VALID-PROPOSAL-REFUSED: leader confined {leader_confined}"
+    );
+}
+
+#[test]
+fn a_member_with_siblings_votes_for_a_confined_leaders_empty_phase() {
+    a_vote_crosses_the_empty_forms(true);
+}
+
+#[test]
+fn a_confined_member_votes_for_the_empty_phase_of_a_leader_with_siblings() {
+    a_vote_crosses_the_empty_forms(false);
+}
+
+/// `frame` with `root` declared for `phase`, as `rig`'s voter judges it.
+fn vote_declaring(rig: &Rig, frame: &AppShardFrame, phase: usize, root: &[u8]) -> Verdict {
+    let mut frame = frame.clone();
+    frame.header.as_mut().unwrap().state_roots[phase] = root.to_vec();
+    canonical_check(rig)(&frame).map_err(|(reason, _)| reason)
+}
+
+type Verdict = std::result::Result<(), &'static str>;
+
+const PRE_STATE_DIFFERS: Verdict = Err("pre-state root differs");
+
+/// The other form of an empty phase is all a voter takes for its own root: a
+/// phase that holds leaves passes for an empty one in neither direction.
+#[test]
+fn a_vote_never_takes_a_phase_with_leaves_for_an_empty_one() {
+    let placeholder = quil_forest::subtree_proof::EMPTY_ROOT;
+    for confined in [false, true] {
+        let (rig, tip) = member_beside_removed_siblings(confined);
+        let frame = proposal_over(&rig, &tip);
+        let leaves = frame.header.as_ref().unwrap().state_roots[0].clone();
+        for empty in [[0; 32], placeholder] {
+            assert_ne!(leaves, empty, "harness: the shard holds a vertex");
+            assert_eq!(
+                vote_declaring(&rig, &frame, 0, &empty),
+                PRE_STATE_DIFFERS,
+                "LEAVES-TAKEN-FOR-EMPTY: confined {confined}, declared {empty:?}"
+            );
+            assert_eq!(
+                vote_declaring(&rig, &frame, REMOVES, &empty),
+                Ok(()),
+                "VALID-PROPOSAL-REFUSED: confined {confined}, declared {empty:?}"
+            );
+        }
+        assert_eq!(
+            vote_declaring(&rig, &frame, REMOVES, &leaves),
+            PRE_STATE_DIFFERS,
+            "EMPTY-TAKEN-FOR-LEAVES: confined {confined}"
+        );
+    }
+}
+
+/// A whole application has no siblings, so zeros there mean never committed:
+/// a voter holding an emptied phase refuses them, as the replay does. One
+/// that never committed a phase takes an emptied one's root.
+#[test]
+fn a_vote_keeps_an_emptied_application_apart_from_one_never_committed() {
+    let placeholder = quil_forest::subtree_proof::EMPTY_ROOT;
+    let app = quil_execution::domains::QUIL_TOKEN.to_vec();
+    // Its removes phase held leaves and holds none now.
+    let (rig, tip) = member_beside_removed(app, true);
+    let frame = proposal_over(&rig, &tip);
+    let declared = &frame.header.as_ref().unwrap().state_roots;
+    assert_eq!(declared[REMOVES], placeholder, "harness: an emptied phase");
+    assert_eq!(declared[2], [0; 32], "harness: a phase never committed");
+    assert_eq!(canonical_check(&rig)(&frame), Ok(()), "harness: own roots");
+    assert_eq!(
+        vote_declaring(&rig, &frame, REMOVES, &[0; 32]),
+        PRE_STATE_DIFFERS,
+        "WHOLE-FORM-TAKEN: zeros for an application's emptied phase"
+    );
+    assert_eq!(
+        vote_declaring(&rig, &frame, 2, &placeholder),
+        Ok(()),
+        "VALID-PROPOSAL-REFUSED: a phase this member never committed"
+    );
+}
+
 #[path = "app_parent_wide_tests.rs"]
 mod wide;

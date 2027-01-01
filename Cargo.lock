@@ -6357,6 +6357,7 @@ dependencies = [
  "hex 0.4.3",
  "libc",
  "quil-crypto",
+ "quil-forest",
  "quil-types",
  "rand 0.8.5",
  "rand_core 0.10.1",

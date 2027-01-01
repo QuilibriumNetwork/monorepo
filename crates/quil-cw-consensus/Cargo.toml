@@ -30,6 +30,8 @@ rand_core = "0.10"
 bytes = "1"
 # Quilibrium's Falcon primitives (the scheme wraps these).
 quil-crypto = { path = "../quil-crypto" }
+# The two forms of an empty subtree root (subtree_proof::holds_shard_roots).
+quil-forest = { path = "../quil-forest" }
 quil-types = { path = "../quil-types" }
 rand = "0.8"
 # CLOCK_BOOTTIME for the vote ledger's age (vote_ledger::BootTime).
