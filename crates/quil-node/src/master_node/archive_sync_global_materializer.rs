@@ -146,7 +146,19 @@ impl GlobalMaterializer {
                         .map(|h| h.prover.clone())
                         .unwrap_or_default();
                     if !producer.is_empty() && producer == pa {
-                        cov.propose_split_rebalance(frame_number);
+                        // The operation is signed at the node's newest
+                        // frame, so splits are not counted from a state
+                        // far behind it.
+                        let newest = cf.effective();
+                        if newest <= frame_number + quil_engine::coverage::SPLIT_STATE_MAX_LAG {
+                            cov.propose_split_rebalance(frame_number);
+                        } else {
+                            tracing::debug!(
+                                frame = frame_number,
+                                newest,
+                                "no shard split proposed from a GLOBAL state this old"
+                            );
+                        }
                         // Leader-gated MERGE trigger (16GiB-gated).
                         // Assemble the current shard inventory
                         // (filters + committed sizes + active counts)

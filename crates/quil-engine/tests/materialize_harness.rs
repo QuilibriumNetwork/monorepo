@@ -1878,6 +1878,51 @@ fn split_at_e2_reassigns_active_prover_to_deterministic_child() {
     }
 }
 
+/// An epoch's splits are logged with the seats each prover gained and the
+/// release its allocation records.
+#[test]
+fn an_applied_split_logs_the_seats_its_provers_gained() {
+    let mut parent = quil_execution::domains::QUIL_TOKEN.to_vec();
+    parent.push(0x05);
+    let (gi, state, _shards_store, registry, hg_store) = split_fixture();
+    let proposer = seed_global_prover(&state, &hg_store, &registry, &[0xCDu8; 57], 0x88, &[]);
+    let provers = [0x7Au8, 0x6B]
+        .map(|key| seed_data_prover(&state, &hg_store, &registry, &[key; 57], &parent).0);
+    gi.invoke_step(1, &shard_split_bytes(&parent, &proposer), &state)
+        .expect("split staged");
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        gi.apply_due_shard_changes(1440, &state).unwrap();
+    });
+    let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let told: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("shard splits applied this epoch"))
+        .collect();
+    assert_eq!(told.len(), 1, "SEATS-LOGGED: one line for the epoch: {log}");
+    assert!(told[0].contains("epoch=2 splits=1 seats=2 provers=2 most_seats=1"));
+    for prover in provers {
+        let seat = format!("{} 1 seats (release not recorded)", hex::encode(prover));
+        assert!(told[0].contains(&seat), "{}", told[0]);
+    }
+}
+
 /// Merge reassignment: when children merge back into a parent, every
 /// active prover on any child moves to the parent at E+2. Exercises BOTH the
 /// re-key path (0x80 child → distinct parent address) and the in-place path

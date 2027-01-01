@@ -738,6 +738,7 @@ pub(crate) async fn start(
         remote_worker_manager_for_halt,
     } = runtime_state::init(
         &mut sup,
+        network,
         global_consensus_participant(archive_mode, network),
         hg_store.clone(),
         shard_engines.clone(),

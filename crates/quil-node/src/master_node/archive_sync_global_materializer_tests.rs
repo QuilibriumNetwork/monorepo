@@ -148,3 +148,66 @@ async fn the_worker_waits_for_an_owed_layout_and_goes_on_by_itself() {
     drop(signal);
     running.await.unwrap().unwrap();
 }
+
+/// The splits this node proposes at frame 1, which it led, when the newest
+/// frame it knows is `newest`.
+async fn splits_proposed(newest: u64) -> usize {
+    use quil_types::consensus::{ControlEventType, EventDistributor as _};
+    let rig = Rig::new();
+    let frame = rig.next_frame(&rig.genesis, Vec::new());
+    rig.clock.put_global_frame(&frame, None).unwrap();
+
+    let registry = quil_engine::test_support::TestProverRegistry::new();
+    registry.set_summaries(
+        (0..20u8)
+            .map(|shard| quil_types::consensus::ProverShardSummary {
+                filter: vec![shard; 32],
+                status_counts: [(quil_types::consensus::ProverStatus::Active, 40)].into(),
+                total_size: 0,
+            })
+            .collect(),
+    );
+    let events = Arc::new(quil_engine::event_distributor::InMemoryEventDistributor::new());
+    let mut proposed = events.subscribe("test");
+    let mut worker = worker(&rig);
+    worker.pa = frame.header.as_ref().unwrap().prover.clone();
+    worker.cov = Arc::new(quil_engine::coverage::CoverageMonitor::new(
+        Arc::new(registry),
+        events.clone(),
+        quil_engine::coverage::CoverageThresholds::mainnet(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    ));
+    worker.cf.observe(newest);
+
+    let (signal, signals) = tokio::sync::mpsc::unbounded_channel();
+    let running = tokio::spawn(worker.run(signals));
+    signal.send((frame, 1)).unwrap();
+    while rig.source.last_materialized_frame() < 1 && !running.is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The worker ends its pass, the proposals with it, before it stops.
+    drop(signal);
+    running.await.unwrap().unwrap();
+    assert_eq!(rig.source.last_materialized_frame(), 1);
+    std::iter::from_fn(|| proposed.try_recv().ok())
+        .filter(|event| event.event_type == ControlEventType::ShardSplitEligible)
+        .count()
+}
+
+/// A split is signed at the newest frame, not at the one executed: a node that
+/// executes the frames it led again would give its places back before the state
+/// it counts from shows their splits, and propose a full cap each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_proposes_splits_only_from_a_recent_state() {
+    let lag = 20;
+    assert_eq!(
+        splits_proposed(1 + lag).await,
+        quil_engine::coverage::MAX_SPLITS_PER_EPOCH as usize,
+        "REPLAY-RECENT: a leader with a recent state proposes"
+    );
+    assert_eq!(
+        splits_proposed(2 + lag).await,
+        0,
+        "REPLAY-SPLITS: a leader proposed splits from an old state"
+    );
+}

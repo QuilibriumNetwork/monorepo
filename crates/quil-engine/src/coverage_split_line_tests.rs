@@ -156,15 +156,16 @@ fn pending_merges_take_a_place() {
 }
 
 #[test]
-fn an_unread_pending_set_proposes_no_split_and_warns_with_a_count() {
+fn an_unread_pending_set_proposes_no_split_and_warns_until_it_reads() {
     let grid = crowded(40);
     let leader = Leader::new(&grid, &none());
     let fail = || Err(quil_types::error::QuilError::Store("unreadable".into()));
     leader.monitor.set_pending_change_provider(Arc::new(fail));
     let mut proposed = Vec::new();
     let log = logged(|| {
-        proposed.extend(leader.leads(FRAME));
-        proposed.extend(leader.leads(FRAME + 1));
+        for frame in FRAME..FRAME + 5 {
+            proposed.extend(leader.leads(frame));
+        }
     });
     assert_eq!(
         proposed.len(),
@@ -173,18 +174,28 @@ fn an_unread_pending_set_proposes_no_split_and_warns_with_a_count() {
     );
     let warned: Vec<&str> = log
         .lines()
-        .filter(|line| line.contains("no shard split proposed"))
+        .filter(|line| line.contains("WARN") && line.contains("pending shard changes"))
         .collect();
-    assert_eq!(warned.len(), 2, "one warning a frame: {log}");
-    assert!(warned[0].contains("failed_reads=1") && warned[1].contains("failed_reads=2"));
+    assert_eq!(
+        warned.len(),
+        1,
+        "SPLIT-WARNS: one warning for five failed reads: {log}"
+    );
 
     leader
         .monitor
         .set_pending_change_provider(Arc::new(|| Ok(Vec::new())));
-    assert_eq!(
-        leader.leads(FRAME + 2),
-        first(&grid, 0, CAP),
-        "the next frame that can read them proposes"
+    let log = logged(|| {
+        assert_eq!(
+            leader.leads(FRAME + 5),
+            first(&grid, 0, CAP),
+            "the next frame that can read them proposes"
+        );
+    });
+    assert!(
+        log.lines()
+            .any(|line| line.contains("succeeded after failures") && line.contains("attempts=5")),
+        "SPLIT-RECOVERS: the end of the failed reads is not logged: {log}"
     );
 }
 
@@ -215,6 +226,20 @@ fn an_open_proposal_holds_its_place() {
         leader.leads(FRAME + REBALANCE_COOLDOWN_FRAMES),
         first(&grid, 0, CAP),
         "the same parents are tried again once their proposals are void"
+    );
+}
+
+/// A proposal of an epoch's last frame can still commit in the next epoch, and
+/// then falls due with that epoch's own.
+#[test]
+fn an_open_proposal_holds_its_place_across_an_epochs_edge() {
+    let first_frame = quil_types::consensus::epoch_start_frame(3);
+    let leader = Leader::new(&crowded(40), &none());
+    assert_eq!(leader.leads(first_frame - 1).len(), CAP);
+    assert_eq!(
+        leader.leads(first_frame).len(),
+        0,
+        "SPLIT-EDGE: the new epoch forgot proposals that can still commit"
     );
 }
 
@@ -398,4 +423,20 @@ fn the_wait_is_logged_once_an_epoch() {
     assert_eq!(lines.len(), 2, "SPLIT-LOG: one line an epoch: {log}");
     assert!(lines[0].contains("waiting=23") && lines[0].contains("longest_wait_epochs=0"));
     assert!(lines[1].contains("longest_wait_epochs=1"), "{}", lines[1]);
+}
+
+/// Shards whose data cannot divide wait for nothing, whatever the room.
+#[test]
+fn shards_that_cannot_divide_are_not_counted_as_waiting() {
+    let grid = crowded(40);
+    let leader = Leader::new(&grid, &none());
+    let whole: HashSet<Vec<u8>> = first(&grid, 20, 20).into_iter().collect();
+    leader.monitor.set_split_proposer(Arc::new(move |parent| {
+        (!whole.contains(parent)).then(|| children(parent))
+    }));
+    let log = logged(|| assert_eq!(leader.leads(FRAME).len(), CAP));
+    assert!(
+        log.contains("waiting=3 "),
+        "SPLIT-INDIVISIBLE: only three of the shards without room can divide: {log}"
+    );
 }
