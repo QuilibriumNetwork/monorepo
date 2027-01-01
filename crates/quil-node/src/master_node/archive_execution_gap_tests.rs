@@ -18,8 +18,9 @@ use super::{
     fh_r1_tests::{frame_carrying, open_crdt, single, Rig},
     first_archive, gap_backfill_pass, note_shard_info_failure, read_last_frame, records_to_fill,
     resume_execution, run_all_gap_backfill, run_record_only_backfill, run_state_jump,
-    LastFrameOfEpoch, LongWait, RecordWait, UnservedRecord, EXECUTION_GAP_PASS, FIRST_ARCHIVE,
-    LAST_FRAME_REFETCH, RUNTIME_GAP_CHECK, SHARD_INFO, START_WAIT, STATE_JUMP_RETRY_BACKOFF,
+    LastFrameOfEpoch, LongWait, RecordWait, StateClaim, UnservedRecord, EXECUTION_GAP_PASS,
+    FIRST_ARCHIVE, LAST_FRAME_REFETCH, RUNTIME_GAP_CHECK, SHARD_INFO, START_WAIT,
+    STATE_JUMP_RETRY_BACKOFF,
 };
 
 fn output(number: u64) -> Vec<u8> {
@@ -1585,6 +1586,32 @@ async fn state_jump_checked(
     retry: bool,
     cancel: tokio_util::sync::CancellationToken,
 ) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
+    let claim = Default::default();
+    state_jump_claiming(
+        db,
+        shards,
+        pool,
+        validate,
+        inline_frames,
+        retry,
+        claim,
+        cancel,
+    )
+    .await
+}
+
+/// The same claiming the state through `claim`.
+#[allow(clippy::too_many_arguments)] // `run_state_jump`'s own, less what is fixed here.
+async fn state_jump_claiming(
+    db: Arc<quil_store::RocksDb>,
+    shards: Option<Arc<dyn quil_types::store::ShardsStore>>,
+    pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    validate: quil_rpc::frame_sync::FrameValidator,
+    inline_frames: crate::master_node::inline_frames::SharedInlineFrames,
+    retry: bool,
+    claim: StateClaim,
+    cancel: tokio_util::sync::CancellationToken,
+) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
     let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
     let all = shards.is_some();
     let jumped = run_state_jump(
@@ -1600,10 +1627,97 @@ async fn state_jump_checked(
         all,
         false,
         retry,
+        claim,
         cancel,
     )
     .await;
     (clock, jumped)
+}
+
+/// An archive's boot jump on an empty store, claiming the state through
+/// `claim`, from a peer whose head `validate` checks.
+async fn archive_jump(
+    claim: &StateClaim,
+    validate: quil_rpc::frame_sync::FrameValidator,
+) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
+    let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+    let shards: Arc<dyn quil_types::store::ShardsStore> =
+        Arc::new(quil_store::RocksShardsStore::new(db.inner()));
+    let (pool, _) = shaped_pool(&[committed]).await;
+    let (frames, cancel) = Default::default();
+    let claim = claim.clone();
+    state_jump_claiming(
+        db,
+        Some(shards),
+        pool,
+        validate,
+        frames,
+        true,
+        claim,
+        cancel,
+    )
+    .await
+}
+
+// An archive executes GLOBAL frames on the state the boot jump replaces: once
+// it began, a jump that finds its peer late takes none of that peer's state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_jump_takes_nothing_once_execution_began() {
+    let claim = StateClaim::default();
+    let (_, jumped) = archive_jump(&claim, Arc::new(|_: &GlobalFrame| true)).await;
+    assert_eq!(jumped, Some(SHAPED_HEAD), "SETUP: an archive jumps");
+
+    let claim = StateClaim::default();
+    let cancel = Default::default();
+    assert!(claim.execution(std::time::Duration::ZERO, &cancel).await);
+    let (clock, jumped) = archive_jump(&claim, Arc::new(|_: &GlobalFrame| true)).await;
+    assert_eq!(
+        (jumped, clock.get_global_materialized_cursor()),
+        (None, None),
+        "JUMPED UNDER EXECUTION: the jump replaced the state frames execute on"
+    );
+    assert!(
+        clock.get_global_frame(SHAPED_HEAD).is_err(),
+        "JUMPED UNDER EXECUTION: the jump stored its peer's head"
+    );
+}
+
+// While a jump replaces the state no GLOBAL frame executes; once it ended,
+// whatever came of it, execution begins. Without any jump it begins after its
+// wait, as a network whose archives all start afresh has no peer to jump to.
+#[tokio::test(start_paused = true)]
+async fn execution_waits_for_a_state_jump() {
+    let wait = std::time::Duration::from_secs(30);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let claim = StateClaim::default();
+    let ends = claim.end_jump_on_drop();
+    assert!(claim.jump(), "SETUP: the jump claims the state");
+    let begins = claim.execution(wait, &cancel);
+    tokio::pin!(begins);
+    let early = tokio::time::timeout(wait * 20, &mut begins).await;
+    assert!(
+        early.is_err(),
+        "EXECUTED UNDER A JUMP: frame execution began while a jump replaced its state"
+    );
+    drop(ends);
+    assert!(begins.await, "EXECUTION HELD: the jump ended");
+    assert!(!claim.jump(), "EXECUTION BEGAN: no jump may start");
+
+    let started = tokio::time::Instant::now();
+    assert!(StateClaim::default().execution(wait, &cancel).await);
+    let waited = started.elapsed();
+    assert!(
+        waited >= wait && waited < wait * 2,
+        "NO JUMP: its wait alone, not {waited:?}"
+    );
+    let claim = StateClaim::default();
+    let _ends = claim.end_jump_on_drop();
+    assert!(claim.jump());
+    cancel.cancel();
+    assert!(
+        !claim.execution(wait, &cancel).await,
+        "a stop ends the wait"
+    );
 }
 
 // The cursor may only pass a head whose record is held: a head without its

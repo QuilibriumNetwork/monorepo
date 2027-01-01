@@ -3663,6 +3663,116 @@ pub(super) fn apps_to_sync(
         .collect())
 }
 
+/// How long an archive's execution start waits for the boot state jump to
+/// claim the state or end: a network whose archives all start afresh has no
+/// peer to jump to until they run.
+const JUMP_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Who writes this node's GLOBAL state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StateWriter {
+    /// Nobody yet: the boot state jump may still claim it.
+    #[default]
+    Undecided,
+    /// A state jump, which replaces the state tree by tree.
+    Jump,
+    /// The last jump ended.
+    JumpEnded,
+    /// Frame execution, for good.
+    Execution,
+}
+
+/// Keeps a state jump and an archive's GLOBAL frame execution apart: a frame
+/// executed while a jump replaces the state reads part of two states, and
+/// its writes land on the state of another frame. A regular node never begins
+/// execution here, so its jumps always go on.
+#[derive(Clone, Default)]
+pub(super) struct StateClaim(Arc<tokio::sync::watch::Sender<StateWriter>>);
+
+impl StateClaim {
+    /// Claim the state for a jump, before its first write; false once
+    /// execution began.
+    fn jump(&self) -> bool {
+        self.0.send_if_modified(|writer| {
+            let free = *writer != StateWriter::Execution;
+            if free {
+                *writer = StateWriter::Jump;
+            }
+            free
+        })
+    }
+
+    /// Let execution begin once the jump that calls this returns.
+    fn end_jump_on_drop(&self) -> JumpEnds {
+        JumpEnds(self.clone())
+    }
+
+    /// Claim the state for frame execution: once the boot jump ended, or has
+    /// claimed nothing within `wait`. False if `cancel` came first.
+    async fn execution(
+        &self,
+        wait: std::time::Duration,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        let started = tokio::time::Instant::now();
+        let mut writer = self.0.subscribe();
+        loop {
+            let overdue = started.elapsed() >= wait;
+            let begun = self.0.send_if_modified(|writer| {
+                let free = match *writer {
+                    StateWriter::Jump => false,
+                    StateWriter::Undecided => overdue,
+                    StateWriter::JumpEnded | StateWriter::Execution => true,
+                };
+                if free {
+                    *writer = StateWriter::Execution;
+                }
+                free
+            });
+            if begun {
+                return true;
+            }
+            let jumping = *writer.borrow_and_update() == StateWriter::Jump;
+            if jumping {
+                if let Some(attempts) =
+                    quil_engine::bounded_warn::due("execution waits for the state jump", &[], &[])
+                {
+                    info!(
+                        attempts,
+                        waited_secs = started.elapsed().as_secs(),
+                        check = "the state-jump lines: expected until the jump completes",
+                        "GLOBAL frame execution waits for the boot state jump"
+                    );
+                }
+            }
+            let pause = match jumping {
+                true => std::time::Duration::from_secs(60),
+                false => wait.saturating_sub(started.elapsed()),
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => return false,
+                _ = writer.changed() => {}
+                _ = tokio::time::sleep(pause) => {}
+            }
+        }
+    }
+}
+
+/// Ends its jump when dropped ([`StateClaim::end_jump_on_drop`]).
+struct JumpEnds(StateClaim);
+
+impl Drop for JumpEnds {
+    fn drop(&mut self) {
+        self.0 .0.send_if_modified(|writer| {
+            let jump = *writer != StateWriter::Execution;
+            if jump {
+                *writer = StateWriter::JumpEnded;
+            }
+            jump
+        });
+    }
+}
+
 /// Full-state "state jump" for a far-behind node (gap to head ≥
 /// [`STATE_JUMP_MIN_GAP`]): hypersync the prover tree + EVERY app-shard tree
 /// (all four phases) to a peer's snapshot at frame N — every pull pinned to N's
@@ -3704,8 +3814,18 @@ async fn run_state_jump(
     // through to the poller and grind ancient history. `false` (runtime re-fire):
     // one best-effort pass; on failure the caller forward-fills instead.
     retry: bool,
+    // Claimed before the jump's first write, until it returns.
+    claim: StateClaim,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Option<u64> {
+    let _ends = claim.end_jump_on_drop();
+    // An archive past the ceiling needs no peer to know that it does not
+    // jump: its frame execution waits for this.
+    if sync_all_shards
+        && state_jump_local_head(&clock_store, retry, &cancel).await? >= STATE_JUMP_MAX_FRAME
+    {
+        return None;
+    }
     // Retry loop. Each pass re-reads the local head + pool (PeerInfo may have
     // added archives since) and tries every endpoint. The loop resolves to:
     //   * Some(N)  — a jump completed (or, at boot, keeps retrying until one does);
@@ -3841,6 +3961,15 @@ async fn run_state_jump(
                     continue;
                 }
             };
+            if !claim.jump() {
+                info!(
+                    local_head,
+                    target,
+                    "state-jump: not started, as GLOBAL frame execution began; the poller \
+                     catches up"
+                );
+                return None;
+            }
             info!(%addr, local_head, target, "state-jump: syncing FULL state pinned to frame N");
 
             // Onboarding: a fresh node boots on the ephemeral in-memory forest, so
@@ -5814,6 +5943,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
         // the POST-jump head and never replays (re-materializes) below the
         // synced frame. The barrier lifts whether the jump did work or no-op'd.
         let (bootstrap_tx, bootstrap_rx) = tokio::sync::oneshot::channel();
+        let state_claim = StateClaim::default();
         let poller_startup_barrier: Option<tokio::sync::oneshot::Receiver<()>> = {
             let (sj_tx, sj_rx) = tokio::sync::oneshot::channel::<()>();
             let sj_pool = archive_pool.clone();
@@ -5835,6 +5965,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             let sj_all_shards = archive_mode;
             let sj_mainnet_quil_grid = network == 0;
             let sj_frames = inline_frames.clone();
+            let sj_claim = state_claim.clone();
             let seed = seed.clone();
             detach_boot_state_jump(&spawner, bootstrap_tx, sj_tx, |cancel| {
                 run_state_jump(
@@ -5854,6 +5985,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     // into the forward-fill grind because the pool was momentarily
                     // empty/failing during PeerInfo discovery.
                     true,
+                    sj_claim,
                     cancel,
                 )
             });
@@ -5933,8 +6065,19 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     let frames = fb_frames.clone();
                     Box::pin(async move {
                         let jumped = run_state_jump(
-                            pool, seed, cs, hg, ss, fv, pr, crdt, frames,
-                            /*sync_all_shards*/ false, fb_mainnet, /*retry*/ false,
+                            pool,
+                            seed,
+                            cs,
+                            hg,
+                            ss,
+                            fv,
+                            pr,
+                            crdt,
+                            frames,
+                            /*sync_all_shards*/ false,
+                            fb_mainnet,
+                            /*retry*/ false,
+                            StateClaim::default(),
                             // The poller's cancel — so `run_state_jump`'s internal
                             // `wait_nonempty` is interrupted on node shutdown rather
                             // than hanging this supervised task.
@@ -6675,6 +6818,12 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                 // first load ends, it shows no prover on any shard.
                 if sync_archive_mode
                     && !await_registry_load(&sync_pr, &sync_token, "GLOBAL frame materialization").await
+                {
+                    return Ok(());
+                }
+                // From here on this archive executes GLOBAL frames.
+                if sync_archive_mode
+                    && !state_claim.execution(JUMP_CLAIM_WAIT, &sync_token).await
                 {
                     return Ok(());
                 }
