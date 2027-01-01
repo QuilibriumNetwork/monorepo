@@ -2048,6 +2048,32 @@ impl FrameSink for GlobalSeamSink {
 /// right point, and status reflects progress). Called with `(frame_number, rank)`.
 pub type HeadHook = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
+/// How long the checks of a certified frame's bodies may take before they are
+/// warned of.
+const SLOW_CHECKS: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The checks of the bodies held for one reported certificate. They run inside
+/// the voter, which sends no vote meanwhile; the writes that follow them are
+/// timed apart ([`timed_write`]).
+#[derive(Default)]
+struct BodyChecks {
+    /// Bodies checked, and their bytes.
+    bodies: usize,
+    bytes: usize,
+    took: std::time::Duration,
+    /// The frame number of the body that passed.
+    frame: Option<u64>,
+}
+
+impl BodyChecks {
+    fn time<T>(&mut self, check: impl FnOnce() -> T) -> T {
+        let started = std::time::Instant::now();
+        let checked = check();
+        self.took += started.elapsed();
+        checked
+    }
+}
+
 /// Hands finalized frames to execution; writes candidates on notarize.
 pub struct GlobalSeamFinalizer {
     clock_store: Arc<dyn ClockStore>,
@@ -2074,6 +2100,10 @@ pub struct GlobalSeamFinalizer {
     /// ([`FrameFinalizer::authenticates`]); without it no such body is
     /// taken.
     verifier: Option<Arc<GlobalFrameVerifier>>,
+    /// The bodies authenticated for the certificate being reported.
+    checks: Mutex<BodyChecks>,
+    /// [`SLOW_CHECKS`], or a test's own.
+    slow_checks: std::time::Duration,
 }
 
 impl GlobalSeamFinalizer {
@@ -2096,6 +2126,8 @@ impl GlobalSeamFinalizer {
             unheld: Mutex::default(),
             late_bodies: Mutex::default(),
             verifier: None,
+            checks: Mutex::default(),
+            slow_checks: SLOW_CHECKS,
         }
     }
 
@@ -2113,15 +2145,50 @@ impl GlobalSeamFinalizer {
         self.pipeline = pipeline;
         self
     }
-}
 
-impl FrameFinalizer for GlobalSeamFinalizer {
-    fn on_notarized(&self, view: u64, digest: Digest, bytes: Option<Vec<u8>>) {
-        // Write the notarized (uncommitted) frame as a candidate so a later
-        // `propose` can build on this tip before it finalizes (the leader
-        // provider resolves the parent from committed-or-candidate).
-        let Some(bytes) = bytes else { return };
-        let Ok(frame) = decode_global_frame(&bytes) else {
+    /// The checks made so far for the certificate now reported, whose body is
+    /// `body`.
+    fn take_checks(&self, body: Option<&[u8]>) -> BodyChecks {
+        let mut held = self.checks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut checks = std::mem::take(&mut *held);
+        // One this node verified before is not authenticated again.
+        if let Some(body) = body.filter(|_| checks.bodies == 0) {
+            (checks.bodies, checks.bytes) = (1, body.len());
+        }
+        checks
+    }
+
+    /// Warn, bounded, when the `checks` for the `report` of `view` held the
+    /// voter for long.
+    fn warn_of_slow_checks(&self, report: &'static str, view: u64, checks: &BodyChecks) {
+        if checks.took <= self.slow_checks {
+            return;
+        }
+        let reason = "slow checks of certified GLOBAL bodies";
+        if let Some(attempts) = crate::bounded_warn::due(reason, report.as_bytes(), &[]) {
+            tracing::warn!(
+                attempts,
+                report,
+                view,
+                frame = checks.frame,
+                bodies = checks.bodies,
+                bytes = checks.bytes,
+                ms = checks.took.as_millis() as u64,
+                scope = "local",
+                action =
+                    "check this node's CPU load: votes wait for these checks; several bodies, \
+                          or no frame named, mean that another GLOBAL member sent bodies the \
+                          committee did not certify",
+                "GLOBAL consensus waited for the checks of a certified frame's bodies"
+            );
+        }
+    }
+
+    /// Write the notarized (uncommitted) frame `bytes` as a candidate so a
+    /// later `propose` can build on this tip before it finalizes (the leader
+    /// provider resolves the parent from committed-or-candidate).
+    fn keep_notarized(&self, view: u64, digest: Digest, bytes: &[u8], checks: &mut BodyChecks) {
+        let Ok(frame) = checks.time(|| decode_global_frame(bytes)) else {
             return;
         };
         let Some(header) = frame.header.as_ref() else {
@@ -2129,10 +2196,12 @@ impl FrameFinalizer for GlobalSeamFinalizer {
         };
         if header.rank != view
             || frame_digest(header) != Some(digest)
-            || !crate::frame_validator::global_frame_body_matches_requests_root(
-                header,
-                &frame.requests,
-            )
+            || !checks.time(|| {
+                crate::frame_validator::global_frame_body_matches_requests_root(
+                    header,
+                    &frame.requests,
+                )
+            })
         {
             if let Some(attempts) = crate::bounded_warn::due(
                 "cw notarize: frame differs from reported proposal",
@@ -2147,6 +2216,7 @@ impl FrameFinalizer for GlobalSeamFinalizer {
             }
             return;
         }
+        checks.frame = Some(header.frame_number);
         let stored = timed_write(
             "notarized GLOBAL candidate",
             header.frame_number,
@@ -2162,6 +2232,16 @@ impl FrameFinalizer for GlobalSeamFinalizer {
             stored.as_ref().err(),
         );
     }
+}
+
+impl FrameFinalizer for GlobalSeamFinalizer {
+    fn on_notarized(&self, view: u64, digest: Digest, bytes: Option<Vec<u8>>) {
+        let mut checks = self.take_checks(bytes.as_deref());
+        if let Some(bytes) = bytes {
+            self.keep_notarized(view, digest, &bytes, &mut checks);
+        }
+        self.warn_of_slow_checks("notarization", view, &checks);
+    }
 
     fn on_finalized(
         &self,
@@ -2173,6 +2253,7 @@ impl FrameFinalizer for GlobalSeamFinalizer {
     ) {
         let now = std::time::Instant::now();
         self.report_late_bodies(now);
+        let mut checks = self.take_checks(bytes.as_deref());
         // Certificate-only replicas may not have locally verified these bytes,
         // so retain the context-free body re-bind check below at the persistence
         // boundary regardless of `_locally_verified`.
@@ -2193,9 +2274,11 @@ impl FrameFinalizer for GlobalSeamFinalizer {
             if let Ok(mut late) = self.late_bodies.lock() {
                 late.unheld(now);
             }
+            self.warn_of_slow_checks("finalization", view, &checks);
             return;
         };
-        self.finalize_body(view, digest, &bytes, cert);
+        self.finalize_body(view, digest, &bytes, cert, &mut checks);
+        self.warn_of_slow_checks("finalization", view, &checks);
     }
 
     /// A body this node never verified is taken only if it authenticates as
@@ -2203,9 +2286,12 @@ impl FrameFinalizer for GlobalSeamFinalizer {
     /// another member's, with the leader's output but its own frame number,
     /// parent or roots.
     fn authenticates(&self, view: u64, digest: &Digest, bytes: &[u8]) -> bool {
-        self.verifier
-            .as_ref()
-            .is_some_and(|verifier| global_body_authenticates(verifier, Some(view), digest, bytes))
+        self.verifier.as_ref().is_some_and(|verifier| {
+            let mut checks = self.checks.lock().unwrap_or_else(|e| e.into_inner());
+            checks.bodies += 1;
+            checks.bytes += bytes.len();
+            checks.time(|| global_body_authenticates(verifier, Some(view), digest, bytes))
+        })
     }
 }
 
@@ -2252,15 +2338,17 @@ impl GlobalSeamFinalizer {
 
     /// Take the finalized body `bytes` of `digest` at `view`: queue it for
     /// atomic publication or write it canonically. False when it is refused
-    /// (it does not decode or does not match the finalized proposal).
+    /// (it does not decode or does not match the finalized proposal). Its
+    /// checks are added to `checks`.
     fn finalize_body(
         &self,
         view: u64,
         digest: Digest,
         bytes: &[u8],
         cert: Option<Vec<u8>>,
+        checks: &mut BodyChecks,
     ) -> bool {
-        let Ok(mut frame) = decode_global_frame(bytes) else {
+        let Ok(mut frame) = checks.time(|| decode_global_frame(bytes)) else {
             if let Some(attempts) = crate::bounded_warn::due(
                 "cw finalize: finalized block body does not decode",
                 &[],
@@ -2297,8 +2385,9 @@ impl GlobalSeamFinalizer {
         // materialized. Recompute the requests root and drop on mismatch — the
         // "post-verification body swap" guard the app-shard seam also has.
         if let Some(h) = frame.header.as_ref() {
-            if !crate::frame_validator::global_frame_body_matches_requests_root(h, &frame.requests)
-            {
+            if !checks.time(|| {
+                crate::frame_validator::global_frame_body_matches_requests_root(h, &frame.requests)
+            }) {
                 if let Some(attempts) = crate::bounded_warn::due(
                     "cw finalize: request body does not match certified",
                     &[],
@@ -2312,6 +2401,7 @@ impl GlobalSeamFinalizer {
                 }
                 return false;
             }
+            checks.frame = Some(h.frame_number);
         }
         // Attach the simplex FINALIZATION cert to the frame header so followers
         // can verify this CW-finalized global frame against the fixed global
@@ -2445,7 +2535,14 @@ impl GlobalSeamFinalizer {
         let outcomes: Vec<_> = arrived
             .into_iter()
             .map(|(arrived, bytes)| {
-                let taken = self.finalize_body(arrived.view, arrived.digest, &bytes, arrived.cert);
+                // Not the voter's checks: a proposal or vote of its own waits.
+                let taken = self.finalize_body(
+                    arrived.view,
+                    arrived.digest,
+                    &bytes,
+                    arrived.cert,
+                    &mut BodyChecks::default(),
+                );
                 (arrived.view, taken, bytes)
             })
             .collect();
