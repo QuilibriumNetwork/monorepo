@@ -1421,6 +1421,13 @@ fn finalized_global_header(
 /// read, waits between two rounds of asking the other archives for it.
 const LAST_FRAME_REFETCH: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The duty of repairing that frame's record once its header is known.
+const LAST_FRAME_REPAIR: &str =
+    "repairing the record of the last GLOBAL frame before the committee succession (GLOBAL \
+     consensus has its header and goes on; other archives are asked for the whole frame; if this \
+     persists, check this node's disk and its connections to archives that keep that frame's \
+     requests)";
+
 /// The finalized last frame of a GLOBAL committee's epoch as this archive holds
 /// it, its record fetched again from another archive where it does not read:
 /// no backfill looks for that one, since it links down only from a record
@@ -1440,7 +1447,8 @@ struct LastFrameOfEpoch {
     /// Whether a header's own finalization certificate verifies.
     certified: Arc<dyn Fn(&quil_types::proto::global::GlobalFrameHeader) -> bool + Send + Sync>,
     number: u64,
-    /// When the other archives are asked next, and what the last round met.
+    /// When the other archives are asked next, and why the last round stored
+    /// no copy.
     refetch_at: Option<tokio::time::Instant>,
     refetch_failed: Option<String>,
     /// The finalized frame while this store holds no record of it: whole where
@@ -1519,6 +1527,15 @@ impl LastFrameOfEpoch {
                 _ = cancel.cancelled() => return None,
                 repaired = self.refetch() => repaired,
             };
+            if let (true, Some(reason)) = (repaired, &self.refetch_failed) {
+                info!(
+                    frame = self.number,
+                    reason,
+                    "read the last GLOBAL frame before the committee succession from another \
+                     archive's header: no whole copy was served and stored, so this node's \
+                     record of it stays unreadable until one is; retried in the background"
+                );
+            }
             if !repaired {
                 tokio::select! {
                     _ = cancel.cancelled() => return None,
@@ -1529,15 +1546,23 @@ impl LastFrameOfEpoch {
     }
 
     /// Repair the record until it reads or `cancel`: write the copy this store
-    /// refused again, and where there is none ask the archives for one.
+    /// refused again, and where there is none ask the archives for one. Rounds
+    /// that find none are logged here, refused writes by [`put_backfill_frame`].
     async fn until_stored(mut self, cancel: &tokio_util::sync::CancellationToken) {
         let mut wait = STORE_RETRY_INTERVAL;
         loop {
             let last = self.clone();
-            let stored = tokio::task::spawn_blocking(move || last.record_reads() || last.store());
-            if stored.await.unwrap_or(false) {
+            let repair = move || {
+                let unread = last.record_reads().err()?;
+                (!last.store()).then(|| unread.to_string())
+            };
+            let unread = tokio::task::spawn_blocking(repair)
+                .await
+                .unwrap_or_else(|error| Some(format!("its read stopped: {error}")));
+            let Some(unread) = unread else {
+                quil_engine::bounded_warn::note_retry(LAST_FRAME_REPAIR, self.number, None::<&str>);
                 return;
-            }
+            };
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 _ = tokio::time::sleep(wait) => {}
@@ -1548,16 +1573,23 @@ impl LastFrameOfEpoch {
                     _ = cancel.cancelled() => return,
                     _ = self.refetch() => {}
                 }
+                if let (None, Some(refetch)) = (self.refused_copy(), &self.refetch_failed) {
+                    quil_engine::bounded_warn::note_retry(
+                        LAST_FRAME_REPAIR,
+                        self.number,
+                        Some(&format!("{unread}; from another archive: {refetch}")),
+                    );
+                }
             }
         }
     }
 
-    /// Whether the record, with its requests, needs no repair. One that is
-    /// missing needs none either: the backfill looks for it.
-    fn record_reads(&self) -> bool {
+    /// Why the record, with its requests, needs a repair. One that is missing
+    /// needs none: the backfill looks for it.
+    fn record_reads(&self) -> quil_types::error::Result<()> {
         match self.clock.get_global_frame(self.number) {
-            Ok(_) | Err(quil_types::error::QuilError::NotFound(_)) => true,
-            Err(_) => false,
+            Ok(_) | Err(quil_types::error::QuilError::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
         }
     }
 
@@ -1596,7 +1628,6 @@ impl LastFrameOfEpoch {
             return false;
         }
         let asked = archives.len();
-        let known = self.unstored.is_some();
         let mut last = String::new();
         for addr in archives {
             match self.refetch_from(&addr).await {
@@ -1624,16 +1655,10 @@ impl LastFrameOfEpoch {
         }
         self.refetch_at = Some(tokio::time::Instant::now() + LAST_FRAME_REFETCH);
         if self.unstored.is_some() {
-            if !known {
-                info!(
-                    frame = self.number,
-                    asked,
-                    "read the last GLOBAL frame before the committee succession from another \
-                     archive's header: no whole copy was served and stored, so this node's \
-                     record of it stays unreadable until one is; retried in the background"
-                );
-            }
-            self.refetch_failed = None;
+            self.refetch_failed = Some(match self.refused_copy() {
+                Some(_) => format!("asked {asked} archives, this store refused the copy of one"),
+                None => format!("asked {asked} archives, none served it with its requests"),
+            });
             return true;
         }
         self.refetch_failed = Some(format!("asked {asked} archives, the last: {last}"));

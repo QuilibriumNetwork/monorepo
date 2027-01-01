@@ -1989,10 +1989,9 @@ async fn a_last_frame_the_store_refuses_once_is_stored_after_all() {
     node.await.unwrap();
 }
 
-// Its header is good, so nothing waits for it, and with no record above no
-// backfill looks for it: the record stayed unreadable.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_last_frame_with_damaged_requests_is_fetched_from_another_archive() {
+/// A store whose record of [`LAST`] has a good header and damaged requests,
+/// with none above it.
+fn with_damaged_requests() -> Arc<quil_store::RocksClockStore> {
     let db = quil_store::RocksDb::open_in_memory().unwrap().inner();
     let clock = quil_store::RocksClockStore::new(db.clone());
     for number in LAST - 1..=LAST {
@@ -2005,12 +2004,108 @@ async fn a_last_frame_with_damaged_requests_is_fetched_from_another_archive() {
         clock.get_global_frame_header(LAST).is_ok() && clock.get_global_frame(LAST).is_err(),
         "SETUP: the requests alone are damaged"
     );
+    clock
+}
+
+/// The lines with `text` once there is one, or panic with `told`.
+async fn until_said(
+    logs: &crate::util::log_capture::Capture,
+    text: &str,
+    told: &str,
+) -> Vec<String> {
+    for _ in 0..1500 {
+        let lines = logs.lines_with(text);
+        if !lines.is_empty() {
+            return lines;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("{told}");
+}
+
+// Its header is good, so nothing waits for it, and with no record above no
+// backfill looks for it: the record stayed unreadable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_last_frame_with_damaged_requests_is_fetched_from_another_archive() {
+    let clock = with_damaged_requests();
     let (pool, _) = shaped_pool(&[committed]).await;
     let (header, token, node) = read_in_a_node(last_frame(&clock, pool, true)).await;
     assert_eq!(header, committed(LAST).header);
     until_held(&clock, "DAMAGED-REQUESTS-LEFT").await;
     token.cancel();
     node.await.unwrap();
+}
+
+// Consensus goes on with the good header, so nothing else tells the operator
+// that the record stays unreadable.
+#[tokio::test]
+async fn a_last_frame_repair_that_reaches_no_archive_is_said_until_it_ends() {
+    const REPAIR: &str = "repairing the record of the last GLOBAL frame";
+    let logs = crate::util::log_capture::Capture::default();
+    let _logs = logs.install();
+    let clock = with_damaged_requests();
+    let (pool, _) = shaped_pool(&[]).await;
+    let (header, token, node) = read_in_a_node(last_frame(&clock, pool.clone(), true)).await;
+    assert_eq!(header, committed(LAST).header);
+    until_said(&logs, REPAIR, "REPAIR-WAIT-UNSAID").await;
+    // Several more rounds.
+    tokio::time::pause();
+    tokio::time::sleep(2 * LAST_FRAME_REFETCH).await;
+    tokio::time::resume();
+    let lines = logs.lines_with(REPAIR);
+    assert!(
+        matches!(&lines[..], [line] if line.contains("WARN")
+            && line.contains(&format!("frame={LAST} "))
+            && line.contains("no archive known yet")
+            && line.contains("check this node's disk and its connections")),
+        "REPAIR-WAIT-LINES: {lines:?}"
+    );
+
+    pool.add(serve(Shaped(committed, Default::default())).await)
+        .await;
+    // The next round of asking is due.
+    tokio::time::pause();
+    tokio::time::advance(LAST_FRAME_REFETCH).await;
+    tokio::time::resume();
+    until_held(&clock, "DAMAGED-REQUESTS-LEFT").await;
+    let ended = until_said(&logs, "succeeded after failures", "REPAIR-END-UNSAID").await;
+    assert!(
+        matches!(&ended[..], [line] if line.contains(REPAIR) && !line.contains("attempts=1 ")),
+        "REPAIR-END-LINES: {ended:?}"
+    );
+    token.cancel();
+    node.await.unwrap();
+}
+
+// It is the requests that no archive served: the header was read here, unless
+// the whole record is damaged.
+#[tokio::test]
+async fn a_last_frame_repair_says_whether_its_header_came_from_an_archive() {
+    for header_reads in [true, false] {
+        let logs = crate::util::log_capture::Capture::default();
+        let _logs = logs.install();
+        let clock = match header_reads {
+            true => with_damaged_requests(),
+            false => with_a_damaged_last_frame(false),
+        };
+        let (pool, _) = shaped_pool(&[]).await;
+        pool.add(serve(Pruned(committed)).await).await;
+        let (header, token, node) = read_in_a_node(last_frame(&clock, pool, true)).await;
+        assert_eq!(header, committed(LAST).header);
+        let fetched = || logs.lines_with("from another archive's header").len();
+        if header_reads {
+            let any = "last GLOBAL frame before the committee succession";
+            until_said(&logs, any, "MISSING-REQUESTS-UNSAID").await;
+            assert_eq!(fetched(), 0, "LOCAL-HEADER-SAID-FETCHED");
+        } else {
+            assert_eq!(fetched(), 1, "FETCHED-HEADER-UNSAID");
+        }
+        let unserved = "asked 1 archives, none served it with its requests";
+        let lines = until_said(&logs, unserved, "MISSING-REQUESTS-UNSAID").await;
+        assert_eq!(lines[0].contains("WARN"), header_reads, "{lines:?}");
+        token.cancel();
+        node.await.unwrap();
+    }
 }
 
 // Both what it waits for, a store that takes the copy and an archive that
