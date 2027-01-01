@@ -3774,6 +3774,10 @@ pub struct LifecycleMembers {
     pub activating: Vec<Vec<u8>>,
     /// Members whose leave is proposed but not yet confirmed.
     pub leaving: Vec<Vec<u8>>,
+    /// How many of `leaving` counted toward the shard when they asked to
+    /// leave ([`ProverAllocationInfo::counted_when_leaving`]). The rest had
+    /// lapsed before: no committee seats them while they wait.
+    pub leaving_counted: usize,
 }
 
 impl LifecycleMembers {
@@ -3787,7 +3791,8 @@ impl LifecycleMembers {
                 self.activating.push(address)
             }
             EffectiveStatus::Leaving if alloc.leave_confirm_frame_number == 0 => {
-                self.leaving.push(address)
+                self.leaving.push(address);
+                self.leaving_counted += usize::from(alloc.counted_when_leaving());
             }
             _ => {}
         }
@@ -4637,6 +4642,13 @@ pub(crate) mod epoch_tests {
                 with(ProverStatus::Leaving, &|a| a.leave_frame_number = 9 * e + 3),
             ),
             (7, with(ProverStatus::Paused, &|_| {})),
+            (
+                8,
+                with(ProverStatus::Leaving, &|a| {
+                    a.leave_frame_number = 9 * e + 3;
+                    a.epoch = 8;
+                }),
+            ),
         ];
         let mut members = LifecycleMembers::default();
         for (id, a) in &cases {
@@ -4644,7 +4656,8 @@ pub(crate) mod epoch_tests {
         }
         assert_eq!(members.active, vec![vec![1]]);
         assert_eq!(members.activating, vec![vec![2]]);
-        assert_eq!(members.leaving, vec![vec![6]]);
+        assert_eq!(members.leaving, vec![vec![6], vec![8]]);
+        assert_eq!(members.leaving_counted, 1, "LAPSED-LEAVER-COUNTED");
         assert_eq!(members.staying(), 2);
     }
 }

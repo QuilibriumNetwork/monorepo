@@ -4,7 +4,7 @@
 //! retry fence holds off nearly all sends. Log the work when it is new, the
 //! repeat's start, bounded repeats with their duration and its end
 //! ([`crate::outage`]), not several lines per frame.
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Instant;
 
 use super::lifecycle::LifecycleAction;
@@ -31,6 +31,20 @@ fn work_of(action: &LifecycleAction) -> Option<Work> {
 /// The counts of `lifecycle leave decision causes`.
 pub(crate) type LeaveCauses = [usize; 9];
 
+/// The fewest frames between two lines on withheld halt-risk swap leaves,
+/// about ten minutes.
+pub(crate) const LEAVER_HELD_LOG_EVERY_FRAMES: u64 = 60;
+
+/// The halt-risk swap leaves one plan withholds for undecided leavers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LeaverHeld {
+    /// Swaps the shards would ask of this node, whether or not it has the
+    /// seats to release.
+    pub(crate) swap_demand: usize,
+    /// The shards.
+    pub(crate) shards: BTreeSet<Vec<u8>>,
+}
+
 /// What one plan adds to the log.
 pub(crate) struct Observed {
     /// The plan holds work the last one did not: log the plan.
@@ -48,6 +62,8 @@ pub(crate) struct PlanRepeats {
     repeat: Outage,
     since_frame: u64,
     causes: Option<LeaveCauses>,
+    leaver_held: LeaverHeld,
+    leaver_held_logged: Option<u64>,
 }
 
 impl PlanRepeats {
@@ -109,6 +125,22 @@ impl PlanRepeats {
     /// Whether the leave decision's counts differ from those last logged.
     pub(crate) fn causes_changed(&mut self, causes: LeaveCauses) -> bool {
         self.causes.replace(causes) != Some(causes)
+    }
+
+    /// Whether to log `held`, the halt-risk swap leaves withheld at `frame`:
+    /// it differs from what was last logged, and that was
+    /// [`LEAVER_HELD_LOG_EVERY_FRAMES`] ago or more. A count that flaps is
+    /// not logged every frame, and a change that lasts is logged later.
+    pub(crate) fn leaver_held_due(&mut self, frame: u64, held: LeaverHeld) -> bool {
+        let recent = self
+            .leaver_held_logged
+            .is_some_and(|logged| frame.abs_diff(logged) < LEAVER_HELD_LOG_EVERY_FRAMES);
+        if recent || held == self.leaver_held {
+            return false;
+        }
+        self.leaver_held = held;
+        self.leaver_held_logged = Some(frame);
+        true
     }
 }
 
@@ -194,6 +226,47 @@ mod tests {
             assert_eq!(seen.event, None);
             assert!(!repeats.is_new(&LifecycleAction::Noop));
         }
+    }
+
+    fn held(shards: &[u8]) -> LeaverHeld {
+        LeaverHeld {
+            swap_demand: shards.len(),
+            shards: shards.iter().map(|shard| vec![*shard; 32]).collect(),
+        }
+    }
+
+    /// Another shard in the place of one is news, though the count stands.
+    #[test]
+    fn withheld_swaps_log_a_change_of_shards_at_the_same_count() {
+        let mut repeats = PlanRepeats::default();
+        assert!(!repeats.leaver_held_due(5, held(&[])), "nothing withheld");
+        assert!(repeats.leaver_held_due(6, held(&[1])));
+        let later = 6 + LEAVER_HELD_LOG_EVERY_FRAMES;
+        assert!(!repeats.leaver_held_due(later, held(&[1])), "no change");
+        assert!(
+            repeats.leaver_held_due(later, held(&[2])),
+            "SHARD-CHANGE-MISSED"
+        );
+    }
+
+    /// A count that flaps every frame is logged once per interval, and the
+    /// end is logged once it lasts.
+    #[test]
+    fn withheld_swaps_that_flap_are_not_logged_every_frame() {
+        let mut repeats = PlanRepeats::default();
+        let frames = 10 * LEAVER_HELD_LOG_EVERY_FRAMES;
+        let lines = (0..frames)
+            .filter(|frame| {
+                let shards: &[u8] = if frame % 2 == 0 { &[1] } else { &[] };
+                repeats.leaver_held_due(*frame, held(shards))
+            })
+            .count();
+        assert!(lines <= 10, "FLAP-LOGGED: {lines} lines in {frames} frames");
+        repeats.leaver_held_due(2 * frames, held(&[1]));
+        let ended = (2 * frames + 1..3 * frames)
+            .filter(|frame| repeats.leaver_held_due(*frame, held(&[])))
+            .count();
+        assert_eq!(ended, 1, "the end is logged once");
     }
 
     /// The decision's counts speak on a change, and again for a later leave.
