@@ -1744,6 +1744,36 @@ pub fn grace_passed(member: &[u8], epoch: u64) -> bool {
     graces_passed().contains(&(member.to_vec(), epoch))
 }
 
+/// Seats whose snapshot was not encoded as GLOBAL reached its renewal's grace
+/// frame, which their member has not noted ([`note_grace_passed`]): one no
+/// longer bound renews no more, so its member may never note it.
+fn seats_past_grace() -> std::sync::MutexGuard<'static, GivenUp> {
+    static PASSED: std::sync::OnceLock<std::sync::Mutex<GivenUp>> = std::sync::OnceLock::new();
+    PASSED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Record that GLOBAL reached the grace frame of `member`'s renewal on
+/// `filter` for `epoch` before its snapshot was encoded: it is asked for no
+/// more.
+fn note_seat_past_grace(member: &[u8], filter: &[u8], epoch: u64) {
+    let mut passed = seats_past_grace();
+    passed.retain(|(_, _, e)| e.saturating_add(2) >= epoch);
+    passed.insert((member.to_vec(), filter.to_vec(), epoch));
+    drop(passed);
+    seat_leaves::forget(member, filter, epoch);
+}
+
+/// Whether the snapshot of `member`'s seat on `filter` for `epoch` is past
+/// its renewal's grace frame, as its member noted ([`grace_passed`]) or as
+/// its own last try found.
+pub fn seat_past_grace(member: &[u8], filter: &[u8], epoch: u64) -> bool {
+    grace_passed(member, epoch)
+        || seats_past_grace().contains(&(member.to_vec(), filter.to_vec(), epoch))
+}
+
 /// Seats' snapshots given up before their renewal's grace frame
 /// ([`give_up_snapshot`]): member, shard and epoch.
 type GivenUp = std::collections::HashSet<(Vec<u8>, Vec<u8>, u64)>;
@@ -2044,11 +2074,18 @@ pub fn request_member(
                  its memory goes to other storage work");
             // A wait the seat still had is its renewal's reason to read.
             crate::storage_jobs::leave_wait(&lane_key, "member", epoch);
+            note_seat_past_grace(&member, &filter, epoch);
             Ok(())
         };
-        if grace_passed(&member, epoch) {
+        if seat_past_grace(&member, &filter, epoch) {
             return past_grace();
         }
+        // A seat no longer bound notes no grace: GLOBAL's frame ends its
+        // waits too.
+        let at_grace = || {
+            let grace_frame = crate::app_shard_metadata::renewal_grace_frame(epoch);
+            grace_passed(&member, epoch) || global_frame().is_some_and(|frame| frame >= grace_frame)
+        };
         if snapshot_given_up(&member, &filter, epoch) {
             return Ok(());
         }
@@ -2057,22 +2094,21 @@ pub fn request_member(
         // capture may sync a source, which its waits would repeat.
         if gated {
             if let Some(leaves) = seat_leaves::kept(&crdt, &member, &filter, epoch, &sources) {
-                persistent::sectors_certified(
+                match persistent::sectors_certified(
                     &leaves,
                     &member,
                     crate::storage_labels::installed(),
-                )?;
+                ) {
+                    Err(_) if at_grace() => return past_grace(),
+                    certified => certified?,
+                }
             }
             seat_leaves::forget(&member, &filter, epoch);
         }
-        // A seat no longer bound notes no grace: its frame ends the wait too.
         let gave_up = || {
-            let grace_frame = crate::app_shard_metadata::renewal_grace_frame(epoch);
             let why = if crate::storage_jobs::stopping() {
                 "the node is stopping"
-            } else if grace_passed(&member, epoch)
-                || global_frame().is_some_and(|frame| frame >= grace_frame)
-            {
+            } else if at_grace() {
                 "its download has not ended and its renewal's grace frame passed"
             } else if snapshot_given_up(&member, &filter, epoch) {
                 "its download has not ended and its snapshot was given up"
@@ -2084,6 +2120,7 @@ pub fn request_member(
         let captured = match capture_until(&crdt, &filter, epoch, &sources, &gave_up) {
             Err(_) if grace_passed(&member, epoch) => return past_grace(),
             Err(_) if snapshot_given_up(&member, &filter, epoch) => return Ok(()),
+            Err(_) if at_grace() => return past_grace(),
             captured => captured?,
         };
         leaves::note_seal_size(&member, &captured);
@@ -2103,6 +2140,9 @@ pub fn request_member(
                 certified
             });
             if let Err(wait @ QuilError::StorageWaiting(_)) = gate {
+                if at_grace() {
+                    return past_grace();
+                }
                 return Err(wait);
             }
         }
@@ -2156,6 +2196,7 @@ pub fn request_member(
             Err(_) if grace_passed(&member, epoch) => return past_grace(),
             // Logged as it was given up (`encode_member_until`).
             Err(_) if snapshot_given_up(&member, &filter, epoch) => return Ok(()),
+            Err(_) if at_grace() => return past_grace(),
             result => result?,
         }
         keep(Arc::new(captured));
@@ -4485,6 +4526,54 @@ pub(crate) mod tests {
         );
         remotes().wait_asked(&node.app, 1);
         node
+    }
+
+    /// Whether a snapshot job failed and is to be tried again.
+    pub(crate) fn a_job_is_retried() -> bool {
+        let jobs = job_states().lock().unwrap();
+        jobs.values().any(|job| job.failed.is_some())
+    }
+
+    /// A seat no longer bound notes no grace of its own: as GLOBAL reaches
+    /// its renewal's grace frame its snapshot's wait ends as a bound seat's
+    /// does, and it is asked for no more. It failed instead, and was tried
+    /// again every minute while it was still asked for.
+    #[test]
+    fn a_seat_no_longer_bound_is_not_tried_again_past_the_grace_frame() {
+        let epoch = HeldElsewhere::EPOCH;
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(epoch));
+        let grace_frame = crate::app_shard_metadata::renewal_grace_frame(epoch);
+        note_global_frame(grace_frame - 1);
+        let (member, lane) = ([0x4c; 32], [0x4c]);
+        let node = registers(0x4c);
+        note_global_frame(grace_frame);
+        assert!(crate::storage_jobs::wait_lane_idle(&lane, HANGS));
+        assert!(!a_job_is_retried(), "TRIED-AGAIN");
+
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        let ask = || {
+            crate::app_shard_metadata::request_storage_snapshots(
+                &node.crdt,
+                &replicas,
+                &[node.app.to_vec()],
+                &member,
+                epoch,
+                &[(node.app.to_vec(), vec![node.source.clone()])],
+            )
+        };
+        // Until it is read that the seat stored nothing.
+        let started = std::time::Instant::now();
+        while let Err(error) = ask() {
+            assert!(started.elapsed() < HANGS, "{error}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            crate::storage_jobs::lane_state(&node.app),
+            None,
+            "ASKED-AGAIN"
+        );
+        assert!(!grace_passed(&member, epoch), "only its seat is noted");
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     }
 
     /// As an epoch begins, the downloads left of its snapshot end and what

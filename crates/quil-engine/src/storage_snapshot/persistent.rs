@@ -6302,6 +6302,26 @@ pub(super) mod tests {
         assert_eq!(lines("waits no more"), 1, "its end is logged once:\n{all}");
         gates(false);
     }
+    /// A seat waiting for its sector's certificate as GLOBAL reaches its
+    /// renewal's grace frame is not tried again, whether its leaves are kept
+    /// or captured anew, though its member notes no grace.
+    #[test]
+    fn a_seat_waiting_for_its_certificate_is_not_tried_past_the_grace_frame() {
+        use super::super::tests::a_job_is_retried;
+        let first = JoinerSeat::new([0x69; 32], [0x6a; 32]);
+        let grace_frame = crate::app_shard_metadata::renewal_grace_frame(JoinerSeat::EPOCH);
+        super::super::note_global_frame(grace_frame - 1);
+        first.try_once(vec![first.source()]);
+        assert!(a_job_is_retried(), "premise: it waits before the grace");
+        super::super::note_global_frame(grace_frame);
+        first.try_once(vec![first.source()]);
+        assert!(!a_job_is_retried(), "KEPT-LEAVES-WAIT-ON");
+        let member = [0x6b; 32];
+        let second = JoinerSeat { member, ..first };
+        second.try_once(vec![second.source()]);
+        assert!(!a_job_is_retried(), "CAPTURED-LEAVES-WAIT-ON");
+        gates(false);
+    }
     /// A seat still waiting when its renewal's grace frame passes keeps
     /// its wait for that renewal to read, though a try of it queued before
     /// the grace ends after it (2026-11-19: that try's end dropped the
