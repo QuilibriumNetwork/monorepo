@@ -23,6 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use crate::app_body_delivery::mostly_slow_calls;
 use quil_cw_consensus::adapters::{Decisions, ViewSigners};
 use quil_cw_consensus::handoff::automaton::{
     CHECKPOINT_PROOF_WORKER_FAILED, PARENT_EXECUTING, PARENT_EXECUTION_LIMITED,
@@ -119,14 +120,22 @@ const PARENT_CHECKS_ACTION: &str = "own_refused counts votes refused because the
      current release, then report this line with its shard to the maintainer; holding_back also names the other \
      members that hold back";
 
+/// The same, when most refusals are this node's own calls being too slow.
+const SLOW_CALLS_ACTION: &str = "own_refused counts mostly views that ended before this node's own proposal checks \
+     started or returned: its checks or builds, which share its call slots, run too slowly; check this machine's CPU load and its seats per core (run fewer workers if it has \
+     too many), then its disk (fsync latency, free space); 'this worker refused' lines of this shard name the call \
+     that held a slot longest; if the machine is idle, report this line with its shard to the maintainer; \
+     holding_back also names the other members that hold back";
+
 impl OwnDecisions {
     pub(crate) fn refused_total(&self) -> u64 {
         self.refused.values().sum()
     }
 
     /// The action text of a stall caused by this member's refusals: a lasting
-    /// fault of this node when any refusal names one, a wait when every
-    /// refusal is an unreadable parent, else the generic text.
+    /// fault of this node when any refusal names one, slow checks when they
+    /// are most refusals, a wait when every refusal is an unreadable parent,
+    /// else the generic text.
     pub(crate) fn refusal_action(&self) -> &'static str {
         let named = |reason: &str| self.refused.contains_key(reason);
         if named(PARENT_PROOF_WORKER_FAILED) || named(CHECKPOINT_PROOF_WORKER_FAILED) {
@@ -140,6 +149,9 @@ impl OwnDecisions {
         }
         if named(PARENT_FAILS_CHECKS) {
             return PARENT_CHECKS_ACTION;
+        }
+        if mostly_slow_calls(&self.refused) {
+            return SLOW_CALLS_ACTION;
         }
         let waiting = self
             .refused
@@ -964,6 +976,34 @@ mod tests {
         assert!(!LIMIT_ACTION.contains("check the disk"), "{LIMIT_ACTION}");
         // A busy or timed-out proof worker is counted under this reason.
         assert_eq!(action(&[(PARENT_EXECUTING, 3)]), PARENT_WAIT_ACTION);
+    }
+
+    /// Refusals that are mostly this node's own slow calls say so, and are
+    /// not reported as the proposals' contents; a lasting fault still leads.
+    #[test]
+    fn a_stall_of_mostly_slow_calls_names_them() {
+        use quil_cw_consensus::adapters::{CALL_OUTLASTED_VIEW, NO_CALL_SLOT};
+        let action = |refused: &[(&'static str, u64)]| {
+            OwnDecisions {
+                refused: refused.iter().copied().collect(),
+                ..Default::default()
+            }
+            .refusal_action()
+        };
+        let slow = [(NO_CALL_SLOT, 3), (CALL_OUTLASTED_VIEW, 2)];
+        let beside = |reason, n| action(&[slow[0], slow[1], (reason, n)]);
+        assert!(
+            beside("not at the parent frame", 4) == SLOW_CALLS_ACTION,
+            "stall_slow_calls_unnamed"
+        );
+        assert_eq!(beside("not at the parent frame", 5), THIS_NODE_ACTION);
+        let split = [
+            (NO_CALL_SLOT, 3),
+            (CALL_OUTLASTED_VIEW, 3),
+            ("not at the parent frame", 4),
+        ];
+        assert_eq!(action(&split), SLOW_CALLS_ACTION);
+        assert_eq!(beside(PARENT_STORE_FAULT, 1), STORE_ACTION);
     }
 
     /// A member whose own gate is shut never votes: its stall names the gate
