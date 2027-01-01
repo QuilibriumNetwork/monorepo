@@ -1255,11 +1255,7 @@ impl GlobalIntrinsic {
                     } else {
                         frame_number
                     };
-                    let active = pr
-                        .get_active_provers(&op.address, committee_frame)
-                        .map_err(|e| {
-                            QuilError::Internal(format!("FrameHeader: get_active_provers: {e}"))
-                        })?;
+                    let active = pr.get_active_provers(&op.address, committee_frame)?;
                     let participant_indices: Vec<usize> =
                         quil_consensus::bitmask::set_bit_indices(&sig.bitmask).collect();
                     let active_pks: Vec<&[u8]> = active
@@ -4004,9 +4000,15 @@ impl GlobalIntrinsic {
                 frame_number,
             )
             .map_err(|e| {
-                QuilError::InvalidArgument(format!(
-                    "invoke_frame_header: frame header attestation invalid: {e}"
-                ))
+                // Only this node cannot judge the header: the frame waits
+                // rather than skip what every other node executes.
+                if e.is_prover_registry_unreadable() {
+                    e
+                } else {
+                    QuilError::InvalidArgument(format!(
+                        "invoke_frame_header: frame header attestation invalid: {e}"
+                    ))
+                }
             })?;
         timing.mark("session");
 
@@ -6451,10 +6453,8 @@ impl GlobalIntrinsic {
                     frame_number,
                 ))
             } else if let Some(pr) = pr {
-                let provers = pr.get_active_provers(filter, frame_number).map_err(|e| {
-                    QuilError::InvalidArgument(format!("reassign: get_active_provers failed: {e}"))
-                })?;
-                Ok(provers
+                Ok(pr
+                    .get_active_provers(filter, frame_number)?
                     .into_iter()
                     .map(|info| (info.public_key, info.address))
                     .collect())
@@ -7551,10 +7551,7 @@ fn check_leave_confirm_halt_risk(
     let Some(registry) = registry else {
         return Ok(());
     };
-    let active_count = registry
-        .get_active_provers(filter, frame_number)
-        .map(|p| p.len())
-        .unwrap_or(0);
+    let active_count = registry.get_active_provers(filter, frame_number)?.len();
     if active_count <= materialize::HALT_RISK_PROVER_COUNT + 1 {
         return Err(QuilError::InvalidArgument(format!(
             "ProverLeaveConfirm rejected: shard {} would land at {} active provers \
@@ -8751,6 +8748,113 @@ mod tests {
         }
     }
 
+    /// A registry whose every read fails with its message, as an
+    /// `ExecutionUnavailable`.
+    struct UnreadableRegistry(&'static str);
+    impl UnreadableRegistry {
+        /// As a panicked writer leaves this node's registry.
+        const POISONED: Self = Self("prover registry unreadable; restart this node");
+
+        fn unread<T>(&self) -> Result<T> {
+            Err(QuilError::ExecutionUnavailable(self.0.into()))
+        }
+    }
+    impl quil_types::consensus::ProverRegistry for UnreadableRegistry {
+        fn get_prover_info(&self, _: &[u8]) -> Result<Option<quil_types::consensus::ProverInfo>> {
+            self.unread()
+        }
+        fn get_next_prover(&self, _: &[u8; 32], _: &[u8], _: u64) -> Result<Vec<u8>> {
+            self.unread()
+        }
+        fn get_ordered_provers(&self, _: &[u8; 32], _: &[u8], _: u64) -> Result<Vec<Vec<u8>>> {
+            self.unread()
+        }
+        fn get_active_provers(
+            &self,
+            _: &[u8],
+            _: u64,
+        ) -> Result<Vec<quil_types::consensus::ProverInfo>> {
+            self.unread()
+        }
+        fn get_prover_count(&self, _: &[u8]) -> Result<usize> {
+            self.unread()
+        }
+        fn get_provers(&self, _: &[u8]) -> Result<Vec<quil_types::consensus::ProverInfo>> {
+            self.unread()
+        }
+        fn get_provers_by_status(
+            &self,
+            _: &[u8],
+            _: quil_types::consensus::ProverStatus,
+        ) -> Result<Vec<quil_types::consensus::ProverInfo>> {
+            self.unread()
+        }
+        fn get_prover_shard_summaries(
+            &self,
+            _: u64,
+        ) -> Result<Vec<quil_types::consensus::ProverShardSummary>> {
+            self.unread()
+        }
+    }
+
+    /// An intrinsic that verifies shard frame headers against `registry`.
+    fn header_verifier(registry: UnreadableRegistry) -> GlobalIntrinsic {
+        let mut gi = GlobalIntrinsic::new(Arc::new(AcceptAll));
+        gi.frame_prover = Some(Arc::new(quil_crypto::WesolowskiFrameProver::new(2048)));
+        gi.bls_constructor = Some(Arc::new(quil_crypto::FalconKeyConstructor));
+        gi.prover_registry = Some(Arc::new(registry));
+        gi
+    }
+
+    /// A shard header signed with an aggregate signature whose committee only
+    /// the registry knows.
+    fn header_with_aggregate() -> crate::global_intrinsic::frame_header::FrameHeader {
+        use crate::hypergraph_intrinsic::canonical::{AggregateSignature, Bls48581G2PublicKey};
+        let mut op = header_with_fee_total(Vec::new());
+        op.public_key_signature_bls48581 = AggregateSignature {
+            // One signer's: its signature, a count and its VDF proof.
+            signature: vec![1; 666 + 4 + 516],
+            public_key: Some(Bls48581G2PublicKey {
+                key_value: vec![2; 897],
+            }),
+            bitmask: vec![1],
+        }
+        .to_canonical_bytes()
+        .unwrap();
+        op
+    }
+
+    /// REGISTRY-ERROR-RETRIES, a leave confirm: a registry that cannot be read
+    /// does not say that the shard has no provers.
+    #[test]
+    fn an_unreadable_registry_does_not_refuse_a_leave_confirm() {
+        let error = super::check_leave_confirm_halt_risk(
+            b"filterX",
+            materialize::STATUS_LEAVING,
+            Some(&UnreadableRegistry::POISONED),
+            0,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            error.is_execution_unavailable(),
+            "LEAVE CONFIRM REFUSED: {error}"
+        );
+    }
+
+    /// REGISTRY-ERROR-RETRIES, a shard frame header's validation.
+    #[test]
+    fn an_unreadable_registry_does_not_fail_a_header_validation() {
+        let input = header_with_aggregate().to_canonical_bytes().unwrap();
+        let error = header_verifier(UnreadableRegistry::POISONED)
+            .validate(8, &input, None, None)
+            .unwrap_err();
+        assert!(
+            error.is_execution_unavailable(),
+            "HEADER VALIDATION FAILED: {error}"
+        );
+    }
+
     /// Join-confirm (status != Leaving) — gate is a no-op regardless
     /// of the shard's active count.
     #[test]
@@ -9331,6 +9435,60 @@ mod tests {
             let store = Arc::new(crate::hypergraph_state::InMemoryHypergraphStore::new());
             let crdt = Arc::new(HypergraphCrdt::new(store, Arc::new(StubProver)));
             HypergraphState::new(crdt)
+        }
+
+        /// REGISTRY-ERROR-RETRIES, a shard frame header's execution. A member
+        /// without a registry row is another matter: every node lacks it, so
+        /// the header is skipped as before.
+        #[test]
+        fn an_unreadable_registry_does_not_skip_a_header() {
+            let invoke = |registry| {
+                header_verifier(registry)
+                    .invoke_frame_header(
+                        8,
+                        &header_with_aggregate(),
+                        &make_state(),
+                        &vertex_adds_discriminator().unwrap(),
+                    )
+                    .unwrap_err()
+            };
+            let absent = invoke(UnreadableRegistry(
+                "authorized session member metadata unavailable",
+            ));
+            assert!(
+                !absent.is_execution_unavailable()
+                    && absent.to_string().contains("attestation invalid"),
+                "HEADER HALTS: {absent}"
+            );
+            let error = invoke(UnreadableRegistry::POISONED);
+            assert!(error.is_execution_unavailable(), "HEADER SKIPPED: {error}");
+        }
+
+        /// REGISTRY-ERROR-RETRIES, the reassignment of a split shard's
+        /// provers by a node without committed state.
+        #[test]
+        fn an_unreadable_registry_does_not_fail_a_reassignment() {
+            let change = PendingShardChange {
+                kind: ShardChangeKind::Split,
+                parent: vec![9; 32],
+                children: vec![vec![9; 33], vec![10; 33]],
+                effective_epoch: 2,
+                proposed_frame: 1,
+            };
+            let state = make_state();
+            let error = header_verifier(UnreadableRegistry::POISONED)
+                .reassign_shard_allocations(
+                    &state,
+                    &vertex_adds_discriminator().unwrap(),
+                    &change,
+                    8,
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                error.is_execution_unavailable(),
+                "REASSIGNMENT FAILED: {error}"
+            );
         }
 
         fn read_status(state: &HypergraphState, addr: &[u8; 32], cls: &str) -> Option<u8> {

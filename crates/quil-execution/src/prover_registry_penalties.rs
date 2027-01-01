@@ -426,9 +426,10 @@ impl SharedProverRegistry {
             );
         }
         if !pass.penalties.is_empty() {
-            let mut guard = self.inner.edit().map_err(|_| {
-                QuilError::ExecutionUnavailable("prover registry lock poisoned".into())
-            })?;
+            let mut guard = self
+                .inner
+                .edit()
+                .map_err(|_| QuilError::prover_registry_unreadable())?;
             for penalty in &pass.penalties {
                 if let Some(info) = guard.prover_cache.get_mut(&penalty.prover_address) {
                     info.seniority = info.seniority.saturating_sub(penalty.amount);
@@ -468,9 +469,10 @@ impl SharedProverRegistry {
             return Ok(SeniorityPenaltyPass::default());
         }
         let (departures, (scope, active_by_filter)) = {
-            let guard = self.inner.read().map_err(|_| {
-                QuilError::ExecutionUnavailable("prover registry lock poisoned".into())
-            })?;
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| QuilError::prover_registry_unreadable())?;
             (
                 guard.halt_risk_departures(frame),
                 guard.absence_eviction_scope(frame),

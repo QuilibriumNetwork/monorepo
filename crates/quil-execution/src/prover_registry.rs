@@ -2278,9 +2278,10 @@ impl SharedProverRegistry {
                 registry.captured_base = registry.seed_at(&capture, read_limits);
             }
             let bound = {
-                let read = registry.inner.read().map_err(|_| {
-                    QuilError::ExecutionUnavailable("registry lock poisoned".into())
-                })?;
+                let read = registry
+                    .inner
+                    .read()
+                    .map_err(|_| QuilError::prover_registry_unreadable())?;
                 limits.above(read.resource_usage(), read.largest_row)
             };
             registry.execution_binding = Some((identity, bound));
@@ -2629,7 +2630,7 @@ impl SharedProverRegistry {
             return self
                 .inner
                 .edit()
-                .map_err(|_| QuilError::ExecutionUnavailable("registry lock poisoned".into()))?
+                .map_err(|_| QuilError::prover_registry_unreadable())?
                 .refresh_with_timing(hg_store, *limits, timing)
                 .map_err(|error| {
                     QuilError::ExecutionUnavailable(format!("execution registry refresh: {error}"))
@@ -2731,7 +2732,7 @@ impl SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         Ok(CacheScan::of(&guard))
     }
 
@@ -2741,7 +2742,7 @@ impl SharedProverRegistry {
         let writer = self
             .inner
             .writer()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         timing.write_wait += wait_started.elapsed();
         Ok(writer)
     }
@@ -2761,7 +2762,7 @@ impl SharedProverRegistry {
         let mut replaced = None;
         let mut cache = writer
             .install()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         let locked = std::time::Instant::now();
         timing.write_wait += locked.duration_since(wait_started);
         let installed = install(&mut cache, timing, &mut replaced);
@@ -2886,7 +2887,7 @@ impl SharedProverRegistry {
         let mut guard = self
             .inner
             .edit()
-            .map_err(|_| QuilError::ExecutionUnavailable("registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         let unavailable = |error: QuilError| {
             QuilError::ExecutionUnavailable(format!("execution registry refresh: {error}"))
         };
@@ -3155,9 +3156,10 @@ impl SharedProverRegistry {
         let candidates: Vec<(EvictionCandidate, Option<Vec<u8>>)> = {
             // A local fault, not a refusal of the state (the boundary pass
             // holds its frame on it).
-            let guard = self.inner.read().map_err(|_| {
-                QuilError::ExecutionUnavailable("prover registry lock poisoned".into())
-            })?;
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| QuilError::prover_registry_unreadable())?;
             guard
                 .find_eviction_candidates(frame_number, inactivity_threshold, shard_halt_durations)
                 .into_iter()
@@ -3256,7 +3258,7 @@ impl SharedProverRegistry {
         let mut guard = self
             .inner
             .edit()
-            .map_err(|_| QuilError::ExecutionUnavailable("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         for candidate in evicted {
             if let Some(info) = guard.prover_cache.get_mut(&candidate.prover_address) {
                 for alloc in info.allocations.iter_mut() {
@@ -3308,6 +3310,23 @@ impl SharedProverRegistry {
     pub fn write_for_tests<R>(&self, f: impl FnOnce(&mut InMemoryProverRegistry) -> R) -> R {
         let mut guard = self.inner.edit().expect("prover registry lock poisoned");
         f(&mut guard)
+    }
+
+    /// Leave this registry as a writer that panicked at its work does: no read
+    /// succeeds. Its rows stay as they were.
+    #[cfg(any(test, feature = "testing-stubs"))]
+    pub fn poison_for_tests(&self) {
+        std::thread::scope(|scope| {
+            let writer =
+                scope.spawn(|| self.write_for_tests(|_| panic!("a registry writer failed")));
+            assert!(writer.join().is_err());
+        });
+    }
+
+    /// Undo [`Self::poison_for_tests`].
+    #[cfg(any(test, feature = "testing-stubs"))]
+    pub fn repair_for_tests(&self) {
+        self.inner.clear_poison();
     }
 
     /// Hold this registry as a slow reader would, for tests outside this crate.
@@ -3552,7 +3571,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         let prover = guard.get_prover_info(address).cloned();
         let summaries = guard.get_prover_shard_summaries(frame);
         let filters: std::collections::BTreeSet<_> = prover
@@ -3601,7 +3620,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         Ok(guard.reward_ring_estimate(address, filter, frame))
     }
 
@@ -3612,7 +3631,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         Ok(self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?
+            .map_err(|_| QuilError::prover_registry_unreadable())?
             .get_prover_info(address)
             .cloned())
     }
@@ -3626,7 +3645,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         guard
             .get_next_prover(input, filter, frame_number)
             .ok_or_else(|| QuilError::NotFound("shard trie empty".into()))
@@ -3641,7 +3660,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         Ok(guard.get_ordered_provers(input, filter, frame_number))
     }
 
@@ -3649,7 +3668,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         Ok(guard
             .get_active_provers(filter, frame_number)
             .into_iter()
@@ -3661,7 +3680,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         Ok(guard.get_prover_count(filter))
     }
 
@@ -3669,7 +3688,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         Ok(guard.get_provers(filter).into_iter().cloned().collect())
     }
 
@@ -3677,7 +3696,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         Ok(guard
             .get_provers_on_filters(filters)
             .into_iter()
@@ -3694,7 +3713,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         Ok(guard.get_storage_seat_slot(member, filter, epoch).cloned())
     }
 
@@ -3706,7 +3725,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         Ok(guard.get_storage_snapshot(filter, epoch).cloned())
     }
 
@@ -3719,7 +3738,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         Ok(guard
             .get_leaf_root(member, leaf_id, epoch)
             .map(|r| (r.leaf_root.clone(), r.num_blocks, r.epoch)))
@@ -3733,7 +3752,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         Ok(guard
             .get_provers_by_status(filter, status)
             .into_iter()
@@ -3750,7 +3769,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let mut guard = self
             .inner
             .edit()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         guard.update_prover_activity(address, filter, frame_number);
         Ok(())
     }
@@ -3767,7 +3786,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         Ok(guard
             .get_all_active_app_shard_provers()
             .into_iter()
@@ -3779,7 +3798,7 @@ impl ProverRegistryTrait for SharedProverRegistry {
         let guard = self
             .inner
             .read()
-            .map_err(|_| QuilError::Internal("prover registry lock poisoned".into()))?;
+            .map_err(|_| QuilError::prover_registry_unreadable())?;
         Ok(guard.get_prover_shard_summaries(frame_number))
     }
 }
@@ -4978,6 +4997,44 @@ mod tests {
             shared.initial_load_complete(),
             "the install completes the initial load"
         );
+    }
+
+    /// A read of a registry whose writer panicked says that this node cannot
+    /// answer, never that the shard or the prover is at fault.
+    #[test]
+    fn an_unreadable_registry_asks_for_a_restart() {
+        use quil_types::consensus::{ProverRegistry as _, ProverStatus};
+        let shared = SharedProverRegistry::new();
+        shared.poison_for_tests();
+        let reads: [(&str, Option<QuilError>); 7] = [
+            ("active provers", shared.get_active_provers(&[], 0).err()),
+            ("prover", shared.get_prover_info(&[1; 32]).err()),
+            ("provers", shared.get_provers(&[]).err()),
+            ("count", shared.get_prover_count(&[]).err()),
+            (
+                "ordered",
+                shared.get_ordered_provers(&[0; 32], &[], 0).err(),
+            ),
+            (
+                "status",
+                shared
+                    .get_provers_by_status(&[], ProverStatus::Active)
+                    .err(),
+            ),
+            ("summaries", shared.get_prover_shard_summaries(0).err()),
+        ];
+        for (read, error) in reads {
+            let error = error.expect(read);
+            assert!(
+                error.is_execution_unavailable()
+                    && error
+                        .to_string()
+                        .contains("prover registry unreadable; restart this node"),
+                "UNREADABLE NOT SAID: {read}: {error}"
+            );
+        }
+        shared.repair_for_tests();
+        assert!(shared.get_active_provers(&[], 0).unwrap().is_empty());
     }
 
     #[test]

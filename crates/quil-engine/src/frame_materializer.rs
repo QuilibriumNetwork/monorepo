@@ -999,6 +999,7 @@ impl FrameMaterializer {
     ) -> Result<MaterializeResult> {
         let result = self.materialize_in_place(frame);
         if let (Err(error), Some(header)) = (&result, &frame.header) {
+            note_registry_unreadable("execution", header.frame_number, error);
             self.note_missing_record(header.frame_number, error);
             self.mark_missing_record(header.frame_number);
         }
@@ -2788,45 +2789,24 @@ impl FrameMaterializer {
         durations.values().any(|&d| d == u64::MAX)
     }
 
-    /// A shard is "uncovered" when its active prover count is at or below
-    /// the halt-risk floor — i.e. it cannot run its own app-shard
-    /// consensus, so its transactions would otherwise be unprocessable.
-    /// Read from the prover registry (consensus-deterministic), so all
-    /// nodes agree on the venue for a given bundle at a given frame. This
-    /// gates the uncovered-shard global execution path.
+    /// The address GLOBAL frame `frame_number` executes `bundle` at
+    /// ([`shard_is_uncovered`]). An unreadable registry fails the frame: a
+    /// guessed count would execute the bundle elsewhere than every other
+    /// archive does.
     fn materialization_route(
         &self,
         bundle: &quil_types::proto::global::MessageBundle,
         uncovered_active: bool,
         frame_number: u64,
     ) -> Result<Vec<u8>> {
-        if !self.tentative_execution {
-            return Ok(bundle_global_route(bundle, uncovered_active, |domain| {
-                self.shard_is_uncovered(domain, frame_number)
-            }));
-        }
-        let mut failure = None;
-        let route = bundle_global_route(bundle, uncovered_active, |domain| {
-            match self
-                .prover_registry
-                .get_active_provers(domain, frame_number)
-            {
-                Ok(provers) => {
-                    quil_execution::token_intrinsic::constants::shard_is_globally_executed(
-                        self.execution_manager.pricing_network(),
-                        provers.len() as u64,
-                    )
-                }
-                Err(error) => {
-                    failure = Some(error);
-                    false
-                }
-            }
-        });
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(route),
-        }
+        bundle_global_route(bundle, uncovered_active, |domain| {
+            shard_is_uncovered(
+                &*self.prover_registry,
+                self.execution_manager.pricing_network(),
+                domain,
+                frame_number,
+            )
+        })
     }
 
     /// `frame`'s bundles as its execution routes them, `(address, canonical
@@ -2852,20 +2832,6 @@ impl FrameMaterializer {
             }
         }
         Ok(routed)
-    }
-
-    fn shard_is_uncovered(&self, domain: &[u8], frame_number: u64) -> bool {
-        let active = self
-            .prover_registry
-            .get_active_provers(domain, frame_number)
-            .map(|p| p.len())
-            .unwrap_or(0);
-        // Exactly when the shard cannot produce its own frames, so no bundle
-        // executes in both venues.
-        quil_execution::token_intrinsic::constants::shard_is_globally_executed(
-            self.execution_manager.pricing_network(),
-            active as u64,
-        )
     }
 
     /// Update coverage halt durations. Called by the coverage
@@ -4269,51 +4235,93 @@ fn bundle_deploy_base_domain(bundle: &quil_types::proto::global::MessageBundle) 
 
 /// The venue GLOBAL frame `frame_number` executes collected message `raw`
 /// in, routed as materialization routes it (uncovered shards by
-/// `registry`'s active provers); `None` when `raw` does not decode.
+/// `registry`'s active provers); `None` when `raw` does not decode, an error
+/// when the registry cannot be read.
 pub(crate) fn global_message_route(
     raw: &[u8],
     frame_number: u64,
     pricing_network: u8,
     registry: &dyn ProverRegistry,
-) -> Option<Vec<u8>> {
-    let bundle = crate::consensus_wire::decode_message_bundle_at(raw, Some(frame_number)).ok()?;
+) -> Result<Option<Vec<u8>>> {
+    let Ok(bundle) = crate::consensus_wire::decode_message_bundle_at(raw, Some(frame_number))
+    else {
+        return Ok(None);
+    };
     let uncovered_active = frame_number
         >= quil_execution::token_intrinsic::constants::global_uncovered_shard_tx_frame(
             pricing_network,
         );
-    Some(bundle_global_route(&bundle, uncovered_active, |domain| {
-        let active = registry
-            .get_active_provers(domain, frame_number)
-            .map(|p| p.len())
-            .unwrap_or(0);
+    bundle_global_route(&bundle, uncovered_active, |domain| {
+        shard_is_uncovered(registry, pricing_network, domain, frame_number)
+    })
+    .map(Some)
+}
+
+/// A shard is "uncovered" when it has too few active provers to produce its
+/// own frames, so GLOBAL executes its operations instead: exactly then, so no
+/// bundle executes in both venues. Read from the prover registry
+/// (consensus-deterministic), so all nodes agree on the venue for a given
+/// bundle at a given frame.
+fn shard_is_uncovered(
+    registry: &dyn ProverRegistry,
+    pricing_network: u8,
+    domain: &[u8],
+    frame_number: u64,
+) -> Result<bool> {
+    let active = registry.get_active_provers(domain, frame_number)?;
+    Ok(
         quil_execution::token_intrinsic::constants::shard_is_globally_executed(
             pricing_network,
-            active as u64,
-        )
-    }))
+            active.len() as u64,
+        ),
+    )
+}
+
+/// One line per this many failures on an unreadable prover registry.
+const REGISTRY_UNREADABLE_REPEAT: u64 = 100;
+
+/// `step` of GLOBAL frame `frame_number` failed with `error`. When that is
+/// the prover registry, which nothing but a restart repairs, say so at the
+/// first failure of this process and at every
+/// [`REGISTRY_UNREADABLE_REPEAT`]th.
+pub(crate) fn note_registry_unreadable(step: &'static str, frame_number: u64, error: &QuilError) {
+    static FAILURES: AtomicU64 = AtomicU64::new(0);
+    if !error.is_prover_registry_unreadable() {
+        return;
+    }
+    let failures = FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+    if failures == 1 || failures.is_multiple_of(REGISTRY_UNREADABLE_REPEAT) {
+        tracing::error!(
+            frame = frame_number,
+            step,
+            failures,
+            scope = "this node; the frame or message is not at fault and waits",
+            "prover registry unreadable; restart this node"
+        );
+    }
 }
 
 fn bundle_global_route(
     bundle: &quil_types::proto::global::MessageBundle,
     uncovered_active: bool,
-    mut is_uncovered: impl FnMut(&[u8]) -> bool,
-) -> Vec<u8> {
+    is_uncovered: impl FnOnce(&[u8]) -> Result<bool>,
+) -> Result<Vec<u8>> {
     // A reward authorization mutates GLOBAL only, regardless of token-app
     // coverage. Mixed bundles cannot inherit this special routing rule.
     if let Some(domain) = bundle_token_reward_domain(bundle) {
-        return domain;
+        return Ok(domain);
     }
     if uncovered_active {
         if let Some(base) = bundle_deploy_base_domain(bundle) {
-            return base;
+            return Ok(base);
         }
         if let Some(domain) = bundle_target_domain(bundle) {
-            if is_uncovered(&domain) {
-                return domain;
+            if is_uncovered(&domain)? {
+                return Ok(domain);
             }
         }
     }
-    quil_execution::domains::GLOBAL.to_vec()
+    Ok(quil_execution::domains::GLOBAL.to_vec())
 }
 
 fn bundle_token_reward_domain(
@@ -5322,7 +5330,8 @@ pub(crate) mod tests {
             assert_eq!(
                 bundle_global_route(&bundle, active, |_| panic!(
                     "reward route must not depend on coverage"
-                )),
+                ))
+                .unwrap(),
                 app.to_vec()
             );
         }
@@ -5331,23 +5340,33 @@ pub(crate) mod tests {
             .push(operation(0x0512, b"QCT3TX\0\x02", &app));
         assert_eq!(bundle_token_reward_domain(&bundle), None);
         assert_eq!(
-            bundle_global_route(&bundle, true, |_| false),
+            bundle_global_route(&bundle, true, |_| Ok(false)).unwrap(),
             quil_execution::domains::GLOBAL.to_vec()
         );
-        assert_eq!(bundle_global_route(&bundle, true, |_| true), app.to_vec());
+        assert_eq!(
+            bundle_global_route(&bundle, true, |_| Ok(true)).unwrap(),
+            app.to_vec()
+        );
         bundle.requests = vec![operation(0x0513, b"QCT3MT\0\x02", &[7; 32])];
         assert_eq!(bundle_token_reward_domain(&bundle), None);
         bundle.requests = vec![operation(0x0517, b"QCT3MC\0\x02", &app)];
         assert_eq!(bundle_token_reward_domain(&bundle), None);
         assert_eq!(
-            bundle_global_route(&bundle, false, |_| true),
+            bundle_global_route(&bundle, false, |_| Ok(true)).unwrap(),
             quil_execution::domains::GLOBAL.to_vec()
         );
         assert_eq!(
-            bundle_global_route(&bundle, true, |_| false),
+            bundle_global_route(&bundle, true, |_| Ok(false)).unwrap(),
             quil_execution::domains::GLOBAL.to_vec()
         );
-        assert_eq!(bundle_global_route(&bundle, true, |_| true), app.to_vec());
+        assert_eq!(
+            bundle_global_route(&bundle, true, |_| Ok(true)).unwrap(),
+            app.to_vec()
+        );
+        // A venue that needs a count nobody can read is no venue.
+        let unread = || Err(QuilError::prover_registry_unreadable());
+        assert!(bundle_global_route(&bundle, true, |_| unread()).is_err());
+        assert!(bundle_global_route(&bundle, false, |_| unread()).is_ok());
         bundle.requests.clear();
         assert_eq!(bundle_token_reward_domain(&bundle), None);
     }

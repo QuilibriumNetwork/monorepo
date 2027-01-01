@@ -1263,15 +1263,30 @@ pub fn reconcile_orphans(
     Ok((marked, released))
 }
 
-/// Apply an orphaned block's attested `(coins, escrows)`: every output
-/// committed to it beyond what it holds moves to the block its address
-/// selects at the current placement width, with a fresh delivery record there,
-/// and its old record is marked moved. Returns whether anything was applied.
-///
-/// The counts come from the shard holding the block's records, which never
-/// owns the block, so in its lineage they are final. An output that was in
-/// fact delivered there cannot be delivered again: its address is its
-/// identity, and a shard refuses a coin that is already present.
+/// What [`place_orphan`] did with one attestation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Attested {
+    /// Nothing to do: the block is no orphan, or these counts are applied.
+    Settled,
+    /// The undelivered outputs moved, except those without a delivery record:
+    /// how many, and the first one's sequence in the block.
+    Moved { missing: Option<(u64, u64)> },
+    /// Nothing was written.
+    Refused(&'static str),
+}
+
+/// One undelivered output of an orphaned block and its new place.
+struct OrphanMove {
+    escrow: bool,
+    /// Its delivery record in the orphaned block.
+    old: [u8; 32],
+    record: Delivery,
+    target: u64,
+    seq: u64,
+}
+
+/// [`place_orphan`], and whether anything was applied.
+#[cfg(any(test, feature = "testing-stubs"))]
 pub fn apply_orphan_attestation(
     state: &HypergraphState,
     frame: u64,
@@ -1280,28 +1295,54 @@ pub fn apply_orphan_attestation(
     coins: u64,
     escrows: u64,
 ) -> Result<bool> {
+    let attested = place_orphan(state, frame, application, block, coins, escrows)?;
+    Ok(matches!(attested, Attested::Moved { .. }))
+}
+
+/// Apply an orphaned block's attested `(coins, escrows)`: every output
+/// committed to it beyond what it holds moves to the block its address
+/// selects at the current placement width, with a fresh delivery record there,
+/// and its old record is marked moved.
+///
+/// The counts come from the shard holding the block's records, which never
+/// owns the block, so in its lineage they are final. An output that was in
+/// fact delivered there cannot be delivered again: its address is its
+/// identity, and a shard refuses a coin that is already present.
+///
+/// The attestation rides in a certified header, so one that cannot be applied
+/// is an outcome and not an error: an error drops the header, and with it the
+/// shard's rewards, relays and report, at every frame that repeats it.
+/// Everything is read before the first write, so a refusal leaves no trace.
+pub(super) fn place_orphan(
+    state: &HypergraphState,
+    frame: u64,
+    application: &[u8; 32],
+    block: u64,
+    coins: u64,
+    escrows: u64,
+) -> Result<Attested> {
     let Some(existing) = orphan(state, application, block)? else {
-        return Ok(false);
+        return Ok(Attested::Settled);
     };
     if existing.moved {
         if (existing.coins, existing.escrows) != (coins, escrows) {
-            return Err(invalid("an orphaned block attested with different counts"));
+            return Ok(Attested::Refused("attested before with different counts"));
         }
-        return Ok(false);
+        return Ok(Attested::Settled);
     }
     let (committed, committed_escrows) = (
         block_sequence(state, application, block)?,
         escrow_sequence(state, application, block)?,
     );
     if coins > committed || escrows > committed_escrows {
-        return Err(invalid(
-            "an orphaned block attested more than was committed to it",
-        ));
+        return Ok(Attested::Refused("attested more than was committed to it"));
     }
     let width = placement_width(state, application)?;
-    let mut sequences: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
-    let mut escrow_sequences: std::collections::BTreeMap<u64, u64> =
+    // The next sequence of each (escrow, block) that receives an output.
+    let mut sequences: std::collections::BTreeMap<(bool, u64), u64> =
         std::collections::BTreeMap::new();
+    let mut moves = Vec::new();
+    let mut missing: Option<(u64, u64)> = None;
     for escrow in [false, true] {
         let (from, to) = if escrow {
             (escrows, committed_escrows)
@@ -1309,100 +1350,111 @@ pub fn apply_orphan_attestation(
             (coins, committed)
         };
         for seq in from..to {
-            let old = if escrow {
-                escrow_delivery_address(application, block, seq)?
+            let (old, record) = if escrow {
+                (
+                    escrow_delivery_address(application, block, seq)?,
+                    escrow_delivery(state, application, block, seq)?,
+                )
             } else {
-                delivery_address(application, block, seq)?
+                (
+                    delivery_address(application, block, seq)?,
+                    delivery(state, application, block, seq)?,
+                )
             };
-            let record = if escrow {
-                escrow_delivery(state, application, block, seq)?
-            } else {
-                delivery(state, application, block, seq)?
-            }
-            .ok_or_else(|| invalid("an orphaned block is missing a committed delivery"))?;
+            // Without its record an output cannot be named, here or later:
+            // the others still move.
+            let Some(record) = record else {
+                missing = Some(missing.map_or((1, seq), |(count, first)| (count + 1, first)));
+                continue;
+            };
             let target = coin_blocks::block_for_address(width, &record.address)?;
-            let next = if escrow {
-                match escrow_sequences.get(&target) {
-                    Some(next) => *next,
-                    None => escrow_sequence(state, application, target)?,
-                }
-            } else {
-                match sequences.get(&target) {
-                    Some(next) => *next,
-                    None => block_sequence(state, application, target)?,
-                }
+            let next = match sequences.get(&(escrow, target)) {
+                Some(next) => *next,
+                None if escrow => escrow_sequence(state, application, target)?,
+                None => block_sequence(state, application, target)?,
             };
             if next >= BLOCK_CAPACITY {
-                return Err(invalid("block is full"));
+                // The orphan stays: a later report places it once a split
+                // has deepened the placement width.
+                return Ok(Attested::Refused("the block an output moves to is full"));
             }
-            let (new, delivery_kind, moved_kind) = if escrow {
-                escrow_sequences.insert(target, next + 1);
-                (
-                    escrow_delivery_address(application, target, next)?,
-                    KIND_ESCROW_DELIVERY,
-                    KIND_ESCROW_DELIVERY_MOVED,
-                )
-            } else {
-                sequences.insert(target, next + 1);
-                (
-                    delivery_address(application, target, next)?,
-                    KIND_DELIVERY,
-                    KIND_DELIVERY_MOVED,
-                )
-            };
-            records::write_record(
-                state,
-                frame,
-                &new,
-                &[
-                    kind_field(delivery_kind)?,
-                    (vec![0], record.address.to_vec()),
-                    (vec![4], record.source_frame.to_be_bytes().to_vec()),
-                    (vec![8], record.tx_id.to_vec()),
-                    (vec![12], record.source_shard.to_bytes().to_vec()),
-                ],
-            )?;
-            records::write_record(
-                state,
-                frame,
-                &old,
-                &[
-                    kind_field(moved_kind)?,
-                    (vec![0], record.address.to_vec()),
-                    (vec![4], target.to_be_bytes().to_vec()),
-                    (vec![8], next.to_be_bytes().to_vec()),
-                ],
-            )?;
+            sequences.insert((escrow, target), next + 1);
+            moves.push(OrphanMove {
+                escrow,
+                old,
+                record,
+                target,
+                seq: next,
+            });
         }
+    }
+    for OrphanMove {
+        escrow,
+        old,
+        record,
+        target,
+        seq,
+    } in &moves
+    {
+        let (new, delivery_kind, moved_kind) = if *escrow {
+            (
+                escrow_delivery_address(application, *target, *seq)?,
+                KIND_ESCROW_DELIVERY,
+                KIND_ESCROW_DELIVERY_MOVED,
+            )
+        } else {
+            (
+                delivery_address(application, *target, *seq)?,
+                KIND_DELIVERY,
+                KIND_DELIVERY_MOVED,
+            )
+        };
+        records::write_record(
+            state,
+            frame,
+            &new,
+            &[
+                kind_field(delivery_kind)?,
+                (vec![0], record.address.to_vec()),
+                (vec![4], record.source_frame.to_be_bytes().to_vec()),
+                (vec![8], record.tx_id.to_vec()),
+                (vec![12], record.source_shard.to_bytes().to_vec()),
+            ],
+        )?;
+        records::write_record(
+            state,
+            frame,
+            old,
+            &[
+                kind_field(moved_kind)?,
+                (vec![0], record.address.to_vec()),
+                (vec![4], target.to_be_bytes().to_vec()),
+                (vec![8], seq.to_be_bytes().to_vec()),
+            ],
+        )?;
     }
     // The orphaned block ends at what it holds, so nothing more is ever
     // offered from it, even to an owner a later merge recreates.
     if coins < committed {
-        sequences.insert(block, coins);
+        sequences.insert((false, block), coins);
     }
     if escrows < committed_escrows {
-        escrow_sequences.insert(block, escrows);
+        sequences.insert((true, block), escrows);
     }
-    for (target, next) in &sequences {
+    for ((escrow, target), next) in &sequences {
+        let (address, kind) = if *escrow {
+            (
+                escrow_sequence_address(application, *target)?,
+                KIND_ESCROW_SEQUENCE,
+            )
+        } else {
+            (block_sequence_address(application, *target)?, KIND_SEQUENCE)
+        };
         records::write_record(
             state,
             frame,
-            &block_sequence_address(application, *target)?,
-            &[
-                kind_field(KIND_SEQUENCE)?,
-                (vec![0], next.to_be_bytes().to_vec()),
-            ],
-        )?;
-    }
-    for (target, next) in &escrow_sequences {
-        records::write_record(
-            state,
-            frame,
-            &escrow_sequence_address(application, *target)?,
-            &[
-                kind_field(KIND_ESCROW_SEQUENCE)?,
-                (vec![0], next.to_be_bytes().to_vec()),
-            ],
+            &address,
+            &[kind_field(kind)?, (vec![0], next.to_be_bytes().to_vec())],
         )?;
     }
     write_orphan(
@@ -1418,9 +1470,9 @@ pub fn apply_orphan_attestation(
         },
     )?;
     tracing::info!(frame, application = %hex::encode(&application[..8]), block,
-        moved = (committed - coins) + (committed_escrows - escrows), coins, escrows, width,
+        moved = moves.len(), coins, escrows, width,
         "orphaned coin block re-placed at the current width");
-    Ok(true)
+    Ok(Attested::Moved { missing })
 }
 
 /// One refusal [`commit_entry`] makes from GLOBAL state alone.
@@ -2326,7 +2378,7 @@ mod tests {
         let children = [bits("00000100"), bits("00000101")];
         reconcile_orphans(&state, 6, &APP, &children, &[bits("0000010")]).unwrap();
         assert!(
-            apply_orphan_attestation(&state, 7, &APP, 130, 4, 0).is_err(),
+            !apply_orphan_attestation(&state, 7, &APP, 130, 4, 0).unwrap(),
             "more than was committed"
         );
         // The parent delivered the first coin and no escrow.
@@ -2383,11 +2435,206 @@ mod tests {
         );
         // Each output now counts once, for the owner of its new block.
         assert_eq!(committed_to_shard(&state, &APP, &children[0]).unwrap(), 3);
-        // The same attestation again is idempotent; a different one is refused.
+        // The same attestation again is idempotent; a different one applies
+        // nothing.
         assert!(!apply_orphan_attestation(&state, 8, &APP, 130, 1, 0).unwrap());
-        assert!(apply_orphan_attestation(&state, 8, &APP, 130, 2, 0).is_err());
+        assert!(!apply_orphan_attestation(&state, 8, &APP, 130, 2, 0).unwrap());
         // A block never marked orphaned ignores attestations.
         assert!(!apply_orphan_attestation(&state, 8, &APP, 260, 0, 0).unwrap());
+    }
+
+    /// [`orphaned_fixture`] with block 130 marked and the holder's filter.
+    fn attestable_fixture() -> (HypergraphState, Vec<u8>) {
+        let (state, _) = orphaned_fixture();
+        let children = [bits("00000100"), bits("00000101")];
+        reconcile_orphans(&state, 6, &APP, &children, &[bits("0000010")]).unwrap();
+        set_orphan_replacement_frame_for_test(Some(0));
+        (
+            state,
+            quil_forest::encode_shard_bit_path(&APP, &children[0]),
+        )
+    }
+
+    /// The holder's report of `held` coins of its own, attesting block 130.
+    fn holder_report(held: u64, coins: u64, escrows: u64) -> Vec<u8> {
+        use super::super::shard_accumulator::{BlockAttestation, ShardReport, SubtreeReport};
+        ShardReport {
+            context: CONTEXT,
+            subtrees: vec![SubtreeReport {
+                width: 8,
+                coins: held,
+                root: Node::from_bytes(&[1u8; NODE_BYTES]).unwrap(),
+            }],
+            attestations: vec![BlockAttestation {
+                block: 130,
+                coins,
+                escrows,
+            }],
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// Everything a refused attestation of block 130 must leave as it was.
+    fn orphan_records(state: &HypergraphState) -> String {
+        let block = |block| {
+            let coins: Vec<_> = (0..4)
+                .chain(BLOCK_CAPACITY - 1..BLOCK_CAPACITY + 2)
+                .map(|seq| delivery(state, &APP, block, seq).unwrap())
+                .collect();
+            let escrows: Vec<_> = (0..2)
+                .map(|seq| escrow_delivery(state, &APP, block, seq).unwrap())
+                .collect();
+            let next = (
+                block_sequence(state, &APP, block).unwrap(),
+                escrow_sequence(state, &APP, block).unwrap(),
+            );
+            (coins, escrows, next)
+        };
+        format!(
+            "{:?} {:?} {:?}",
+            orphan(state, &APP, 130).unwrap(),
+            block(130),
+            block(260)
+        )
+    }
+
+    fn fill_block(state: &HypergraphState, block: u64, next: u64) {
+        records::write_record(
+            state,
+            6,
+            &block_sequence_address(&APP, block).unwrap(),
+            &[
+                kind_field(KIND_SEQUENCE).unwrap(),
+                (vec![0], next.to_be_bytes().to_vec()),
+            ],
+        )
+        .unwrap();
+    }
+
+    /// An output whose delivery record is gone is left behind; the others
+    /// move and the header's report is recorded.
+    #[test]
+    fn an_orphan_missing_a_record_moves_its_other_outputs() {
+        let (state, holder) = attestable_fixture();
+        records::clear_record(&state, 6, &delivery_address(&APP, 130, 1).unwrap()).unwrap();
+        assert!(
+            records::materialize_report(&state, 7, &holder, &holder_report(1, 0, 0)).unwrap(),
+            "the report is recorded"
+        );
+        let moved = |seq| delivery(&state, &APP, 260, seq).unwrap().map(|d| d.address);
+        assert_eq!(
+            [moved(0), moved(1), moved(2)],
+            [Some(output(2)), Some(output(4)), None]
+        );
+        assert!(escrow_delivery(&state, &APP, 260, 0).unwrap().is_some());
+        assert_eq!(block_sequence(&state, &APP, 260).unwrap(), 2);
+        assert_eq!(block_sequence(&state, &APP, 130).unwrap(), 0);
+        assert!(orphan(&state, &APP, 130).unwrap().unwrap().moved);
+    }
+
+    /// A full target refuses the whole attestation, the outputs that still
+    /// fit included, and a deeper placement width then takes all of it.
+    #[test]
+    fn a_full_target_block_leaves_the_orphan_for_a_later_report() {
+        let (state, holder) = attestable_fixture();
+        fill_block(&state, 260, BLOCK_CAPACITY - 1);
+        let before = orphan_records(&state);
+        assert!(!apply_orphan_attestation(&state, 7, &APP, 130, 1, 0).unwrap());
+        assert_eq!(orphan_records(&state), before, "nothing is written");
+        assert!(
+            records::materialize_report(&state, 7, &holder, &holder_report(1, 1, 0)).unwrap(),
+            "the report is recorded"
+        );
+        assert_eq!(orphan_records(&state), before, "nothing is written");
+
+        raise_placement_width(&state, 8, &APP, 9).unwrap();
+        records::materialize_report(&state, 8, &holder, &holder_report(2, 1, 0)).unwrap();
+        let wide = coin_blocks::block_for_address(9, &output(3)).unwrap();
+        let moved = |seq| {
+            delivery(&state, &APP, wide, seq)
+                .unwrap()
+                .map(|d| d.address)
+        };
+        assert_eq!([moved(0), moved(1)], [Some(output(3)), Some(output(4))]);
+        assert!(orphan(&state, &APP, 130).unwrap().unwrap().moved);
+    }
+
+    /// Counts that contradict GLOBAL's own, before or after the orphan
+    /// moved, change none of its records, and every report that repeats them
+    /// is recorded.
+    #[test]
+    fn a_contradicting_attestation_keeps_its_header() {
+        let (state, holder) = attestable_fixture();
+        for (held, coins, escrows) in [(1, 4, 0), (2, 3, 2)] {
+            let before = orphan_records(&state);
+            assert!(
+                records::materialize_report(
+                    &state,
+                    7,
+                    &holder,
+                    &holder_report(held, coins, escrows)
+                )
+                .unwrap(),
+                "more than was committed"
+            );
+            assert_eq!(orphan_records(&state), before);
+        }
+        assert!(apply_orphan_attestation(&state, 8, &APP, 130, 1, 0).unwrap());
+        for (held, coins, escrows) in [(3, 2, 0), (4, 1, 1)] {
+            let before = orphan_records(&state);
+            assert!(
+                records::materialize_report(
+                    &state,
+                    9,
+                    &holder,
+                    &holder_report(held, coins, escrows)
+                )
+                .unwrap(),
+                "other counts than it moved with"
+            );
+            assert_eq!(orphan_records(&state), before);
+        }
+    }
+
+    /// An attestation refused for good is logged at the first report and then
+    /// once per epoch and shard.
+    #[test]
+    fn a_refused_attestation_warns_once_per_epoch_and_shard() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Warnings(std::sync::Arc<AtomicU64>);
+        impl tracing::Subscriber for Warnings {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        let (state, holder) = attestable_fixture();
+        let epoch = quil_types::consensus::epoch_length_frames();
+        let warned = std::sync::Arc::new(AtomicU64::new(0));
+        let lines_after = |frame| {
+            tracing::subscriber::with_default(Warnings(warned.clone()), || {
+                records::materialize_report(&state, frame, &holder, &holder_report(1, 4, 0))
+                    .unwrap();
+            });
+            warned.load(Ordering::SeqCst)
+        };
+        assert_eq!(lines_after(10 * epoch), 1, "the first report");
+        assert_eq!(lines_after(10 * epoch + 1), 1);
+        assert_eq!(lines_after(11 * epoch - 1), 1);
+        assert_eq!(lines_after(11 * epoch), 2, "the next epoch");
+        assert_eq!(lines_after(11 * epoch + 1), 2);
     }
 
     /// A report attests an orphaned block only from the re-placement frame,

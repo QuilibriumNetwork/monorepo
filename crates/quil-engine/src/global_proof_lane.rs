@@ -1058,12 +1058,20 @@ pub fn offer_arrival(
 ) -> Option<Offered> {
     let companions = crate::message_collector::split_companions(raw);
     let raw = companions.as_deref().unwrap_or(raw);
-    let address = crate::frame_materializer::global_message_route(
+    let address = match crate::frame_materializer::global_message_route(
         raw,
         frame,
         exec.pricing_network(),
         registry,
-    )?;
+    ) {
+        Ok(address) => address?,
+        // Without its venue nothing says which verifier it needs; the pass of
+        // the frame that carries it verifies it.
+        Err(error) => {
+            crate::frame_materializer::note_registry_unreadable("proof intake", frame, &error);
+            return None;
+        }
+    };
     let pair = [(address.clone(), raw.to_vec())];
     match exec.confidential_standing_for(ExecutingFrame::Global(frame), &pair) {
         ConfidentialStanding::Uncached(_) => {

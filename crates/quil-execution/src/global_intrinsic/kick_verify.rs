@@ -413,9 +413,8 @@ pub fn verify_prover_kick_full(
             "ProverKick: conflicting frames have different filters/addresses".into(),
         ));
     }
-    let active = pr.get_active_provers(&filter1, frame_number).map_err(|e| {
-        QuilError::InvalidArgument(format!("ProverKick: get_active_provers failed: {e}"))
-    })?;
+    // An unreadable registry is this node's fault, not the kick's.
+    let active = pr.get_active_provers(&filter1, frame_number)?;
     verify_kick_frame_signers(&kick.conflicting_frame_1, &active, bls)?;
     verify_kick_frame_signers(&kick.conflicting_frame_2, &active, bls)?;
     verify_kick_bitmask_overlap(kick, &filter1, &bitmask1, &bitmask2, pr, frame_number)?;
@@ -488,11 +487,7 @@ pub fn verify_kick_bitmask_overlap(
     frame_number: u64,
 ) -> Result<()> {
     let prover_addr = quil_crypto::poseidon::hash_bytes_to_32(&kick.kicked_prover_public_key)?;
-    let active = prover_registry
-        .get_active_provers(prover_filter, frame_number)
-        .map_err(|e| {
-            QuilError::InvalidArgument(format!("ProverKick: get_active_provers failed: {e}"))
-        })?;
+    let active = prover_registry.get_active_provers(prover_filter, frame_number)?;
     let index = active
         .iter()
         .position(|p| p.address.as_slice() == prover_addr.as_slice())
@@ -1154,6 +1149,44 @@ mod tests {
         active: Vec<ProverInfo>,
     }
 
+    /// As a panicked writer leaves this node's registry.
+    struct UnreadableRegistry;
+
+    impl UnreadableRegistry {
+        fn unread<T>(&self) -> Result<T> {
+            Err(QuilError::ExecutionUnavailable(
+                "prover registry unreadable; restart this node".into(),
+            ))
+        }
+    }
+
+    impl ProverRegistry for UnreadableRegistry {
+        fn get_prover_info(&self, _: &[u8]) -> Result<Option<ProverInfo>> {
+            self.unread()
+        }
+        fn get_next_prover(&self, _: &[u8; 32], _: &[u8], _: u64) -> Result<Vec<u8>> {
+            self.unread()
+        }
+        fn get_ordered_provers(&self, _: &[u8; 32], _: &[u8], _: u64) -> Result<Vec<Vec<u8>>> {
+            self.unread()
+        }
+        fn get_active_provers(&self, _: &[u8], _: u64) -> Result<Vec<ProverInfo>> {
+            self.unread()
+        }
+        fn get_prover_count(&self, _: &[u8]) -> Result<usize> {
+            self.unread()
+        }
+        fn get_provers(&self, _: &[u8]) -> Result<Vec<ProverInfo>> {
+            self.unread()
+        }
+        fn get_provers_by_status(&self, _: &[u8], _: ProverStatus) -> Result<Vec<ProverInfo>> {
+            self.unread()
+        }
+        fn get_prover_shard_summaries(&self, _: u64) -> Result<Vec<ProverShardSummary>> {
+            self.unread()
+        }
+    }
+
     fn fake_prover_info(addr: [u8; 32]) -> ProverInfo {
         ProverInfo {
             public_key: vec![0u8; 585],
@@ -1218,6 +1251,19 @@ mod tests {
         // bit 0 set in both bitmasks.
         let r = verify_kick_bitmask_overlap(&kick, &[], &[0b1], &[0b1], &reg, 0);
         assert!(r.is_ok());
+    }
+
+    /// REGISTRY-ERROR-RETRIES, a kick's signers: a registry that cannot be
+    /// read does not say that the kicked prover is no member.
+    #[test]
+    fn an_unreadable_registry_does_not_refuse_a_kicks_signers() {
+        let kick = kick_for_pubkey(vec![0x55u8; 585]);
+        let error = verify_kick_bitmask_overlap(&kick, &[], &[0b1], &[0b1], &UnreadableRegistry, 0)
+            .unwrap_err();
+        assert!(
+            error.is_execution_unavailable(),
+            "KICK SIGNERS REFUSED: {error}"
+        );
     }
 
     #[test]

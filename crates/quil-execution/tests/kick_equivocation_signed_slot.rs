@@ -6,8 +6,8 @@
 //! equivocation once the signed-slot rule is active.
 //!
 //! The kick is processed in GLOBAL frame `u64::MAX` with one-frame epochs:
-//! its epoch, `u64::MAX`, lies at or after every activation epoch. One test
-//! per binary: the epoch length is process-global.
+//! its epoch, `u64::MAX`, lies at or after every activation epoch. The epoch
+//! length is process-global, so the tests run one at a time ([`OneFrameEpochs`]).
 
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ use quil_execution::hypergraph_intrinsic::canonical::{AggregateSignature, Bls485
 use quil_execution::prover_registry::vertex_tree_to_blob;
 use quil_types::consensus::{ProverInfo, ProverRegistry, ProverShardSummary, ProverStatus};
 use quil_types::crypto::Signer as _;
-use quil_types::error::Result;
+use quil_types::error::{QuilError, Result};
 
 /// The GLOBAL frame the kick is processed in.
 const KICK_FRAME: u64 = u64::MAX;
@@ -31,6 +31,8 @@ const RANK: u64 = 7;
 /// The committee of the GLOBAL frames: the victim alone.
 struct Committee {
     active: Vec<ProverInfo>,
+    /// Reading the committee fails, as after a panicked registry writer.
+    unreadable: bool,
 }
 
 impl ProverRegistry for Committee {
@@ -44,6 +46,11 @@ impl ProverRegistry for Committee {
         Ok(vec![])
     }
     fn get_active_provers(&self, _: &[u8], _: u64) -> Result<Vec<ProverInfo>> {
+        if self.unreadable {
+            return Err(QuilError::ExecutionUnavailable(
+                "prover registry unreadable; restart this node".into(),
+            ));
+        }
         Ok(self.active.clone())
     }
     fn get_prover_count(&self, _: &[u8]) -> Result<usize> {
@@ -60,10 +67,22 @@ impl ProverRegistry for Committee {
     }
 }
 
-/// Restores the mainnet epoch length when the test ends.
-struct MainnetEpochLength;
+/// One-frame epochs for one test at a time; the mainnet length returns when it
+/// ends.
+struct OneFrameEpochs {
+    _alone: std::sync::MutexGuard<'static, ()>,
+}
 
-impl Drop for MainnetEpochLength {
+impl OneFrameEpochs {
+    fn begin() -> Self {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        quil_types::consensus::set_epoch_length_frames(1);
+        Self { _alone: alone }
+    }
+}
+
+impl Drop for OneFrameEpochs {
     fn drop(&mut self) {
         quil_types::consensus::set_epoch_length_frames(0);
     }
@@ -159,6 +178,7 @@ impl Network {
                     seniority: 0,
                     delegate_address: vec![],
                 }],
+                unreadable: false,
             },
             membership_proof: quil_forest::MembershipProof {
                 inputs: vec![vertex],
@@ -196,10 +216,27 @@ impl Network {
     }
 }
 
+/// REGISTRY-ERROR-RETRIES, a whole kick: GLOBAL cannot judge it while the
+/// registry cannot be read, and accepts the same kick once it can.
+#[test]
+fn an_unreadable_registry_does_not_refuse_a_kick() {
+    let _epochs = OneFrameEpochs::begin();
+    let victim = quil_crypto::FalconSigner::generate();
+    let mut network = Network::with_active(&victim);
+    let first = voted_global_frame(&victim, vec![0x01; 516]);
+    let second = voted_global_frame(&victim, vec![0x02; 516]);
+
+    network.committee.unreadable = true;
+    let error = network.verify_kick(&victim, &first, &second).unwrap_err();
+    assert!(error.is_execution_unavailable(), "KICK REFUSED: {error}");
+
+    network.committee.unreadable = false;
+    network.verify_kick(&victim, &first, &second).unwrap();
+}
+
 #[test]
 fn reproduces_kick_from_one_padded_vote() {
-    quil_types::consensus::set_epoch_length_frames(1);
-    let _restore = MainnetEpochLength;
+    let _epochs = OneFrameEpochs::begin();
     let victim = quil_crypto::FalconSigner::generate();
     let network = Network::with_active(&victim);
 

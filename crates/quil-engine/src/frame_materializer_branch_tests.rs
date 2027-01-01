@@ -2153,6 +2153,75 @@ fn in_place_archive_registry_catches_up_across_large_retention_batches() {
     assert!(source.capture_would_seed());
 }
 
+/// A bundle for `shard`, whose venue its active committee decides.
+fn shard_bundle(shard: [u8; 32]) -> quil_types::proto::global::MessageBundle {
+    use quil_types::proto::global::{message_request::Request, MessageRequest};
+    quil_types::proto::global::MessageBundle {
+        requests: vec![MessageRequest {
+            timestamp: 0,
+            request: Some(Request::VertexAdd(
+                quil_types::proto::hypergraph::VertexAdd {
+                    domain: shard.to_vec(),
+                    ..Default::default()
+                },
+            )),
+        }],
+        timestamp: 0,
+    }
+}
+
+/// REGISTRY-ERROR-RETRIES, a frame: executed in place over a registry that
+/// cannot be read, it fails and moves nothing, and the line says what to do.
+/// After that restart the same frame commits.
+#[test]
+fn a_frame_waits_for_a_restart_while_the_registry_is_unreadable() {
+    let key = quil_crypto::FalconSigner::generate().public_key().to_vec();
+    let fixture = Fixture::new(Some(&key));
+    let source = &fixture.source;
+    let root = || {
+        source
+            .hypergraph
+            .current_forest_phase_root(&[0xff; 32], 0)
+            .unwrap()
+    };
+    let before = root();
+    let mut input = frame(1, before);
+    input.requests = vec![shard_bundle([9; 32])];
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+
+    source
+        .prover_registry
+        .as_any()
+        .and_then(|r| r.downcast_ref::<ConcreteProverRegistry>())
+        .unwrap()
+        .poison_for_tests();
+    let result = source.materialize(&input).map(|r| (r.processed, r.skipped));
+    assert!(
+        matches!(&result, Err(error) if error.is_execution_unavailable()),
+        "EXECUTED BLIND: {result:?}"
+    );
+    assert_eq!(source.last_materialized_frame(), 0);
+    assert_eq!(root(), before, "nothing is committed");
+    assert!(
+        !source.hypergraph.has_staged_mutations(),
+        "nothing is staged"
+    );
+    assert_eq!(
+        logs.lines_with("the frame or message is not at fault")
+            .len(),
+        1,
+        "SILENT: the archive says what to do"
+    );
+
+    let db = fixture.db.clone();
+    drop(fixture);
+    let restarted = Fixture::restarted(db);
+    restarted.source.recover_unfinished_execution().unwrap();
+    restarted.source.materialize(&input).unwrap();
+    assert_eq!(restarted.source.last_materialized_frame(), 1);
+}
+
 /// A shard's GLOBAL venue route depends on its active committee count, which
 /// a confirm written earlier in the epoch changes. In-place execution counts
 /// what an atomic capture counts, not the registry as the epoch began.
@@ -2171,6 +2240,13 @@ fn in_place_execution_routes_by_the_committee_an_atomic_capture_sees() {
     let floor = quil_execution::token_intrinsic::constants::min_active_provers_for_shard_frames(
         source.execution_manager.pricing_network(),
     );
+    let bundle = shard_bundle(shard);
+    let is_uncovered = |materializer: &FrameMaterializer| {
+        materializer
+            .materialization_route(&bundle, true, 1)
+            .unwrap()
+            == shard
+    };
     let seed = || {
         let key = quil_crypto::FalconSigner::generate().public_key().to_vec();
         crate::genesis::seed_active_prover_on_filter(&source.hypergraph, &key, 1000, 0, &shard)
@@ -2184,7 +2260,7 @@ fn in_place_execution_routes_by_the_committee_an_atomic_capture_sees() {
         .last_eviction_pass_epoch
         .store(quil_types::consensus::epoch_for_frame(1), Ordering::SeqCst);
     assert!(
-        source.shard_is_uncovered(&shard, 1),
+        is_uncovered(source),
         "one prover short of producing its own frames"
     );
 
@@ -2197,20 +2273,17 @@ fn in_place_execution_routes_by_the_committee_an_atomic_capture_sees() {
     source.hypergraph.record_prover_root(0, root.to_vec());
     let branch = source.capture_execution_branch(limits()).unwrap();
     assert!(
-        !branch.materializer.shard_is_uncovered(&shard, 1),
+        !is_uncovered(&branch.materializer),
         "a capture counts the new member"
     );
     assert!(
-        source.shard_is_uncovered(&shard, 1),
+        is_uncovered(source),
         "the registry as the epoch began does not"
     );
 
     // What an in-place frame does before executing.
     source.catch_up_registry(1);
-    assert_eq!(
-        source.shard_is_uncovered(&shard, 1),
-        branch.materializer.shard_is_uncovered(&shard, 1)
-    );
+    assert_eq!(is_uncovered(source), is_uncovered(&branch.materializer));
     assert_eq!(
         source.execution_counts().registry_reads,
         0,

@@ -235,6 +235,9 @@ pub(crate) const REFUSED_HERE: &str =
 /// confidential operation and did not finalize yet
 /// ([`crate::global_proposal_pause`]).
 pub(crate) const PAUSED_HERE: &str = "confidential operation paused after a proposal carried it";
+/// Held-message bucket: this archive cannot tell which venue executes the
+/// message.
+pub(crate) const UNROUTABLE_HERE: &str = "prover registry unreadable on this archive; restart it";
 
 /// What a leader does with a GLOBAL message's confidential proofs
 /// ([`GlobalLeaderProvider::confidential_gate`]).
@@ -1371,13 +1374,22 @@ impl GlobalLeaderProvider {
     ) -> ConfidentialGate {
         use crate::global_proof_lane::Settlement;
         use quil_execution::manager::{ConfidentialStanding, ExecutingFrame};
-        let Some(address) = crate::frame_materializer::global_message_route(
+        let address = match crate::frame_materializer::global_message_route(
             raw,
             frame_number,
             validator.pricing_network(),
             &*self.prover_registry,
-        ) else {
-            return ConfidentialGate::Proceed;
+        ) {
+            Ok(Some(address)) => address,
+            Ok(None) => return ConfidentialGate::Proceed,
+            Err(error) => {
+                crate::frame_materializer::note_registry_unreadable(
+                    "proposal",
+                    frame_number,
+                    &error,
+                );
+                return ConfidentialGate::Hold(UNROUTABLE_HERE);
+            }
         };
         let pair = [(address.clone(), raw.to_vec())];
         let digest = crate::admission_verify::digest(raw);

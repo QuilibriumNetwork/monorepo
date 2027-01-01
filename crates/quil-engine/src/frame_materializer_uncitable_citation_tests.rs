@@ -144,7 +144,7 @@ fn junk_mint_bundle(cited_frame: u64) -> quil_types::proto::global::MessageBundl
 /// would pass for another reason.
 fn check_setup(source: &FrameMaterializer, bundle: &quil_types::proto::global::MessageBundle) {
     let bytes = crate::consensus_wire::proto_message_bundle_to_canonical_bytes(bundle).unwrap();
-    let route = bundle_global_route(bundle, false, |_| false);
+    let route = bundle_global_route(bundle, false, |_| Ok(false)).unwrap();
     assert_eq!(
         route,
         quil_execution::domains::QUIL_TOKEN.to_vec(),
