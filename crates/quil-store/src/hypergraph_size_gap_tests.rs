@@ -114,9 +114,14 @@ impl Sized {
 
     /// What the row keys of the tree of `phase` start with, before their tag.
     fn tree_prefix(phase: Phase) -> Vec<u8> {
+        Self::shard_tree_prefix(&APP, phase)
+    }
+
+    /// [`Self::tree_prefix`] of the tree of `shard`.
+    fn shard_tree_prefix(shard: &[u8], phase: Phase) -> Vec<u8> {
         let mut prefix = FOREST_NAMESPACE.to_vec();
-        prefix.extend_from_slice(&[3, 33, phase as u8]);
-        prefix.extend_from_slice(&APP);
+        prefix.extend_from_slice(&[3, shard.len() as u8 + 1, phase as u8]);
+        prefix.extend_from_slice(shard);
         prefix
     }
 
@@ -133,7 +138,12 @@ impl Sized {
 
     /// The row key of the newest node of `phase`, `nibbles` levels deep.
     pub(super) fn newest_node(&self, phase: Phase, nibbles: u64) -> Box<[u8]> {
-        let mut prefix = Self::tree_prefix(phase);
+        self.newest_shard_node(&APP, phase, nibbles)
+    }
+
+    /// [`Self::newest_node`] of the tree of `shard`.
+    fn newest_shard_node(&self, shard: &[u8], phase: Phase, nibbles: u64) -> Box<[u8]> {
+        let mut prefix = Self::shard_tree_prefix(shard, phase);
         prefix.push(b'n');
         // Then the node's version and its depth, eight bytes each.
         let depth = prefix.len() + 8;
@@ -414,6 +424,120 @@ fn empty_roots_settle_no_subtree_the_store_cannot_read() {
         settled.is_err(),
         "SETTLED-LOST: an unread head settled as empty: {settled:?}"
     );
+}
+
+/// A sync restores a tree whose root the store lost: it reads the tree as
+/// absent, not as damage it cannot go on from, and fetches every leaf again.
+#[test]
+fn a_sync_restores_a_tree_whose_root_was_lost() {
+    let (source, tree) = (Sized::new(), Sized::new());
+    let phase = Phase::VertexAdds;
+    let (version, root) = source.open().serve_forest_head(&APP, 0).unwrap();
+    let forest = source.forest();
+    let reader = forest.shard_phase_reader(&APP, phase);
+    tree.db.delete(tree.newest_node(phase, 0)).unwrap();
+
+    let node = tree.open();
+    let lost = tree.forest().app_subtree_root(&APP, phase, version, &[]);
+    assert!(lost.is_err(), "premise: lost");
+    let anchor = quil_forest::SubtreeSyncAnchor::AppRoot(root);
+    let mut plan = node
+        .prepare_phase_sync(&reader, version, &APP, 0, &[], Some(anchor), None)
+        .expect("SYNC-REFUSED: a lost root stops its own repair");
+    assert_eq!(plan.remaining().len(), 4);
+    let blobs: Vec<_> = plan
+        .remaining()
+        .iter()
+        .map(|(key, _)| vec![key[0]; 48])
+        .collect();
+    node.apply_sync_chunk(&mut plan, &blobs).unwrap();
+    assert_eq!(node.finish_phase_sync(&plan).unwrap(), root);
+    assert_eq!(node.serve_forest_head(&APP, 0).unwrap().1, root);
+}
+
+/// A rewind over a head whose root the store lost restores the target. Of a
+/// part of the application, whose target a search from the head would find, it
+/// says that the target is not held here: its caller then asks an archive.
+#[test]
+fn a_rewind_over_a_lost_root_restores_its_target_or_has_none_here() {
+    let tree = Sized::new();
+    let upper = quil_forest::encode_shard_bit_path(&APP, &[true]);
+    let roots = |filter: &[u8]| tree.open().capture_committed_shard(filter).unwrap().roots;
+    let (whole, part) = (roots(&APP), roots(&upper));
+    let node = tree.open();
+    node.add_vertex(&Sized::vertex(0x83), &[0x83; 48]).unwrap();
+    node.commit(2).unwrap();
+    drop(node);
+    assert_ne!(roots(&APP), whole, "premise: changed since");
+    tree.db
+        .delete(tree.newest_node(Phase::VertexAdds, 0))
+        .unwrap();
+
+    let error = tree
+        .open()
+        .rewind_app_shard(&upper, &part)
+        .expect_err("nothing was found")
+        .to_string();
+    assert!(
+        error.contains("not retained here"),
+        "PART-NOT-ASKED-FOR: {error}"
+    );
+    let rewound = tree.open().rewind_app_shard(&APP, &whole);
+    assert!(rewound.is_ok(), "REWIND-REFUSED: {rewound:?}");
+    assert_eq!(roots(&APP), whole);
+}
+
+/// A head whose root the store lost is not indexed as an empty tree.
+#[test]
+fn a_lost_root_is_not_indexed_as_an_empty_tree() {
+    let tree = Sized::new();
+    tree.db
+        .delete(tree.newest_node(Phase::VertexAdds, 0))
+        .unwrap();
+    tree.open().index_synced_root(&APP, 0, &[0; 32], 7).unwrap();
+    assert_eq!(
+        tree.store
+            .get_root_version("vertex", "adds", &APP, &[0; 32])
+            .unwrap(),
+        None,
+        "LOST-INDEXED"
+    );
+}
+
+/// The proof of a vertex in a split application states the root of every
+/// shard. One whose root the store lost fails it: with a zero in its place the
+/// proof would verify against no header.
+#[test]
+fn a_membership_proof_fails_over_a_shard_whose_root_was_lost() {
+    let tree = Sized::opened(tempfile::tempdir().unwrap(), &{
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        options
+    });
+    let open = || {
+        let node = tree.open();
+        node.set_unified_tree(false);
+        node.set_shard_partition(APP, 1);
+        node
+    };
+    let (own, sibling) = (Sized::vertex(0x01), Sized::vertex(0x81));
+    let node = open();
+    for location in [&own, &sibling] {
+        node.add_vertex(location, b"held").unwrap();
+    }
+    node.commit(1).unwrap();
+    drop(node);
+    let shard = quil_hypergraph::shard_key_for_location(&own);
+    let prove = || {
+        let vertex = (own.to_id().to_vec(), Vec::new());
+        open().build_membership_proof("vertex", "adds", &shard, &[vertex])
+    };
+    assert!(prove().is_ok(), "premise: both are held");
+    let sibling = Forest::addr_path_shard_id(&APP, &[0x81 >> 2]);
+    tree.db
+        .delete(tree.newest_shard_node(&sibling, Phase::VertexAdds, 0))
+        .unwrap();
+    assert!(prove().is_err(), "PROOF-STATES-ZERO");
 }
 
 /// A node read that fails, where a lost one reads as absent, reaches each
