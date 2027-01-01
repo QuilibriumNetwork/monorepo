@@ -525,7 +525,7 @@ impl AppEngineHandle {
     /// the engine does not answer within 30 s.
     pub(crate) async fn materialized_anchor(&self, frame: u64) -> Option<u64> {
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(REPLY_TIMEOUT, async {
             self.msg_tx
                 .send(AppEngineMessage::MaterializedAnchor { frame, reply })
                 .await
@@ -544,7 +544,7 @@ impl AppEngineHandle {
         &self,
     ) -> Option<crate::prover_tree_syncer::CarriedVerifier> {
         let (reply, receive) = tokio::sync::oneshot::channel();
-        let validator = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let validator = tokio::time::timeout(REPLY_TIMEOUT, async {
             self.msg_tx
                 .send(AppEngineMessage::CarriedCopyValidator {
                     reply: ValidatorReply(reply),
@@ -571,7 +571,7 @@ impl AppEngineHandle {
         predecessor: Option<quil_types::proto::global::AppShardFrame>,
     ) -> Result<bool> {
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(REPLY_TIMEOUT, async {
             self.msg_tx
                 .send(AppEngineMessage::ValidateShardSyncAnchor {
                     anchor,
@@ -597,7 +597,7 @@ impl AppEngineHandle {
         frame: quil_types::proto::global::AppShardFrame,
     ) -> Result<Option<Vec<Vec<u8>>>> {
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(REPLY_TIMEOUT, async {
             self.msg_tx
                 .send(AppEngineMessage::DiscardedBaseRoots { frame, reply })
                 .await
@@ -616,7 +616,7 @@ impl AppEngineHandle {
 
     pub(crate) async fn origin_anchors(&self) -> Result<Vec<(Vec<u8>, [[u8; 32]; 4])>> {
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(REPLY_TIMEOUT, async {
             self.msg_tx
                 .send(AppEngineMessage::OriginAnchors { reply })
                 .await
@@ -636,7 +636,7 @@ impl AppEngineHandle {
     /// `None` when unknown (no committee sessions, or the engine is busy).
     pub(crate) async fn committed_tip(&self) -> Option<u64> {
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(REPLY_TIMEOUT, async {
             self.msg_tx
                 .send(AppEngineMessage::CommittedTip { reply })
                 .await
@@ -652,7 +652,7 @@ impl AppEngineHandle {
     /// only while GLOBAL's state is not ready.
     pub(crate) async fn reanchor_tip(&self) -> Result<Option<u64>> {
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(REPLY_TIMEOUT, async {
             self.msg_tx
                 .send(AppEngineMessage::ReanchorTip { reply })
                 .await
@@ -670,7 +670,7 @@ impl AppEngineHandle {
         &self,
     ) -> Option<crate::app_handoff::SealedStateMismatch> {
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(REPLY_TIMEOUT, async {
             self.msg_tx
                 .send(AppEngineMessage::SealedStateMismatch { reply })
                 .await
@@ -687,7 +687,7 @@ impl AppEngineHandle {
     pub(crate) async fn reanchor_fence(&self) -> crate::prover_tree_syncer::ReanchorAttempt {
         use crate::prover_tree_syncer::ReanchorAttempt;
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(REPLY_TIMEOUT, async {
             self.msg_tx
                 .send(AppEngineMessage::ReanchorFence { reply })
                 .await
@@ -801,7 +801,7 @@ impl AppEngineHandle {
     /// before.
     pub(crate) async fn retry_proof_wait(&self) -> Option<u64> {
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(REPLY_TIMEOUT, async {
             self.msg_tx
                 .send(AppEngineMessage::RetryProofWait { reply })
                 .await
@@ -819,7 +819,7 @@ impl AppEngineHandle {
     /// recovery then replays the lineage, as before.
     pub(crate) async fn recovery_installs(&self) -> Option<&'static str> {
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(REPLY_TIMEOUT, async {
             self.msg_tx
                 .send(AppEngineMessage::RecoveryInstalls { reply })
                 .await
@@ -13750,6 +13750,7 @@ impl AppConsensusEngine {
             self.global_hypergraph.as_ref(),
             self.delivery_frame_source.as_ref(),
             through,
+            &self.history_walk.kept,
         )
         .await;
         self.history_walk
@@ -13800,7 +13801,10 @@ impl AppConsensusEngine {
         }
         let result = self.start_consensus_cw_observed(signer).await;
         match &result {
-            Ok(_) => self.observe_consensus_phase(),
+            Ok(_) => {
+                self.history_walk.started(&self.filter);
+                self.observe_consensus_phase();
+            }
             Err(error) => self.report_start_refused(error),
         }
         self.step_seat_prewarm(
@@ -26137,6 +26141,10 @@ const FENCE_REANCHOR_HUNG: Duration = Duration::from_secs(30 * 60);
 /// version split) never lets one succeed, and each attempt syncs the
 /// shard's trees.
 const MISMATCH_REANCHOR_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
+
+/// How long what asks the engine's loop something waits for its answer. Work
+/// the loop runs inline must end well before it.
+pub(crate) const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often a shard sync waiting on the engine's installation of its
 /// checkpoint warns while it waits.
