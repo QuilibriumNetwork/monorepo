@@ -263,10 +263,17 @@ enum WriteTrial {
     Fits,
     Excess(WriteExcess),
     /// The message at `at` carries a confidential proof with no verdict
-    /// here: the trial stopped there and verified nothing.
+    /// here: the trial ended there and verified nothing. Its limit stopped
+    /// `stopped` messages before that.
     Unverified {
         at: usize,
+        stopped: usize,
     },
+}
+
+/// How many messages of a trial that cost `costs` its limit stopped.
+fn stopped_of(costs: &[TrialMessage]) -> usize {
+    costs.iter().filter(|cost| cost.stop.is_some()).count()
 }
 
 /// Why a proved frame is past one frame's budget: what it added, or the cap
@@ -952,7 +959,7 @@ impl PreparedGlobalParent {
                     break;
                 }
                 WriteTrial::Excess(excess) => excess,
-                WriteTrial::Unverified { at } => {
+                WriteTrial::Unverified { at, stopped } => {
                     let kept = without_unverified(&messages, at);
                     if let Some(since_last) =
                         crate::bounded_warn::due("GLOBAL proposal trial unverified", &[], &[])
@@ -963,6 +970,7 @@ impl PreparedGlobalParent {
                             carried,
                             kept = kept.len(),
                             at,
+                            stopped,
                             since_last,
                             check = "no action if rare: a verdict left the cache after selection; report repeats",
                             "GLOBAL proposal carried a confidential proof not verified here; proving it again without it",
@@ -1023,7 +1031,7 @@ impl PreparedGlobalParent {
                 delta_entries = excess.delta_entries,
                 max_delta_entries = budget.max_delta_entries,
                 refused_by = %excess.refused_by,
-                stopped = excess.costs.iter().filter(|cost| cost.stop.is_some()).count(),
+                stopped = stopped_of(&excess.costs),
                 past_budget_alone = excess.past_budget_alone(),
                 heaviest = %heaviest.map_or(String::new(), |raw| crate::execution_summary::bundle_kind(raw)),
                 heaviest_hash = %heaviest.map_or(String::new(), |raw| {
@@ -1149,8 +1157,6 @@ impl PreparedGlobalParent {
                 self.set_aside_oversized(frame);
                 return Err("GLOBAL proposal is over the frame byte limit".into());
             }
-            #[cfg(test)]
-            trial_fault::raise()?;
             let clock = trial.execution().clock_store().clone();
             let txn = clock.new_transaction(false).map_err(|e| e.to_string())?;
             clock
@@ -1158,18 +1164,24 @@ impl PreparedGlobalParent {
                 .map_err(|e| e.to_string())?;
             txn.commit().map_err(|e| e.to_string())?;
             let _scope = quil_execution::manager::cached_only_scope();
-            trial.materialize(frame).map_err(|e| {
+            let executed = trial.materialize(frame).map_err(|e| {
                 unverified = quil_execution::manager::is_not_verified_here_yet(&e);
                 e.to_string()
-            })
+            });
+            #[cfg(test)]
+            trial_fault::raise()?;
+            executed
         });
         let stopped_at = trial
             .as_ref()
             .ok()
             .and_then(|trial| trial.stopped_at(frame.requests.len()));
+        let costs = limit.messages();
+        let stopped = stopped_of(&costs);
         if unverified {
             return WriteTrial::Unverified {
                 at: stopped_at.unwrap_or(0),
+                stopped,
             };
         }
         let after = trial.as_ref().map_or(before, |trial| trial.storage_usage());
@@ -1197,11 +1209,9 @@ impl PreparedGlobalParent {
             budget.max_delta_bytes as f64 / delta_bytes.max(1) as f64,
             (budget.max_delta_entries as f64 / delta_entries.max(1) as f64).min(metadata_fit),
         );
-        let costs = limit.messages();
-        let stopped_any = costs.iter().any(|cost| cost.stop.is_some());
         let (fits, refused_by, by_entries) = match outcome {
             Ok(_) if unread.is_some() => (None, unread.unwrap_or_default(), false),
-            Ok(_) if bytes_fit >= 1.0 && entries_fit >= 1.0 && !stopped_any => {
+            Ok(_) if bytes_fit >= 1.0 && entries_fit >= 1.0 && stopped == 0 => {
                 return WriteTrial::Fits
             }
             Ok(_) => (
@@ -1228,6 +1238,7 @@ impl PreparedGlobalParent {
                         frame = frame.header.as_ref().map_or(0, |h| h.frame_number),
                         rank = self.context.view,
                         carried = frame.requests.len(),
+                        stopped,
                         %error,
                         since_last,
                         check = "no action if rare: this node could not measure its own proposal; if it repeats, check this node's store and proof worker, and report the error",
@@ -1272,7 +1283,7 @@ impl PreparedGlobalParent {
     }
 }
 
-/// An error a test has the trials on its thread end with.
+/// An error a test has the trials on its thread end with, once executed.
 #[cfg(test)]
 pub(super) mod trial_fault {
     thread_local! {

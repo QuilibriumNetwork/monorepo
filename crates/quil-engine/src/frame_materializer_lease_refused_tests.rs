@@ -359,6 +359,50 @@ fn a_proposal_trial_leaves_out_what_it_cannot_verify() {
     }
 }
 
+/// A trial stops its first message for time and then ends at one it cannot
+/// verify: the warning of that counts the stop, which no other line of that
+/// trial tells.
+#[test]
+fn the_warning_of_an_unverified_proof_counts_the_messages_its_trial_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    // A worker asked against the rule answers at once: this thread proves.
+    std::fs::write(dir.path().join("release"), b"").unwrap();
+    let pair = Pair::new();
+    let signer = Arc::new(quil_crypto::FalconSigner::generate());
+    let fixture =
+        token_fixture_seeded(signer.public_key(), Some(held_worker(dir.path())), |crdt| {
+            legacy_coin(Some(crdt));
+            pair.deploy.seed(crdt);
+            pair.mint.seed(crdt);
+        });
+    let rig = Rig::over(signer, fixture);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let deploy = canonical(&pair.bundles(&rig)[0]);
+    let unverified = raw(shield());
+    rig.leader.carry_ungated(&unverified);
+    for message in [deploy.clone(), unverified] {
+        assert!(rig.collector.add_message(1, message));
+    }
+    let executor = executor_stopping_the_first(&rig);
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let proposed = {
+        let _installed = logs.install_at(tracing::Level::WARN);
+        proposed_frame(&rig, &executor, &parent)
+    };
+    let unverified = logs.lines_with("GLOBAL proposal carried a confidential proof not verified");
+    assert_eq!(unverified.len(), 1, "one trial met the proof");
+    assert!(
+        unverified[0].contains(" stopped=1 "),
+        "UNVERIFIED-STOPPED: the warning does not count the stop: {}",
+        unverified[0]
+    );
+    assert!(
+        proposed.requests.iter().map(canonical).eq([deploy]),
+        "the next trial has time for the deployment"
+    );
+}
+
 /// The gate: an operation of a deployed application that state refuses
 /// before its proof (a shield of a coin not held here) is held, not carried
 /// as if its verdict were cached.

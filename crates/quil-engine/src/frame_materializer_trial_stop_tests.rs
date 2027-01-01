@@ -174,6 +174,35 @@ fn a_trial_that_fails_for_no_cap_is_warned_of_once_and_proposed_as_proved() {
     );
 }
 
+/// A trial stops its first message for time and then fails for something this
+/// node lacks: the warning of the failure counts the stop, which no other line
+/// of that trial tells.
+#[test]
+fn the_warning_of_a_failed_trial_counts_the_messages_it_stopped() {
+    let (rig, raw) = rig_with_paid_bundles(&[&[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let executor = executor_stopping_the_first(&rig);
+    trial_fault::set(Some("planted trial fault"));
+    let lines = logged(|| {
+        proposed_frame(&rig, &executor, &parent);
+    });
+    trial_fault::set(None);
+    let failed: Vec<_> = lines
+        .lines()
+        .filter(|line| line.contains("GLOBAL proposal write trial failed"))
+        .collect();
+    assert_eq!(failed.len(), 1, "one trial failed: {lines}");
+    assert!(
+        failed[0].contains(" stopped=1 "),
+        "FAILED-STOPPED: the warning does not count the stop: {}",
+        failed[0]
+    );
+}
+
 /// A message whose own writes pass the frame's budget is stopped once they
 /// do, however fast it executes.
 #[test]
