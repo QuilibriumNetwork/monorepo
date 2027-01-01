@@ -435,7 +435,11 @@ fn an_adopted_or_withdrawn_state_waits_anew() {
             "AGE KEPT: withdrawn {withdrawn}"
         );
         let anew = end + VIEW + LONE_FORK_TARGET_AGE;
-        assert_eq!(due_byte(&refusals, anew), Some(7));
+        assert_eq!(
+            due_byte(&refusals, anew),
+            Some(7),
+            "CONTESTS ITSELF: withdrawn {withdrawn}"
+        );
     }
 }
 
@@ -536,6 +540,27 @@ fn the_leaders_of_an_adopted_state_contest_the_others() {
         assert_eq!(due_byte(&refusals, early), None, "TOO_EARLY: {order:?}");
         assert_eq!(due_byte(&refusals, last), Some(7), "AGE LOST: {order:?}");
     }
+}
+
+/// A vote prepared before a pull adopted the state it refuses is recorded
+/// after it: its leader still speaks for the state here.
+#[test]
+fn a_refusal_recorded_after_the_adoption_still_contests() {
+    let start = Instant::now();
+    let mut refusals = ForkRefusals::default();
+    refuse(&mut refusals, 1, 7, start);
+    refuse(&mut refusals, 2, 8, start);
+    refusals.settle(&[8; 32]);
+    refuse(&mut refusals, 2, 8, start + VIEW);
+    refuse(&mut refusals, 1, 7, start + VIEW);
+    let lone = start + LONE_FORK_TARGET_AGE;
+    assert_eq!(
+        due_byte(&refusals, lone),
+        None,
+        "CONTEST LOST: to a late record of a vote"
+    );
+    let contested = start + CONTESTED_FORK_TARGET_AGE;
+    assert_eq!(due_byte(&refusals, contested), Some(7), "AGE LOST");
 }
 
 /// Whom an adoption makes agree: each leader whose latest word is the adopted

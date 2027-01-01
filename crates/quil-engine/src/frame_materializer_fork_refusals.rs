@@ -199,14 +199,18 @@ impl Refusal {
         enough.is_some_and(|enough| self.declarers(root) >= enough)
     }
 
-    /// Whether a leader's latest word is the state here.
-    fn contested(&self) -> bool {
-        self.agreed.values().any(|root| *root == self.here)
+    /// Whether a leader's latest word is the state here, against `root`. It
+    /// may have been refused: a vote prepared before a pull adopted the state
+    /// is recorded after it. That word for `root` itself contests nothing.
+    fn contested(&self, root: &[u8]) -> bool {
+        let mut words = self.agreed.values();
+        words.any(|word| *word == self.here)
+            || (root != self.here && self.declarers(&self.here) > 0)
     }
 
-    /// How long a state too few leaders declare is held back.
-    fn lone_age(&self) -> Duration {
-        if self.contested() {
+    /// How long `root`, a state too few leaders declare, is held back.
+    fn lone_age(&self, root: &[u8]) -> Duration {
+        if self.contested(root) {
             CONTESTED_FORK_TARGET_AGE
         } else {
             LONE_FORK_TARGET_AGE
@@ -225,7 +229,7 @@ impl Refusal {
                 let (from, age) = if vouched {
                     (self.first, FORK_TARGET_AGE)
                 } else {
-                    (since, self.lone_age())
+                    (since, self.lone_age(&declared.root))
                 };
                 let tried = self.pulls.get(&declared.root).and_then(|p| p.tried);
                 (now.saturating_duration_since(from) >= age).then_some(Candidate {
@@ -388,14 +392,16 @@ impl ForkRefusals {
     pub(super) fn waits_to_log(&mut self, finalized: u64, now: Instant) -> Vec<LoneWait> {
         let mut waits = Vec::new();
         for (height, refusal) in self.heights.range_mut(finalized.saturating_add(1)..) {
-            let (contested, age) = (refusal.contested(), refusal.lone_age());
-            let lone: Vec<(Leader, usize)> = refusal
+            let lone: Vec<(Leader, usize, bool, Duration)> = refusal
                 .declared
                 .iter()
                 .filter(|(_, d)| d.pending && !refusal.vouched(&d.root))
-                .map(|(leader, d)| (*leader, refusal.declarers(&d.root)))
+                .map(|(leader, d)| {
+                    let (contested, age) = (refusal.contested(&d.root), refusal.lone_age(&d.root));
+                    (*leader, refusal.declarers(&d.root), contested, age)
+                })
                 .collect();
-            for (leader, declarers) in lone {
+            for (leader, declarers, contested, age) in lone {
                 let Some(declared) = refusal.declared.get_mut(&leader) else {
                     continue;
                 };

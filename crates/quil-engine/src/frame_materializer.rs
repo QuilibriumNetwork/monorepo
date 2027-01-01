@@ -1159,7 +1159,12 @@ impl FrameMaterializer {
         // Again under the guard: a pull may have written its first chunk
         // since, and writes none while the guard is held.
         if let Err(refused) = self.ensure_whole_prover_tree() {
-            self.withdraw_execution_checkpoint(execution_checkpoint.as_ref())?;
+            self.withdraw_execution_checkpoint(execution_checkpoint.as_ref())
+                .inspect_err(|_| {
+                    // The marker that stands holds the pulls back, and only a
+                    // restart recovers it: this frame is not held in place.
+                    self.prover_tree_refused.store(false, Ordering::SeqCst);
+                })?;
             return Err(refused);
         }
         stages.enter(Stage::Maintenance);

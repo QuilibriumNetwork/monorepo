@@ -16,6 +16,10 @@
 //! to another frame's state. Only the prover shard changes; the cursor, frames
 //! and every other shard stay.
 //!
+//! It is also the way out for an archive whose own pull of that tree stopped
+//! partway while no GLOBAL frame or proposal names the state to pull: this pull
+//! ends whole, so the tree is no longer listed as partly pulled.
+//!
 //! - Without `--adopt-commit` nothing is written: the root is pulled into
 //!   memory and every record and phase that would change is listed.
 //! - With it, the store is opened for writing (refused while its node runs,
@@ -24,6 +28,10 @@
 //!   read refuses them), and afterwards every phase is checked against the
 //!   peer. A pull that stops part way is safe to rerun: installs are atomic
 //!   chunks and the rerun resumes.
+
+#[cfg(test)]
+#[path = "adopt_prover_root_tests.rs"]
+pub(crate) mod tests;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -57,6 +65,28 @@ pub async fn run_adopt_prover_root(
     config_dir: &Path,
     network: u8,
 ) -> anyhow::Result<()> {
+    let falcon_key = crate::query_shards::falcon_identity(config, config_dir)?;
+    let db = if args.commit {
+        quil_store::RocksDb::open(args.store).map_err(|e| {
+            anyhow::anyhow!(
+                "open {} for writing (is its node stopped?): {e}",
+                args.store.display()
+            )
+        })?
+    } else {
+        quil_store::RocksDb::open_for_read_only(args.store)
+            .map_err(|e| anyhow::anyhow!("open {} read-only: {e}", args.store.display()))?
+    };
+    adopt(args, &db, &falcon_key, network).await
+}
+
+/// [`run_adopt_prover_root`] in the opened store `db`.
+async fn adopt(
+    args: AdoptArgs<'_>,
+    db: &quil_store::RocksDb,
+    falcon_key: &[u8],
+    network: u8,
+) -> anyhow::Result<()> {
     let target: [u8; 32] = hex::decode(args.root)
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
@@ -64,7 +94,6 @@ pub async fn run_adopt_prover_root(
     if args.from.is_empty() {
         anyhow::bail!("--adopt-from <ip:port> is required");
     }
-    let falcon_key = crate::query_shards::falcon_identity(config, config_dir)?;
     let shard = quil_types::store::ShardKey {
         l1: [0u8; 3],
         l2: PROVER_SHARD,
@@ -80,17 +109,6 @@ pub async fn run_adopt_prover_root(
     println!("from:   {}", args.from);
     println!("target: {}", hex::encode(target));
 
-    let db = if args.commit {
-        quil_store::RocksDb::open(args.store).map_err(|e| {
-            anyhow::anyhow!(
-                "open {} for writing (is its node stopped?): {e}",
-                args.store.display()
-            )
-        })?
-    } else {
-        quil_store::RocksDb::open_for_read_only(args.store)
-            .map_err(|e| anyhow::anyhow!("open {} read-only: {e}", args.store.display()))?
-    };
     let raw = db.inner();
     let hg_store = Arc::new(quil_store::RocksHypergraphStore::new(raw.clone()));
     let local = Arc::new(quil_hypergraph::HypergraphCrdt::new(
@@ -129,7 +147,7 @@ pub async fn run_adopt_prover_root(
     }
 
     // What the peer holds: the target's frame, and each phase's head.
-    let mut client = quil_rpc::ArchiveClient::connect_mtls(args.from, &falcon_key)
+    let mut client = quil_rpc::ArchiveClient::connect_mtls(args.from, falcon_key)
         .await
         .map_err(|e| anyhow::anyhow!("connect {}: {e}", args.from))?;
     let (_, frame) = client
@@ -183,7 +201,15 @@ pub async fn run_adopt_prover_root(
             .collect()
     };
     let differing = differing_phases(&local);
-    if differing.is_empty() && orphaned.is_empty() {
+    // Listed, the tree holds no frame's execution until a pull ends whole,
+    // even if that pull has nothing left to install.
+    let unfinished = local.prover_tree_unfinished()?;
+    if unfinished {
+        println!(
+            "        the store lists this tree as partly pulled: no GLOBAL frame executes on it"
+        );
+    }
+    if differing.is_empty() && orphaned.is_empty() && !unfinished {
         println!("\nthe store already matches the peer in every phase; nothing to do.");
         return Ok(());
     }
@@ -217,7 +243,7 @@ pub async fn run_adopt_prover_root(
         ));
         crate::forest_sync::sync_single_shard_verified(
             args.from,
-            &falcon_key,
+            falcon_key,
             memory.clone(),
             &PROVER_SHARD,
             &target,
@@ -250,7 +276,7 @@ pub async fn run_adopt_prover_root(
         "\n[{}] pulling the target into the store (progress is logged as it goes)…",
         elapsed()
     );
-    let installed = crate::forest_sync::sync_single_shard_verified(args.from, &falcon_key, local.clone(), &PROVER_SHARD, &target)
+    let installed = crate::forest_sync::sync_single_shard_verified(args.from, falcon_key, local.clone(), &PROVER_SHARD, &target)
         .await?
         .ok_or_else(|| anyhow::anyhow!("the pull did not verify against the target; nothing past the last complete chunk was installed, rerun to resume"))?;
     let after = listing(&local, &shard)?;
@@ -269,6 +295,9 @@ pub async fn run_adopt_prover_root(
             );
         }
         anyhow::bail!("after installing, {} phase(s) still differ from the peer; rerun, or restore the backup", still.len());
+    }
+    if local.prover_tree_unfinished()? {
+        anyhow::bail!("every phase matches the peer, but the store still lists the tree as partly pulled; rerun");
     }
     println!("\nadopted: the store's prover root is now {} and every phase matches the peer (peer frame {installed}, head {head}).",
         hex::encode(target));

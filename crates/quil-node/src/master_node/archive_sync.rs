@@ -1850,7 +1850,9 @@ impl TreeHold {
                 source = "archive peers",
                 scope = "this node",
                 action = "none while a pull completes within minutes; if this repeats, check that \
-                          this node reaches other archives and receives GLOBAL frames",
+                          this node reaches other archives and receives GLOBAL frames; if none \
+                          come, stop it and adopt the prover root of an archive that is whole at \
+                          the same head with --adopt-prover-root",
                 "GLOBAL execution waits: a prover tree pull runs or stopped partway, and no \
                  frame executes until a pull leaves the tree whole"
             );
@@ -1932,7 +1934,9 @@ impl ReconcileRefusal {
                         awaited_to = to,
                         scope = "this node",
                         action = "none once these GLOBAL frames arrive; if this repeats, \
-                                  check that this archive receives GLOBAL frames",
+                                  check that this archive receives GLOBAL frames; if none \
+                                  come, stop it and adopt the prover root of an archive \
+                                  that is whole at the same head with --adopt-prover-root",
                         "reconcile: the state to adopt is of a GLOBAL frame not stored \
                          yet; the prover tree is not pulled until the awaited frames are \
                          stored and checked for shard-grid changes",

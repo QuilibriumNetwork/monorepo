@@ -535,6 +535,96 @@ async fn no_branch_executes_on_a_partly_pulled_tree() {
     );
 }
 
+/// The row that lists the GLOBAL tree of `rig` as partly pulled.
+fn listing_of(rig: &Rig) -> (Box<[u8]>, Box<[u8]>) {
+    rig.db
+        .inner()
+        .prefix_iterator(b"quil/forest-sync/incomplete/v1/")
+        .map(|row| row.unwrap())
+        .find(|(key, _)| key.ends_with(&GLOBAL))
+        .expect("SETUP: the listing is in the store")
+}
+
+/// The marker of an execution that began in `rig`'s store.
+fn marker_of(rig: &Rig) -> Option<Vec<u8>> {
+    rig.db
+        .inner()
+        .get(quil_store::encoding::global_execution_pending_key())
+        .unwrap()
+}
+
+/// The same pull, and the store then refuses the write that withdraws the
+/// frame's marker: the marker holds every pull back until a restart recovers
+/// it, so the frame must stop the node and not be retried in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frame_whose_marker_stays_is_not_held_in_place() {
+    let rig = Rig::new();
+    let twin = rig.twin();
+    let (archive, _) = stopped(&twin).await;
+    let listing = listing_of(&twin);
+    let frame = frame_over(&archive, &rig);
+    let source = rig.source.clone();
+    let running = tokio::task::block_in_place(|| {
+        let guard = rig.crdt.lock_forest_writes();
+        let running = std::thread::spawn(move || source.materialize(&frame).map(|_| ()));
+        while marker_of(&rig).is_none() {
+            assert!(!running.is_finished(), "SETUP: the frame waits");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        rig.db.inner().put(&listing.0, &listing.1).unwrap();
+        rig.db.inner().refuse_writes("injected");
+        drop(guard);
+        running.join().unwrap()
+    });
+    assert!(running.is_err(), "SETUP: the frame is refused");
+    assert!(marker_of(&rig).is_some(), "SETUP: the marker stays");
+    assert!(
+        !rig.source.held_in_place(),
+        "NEVER_ENDS: the node runs on with a marker that only a restart clears"
+    );
+}
+
+/// No certified state names the tree to pull and none will come: the command
+/// the log names ends the hold, whether the pull stopped with part of the tree
+/// to install or only before the store noted that it was whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_command_ends_the_hold_of_a_partly_pulled_tree() {
+    for installed in [false, true] {
+        let rig = Rig::new();
+        let (archive, whole) = stopped(&rig).await;
+        if installed {
+            let listing = listing_of(&rig);
+            let pulled = pull(&rig.crdt, DyingArchive::alive(&archive.crdt), whole).await;
+            assert!(matches!(pulled, Ok(Some(_))), "SETUP: {pulled:?}");
+            rig.db.inner().put(&listing.0, &listing.1).unwrap();
+        }
+        let crdt = rig.restarted().0;
+        assert!(crdt.prover_tree_unfinished().unwrap(), "SETUP");
+        // The head is the frame whose state the archive serves.
+        let (_, head) = quil_rpc::global_service::ForestServer::resolve_root(
+            &DyingArchive::alive(&archive.crdt),
+            &GLOBAL,
+            0,
+            whole,
+        )
+        .expect("SETUP: the archive holds the root");
+        stored(&rig, head, 7, Vec::new());
+        for commit in [false, true] {
+            let service = quil_rpc::GlobalRpcServer::new(Arc::new(NoFrames))
+                .with_forest_server(Arc::new(DyingArchive::alive(&archive.crdt)));
+            crate::adopt_prover_root::tests::adopts(&rig.db, service, whole, commit)
+                .await
+                .unwrap();
+            assert_eq!(
+                crdt.prover_tree_unfinished().unwrap(),
+                !commit,
+                "NEVER_ENDS: installed {installed}, commit {commit}"
+            );
+        }
+        assert_eq!(root_of(&rig.restarted().0), whole);
+    }
+}
+
 /// A pull that lists the tree while a frame waits for the write guard: the
 /// frame is refused, and leaves no marker, which would hold the repair back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -542,20 +632,9 @@ async fn a_frame_refused_under_the_guard_leaves_no_marker() {
     let rig = Rig::new();
     let twin = rig.twin();
     let (archive, _) = stopped(&twin).await;
-    let listing = twin
-        .db
-        .inner()
-        .prefix_iterator(b"quil/forest-sync/incomplete/v1/")
-        .map(|row| row.unwrap())
-        .find(|(key, _)| key.ends_with(&GLOBAL))
-        .expect("SETUP: the listing is in the twin's store");
+    let listing = listing_of(&twin);
     let frame = frame_over(&archive, &rig);
-    let marker = || {
-        rig.db
-            .inner()
-            .get(quil_store::encoding::global_execution_pending_key())
-            .unwrap()
-    };
+    let marker = || marker_of(&rig);
     let source = rig.source.clone();
     let running = tokio::task::block_in_place(|| {
         let guard = rig.crdt.lock_forest_writes();
