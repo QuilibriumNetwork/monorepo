@@ -15,6 +15,9 @@
 //! one waiting longest is pulled first, after those not pulled yet. Nor does a
 //! pull shorten one: the leaders that declared the adopted state agree with
 //! this node from then on.
+//!
+//! On a partly pulled tree too few leaders' word counts for one state alone,
+//! however old: the one whose own pull left the tree so ([`Tree`]).
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -180,6 +183,27 @@ pub(super) struct LoneWait {
     pub(super) left: Duration,
 }
 
+/// The prover tree the declared states are judged against.
+#[derive(Default)]
+struct Tree {
+    /// A pull wrote part of it and none since left it whole.
+    partly_pulled: bool,
+    /// What the last pull begun while it was whole was pinned to.
+    pinned: Option<ForkTarget>,
+}
+
+impl Tree {
+    /// Whether `root`, a state too few leaders declare at `height`, comes due.
+    /// Over a partly pulled tree only if its own pull left the tree so: it was
+    /// due over a whole one, and where one other leader is up nothing else
+    /// would end the hold.
+    fn admits_lone(&self, height: u64, root: &[u8]) -> bool {
+        let own =
+            |pinned: &ForkTarget| pinned.frame.saturating_add(1) == height && pinned.root == root;
+        !self.partly_pulled || self.pinned.as_ref().is_some_and(own)
+    }
+}
+
 impl Refusal {
     /// The leaders whose pending word is `root`.
     fn declarers(&self, root: &[u8]) -> usize {
@@ -217,14 +241,18 @@ impl Refusal {
         }
     }
 
-    /// The state that may be pulled at `now`, if any.
-    fn due(&self, now: Instant) -> Option<Candidate<'_>> {
+    /// The state that may be pulled at `now`, if any; one too few leaders
+    /// declare only where `admits_lone` does.
+    fn due(&self, now: Instant, admits_lone: impl Fn(&[u8]) -> bool) -> Option<Candidate<'_>> {
         self.declared
             .values()
             .filter(|declared| declared.pending)
             .filter_map(|declared| {
                 let declarers = self.declarers(&declared.root);
                 let vouched = self.vouched(&declared.root);
+                if !vouched && !admits_lone(&declared.root) {
+                    return None;
+                }
                 let since = declared.since?;
                 let (from, age) = if vouched {
                     (self.first, FORK_TARGET_AGE)
@@ -257,11 +285,22 @@ pub struct DueForkTarget {
 #[derive(Default)]
 pub(super) struct ForkRefusals {
     heights: BTreeMap<u64, Refusal>,
+    tree: Tree,
 }
 
 impl ForkRefusals {
     pub(super) fn is_empty(&self) -> bool {
         self.heights.is_empty()
+    }
+
+    /// Whether the prover tree is partly pulled now; told before each question.
+    pub(super) fn note_tree(&mut self, partly_pulled: bool) {
+        self.tree.partly_pulled = partly_pulled;
+    }
+
+    /// A pull pinned to `pinned` is about to begin on a whole tree.
+    pub(super) fn note_whole_tree_pull(&mut self, pinned: Option<ForkTarget>) {
+        self.tree.pinned = pinned;
     }
 
     /// Record what a proposal at `now` declares; whether it is held back as
@@ -349,7 +388,10 @@ impl ForkRefusals {
     pub(super) fn due(&self, finalized: u64, now: Instant) -> Option<DueForkTarget> {
         self.heights
             .range(finalized.saturating_add(1)..)
-            .filter_map(|(height, refusal)| Some((refusal.due(now)?, *height, refusal.first)))
+            .filter_map(|(height, refusal)| {
+                let due = refusal.due(now, |root| self.tree.admits_lone(*height, root))?;
+                Some((due, *height, refusal.first))
+            })
             .max_by_key(|(due, height, _)| (due.rank, *height))
             .map(|(due, height, first)| DueForkTarget {
                 target: ForkTarget {
@@ -389,6 +431,7 @@ impl ForkRefusals {
 
     /// The waits for a state too few leaders declare that are to be logged
     /// at `now`: one a leader and frame number each [`LONE_WAIT_LOG_EVERY`].
+    /// A state that does not come due on a partly pulled tree waits for none.
     pub(super) fn waits_to_log(&mut self, finalized: u64, now: Instant) -> Vec<LoneWait> {
         let mut waits = Vec::new();
         for (height, refusal) in self.heights.range_mut(finalized.saturating_add(1)..) {
@@ -396,6 +439,7 @@ impl ForkRefusals {
                 .declared
                 .iter()
                 .filter(|(_, d)| d.pending && !refusal.vouched(&d.root))
+                .filter(|(_, d)| self.tree.admits_lone(*height, &d.root))
                 .map(|(leader, d)| {
                     let (contested, age) = (refusal.contested(&d.root), refusal.lone_age(&d.root));
                     (*leader, refusal.declarers(&d.root), contested, age)
@@ -435,6 +479,7 @@ impl ForkRefusals {
     /// age of `adopted` starts again, and it may wake the pull loop again; the
     /// leaders of the others waited in vain, and their age goes on.
     pub(super) fn settle(&mut self, adopted: &[u8]) {
+        self.tree.pinned = None;
         for refusal in self.heights.values_mut() {
             refusal.here = adopted.to_vec();
             for (leader, declared) in &mut refusal.declared {

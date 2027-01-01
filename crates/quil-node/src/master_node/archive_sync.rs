@@ -1997,7 +1997,9 @@ impl ReconcileRefusal {
 ///
 /// A partly pulled tree is of no frame, so its repair must reach the state of
 /// the cursor or a later frame: the stored head's, else the cursor's own, which
-/// skips no frame and so no shard-grid change, else a proposal's.
+/// skips no frame and so no shard-grid change, else a proposal's. A whole
+/// tree's pull is noted: the state it is pinned to may be pulled again on the
+/// same word if it stops partway.
 async fn checked_pull_anchor(
     clock: &Arc<quil_store::RocksClockStore>,
     shards: Arc<dyn quil_types::store::ShardsStore>,
@@ -2010,7 +2012,12 @@ async fn checked_pull_anchor(
     let cursor = m.last_materialized_frame();
     if !m.prover_tree_unfinished().unwrap_or(true) {
         let anchor = RegistrySyncAnchor::capture(clock.as_ref(), fork_target);
-        return grid_checked(clock, shards, cursor, anchor).await;
+        let anchor = grid_checked(clock, shards, cursor, anchor).await?;
+        m.note_whole_tree_pull(anchor.synced.map(|frame| ForkTarget {
+            root: anchor.root.clone(),
+            frame,
+        }));
+        return Ok(anchor);
     }
     let mut refusal = ReconcileRefusal::Awaits {
         cursor,

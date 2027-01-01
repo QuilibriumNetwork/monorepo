@@ -7,15 +7,15 @@ use std::sync::{
 use std::time::Duration;
 
 use quil_engine::frame_materializer::{
-    ForkTarget, CONTESTED_FORK_TARGET_AGE, FORK_TARGET_AGE, LONE_FORK_TARGET_AGE,
+    DeclaredState, ForkTarget, CONTESTED_FORK_TARGET_AGE, FORK_TARGET_AGE, LONE_FORK_TARGET_AGE,
 };
 use quil_hypergraph::HypergraphCrdt;
 use quil_types::{proto::global::GlobalFrame, store::ClockStore as _};
 
 use super::{
     adopt_synced_state, checked_pull_anchor, fh_r1_tests::Rig, fork_settled, prover_tree_pull,
-    reconcile_hold_tests::refuse_long_ago, ProverTreePull, ReconcileRefusal, RegistrySyncAnchor,
-    TreeHold,
+    prover_tree_pull_at, reconcile_hold_tests::refuse_long_ago, ProverTreePull, ReconcileRefusal,
+    RegistrySyncAnchor, TreeHold,
 };
 
 /// The GLOBAL prover tree.
@@ -33,6 +33,9 @@ pub(super) struct DyingArchive {
     blobs: AtomicU64,
     ends_at: u32,
     hangs: Option<Arc<AtomicBool>>,
+    /// Its own tree, and after how many lookups of a phase-0 root it executes
+    /// a frame on it.
+    moves_on: Option<(Arc<HypergraphCrdt>, AtomicU64)>,
 }
 
 impl DyingArchive {
@@ -42,6 +45,7 @@ impl DyingArchive {
             blobs: AtomicU64::new(blobs),
             ends_at,
             hangs: None,
+            moves_on: None,
         }
     }
 
@@ -124,7 +128,16 @@ impl quil_rpc::global_service::ForestServer for DyingArchive {
             .flatten()
     }
     fn resolve_root(&self, shard: &[u8], phase: u32, root: [u8; 32]) -> Option<(u64, u64)> {
-        self.trees.resolve_root(shard, phase, root)
+        let held = self.trees.resolve_root(shard, phase, root);
+        if let Some((crdt, lookups)) = self.moves_on.as_ref().filter(|_| phase == 0) {
+            if lookups.fetch_sub(1, Ordering::SeqCst) == 1 {
+                crdt.add_vertex(&at(100), &at(100).data_address[..8].repeat(5))
+                    .unwrap();
+                crdt.remove_vertex(&at(1)).unwrap();
+                crdt.commit(2).unwrap();
+            }
+        }
+        held
     }
     fn serve_app_manifest(
         &self,
@@ -625,6 +638,89 @@ async fn the_command_ends_the_hold_of_a_partly_pulled_tree() {
     }
 }
 
+/// The roots of the four phases of `crdt`'s GLOBAL tree.
+fn phases_of(crdt: &HypergraphCrdt) -> [[u8; 32]; 4] {
+    std::array::from_fn(|phase| crdt.current_forest_phase_root(&GLOBAL, phase).unwrap())
+}
+
+/// The command adopts the tree of an archive that executes a frame after
+/// `lookups` lookups of the root to adopt. Whether it succeeds; what it left is
+/// one frame's tree, or is listed as partly pulled.
+async fn adopted_from_an_archive_that_moves_on(lookups: u64) -> bool {
+    let rig = Rig::new();
+    let (archive, whole) = stopped(&rig).await;
+    let target = phases_of(&archive.crdt);
+    let mut moving = DyingArchive::alive(&archive.crdt);
+    let (_, head) =
+        quil_rpc::global_service::ForestServer::resolve_root(&moving, &GLOBAL, 0, whole)
+            .expect("SETUP: the archive holds the root");
+    stored(&rig, head, 7, Vec::new());
+    moving.moves_on = Some((archive.crdt.clone(), AtomicU64::new(lookups)));
+    let service =
+        quil_rpc::GlobalRpcServer::new(Arc::new(NoFrames)).with_forest_server(Arc::new(moving));
+    let adopted = crate::adopt_prover_root::tests::adopts(&rig.db, service, whole, true).await;
+    let moved = phases_of(&archive.crdt);
+    assert!(
+        moved[0] != target[0] && moved[1] != target[1],
+        "SETUP: the archive executed a frame"
+    );
+    let crdt = rig.restarted().0;
+    assert!(
+        crdt.prover_tree_unfinished().unwrap() || phases_of(&crdt) == target,
+        "MIXED: frames execute on phases of two frames: {adopted:?}"
+    );
+    adopted.is_ok()
+}
+
+/// The archive executes a frame between the command's lookup of the root and
+/// its reads of the other phases: they are of the later frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_command_refuses_phases_read_after_the_archive_moved_on() {
+    assert!(
+        !adopted_from_an_archive_that_moves_on(1).await,
+        "ADOPTED: phases of a later frame"
+    );
+}
+
+/// An archive whose later frames left the other phases alone still gives the
+/// root's tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_command_adopts_from_an_archive_ahead_that_kept_the_other_phases() {
+    let rig = Rig::new();
+    let (archive, whole) = stopped(&rig).await;
+    let target = phases_of(&archive.crdt);
+    let serving = DyingArchive::alive(&archive.crdt);
+    let (_, head) =
+        quil_rpc::global_service::ForestServer::resolve_root(&serving, &GLOBAL, 0, whole)
+            .expect("SETUP: the archive holds the root");
+    stored(&rig, head, 7, Vec::new());
+    let added = at(100);
+    let blob = added.data_address[..8].repeat(5);
+    archive.crdt.add_vertex(&added, &blob).unwrap();
+    archive.crdt.commit(2).unwrap();
+    assert_ne!(root_of(&archive.crdt), whole, "SETUP: it is ahead");
+    let service =
+        quil_rpc::GlobalRpcServer::new(Arc::new(NoFrames)).with_forest_server(Arc::new(serving));
+    let adopted = crate::adopt_prover_root::tests::adopts(&rig.db, service, whole, true).await;
+    assert!(
+        adopted.is_ok(),
+        "REFUSED_AHEAD: no other phase changed: {adopted:?}"
+    );
+    let crdt = rig.restarted().0;
+    assert!(!crdt.prover_tree_unfinished().unwrap());
+    assert_eq!(phases_of(&crdt), target);
+}
+
+/// The archive executes a frame during the pull, between the first phase and
+/// the second: it still holds the phases the command read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_command_pulls_every_phase_as_it_was_when_it_began() {
+    assert!(
+        adopted_from_an_archive_that_moves_on(2).await,
+        "REFUSED: the archive still holds all four phases"
+    );
+}
+
 /// A pull that lists the tree while a frame waits for the write guard: the
 /// frame is refused, and leaves no marker, which would hold the repair back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -925,6 +1021,127 @@ async fn one_forged_declaration_starts_no_reconcile() {
         flagged(2),
         Some((vec![7; 32], 1)),
         "NO_RECONCILE: two of four leaders declare another state"
+    );
+}
+
+/// Leader `leader` of the next proposal declares `root` as the state after
+/// frame 1, and is refused for it at `now`.
+fn declares(rig: &Rig, leader: u8, root: [u8; 32], now: std::time::Instant) {
+    let state = ForkTarget {
+        root: root.to_vec(),
+        frame: 1,
+    };
+    let declared = DeclaredState::refused(state, Some([leader; 32]));
+    rig.source.note_declared_state_at(declared, now);
+}
+
+/// The declared state the pull loop chooses at `now`, which so has its turn.
+fn chosen(rig: &Rig, now: std::time::Instant) -> Option<ForkTarget> {
+    let ProverTreePull::Pull { fork, .. } = prover_tree_pull_at(Some(&rig.source), true, now)
+    else {
+        return None;
+    };
+    let due = fork?;
+    rig.source.note_fork_pull(&due, now);
+    Some(due.target)
+}
+
+/// What the pull toward `target` is pinned to.
+async fn pinned_to(rig: &Rig, target: ForkTarget) -> RegistrySyncAnchor {
+    let shards = Arc::new(quil_store::RocksShardsStore::new(rig.db.inner()));
+    checked_pull_anchor(&rig.clock, shards, Some(target), Some(&rig.source))
+        .await
+        .unwrap()
+}
+
+/// In a halt an honest leader and a faulty one each declare a state while the
+/// tree is whole. The honest one's comes first, and its pull stops partway.
+/// The forged one has no turn then, however old it grows, though it was heard
+/// before the tree was listed; the honest one's pull is tried until it ends
+/// whole, as no other leader may be up to vouch for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lone_word_heard_over_a_whole_tree_pins_only_its_own_repair() {
+    for contested in [false, true] {
+        let rig = Rig::new();
+        let first = first_frame(&rig);
+        tokio::task::block_in_place(|| rig.source.materialize(&first)).unwrap();
+        let here = root_of(&rig.crdt);
+        let (archive, whole) = ahead(&rig, 8, true);
+        let start = std::time::Instant::now();
+        let second = Duration::from_secs(1);
+        declares(&rig, 2, whole, start);
+        declares(&rig, 1, [7; 32], start + second);
+        let mut now = start + second + LONE_FORK_TARGET_AGE;
+        if contested {
+            let state = ForkTarget {
+                root: here.to_vec(),
+                frame: 1,
+            };
+            let agreed = DeclaredState::agreed(state, Some([3; 32]));
+            rig.source.note_declared_state_at(agreed, start);
+            assert_eq!(chosen(&rig, now), None, "SETUP: both wait longer");
+            now = start + second + CONTESTED_FORK_TARGET_AGE;
+        }
+        let target = chosen(&rig, now).expect("SETUP: a lone state is due");
+        assert_eq!(target.root, whole, "SETUP: the older one first");
+        let anchor = pinned_to(&rig, target.clone()).await;
+        assert_eq!(anchor.root, whole, "SETUP");
+        let dying = DyingArchive::of(&archive.crdt, 1024, 1);
+        assert!(pull(&rig.crdt, dying, whole).await.is_err(), "SETUP");
+        assert!(rig.source.prover_tree_unfinished().unwrap(), "SETUP");
+
+        let mut turns = Vec::new();
+        for wait in [LONE_FORK_TARGET_AGE, CONTESTED_FORK_TARGET_AGE] {
+            for cycle in 0..3 {
+                turns.push(chosen(&rig, now + wait + second * cycle));
+            }
+        }
+        assert!(
+            turns.iter().flatten().all(|turn| turn.root != [7; 32]),
+            "FORGED: one leader's word pinned the repair, contested {contested}: {turns:?}"
+        );
+        assert!(
+            turns.iter().all(|turn| turn.as_ref() == Some(&target)),
+            "OPERATOR_ONLY: the one honest leader's state is not pulled again, contested \
+             {contested}: {turns:?}"
+        );
+        let anchor = pinned_to(&rig, target).await;
+        let pulled = pull(&rig.crdt, DyingArchive::alive(&archive.crdt), whole).await;
+        assert!(matches!(pulled, Ok(Some(_))), "REPAIR_FAILED: {pulled:?}");
+        adopt_synced_state(&rig.source, &anchor);
+        assert_eq!(
+            prover_tree_pull_at(Some(&rig.source), true, now + CONTESTED_FORK_TARGET_AGE * 2),
+            ProverTreePull::Healthy,
+            "the repaired tree is not pulled again"
+        );
+    }
+}
+
+/// The same where the pull that stopped was of no declared state: the lone
+/// word heard before it pins nothing until more leaders than can be faulty
+/// declare that state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lone_word_does_not_pin_the_repair_of_another_pull() {
+    let rig = Rig::new();
+    let first = first_frame(&rig);
+    tokio::task::block_in_place(|| rig.source.materialize(&first)).unwrap();
+    let start = std::time::Instant::now();
+    declares(&rig, 1, [7; 32], start);
+    stopped(&rig).await;
+    let late = start + CONTESTED_FORK_TARGET_AGE;
+    for now in [start + LONE_FORK_TARGET_AGE, late] {
+        assert_eq!(
+            chosen(&rig, now),
+            None,
+            "FORGED_EARLIER: a word from before the tree was listed pinned its repair"
+        );
+        assert!(!rig.source.take_fork_target_wake(now), "WOKEN for it");
+    }
+    declares(&rig, 2, [7; 32], late);
+    assert_eq!(
+        chosen(&rig, late).map(|target| target.root),
+        Some(vec![7; 32]),
+        "WAITS_FOR_EVER: two leaders declare it"
     );
 }
 

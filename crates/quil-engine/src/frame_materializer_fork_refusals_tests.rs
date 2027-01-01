@@ -654,3 +654,56 @@ fn states_adopted_in_turn_do_not_keep_the_pull_loop_awake() {
         assert!(woken <= 26, "NO REST: woken {woken} times by {pairs:?}");
     }
 }
+
+/// The tree is listed as partly pulled after two leaders each declared a state
+/// over the whole one: only the state whose own pull listed it still comes due
+/// on one leader's word, and only that wait is logged.
+#[test]
+fn a_lone_state_is_due_on_a_partly_pulled_tree_only_if_its_pull_left_it_so() {
+    let start = Instant::now();
+    for contested in [false, true] {
+        let mut refusals = ForkRefusals::default();
+        refuse(&mut refusals, 1, 7, start);
+        refuse(&mut refusals, 2, 8, start + VIEW);
+        let mut age = LONE_FORK_TARGET_AGE;
+        if contested {
+            agree(&mut refusals, 3, 5, start);
+            age = CONTESTED_FORK_TARGET_AGE;
+        }
+        let waiting = start + VIEW + FORK_TARGET_AGE;
+        let late = start + VIEW + age;
+        assert_eq!(due_byte(&refusals, late), Some(7), "SETUP: a whole tree");
+
+        for other in [None, Some(declared(6, 100)), Some(declared(7, 99))] {
+            refusals.note_whole_tree_pull(other.clone());
+            refusals.note_tree(true);
+            assert_eq!(
+                due_byte(&refusals, late),
+                None,
+                "LISTED_LONE: {other:?} was pulled, contested {contested}"
+            );
+            assert!(!refusals.take_wake(100, late), "LISTED_LONE: woken");
+            assert!(refusals.waits_to_log(100, waiting).is_empty());
+        }
+        refusals.note_whole_tree_pull(Some(declared(8, 100)));
+        assert_eq!(
+            due_byte(&refusals, late),
+            Some(8),
+            "OWN_PULL: nothing else may end the hold, contested {contested}"
+        );
+        let waits = refusals.waits_to_log(100, waiting);
+        assert_eq!(waits.len(), 1, "the other does not come due");
+
+        refuse(&mut refusals, 4, 7, late);
+        assert_eq!(due_byte(&refusals, late), Some(7), "VOUCHED: by two");
+        refusals.settle(&[6; 32]);
+        refuse(&mut refusals, 2, 8, late);
+        assert_eq!(
+            due_byte(&refusals, late),
+            None,
+            "SETTLED: a pull ended whole since"
+        );
+        refusals.note_tree(false);
+        assert_eq!(due_byte(&refusals, late), Some(8), "WHOLE_AGAIN");
+    }
+}

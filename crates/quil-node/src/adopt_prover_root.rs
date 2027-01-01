@@ -7,14 +7,16 @@
 //! a state adopted from a peer rather than computed. This tool replaces such a
 //! store's GLOBAL prover shard with the one a healthy archive holds, through
 //! the same root-addressed sync the node runs
-//! (`forest_sync::sync_single_shard_verified`): the peer's tree is authenticated
+//! (`forest_sync::sync_shard_phases_verified`): the peer's tree is authenticated
 //! against the requested root before anything is installed, and only records
 //! that differ are written.
 //!
 //! The root must be the state after this store's head frame (the peer's
 //! `resolve_root` frame must equal the head), so a repair cannot move the store
-//! to another frame's state. Only the prover shard changes; the cursor, frames
-//! and every other shard stay.
+//! to another frame's state. All four phases are pinned to the peer's at that
+//! frame; a peer that has changed another phase since is refused before
+//! anything is written. Only the prover shard changes; the cursor, frames and
+//! every other shard stay.
 //!
 //! It is also the way out for an archive whose own pull of that tree stopped
 //! partway while no GLOBAL frame or proposal names the state to pull: this pull
@@ -181,6 +183,26 @@ async fn adopt(
                 .map_err(|_| anyhow::anyhow!("peer phase {index} head is not 32 bytes"))?;
         }
     }
+    // The peer may have executed frames since the target's; then a phase above
+    // is still the target's only if none of them changed it.
+    let standing = client
+        .get_forest_head(PROVER_SHARD.to_vec(), 0)
+        .await
+        .map_err(|e| anyhow::anyhow!("get_forest_head phase 0 on {}: {e}", args.from))?;
+    if standing.is_none_or(|(_, root)| root != target) {
+        for (index, root) in peer_phases.iter().enumerate().skip(1) {
+            if is_empty_root(root) {
+                continue;
+            }
+            let committed = client
+                .resolve_root(PROVER_SHARD.to_vec(), index as u32, root.to_vec())
+                .await
+                .map_err(|e| anyhow::anyhow!("resolve_root phase {index} on {}: {e}", args.from))?;
+            if committed.is_none_or(|(_, changed)| changed > frame) {
+                anyhow::bail!("{} has executed frames since frame {frame} that changed phase {index}; nothing written. Adopt from an archive stopped at frame {frame}", args.from);
+            }
+        }
+    }
     let differing_phases = |crdt: &quil_hypergraph::HypergraphCrdt| -> Vec<(usize, [u8; 32])> {
         PHASES
             .iter()
@@ -276,7 +298,14 @@ async fn adopt(
         "\n[{}] pulling the target into the store (progress is logged as it goes)…",
         elapsed()
     );
-    let installed = crate::forest_sync::sync_single_shard_verified(args.from, falcon_key, local.clone(), &PROVER_SHARD, &target)
+    let pinned = peer_phases.each_ref().map(|root| root.as_slice());
+    let installed = crate::forest_sync::sync_shard_phases_verified(
+        args.from,
+        falcon_key,
+        local.clone(),
+        &PROVER_SHARD,
+        pinned,
+    )
         .await?
         .ok_or_else(|| anyhow::anyhow!("the pull did not verify against the target; nothing past the last complete chunk was installed, rerun to resume"))?;
     let after = listing(&local, &shard)?;

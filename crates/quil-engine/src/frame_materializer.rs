@@ -2769,14 +2769,35 @@ impl FrameMaterializer {
 
     /// The DECLARED state the archive reconcile should converge to at `now`:
     /// that of a proposal refused at a frame number above every finalized
-    /// one, [`FORK_TARGET_AGE`] after the first refusal there where two
-    /// leaders declared it, and later where one did.
+    /// one, [`FORK_TARGET_AGE`] after the first refusal there where enough
+    /// leaders declared it, and later where fewer did. On a partly pulled tree
+    /// fewer name only the state whose pull left it so
+    /// ([`Self::note_whole_tree_pull`]).
     pub fn due_fork_target(&self, now: std::time::Instant) -> Option<DueForkTarget> {
         if self.fork_refusals.lock().unwrap().is_empty() {
             return None;
         }
         let finalized = self.highest_finalized();
-        self.fork_refusals.lock().unwrap().due(finalized, now)
+        self.fork_refusals_on_this_tree().due(finalized, now)
+    }
+
+    /// The refusals, told whether the prover tree is partly pulled; one whose
+    /// listing cannot be read counts as such.
+    fn fork_refusals_on_this_tree(&self) -> std::sync::MutexGuard<'_, fork_refusals::ForkRefusals> {
+        let partly_pulled = self.prover_tree_unfinished().unwrap_or(true);
+        let mut refusals = self.fork_refusals.lock().unwrap();
+        refusals.note_tree(partly_pulled);
+        refusals
+    }
+
+    /// The pull loop is about to pull the state `pinned` into a whole prover
+    /// tree; `None` if it names no frame. Should that pull stop partway, the
+    /// state may be pulled again on the word it was due on.
+    pub fn note_whole_tree_pull(&self, pinned: Option<ForkTarget>) {
+        self.fork_refusals
+            .lock()
+            .unwrap()
+            .note_whole_tree_pull(pinned);
     }
 
     /// The state [`Self::due_fork_target`] names now.
@@ -2804,7 +2825,7 @@ impl FrameMaterializer {
         }
         let finalized = self.highest_finalized();
         let (waits, wake) = {
-            let mut refusals = self.fork_refusals.lock().unwrap();
+            let mut refusals = self.fork_refusals_on_this_tree();
             (
                 refusals.waits_to_log(finalized, now),
                 refusals.take_wake(finalized, now),
