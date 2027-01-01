@@ -675,6 +675,27 @@ impl FrameMaterializer {
         }
     }
 
+    /// Whether no completed receipt describes the live prover tree at the
+    /// cursor: this node did not execute it. A pull and the adoption of its
+    /// head leave the receipt of the frame executed before them. An unfinished
+    /// execution is no matter here. `false` on a store that keeps no receipts.
+    pub(super) fn tree_lacks_receipt(&self) -> Result<bool> {
+        if !self.checkpoint_store_available()? {
+            return Ok(false);
+        }
+        let txn = self.hypergraph_store.new_transaction(false)?;
+        let bytes = txn.get(&quil_store::encoding::global_execution_checkpoint_key())?;
+        txn.abort()?;
+        let receipt = match bytes {
+            None => None,
+            Some(bytes) => GlobalExecutionCheckpoint::decode(&bytes)?,
+        };
+        Ok(!receipt.is_some_and(|receipt| {
+            receipt.frame_number == self.last_materialized_frame()
+                && state_hash(&self.hypergraph).is_ok_and(|state| state == receipt.state_hash)
+        }))
+    }
+
     /// Delete the unfinished-execution marker, and the completed receipt
     /// unless it describes the state at `cursor`; returns whether it does (or
     /// none stands).

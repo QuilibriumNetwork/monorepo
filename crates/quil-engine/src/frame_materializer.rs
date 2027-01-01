@@ -2643,11 +2643,12 @@ impl FrameMaterializer {
     }
 
     /// Whether the auxiliary prover-tree roots a finalized `header` commits
-    /// match this node's, checked only from a frame whose proposal this node
-    /// refused for the state it declares until they match again:
-    /// [`Self::verify_prover_root`] compares phase 0 alone, and a finalized
-    /// frame ends that refusal. A difference is a mismatch the header proves.
-    /// Called before the frame executes.
+    /// match this node's: [`Self::verify_prover_root`] compares phase 0 alone.
+    /// A difference is a mismatch the header proves, from a frame whose
+    /// proposal this node refused for the state it declares until they match
+    /// again (a finalized frame ends that refusal), and on a tree this node
+    /// did not execute itself: a pull leaves it, and a restart forgets the
+    /// refusals. Called before the frame executes.
     fn verify_refused_aux_roots(
         &self,
         header: &quil_types::proto::global::GlobalFrameHeader,
@@ -2657,9 +2658,7 @@ impl FrameMaterializer {
             .lock()
             .unwrap()
             .refused(header.frame_number, &header.prover_tree_commitment);
-        if !refused && !self.prover_aux_mismatch.load(Ordering::Relaxed) {
-            return Ok(true);
-        }
+        let suspect = refused || self.prover_aux_mismatch.load(Ordering::Relaxed);
         for (index, committed) in header.prover_tree_aux_roots.iter().enumerate() {
             // The hyperedge-adds phase is committed by no header.
             if index == 1 || index > 2 || committed.len() != 32 {
@@ -2669,8 +2668,12 @@ impl FrameMaterializer {
             let local = self
                 .hypergraph
                 .current_forest_phase_root(&[0xff; 32], phase)?;
-            if local.as_slice() == committed.as_slice() {
+            let filled = |root: &[u8]| !quil_hypergraph::HypergraphCrdt::is_empty_phase_root(root);
+            if *committed == local || (!filled(committed) && !filled(&local)) {
                 continue;
+            }
+            if !suspect && !self.tree_lacks_receipt()? {
+                return Ok(true);
             }
             let _status = self.prover_status.lock().unwrap();
             if let Some(attempts) =

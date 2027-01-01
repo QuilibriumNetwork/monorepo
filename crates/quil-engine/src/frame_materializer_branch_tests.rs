@@ -418,7 +418,9 @@ fn a_held_back_state_is_one_line_a_frame_number() {
 
 /// A frame finalizes whose proposal this node refused for an auxiliary root:
 /// phase 0 matches, and the header proves the other phase's mismatch. It
-/// stands until a header's auxiliary roots match or a pull converges.
+/// stands until a header's auxiliary roots match or a pull converges. Without
+/// that refusal the header proves it over a tree this node did not execute,
+/// and not over one its receipt vouches for.
 #[test]
 fn a_finalized_auxiliary_root_a_refusal_named_proves_a_mismatch() {
     let key = quil_crypto::FalconSigner::generate().public_key().to_vec();
@@ -430,9 +432,16 @@ fn a_finalized_auxiliary_root_a_refusal_named_proves_a_mismatch() {
             .unwrap()
     };
     for index in [0usize, 2] {
-        for refused in [true, false] {
+        for (refused, executed) in [(true, true), (false, true), (false, false)] {
             let fixture = Fixture::new(Some(&key));
-            let mut input = frame(1, root(&fixture, 0));
+            let mut number = 1;
+            if executed {
+                let first = frame(1, root(&fixture, 0));
+                fixture.source.materialize(&first).unwrap();
+                number = 2;
+            }
+            let proves = refused || !executed;
+            let mut input = frame(number, root(&fixture, 0));
             let mut committed = vec![
                 root(&fixture, 1).to_vec(),
                 vec![0xee; 32],
@@ -452,12 +461,12 @@ fn a_finalized_auxiliary_root_a_refusal_named_proves_a_mismatch() {
             fixture.source.materialize(&input).unwrap();
             assert_eq!(
                 fixture.source.prover_root_mismatch_detected(),
-                refused,
-                "MISSES_AUX: phase {} refused={refused}",
+                proves,
+                "MISSES_AUX: phase {} refused={refused} executed={executed}",
                 index + 1
             );
-            if refused {
-                let mut next = frame(2, root(&fixture, 0));
+            if proves {
+                let mut next = frame(number + 1, root(&fixture, 0));
                 next.header.as_mut().unwrap().prover_tree_aux_roots = matching;
                 fixture.source.materialize(&next).unwrap();
                 assert!(!fixture.source.prover_root_mismatch_detected());
