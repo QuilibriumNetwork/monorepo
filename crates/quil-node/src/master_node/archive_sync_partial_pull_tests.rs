@@ -36,6 +36,8 @@ pub(super) struct DyingArchive {
     /// Its own tree, and after how many lookups of a phase-0 root it executes
     /// a frame on it.
     moves_on: Option<(Arc<HypergraphCrdt>, AtomicU64)>,
+    /// Whether that frame is frame 3 and changes no phase but the first.
+    moves_one_phase: bool,
     /// The same after each of the first so many reads of its phase-0 head.
     moves_on_heads: Option<(Arc<HypergraphCrdt>, AtomicU64)>,
     /// The phase whose roots it keeps no record of.
@@ -50,6 +52,7 @@ impl DyingArchive {
             ends_at,
             hangs: None,
             moves_on: None,
+            moves_one_phase: false,
             moves_on_heads: None,
             unindexed: None,
         }
@@ -144,7 +147,10 @@ impl quil_rpc::global_service::ForestServer for DyingArchive {
         let held = self.trees.resolve_root(shard, phase, root);
         if let Some((crdt, lookups)) = self.moves_on.as_ref().filter(|_| phase == 0) {
             if lookups.fetch_sub(1, Ordering::SeqCst) == 1 {
-                executes_a_frame(crdt, 1);
+                match self.moves_one_phase {
+                    true => executes_a_frame_of_one_phase(crdt, 300, 3),
+                    false => executes_a_frame(crdt, 1),
+                }
             }
         }
         held.filter(|_| self.unindexed != Some(phase))
@@ -1387,6 +1393,35 @@ fn executes_a_frame_of_one_phase(crdt: &HypergraphCrdt, i: u16, frame: u64) {
     let blob = at(i).data_address[..8].repeat(5);
     crdt.add_vertex(&at(i), &blob).unwrap();
     crdt.commit(frame).unwrap();
+}
+
+/// The same with a frame that leaves the other phases alone: they stand at the
+/// head as the pinned root's frame left them, with that frame's change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_across_a_frame_that_left_a_phase_alone_keeps_its_last_change() {
+    for header in [false, true] {
+        let rig = Rig::new();
+        let (archive, _) = ahead(&rig, 8, true);
+        executes_a_frame(&archive.crdt, 1);
+        let target = phases_of(&archive.crdt);
+        let mut moving = DyingArchive::alive(&archive.crdt);
+        moving.moves_on = Some((archive.crdt.clone(), AtomicU64::new(1)));
+        moving.moves_one_phase = true;
+        let pins: [&[u8]; 4] = match header {
+            true => [&target[0], &target[1], &[], &target[3]],
+            false => [&target[0], &[], &[], &[]],
+        };
+        let pulled = pull_pinned(&rig.crdt, moving, pins).await;
+        let moved = phases_of(&archive.crdt);
+        assert_ne!(moved[0], target[0], "SETUP: the archive executed a frame");
+        assert_eq!(moved[1..], target[1..], "SETUP: it left them alone");
+        assert!(matches!(pulled, Ok(Some(2))), "REFUSED_AHEAD: {pulled:?}");
+        assert_eq!(
+            phases_of(&rig.crdt),
+            target,
+            "MISSES_A_CHANGE: of the pinned frame, pinned by a header: {header}"
+        );
+    }
 }
 
 /// An archive and the network, `rig`'s, which executed the same frames, the
