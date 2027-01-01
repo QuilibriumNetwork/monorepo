@@ -106,6 +106,7 @@ fn leader_with_fees(
         replicas_retired_below: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         routing_seen: Arc::new(std::sync::Mutex::new(Default::default())),
         instance_committee_fp: None,
+        committee_members: 1,
         session_genesis: None,
         under_session: false,
         session_closing: Arc::new(AtomicBool::new(false)),

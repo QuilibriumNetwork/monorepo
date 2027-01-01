@@ -65,6 +65,25 @@ pub fn encode_finalization(f: &AppFinalization) -> Vec<u8> {
     f.encode().to_vec()
 }
 
+/// The most bytes a header's certificate field ([`wrap_cert_for_header`])
+/// takes when all of a committee of `members` signed: a certificate starts
+/// from a quorum and late votes extend it to every member
+/// ([`extend_finalization`]). The coordinates count at their longest.
+pub fn header_certificate_bytes(members: usize) -> usize {
+    use commonware_codec::{EncodeSize as _, FixedSize as _};
+    use commonware_consensus::types::{Epoch, Round, View};
+    let proposal = Proposal::new(
+        Round::new(Epoch::new(u64::MAX), View::new(u64::MAX)),
+        View::new(u64::MAX),
+        Sha256Digest([0; 32]),
+    );
+    CW_CERT_MAGIC.len()
+        + proposal.encode_size()
+        + Signers::from(members, std::iter::empty()).encode_size()
+        + members.encode_size()
+        + members * FalconSignature::SIZE
+}
+
 /// What [`extend_finalization`] made of the finalize votes it was given.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Extension {
@@ -537,6 +556,53 @@ mod tests {
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_utils::N3f1;
+
+    /// The size counted for a certificate is that of a real one which every
+    /// member signed, at the longest coordinates.
+    #[test]
+    fn a_certificates_counted_bytes_are_those_of_its_encoding() {
+        let keys: Vec<_> = (0..4)
+            .map(|_| FalconPrivateKey::random(commonware_utils::test_rng()))
+            .collect();
+        let set: Set<_> = keys
+            .iter()
+            .map(|key| key.public_key())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let scheme = SimplexFalconScheme::signer(b"appshard/size", set, keys[0].clone()).unwrap();
+        let last = u64::MAX;
+        let proposal = Proposal::new(
+            Round::new(Epoch::new(last), View::new(last)),
+            View::new(last),
+            Sha256Digest([9; 32]),
+        );
+        let signature = scheme
+            .sign(Subject::Finalize {
+                proposal: &proposal,
+            })
+            .unwrap()
+            .signature;
+        let encoded = |members: usize| {
+            let signers = (0..members as u32).map(Participant::new);
+            wrap_cert_for_header(&encode_finalization(&AppFinalization {
+                proposal: proposal.clone(),
+                certificate: Certificate {
+                    signers: Signers::from(members, signers),
+                    signatures: vec![signature.clone(); members].into(),
+                },
+            }))
+            .len()
+        };
+        let committees = [4, 32, 96, crate::handoff::MAX_MEMBERS];
+        let measured = committees.map(encoded);
+        assert_eq!(
+            measured,
+            [2_740, 21_391, 64_023, 2_728_524],
+            "bytes of the certificates of {committees:?} members"
+        );
+        assert_eq!(committees.map(header_certificate_bytes), measured);
+    }
 
     /// The certificate parsers over arbitrary bytes: a wrapped header field,
     /// the unverified epoch hint and the full check must return, never panic.

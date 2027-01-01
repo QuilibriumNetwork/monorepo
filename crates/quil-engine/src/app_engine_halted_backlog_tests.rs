@@ -14,7 +14,7 @@ const FULL: usize = 64 << 20;
 const RECOVERY: u64 = 50;
 
 /// Submission `n`, a code deployment with a circuit of `size` bytes.
-fn deployment(n: u32, size: usize) -> Vec<u8> {
+pub(super) fn deployment(n: u32, size: usize) -> Vec<u8> {
     let mut circuit = vec![0x5a; size];
     circuit[..4].copy_from_slice(&n.to_be_bytes());
     let deployment = quil_execution::compute_intrinsic::CodeDeployment {
