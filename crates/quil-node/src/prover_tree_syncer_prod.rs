@@ -48,6 +48,7 @@ pub struct ProdProverTreeSyncer {
 }
 
 use crate::archive_failures::{ArchiveFailures, Failure};
+use crate::archive_turns::{ArchiveCursor, ArchiveTurns};
 use crate::forest_sync::{is_empty_phase_root, phase_anchor, ShardInstall};
 use crate::sync_spent::root_read;
 
@@ -90,6 +91,11 @@ static SOURCE_FAILURES: std::sync::LazyLock<
 /// a pace window to it.
 const SLOW_SOURCE_AVOID: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+/// Where the next read of each shard frame starts: an archive that answers
+/// without the frame did not fail, yet the frame's next read goes to another.
+static FRAME_TURNS: std::sync::LazyLock<ArchiveTurns> =
+    std::sync::LazyLock::new(ArchiveTurns::default);
+
 pub(crate) fn source_failed(addr: &str) {
     avoid_source(addr, SOURCE_AVOID);
 }
@@ -114,20 +120,34 @@ fn avoid_source(addr: &str, period: std::time::Duration) {
 /// passes over too, in the order [`ProdProverTreeSyncer::pick_addr`] names.
 async fn pick_source<T>(
     pool: &quil_rpc::ArchiveEndpointPool,
+    cursor: Option<&ArchiveCursor>,
     any_known: bool,
     take_room: impl Fn(&str) -> Option<T>,
     take: impl Fn(&str) -> T,
 ) -> Option<(String, T)> {
     let room = |ep: &str| picks(pool, any_known, ep).then(|| take_room(ep)).flatten();
-    if let Some(picked) = pool.pick(room).await {
+    if let Some(picked) = pick_in_turn(pool, cursor, room).await {
         return Some(picked);
     }
     let full = |ep: &str| picks(pool, any_known, ep).then(|| take(ep));
-    if let Some(picked) = pool.pick(full).await {
+    if let Some(picked) = pick_in_turn(pool, cursor, full).await {
         return Some(picked);
     }
-    pool.pick(|ep| (any_known || pool.takes(ep)).then(|| take(ep)))
-        .await
+    let any = |ep: &str| (any_known || pool.takes(ep)).then(|| take(ep));
+    pick_in_turn(pool, cursor, any).await
+}
+
+/// The first of `pool`'s archives that `take` accepts, from `cursor` on, or
+/// from the pool's next without one.
+async fn pick_in_turn<T>(
+    pool: &quil_rpc::ArchiveEndpointPool,
+    cursor: Option<&ArchiveCursor>,
+    take: impl FnMut(&str) -> Option<T>,
+) -> Option<(String, T)> {
+    match cursor {
+        Some(cursor) => cursor.pick(pool, take),
+        None => pool.pick(take).await,
+    }
 }
 
 /// Whether [`pick_source`] picks `endpoint` rather than pass it over while
@@ -1396,7 +1416,7 @@ impl ProdProverTreeSyncer {
         let picker = self.picker();
         let has_room =
             |ep: &str| quil_engine::prover_tree_syncer::archive_has_room(ep, &picker).then_some(());
-        let (addr, ()) = self.pick_addr(has_room, |_| ()).await?;
+        let (addr, ()) = self.pick_addr(None, has_room, |_| ()).await?;
         quil_engine::worker_execution::recovery_source(&addr);
         Ok(addr)
     }
@@ -1407,10 +1427,19 @@ impl ProdProverTreeSyncer {
     async fn shard_source(
         &self,
     ) -> Result<(String, quil_engine::prover_tree_syncer::ArchiveShardRead)> {
+        self.shard_source_from(None).await
+    }
+
+    /// [`Self::shard_source`], from `cursor` on.
+    async fn shard_source_from(
+        &self,
+        cursor: Option<&ArchiveCursor>,
+    ) -> Result<(String, quil_engine::prover_tree_syncer::ArchiveShardRead)> {
         use quil_engine::prover_tree_syncer::{archive_shard_read, try_archive_shard_read};
         let picker = self.picker();
         let (addr, share) = self
             .pick_addr(
+                cursor,
                 |ep| try_archive_shard_read(ep, &picker),
                 |ep| archive_shard_read(ep, &picker),
             )
@@ -1419,18 +1448,19 @@ impl ProdProverTreeSyncer {
         Ok((addr, share))
     }
 
-    /// The next archive in rotation, with what `take_room` or `take` took
-    /// there. One that failed a shard read recently is passed over while
-    /// another is known, then one `take_room` finds no room at while another
-    /// has some. With room at none, `take` takes one: a read never waits for
-    /// room.
+    /// The next archive from `cursor` on, or without one in rotation, with
+    /// what `take_room` or `take` took there. One that failed a shard read
+    /// recently is passed over while another is known, then one `take_room`
+    /// finds no room at while another has some. With room at none, `take`
+    /// takes one: a read never waits for room.
     async fn pick_addr<T>(
         &self,
+        cursor: Option<&ArchiveCursor>,
         take_room: impl Fn(&str) -> Option<T>,
         take: impl Fn(&str) -> T,
     ) -> Result<(String, T)> {
         if let Some(pool) = self.archive_pool.as_ref() {
-            if let Some(picked) = pick_source(pool, false, &take_room, &take).await {
+            if let Some(picked) = pick_source(pool, cursor, false, &take_room, &take).await {
                 return Ok(picked);
             }
             if self.discover_archives_from_master {
@@ -1446,14 +1476,14 @@ impl ProdProverTreeSyncer {
                 .map_err(|_| QuilError::ExecutionUnavailable("archive discovery timed out".into()))?
                 .map_err(|e| QuilError::ExecutionUnavailable(format!("archive discovery: {e}")))?;
                 add_master_endpoints(pool, endpoints).await;
-                if let Some(picked) = pick_source(pool, false, &take_room, &take).await {
+                if let Some(picked) = pick_source(pool, cursor, false, &take_room, &take).await {
                     return Ok(picked);
                 }
             }
             // The GLOBAL poller passes over every archive whose frame poll
             // failed in the last minute; a shard read can still succeed
             // there.
-            if let Some(picked) = pick_source(pool, true, &take_room, &take).await {
+            if let Some(picked) = pick_source(pool, cursor, true, &take_room, &take).await {
                 return Ok(picked);
             }
             if self.discover_archives_from_master {
@@ -1958,7 +1988,8 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
         filter: &[u8],
         frame_number: u64,
     ) -> Result<Option<quil_types::proto::global::AppShardFrame>> {
-        let (addr, share) = self.shard_source().await?;
+        let cursor = FRAME_TURNS.of((filter, frame_number));
+        let (addr, share) = self.shard_source_from(Some(&cursor)).await?;
         let key = (std::thread::current().id(), addr);
         let mut read = FrameRead {
             key: &key,

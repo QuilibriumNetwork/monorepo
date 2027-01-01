@@ -60,6 +60,16 @@ async fn archive() -> (Arc<quil_rpc::ArchiveEndpointPool>, Arc<Mutex<Vec<u64>>>)
         }
     }
     let asked = Arc::<Mutex<Vec<u64>>>::default();
+    let service = quil_rpc::GlobalRpcServer::new(Arc::new(Frames(asked.clone())));
+    let services =
+        tonic::transport::Server::builder().add_service(GlobalServiceServer::new(service));
+    let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO));
+    pool.add(peer_listener(services).await).await;
+    (pool, asked)
+}
+
+/// The address of a peer listener, after whose handshake `services` answer.
+pub(crate) async fn peer_listener(services: tonic::transport::server::Router) -> String {
     let server_key = quil_p2p::generate_falcon_signing_key();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -75,15 +85,8 @@ async fn archive() -> (Arc<quil_rpc::ArchiveEndpointPool>, Arc<Mutex<Vec<u64>>>)
             }
         },
     );
-    let service = quil_rpc::GlobalRpcServer::new(Arc::new(Frames(asked.clone())));
-    tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(GlobalServiceServer::new(service))
-            .serve_with_incoming(incoming),
-    );
-    let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::ZERO));
-    pool.add(address).await;
-    (pool, asked)
+    tokio::spawn(services.serve_with_incoming(incoming));
+    address
 }
 
 /// Whether the archive is asked for [`SOURCE_FRAME`], waited for while

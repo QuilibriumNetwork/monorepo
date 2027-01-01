@@ -1,29 +1,15 @@
 //! Small historical GLOBAL proofs over the existing authenticated peer link.
+use crate::archive_turns::ArchiveTurns;
 use crate::prover_tree_syncer_prod::{
     read_breaks_connection, reap_frame_client, FrameClients, FRAME_CLIENTS,
 };
 use quil_engine::storage_history::GlobalVertexProofSource;
 use quil_rpc::{ArchiveClient, ArchiveClientError};
 use quil_types::error::{QuilError, Result};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// The most archives asked in turn for one proof or one GLOBAL frame.
 const ARCHIVES_ASKED: u32 = 3;
-
-/// Where a source's successive proofs start: each one archive further on,
-/// so a replay, which asks for one proof per frame, spreads its proofs over
-/// every known archive instead of queueing them all at the first.
-#[derive(Default)]
-pub(crate) struct Rotation(AtomicUsize);
-
-impl Rotation {
-    /// The archives to ask for the next proof, in turn, at most
-    /// [`ARCHIVES_ASKED`].
-    pub(crate) fn next(&self, endpoints: &[String]) -> Vec<String> {
-        in_turn(endpoints, self.0.fetch_add(1, Ordering::Relaxed) as u64)
-    }
-}
 
 /// The archives of `endpoints` to ask in turn, at most [`ARCHIVES_ASKED`],
 /// from the one `turn` falls on.
@@ -99,17 +85,22 @@ where
     ))
 }
 
+/// Historical proofs from the archives in `pool`, at most [`ARCHIVES_ASKED`]
+/// asked for each. A replay asks for one proof per frame: they start at
+/// random archives instead of all queueing at the first. A proof asked for
+/// again starts one archive on, whatever others are asked for meanwhile.
 pub fn from_pool(
     pool: Arc<quil_rpc::ArchiveEndpointPool>,
     key: Vec<u8>,
 ) -> GlobalVertexProofSource {
-    let rotation = Arc::new(Rotation::default());
+    let turns = ArchiveTurns::default();
     Arc::new(move |root, address| {
         let pool = pool.clone();
         let key = key.clone();
-        let rotation = rotation.clone();
+        let cursor = turns.of((root, address));
         Box::pin(async move {
-            let endpoints = rotation.next(&pool.archives().await);
+            let archives = pool.archives().await;
+            let endpoints = in_turn(&archives, cursor.advance(archives.len()) as u64);
             let dial = |endpoint: String| {
                 let key = key.clone();
                 async move { ArchiveClient::connect_mtls(&endpoint, &key).await }
@@ -217,8 +208,11 @@ where
     Find: Fn() -> Found + Send + Sync + 'static,
     Found: std::future::Future<Output = Option<Vec<String>>> + Send + 'static,
 {
+    use std::hash::BuildHasher;
     let key: Arc<[u8]> = key.into();
-    global_source(archives, move |endpoint, number| {
+    // Random per source, so per worker.
+    let first = std::hash::RandomState::new().hash_one(());
+    global_source(archives, first, move |endpoint, number| {
         shared_global_frame(endpoint, key.clone(), number)
     })
 }
@@ -245,9 +239,12 @@ async fn shared_global_frame(
 /// [`global_requests_from_archives`], with `ask` for the request to one
 /// archive. Each attempt for a frame starts one archive on from its last, so
 /// it reaches every archive whatever other frames are asked for meanwhile;
-/// frames asked for together start at different ones.
+/// frames asked for together start at different ones. `first`, which shifts
+/// them all, differs between the workers of a node: those that want the same
+/// frame at once would else all ask one archive for it first.
 fn global_source<Find, Found, Ask, Asked>(
     archives: Find,
+    first: u64,
     ask: Ask,
 ) -> quil_engine::app_engine::GlobalDeliverySource
 where
@@ -261,9 +258,9 @@ where
     let ask = Arc::new(ask);
     Arc::new(move |number, wanted, attempt| {
         let (found, ask) = (archives(), ask.clone());
+        let turn = first.wrapping_add(number).wrapping_add(attempt.into());
         Box::pin(async move {
-            let endpoints =
-                async { Some(in_turn(&found.await?, number.wrapping_add(attempt.into()))) };
+            let endpoints = async { Some(in_turn(&found.await?, turn)) };
             first_with_operations(endpoints, number, wanted, |endpoint| ask(endpoint, number)).await
         })
     })
@@ -439,6 +436,7 @@ where
 mod tests {
     use super::*;
     use crate::delivery_wiring_tests::global_frame;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn outgoing(frame: u64) -> quil_engine::app_handoff::FrameOutgoing {
         quil_engine::app_handoff::FrameOutgoing {
@@ -631,7 +629,7 @@ mod tests {
             Some((0..3).map(|n| n.to_string()).collect())
         };
         let times = asked.clone();
-        let source = global_source(find, move |endpoint, _| {
+        let source = global_source(find, 0, move |endpoint, _| {
             times.lock().unwrap().push(began.elapsed());
             let index = endpoint.parse::<usize>().unwrap();
             let answer = archives[index].clone();
@@ -811,7 +809,7 @@ mod tests {
         const ARCHIVES: u64 = 4;
         for shift in 0..ARCHIVES {
             let find = || std::future::ready(Some((0..ARCHIVES).map(|n| n.to_string()).collect()));
-            let source = global_source(find, move |endpoint, number| async move {
+            let source = global_source(find, 0, move |endpoint, number| async move {
                 let holder = (number + shift) % ARCHIVES;
                 (endpoint == holder.to_string()).then(|| global_frame(number, &[FIRST]))
             });
@@ -834,20 +832,19 @@ mod tests {
     }
 
     #[test]
-    fn successive_proofs_start_at_successive_archives() {
+    fn successive_turns_start_at_successive_archives() {
         let endpoints: Vec<String> = (1..=4).map(|i| format!("192.0.2.{i}:8340")).collect();
-        let rotation = Rotation::default();
-        let turns: Vec<Vec<String>> = (0..5).map(|_| rotation.next(&endpoints)).collect();
+        let turns: Vec<Vec<String>> = (0..5).map(|turn| in_turn(&endpoints, turn)).collect();
         assert_eq!(turns[0], endpoints[..3]);
         assert_eq!(turns[1], endpoints[1..]);
         assert_eq!(turns[3], [&endpoints[3..], &endpoints[..2]].concat());
         assert_eq!(turns[4], turns[0]);
         // Fewer than three known: each is asked once.
         assert_eq!(
-            rotation.next(&endpoints[..2]),
+            in_turn(&endpoints[..2], 5),
             [endpoints[1].clone(), endpoints[0].clone()]
         );
-        assert!(rotation.next(&[]).is_empty());
+        assert!(in_turn(&[], 6).is_empty());
     }
 
     #[derive(Clone, Copy, PartialEq)]
