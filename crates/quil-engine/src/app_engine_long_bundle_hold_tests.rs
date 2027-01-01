@@ -877,6 +877,38 @@ async fn an_arriving_long_bundles_check_is_followed_to_its_end() {
     set_batch_shield_frame_for_thread(None);
 }
 
+/// An arrival the worker refused is charged to the arrival budget once: not
+/// for its tries here, nor when another shard of this node collects it while
+/// it waits for one.
+#[tokio::test]
+async fn a_refused_arrival_is_charged_once() {
+    use crate::admission_verify::{offer_arrival, AdmissionQueue, ArrivalVerdict};
+    set_batch_shield_frame_for_thread(Some(0));
+    let mut rig = rig(half(false), Proofs::Busy);
+    let data = long_shield(&mut rig, b"CHARGED");
+    let exec = rig.engine.execution_engine.clone().unwrap();
+    let queue = AdmissionQueue::new(8, 64 << 20, false);
+    let application = rig.leader.app_address.clone();
+    let canonical = canonical_app_message(&data);
+    let sizes = [canonical.len()];
+    let now = Instant::now();
+    let arrives = |designated: bool| {
+        let arrival = (sizes.as_slice(), designated, None);
+        let verdict = offer_arrival(&queue, &exec, &application, &canonical, arrival, now);
+        assert_eq!(verdict, ArrivalVerdict::Queued);
+        queue.arrival_credit()
+    };
+    let charged = arrives(false);
+    queue.hold_here(key(&data));
+    while queue.run_one() {}
+    assert_eq!(queue.refused_waiting(), [key(&data)], "setup: it waits");
+    assert_eq!(arrives(true), charged, "CHARGED AGAIN: as it arrived again");
+    queue.age_refused(Duration::from_secs(15));
+    assert!(queue.run_one(), "its turn");
+    assert_eq!(queue.arrival_credit(), charged, "CHARGED AGAIN: for a try");
+    set_batch_shield_frame_for_thread(None);
+}
+
 /// A long bundle the worker rejected waits for nothing and no other waits for
 /// it: the valid one beside it is carried at its own time.
 #[test]

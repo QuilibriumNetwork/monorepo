@@ -49,7 +49,14 @@
 //! Bounds and recovery: a submission no frame waits on is dropped from the
 //! queue past its count or byte bound and offered again by the proposal that
 //! holds it or the frame that needs it; one whose verification found no
-//! worker slot is retried [`MAX_ATTEMPTS`] times per offer. Warm-ups are
+//! worker slot is tried [`MAX_ATTEMPTS`] times per offer. An arrival refused
+//! each time (a host short of memory refuses for minutes) then waits here
+//! for one more try at a time, until it arrived [`ARRIVAL_WINDOW`] ago or
+//! this node holds it no longer: one try per [`REFUSED_RETRY`] for the whole
+//! queue, at the back of the arrivals, so never ahead of what a frame waits
+//! on. At most [`MAX_REFUSED`] wait so, and they leave before those that wait
+//! after a failure. A proposal or frame that asks for one meanwhile queues it
+//! at once, as any other. Warm-ups are
 //! bounded by [`MAX_WARMUPS`] (the oldest goes first) and dropped once queued
 //! for [`WARMUP_TTL`], or once their shard materialized their frame
 //! ([`AdmissionQueue::end_warmups`]); a warm-up a finalized frame then needs
@@ -140,6 +147,11 @@ pub const LAST_RETRY: Duration = Duration::from_secs(600);
 /// oldest: it is taken up again when offered next.
 const MAX_SET_ASIDE: usize = 64;
 const MAX_SET_ASIDE_BYTES: usize = 32 << 20;
+/// Of them, those the worker refused busy [`MAX_ATTEMPTS`] times: the one
+/// that waited longest is tried again this long after the last such try ...
+const REFUSED_RETRY: Duration = Duration::from_secs(15);
+/// ... and at most this many wait, the first set aside leaving first.
+const MAX_REFUSED: usize = 16;
 /// Submissions whose failures are remembered; past it the oldest is
 /// forgotten (and may be verified again).
 const FAILURE_ENTRIES: usize = 1024;
@@ -275,6 +287,9 @@ struct Item {
     /// Among those, one this node's pool holds or a proposal stopped at:
     /// ahead of what only another leader's frame carries.
     ahead: bool,
+    /// Set aside because the worker refused it, not because it failed
+    /// ([`REFUSED_RETRY`]).
+    refused: bool,
 }
 
 /// A long submission that arrived here, until its check ends or is given up
@@ -299,7 +314,8 @@ enum CheckEnd {
     Known,
     /// Nothing was left to verify by its turn.
     Moot,
-    /// The worker refused it busy [`MAX_ATTEMPTS`] times.
+    /// The worker refused it busy each time, the last [`ARRIVAL_WINDOW`]
+    /// after it arrived.
     Refused,
     /// The queue dropped it before its turn: its bounds, or the proposal it
     /// was queued for passed.
@@ -388,6 +404,9 @@ pub struct AdmissionStats {
     /// Submissions no frame waits on given up because the worker refused
     /// them busy each time.
     pub given_up: usize,
+    /// Tries of a submission the worker had refused [`MAX_ATTEMPTS`] times
+    /// ([`REFUSED_RETRY`]).
+    pub refused_retried: usize,
     /// Submissions that reached [`MAX_FAILURES`].
     pub released: usize,
     /// Submissions verified again after that ([`FIRST_RETRY`]).
@@ -437,8 +456,13 @@ struct State {
     /// rest.
     queue: VecDeque<Item>,
     /// Submissions that failed [`MAX_FAILURES`] times, oldest first, each
-    /// until its next verification is due.
+    /// until its next verification is due, and those the worker refused
+    /// ([`Item::refused`]).
     aside: VecDeque<Item>,
+    /// When one of the refused may be tried again (`None`: now), and the one
+    /// tried last, which is still being tried while it is pending.
+    next_refused: Option<Instant>,
+    refused_try: Option<[u8; 32]>,
     /// Digest → what holds it, of those queued, verifying or set aside.
     holders: HashMap<[u8; 32], Holder>,
     /// Digests queued or verifying.
@@ -516,18 +540,31 @@ impl State {
     }
 
     /// Keep `item`, which failed [`MAX_FAILURES`] times, until its next
-    /// verification is due ([`AdmissionQueue::readmit_due`]). Those over the
-    /// bounds leave, the ones only another leader's frame carries first; what
-    /// a finalized frame waits on stays.
+    /// verification is due ([`AdmissionQueue::readmit_due`]), or one the
+    /// worker refused ([`Item::refused`]). Those over the bounds leave, the
+    /// refused first, then the ones only another leader's frame carries; what
+    /// a finalized frame waits on stays. A refused one pushes out no other
+    /// kind.
     fn set_aside(&mut self, item: Item) {
         if self.aside.iter().any(|other| other.digest == item.digest) {
             return;
+        }
+        while item.refused && self.refused_aside().count() >= MAX_REFUSED {
+            self.displace_refused();
         }
         let over = |aside: &VecDeque<Item>| {
             let bytes: usize = aside.iter().map(|other| other.bytes).sum();
             aside.len() >= MAX_SET_ASIDE || bytes + item.bytes > MAX_SET_ASIDE_BYTES
         };
         while !self.aside.is_empty() && over(&self.aside) {
+            if self.displace_refused() {
+                continue;
+            }
+            if item.refused {
+                self.window.given_up += 1;
+                self.finish(&item.digest, CheckEnd::Displaced);
+                return;
+            }
             let evictable = |other: &Item| !self.finalized.contains_key(&other.digest);
             let foreign = |other: &Item| evictable(other) && other.ancestor && !other.ahead;
             let index = self.aside.iter().position(foreign);
@@ -547,7 +584,84 @@ impl State {
         });
     }
 
-    /// When `digest`, set aside, is verified again.
+    /// Those set aside because the worker refused them, the one that waited
+    /// longest first.
+    fn refused_aside(&self) -> impl Iterator<Item = &Item> {
+        self.aside.iter().filter(|item| item.refused)
+    }
+
+    /// Give up the refused submission that waited longest. False when none
+    /// waits.
+    fn displace_refused(&mut self) -> bool {
+        let Some(index) = self.aside.iter().position(|item| item.refused) else {
+            return false;
+        };
+        self.end_refused(index, CheckEnd::Displaced);
+        true
+    }
+
+    /// Give up the refused submission at `index` of those set aside.
+    fn end_refused(&mut self, index: usize, end: CheckEnd) {
+        if let Some(item) = self.aside.remove(index) {
+            self.window.given_up += 1;
+            self.finish(&item.digest, end);
+        }
+    }
+
+    /// Give up the refused submissions that arrived [`ARRIVAL_WINDOW`] ago.
+    fn expire_refused(&mut self, now: Instant) {
+        let expired = |item: &Item| {
+            item.refused && now.saturating_duration_since(item.arrived) >= ARRIVAL_WINDOW
+        };
+        while let Some(index) = self.aside.iter().position(expired) {
+            self.end_refused(index, CheckEnd::Refused);
+        }
+    }
+
+    /// Take `digest` from the refused submissions set aside, to queue it
+    /// otherwise; when it arrived.
+    fn take_refused(&mut self, digest: &[u8; 32]) -> Option<Instant> {
+        let refused = |item: &Item| item.refused && item.digest == *digest;
+        let index = self.aside.iter().position(refused)?;
+        self.aside.remove(index).map(|item| item.arrived)
+    }
+
+    /// The worker refused `item` [`MAX_ATTEMPTS`] times, or again: it waits
+    /// for its turn among the others refused. A newcomer among them delays no
+    /// turn.
+    fn refuse_later(&mut self, item: Item, again: bool, now: Instant) {
+        if again || self.refused_aside().next().is_none() {
+            self.next_refused = Some(now + REFUSED_RETRY);
+        }
+        self.pending.remove(&item.digest);
+        self.set_aside(Item {
+            refused: true,
+            ..item
+        });
+    }
+
+    /// When one of the refused submissions is next tried; `None` while none
+    /// waits, and while one is being tried.
+    fn refused_due(&self, now: Instant) -> Option<Instant> {
+        let trying = self.refused_try.as_ref();
+        if trying.is_some_and(|digest| self.pending.contains(digest)) {
+            return None;
+        }
+        self.refused_aside().next()?;
+        Some(self.next_refused.unwrap_or(now))
+    }
+
+    /// When something set aside is next verified or given up.
+    fn aside_due(&self, now: Instant) -> Option<Instant> {
+        let failed = self.aside.iter().filter(|item| !item.refused);
+        let failed = failed.filter_map(|item| self.due(&item.digest)).min();
+        let expiry = self.refused_aside().map(|item| item.arrived).min();
+        let expiry = expiry.map(|arrived| arrived + ARRIVAL_WINDOW);
+        let due = [failed, self.refused_due(now), expiry];
+        due.into_iter().flatten().min()
+    }
+
+    /// When `digest`, set aside after its failures, is verified again.
     fn due(&self, digest: &[u8; 32]) -> Option<Instant> {
         self.failures.get(digest).map(|failed| failed.due)
     }
@@ -800,11 +914,13 @@ impl State {
         lane: Lane,
         warm: Option<Warm>,
     ) {
+        let refused = self.take_refused(&digest);
         let item = Item {
             digest,
             arrived: warm
                 .as_ref()
                 .and_then(|warm| warm.held)
+                .or(refused)
                 .unwrap_or_else(Instant::now),
             bytes,
             attempts: 0,
@@ -815,6 +931,7 @@ impl State {
             undesignated: lane == Lane::Undesignated,
             ancestor: lane == Lane::Ancestor,
             ahead: false,
+            refused: false,
         };
         match lane {
             Lane::Frame => {
@@ -1162,6 +1279,19 @@ impl AdmissionQueue {
         }
     }
 
+    /// Whether `digest`, which arrived again, waits here for another try
+    /// after the worker refused it: its checks are charged already. On its
+    /// designated shard it joins the designated arrivals from its next turn.
+    fn awaits_try(&self, digest: &[u8; 32], designated: bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut aside = state.aside.iter_mut();
+        let Some(item) = aside.find(|item| item.refused && item.digest == *digest) else {
+            return false;
+        };
+        item.undesignated &= !designated;
+        true
+    }
+
     /// Report the end of long arrival `digest`'s check, which reached shard
     /// `shard` at `now` ([`State::end_long`]). Called before it is offered:
     /// its check may end before the offer returns.
@@ -1297,6 +1427,8 @@ impl AdmissionQueue {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.finalized.insert(digest, frame);
         state.holders.insert(digest, Holder::By(held));
+        // One the worker refused is queued now, not at its turn.
+        state.take_refused(&digest);
         if let Some(item) = state.aside.iter_mut().find(|item| item.digest == digest) {
             // It paused for a vote or proposal: due when it was.
             item.job = job;
@@ -1316,6 +1448,7 @@ impl AdmissionQueue {
                 undesignated: false,
                 ancestor: false,
                 ahead: false,
+                refused: false,
             });
             // All: the one that waits for the next due pause is not known.
             self.wake_threads(state, true);
@@ -1555,6 +1688,7 @@ impl AdmissionQueue {
                     undesignated: lane == Lane::Undesignated,
                     ancestor: false,
                     ahead: false,
+                    refused: false,
                 });
             }
             return false;
@@ -1655,6 +1789,7 @@ impl AdmissionQueue {
                 undesignated: false,
                 ancestor: true,
                 ahead,
+                refused: false,
             };
             if state.failed(&digest) >= MAX_FAILURES {
                 // Verified again once due; the others do not wait for it.
@@ -1672,6 +1807,7 @@ impl AdmissionQueue {
             if !room && !first {
                 break;
             }
+            state.take_refused(&digest);
             state.queue_ancestor(item, first);
             state.holders.insert(digest, Holder::By(proof.held));
             state.pending.insert(digest);
@@ -1725,15 +1861,21 @@ impl AdmissionQueue {
     }
 
     /// Take the submissions due for another verification after
-    /// [`MAX_FAILURES`] back into the queue, at the back of their lane, what a
-    /// finalized frame waits on in the frames' lane; one nothing here holds
-    /// any longer is forgotten.
+    /// [`MAX_FAILURES`], and the refused one whose turn it is
+    /// ([`REFUSED_RETRY`]), back into the queue, at the back of their lane,
+    /// what a finalized frame waits on in the frames' lane; one nothing here
+    /// holds any longer is forgotten.
     fn readmit_due(&self) {
         let now = Instant::now();
         let due: Vec<_> = {
-            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let due = |item: &&Item| state.due(&item.digest).is_none_or(|due| due <= now);
-            let aside = state.aside.iter().filter(due);
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.expire_refused(now);
+            let failed = |item: &&Item| {
+                !item.refused && state.due(&item.digest).is_none_or(|due| due <= now)
+            };
+            let turn = state.refused_due(now).is_some_and(|due| due <= now);
+            let refused = state.refused_aside().take(usize::from(turn));
+            let aside = state.aside.iter().filter(failed).chain(refused);
             aside
                 .map(|item| (item.digest, state.holders.get(&item.digest).cloned()))
                 .collect()
@@ -1744,7 +1886,7 @@ impl AdmissionQueue {
             let Some(index) = state.aside.iter().position(|item| item.digest == digest) else {
                 continue;
             };
-            let Some(item) = state.aside.remove(index) else {
+            let Some(mut item) = state.aside.remove(index) else {
                 continue;
             };
             if state.pending.contains(&digest) {
@@ -1757,7 +1899,16 @@ impl AdmissionQueue {
             }
             state.pending.insert(digest);
             state.bytes += item.bytes;
-            state.window.retried += 1;
+            if item.refused {
+                // One try: refused again, it waits for its next turn.
+                item.refused = false;
+                item.attempts = MAX_ATTEMPTS - 1;
+                state.refused_try = Some(digest);
+                state.next_refused = Some(now + REFUSED_RETRY);
+                state.window.refused_retried += 1;
+            } else {
+                state.window.retried += 1;
+            }
             if state.finalized.contains_key(&digest) {
                 state.wanted.insert(digest);
                 state.queue_wanted(item);
@@ -1797,6 +1948,32 @@ impl AdmissionQueue {
             .for_each(|failed| failed.due = now);
         drop(state);
         self.wake.notify_all();
+    }
+
+    /// Let `by` pass for the submissions the worker refused.
+    #[cfg(test)]
+    pub(crate) fn age_refused(&self, by: Duration) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let earlier = |at: Instant| at.checked_sub(by).expect("the host ran for that long");
+        state.next_refused = state.next_refused.map(earlier);
+        let refused = state.aside.iter_mut().filter(|item| item.refused);
+        refused.for_each(|item| item.arrived = earlier(item.arrived));
+        drop(state);
+        self.wake.notify_all();
+    }
+
+    /// The submissions that wait here after the worker refused them.
+    #[cfg(test)]
+    pub(crate) fn refused_waiting(&self) -> Vec<[u8; 32]> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.refused_aside().map(|item| item.digest).collect()
+    }
+
+    /// The worker-seconds arrivals may still take.
+    #[cfg(test)]
+    pub(crate) fn arrival_credit(&self) -> f64 {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.arrival_credit
     }
 
     /// The pause before `digest`'s next verification, if it is set aside.
@@ -2090,6 +2267,14 @@ impl AdmissionQueue {
             let elapsed = now.saturating_duration_since(started);
             state.note_took(item.digest, elapsed, self.failure_entries);
         }
+        let tried_again = state.refused_try == Some(item.digest);
+        if tried_again {
+            state.refused_try = None;
+            if counts.busy == 0 && counts.unavailable == 0 {
+                // The worker admits again: the next one's turn is now.
+                state.next_refused = None;
+            }
+        }
         let wanted = state.wanted.contains(&item.digest);
         // A warm-up or seat prewarm no frame waits on goes back only while
         // worth verifying, and within its lane's bound. A proof GLOBAL
@@ -2233,8 +2418,15 @@ impl AdmissionQueue {
             }
             state.retry_later(item);
         } else if counts.busy > 0 {
-            state.window.given_up += 1;
-            state.finish(&item.digest, CheckEnd::Refused);
+            // A warm-up of what only its proposal carries, and a seat prewarm,
+            // are left to the frame that needs them.
+            let arrival = !item.seat && item.warm.as_ref().is_none_or(|warm| warm.held.is_some());
+            if arrival && now.saturating_duration_since(item.arrived) < ARRIVAL_WINDOW {
+                state.refuse_later(item, tried_again, now);
+            } else {
+                state.window.given_up += 1;
+                state.finish(&item.digest, CheckEnd::Refused);
+            }
         } else {
             state.finish(&item.digest, CheckEnd::of(&counts));
         }
@@ -2248,11 +2440,7 @@ impl AdmissionQueue {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 while state.queue.is_empty() {
                     let now = Instant::now();
-                    let due = state
-                        .aside
-                        .iter()
-                        .filter_map(|item| state.due(&item.digest));
-                    let wait = due.min().map_or(SUMMARY_INTERVAL, |due| {
+                    let wait = state.aside_due(now).map_or(SUMMARY_INTERVAL, |due| {
                         due.saturating_duration_since(now).min(SUMMARY_INTERVAL)
                     });
                     if wait.is_zero() {
@@ -2303,6 +2491,8 @@ impl AdmissionQueue {
             requeued = window.requeued,
             dropped = window.dropped,
             given_up = window.given_up,
+            refused_retried = window.refused_retried,
+            refused_waiting = state.refused_aside().count(),
             released = window.released,
             retried = window.retried,
             awaiting_retry = state.aside.len(),
@@ -2342,7 +2532,8 @@ impl AdmissionQueue {
              carried them within unneeded_after_secs, worker time spent for nothing); dropped ones, and \
              arrivals past the budget or needing no verification (skipped), verify when a proposal or frame \
              needs them, as do those the proof worker refused each time (given_up: check the host's free \
-             memory and its other proof workers); first_carries: long bundles a proposal of this node's \
+             memory and its other proof workers), after one more try at a time while they wait here \
+             (refused_waiting, refused_retried); first_carries: long bundles a proposal of this node's \
              shards carried for the first time, failed: proposed again later"
         );
     }
@@ -2899,6 +3090,9 @@ pub fn offer_arrival(
         }
         return ArrivalVerdict::Queued;
     }
+    if queue.awaits_try(&digest, designated) {
+        return ArrivalVerdict::Queued;
+    }
     let cost: f64 = sizes
         .iter()
         .map(|bytes| quil_execution::ExecutionEngineManager::estimated_verify_secs(*bytes))
@@ -3194,6 +3388,207 @@ mod tests {
             );
         }
         assert_eq!(queue.stats().given_up, 0);
+    }
+
+    /// A queue, and an offer of `n` held submissions the worker refuses until
+    /// the count returned with it reaches `frees`; each is set aside.
+    fn refused_queue(n: u8, frees: usize) -> (Arc<AdmissionQueue>, Arc<AtomicUsize>) {
+        let queue = AdmissionQueue::new(MAX_BUNDLES, MAX_BYTES, false);
+        let runs = Arc::new(AtomicUsize::new(0));
+        for digest in 1..=n {
+            let count = runs.clone();
+            let job: AdmissionJob = Arc::new(move || {
+                let run = count.fetch_add(1, Ordering::SeqCst);
+                if run < frees {
+                    busy()
+                } else {
+                    verified()
+                }
+            });
+            assert!(queue.offer([digest; 32], 1, 1, job, false));
+            queue.hold_here([digest; 32]);
+        }
+        for _ in 0..usize::from(n) * usize::from(MAX_ATTEMPTS) {
+            assert!(queue.run_one(), "setup: each is tried");
+        }
+        (queue, runs)
+    }
+
+    /// An arrival the worker refused three times is verified once memory
+    /// frees, once, and the next one's turn follows at once.
+    #[test]
+    fn a_refused_arrival_is_verified_once_the_worker_admits_it() {
+        let (queue, runs) = refused_queue(2, 7);
+        assert_eq!(
+            queue.refused_waiting(),
+            [[1; 32], [2; 32]],
+            "REFUSED ARRIVAL FORGOTTEN"
+        );
+        assert!(!queue.run_one(), "not before its turn");
+        queue.age_refused(REFUSED_RETRY);
+        assert!(queue.run_one());
+        assert_eq!(runs.load(Ordering::SeqCst), 7, "refused once more");
+        assert!(!queue.run_one(), "one try per turn");
+        queue.age_refused(REFUSED_RETRY);
+        assert!(queue.run_one());
+        assert!(queue.run_one(), "the next one's turn follows at once");
+        assert_eq!(runs.load(Ordering::SeqCst), 9);
+        assert!(queue.refused_waiting().is_empty());
+        queue.age_refused(REFUSED_RETRY);
+        assert!(!queue.run_one(), "each was verified once");
+        let stats = queue.stats();
+        assert_eq!((stats.given_up, stats.refused_retried), (0, 3));
+    }
+
+    /// However many the worker refuses, one is tried per [`REFUSED_RETRY`],
+    /// each in its turn, and all are given up [`ARRIVAL_WINDOW`] after they
+    /// arrived.
+    #[test]
+    fn refused_arrivals_are_tried_one_at_a_time_and_end() {
+        let (queue, runs) = refused_queue(10, usize::MAX);
+        let turns = (ARRIVAL_WINDOW.as_secs() / REFUSED_RETRY.as_secs()) as usize;
+        for turn in 1..turns {
+            let (before, first) = (runs.load(Ordering::SeqCst), queue.refused_waiting()[0]);
+            queue.age_refused(REFUSED_RETRY);
+            while queue.run_one() {}
+            let tried = runs.load(Ordering::SeqCst) - before;
+            assert_eq!(tried, 1, "REFUSED TRIED TOGETHER: turn {turn}");
+            assert_eq!(queue.refused_waiting()[9], first, "in turn");
+        }
+        queue.age_refused(REFUSED_RETRY);
+        assert!(!queue.run_one(), "REFUSED WITHOUT END");
+        assert!(queue.refused_waiting().is_empty());
+        let stats = queue.stats();
+        assert_eq!((stats.given_up, stats.refused_retried), (10, turns - 1));
+        assert!(queue.state.lock().unwrap().holders.is_empty());
+    }
+
+    /// A refused arrival leaves once nothing here holds it, unverified.
+    #[test]
+    fn a_refused_arrival_leaves_with_its_pool() {
+        let (queue, runs) = refused_queue(1, 3);
+        let mut state = queue.state.lock().unwrap();
+        state.held_by([1; 32], Arc::new(|| Hold::Nothing));
+        drop(state);
+        queue.age_refused(REFUSED_RETRY);
+        assert!(!queue.run_one(), "REFUSED KEPT: nothing here holds it");
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert!(queue.refused_waiting().is_empty());
+    }
+
+    /// What a frame waits on is verified before a refused arrival whose turn
+    /// has come, and so are the arrivals queued before.
+    #[test]
+    fn a_frames_check_goes_before_a_refused_arrivals_turn() {
+        let (queue, retried) = refused_queue(1, 3);
+        queue.age_refused(REFUSED_RETRY);
+        let (framed, arrived) = (Arc::default(), Arc::default());
+        assert!(queue.offer([8; 32], 1, 1, job_of(&arrived), false));
+        assert!(queue.offer_for_frame([9; 32], 1, 1, job_of(&framed)));
+        let ran = || [&framed, &arrived, &retried].map(|runs| runs.load(Ordering::SeqCst));
+        assert!(queue.run_one());
+        assert_eq!(ran(), [1, 0, 3], "FRAME WAITS FOR A RETRY");
+        assert!(queue.run_one());
+        assert_eq!(ran(), [1, 1, 3], "an arrival queued before goes first");
+        assert!(queue.run_one());
+        assert_eq!(ran(), [1, 1, 4]);
+    }
+
+    /// A finalized frame, or a proposal's offer, queues a refused arrival at
+    /// once; it stays as old as it was.
+    #[test]
+    fn a_frame_that_needs_a_refused_arrival_verifies_it_at_once() {
+        let (queue, _) = refused_queue(2, usize::MAX);
+        let runs = Arc::new(AtomicUsize::new(0));
+        queue.offer_finalized(
+            5,
+            AncestorProof {
+                digest: [1; 32],
+                bytes: 1,
+                job: job_of(&runs),
+                held: Arc::new(|| Hold::Frame),
+            },
+        );
+        assert!(queue.run_one(), "FRAME WAITS FOR ITS TURN");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(queue.refused_waiting(), [[2; 32]]);
+
+        queue.age_refused(ARRIVAL_WINDOW - Duration::from_secs(60));
+        let refused = job(&runs, busy());
+        assert!(queue.offer([2; 32], 1, 1, refused, false));
+        assert!(queue.refused_waiting().is_empty(), "queued, not waiting");
+        queue.hold_here([2; 32]);
+        for _ in 0..MAX_ATTEMPTS {
+            assert!(queue.run_one());
+        }
+        assert_eq!(queue.refused_waiting(), [[2; 32]]);
+        queue.age_refused(Duration::from_secs(60));
+        assert!(!queue.run_one());
+        assert!(queue.refused_waiting().is_empty(), "its time was not reset");
+    }
+
+    /// Refused arrivals keep to their own bound and leave before any that
+    /// waits after a failure.
+    #[test]
+    fn refused_arrivals_push_out_no_failed_one() {
+        let (queue, runs) = refused_queue(MAX_REFUSED as u8 + 4, usize::MAX);
+        assert_eq!(
+            queue.refused_waiting().len(),
+            MAX_REFUSED,
+            "REFUSED UNBOUNDED"
+        );
+        assert_eq!(queue.refused_waiting()[0], [5; 32], "the first left first");
+        assert_eq!(queue.stats().given_up, 4);
+        for n in 0..MAX_SET_ASIDE as u8 {
+            spend(&queue, [100 + n; 32]);
+        }
+        assert!(
+            queue.refused_waiting().is_empty(),
+            "FAILED PUSHED OUT: by refused ones"
+        );
+        assert!(queue.pause_of(&[100; 32]).is_some(), "the failed stay");
+        assert!(queue.offer([99; 32], 1, 1, job(&runs, busy()), false));
+        for _ in 0..MAX_ATTEMPTS {
+            assert!(queue.run_one());
+        }
+        assert!(
+            queue.pause_of(&[100; 32]).is_some(),
+            "FAILED PUSHED OUT: by a refused newcomer"
+        );
+        assert!(queue.refused_waiting().is_empty());
+        assert!(!queue.pending(&[99; 32]));
+    }
+
+    /// An idle queue's thread wakes for a refused arrival's turn.
+    #[test]
+    fn an_idle_queue_wakes_for_a_refused_arrival() {
+        let queue = AdmissionQueue::new(8, 1 << 20, true);
+        let (runs, free) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (count, admits) = (runs.clone(), free.clone());
+        let job: AdmissionJob = Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            if admits.load(Ordering::SeqCst) == 0 {
+                busy()
+            } else {
+                verified()
+            }
+        });
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !done() {
+                assert!(Instant::now() < deadline, "NEVER: {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(queue.offer([1; 32], 1, 1, job, false));
+        queue.hold_here([1; 32]);
+        until("set aside", &|| !queue.refused_waiting().is_empty());
+        let tried = runs.load(Ordering::SeqCst);
+        free.store(1, Ordering::SeqCst);
+        queue.age_refused(REFUSED_RETRY);
+        until("tried again", &|| runs.load(Ordering::SeqCst) > tried);
+        until("its end", &|| !queue.pending(&[1; 32]));
+        assert!(queue.refused_waiting().is_empty());
     }
 
     fn job_of(runs: &Arc<AtomicUsize>) -> AdmissionJob {
