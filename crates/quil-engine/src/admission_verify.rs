@@ -80,12 +80,12 @@
 //! verification takes the slot kept for finalized frames, however often one
 //! failed.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use quil_execution::manager::{FrameCheck, PreverifyCounts};
+use quil_execution::manager::{CheckSpent, CheckTimes, FrameCheck, PreverifyCounts};
 use tracing::{info, warn};
 
 use crate::message_collector::MessageCollector;
@@ -178,6 +178,7 @@ pub fn background_threads(concurrency: Option<usize>) -> usize {
 
 thread_local! {
     static FOR_FRAME: Cell<bool> = const { Cell::new(false) };
+    static TIMES: RefCell<Option<CheckTimes>> = const { RefCell::new(None) };
 }
 
 /// Whether a finalized frame waits on the submission the admission job running
@@ -186,6 +187,12 @@ thread_local! {
 /// frames and inline verifications in every node process.
 pub fn verifying_for_frame() -> bool {
     FOR_FRAME.with(Cell::get)
+}
+
+/// Where the admission job running on this thread records what its
+/// verifications take of the proof worker.
+fn check_times() -> Option<CheckTimes> {
+    TIMES.with(|times| times.borrow().clone())
 }
 
 /// What keeps an operation's verification worth its worker time here.
@@ -270,11 +277,117 @@ struct Item {
     ahead: bool,
 }
 
+/// A long submission that arrived here, until its check ends or is given up
+/// ([`State::end_long`]).
+struct LongArrival {
+    /// The filter of the shard it arrived on first.
+    shard: Vec<u8>,
+    arrived: Instant,
+    /// How long its verifications here ran, and what they took of the worker.
+    running: Duration,
+    spent: CheckSpent,
+}
+
+/// How the check of an arrival ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckEnd {
+    /// The worker gave its verdict.
+    Checked,
+    /// Another caller of this process was verifying it meanwhile.
+    Joined,
+    /// Its verdict was known by its turn.
+    Known,
+    /// Nothing was left to verify by its turn.
+    Moot,
+    /// The worker refused it busy [`MAX_ATTEMPTS`] times.
+    Refused,
+    /// The queue dropped it before its turn: its bounds, or the proposal it
+    /// was queued for passed.
+    Dropped,
+    /// The proposal it was verified for passed between two tries.
+    Passed,
+    /// This node holds it no longer.
+    Unheld,
+    /// Too many submissions wait for another try.
+    Displaced,
+    /// The queue has no thread.
+    NoThread,
+}
+
+impl CheckEnd {
+    /// The end of a check that left nothing unverified.
+    fn of(counts: &PreverifyCounts) -> Self {
+        if counts.verified > 0 {
+            Self::Checked
+        } else if counts.joined > 0 {
+            Self::Joined
+        } else if counts.cached > 0 {
+            Self::Known
+        } else {
+            Self::Moot
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Checked => "checked",
+            Self::Joined => "checked with another caller of this process",
+            Self::Known => "verdict already known",
+            Self::Moot => "nothing left to check",
+            Self::Refused => "given up: the proof worker refused it each time",
+            Self::Dropped => "dropped from the queue before its turn",
+            Self::Passed => "given up: the proposal it was checked for passed",
+            Self::Unheld => "given up: this node holds it no longer",
+            Self::Displaced => "given up: too many wait for another try",
+            Self::NoThread => "given up: no thread could be started to check it",
+        }
+    }
+
+    fn action(self) -> &'static str {
+        match self {
+            Self::Checked | Self::Joined | Self::Known | Self::Moot | Self::Unheld => {
+                "none needed; if slot_secs is most of the time and this repeats, check the host's free \
+                 memory and its other proof workers (refused_by)"
+            }
+            Self::Refused | Self::Displaced => {
+                "a proposal or frame that carries it checks it then; check the host's free memory and \
+                 its other proof workers (refused_by)"
+            }
+            Self::Dropped | Self::Passed => {
+                "a proposal or frame that carries it checks it then; if this repeats, check this \
+                 process's proof worker (proofWorker settings, memory, CPU)"
+            }
+            Self::NoThread => "check this process's thread limit",
+        }
+    }
+}
+
+/// Which admissions refused a check busy, and how often each.
+fn refused_by(spent: &CheckSpent) -> String {
+    let parts: Vec<String> = [
+        ("memory", spent.refused_memory),
+        ("this process's slots", spent.refused_local_slot),
+        ("the node's shared slots", spent.refused_shared_slot),
+    ]
+    .iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(name, count)| format!("{name} {count}"))
+    .collect();
+    if parts.is_empty() {
+        "none".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionStats {
     pub queued: usize,
     pub requeued: usize,
     pub dropped: usize,
+    /// Submissions no frame waits on given up because the worker refused
+    /// them busy each time.
+    pub given_up: usize,
     /// Submissions that reached [`MAX_FAILURES`].
     pub released: usize,
     /// Submissions verified again after that ([`FIRST_RETRY`]).
@@ -310,6 +423,11 @@ pub struct AdmissionStats {
     pub undesignated_needed: usize,
     pub undesignated_unneeded: usize,
     pub undesignated_unneeded_secs: u64,
+    /// Long bundles seen in a first proposal of their shard, here or by
+    /// another leader, and those of them proposed again later: the first
+    /// proposal did not finalize ([`AdmissionQueue::note_proposed`]).
+    pub first_carries: usize,
+    pub first_carries_failed: usize,
 }
 
 #[derive(Default)]
@@ -331,6 +449,8 @@ struct State {
     /// it, of those queued, verifying or set aside. Nothing evicts them: the
     /// wait ends on their verdict alone.
     finalized: HashMap<[u8; 32], u64>,
+    /// The long arrivals among those queued, verifying or set aside.
+    long: HashMap<[u8; 32], LongArrival>,
     bytes: usize,
     /// Verifying threads started, and how many to run.
     threads: usize,
@@ -416,6 +536,7 @@ impl State {
             };
             if let Some(dropped) = self.aside.remove(index) {
                 self.holders.remove(&dropped.digest);
+                self.end_long(&dropped.digest, CheckEnd::Displaced);
             }
         }
         self.aside.push_back(Item {
@@ -746,6 +867,7 @@ impl State {
             // Not verified: an undesignated arrival dropped costs nothing,
             // whether a frame needs it or not.
             self.undesignated.remove(&dropped.digest);
+            self.end_long(&dropped.digest, CheckEnd::Dropped);
         }
     }
 
@@ -794,11 +916,37 @@ impl State {
         }
     }
 
-    fn finish(&mut self, digest: &[u8; 32]) {
+    /// Nothing verifies `digest` any longer: its check ended as `end` says.
+    fn finish(&mut self, digest: &[u8; 32], end: CheckEnd) {
         self.pending.remove(digest);
         self.wanted.remove(digest);
         self.holders.remove(digest);
         self.finalized.remove(digest);
+        self.end_long(digest, end);
+    }
+
+    /// Report how the check of long arrival `digest` ended, once.
+    fn end_long(&mut self, digest: &[u8; 32], end: CheckEnd) {
+        let Some(long) = self.long.remove(digest) else {
+            return;
+        };
+        let total = long.arrived.elapsed();
+        let spent = long.spent;
+        info!(
+            filter = %hex::encode(&long.shard),
+            bundle = %hex::encode(&digest[..4]),
+            total_secs = total.as_secs(),
+            queued_secs = total.saturating_sub(long.running).as_secs(),
+            slot_secs = spent.slot_wait.as_secs(),
+            worker_secs = spent.worker.as_secs(),
+            refused = spent.refused_memory + spent.refused_local_slot + spent.refused_shared_slot,
+            refused_by = refused_by(&spent),
+            outcome = end.as_str(),
+            scope = "this node",
+            action = end.action(),
+            "the check of a long confidential bundle that arrived here ended (total: since it arrived; \
+             queued: waiting in this queue; slot: waiting for the proof worker; worker: verifying)"
+        );
     }
 
     /// `held` is what holds `digest` from now on, unless a finalized frame
@@ -1012,6 +1160,40 @@ impl AdmissionQueue {
                 .arrival_secs
                 .saturating_sub(cost_secs.max(0.0).round() as u64);
         }
+    }
+
+    /// Report the end of long arrival `digest`'s check, which reached shard
+    /// `shard` at `now` ([`State::end_long`]). Called before it is offered:
+    /// its check may end before the offer returns.
+    fn follow_long(&self, digest: [u8; 32], shard: &[u8], now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.long.entry(digest).or_insert_with(|| LongArrival {
+            shard: shard.to_vec(),
+            arrived: now,
+            running: Duration::ZERO,
+            spent: CheckSpent::default(),
+        });
+    }
+
+    /// Long arrival `digest` was not queued: no check of it ends, unless it
+    /// waits for another try already.
+    fn unfollow_long(&self, digest: &[u8; 32]) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let kept =
+            state.pending.contains(digest) || state.aside.iter().any(|item| item.digest == *digest);
+        if !kept {
+            state.long.remove(digest);
+        }
+    }
+
+    /// A proposal of one of this node's shards, by whichever leader, carries
+    /// `first` long bundles for the first time seen here and `failed` for
+    /// the second: the first proposal of those did not finalize.
+    pub fn note_proposed(&self, first: usize, failed: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.window.first_carries += first;
+        state.window.first_carries_failed += failed;
+        Self::summarize(&mut state);
     }
 
     /// Count an arrival not queued because it needs no verification.
@@ -1570,8 +1752,7 @@ impl AdmissionQueue {
                 continue;
             }
             if hold == Hold::Nothing {
-                state.holders.remove(&digest);
-                state.finalized.remove(&digest);
+                state.finish(&digest, CheckEnd::Unheld);
                 continue;
             }
             state.pending.insert(digest);
@@ -1586,6 +1767,14 @@ impl AdmissionQueue {
                 state.queue_arrival(item);
             }
         }
+    }
+
+    /// What the verifications of long arrival `digest` took of the worker so
+    /// far; `None` once its check ended.
+    #[cfg(test)]
+    pub(crate) fn long_spent(&self, digest: &[u8; 32]) -> Option<CheckSpent> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.long.get(digest).map(|long| long.spent)
     }
 
     /// Have this node hold `digest` for as long as the queue lives.
@@ -1698,6 +1887,10 @@ impl AdmissionQueue {
                 state.aside.clear();
                 state.holders.clear();
                 state.bytes = 0;
+                let long: Vec<[u8; 32]> = state.long.keys().copied().collect();
+                for digest in &long {
+                    state.end_long(digest, CheckEnd::NoThread);
+                }
                 return false;
             }
         }
@@ -1856,16 +2049,20 @@ impl AdmissionQueue {
             if state.wanted.contains(&item.digest) {
                 break (item, true);
             }
-            state.finish(&item.digest);
+            state.finish(&item.digest, CheckEnd::Unheld);
             state.window.dropped += 1;
             state.window.ancestors_dropped += 1;
         };
         // A panicking verification counts as one failed in the worker, so
         // the thread keeps verifying the queue frames wait on.
         let previous = FOR_FRAME.with(|cell| cell.replace(for_frame));
+        let times = CheckTimes::default();
+        let outer = TIMES.with(|cell| cell.replace(Some(times.clone())));
         let started = Instant::now();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (item.job)()));
         FOR_FRAME.with(|cell| cell.set(previous));
+        TIMES.with(|cell| *cell.borrow_mut() = outer);
+        let spent = *times.lock().unwrap_or_else(|p| p.into_inner());
         let counts = outcome.unwrap_or_else(|_| {
             warn!(
                 scope = "this node",
@@ -1883,6 +2080,10 @@ impl AdmissionQueue {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.window.counts.add(counts);
+        if let Some(long) = state.long.get_mut(&item.digest) {
+            long.running += now.saturating_duration_since(started);
+            long.spent.add(&spent);
+        }
         // An attempt that found no worker slot, or its verdict cached, says
         // nothing of how long the proofs take.
         if counts.verified > 0 {
@@ -1973,7 +2174,7 @@ impl AdmissionQueue {
         } else if (failures > 0 || counts.busy > 0) && !goes_back {
             // A warm-up whose proposal's time passed: left to the frame that
             // needs it, if one does.
-            state.finish(&item.digest);
+            state.finish(&item.digest, CheckEnd::Passed);
             if item.seat {
                 state.window.seat_prewarms_dropped += 1;
             } else {
@@ -2031,8 +2232,11 @@ impl AdmissionQueue {
                 failed.due = now + failed.pause;
             }
             state.retry_later(item);
+        } else if counts.busy > 0 {
+            state.window.given_up += 1;
+            state.finish(&item.digest, CheckEnd::Refused);
         } else {
-            state.finish(&item.digest);
+            state.finish(&item.digest, CheckEnd::of(&counts));
         }
         Self::summarize(&mut state);
         Some(counts)
@@ -2098,6 +2302,7 @@ impl AdmissionQueue {
             failed = window.counts.unavailable,
             requeued = window.requeued,
             dropped = window.dropped,
+            given_up = window.given_up,
             released = window.released,
             retried = window.retried,
             awaiting_retry = state.aside.len(),
@@ -2124,6 +2329,8 @@ impl AdmissionQueue {
             undesignated_unneeded = window.undesignated_unneeded,
             undesignated_unneeded_secs = window.undesignated_unneeded_secs,
             unneeded_after_secs = UNNEEDED_AFTER.as_secs(),
+            first_carries = window.first_carries,
+            first_carries_failed = window.first_carries_failed,
             interval_secs = SUMMARY_INTERVAL.as_secs(),
             "confidential proof admission summary: proofs of arriving submissions verified before a frame \
              carries them, those finalized frames wait on first, then the proofs GLOBAL proposals and \
@@ -2134,7 +2341,9 @@ impl AdmissionQueue {
              this node's other shards (within half the arrival budget; unneeded: no frame of this node \
              carried them within unneeded_after_secs, worker time spent for nothing); dropped ones, and \
              arrivals past the budget or needing no verification (skipped), verify when a proposal or frame \
-             needs them"
+             needs them, as do those the proof worker refused each time (given_up: check the host's free \
+             memory and its other proof workers); first_carries: long bundles a proposal of this node's \
+             shards carried for the first time, failed: proposed again later"
         );
     }
 }
@@ -2363,6 +2572,7 @@ fn queue_pacing(
             FrameCheck::No
         },
         executing,
+        times: check_times(),
         ..Default::default()
     }
 }
@@ -2668,14 +2878,14 @@ pub fn describe_waiting(digests: &[[u8; 32]], now: Instant) -> String {
 /// next, and its designated shard moves it up. `sizes`: the bytes of each
 /// of its confidential operations still to verify
 /// (`ExecutionEngineManager::arrival_operations`), charged at their
-/// estimated verification time. Returns what became of it.
+/// estimated verification time. `long_on`: a long one's shard filter, whose
+/// check is reported when it ends. Returns what became of it.
 pub fn offer_arrival(
     queue: &Arc<AdmissionQueue>,
     exec: &Arc<quil_execution::ExecutionEngineManager>,
     application: &[u8],
     canonical: &[u8],
-    sizes: &[usize],
-    designated: bool,
+    (sizes, designated, long_on): (&[usize], bool, Option<&[u8]>),
     now: Instant,
 ) -> ArrivalVerdict {
     if sizes.is_empty() {
@@ -2693,17 +2903,20 @@ pub fn offer_arrival(
         .iter()
         .map(|bytes| quil_execution::ExecutionEngineManager::estimated_verify_secs(*bytes))
         .sum();
+    if designated && !queue.admit_arrival(cost, now) {
+        return ArrivalVerdict::OverBudget;
+    }
+    if !designated && !queue.admit_undesignated(cost, now) {
+        return ArrivalVerdict::OverShare;
+    }
+    if let Some(shard) = long_on {
+        queue.follow_long(digest, shard, now);
+    }
     if designated {
-        if !queue.admit_arrival(cost, now) {
-            return ArrivalVerdict::OverBudget;
-        }
         if offer_submission(queue, exec, application, canonical, false) {
             return ArrivalVerdict::Queued;
         }
     } else {
-        if !queue.admit_undesignated(cost, now) {
-            return ArrivalVerdict::OverShare;
-        }
         let later = quil_execution::manager::ExecutingFrame::Later;
         if let Some((operations, digest, job)) = submission_job(exec, application, canonical, later)
         {
@@ -2714,6 +2927,7 @@ pub fn offer_arrival(
             }
         }
     }
+    queue.unfollow_long(&digest);
     queue.refund_arrival(cost);
     ArrivalVerdict::NotQueued
 }
@@ -2909,6 +3123,101 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), MAX_ATTEMPTS as usize);
         assert!(!queue.pending(&[7; 32]));
         assert_eq!(queue.stats().requeued, MAX_ATTEMPTS as usize - 1);
+    }
+
+    /// The line of a long arrival's check that ended.
+    const ENDED: &str = "the check of a long confidential bundle that arrived here ended";
+
+    /// A job whose run `n` records `spent(n)` of the worker and ends as
+    /// `counts(n)`.
+    fn spending(
+        spent: impl Fn(usize) -> CheckSpent + Send + Sync + 'static,
+        counts: impl Fn(usize) -> PreverifyCounts + Send + Sync + 'static,
+    ) -> AdmissionJob {
+        let runs = AtomicUsize::new(0);
+        Arc::new(move || {
+            let run = runs.fetch_add(1, Ordering::SeqCst);
+            let times = check_times().expect("a job records its times");
+            times.lock().unwrap().add(&spent(run));
+            counts(run)
+        })
+    }
+
+    /// The check of a long arrival ends in one line: where it arrived, how
+    /// long it waited here, for the worker and in it, who refused it, and how
+    /// it ended. Other submissions have none.
+    #[test]
+    fn a_long_arrivals_check_ends_in_one_line_with_its_times() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        let queue = AdmissionQueue::new(8, 1 << 20, false);
+        let arrived = Instant::now()
+            .checked_sub(Duration::from_secs(100))
+            .unwrap();
+        queue.follow_long([0xcd; 32], &[0xab; 4], arrived);
+        // Refused for want of memory, then verified.
+        let job = spending(
+            |run| CheckSpent {
+                slot_wait: Duration::from_secs(if run == 0 { 5 } else { 30 }),
+                worker: Duration::from_secs(if run == 0 { 0 } else { 12 }),
+                refused_memory: u32::from(run == 0),
+                ..Default::default()
+            },
+            |run| if run == 0 { busy() } else { verified() },
+        );
+        assert!(queue.offer([0xcd; 32], 10, 1, job, false));
+        assert!(queue.run_one());
+        assert!(logs.lines_with(ENDED).is_empty(), "its check goes on");
+        assert!(queue.run_one());
+        let short = Arc::new(AtomicUsize::new(0));
+        assert!(queue.offer([2; 32], 10, 1, job_of(&short), false));
+        assert!(queue.run_one());
+        let lines = logs.lines_with(ENDED);
+        assert_eq!(lines.len(), 1, "one line, of the long arrival: {lines:?}");
+        for field in [
+            "filter=abababab",
+            "bundle=cdcdcdcd",
+            "total_secs=100",
+            "queued_secs=",
+            "slot_secs=35",
+            "worker_secs=12",
+            "refused=1",
+            "refused_by=\"memory 1\"",
+            "outcome=\"checked\"",
+            "scope=\"this node\"",
+            "action=",
+        ] {
+            assert!(
+                lines[0].contains(field),
+                "ARRIVAL LINE WITHOUT {field}: {}",
+                lines[0]
+            );
+        }
+        assert_eq!(queue.stats().given_up, 0);
+    }
+
+    fn job_of(runs: &Arc<AtomicUsize>) -> AdmissionJob {
+        job(runs, verified())
+    }
+
+    /// A long arrival dropped from the full queue says so, and one never
+    /// queued has no line.
+    #[test]
+    fn a_long_arrival_dropped_from_the_queue_says_so() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        let queue = AdmissionQueue::new(1, 1 << 20, false);
+        let runs = Arc::new(AtomicUsize::new(0));
+        queue.follow_long([1; 32], &[0xab; 4], Instant::now());
+        assert!(queue.offer([1; 32], 10, 1, job_of(&runs), false));
+        assert!(queue.offer([2; 32], 10, 1, job_of(&runs), false));
+        let lines = logs.lines_with(ENDED);
+        assert_eq!(lines.len(), 1, "SILENT DROP: {lines:?}");
+        assert!(lines[0].contains("dropped from the queue"), "{}", lines[0]);
+        queue.follow_long([3; 32], &[0xab; 4], Instant::now());
+        queue.unfollow_long(&[3; 32]);
+        assert!(queue.long_spent(&[3; 32]).is_none(), "nothing ends later");
+        assert_eq!(logs.lines_with(ENDED).len(), 1);
     }
 
     /// A verification a frame waits on that found no worker slot, having

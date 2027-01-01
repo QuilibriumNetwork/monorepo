@@ -854,6 +854,9 @@ impl TokenExecutionEngine {
         {
             paced = paced.for_frame(pacing.frame);
         }
+        if let Some(times) = &pacing.times {
+            paced = paced.timed(times.clone());
+        }
         let worker = &paced;
         let parallelism = pacing
             .parallelism

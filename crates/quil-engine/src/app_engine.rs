@@ -2619,10 +2619,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 )
             })
             .collect();
-        // Each confidential bundle's stamped arrival (`None`: its stamp was
-        // pruned) and how long after it this shard's turn to propose it comes.
-        let mut arrivals: HashMap<[u8; 32], (Option<std::time::Instant>, std::time::Duration)> =
-            HashMap::new();
+        let mut arrivals: HashMap<[u8; 32], RoutedArrival> = HashMap::new();
         if operations.iter().any(|ops| *ops > 0) {
             let (listed_count, shards) = self.producing_app_shards(anchor_gfn);
             note_routing_shards(&self.app_address, &shards);
@@ -2651,12 +2648,19 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                         } else {
                             routing_offset(&self.filter, &shards, hash).unwrap_or(1)
                         };
+                        let proposing = source.as_ref().map_or(shards.len(), |source| {
+                            shards
+                                .iter()
+                                .filter(|shard| shard_covers(shard, source))
+                                .count()
+                        });
                         arrivals.insert(
                             *hash,
-                            (
-                                seen.get(hash).map(|entry| entry.arrived),
-                                ROUTED_FALLBACK * turn as u32,
-                            ),
+                            RoutedArrival {
+                                arrived: seen.get(hash).map(|entry| entry.arrived),
+                                turn: ROUTED_FALLBACK * turn as u32,
+                                shards: proposing,
+                            },
                         );
                     }
                 }
@@ -2764,9 +2768,8 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // that cannot be queued is held too, and offered to the queue again.
         // Held bundles are carried forward to this rank, not dropped, so
         // waiting never ages them out of retention.
-        // The long bundles this proposal's holds let through: age and verdict.
-        let mut long_carried: HashMap<[u8; 32], (Option<std::time::Duration>, &'static str)> =
-            HashMap::new();
+        // The long bundles this proposal's holds let through.
+        let mut long_carried: HashMap<[u8; 32], LongCarried> = HashMap::new();
         if let Some(manager) = self.execution_engine.as_ref() {
             // Without a proof worker nothing verifies here, so nothing is
             // budgeted; a long bundle is still held for the committee.
@@ -2794,7 +2797,8 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                             return None;
                         }
                         let digest = crate::admission_verify::digest(canon);
-                        let (arrived, turn) = arrivals.get(&digest).copied().unwrap_or_default();
+                        let RoutedArrival { arrived, turn, .. } =
+                            arrivals.get(&digest).copied().unwrap_or_default();
                         let bundle = LongBundle {
                             digest,
                             arrived,
@@ -2814,7 +2818,16 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 for ((index, bundle), choice) in indices.iter().zip(&bundles).zip(&choices) {
                     proofs[*index].held = !choice.carry;
                     if choice.carry {
-                        long_carried.insert(bundle.digest, (choice.age, choice.verdict));
+                        let routed = arrivals.get(&bundle.digest).copied();
+                        long_carried.insert(
+                            bundle.digest,
+                            LongCarried {
+                                age: choice.age,
+                                verdict: choice.verdict,
+                                shards: routed.unwrap_or_default().shards,
+                                counted: budget.is_some(),
+                            },
+                        );
                     }
                 }
                 note_long_holds(&self.filter, frame_number, &bundles, &choices, &ended);
@@ -3220,8 +3233,8 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         if !long_carried.is_empty() {
             for canon in &canonical_requests {
                 let digest = crate::admission_verify::digest(canon);
-                if let Some((age, verdict)) = long_carried.get(&digest) {
-                    note_long_carried(&self.filter, frame_number, &digest, *age, verdict);
+                if let Some(carried) = long_carried.get(&digest) {
+                    note_long_carried(&self.filter, frame_number, &digest, carried);
                 }
             }
         }
@@ -3233,7 +3246,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 exec,
                 &self.app_address,
                 &canonical_requests,
-                &self.filter,
+                (&self.filter, frame_number, rank),
                 (anchor_gfn != 0).then_some(anchor_gfn),
                 |_| true,
             );
@@ -16891,8 +16904,12 @@ impl AppConsensusEngine {
                 exec,
                 &self.app_address,
                 data,
-                &sizes,
-                designated,
+                (
+                    &sizes,
+                    designated,
+                    (exec.long_standing(&self.app_address, data) == LongStanding::Unverified)
+                        .then_some(self.filter.as_slice()),
+                ),
                 now,
             ),
             Err(_) => {
@@ -18550,7 +18567,14 @@ pub(crate) fn build_readiness_check(
             pool.as_ref()
                 .is_some_and(|pool| pool.holds_key(&crate::message_collector::message_key(bundle)))
         };
-        pause_deferrable(&exec, &app_addr, &canonical, &filter, anchor, held);
+        pause_deferrable(
+            &exec,
+            &app_addr,
+            &canonical,
+            (&filter, header.frame_number, header.rank),
+            anchor,
+            held,
+        );
         let standings = vote_standings(&exec, &app_addr, &canonical, anchor);
         let Some((index, reason)) = vote_waits_for(&standings, exec.token_verification_budget())
         else {
@@ -18667,12 +18691,14 @@ fn deferrable(
 
 /// Pause the bundles of a proposal of shard `filter` that a member may still
 /// have to verify before it votes ([`LongHolds::pause`]), those `held` says
-/// this node holds itself: a proposal must not make it remember others.
+/// this node holds itself: a proposal must not make it remember others. Every
+/// member that checks the proposal counts it ([`LongHolds::note_proposed`]),
+/// whoever leads: one proposed again tells that its first proposal failed.
 fn pause_deferrable(
     exec: &quil_execution::ExecutionEngineManager,
     app_address: &[u8],
     canonical: &[Vec<u8>],
-    filter: &[u8],
+    (filter, frame, rank): (&[u8], u64, u64),
     anchor: Option<u64>,
     held: impl Fn(&[u8]) -> bool,
 ) {
@@ -18687,10 +18713,75 @@ fn pause_deferrable(
         return;
     }
     let now = std::time::Instant::now();
-    let mut holds = LONG_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
-    for digest in digests {
-        holds.pause(filter, digest, now);
+    let proposals: Vec<([u8; 32], Proposed)> = {
+        let mut holds = LONG_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        digests
+            .into_iter()
+            .filter_map(|digest| {
+                holds.pause(filter, digest, now);
+                let proposed = holds.note_proposed(filter, digest, rank, now)?;
+                Some((digest, proposed))
+            })
+            .collect()
+    };
+    note_proposals(filter, frame, rank, &proposals, now);
+}
+
+/// Count the long bundles a proposal at `rank` carries and, when it carries
+/// some again, say so in one line: an earlier proposal of them failed.
+fn note_proposals(
+    filter: &[u8],
+    frame: u64,
+    rank: u64,
+    proposals: &[([u8; 32], Proposed)],
+    now: std::time::Instant,
+) {
+    if proposals.is_empty() {
+        return;
     }
+    let of_count = |count: u32| {
+        let counted = proposals.iter().filter(|(_, seen)| seen.count == count);
+        counted.count()
+    };
+    let (first, first_failed) = (of_count(1), of_count(2));
+    crate::admission_verify::global().note_proposed(first, first_failed);
+    let again: Vec<&([u8; 32], Proposed)> = proposals
+        .iter()
+        .filter(|(_, seen)| seen.count > 1)
+        .collect();
+    let age = |seen: &Proposed| now.saturating_duration_since(seen.first).as_secs();
+    let Some(oldest) = again.iter().map(|(_, seen)| age(seen)).max() else {
+        return;
+    };
+    let mut bundles: Vec<String> = again
+        .iter()
+        .take(crate::admission_verify::DESCRIBED_BUNDLES)
+        .map(|(digest, seen)| {
+            format!(
+                "{} proposal {}, first {} s ago",
+                hex::encode(&digest[..4]),
+                seen.count,
+                age(seen)
+            )
+        })
+        .collect();
+    if again.len() > bundles.len() {
+        bundles.push(format!("+{} more", again.len() - bundles.len()));
+    }
+    info!(
+        filter = %hex::encode(filter),
+        frame,
+        rank,
+        repeated = again.len(),
+        first_failed,
+        first_age_secs = oldest,
+        bundles = bundles.join("; "),
+        scope = "this shard's committee",
+        action = "none needed for one: the earlier proposal of it did not finalize; if the same bundle keeps \
+                  coming back, check that its check ends on this node (the line of its arrival's check) and \
+                  this process's proof worker (proofWorker settings, memory, CPU)",
+        "a proposal carries long confidential bundles proposed before"
+    );
 }
 
 /// Finalized shard frames of this process whose execution waited for a proof
@@ -20396,6 +20487,42 @@ const FIRST_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
 /// The pauses kept per shard, the oldest leaving first.
 const PAUSES_PER_SHARD: usize = 64;
 
+/// The proposals of a long bundle one shard's leaders made, as this node saw
+/// them.
+#[derive(Clone, Copy, Debug)]
+struct Proposed {
+    /// When the first was seen.
+    first: std::time::Instant,
+    /// The rank of the latest: a proposal checked again is the same one.
+    rank: u64,
+    count: u32,
+    seen: std::time::Instant,
+}
+
+/// A confidential bundle a proposal collected, as its shard routes it.
+#[derive(Clone, Copy, Debug, Default)]
+struct RoutedArrival {
+    /// Its stamped arrival at this shard; `None` when the stamp was pruned.
+    arrived: Option<std::time::Instant>,
+    /// How long after it this shard's turn to propose it comes.
+    turn: std::time::Duration,
+    /// The producing shards that may propose it.
+    shards: usize,
+}
+
+/// A long bundle a proposal carries, for its line.
+#[derive(Clone, Copy, Debug)]
+struct LongCarried {
+    /// Since it reached this shard, if known.
+    age: Option<std::time::Duration>,
+    /// What this node knew of its proofs.
+    verdict: &'static str,
+    /// The producing shards that may propose it.
+    shards: usize,
+    /// This node counts its proposals, which takes a proof worker.
+    counted: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Pause {
     from: std::time::Instant,
@@ -20410,6 +20537,8 @@ struct Pause {
 struct LongHolds {
     held: HashMap<(Vec<u8>, [u8; 32]), LongHold>,
     paused: HashMap<(Vec<u8>, [u8; 32]), Pause>,
+    /// How often each was proposed: at most [`PAUSES_PER_SHARD`] per shard.
+    proposed: HashMap<(Vec<u8>, [u8; 32]), Proposed>,
 }
 
 static LONG_HOLDS: std::sync::LazyLock<std::sync::Mutex<LongHolds>> =
@@ -20447,6 +20576,49 @@ impl LongHolds {
             length: FIRST_PAUSE,
         };
         self.paused.insert((filter.to_vec(), digest), pause);
+    }
+
+    /// Count a proposal of shard `filter` at `rank`, here or by another
+    /// leader, that carries bundle `digest`. `None` when it is the one
+    /// counted last, checked again, or an earlier one.
+    fn note_proposed(
+        &mut self,
+        filter: &[u8],
+        digest: [u8; 32],
+        rank: u64,
+        now: std::time::Instant,
+    ) -> Option<Proposed> {
+        self.proposed
+            .retain(|_, seen| now.saturating_duration_since(seen.seen) < LONG_HOLD_MEMORY);
+        if let Some(seen) = self.proposed.get_mut(&(filter.to_vec(), digest)) {
+            if rank <= seen.rank {
+                return None;
+            }
+            seen.rank = rank;
+            seen.count = seen.count.saturating_add(1);
+            seen.seen = now;
+            return Some(*seen);
+        }
+        let of_shard = || {
+            let all = self.proposed.iter();
+            all.filter(|((shard, _), _)| shard == filter)
+        };
+        if of_shard().count() >= PAUSES_PER_SHARD {
+            let oldest = of_shard()
+                .min_by_key(|((_, digest), seen)| (seen.seen, *digest))
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.proposed.remove(&oldest);
+            }
+        }
+        let first = Proposed {
+            first: now,
+            rank,
+            count: 1,
+            seen: now,
+        };
+        self.proposed.insert((filter.to_vec(), digest), first);
+        Some(first)
     }
 
     /// Whether the pause of bundle `digest` on shard `filter` runs at `now`.
@@ -20672,21 +20844,29 @@ fn carried_at_age(digests: &[[u8; 32]], timestamp: i64) -> Option<u64> {
     u64::try_from(timestamp.saturating_sub(arrived_ms) / 1000).ok()
 }
 
-/// Report that a proposal carries a long bundle: `age` since it reached this
-/// shard and what this node knew of its proofs.
-fn note_long_carried(
-    filter: &[u8],
-    frame: u64,
-    digest: &[u8; 32],
-    age: Option<std::time::Duration>,
-    verdict: &'static str,
-) {
+/// Report that a proposal of this node carries a long bundle: its age here,
+/// how long it waited for this shard's turn and for its committee, and how
+/// often it was proposed, this proposal included.
+fn note_long_carried(filter: &[u8], frame: u64, digest: &[u8; 32], carried: &LongCarried) {
+    let (held, proposed) = {
+        let holds = LONG_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (filter.to_vec(), *digest);
+        let proposed = holds.proposed.get(&key).map_or(0, |seen| seen.count);
+        (holds.held.get(&key).copied(), proposed)
+    };
+    let carries = carried.counted.then(|| proposed.saturating_add(1));
     info!(
         filter = %hex::encode(filter),
         frame,
         bundle = %hex::encode(&digest[..4]),
-        age_secs = age.map(|age| age.as_secs()),
-        verdict,
+        age_secs = carried.age.map(|age| age.as_secs()),
+        turn_secs = held.map(|hold| hold.turn.as_secs()),
+        hold_secs = held.map(|hold| hold.hold.as_secs()),
+        shards = carried.shards,
+        carries,
+        verdict = carried.verdict,
+        scope = "this shard's committee",
+        action = "none needed; carries above 1: an earlier proposal of it did not finalize",
         "confidential bundle carried"
     );
 }

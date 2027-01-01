@@ -87,6 +87,34 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+/// What a caller's verifications took of the worker, summed over them
+/// ([`WorkerVerifier::timed`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckSpent {
+    /// Waiting for a slot and memory, refused waits included.
+    pub slot_wait: Duration,
+    /// In the worker, its slots held.
+    pub worker: Duration,
+    /// Busy refusals, by the admission that refused.
+    pub refused_memory: u32,
+    pub refused_local_slot: u32,
+    pub refused_shared_slot: u32,
+}
+
+impl CheckSpent {
+    pub fn add(&mut self, other: &Self) {
+        self.slot_wait += other.slot_wait;
+        self.worker += other.worker;
+        self.refused_memory += other.refused_memory;
+        self.refused_local_slot += other.refused_local_slot;
+        self.refused_shared_slot += other.refused_shared_slot;
+    }
+}
+
+/// Where a caller's verifications record [`CheckSpent`], on whichever
+/// threads they run.
+pub type CheckTimes = Arc<Mutex<CheckSpent>>;
+
 static LAST_REFUSAL: Mutex<Option<Refusal>> = Mutex::new(None);
 
 /// The latest busy refusal in this process, of any caller.
@@ -248,6 +276,8 @@ pub struct WorkerVerifier {
     budget_slots: Option<usize>,
     memory_admission: Option<Arc<MemoryAdmission>>,
     starts: Arc<WorkerStarts>,
+    /// Where its verifications record their times (see [`Self::timed`]).
+    times: Option<CheckTimes>,
 }
 
 /// Node-wide admission: one lock file per slot (`<path>` for slot 0, then
@@ -332,7 +362,22 @@ impl WorkerVerifier {
             budget_slots: None,
             memory_admission: None,
             starts: Arc::default(),
+            times: None,
         })
+    }
+
+    /// A clone whose verifications record in `times` how long each waited
+    /// for a slot and ran, and which admission refused it busy.
+    pub fn timed(&self, times: CheckTimes) -> Self {
+        let mut clone = self.clone();
+        clone.times = Some(times);
+        clone
+    }
+
+    fn spend(&self, record: impl FnOnce(&mut CheckSpent)) {
+        if let Some(mut spent) = self.times.as_ref().and_then(|times| times.lock().ok()) {
+            record(&mut spent);
+        }
     }
 
     /// A clone for background verifications (work no finalized frame waits
@@ -657,16 +702,18 @@ impl WorkerVerifier {
                 .map_err(refused(Admission::Memory))?;
         }
         let _memory = memory;
-        let _held = SlotHeld(Instant::now());
+        let held = SlotHeld(Instant::now());
+        self.spend(|spent| spent.slot_wait += held.0.saturating_duration_since(started));
         let bytes = request.encode().map_err(ClientError::Request)?;
-        run_worker_clocked(
+        let outcome = run_worker_clocked(
             self.command(),
             &bytes,
             timeout.min(self.wall_timeout),
             self.max_resident_bytes,
             clock,
-        )
-        .map_err(ClientError::Process)
+        );
+        self.spend(|spent| spent.worker += held.0.elapsed());
+        outcome.map_err(ClientError::Process)
     }
 
     /// The memory admission's permit ([`Self::with_memory_admission`]) by
@@ -701,6 +748,14 @@ impl WorkerVerifier {
         if let Ok(mut last) = LAST_REFUSAL.lock() {
             *last = Some(refusal);
         }
+        self.spend(|spent| {
+            spent.slot_wait += refusal.waited;
+            match admission {
+                Admission::LocalSlot => spent.refused_local_slot += 1,
+                Admission::SharedSlot => spent.refused_shared_slot += 1,
+                Admission::Memory => spent.refused_memory += 1,
+            }
+        });
         error
     }
 }
@@ -851,8 +906,22 @@ mod tests {
             refusal.to_string().starts_with("local slot: 1 of 1"),
             "{refusal}"
         );
+        let times = CheckTimes::default();
+        let timed = client.timed(times.clone());
+        assert!(matches!(timed.verify(&request), Err(ClientError::Busy)));
         drop(held);
-        assert!(matches!(client.verify(&request), Err(ClientError::Busy)));
+        assert!(matches!(timed.verify(&request), Err(ClientError::Busy)));
+        let spent = *times.lock().unwrap();
+        assert_eq!(
+            (
+                spent.refused_local_slot,
+                spent.refused_memory,
+                spent.refused_shared_slot,
+                spent.worker
+            ),
+            (1, 1, 0, Duration::ZERO),
+            "each refusal counts under the admission that refused: {spent:?}"
+        );
         let refusal = last_refusal().expect("a refusal is recorded");
         assert_eq!(
             (refusal.admission, refusal.held_here),
