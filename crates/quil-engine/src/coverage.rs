@@ -91,7 +91,22 @@ pub struct CoverageThresholds {
 /// most its own 17. So one epoch holds at most 17 splits for each leader whose
 /// proposals are open at the same time: 68 with four archives. Once
 /// committed, the changes close the room for every leader.
+///
+/// This holds while the state a leader counts from is recent: see
+/// [`SPLIT_STATE_MAX_LAG`].
 pub const MAX_SPLITS_PER_EPOCH: u64 = 17;
+
+/// The most frames the GLOBAL state a leader proposes splits from may trail the
+/// newest frame it knows. Its operation is signed at that newest frame and may
+/// commit for [`PROVER_OP_FRESHNESS_WINDOW`] frames more, while its place is
+/// given back [`REBALANCE_COOLDOWN_FRAMES`] after the frame it proposed at. So
+/// up to this lag the state shows every committed split before its place is
+/// given back. A node that executes old frames again, as after a restart, would
+/// otherwise propose a full cap every [`REBALANCE_COOLDOWN_FRAMES`] of them.
+///
+/// [`PROVER_OP_FRESHNESS_WINDOW`]: quil_execution::global_intrinsic::verify::PROVER_OP_FRESHNESS_WINDOW
+pub const SPLIT_STATE_MAX_LAG: u64 = REBALANCE_COOLDOWN_FRAMES
+    - quil_execution::global_intrinsic::verify::PROVER_OP_FRESHNESS_WINDOW;
 
 /// Default halt grace window. Sized to cover a full migration cycle
 /// PLUS a complete back-to-back retry if the first attempt fails:
@@ -500,17 +515,19 @@ pub struct CoverageMonitor {
 /// before its parent goes behind the others.
 const SPLIT_TRIES: u32 = 2;
 
+/// The duty a failed read of the pending changes is warned under.
+const SPLIT_PENDING_READ: &str =
+    "reading the pending shard changes, without which this node proposes no split,";
+
 /// What one leader remembers about the parents waiting to split.
 #[derive(Default)]
 struct SplitLine {
     /// Splits this node proposed.
     proposed: HashMap<Vec<u8>, SplitProposal>,
-    /// The epoch since which this node has seen a parent wait for room.
+    /// The epoch this node first logged a parent waiting for room in.
     waiting_since: HashMap<Vec<u8>, u64>,
     /// The epoch the waiting line was last logged for.
     logged_epoch: Option<u64>,
-    /// Failed reads of the pending changes in a row.
-    failed_reads: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1185,21 +1202,17 @@ impl CoverageMonitor {
     pub fn propose_split_rebalance(&self, frame_number: u64) {
         let pending = match self.pending_changes() {
             Ok(pending) => {
-                self.split_line.lock().unwrap().failed_reads = 0;
+                crate::bounded_warn::note_retry(
+                    SPLIT_PENDING_READ,
+                    frame_number,
+                    None::<&quil_types::error::QuilError>,
+                );
                 pending
             }
+            // Without it this node cannot tell how many splits are due. It
+            // reads again at the next frame it leads.
             Err(error) => {
-                let mut line = self.split_line.lock().unwrap();
-                line.failed_reads += 1;
-                tracing::warn!(
-                    frame = frame_number,
-                    failed_reads = line.failed_reads,
-                    %error,
-                    "no shard split proposed: this node could not read the pending shard changes, \
-                     so it cannot tell how many splits are already due; it reads them again at the \
-                     next frame it leads (another leader may still propose); if the count grows, \
-                     check this node's store"
-                );
+                crate::bounded_warn::note_retry(SPLIT_PENDING_READ, frame_number, Some(&error));
                 return;
             }
         };
@@ -1283,7 +1296,7 @@ impl CoverageMonitor {
 
         let over_limit = crowded.len();
         let mut proposals = 0u64;
-        let mut waiting: Vec<Vec<u8>> = Vec::new();
+        let mut no_room: Vec<(&Vec<u8>, u64)> = Vec::new();
         for (filter, active) in crowded {
             // Per-shard cooldown so we don't re-propose every frame while
             // the previous split works through consensus + materialize. Its
@@ -1295,7 +1308,7 @@ impl CoverageMonitor {
                 continue;
             }
             if room == 0 {
-                waiting.push(filter.clone());
+                no_room.push((filter, active));
                 continue;
             }
             // A shard whose data cannot divide takes no place.
@@ -1329,8 +1342,23 @@ impl CoverageMonitor {
             );
         }
 
-        let longest_wait = line.note_waiting(&waiting, epoch);
-        if !waiting.is_empty() && line.logged_epoch != Some(epoch) {
+        line.waiting_since
+            .retain(|filter, _| no_room.iter().any(|(waits, _)| *waits == filter));
+        if line.logged_epoch == Some(epoch) {
+            return;
+        }
+        // A shard whose data cannot divide waits for nothing. Telling reads the
+        // store, so it is asked only for the line.
+        let waiting: Vec<Vec<u8>> = no_room
+            .into_iter()
+            .filter(|(filter, active)| {
+                let factor = crate::shard_rebalancer::split_factor(*active);
+                self.split_children(filter, *active, factor).is_some()
+            })
+            .map(|(filter, _)| filter.clone())
+            .collect();
+        if !waiting.is_empty() {
+            let longest_wait = line.note_waiting(&waiting, epoch);
             line.logged_epoch = Some(epoch);
             tracing::info!(
                 frame = frame_number,

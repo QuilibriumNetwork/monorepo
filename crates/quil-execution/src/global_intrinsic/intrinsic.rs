@@ -4840,6 +4840,7 @@ impl GlobalIntrinsic {
         // interval ends, also when no further copy arrives.
         super::handoff::superseded::flush_due(frame_number);
         super::storage_beacons::flush_due(frame_number);
+        super::split_seats::flush_due(frame_number);
         #[cfg(feature = "confidential-tokens")]
         super::relay_coverage::flush_due(frame_number);
         #[cfg(feature = "confidential-tokens")]
@@ -6469,6 +6470,8 @@ impl GlobalIntrinsic {
                     return Ok(());
                 }
                 let mut provers = enumerate(&change.parent)?;
+                // Logging only.
+                let mut gained: Vec<super::split_seats::Seat> = Vec::new();
                 let k = change.children.len();
                 tracing::info!(
                     parent = hex::encode(&change.parent),
@@ -6543,7 +6546,7 @@ impl GlobalIntrinsic {
                             ring_key_of(scan, &address, &change.parent),
                             frame_number,
                         );
-                        self.rekey_allocation_with_key(
+                        let moved = self.rekey_allocation_with_key(
                             state,
                             va_disc,
                             &vr_disc,
@@ -6555,7 +6558,12 @@ impl GlobalIntrinsic {
                             frame_number,
                             Some(key),
                         )?;
+                        gained.extend(moved.map(|seat| {
+                            let release = super::prover_release::read_release(&seat);
+                            (address, release)
+                        }));
                     }
+                    super::split_seats::note(frame_number, &change.parent, gained);
                     return Ok(());
                 }
                 let even = frame_number >= super::materialize::unified_tree_cutover_frame();
@@ -6570,7 +6578,7 @@ impl GlobalIntrinsic {
                         reassignment::assign_child_index(address, k)
                     };
                     let new_filter = &change.children[idx];
-                    self.rekey_allocation(
+                    let moved = self.rekey_allocation(
                         state,
                         va_disc,
                         &vr_disc,
@@ -6581,7 +6589,12 @@ impl GlobalIntrinsic {
                         new_filter,
                         frame_number,
                     )?;
+                    gained.extend(moved.map(|seat| {
+                        let release = super::prover_release::read_release(&seat);
+                        (address.clone(), release)
+                    }));
                 }
+                super::split_seats::note(frame_number, &change.parent, gained);
             }
             ShardChangeKind::Merge => {
                 let rings = super::prover_rings::governs(frame_number);
@@ -6899,7 +6912,7 @@ impl GlobalIntrinsic {
         old_filter: &[u8],
         new_filter: &[u8],
         frame_number: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<quil_tries::VectorCommitmentTree>> {
         self.rekey_allocation_with_key(
             state,
             va_disc,
@@ -6915,7 +6928,8 @@ impl GlobalIntrinsic {
     }
 
     /// [`Self::rekey_allocation`], recording `ring_key` on the moved
-    /// allocation (`prover_rings::moved`) when given.
+    /// allocation (`prover_rings::moved`) when given. Returns the moved
+    /// allocation, `None` when there was none to move.
     #[allow(clippy::too_many_arguments)]
     fn rekey_allocation_with_key(
         &self,
@@ -6929,7 +6943,7 @@ impl GlobalIntrinsic {
         new_filter: &[u8],
         frame_number: u64,
         ring_key: Option<super::prover_rings::RingKey>,
-    ) -> Result<()> {
+    ) -> Result<Option<quil_tries::VectorCommitmentTree>> {
         let domain = &GLOBAL_INTRINSIC_ADDRESS[..];
         let old_addr = materialize::allocation_address(pubkey, old_filter)?;
         let new_addr = materialize::allocation_address(pubkey, new_filter)?;
@@ -6943,7 +6957,7 @@ impl GlobalIntrinsic {
                     old_addr = hex::encode(old_addr),
                     "rekey: NO allocation at old_addr via state.get (snapshot miss?) — NOTHING moved"
                 );
-                return Ok(());
+                return Ok(None);
             }
         };
 
@@ -6992,7 +7006,7 @@ impl GlobalIntrinsic {
                 reassignment::set_allocation_status(&old_blob, materialize::STATUS_HISTORIC)?;
             state.set(domain, &old_addr, va_disc, frame_number, historic_blob)?;
         }
-        Ok(())
+        Ok(Some(new_tree))
     }
 }
 
@@ -12470,6 +12484,79 @@ mod tests {
                 status_at(&state, &addr_b),
                 Some(STATUS_HISTORIC),
                 "B retired to Historic after merge-back"
+            );
+        }
+
+        /// Under committee sessions a split counts the seat each prover gains,
+        /// with the release its allocation records.
+        #[test]
+        fn a_split_counts_the_seats_it_moves() {
+            use crate::global_intrinsic::{prover_release, split_seats};
+            use quil_types::consensus::{CommitteeHandoffPolicy, LegacyHistory};
+            let store = Arc::new(crate::hypergraph_state::InMemoryHypergraphStore::new());
+            let crdt = Arc::new(HypergraphCrdt::new(store, Arc::new(StubProver)));
+            let state = HypergraphState::new(crdt.clone());
+            let va = vertex_adds_discriminator().unwrap();
+            let app = crate::domains::QUIL_TOKEN.to_vec();
+            let parent = quil_forest::encode_shard_bit_path(&app, &[false; 6]);
+            let child = |last: bool| {
+                let path = [false, false, false, false, false, false, last];
+                quil_forest::encode_shard_bit_path(&app, &path)
+            };
+            let current = prover_release::Release::current();
+            let mut expected = Vec::new();
+            for (key, release) in [(0xAAu8, Some(current)), (0xBB, None)] {
+                let pubkey = vec![key; 897];
+                let prover = prover_address_from_pubkey(&pubkey).unwrap();
+                let mut allocation = create_allocation_vertex_tree(&prover, &parent, 1).unwrap();
+                if let Some(release) = &release {
+                    prover_release::write_release(&mut allocation, release).unwrap();
+                }
+                let active = reassignment::set_allocation_status(
+                    &vertex_tree_to_blob(&allocation),
+                    STATUS_ACTIVE,
+                )
+                .unwrap();
+                let record = create_prover_vertex_tree(&pubkey, 100).unwrap();
+                for (address, blob) in [
+                    (prover, vertex_tree_to_blob(&record)),
+                    (allocation_address(&pubkey, &parent).unwrap(), active),
+                ] {
+                    state
+                        .set(&GLOBAL_INTRINSIC_ADDRESS[..], &address, &va, 1, blob)
+                        .unwrap();
+                }
+                expected.push((prover.to_vec(), release));
+            }
+            state.commit().unwrap();
+            crdt.commit(1).unwrap();
+
+            let previous = quil_types::consensus::committee_handoff_policy();
+            quil_types::consensus::set_committee_handoff_policy(Some(CommitteeHandoffPolicy {
+                activation_frame: 1,
+                chain_id: [0; 32],
+                legacy_history: LegacyHistory::Discard,
+                membership_boundary_frame: u64::MAX,
+                first_session_boundary_frame: u64::MAX,
+            }));
+            let change = quil_types::store::PendingShardChange {
+                kind: quil_types::store::ShardChangeKind::Split,
+                parent: parent.clone(),
+                children: vec![child(false), child(true)],
+                effective_epoch: 2,
+                proposed_frame: 1,
+            };
+            let moved = GlobalIntrinsic::new(Arc::new(AcceptAll))
+                .with_hypergraph(crdt)
+                .reassign_shard_allocations(&state, &va, &change, 1440, None);
+            quil_types::consensus::set_committee_handoff_policy(previous);
+            moved.unwrap();
+            let mut counted = split_seats::counted(&parent);
+            counted.sort();
+            expected.sort();
+            assert_eq!(
+                counted, expected,
+                "SEATS-RINGS: the seats a split moved are not counted"
             );
         }
     }

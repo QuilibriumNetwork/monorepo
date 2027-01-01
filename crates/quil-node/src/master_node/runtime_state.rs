@@ -144,8 +144,57 @@ where
     }
 }
 
+/// The coverage thresholds of `network`, with the overrides a test network
+/// sets in the environment `var` reads. Mainnet takes none: each changes which
+/// shards an archive splits or merges there.
+///
+/// - `QUIL_SPLIT_MAX_PROVERS`: a shard with more Active provers than this
+///   splits. A localnet fields fewer than the default.
+/// - `QUIL_MIN_PROVERS`: a pair merges when both shards have fewer Active
+///   provers than this. The default is above anything a localnet fields, so a
+///   fresh split would merge straight back, and a restart makes every shard
+///   look starved for a couple of epochs; 0 stops merges.
+/// - `QUIL_MAX_SPLITS_PER_EPOCH`: the splits one epoch may hold, more than a
+///   localnet's few shards reach.
+fn coverage_thresholds(
+    network: u8,
+    var: impl Fn(&str) -> Option<String>,
+) -> quil_engine::coverage::CoverageThresholds {
+    let mut thresholds = quil_engine::coverage::CoverageThresholds::mainnet();
+    for (name, value) in [
+        ("QUIL_SPLIT_MAX_PROVERS", &mut thresholds.max_provers),
+        ("QUIL_MIN_PROVERS", &mut thresholds.min_provers),
+        (
+            "QUIL_MAX_SPLITS_PER_EPOCH",
+            &mut thresholds.max_splits_per_epoch,
+        ),
+    ] {
+        let Some(set) = var(name).and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        if network == 0 {
+            tracing::warn!(
+                name,
+                set,
+                used = *value,
+                "a shard split or merge override is ignored on mainnet: it is for test networks; \
+                 remove it from this node's environment"
+            );
+            continue;
+        }
+        tracing::warn!(
+            name,
+            set,
+            "shard split or merge override active (test networks only)"
+        );
+        *value = set;
+    }
+    thresholds
+}
+
 pub(crate) fn init(
     sup: &mut Supervisor<anyhow::Error>,
+    network: u8,
     consensus_participant: bool,
     hg_store: Arc<quil_store::RocksHypergraphStore>,
     shard_engines: Arc<
@@ -192,62 +241,7 @@ pub(crate) fn init(
     let prover_only_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let global_event_distributor: Arc<dyn quil_types::consensus::EventDistributor> =
         Arc::new(quil_engine::event_distributor::InMemoryEventDistributor::new());
-    // Coverage thresholds. Mainnet defaults (max_provers=32) never trip the
-    // shard-split rebalance trigger on a small localnet (a handful of provers),
-    // so splits can't be exercised locally. DEV/localnet ONLY: `QUIL_SPLIT_MAX_PROVERS`
-    // lowers the split trigger's `max_provers` so a shard with more Active provers
-    // than the override proposes a split (→ ShardSplitEligible → orchestrator op →
-    // PendingShardChange → epoch-aligned flip at E+2). Env-gated exactly like
-    // `QUIL_EPOCH_LENGTH_FRAMES` — mainnet never sets it, so mainnet is untouched.
-    let coverage_thresholds = {
-        let mut t = quil_engine::coverage::CoverageThresholds::mainnet();
-        if let Some(n) = std::env::var("QUIL_SPLIT_MAX_PROVERS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            tracing::warn!(
-                max_provers = n,
-                "QUIL_SPLIT_MAX_PROVERS override active (dev/localnet only) — shards with more \
-                 than this many Active provers will propose a split"
-            );
-            t.max_provers = n;
-        }
-        // DEV/localnet ONLY: `QUIL_MIN_PROVERS` lowers the MERGE trigger's
-        // `min_provers`. A merge fires when BOTH halves of a pair look starved
-        // (`active_count < min_provers`), and the mainnet default of 6 is above
-        // anything a localnet fields — so a freshly split shard is merged straight
-        // back, and worse, a restart makes every shard look starved for a couple of
-        // epochs while allocations re-activate. Setting this to 0 makes the trigger
-        // unreachable (`active_count >= 0` always), which is what lets a localnet
-        // HOLD a split topology long enough to test anything on it. Env-gated
-        // exactly like `QUIL_SPLIT_MAX_PROVERS` — mainnet never sets it.
-        if let Some(n) = std::env::var("QUIL_MIN_PROVERS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            tracing::warn!(
-                min_provers = n,
-                "QUIL_MIN_PROVERS override active (dev/localnet only) — shard pairs with \
-                 fewer than this many Active provers each will propose a merge"
-            );
-            t.min_provers = n;
-        }
-        // DEV/localnet ONLY: `QUIL_MAX_SPLITS_PER_EPOCH` lowers the number of
-        // splits one epoch may hold, which a localnet's few shards never reach.
-        // Env-gated exactly like `QUIL_SPLIT_MAX_PROVERS` — mainnet never sets it.
-        if let Some(n) = std::env::var("QUIL_MAX_SPLITS_PER_EPOCH")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            tracing::warn!(
-                max_splits_per_epoch = n,
-                "QUIL_MAX_SPLITS_PER_EPOCH override active (dev/localnet only) — at most this \
-                 many splits are proposed for one epoch"
-            );
-            t.max_splits_per_epoch = n;
-        }
-        t
-    };
+    let coverage_thresholds = coverage_thresholds(network, |name| std::env::var(name).ok());
     let coverage_monitor = Arc::new(quil_engine::coverage::CoverageMonitor::new(
         prover_registry.clone() as Arc<dyn quil_types::consensus::ProverRegistry>,
         global_event_distributor.clone(),
@@ -452,6 +446,37 @@ mod tests {
     use crate::util::log_capture::Capture;
     use quil_engine::message_collector::{Refusal, SubmitOutcome};
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// The thresholds of `network` with every override set to `value`, as
+    /// (max provers, min provers, splits an epoch).
+    fn overridden(network: u8, value: &str) -> (u64, u64, u64) {
+        let set = coverage_thresholds(network, |_| Some(value.to_string()));
+        (set.max_provers, set.min_provers, set.max_splits_per_epoch)
+    }
+
+    /// An override left in a mainnet archive's environment stopped its splits
+    /// at 0 and lifted the cap at 1000.
+    #[test]
+    fn mainnet_takes_no_coverage_override() {
+        let capture = Capture::default();
+        let _guard = capture.install();
+        let mainnet = quil_engine::coverage::CoverageThresholds::mainnet();
+        let mainnet = (
+            mainnet.max_provers,
+            mainnet.min_provers,
+            mainnet.max_splits_per_epoch,
+        );
+        for value in ["0", "1000"] {
+            assert_eq!(
+                overridden(0, value),
+                mainnet,
+                "MAINNET-OVERRIDE: {value} changed a mainnet threshold"
+            );
+            let set = value.parse().unwrap();
+            assert_eq!(overridden(1, value), (set, set, set), "a test network");
+        }
+        assert_eq!(overridden(1, "many"), mainnet, "not a number");
+    }
 
     const CORRUPT: &str =
         "Corruption: block checksum mismatch: stored = 1, computed = 2, type = 1 in \
