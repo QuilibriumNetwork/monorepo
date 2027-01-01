@@ -4618,6 +4618,9 @@ pub struct AppConsensusEngine {
     unrewindable_fence: UnrewindableFenceBlock,
     /// The re-anchor at the session fence this shard owes, and its pacing.
     fence_reanchor: FenceReanchor,
+    /// The cursor at the last refused start, and since when it has stood
+    /// ([`Self::watch_head_at_tip`]).
+    refused_at: Option<(u64, std::time::Instant)>,
     /// The propose/vote gate while it stays shut at the shard's committed
     /// tip ([`Self::reopen_at_tip`]).
     tip_gate: crate::tip_gate::TipGate,
@@ -5012,6 +5015,7 @@ impl AppConsensusEngine {
             global_anchor_source: None,
             unrewindable_fence: UnrewindableFenceBlock::default(),
             fence_reanchor: FenceReanchor::default(),
+            refused_at: None,
             tip_gate: crate::tip_gate::TipGate::default(),
             replay_mismatch: ReplayMismatch::default(),
             proof_wait: None,
@@ -13803,12 +13807,60 @@ impl AppConsensusEngine {
             Ok(_) => self.observe_consensus_phase(),
             Err(error) => self.report_start_refused(error),
         }
+        self.watch_head_at_tip(result.as_ref().err(), std::time::Instant::now());
         self.step_seat_prewarm(
             result.is_ok(),
             crate::admission_verify::global(),
             std::time::Instant::now(),
         );
         result
+    }
+
+    /// Warn, bounded, when the head of a start refused with `refusal` is not
+    /// one GLOBAL's executed frames vouch for: at once when this worker's
+    /// state is built on another frame at GLOBAL's executed tip than the one
+    /// it executed; for a head above that tip that no certificate proves, only
+    /// once starts have been refused on the same state for
+    /// [`UNPROVEN_HEAD_WARN_AFTER`], since the session's next frame looks the
+    /// same until GLOBAL executes it. Changes nothing. Not after a start that
+    /// passed, for a worker outside the committee, nor for one whose shard is
+    /// being re-anchored.
+    fn watch_head_at_tip(&mut self, refusal: Option<&QuilError>, now: std::time::Instant) {
+        let cursor = self.last_materialized_frame;
+        let Some(refusal) = refusal else {
+            self.refused_at = None;
+            return;
+        };
+        if self.refused_at.is_none_or(|(at, _)| at != cursor) {
+            self.refused_at = Some((cursor, now));
+        }
+        let Some(global) = self.global_hypergraph.as_ref() else {
+            return;
+        };
+        if quil_types::consensus::committee_handoff_policy().is_none()
+            || self.start_context.not_seated.is_some()
+            || self.fence_reanchor.marker.flatten().is_some()
+        {
+            return;
+        }
+        let clock = self.clock_store.as_ref();
+        let head = match crate::app_handoff::head_at_tip(global, clock, &self.filter, cursor) {
+            Ok(Some(head)) => head,
+            Ok(None) => return,
+            Err(error) => {
+                debug!(core_id = self.core_id, filter = hex::encode(&self.filter), %error,
+                    "could not compare the shard head with GLOBAL's executed tip");
+                return;
+            }
+        };
+        let stood = self.refused_at.map_or(Duration::ZERO, |(_, since)| {
+            now.saturating_duration_since(since)
+        });
+        if head.row == crate::app_handoff::RowAtTip::Differs
+            || (head.unproven && stood >= UNPROVEN_HEAD_WARN_AFTER)
+        {
+            crate::app_handoff::report_head_at_tip(&self.filter, &head, stood, refusal);
+        }
     }
 
     /// Record a refused start in this worker's execution report, as the
@@ -17426,6 +17478,11 @@ fn bootstrap_frame_route(
 /// A consensus start refused while the shard owes a re-anchor at its
 /// session fence ([`crate::app_handoff::ReanchorMarker`]).
 const REANCHOR_IN_PROGRESS: &str = "shard re-anchor from an archive is in progress";
+
+/// How long starts are refused on the same state before a head no certificate
+/// proves is warned about: GLOBAL executes a session's next frame well within
+/// it.
+const UNPROVEN_HEAD_WARN_AFTER: Duration = bounded_warn::WARN_REPEAT;
 
 /// A consensus start refused because this worker's store lacks the frame
 /// its journal starts from ([`genesis_frame_missing`]).
@@ -39924,6 +39981,56 @@ mod tests {
             frames.push(frame);
         }
         frames
+    }
+
+    /// A member that holds another frame above its cursor than the network's
+    /// there catches up over it by archive replay.
+    #[tokio::test]
+    async fn archive_replay_replaces_another_frame_held_above_the_cursor() {
+        let filter = quil_execution::domains::QUIL_TOKEN.to_vec();
+        let (events, _received) = mpsc::unbounded_channel();
+        let (mut engine, clock) = engine_with_clock(events);
+        let mut frames = three_linked_frames(&engine, &filter).await;
+        let shard = quil_types::store::ShardKey {
+            l1: quil_hypergraph::addressing::get_bloom_filter_indices(&filter, 256, 3),
+            l2: quil_execution::domains::QUIL_TOKEN,
+        };
+        let roots: Vec<Vec<u8>> = [
+            ("vertex", "adds"),
+            ("vertex", "removes"),
+            ("hyperedge", "adds"),
+            ("hyperedge", "removes"),
+        ]
+        .iter()
+        .map(|(set, phase)| {
+            let hypergraph = engine.hypergraph.as_ref().unwrap();
+            let root = hypergraph.compute_shard_root(set, phase, &shard);
+            if root.is_empty() {
+                vec![0; if hypergraph.has_forest() { 32 } else { 64 }]
+            } else {
+                root
+            }
+        })
+        .collect();
+        for frame in &mut frames {
+            frame.header.as_mut().unwrap().state_roots = roots.clone();
+        }
+        engine
+            .replay_archive_frame_with(frames[0].clone(), None, |_| Ok(true))
+            .await
+            .unwrap();
+        let other = bootstrap_frame(filter.clone(), 3, vec![0x99; 32], vec![0x98; 32]);
+        engine.commit_shard_clock_head(&other, 3).unwrap();
+        assert_eq!(engine.last_materialized_frame, 1);
+        for frame in &frames[1..] {
+            engine
+                .replay_archive_frame_with(frame.clone(), None, |_| Ok(true))
+                .await
+                .unwrap();
+        }
+        assert_eq!(engine.last_materialized_frame, 3);
+        let held = clock.get_shard_clock_frame(&filter, 3, false).unwrap();
+        assert_eq!(held.header.unwrap().output, vec![3; 32]);
     }
 
     /// The finalized frame's clock writes end their condition only once both
