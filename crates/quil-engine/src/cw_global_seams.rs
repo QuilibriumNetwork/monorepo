@@ -2155,6 +2155,11 @@ impl FrameSink for GlobalSeamSink {
         };
         self.transport.deliver(CW_BLOCK_CHANNEL, to, bytes);
     }
+
+    fn propose(&self, view: u64, _digest: Digest, bytes: Vec<u8>) {
+        self.transport
+            .deliver_proposal(view, self.peers.to_vec(), bytes);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2772,6 +2777,12 @@ pub trait GlobalConsensusTransport: Send + Sync + 'static {
     /// Deliver a simplex message on `channel` (0=vote, 1=certificate,
     /// 2=resolver) to `recipients` over `:8340`.
     fn deliver(&self, channel: u64, recipients: Vec<FalconPublicKey>, bytes: Vec<u8>);
+
+    /// Deliver this node's own block of `view` to `recipients`; the node's
+    /// transport logs how many of them it reached.
+    fn deliver_proposal(&self, _view: u64, recipients: Vec<FalconPublicKey>, bytes: Vec<u8>) {
+        self.deliver(CW_BLOCK_CHANNEL, recipients, bytes);
+    }
 }
 
 /// The node's handle to the running simplex-backed global consensus. On each

@@ -49,6 +49,10 @@ impl GlobalConsensusTransport for Cw8340Transport {
         // a subset of that, so a full send is a safe superset.
         self.publisher.submit_cw_channel(channel, bytes);
     }
+
+    fn deliver_proposal(&self, view: u64, _recipients: Vec<FalconPublicKey>, bytes: Vec<u8>) {
+        self.publisher.submit_cw_proposal(view, bytes);
+    }
 }
 
 /// Routes demuxed inbound `:8340` messages into the engine's channels.

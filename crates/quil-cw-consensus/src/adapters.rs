@@ -1686,6 +1686,11 @@ pub trait FrameSink: Send + Sync + 'static {
     /// Broadcast the frame `bytes` (identified by `digest`) to `recipients`
     /// (`All` on initial propose; a subset when forwarding to lagging peers).
     fn broadcast(&self, digest: Digest, bytes: Vec<u8>, recipients: Recipients<FalconPublicKey>);
+
+    /// Broadcast this node's own proposal of `view` to every peer.
+    fn propose(&self, _view: u64, digest: Digest, bytes: Vec<u8>) {
+        self.broadcast(digest, bytes, Recipients::All);
+    }
 }
 
 /// Observes consensus outcomes — the `Reporter` behind consensus. In the node
@@ -2322,21 +2327,22 @@ impl<Sk: FrameSink> Relay for FalconRelay<Sk> {
         // this node verified: another member can deliver a different body
         // under the digest ahead of the leader's, and the first one held may
         // be that body.
-        let (bytes, recipients) = match plan {
-            Plan::Propose { .. } => (self.store.get(&payload), Recipients::All),
-            Plan::Forward { recipients, .. } => (
-                self.store
-                    .get_with_verification(&payload)
-                    .and_then(|(bytes, verified)| verified.then_some(bytes)),
-                recipients,
-            ),
-        };
-        let Some(bytes) = bytes else {
-            // We don't hold the block (shouldn't happen for our own proposal),
-            // or no verified body to forward: nothing to ship.
-            return Feedback::Closed;
-        };
-        self.sink.broadcast(payload, bytes, recipients);
+        // Without a block (shouldn't happen for our own proposal), or a
+        // verified body to forward, there is nothing to ship.
+        match plan {
+            Plan::Propose { round } => {
+                let Some(bytes) = self.store.get(&payload) else {
+                    return Feedback::Closed;
+                };
+                self.sink.propose(round.view().get(), payload, bytes);
+            }
+            Plan::Forward { recipients, .. } => {
+                let Some((bytes, true)) = self.store.get_with_verification(&payload) else {
+                    return Feedback::Closed;
+                };
+                self.sink.broadcast(payload, bytes, recipients);
+            }
+        }
         Feedback::Ok
     }
 }
@@ -3543,6 +3549,37 @@ mod block_store_seal_tests {
         store.seal(block, b"leader".to_vec());
         assert!(matches!(relay.broadcast(block, forward()), Feedback::Ok));
         assert_eq!(*sink.0.lock(), vec![b"leader".to_vec()]);
+    }
+
+    /// Only this node's own proposal reaches the sink as one, with its view:
+    /// a forwarded block is another leader's.
+    #[test]
+    fn only_an_own_proposal_is_shipped_with_its_view() {
+        use commonware_consensus::types::{Epoch, Round, View};
+        #[derive(Default)]
+        struct Shipped(Mutex<Vec<Option<u64>>>);
+        impl FrameSink for Shipped {
+            fn broadcast(&self, _: Digest, _: Vec<u8>, _: Recipients<FalconPublicKey>) {
+                self.0.lock().push(None);
+            }
+            fn propose(&self, view: u64, _: Digest, _: Vec<u8>) {
+                self.0.lock().push(Some(view));
+            }
+        }
+        let store = BlockStore::new();
+        let block = digest(9);
+        store.seal(block, b"own".to_vec());
+        let sink = Arc::new(Shipped::default());
+        let mut relay = FalconRelay::new(sink.clone(), store);
+        let round = Round::new(Epoch::new(0), View::new(7));
+        relay.broadcast(block, Plan::Propose { round });
+        let recipients = Recipients::Some(Vec::new());
+        relay.broadcast(block, Plan::Forward { round, recipients });
+        assert_eq!(
+            *sink.0.lock(),
+            [Some(7), None],
+            "OWN PROPOSAL UNMARKED: the sink cannot tell the leader's own send"
+        );
     }
 }
 
