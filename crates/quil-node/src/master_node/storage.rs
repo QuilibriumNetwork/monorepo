@@ -13,6 +13,15 @@ pub(crate) struct StorageHandles {
     pub hg_store: Arc<quil_store::RocksHypergraphStore>,
 }
 
+/// Where the node's store is.
+pub(super) fn db_path(config: &quil_config::Config) -> PathBuf {
+    if config.db.path.is_empty() {
+        PathBuf::from(".config/store")
+    } else {
+        PathBuf::from(&config.db.path)
+    }
+}
+
 pub(crate) fn init(
     config: &quil_config::Config,
     archive_mode: bool,
@@ -20,11 +29,7 @@ pub(crate) fn init(
     // ---------------------------------------------------------------
     // 1. Open database
     // ---------------------------------------------------------------
-    let db_path = if config.db.path.is_empty() {
-        PathBuf::from(".config/store")
-    } else {
-        PathBuf::from(&config.db.path)
-    };
+    let db_path = db_path(config);
 
     // Detect the on-disk store format BEFORE we let RocksDB touch the
     // path. The Go node wrote Pebble; the Rust node writes RocksDB.

@@ -174,6 +174,7 @@ async fn forwarded_escrow_scan_preserves_pages_and_rejects_changed_snapshot() {
                         snapshot_id: id.map(Vec::from).unwrap_or_default(),
                         after: after.map(Vec::from).unwrap_or_default(),
                         max_coins,
+                        omit_bodies: false,
                     }))
                     .await
                     .ok()?
@@ -357,6 +358,7 @@ async fn a_forwarded_coin_scan_asks_the_peer_for_the_wallets_page_size() {
                             snapshot_id: id.map(Vec::from).unwrap_or_default(),
                             after: after.map(Vec::from).unwrap_or_default(),
                             max_coins,
+                            omit_bodies: false,
                         }))
                         .await
                         .map_err(|status| status.message().to_string())?
@@ -449,4 +451,88 @@ async fn snapshot_bootstrap_cursor_survives_gathering_and_peer_mapping() {
         .into_inner();
     assert_eq!(forwarded.coins.len(), 64);
     assert_eq!(forwarded.change_cursor, page.change_cursor);
+}
+
+/// The page after coin `after` (0: the first), through the handler peers ask.
+async fn coin_page_of(after: u8, omit_bodies: bool) -> global::ListShardCoinsResponse {
+    let archive = AppShardRpcServer::with_provider(Arc::new(NoFrames))
+        .with_coin_scan(Arc::new(Coins), Arc::new(|_| true));
+    let (snapshot_id, after) = match after {
+        0 => Default::default(),
+        after => (vec![8; 32], coin_address(after).to_vec()),
+    };
+    archive
+        .list_shard_coins(Request::new(global::ListShardCoinsRequest {
+            domain: DOMAIN.to_vec(),
+            snapshot_id,
+            after,
+            max_coins: 64,
+            omit_bodies,
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+/// A list names what the full page holds, in under 64 bytes a coin beside
+/// the page's root record.
+#[tokio::test]
+async fn a_list_page_is_the_full_page_without_bodies() {
+    use prost::Message;
+    for (after, coins) in [(0, 64), (64, 36)] {
+        let list = coin_page_of(after, true).await;
+        let mut full = coin_page_of(after, false).await;
+        assert_eq!(list.coins.len(), coins);
+        for coin in &mut full.coins {
+            coin.owner.clear();
+            coin.commitment.clear();
+            coin.memo.clear();
+        }
+        full.bodies_omitted = true;
+        assert!(list == full, "a list that is not its full page's");
+        assert_eq!(list.root_record.len(), ROOT_RECORD_BYTES);
+        let bytes = list.encoded_len();
+        println!("a list page of {coins} coins: {bytes} bytes");
+        assert!(bytes < 9_000, "a list page of {bytes} bytes");
+        let entry = list.coins.iter().map(|coin| coin.encoded_len() + 2).max();
+        assert!(entry < Some(64), "a listed coin of {entry:?} bytes");
+    }
+}
+
+/// A request of an older node, which has no such field, gets the answer an
+/// archive gave before there were lists.
+#[tokio::test]
+async fn a_request_without_the_list_field_gets_the_full_page_unchanged() {
+    use prost::Message;
+    let mut coins = Vec::new();
+    let mut last = None;
+    while coins.len() < 64 {
+        let page = Coins.coin_page(&DOMAIN, None, last.as_ref()).unwrap();
+        let page = page.unwrap();
+        last = page.cursor;
+        coins.extend(page.coins.into_iter().map(|coin| global::ShardCoin {
+            address: coin.address.to_vec(),
+            frame_number: coin.frame_number,
+            position: coin.position,
+            owner: coin.owner,
+            commitment: coin.commitment,
+            memo: coin.memo,
+        }));
+    }
+    let first = Coins.coin_page(&DOMAIN, None, None).unwrap().unwrap();
+    let before = global::ListShardCoinsResponse {
+        network: first.network.to_vec(),
+        snapshot_id: first.snapshot_id.to_vec(),
+        root_record: first.root_record,
+        coins,
+        cursor: last.unwrap().to_vec(),
+        has_more: true,
+        change_cursor: first.change_cursor,
+        ..Default::default()
+    };
+    let answer = coin_page_of(0, false).await;
+    assert!(
+        answer.encode_to_vec() == before.encode_to_vec(),
+        "other bytes than before"
+    );
 }

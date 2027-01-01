@@ -312,7 +312,12 @@ fn interface_bytes(dev: &str, name: &str) -> Option<Moved> {
 }
 
 /// The line of the wallet coin scans peers paged here in one interval.
-fn log_scans(scans: &ScanReport, snapshots_evicted: u64, interval: Duration) {
+fn log_scans(
+    scans: &ScanReport,
+    busiest_starter_build: Option<String>,
+    snapshots_evicted: u64,
+    interval: Duration,
+) {
     info!(
         interval_s = interval.as_secs(),
         pages_wait = scans.pages_wait,
@@ -340,17 +345,29 @@ fn log_scans(scans: &ScanReport, snapshots_evicted: u64, interval: Duration) {
         delay_max_s = scans.delay_max.as_secs_f32(),
         callers_delayed = scans.callers_delayed,
         unpaced_pages = scans.unpaced_pages,
+        unfinished_pages = scans.unfinished_pages,
+        one_page_scans = scans.one_page_scans,
+        body_pages = scans.body_pages,
+        omitted_bytes = scans.omitted_bytes,
+        busiest_starter_build,
         "wallet coin scans peers paged here; with pages_wait false (p2p.streamScanPacing: \
          count) the delays estimate what pages past a peer's budget would have waited, and \
          nothing waited; delay_s adds them up and delay_max_s is the longest of one page; \
          scans_expired outlived their snapshot and must restart, as must those \
          of snapshots_evicted, released for newer scans; unpaced_pages never wait, for want of \
-         room or of a scan's size or age"
+         room or of a scan's size or age; unfinished_pages were paged by scans that never ended, \
+         one_page_scans of which stopped after one page; body_pages fetched coins that a list \
+         named, and lists left omitted_bytes out; busiest_starter_build is the release of the \
+         peer that started the most scans, where it states one"
     );
 }
 
 /// Logs each interval's traffic, and what `scans` counted, until dropped.
-pub async fn run(scans: Option<Arc<ScanPacer>>) -> anyhow::Result<()> {
+/// `build_of` gives the release a peer states.
+pub async fn run(
+    scans: Option<Arc<ScanPacer>>,
+    build_of: impl Fn(&[u8]) -> Option<String>,
+) -> anyhow::Result<()> {
     let mut before = read_interface().await;
     let mut since = Instant::now();
     loop {
@@ -370,7 +387,8 @@ pub async fn run(scans: Option<Arc<ScanPacer>>) -> anyhow::Result<()> {
             .and_then(|(now, before)| now.since(before));
         report.log(since.elapsed(), carried);
         if let Some(paged) = paged {
-            log_scans(&paged, evicted, since.elapsed());
+            let build = (paged.busiest_starter).and_then(|peer| build_of(&peer.to_bytes()));
+            log_scans(&paged, build, evicted, since.elapsed());
         } else if evicted > 0 {
             info!(
                 snapshots_evicted = evicted,

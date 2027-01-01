@@ -136,6 +136,8 @@ pub(crate) struct EffectiveConfig {
     /// The free space storage labels leave, in GiB; 0 for a tenth of
     /// their filesystem.
     pub storage_labels_floor_gib: u64,
+    /// Coin bodies kept between forwarded wallet scans, in MiB; 0 for none.
+    pub coin_body_cache_mib: u64,
     pub log_files: bool,
     pub stderr_level: &'static str,
     pub log_max_size_mb: i32,
@@ -284,6 +286,7 @@ impl EffectiveConfig {
             disk_warn_pct: config.db.warn_percentage,
             disk_terminate_pct: config.db.terminate_percentage,
             storage_labels_floor_gib: config.db.storage_labels_floor_gib.unwrap_or(0),
+            coin_body_cache_mib: config.db.coin_body_cache_bytes() >> 20,
             log_files,
             stderr_level: config.logger.stderr_level(),
             log_max_size_mb: log_max_size,
@@ -361,6 +364,7 @@ impl EffectiveConfig {
             disk_warn_pct = self.disk_warn_pct,
             disk_terminate_pct = self.disk_terminate_pct,
             storage_labels_floor_gib = self.storage_labels_floor_gib,
+            coin_body_cache_mib = self.coin_body_cache_mib,
             log_files = self.log_files,
             stderr_level = self.stderr_level,
             log_max_size_mb = self.log_max_size_mb,

@@ -1040,6 +1040,11 @@ message ListShardCoinsRequest {
   // As node.pb ListCoinsRequest.max_coins: a node forwarding a wallet's scan
   // passes on the page size it serves the wallet.
   uint32 max_coins = 4;
+  // Leave owner, commitment and memo out of each coin: a node that keeps
+  // verified bodies asks for the list and fetches what it lacks. A page then
+  // is about 8 KB, most of it the root record. A peer without the field sends
+  // whole coins; coin escrow pages ignore it.
+  bool omit_bodies = 5;
 }
 
 // Mirrors node.pb ConfidentialCoin; node.proto imports global.proto, so the
@@ -1078,6 +1083,8 @@ message ListShardCoinsResponse {
   bool has_more = 6;
   // Same snapshot watermark as ListCoins; empty if incremental discovery is unavailable.
   bytes change_cursor = 7;
+  // The coins carry address, frame and position only, as omit_bodies asked.
+  bool bodies_omitted = 8;
 }
 
 message SendMessage {

@@ -38,6 +38,7 @@ fn page_after(coin: u64, snapshot: Id, entries: u64) -> global::ListShardCoinsRe
         snapshot_id: if first { Vec::new() } else { snapshot.to_vec() },
         after: if first { Vec::new() } else { id(coin).to_vec() },
         max_coins: entries as u32,
+        omit_bodies: false,
     }
 }
 
@@ -70,6 +71,7 @@ async fn scan(
             total: Some(coins),
             bytes: page * COIN_BYTES,
             has_more: read < coins,
+            omitted: 0,
         };
         turn.served(page, |_| Some(SCAN_MAX_AGE - began.elapsed()));
     }
@@ -174,6 +176,7 @@ async fn abandon_a_scan(pacer: &Arc<ScanPacer>) {
         total: Some(COINS),
         bytes: 8 * COIN_BYTES,
         has_more: true,
+        omitted: 0,
     };
     turn.served(page, |_| Some(SCAN_MAX_AGE));
 }
@@ -191,7 +194,7 @@ async fn ask_for_a_stale_page(pacer: &Arc<ScanPacer>, kept: bool) {
     let held = holds(pacer, ABANDONED);
     assert_eq!(held, kept, "premise: whether the scan is pruned");
     let turn = pacer.turn(visitor(1), &page_after(8, ABANDONED, 8)).await;
-    turn.answered(&Err(Status::unavailable("expired")), |_| None);
+    turn.answered(&Err(Status::unavailable("expired")), 0, |_| None);
 }
 
 /// A caller scanning on a schedule makes up for the waits while it is idle,
@@ -295,6 +298,7 @@ async fn an_older_scans_pages_use_up_the_waits(older: Older, takes: Duration, ga
                     total: Some(COINS),
                     bytes: COIN_BYTES,
                     has_more: true,
+                    omitted: 0,
                 };
                 turn.served(page, |_| {
                     (older == Older::Paceable).then(|| SCAN_MAX_AGE - began.elapsed())
@@ -620,6 +624,7 @@ async fn bytes_are_reported_by_caller() {
         total: Some(COINS),
         bytes: 8 * COIN_BYTES,
         has_more: true,
+        omitted: 0,
     };
     first.served(page, |_| Some(Duration::from_secs(10)));
     let one = pacer.take(&Traffic::new()).unwrap();
@@ -629,7 +634,7 @@ async fn bytes_are_reported_by_caller() {
     // No caller takes a page, and that scan expires.
     tokio::time::advance(Duration::from_secs(10)).await;
     let turn = pacer.turn(visitor(5), &page_after(8, SNAPSHOT, 8)).await;
-    turn.answered(&Err(Status::unavailable("expired")), |_| None);
+    turn.answered(&Err(Status::unavailable("expired")), 0, |_| None);
     let none = pacer.take(&Traffic::new()).unwrap();
     assert_eq!((none.callers, none.scans_expired), (0, 1));
     assert_eq!(bytes_per_caller(&none), [0; 3], "no caller");
@@ -719,6 +724,7 @@ async fn a_full_table_serves_the_page() {
             total: Some(COINS),
             bytes: 8 * COIN_BYTES,
             has_more: true,
+            omitted: 0,
         };
         turn.served(page, |_| Some(SCAN_MAX_AGE));
     }
@@ -778,12 +784,13 @@ async fn a_scan_cut_at_its_snapshots_age_is_counted() {
         total: Some(COINS),
         bytes: 64 * COIN_BYTES,
         has_more: true,
+        omitted: 0,
     };
     first.served(page, |_| Some(Duration::from_secs(10)));
     for (after, expired) in [(1, 0), (10, 1), (1, 0)] {
         tokio::time::advance(Duration::from_secs(after)).await;
         let turn = pacer.turn(by.clone(), &page_after(64, SNAPSHOT, 64)).await;
-        turn.answered(&Err(Status::unavailable("expired")), |_| None);
+        turn.answered(&Err(Status::unavailable("expired")), 0, |_| None);
         let report = pacer.take(&Traffic::new());
         let counted = report.map_or(0, |report| report.scans_expired);
         assert_eq!(counted, expired, "after {after} s more");
@@ -823,4 +830,63 @@ fn off_has_no_pacer_and_an_unset_budget_is_the_default() {
     assert!(ScanPacer::new(ScanPacing::Off, 0, 0).is_none());
     let pacer = ScanPacer::new(ScanPacing::Count, 0, 0).unwrap();
     assert_eq!(pacer.burst.as_secs_f64().round(), 6.0 * 3600.0);
+}
+
+/// A node that keeps bodies lists 64 coins a page and fetches the few bodies
+/// it lacks: those pages are not the scan's. Another caller leaves its scan
+/// after one page.
+#[tokio::test(start_paused = true)]
+async fn body_pages_and_unfinished_scans_are_counted_apart() {
+    let pacer = no_burst(ScanPacing::Count, 1_000_000);
+    let archive = archive(&pacer, false);
+    let (keeps, leaves) = (peer(false), peer(false));
+    let ask = |by: &PqConnectInfo, request: global::ListShardCoinsRequest| {
+        let mut request = Request::new(request);
+        request.extensions_mut().insert(by.clone());
+        let archive = archive.clone();
+        async move {
+            archive
+                .list_shard_coins(request)
+                .await
+                .unwrap()
+                .into_inner()
+        }
+    };
+    let list = |after| global::ListShardCoinsRequest {
+        omit_bodies: true,
+        ..page_after(after, SNAPSHOT, 64)
+    };
+    let mut sent = 0;
+    for (request, coins) in [
+        (list(0), 64),
+        // The bodies of the list's first and fourth coin.
+        (
+            global::ListShardCoinsRequest {
+                after: Vec::new(),
+                ..page_after(8, SNAPSHOT, 8)
+            },
+            8,
+        ),
+        (page_after(3, SNAPSHOT, 8), 8),
+        (list(64), 36),
+    ] {
+        let page = ask(&keeps, request).await;
+        assert_eq!(page.coins.len(), coins);
+        sent += prost::Message::encoded_len(&page) as u64;
+    }
+    ask(&leaves, page_after(0, SNAPSHOT, 8)).await;
+    ask(&leaves, page_after(0, SNAPSHOT, 8)).await;
+    tokio::time::advance(SCAN_IDLE).await;
+    let report = pacer.take(&Traffic::new()).unwrap();
+    assert_eq!((report.scans_started, report.scans_finished), (3, 1));
+    assert_eq!(report.body_pages, 2);
+    assert_eq!((report.unfinished_pages, report.one_page_scans), (2, 2));
+    assert_eq!(report.busiest_starter, Some(leaves.peer_id));
+    let bodies = COINS * (3648 + 10368 + 1115);
+    let omitted = report.omitted_bytes;
+    assert!(
+        (bodies..bodies + COINS * 16).contains(&omitted),
+        "{omitted}"
+    );
+    assert!(sent < 17 * COIN_BYTES + 12_000, "{sent}");
 }

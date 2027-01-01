@@ -351,7 +351,7 @@ impl AppShardService for AppShardRpcServer {
             _ => None,
         };
         let domain = req.domain.clone();
-        let answer = self
+        let mut answer = self
             .reads
             .list_coins(Request::new(node::ListCoinsRequest {
                 domain: req.domain,
@@ -360,8 +360,19 @@ impl AppShardService for AppShardRpcServer {
                 max_coins: req.max_coins,
             }))
             .await;
+        let mut omitted = 0;
+        if let (true, Ok(page)) = (req.omit_bodies, &mut answer) {
+            let page = page.get_mut();
+            let whole = prost::Message::encoded_len(page);
+            for coin in &mut page.coins {
+                coin.owner = Vec::new();
+                coin.commitment = Vec::new();
+                coin.memo = Vec::new();
+            }
+            omitted = (whole - prost::Message::encoded_len(page)) as u64;
+        }
         if let Some(turn) = turn {
-            turn.answered(&answer, |id| {
+            turn.answered(&answer, omitted, |id| {
                 let domain = domain.as_slice().try_into().ok()?;
                 let coins = self.reads.coin_witness_provider.as_ref()?;
                 coins.coin_scan_remaining(&domain, id)
@@ -387,6 +398,7 @@ impl AppShardService for AppShardRpcServer {
                 .collect(),
             cursor: page.cursor,
             has_more: page.has_more,
+            bodies_omitted: req.omit_bodies,
         }))
     }
 

@@ -29,6 +29,15 @@ pub struct DbConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub storage_labels_floor_gib: Option<u64>,
+    /// MiB of coin bodies a node that forwards wallet scans keeps between
+    /// them, in a store of its own beside the node's (`coinBodyCacheMiB`);
+    /// unset is 2048, about 140,000 coins, and 0 keeps none.
+    #[serde(
+        default,
+        rename = "coinBodyCacheMiB",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub coin_body_cache_mib: Option<u64>,
 }
 
 fn default_worker_path_prefix() -> String {
@@ -57,6 +66,13 @@ impl DbConfig {
         self.storage_labels_floor_gib
             .filter(|&gib| gib > 0)
             .map(|gib| gib.saturating_mul(1 << 30))
+    }
+
+    /// The most bytes of coin bodies kept between forwarded scans; 0 for none.
+    pub fn coin_body_cache_bytes(&self) -> u64 {
+        self.coin_body_cache_mib
+            .unwrap_or(2048)
+            .saturating_mul(1 << 20)
     }
 
     pub fn apply_defaults(&mut self) {
@@ -116,5 +132,16 @@ mod tests {
             let decoded: DbConfig = serde_yaml::from_str(&yaml).unwrap();
             assert_eq!(decoded.storage_labels_floor_bytes(), bytes);
         }
+    }
+
+    #[test]
+    fn the_coin_body_cache_is_2_gib_unless_set_and_0_is_none() {
+        let read = |yaml: &str| serde_yaml::from_str::<DbConfig>(yaml).unwrap();
+        assert_eq!(read("{}").coin_body_cache_bytes(), 2 << 30);
+        assert_eq!(read("coinBodyCacheMiB: 0\n").coin_body_cache_bytes(), 0);
+        let set = read("coinBodyCacheMiB: 64\n");
+        assert_eq!(set.coin_body_cache_bytes(), 64 << 20);
+        let yaml = serde_yaml::to_string(&set).unwrap();
+        assert_eq!(read(&yaml).coin_body_cache_bytes(), 64 << 20);
     }
 }
