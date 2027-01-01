@@ -857,16 +857,14 @@ pub(crate) async fn start(
         crdt.clone(),
     ));
 
-    // Idempotent split/merge emission: report the parents that already have a
-    // staged PendingShardChange so the proposer doesn't re-emit every frame (which
-    // otherwise records a conflicting later-epoch duplicate that overlaps on apply).
+    // Idempotent split/merge emission: report the staged PendingShardChanges so the
+    // proposer doesn't re-emit every frame (which otherwise records a conflicting
+    // later-epoch duplicate that overlaps on apply), and counts those due in one
+    // epoch. A failed read is reported as one: read as "none", it would lift the cap.
     {
         let shards_for_pending = shards_store.clone();
         coverage_monitor.set_pending_change_provider(std::sync::Arc::new(move || {
-            shards_for_pending
-                .all_pending_shard_changes()
-                .map(|v| v.into_iter().map(|c| c.parent).collect())
-                .unwrap_or_default()
+            shards_for_pending.all_pending_shard_changes()
         }));
     }
 

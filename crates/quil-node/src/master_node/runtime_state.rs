@@ -232,6 +232,20 @@ pub(crate) fn init(
             );
             t.min_provers = n;
         }
+        // DEV/localnet ONLY: `QUIL_MAX_SPLITS_PER_EPOCH` lowers the number of
+        // splits one epoch may hold, which a localnet's few shards never reach.
+        // Env-gated exactly like `QUIL_SPLIT_MAX_PROVERS` — mainnet never sets it.
+        if let Some(n) = std::env::var("QUIL_MAX_SPLITS_PER_EPOCH")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            tracing::warn!(
+                max_splits_per_epoch = n,
+                "QUIL_MAX_SPLITS_PER_EPOCH override active (dev/localnet only) — at most this \
+                 many splits are proposed for one epoch"
+            );
+            t.max_splits_per_epoch = n;
+        }
         t
     };
     let coverage_monitor = Arc::new(quil_engine::coverage::CoverageMonitor::new(

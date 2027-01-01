@@ -68,7 +68,30 @@ pub struct CoverageThresholds {
     pub max_provers: u64,
     /// Streak length at which an initial halt is confirmed.
     pub halt_grace_frames: u64,
+    /// Topology changes one epoch may hold before no more splits are proposed
+    /// for it. See [`MAX_SPLITS_PER_EPOCH`].
+    pub max_splits_per_epoch: u64,
 }
+
+/// The most splits a leader lets fall due in one epoch; the parents over it
+/// wait for a later epoch and keep producing. Pending merges count against it,
+/// but no merge is ever refused or delayed by it: a merge repairs coverage.
+///
+/// The size follows from install time. A prover moved to a child installs the
+/// child's tree before it can produce, and a node installs two trees at a time:
+/// at worst 235 s for each tree, already counting two side by side. A node
+/// with a seat on all 17 parents then needs about 67 minutes, well inside an
+/// epoch of about 2.8 hours.
+///
+/// This is a leader-side rule, not a consensus one, and successive leaders can
+/// exceed it. A leader counts the committed changes and its own proposals that
+/// can still commit, not those of other leaders, and which parents it has
+/// already tried is known to it alone. Leaders reading the same state propose
+/// the same parents, which adds nothing; when their views differ, each adds at
+/// most its own 17. So one epoch holds at most 17 splits for each leader whose
+/// proposals are open at the same time: 68 with four archives. Once
+/// committed, the changes close the room for every leader.
+pub const MAX_SPLITS_PER_EPOCH: u64 = 17;
 
 /// Default halt grace window. Sized to cover a full migration cycle
 /// PLUS a complete back-to-back retry if the first attempt fails:
@@ -108,6 +131,7 @@ impl CoverageThresholds {
             min_provers: 6,
             max_provers: 32,
             halt_grace_frames: DEFAULT_HALT_GRACE_FRAMES,
+            max_splits_per_epoch: MAX_SPLITS_PER_EPOCH,
         }
     }
 
@@ -121,6 +145,7 @@ impl CoverageThresholds {
             min_provers,
             max_provers: 32,
             halt_grace_frames: DEFAULT_HALT_GRACE_FRAMES,
+            max_splits_per_epoch: MAX_SPLITS_PER_EPOCH,
         }
     }
 }
@@ -319,6 +344,7 @@ use std::sync::Arc;
 use quil_types::consensus::{
     ControlEvent, ControlEventData, ControlEventType, EventDistributor, ProverRegistry,
 };
+use quil_types::store::PendingShardChange;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -451,8 +477,9 @@ pub struct CoverageMonitor {
     /// proposal is still working through consensus + materialize. Mirrors
     /// Go's `shard_rebalancer` cooldown.
     last_rebalance_frame: Mutex<std::collections::HashMap<Vec<u8>, u64>>,
-    /// Reports the set of shard parents that ALREADY have a staged
-    /// `PendingShardChange` (any effective epoch). The proposer skips these.
+    /// Reports every staged `PendingShardChange` (any effective epoch). The
+    /// proposer skips their parents, and counts them against
+    /// [`CoverageThresholds::max_splits_per_epoch`].
     /// Without it, a split/merge is re-emitted EVERY frame while the parent stays
     /// over/under-crowded — the pending change doesn't relieve the trigger until
     /// its E+2 apply, and the per-node cooldown is defeated by leader rotation. A
@@ -464,6 +491,93 @@ pub struct CoverageMonitor {
     /// Counts the storage leaves a merged shard would have. Unset, no merge is
     /// proposed: an unknown count is not a small one.
     merge_leaf_counter: std::sync::RwLock<Option<MergeLeafCounter>>,
+    /// This node's view of the parents waiting to split. Locked after
+    /// `last_rebalance_frame` where both are held.
+    split_line: Mutex<SplitLine>,
+}
+
+/// Proposals of one split by one leader in one epoch, each a cooldown apart,
+/// before its parent goes behind the others.
+const SPLIT_TRIES: u32 = 2;
+
+/// What one leader remembers about the parents waiting to split.
+#[derive(Default)]
+struct SplitLine {
+    /// Splits this node proposed.
+    proposed: HashMap<Vec<u8>, SplitProposal>,
+    /// The epoch since which this node has seen a parent wait for room.
+    waiting_since: HashMap<Vec<u8>, u64>,
+    /// The epoch the waiting line was last logged for.
+    logged_epoch: Option<u64>,
+    /// Failed reads of the pending changes in a row.
+    failed_reads: u64,
+}
+
+#[derive(Clone, Copy)]
+struct SplitProposal {
+    frame: u64,
+    epoch: u64,
+    tries: u32,
+}
+
+impl SplitProposal {
+    /// Whether the proposal may still commit.
+    fn is_open(&self, frame: u64) -> bool {
+        frame < self.frame + REBALANCE_COOLDOWN_FRAMES
+    }
+}
+
+impl SplitLine {
+    /// Forget the proposals of earlier epochs that can no longer commit.
+    fn keep_recent(&mut self, frame: u64, epoch: u64) {
+        self.proposed
+            .retain(|_, p| p.epoch == epoch || p.is_open(frame));
+        for p in self.proposed.values_mut().filter(|p| p.epoch != epoch) {
+            p.tries = 0;
+        }
+    }
+
+    /// This node's proposals that may still commit and have not yet. Each
+    /// holds its place, or the next frame this node leads would propose as
+    /// many again.
+    fn in_flight(&self, frame: u64, pending: &std::collections::HashSet<&[u8]>) -> u64 {
+        self.proposed
+            .iter()
+            .filter(|(filter, p)| p.is_open(frame) && !pending.contains(filter.as_slice()))
+            .count() as u64
+    }
+
+    fn tries(&self, filter: &[u8]) -> u32 {
+        self.proposed.get(filter).map_or(0, |p| p.tries)
+    }
+
+    fn record(&mut self, filter: &[u8], frame: u64, epoch: u64) {
+        let tries = self.tries(filter) + 1;
+        self.proposed.insert(
+            filter.to_vec(),
+            SplitProposal {
+                frame,
+                epoch,
+                tries,
+            },
+        );
+    }
+
+    /// Note who waits now, and return the longest wait in epochs.
+    fn note_waiting(&mut self, waiting: &[Vec<u8>], epoch: u64) -> u64 {
+        self.waiting_since = waiting
+            .iter()
+            .map(|filter| {
+                let since = self.waiting_since.get(filter).copied().unwrap_or(epoch);
+                (filter.clone(), since)
+            })
+            .collect();
+        self.waiting_since
+            .values()
+            .map(|since| epoch.saturating_sub(*since))
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 /// See [`CoverageMonitor::split_feasibility`]: `(filter, factor) →` per-child
@@ -475,9 +589,10 @@ pub type SplitFeasibilityProvider = Arc<dyn Fn(&[u8], u8) -> Option<Vec<u64>> + 
 /// into two data-bearing halves (the empty-split guard / single leaf).
 pub type SplitProposalProvider = Arc<dyn Fn(&[u8]) -> Option<Vec<Vec<u8>>> + Send + Sync>;
 
-/// See [`CoverageMonitor::pending_change_provider`]: `() →` the set of shard
-/// parents (`ShardInfo`/filter bytes) that already have a staged pending change.
-pub type PendingChangeProvider = Arc<dyn Fn() -> std::collections::HashSet<Vec<u8>> + Send + Sync>;
+/// See [`CoverageMonitor::pending_change_provider`]: `() →` the staged pending
+/// changes, or an error when this node cannot read them.
+pub type PendingChangeProvider =
+    Arc<dyn Fn() -> quil_types::error::Result<Vec<PendingShardChange>> + Send + Sync>;
 
 /// See [`CoverageMonitor::set_merge_leaf_counter`]: `(parent, children,
 /// frame)` to the merged shard's storage leaves, `None` when they are more
@@ -491,6 +606,12 @@ pub type MergeLeafCounter = Arc<
 /// Frames to wait before re-proposing a split/merge for the same shard, or
 /// judging again a merge that was refused.
 const REBALANCE_COOLDOWN_FRAMES: u64 = 30;
+// A split or merge op that has not committed within its freshness window never
+// will, so a proposal past its cooldown needs no place any more.
+const _: () = assert!(
+    REBALANCE_COOLDOWN_FRAMES
+        > quil_execution::global_intrinsic::verify::PROVER_OP_FRESHNESS_WINDOW
+);
 
 /// Assemble the per-shard inventory `propose_merge_rebalance` needs:
 /// every current grid sub-shard with its reconstructed filter, committed
@@ -685,6 +806,7 @@ impl CoverageMonitor {
             last_rebalance_frame: Mutex::new(std::collections::HashMap::new()),
             pending_change_provider: std::sync::RwLock::new(None),
             merge_leaf_counter: std::sync::RwLock::new(None),
+            split_line: Mutex::new(SplitLine::default()),
         }
     }
 
@@ -709,8 +831,8 @@ impl CoverageMonitor {
     }
 
     /// Install the pending-change provider (see [`Self::pending_change_provider`]).
-    /// The node wires a closure over the shards store returning the set of parents
-    /// with a staged `PendingShardChange`; the split/merge proposers skip those so
+    /// The node wires a closure over the shards store returning every staged
+    /// `PendingShardChange`; the split/merge proposers skip their parents so
     /// a shard is proposed at most once until its change applies at E+2.
     pub fn set_pending_change_provider(&self, provider: PendingChangeProvider) {
         *self.pending_change_provider.write().unwrap() = Some(provider);
@@ -1051,6 +1173,9 @@ impl CoverageMonitor {
     /// crowded parent, `decide_joins` fills the children) — matching Go,
     /// whose `ShardSplitOp.Materialize` is also grid-only.
     ///
+    /// At most [`CoverageThresholds::max_splits_per_epoch`] changes may fall
+    /// due in one epoch; the other crowded shards wait, in filter order.
+    ///
     /// Auto-MERGE is intentionally NOT emitted here: the QUIL reshard
     /// deliberately widened coverage (4096→64) to escape an under-coverage
     /// halt, so auto-merging low shards would fight that and risk
@@ -1058,30 +1183,55 @@ impl CoverageMonitor {
     /// the current thresholds. Split is wired now; merge can be enabled
     /// once split is validated in the field.
     pub fn propose_split_rebalance(&self, frame_number: u64) {
+        let pending = match self.pending_changes() {
+            Ok(pending) => {
+                self.split_line.lock().unwrap().failed_reads = 0;
+                pending
+            }
+            Err(error) => {
+                let mut line = self.split_line.lock().unwrap();
+                line.failed_reads += 1;
+                tracing::warn!(
+                    frame = frame_number,
+                    failed_reads = line.failed_reads,
+                    %error,
+                    "no shard split proposed: this node could not read the pending shard changes, \
+                     so it cannot tell how many splits are already due; it reads them again at the \
+                     next frame it leads (another leader may still propose); if the count grows, \
+                     check this node's store"
+                );
+                return;
+            }
+        };
         let summaries = self
             .prover_registry
             .get_prover_shard_summaries(frame_number)
             .unwrap_or_default();
+        let epoch = quil_types::consensus::epoch_for_frame(frame_number);
         let mut last = self.last_rebalance_frame.lock().unwrap();
-        // Parents that already have a staged pending change (fetched ONCE). Skip
-        // them: the pending split doesn't drop the parent's prover count until its
-        // E+2 apply, so without this the shard is re-proposed every frame, and a
+        let mut line = self.split_line.lock().unwrap();
+        // Parents that already have a staged pending change. Skip them: the
+        // pending split doesn't drop the parent's prover count until its E+2
+        // apply, so without this the shard is re-proposed every frame, and a
         // re-proposal crossing the epoch boundary stamps a conflicting later-epoch
         // change. Consulting committed pending state makes emission idempotent.
-        let pending_parents = self
-            .pending_change_provider
-            .read()
-            .unwrap()
-            .clone()
-            .map(|p| p())
-            .unwrap_or_default();
+        let pending_parents: std::collections::HashSet<&[u8]> =
+            pending.iter().map(|c| c.parent.as_slice()).collect();
+        let mut crowded: Vec<(&Vec<u8>, u64)> = Vec::new();
         for summary in &summaries {
             let filter = &summary.filter;
-            if filter.is_empty() {
-                continue;
-            }
-            if pending_parents.contains(filter.as_slice()) {
-                // Already staged for a topology change — don't re-propose.
+            let active = summary
+                .status_counts
+                .get(&ProverStatus::Active)
+                .copied()
+                .unwrap_or(0) as u64;
+            // A shard splits ONLY when BOTH hold — (1) it is OVER-CROWDED
+            // (`active > max_provers`, the trigger), AND (2) its leaves CAN BE
+            // DIVIDED FURTHER (`split_children`).
+            if filter.is_empty()
+                || active <= self.thresholds.max_provers
+                || pending_parents.contains(filter.as_slice())
+            {
                 continue;
             }
             // Already split: its provers keep allocations on it until their
@@ -1099,95 +1249,59 @@ impl CoverageMonitor {
             ) {
                 continue;
             }
-            let active = summary
-                .status_counts
-                .get(&ProverStatus::Active)
-                .copied()
-                .unwrap_or(0) as u64;
+            crowded.push((filter, active));
+        }
+
+        // Every change due at the epoch a proposal made now would get takes a
+        // place, merges too. Changes due earlier do not: they are another
+        // epoch's work, and a stuck one would hold its place for good.
+        let due = pending
+            .iter()
+            .filter(|c| c.effective_epoch == epoch + 2)
+            .count() as u64;
+        line.keep_recent(frame_number, epoch);
+        let in_flight = line.in_flight(frame_number, &pending_parents);
+        let mut room = self
+            .thresholds
+            .max_splits_per_epoch
+            .saturating_sub(due + in_flight);
+
+        // The parent's filter bytes order the line, so every leader reading the
+        // same state picks the same parents. A filter is the app address, the
+        // bit path's length, then its bits: the children of a split sort behind
+        // every waiting parent of their parent's depth. So each split ahead of
+        // a waiting parent takes one of a finite set of shallower or
+        // same-depth shards out of the line, and a newly crowded shard ahead
+        // delays it by one place, once. Only a merge puts a shard back, and
+        // that shard must first fill up again. Apps wait behind the apps with
+        // lower addresses.
+        //
+        // A parent this node proposed [`SPLIT_TRIES`] times in this epoch
+        // without its change becoming pending goes behind the others: something
+        // else refuses it, and it must not hold the line.
+        crowded.sort_unstable_by_key(|(filter, _)| (line.tries(filter) >= SPLIT_TRIES, *filter));
+
+        let over_limit = crowded.len();
+        let mut proposals = 0u64;
+        let mut waiting: Vec<Vec<u8>> = Vec::new();
+        for (filter, active) in crowded {
             // Per-shard cooldown so we don't re-propose every frame while
-            // the previous split works through consensus + materialize.
+            // the previous split works through consensus + materialize. Its
+            // place is already taken, by `in_flight`.
             if last
                 .get(filter)
-                .map_or(false, |&lf| frame_number < lf + REBALANCE_COOLDOWN_FRAMES)
+                .is_some_and(|&lf| frame_number < lf + REBALANCE_COOLDOWN_FRAMES)
             {
                 continue;
             }
-            // A shard splits ONLY when BOTH hold — (1) it is OVER-CROWDED
-            // (`active > max_provers`, the trigger), AND (2) its leaves CAN BE
-            // DIVIDED FURTHER (≥2 non-empty children). Prover-count alone is not
-            // enough: splitting a shard whose data can't divide (the skewed [7,0]
-            // case) just makes an empty child and never reduces load. Divisibility
-            // (2) is enforced below by the empty-split guard / the deep proposer
-            // returning `None`, so it also BOUNDS the split depth to where the data
-            // actually diverges → convergence even under surplus workers. The data
-            // condition is "can it split", NOT "is it big" — there is no data-count
-            // threshold.
-            let provider = self.split_feasibility.read().unwrap().clone();
-            if active <= self.thresholds.max_provers {
-                continue; // (1) not over-crowded → no split
+            if room == 0 {
+                waiting.push(filter.clone());
+                continue;
             }
+            // A shard whose data cannot divide takes no place.
             let factor = crate::shard_rebalancer::split_factor(active);
-            // Per-child leaf counts for the divisibility / empty-split guard below.
-            let counts = provider.as_ref().map(|p| p(filter, factor));
-            tracing::debug!(
-                filter = hex::encode(filter),
-                active,
-                factor,
-                ?counts,
-                "split-trigger check (over-crowded; divisibility guard next)",
-            );
-            // Deep-bifurcation: under the unified app tree
-            // the PROPOSER descends past any uniform bit run to the shallowest
-            // REAL branch and emits variable-depth bit-path child FILTERS — so a
-            // skewed shard (e.g. `[7,0]`) splits at the branch where
-            // the data actually diverges instead of cutting at the immediate bit
-            // and orphaning a child. Its `None` IS the empty-split guard (no two
-            // data-bearing halves / single leaf). Absent (legacy tree) ⇒ the
-            // immediate-bit byte-suffix children + the counts-based guard below.
-            let deep_proposer = self.split_proposer.read().unwrap().clone();
-            let proposed = if let Some(propose) = deep_proposer.as_ref() {
-                match propose(filter) {
-                    Some(children) if children.len() >= 2 => children,
-                    _ => {
-                        tracing::debug!(
-                            filter = hex::encode(filter),
-                            "skipping split — no two data-bearing halves (deep-bifurcation guard)",
-                        );
-                        continue;
-                    }
-                }
-            } else {
-                let proposed = crate::shard_rebalancer::compute_proposed_shards(filter, factor);
-                if proposed.len() < 2 {
-                    continue;
-                }
-                // EMPTY-SPLIT GUARD: only propose when the split actually
-                // divides the data — ≥2 of the proposed children are data-bearing.
-                // Skips the meaningless "one child gets everything, the sibling is
-                // empty" split (which on the legacy tree also orphaned data). Only
-                // active when the provider is wired; absent ⇒ propose unconditionally.
-                // An unreadable count is no ground to split on: the shard is
-                // looked at again next frame.
-                if let Some(counts) = counts.as_ref() {
-                    let Some(c) = counts else {
-                        tracing::debug!(
-                            filter = hex::encode(filter),
-                            factor,
-                            "skipping split — a child's leaf count cannot be read",
-                        );
-                        continue;
-                    };
-                    if c.iter().filter(|&&x| x > 0).count() < 2 {
-                        tracing::debug!(
-                            filter = hex::encode(filter),
-                            factor,
-                            ?c,
-                            "skipping split — data does not divide across children (empty-split guard)",
-                        );
-                        continue;
-                    }
-                }
-                proposed
+            let Some(proposed) = self.split_children(filter, active, factor) else {
+                continue;
             };
             // Deep-bifurcation observability: log each proposed child filter so a
             // DEEP bit-path (app ‖ bit_len ‖ packed, depth > 1) is visible — proof
@@ -1202,6 +1316,9 @@ impl CoverageMonitor {
                 },
             });
             last.insert(filter.clone(), frame_number);
+            line.record(filter, frame_number, epoch);
+            room -= 1;
+            proposals += 1;
             tracing::info!(
                 filter = hex::encode(filter),
                 active,
@@ -1211,6 +1328,99 @@ impl CoverageMonitor {
                 "shard eligible for split — proposing"
             );
         }
+
+        let longest_wait = line.note_waiting(&waiting, epoch);
+        if !waiting.is_empty() && line.logged_epoch != Some(epoch) {
+            line.logged_epoch = Some(epoch);
+            tracing::info!(
+                frame = frame_number,
+                effective_epoch = epoch + 2,
+                over_limit,
+                cap = self.thresholds.max_splits_per_epoch,
+                due,
+                in_flight,
+                proposals,
+                waiting = waiting.len(),
+                longest_wait_epochs = longest_wait,
+                "crowded shards wait for a later epoch to split: the splits one epoch may hold are \
+                 taken; they keep producing meanwhile"
+            );
+        }
+    }
+
+    /// The children a split of `filter` would create, or `None` when its data
+    /// does not divide: an over-crowded shard whose data can't divide (the
+    /// skewed [7,0] case) would just get an empty child and never lose load.
+    /// This also BOUNDS the split depth to where the data actually diverges →
+    /// convergence even under surplus workers. The data condition is "can it
+    /// split", NOT "is it big" — there is no data-count threshold.
+    fn split_children(&self, filter: &[u8], active: u64, factor: u8) -> Option<Vec<Vec<u8>>> {
+        // Per-child leaf counts for the divisibility / empty-split guard below.
+        let provider = self.split_feasibility.read().unwrap().clone();
+        let counts = provider.as_ref().map(|p| p(filter, factor));
+        tracing::debug!(
+            filter = hex::encode(filter),
+            active,
+            factor,
+            ?counts,
+            "split-trigger check (over-crowded; divisibility guard next)",
+        );
+        // Deep-bifurcation: under the unified app tree
+        // the PROPOSER descends past any uniform bit run to the shallowest
+        // REAL branch and emits variable-depth bit-path child FILTERS — so a
+        // skewed shard (e.g. `[7,0]`) splits at the branch where
+        // the data actually diverges instead of cutting at the immediate bit
+        // and orphaning a child. Its `None` IS the empty-split guard (no two
+        // data-bearing halves / single leaf). Absent (legacy tree) ⇒ the
+        // immediate-bit byte-suffix children + the counts-based guard below.
+        let deep_proposer = self.split_proposer.read().unwrap().clone();
+        if let Some(propose) = deep_proposer {
+            let children = propose(filter).filter(|children| children.len() >= 2);
+            if children.is_none() {
+                tracing::debug!(
+                    filter = hex::encode(filter),
+                    "skipping split — no two data-bearing halves (deep-bifurcation guard)",
+                );
+            }
+            return children;
+        }
+        let proposed = crate::shard_rebalancer::compute_proposed_shards(filter, factor);
+        if proposed.len() < 2 {
+            return None;
+        }
+        // EMPTY-SPLIT GUARD: only propose when the split actually
+        // divides the data — ≥2 of the proposed children are data-bearing.
+        // Skips the meaningless "one child gets everything, the sibling is
+        // empty" split (which on the legacy tree also orphaned data). Only
+        // active when the provider is wired; absent ⇒ propose unconditionally.
+        // An unreadable count is no ground to split on: the shard is
+        // looked at again next frame.
+        if let Some(counts) = counts {
+            let Some(c) = counts else {
+                tracing::debug!(
+                    filter = hex::encode(filter),
+                    factor,
+                    "skipping split — a child's leaf count cannot be read",
+                );
+                return None;
+            };
+            if c.iter().filter(|&&x| x > 0).count() < 2 {
+                tracing::debug!(
+                    filter = hex::encode(filter),
+                    factor,
+                    ?c,
+                    "skipping split — data does not divide across children (empty-split guard)",
+                );
+                return None;
+            }
+        }
+        Some(proposed)
+    }
+
+    /// The staged topology changes. No provider: none (legacy / no shards store).
+    fn pending_changes(&self) -> quil_types::error::Result<Vec<PendingShardChange>> {
+        let provider = self.pending_change_provider.read().unwrap().clone();
+        provider.map_or_else(|| Ok(Vec::new()), |read| read())
     }
 
     /// Leader-gated per-frame MERGE rebalance trigger — the merge counterpart
@@ -1320,14 +1530,19 @@ impl CoverageMonitor {
         let mut last = self.last_rebalance_frame.lock().unwrap();
         let mut emitted: HashSet<Vec<u8>> = HashSet::new();
         // Parents already staged for a topology change (fetched once) — skip, same
-        // idempotency reason as `propose_split_rebalance`.
-        let pending_parents = self
-            .pending_change_provider
-            .read()
-            .unwrap()
-            .clone()
-            .map(|p| p())
-            .unwrap_or_default();
+        // idempotency reason as `propose_split_rebalance`. A failed read stops no
+        // merge: it repairs coverage, and the apply step skips a stale repeat.
+        let pending_parents: HashSet<Vec<u8>> = match self.pending_changes() {
+            Ok(pending) => pending.into_iter().map(|c| c.parent).collect(),
+            Err(error) => {
+                tracing::debug!(
+                    frame = frame_number,
+                    %error,
+                    "merges proposed without the pending shard changes: they could not be read"
+                );
+                HashSet::new()
+            }
+        };
         let leaf_counter = self.merge_leaf_counter.read().unwrap().clone();
 
         for entry in inventory {
@@ -1701,6 +1916,10 @@ pub enum ShardAction {
 }
 
 #[cfg(test)]
+#[path = "coverage_split_line_tests.rs"]
+mod split_line_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
@@ -2008,7 +2227,7 @@ pub(crate) mod tests {
     /// so recv yields None) — coverage monitor only uses `publish`
     /// in `check`.
     pub(crate) struct CapturingDistributor(
-        std::sync::Mutex<Vec<quil_types::consensus::ControlEvent>>,
+        pub(crate) std::sync::Mutex<Vec<quil_types::consensus::ControlEvent>>,
     );
     impl quil_types::consensus::EventDistributor for CapturingDistributor {
         fn subscribe(
@@ -2167,7 +2386,9 @@ pub(crate) mod tests {
     }
 
     /// Several shards, each with a fixed count of allocations in one status.
-    struct ShardsRegistry(Vec<(Vec<u8>, quil_types::consensus::ProverStatus, u32)>);
+    pub(crate) struct ShardsRegistry(
+        pub(crate) Vec<(Vec<u8>, quil_types::consensus::ProverStatus, u32)>,
+    );
     impl quil_types::consensus::ProverRegistry for ShardsRegistry {
         fn get_prover_info(
             &self,
@@ -2307,9 +2528,13 @@ pub(crate) mod tests {
         // A split is ALREADY staged for this parent (its pending change exists).
         let staged = filter.clone();
         monitor.set_pending_change_provider(Arc::new(move || {
-            let mut s = std::collections::HashSet::new();
-            s.insert(staged.clone());
-            s
+            Ok(vec![PendingShardChange {
+                kind: quil_types::store::ShardChangeKind::Split,
+                parent: staged.clone(),
+                children: Vec::new(),
+                effective_epoch: 3,
+                proposed_frame: 999,
+            }])
         }));
 
         // Idempotent emission: over threshold, but no new proposal while pending.
@@ -2320,7 +2545,7 @@ pub(crate) mod tests {
         );
 
         // Once the change is gone (applied at E+2), a still-crowded shard proposes.
-        monitor.set_pending_change_provider(Arc::new(|| std::collections::HashSet::new()));
+        monitor.set_pending_change_provider(Arc::new(|| Ok(Vec::new())));
         monitor.propose_split_rebalance(2000);
         assert_eq!(
             dist.0.lock().unwrap().len(),
