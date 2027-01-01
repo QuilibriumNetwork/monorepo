@@ -1730,17 +1730,22 @@ pub(crate) async fn recover_shard_from_latest(
                 return Ok(ShardRecoveryProgress::NotReady(reason));
             };
             // A worker at the shard's tip is offered no checkpoint above its
-            // cursor, so this alone brings it what an install left out.
+            // cursor, so this alone brings it what an install left out. The
+            // height is read before the roots: a frame that lands after them
+            // refuses the sync, which would put the state before it back.
+            let since = syncer.shard_height(filter)?;
             if let Some(roots) = target.unwhole_state().await {
                 recovery_phase("installing_leaves");
-                let fetched = syncer.sync_shard_tree(filter, &roots).await;
+                let fetched = syncer
+                    .sync_shard_tree_since(filter, &roots, false, since.as_ref())
+                    .await;
                 match &fetched {
                     Err(error)
                         if crate::worker_execution::turn_spent(error) || tree_syncs_full(error) =>
                     {
                         return handed_back(fetched.map(|_| ShardRecoveryProgress::Yielded));
                     }
-                    Ok(true) => {
+                    Ok(Some(_)) => {
                         tracing::info!(core_id = target.core_id(), filter = %hex::encode(filter),
                             materialized = target.materialized(),
                             "an archive sent the records this worker's state lacked after an unfinished install");
@@ -1749,7 +1754,7 @@ pub(crate) async fn recover_shard_from_latest(
                         tracing::info!(core_id = target.core_id(), filter = %hex::encode(filter),
                             materialized = target.materialized(),
                             error = failed.as_ref().err().map(tracing::field::display),
-                            "no archive sent the records this worker's state lacks after an unfinished install; \
+                            "the records this worker's state lacks after an unfinished install were not fetched; \
                             the next recovery asks again");
                     }
                 }

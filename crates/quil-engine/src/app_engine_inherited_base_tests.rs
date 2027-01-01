@@ -1,5 +1,5 @@
 //! The start of a shard that a split re-created: split, merged, split again.
-use super::tests::{import_owned_coin_blocks, shared_db_manager, sub_shard_roots};
+use super::tests::{import_owned_coin_blocks, shared_db_manager, stopped_install, sub_shard_roots};
 use super::*;
 use crate::app_handoff::successor_tests::{commit, global_state};
 use crate::prover_tree_syncer::{
@@ -428,6 +428,49 @@ pub(super) fn install_other(shard: &Recreated, stores: &Stores) {
         .unwrap();
 }
 
+/// Leave an install of the half unfinished over the state the merged shard
+/// sealed: the roots are the sealed ones, and the blob of a record is missing.
+fn install_torn(shard: &Recreated, stores: &Stores) {
+    use quil_execution::token_intrinsic::{coin_blocks, state};
+    use quil_types::store::HypergraphStore as _;
+    let crdt = stores.manager.crdt();
+    let edge = quil_hypergraph::Location {
+        app_address: APPLICATION,
+        data_address: [1; 32],
+    };
+    crdt.add_hyperedge(&edge, b"edge").unwrap();
+    install_sealed(shard, stores);
+    stopped_install(&crdt, &APPLICATION, &[false, false, false]);
+    let store = quil_store::RocksHypergraphStore::new(stores._db.inner());
+    let key = quil_types::store::ShardKey {
+        l1: quil_hypergraph::addressing::get_bloom_filter_indices(&APPLICATION, 256, 3),
+        l2: APPLICATION,
+    };
+    let block = coin_blocks::block_id(6, 0).unwrap();
+    let address = state::block_record_address(state::BLOCK_ROOT_TAG, block);
+    let id = [&APPLICATION[..], &address[..]].concat();
+    assert!(crdt.peek_synced_blob(&key, 0, &id).is_some(), "premise");
+    let txn = store.new_transaction(false).unwrap();
+    store
+        .delete_vertex_underlying_versions_from(txn.as_ref(), "vertex", "adds", &key, &id, 0)
+        .unwrap();
+    txn.commit().unwrap();
+    assert!(crdt.peek_synced_blob(&key, 0, &id).is_none(), "premise");
+    assert!(
+        !settle(stores, &[false, false]),
+        "premise: a record is missing"
+    );
+}
+
+/// Whether this worker's state at `bits` is whole, its listings there ended.
+fn settle(stores: &Stores, bits: &[bool]) -> bool {
+    let crdt = stores.manager.crdt();
+    let filter = quil_forest::encode_shard_bit_path(&APPLICATION, bits);
+    let held = crdt.capture_committed_shard(&filter).unwrap().roots;
+    crdt.settle_synced_subtree(&APPLICATION, bits, &held)
+        .unwrap()
+}
+
 /// This worker's roots of the merged shard's range.
 fn roots(shard: &Recreated, stores: &Stores) -> [[u8; 32]; 4] {
     stores
@@ -516,7 +559,7 @@ impl ProverTreeSyncer for Archives<'_> {
         if copy == Copy::Sealed {
             install_sealed(self.shard, self.stores);
             let held = sub_shard_roots(self.stores.manager.crdt().as_ref(), &self.shard.whole);
-            return Ok(held == roots);
+            return Ok(held == roots && settle(self.stores, &[false, false]));
         }
         copies.pop_front();
         if copy == Copy::Unreachable {
@@ -1002,6 +1045,104 @@ async fn a_member_whose_half_holds_nothing_starts() {
             );
         }
     }
+}
+
+/// A member that restarts at its session's base with the sealed roots and an
+/// install of the shard unfinished lacks records of that state: it does not
+/// vote, and starts once an archive sent them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_at_the_base_with_an_unfinished_install_waits_for_its_records() {
+    let shard = recreated();
+    let stores = stores();
+    stores.hold(&shard, std::slice::from_ref(&shard.old_frame));
+    install_torn(&shard, &stores);
+    stores.apply(&shard, BASE);
+    assert_eq!(roots(&shard, &stores), sealed_roots(&shard), "premise");
+    let (mut engine, handle, _events) = engine(&shard, &stores);
+    assert_eq!(engine.last_materialized_frame, BASE, "premise");
+    let admitted = engine.admit_inherited_base().await;
+    assert!(
+        admitted.is_err() && !engine.data_ready.load(std::sync::atomic::Ordering::Acquire),
+        "GATE-OPEN-AT-THE-BASE: a record of the state is missing"
+    );
+    let archives = Archives::new(&shard, &stores, &[Copy::Sealed]);
+    let outcomes = recover(&archives, &shard.signers[0], engine, &handle, 1).await;
+    assert!(waited_for_sealed(&outcomes, 0), "{outcomes:?}");
+    assert_eq!(archives.asked(), [(Copy::Sealed, true)]);
+    let crdt = stores.manager.crdt();
+    let listed = crdt.incomplete_scopes(&APPLICATION, &[false, false, false]);
+    assert_eq!(listed.unwrap(), []);
+}
+
+/// At the sealed roots with an install unfinished, a member whose session
+/// GLOBAL executed is on the new shard's lineage: what its recovery installs
+/// over is the install, and a replay may end that when no archive can.
+#[tokio::test]
+async fn an_unfinished_install_at_the_sealed_roots_is_no_old_lineage() {
+    let shard = recreated();
+    let stores = stores();
+    stores.hold(&shard, std::slice::from_ref(&shard.old_frame));
+    install_torn(&shard, &stores);
+    stores.apply(&shard, BASE);
+    shard.execute_first_frame();
+    let (engine, _handle, _events) = engine(&shard, &stores);
+    assert_eq!(
+        engine.recovery_installs(std::time::Instant::now()),
+        Some(UNFINISHED_INSTALL),
+        "NEW-LINEAGE-TAKEN-FOR-OLD"
+    );
+}
+
+/// A base without certified roots is not staged over an unfinished install
+/// either: no root tells that a record is missing.
+#[tokio::test]
+async fn a_base_without_certified_roots_waits_for_an_unfinished_install() {
+    let shard = recreated_with(1, false);
+    let stores = stores();
+    install_torn(&shard, &stores);
+    let (mut engine, _handle, _events) = engine(&shard, &stores);
+    let base = engine.unstaged_inherited_base().unwrap().unwrap();
+    assert!(base.anchors.is_empty(), "premise");
+    let frame = Some(shard.old_frame.clone());
+    let staged = engine
+        .complete_inherited_base(base.session, frame.clone())
+        .await;
+    assert!(
+        staged.is_err() && !engine.data_ready.load(std::sync::atomic::Ordering::Acquire),
+        "UNCERTIFIED-GATE-OPEN: a record of the state is missing"
+    );
+    install_sealed(&shard, &stores);
+    assert!(settle(&stores, &[false, false, false]), "premise");
+    engine
+        .complete_inherited_base(base.session, frame)
+        .await
+        .unwrap();
+    assert!(engine.data_ready.load(std::sync::atomic::Ordering::Acquire));
+}
+
+/// Origins narrower than the shard partition its range: once each is whole,
+/// an install listed at the shard's own path has ended.
+#[tokio::test]
+async fn an_install_of_the_shard_ends_with_the_last_of_its_narrower_origins() {
+    let shard = recreated();
+    let stores = stores();
+    let crdt = stores.manager.crdt();
+    let edge = quil_hypergraph::Location {
+        app_address: APPLICATION,
+        data_address: [1; 32],
+    };
+    crdt.add_hyperedge(&edge, b"edge").unwrap();
+    install_sealed(&shard, &stores);
+    let whole = [false, false];
+    stopped_install(&crdt, &APPLICATION, &whole);
+    assert!(settle(&stores, &[false, false, false]));
+    assert!(
+        crdt.sync_incomplete(&APPLICATION, &whole).unwrap(),
+        "one origin ended the listing of the other's range"
+    );
+    assert!(settle(&stores, &[false, false, true]));
+    let listed = crdt.incomplete_scopes(&APPLICATION, &whole).unwrap();
+    assert_eq!(listed, [], "LISTED-AFTER-EVERY-ORIGIN");
 }
 
 /// Without certified roots for the origins' state nothing tells copies apart:

@@ -39305,7 +39305,11 @@ mod tests {
 
     /// An install over `bits` of `app` that emptied the shard's hyperedges
     /// and stopped before its other phases.
-    fn stopped_install(crdt: &quil_hypergraph::HypergraphCrdt, app: &[u8; 32], bits: &[bool]) {
+    pub(super) fn stopped_install(
+        crdt: &quil_hypergraph::HypergraphCrdt,
+        app: &[u8; 32],
+        bits: &[bool],
+    ) {
         let mut plan = crdt
             .prepare_phase_sync(
                 &quil_forest::Forest::in_memory().shard_phase_reader(app, quil_forest::PHASES[2]),
@@ -39926,11 +39930,13 @@ mod tests {
 
     /// An archive that serves a shard's frames as `frames` does, and the
     /// records of its state in `source`, by the store's own phase syncs into
-    /// the worker's trees `into`.
+    /// the worker's trees `into`. `lands` runs as the next sync starts: what
+    /// the worker materializes after that sync's roots were read.
     struct RecordArchive {
         frames: ChildArchive,
         source: Arc<quil_hypergraph::HypergraphCrdt>,
         into: Arc<quil_hypergraph::HypergraphCrdt>,
+        lands: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     #[async_trait::async_trait]
@@ -39950,7 +39956,35 @@ mod tests {
             )
             .await
         }
+        fn shard_height(
+            &self,
+            filter: &[u8],
+        ) -> Result<Option<crate::prover_tree_syncer::ShardHeight>> {
+            crate::prover_tree_syncer::ShardHeight::read(&self.into, filter).map(Some)
+        }
         async fn sync_shard_tree(&self, filter: &[u8], roots: &[Vec<u8>]) -> Result<bool> {
+            let synced = self.sync_shard_tree_since(filter, roots, false, None).await;
+            Ok(synced?.is_some())
+        }
+        async fn sync_shard_tree_since(
+            &self,
+            filter: &[u8],
+            roots: &[Vec<u8>],
+            _: bool,
+            since: Option<&crate::prover_tree_syncer::ShardHeight>,
+        ) -> Result<Option<usize>> {
+            if let Some(lands) = self.lands.lock().unwrap().take() {
+                lands();
+            }
+            // As the node's own install: without `since` it starts from the
+            // height it finds.
+            let now = crate::prover_tree_syncer::ShardHeight::read(&self.into, filter)?;
+            if since.is_some_and(|since| *since != now) {
+                return Err(QuilError::ExecutionUnavailable(format!(
+                    "{} before the install began",
+                    quil_hypergraph::crdt::SYNC_PHASE_ADVANCED
+                )));
+            }
             let app: [u8; 32] = filter[..32].try_into().unwrap();
             let bits = self.into.canonical_bits_for_filter(filter).unwrap();
             let shard = quil_types::store::ShardKey {
@@ -39992,7 +40026,8 @@ mod tests {
                 }
                 self.into.finish_phase_sync(&plan)?;
             }
-            self.into.settle_synced_subtree(&app, &bits, &pinned)
+            let settled = self.into.settle_synced_subtree(&app, &bits, &pinned)?;
+            Ok(settled.then_some(0))
         }
     }
 
@@ -40056,6 +40091,7 @@ mod tests {
             },
             source: quorum.crdt(),
             into: crdt,
+            lands: Default::default(),
         };
         TornWorker {
             worker,
@@ -40185,6 +40221,62 @@ mod tests {
             torn.roots,
             "the records came without moving a root"
         );
+    }
+
+    /// A frame that materializes after the recovery read the roots of a state
+    /// that lacks a record, and only changes values, keeps its state: the
+    /// sync to those roots is refused, and the install stays listed.
+    #[tokio::test]
+    async fn a_frame_after_the_roots_were_read_is_not_undone_by_their_records() {
+        use quil_execution::hypergraph_state::{vertex_adds_discriminator, HypergraphState};
+        use quil_execution::token_intrinsic::{coin_blocks, state};
+        let application = quil_execution::domains::QUIL_TOKEN;
+        let bits = [false, false, false];
+        let filter = quil_forest::encode_shard_bit_path(&application, &bits);
+        let torn = torn_worker(&filter, &bits).await;
+        let mut engine = torn.worker.engine;
+        engine
+            .materialize_offloaded(vec![], 6, 50_000, 7, 0, &torn.roots)
+            .await
+            .expect("a frame on its certified pre-state is not held");
+        let six = torn.archive.frames.frames[1].clone();
+        engine.commit_shard_clock_head(&six, 6).unwrap();
+        engine.set_materialized_frame(6);
+        let (manager, shard) = (torn.worker.manager.clone(), filter.clone());
+        *torn.archive.lands.lock().unwrap() = Some(Box::new(move || {
+            let staged = HypergraphState::new(manager.crdt());
+            let block = coin_blocks::block_id(6, 0).unwrap();
+            let address = state::block_record_address(state::BLOCK_ROOT_TAG, block);
+            let disc = vertex_adds_discriminator().unwrap();
+            staged
+                .set(&application, &address, &disc, 0, vec![0x77; 64])
+                .unwrap();
+            staged.commit().unwrap();
+            manager.commit_frame_with_app_cursor(7, &shard).unwrap();
+        }));
+        let clock = torn.worker.clock.clone();
+        let target = Answering(EngineWorker {
+            engine: tokio::sync::Mutex::new(engine),
+            handle: torn.worker.handle,
+            replays: Default::default(),
+        });
+        let progress = recover_once(&torn.archive, &filter, &target, &clock).await;
+        assert!(
+            torn.archive.lands.lock().unwrap().is_none(),
+            "premise: the recovery asked for the records: {progress:?}"
+        );
+        let crdt = &torn.archive.into;
+        let height = crate::prover_tree_syncer::ShardHeight::read(crdt, &filter).unwrap();
+        assert_eq!(height.frame, 7, "premise");
+        assert_ne!(
+            sub_shard_roots(crdt, &filter),
+            torn.roots,
+            "OLD-STATE-UNDER-A-NEWER-CURSOR: the sync undid frame 7: {progress:?}"
+        );
+        assert!(crdt.sync_incomplete(&application, &bits).unwrap());
+        let mut engine = target.0.engine.lock().await;
+        engine.request_data_bootstrap_if_unstaged();
+        assert!(!engine.data_ready.load(std::sync::atomic::Ordering::Acquire));
     }
 
     /// A data-import hold is bounded. A worker whose state is not the next

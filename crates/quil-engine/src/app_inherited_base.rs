@@ -47,8 +47,20 @@ impl InheritedBaseProgress {
 
 impl AppConsensusEngine {
     /// The base this worker's session inherits, if it still stands at or
-    /// below it.
+    /// below it. Its state is not held while an install over the shard is
+    /// unfinished: the roots can then be the sealed ones over leaves whose
+    /// blobs are missing. A sync of the origins ends that.
     pub(super) fn inherited_base(&self) -> Result<Option<InheritedBase>> {
+        let mut base = self.inherited_base_by_roots()?;
+        if let Some(base) = base.as_mut() {
+            base.state_held &= !self.install_unfinished();
+        }
+        Ok(base)
+    }
+
+    /// [`Self::inherited_base`], its state held if the roots are the sealed
+    /// ones, whether or not an install is unfinished.
+    fn inherited_base_by_roots(&self) -> Result<Option<InheritedBase>> {
         let (Some(global), Some(manager)) = (
             self.global_hypergraph.as_ref(),
             self.execution_engine.as_ref(),
@@ -82,9 +94,10 @@ impl AppConsensusEngine {
     }
 
     /// Whether a replay of this worker's lineage cannot reach its session: it
-    /// is of the old shard, and GLOBAL already executed frames of the new.
+    /// is of the old shard, and GLOBAL already executed frames of the new. One
+    /// at the sealed roots can, also over an unfinished install.
     pub(super) fn lineage_before_recreation(&self) -> bool {
-        matches!(self.inherited_base(), Ok(Some(base))
+        matches!(self.inherited_base_by_roots(), Ok(Some(base))
             if base.executed && !base.held())
     }
 
@@ -180,7 +193,8 @@ impl AppConsensusEngine {
     }
 
     /// Whether this worker stands at an inherited base with other state than
-    /// GLOBAL sealed for it: no sync may admit it to propose or vote.
+    /// GLOBAL sealed for it, or with an unfinished install over it: no sync
+    /// may admit it to propose or vote.
     pub(super) fn base_state_refused(&self) -> Result<bool> {
         Ok(self
             .inherited_base()?
@@ -261,6 +275,13 @@ impl AppConsensusEngine {
                     "the shard's session changed while its base state was synced".into(),
                 )
             })?;
+        // Also of a base without sealed roots to refuse other state by.
+        if self.install_unfinished() {
+            return Err(QuilError::ExecutionUnavailable(
+                "an install over the shard is unfinished after the sync of the session's base"
+                    .into(),
+            ));
+        }
         if base.state_refused() {
             return Err(QuilError::ExecutionUnavailable(
                 "the archive's shard sync left other state than GLOBAL sealed for the session's base"
