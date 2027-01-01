@@ -6048,6 +6048,16 @@ impl HypergraphCrdt {
         let pinned = removals
             .map(|pinned| removal_root(pinned, shard_id, phase_idx, bit_path, anchor))
             .transpose()?;
+        // An adding sync of an application shard that cannot reach its
+        // pinned roots says so: its caller may then ask for removals.
+        let adds_to_pin = pinned.is_none() && anchor.is_some() && shard_id != [0xff; 32];
+        let differs = |text: String| {
+            if adds_to_pin {
+                QuilError::SyncRootsDiffer(text)
+            } else {
+                QuilError::Internal(text)
+            }
+        };
         let emptied = pinned.is_some_and(|root| empty_phase_root(&root));
         // A pinned GLOBAL add phase removes too; see below.
         let removals = pinned.is_some()
@@ -6151,7 +6161,7 @@ impl HypergraphCrdt {
                 )
                 .map_err(|e| QuilError::Internal(format!("sync root: {e}")))?;
             if !reaches_target(&target_root, &local, bit_path, base_version) {
-                return Err(QuilError::Internal(
+                return Err(differs(
                     "sync would retain leaves absent from its source".into(),
                 ));
             }
@@ -6171,7 +6181,8 @@ impl HypergraphCrdt {
                     target_root,
                 )
                 .map_err(|e| {
-                    sync_step_error(
+                    let mismatch = e.is::<quil_forest::SubtreeRootMismatch>();
+                    let error = sync_step_error(
                         e,
                         SyncStep {
                             step: &format!("sync phase {phase_idx} reconstruction"),
@@ -6185,7 +6196,11 @@ impl HypergraphCrdt {
                             planned_leaves: leaves.len(),
                             rebases: 0,
                         },
-                    )
+                    );
+                    match error {
+                        QuilError::Internal(text) if mismatch => differs(text),
+                        error => error,
+                    }
                 })?;
         }
         Ok(ForestSyncPlan {
@@ -6616,6 +6631,26 @@ impl HypergraphCrdt {
         Ok(plan.target_root)
     }
 
+    /// The roots under `bits` of `app`'s four phase trees at their heads.
+    fn head_roots(
+        &self,
+        forest: &Forest,
+        app: &[u8; 32],
+        bits: &[bool],
+    ) -> Result<[Option<[u8; 32]>; 4]> {
+        let mut roots = [None; 4];
+        for (phase_idx, root) in roots.iter_mut().enumerate() {
+            if let Some(head) = self.resolve_phase_version_checked(forest, app, phase_idx)? {
+                *root = Some(
+                    forest
+                        .app_subtree_root(app, PHASES[phase_idx], head, bits)
+                        .map_err(|e| QuilError::Internal(format!("rewind root: {e}")))?,
+                );
+            }
+        }
+        Ok(roots)
+    }
+
     /// Roll one application shard's committed state back to the retained
     /// state whose per-phase subtree roots are `roots`, as a fresh commit at
     /// each changed phase's next version. Versions stay monotonic, so no stale
@@ -6627,7 +6662,24 @@ impl HypergraphCrdt {
     /// phase is checked against its root before anything is written. A member
     /// whose session GLOBAL fenced below its head rewinds to the fence this
     /// way. Returns how many leaves it removed.
+    ///
+    /// Refused as [`SYNC_PHASE_ADVANCED`], with nothing written, once a
+    /// commit moved the shard while the rewind looked for its target; a
+    /// sibling shard's moves only the trees' versions and refuses nothing.
     pub fn rewind_app_shard(&self, filter: &[u8], roots: &[[u8; 32]; 4]) -> Result<usize> {
+        self.rewind_app_shard_since(filter, roots, None)
+    }
+
+    /// [`Self::rewind_app_shard`], refused the same way once the frame cursor
+    /// of `since`, a key and the frame read there before the caller decided
+    /// on `roots`, names another frame: every frame commits its cursor with
+    /// its leaves, and those stay.
+    pub fn rewind_app_shard_since(
+        &self,
+        filter: &[u8],
+        roots: &[[u8; 32]; 4],
+        since: Option<(&[u8], u64)>,
+    ) -> Result<usize> {
         if !self.unified_tree() || filter.len() < 32 {
             return Err(QuilError::InvalidArgument(
                 "a rewind needs an application shard of a unified tree".into(),
@@ -6641,6 +6693,7 @@ impl HypergraphCrdt {
             l1: crate::addressing::get_bloom_filter_indices(&app, 256, 3),
             l2: app,
         };
+        let before = self.head_roots(&self.forest.read().unwrap(), &app, &bits)?;
         // An empty target has no version. A search for one could name a pruned
         // version, which reads as empty too, and leave the blob of a removal
         // made at or before it.
@@ -6677,6 +6730,21 @@ impl HypergraphCrdt {
             ));
         }
         let forest = self.forest.read().unwrap();
+        let heads = self.head_roots(&forest, &app, &bits)?;
+        if heads != before {
+            return Err(QuilError::ExecutionUnavailable(format!(
+                "{SYNC_PHASE_ADVANCED} under a rewind; retry"
+            )));
+        }
+        if let Some((cursor, frame)) = since {
+            let now = self.read_frame_cursor(cursor)?;
+            if now != frame {
+                return Err(QuilError::ExecutionUnavailable(format!(
+                    "{SYNC_PHASE_ADVANCED} by a frame of the shard itself (frame {frame}, now \
+                     {now}), which a rewind keeps; retry"
+                )));
+            }
+        }
         let txn = self.store.new_transaction(false)?;
         let mut staged = Vec::new();
         let mut wiped = Vec::new();
@@ -6687,10 +6755,7 @@ impl HypergraphCrdt {
                 without_head.push(phase_idx);
                 continue;
             };
-            let current = forest
-                .app_subtree_root(&app, PHASES[phase_idx], head, &bits)
-                .map_err(|e| QuilError::Internal(format!("rewind root: {e}")))?;
-            if current == roots[phase_idx] {
+            if heads[phase_idx] == Some(roots[phase_idx]) {
                 continue;
             }
             let reader = forest.shard_phase_reader(&app, PHASES[phase_idx]);
@@ -11475,6 +11540,69 @@ mod phase_wipe_tests {
         forest.lose_unproven(&app, PHASES[0], 0).unwrap();
         let damaged = hg.resolve_root_checked(&filter, 0, roots[0]);
         assert!(damaged.is_err(), "HEAD-LOSS-NOT-SAID: {damaged:?}");
+    }
+
+    /// A commit made while a rewind waits for the lock is not undone: the
+    /// rewind was asked for the state before it. A sibling shard's commit
+    /// refuses nothing.
+    #[test]
+    fn a_rewind_overtaken_by_a_commit_removes_nothing() {
+        let app = [5; 32];
+        let filter = quil_forest::encode_shard_bit_path(&app, &SUB);
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let open = || {
+            let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+            let hg = HypergraphCrdt::new(store, Arc::new(StubProver));
+            hg.set_forest(Forest::with_namespace(
+                db.inner(),
+                quil_store::FOREST_NAMESPACE,
+            ));
+            hg.set_unified_tree(true);
+            hg
+        };
+        let hg = open();
+        hg.add_vertex(&under(app, 0x04, 1), &[1; 40]).unwrap();
+        hg.commit(1).unwrap();
+        let target = hg.shard_roots(&filter);
+        hg.add_vertex(&under(app, 0x04, 2), &[1; 40]).unwrap();
+        hg.commit(2).unwrap();
+
+        // A rewind that waits while another handle of the store commits `leaf`.
+        let overtaken_by = |leaf: Location, frame: u64| {
+            std::thread::scope(|scope| {
+                let held = hg.hold_commit_lock();
+                let rewind = scope.spawn(|| hg.rewind_app_shard(&filter, &target));
+                while hg.commit_lock.waiters() == 0 {
+                    assert!(!rewind.is_finished(), "premise: the rewind waits");
+                    std::thread::yield_now();
+                }
+                let other = open();
+                other.add_vertex(&leaf, &[1; 40]).unwrap();
+                other.commit(frame).unwrap();
+                let (version, _) = other.serve_forest_head(&app, 0).unwrap();
+                hg.phase_versions
+                    .write()
+                    .unwrap()
+                    .insert((app.to_vec(), 0), version);
+                drop(held);
+                rewind.join().unwrap()
+            })
+        };
+        let refused = overtaken_by(under(app, 0x04, 3), 3);
+        assert!(
+            refused.as_ref().is_err_and(sync_phase_advanced),
+            "OVERTAKEN-REWOUND: {refused:?}"
+        );
+        for leaf in [1, 2, 3] {
+            let held = open().get_vertex_data(&under(app, 0x04, leaf));
+            assert_eq!(held, Some(vec![1; 40]), "OVERTAKEN-REMOVED: {leaf}");
+        }
+
+        let sibling = under(app, 0x05, 4);
+        let rewound = overtaken_by(sibling.clone(), 4);
+        assert!(matches!(rewound, Ok(2)), "SIBLING-REFUSED: {rewound:?}");
+        assert_eq!(hg.shard_roots(&filter), target);
+        assert_eq!(open().get_vertex_data(&sibling), Some(vec![1; 40]));
     }
 
     /// A tree of an application, with `leaves` committed in one commit.

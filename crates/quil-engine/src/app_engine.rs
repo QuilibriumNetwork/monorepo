@@ -39524,6 +39524,42 @@ mod tests {
         assert!(matches!(replayed, Ok(1)), "FORM-NOT-REPLAYED: {replayed:?}");
     }
 
+    /// A restore refused because the worker materialized a frame meanwhile
+    /// ends at the worker's next check of its staged data: the shard's state
+    /// is that frame's, so it votes from there, and asks for no more state.
+    #[tokio::test]
+    async fn a_restore_refused_for_a_materialized_frame_ends_at_the_next_data_check() {
+        let application = quil_execution::domains::QUIL_TOKEN;
+        let filter = quil_forest::encode_shard_bit_path(&application, &[false, false, false]);
+        let mut worker = sub_shard_worker(&filter);
+        let crdt = worker.manager.crdt();
+        let cursor = quil_store::encoding::consensus_materialized_cursor_key(&filter);
+        let before = crdt.read_frame_cursor(&cursor).unwrap();
+        import_owned_coin_blocks(&worker.manager, application, &filter, 1);
+        let state = sub_shard_roots(crdt.as_ref(), &filter);
+        worker.engine.set_materialized_frame(1);
+
+        let refused = crdt.rewind_app_shard_since(&filter, &[[0; 32]; 4], Some((&cursor, before)));
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(quil_hypergraph::crdt::sync_phase_advanced),
+            "FRAME-REWOUND: {refused:?}"
+        );
+        let ready = |engine: &AppConsensusEngine| {
+            engine.data_ready.load(std::sync::atomic::Ordering::Acquire)
+        };
+        assert!(!ready(&worker.engine), "premise: the gate is shut");
+        worker.engine.request_data_bootstrap_if_unstaged();
+        assert!(ready(&worker.engine), "REFUSED-FOR-GOOD");
+        assert_eq!(sub_shard_roots(crdt.as_ref(), &filter), state);
+        assert!(
+            !std::iter::from_fn(|| worker.events.try_recv().ok())
+                .any(|event| matches!(event, AppEngineEvent::ShardDataBootstrapRequested { .. })),
+            "the state is there: none is asked for"
+        );
+    }
+
     /// [`EngineWorker`] whose engine answers whether its recovery installs
     /// over the lineage it holds ([`AppConsensusEngine::recovery_installs`]),
     /// as a worker's engine does.

@@ -165,12 +165,21 @@ fn rows(db: &RocksDb) -> Vec<[Box<[u8]>; 2]> {
         .unwrap()
 }
 
+/// What a sync that fails answers.
+type Failure = fn() -> Result<bool>;
+
 /// A syncer over a local tree and an archive's, chunk by chunk of one leaf.
 struct Trees {
     local: Arc<HypergraphCrdt>,
     archive: Mutex<Option<Arc<HypergraphCrdt>>>,
     /// The archive goes away after this many removals.
     leaves_after: Mutex<Option<usize>>,
+    /// How the adding sync fails.
+    fails: Mutex<Option<Failure>>,
+    /// The archive holds no frame of the shard.
+    frameless: AtomicBool,
+    /// Runs once, after the first sync that finishes the vertex adds.
+    between: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     calls: Mutex<Vec<&'static str>>,
     /// The height each sync was told its state was checked at.
     since: Mutex<Vec<Option<ShardHeight>>>,
@@ -182,6 +191,9 @@ impl Trees {
             local: local.clone(),
             archive: Mutex::new(archive),
             leaves_after: Mutex::new(None),
+            fails: Mutex::new(None),
+            frameless: AtomicBool::new(false),
+            between: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
             since: Mutex::new(Vec::new()),
         }
@@ -214,7 +226,7 @@ impl Trees {
             };
             if root == Some([0; 32]) && !removing {
                 if roots_in(&self.local, filter)[phase] != [0; 32] {
-                    return Ok(None);
+                    return Err(QuilError::SyncRootsDiffer("a phase is not empty".into()));
                 }
                 continue;
             }
@@ -248,6 +260,9 @@ impl Trees {
                 }
             }
             self.local.finish_phase_sync(&plan)?;
+            if let Some(then) = self.between.lock().unwrap().take() {
+                then();
+            }
         }
         Ok(Some(removed))
     }
@@ -260,11 +275,19 @@ impl ProverTreeSyncer for Trees {
     }
     async fn sync_shard_tree(&self, filter: &[u8], roots: &[Vec<u8>]) -> Result<bool> {
         self.calls.lock().unwrap().push("sync");
+        if let Some(failure) = *self.fails.lock().unwrap() {
+            return failure();
+        }
         Ok(self.sync(filter, roots, false)?.is_some())
     }
-    async fn rewind_shard_tree(&self, filter: &[u8], roots: &[Vec<u8>]) -> Result<ShardRewind> {
+    async fn rewind_shard_tree(
+        &self,
+        filter: &[u8],
+        roots: &[Vec<u8>],
+        since: Option<&ShardHeight>,
+    ) -> Result<ShardRewind> {
         self.calls.lock().unwrap().push("rewind");
-        rewind_shard_state(&self.local, filter, roots).await
+        rewind_shard_state(&self.local, filter, roots, since).await
     }
     async fn replace_shard_tree(&self, filter: &[u8], roots: &[Vec<u8>]) -> Result<Option<usize>> {
         self.calls.lock().unwrap().push("replace");
@@ -291,6 +314,9 @@ impl ProverTreeSyncer for Trees {
         crate::worker_payload_eviction::only_shard_within(&self.local, filter, source)
     }
     async fn get_app_shard_frame(&self, _: &[u8], number: u64) -> Result<Option<AppShardFrame>> {
+        if self.frameless.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         // Frame 0 asks for the latest.
         let number = if number == 0 { TIP } else { number };
         Ok(Some(frame(number, &roots_of(&archive()))))
@@ -549,9 +575,11 @@ async fn a_reanchor_leaves_the_consensus_rows_as_they_were() {
         let before = rows(&clock);
         let syncer = Trees::new(&local, Some(archive()));
         let roots = listed(&roots_of(&archive()));
-        assert!(restore_committed_state(&syncer, &filter(), &roots, TIP)
-            .await
-            .unwrap());
+        assert!(
+            restore_committed_state(&syncer, &filter(), &roots, TIP, None)
+                .await
+                .unwrap()
+        );
         assert!(rows(&clock) == before, "putting the state back wrote here");
         worker.recover(&syncer).await.unwrap();
         let after = rows(&clock);
@@ -585,7 +613,7 @@ async fn a_rewind_without_a_blob_changes_nothing_and_an_archive_supplies_it() {
     assert!(local.resolve_root(&filter(), 0, target[0]).is_some());
 
     let before = rows(&store);
-    let refused = rewind_shard_state(&local, &filter(), &listed(&target)).await;
+    let refused = rewind_shard_state(&local, &filter(), &listed(&target), None).await;
     assert!(
         refused
             .as_ref()
@@ -596,7 +624,7 @@ async fn a_rewind_without_a_blob_changes_nothing_and_an_archive_supplies_it() {
 
     let syncer = Trees::new(&local, Some(archive()));
     assert!(
-        restore_committed_state(&syncer, &filter(), &listed(&target), TIP)
+        restore_committed_state(&syncer, &filter(), &listed(&target), TIP, None)
             .await
             .unwrap()
     );
@@ -685,7 +713,7 @@ async fn assert_an_archive_supplies(
     case: &str,
 ) {
     let before = rows(store);
-    let refused = rewind_shard_state(local, &filter(), &listed(target)).await;
+    let refused = rewind_shard_state(local, &filter(), &listed(target), None).await;
     assert!(
         refused
             .as_ref()
@@ -694,7 +722,7 @@ async fn assert_an_archive_supplies(
     );
     assert!(rows(store) == before, "REFUSED-REWIND-WROTE: {case}");
     let syncer = Trees::new(local, Some(archive));
-    let restored = restore_committed_state(&syncer, &filter(), &listed(target), TIP).await;
+    let restored = restore_committed_state(&syncer, &filter(), &listed(target), TIP, None).await;
     assert!(restored.unwrap(), "NOT-RESTORED: {case}");
     assert_eq!(syncer.calls(), ["rewind", "replace"], "{case}");
     assert_eq!(roots_of(local), *target, "NOT-RESTORED: {case}");
@@ -707,7 +735,7 @@ async fn assert_an_archive_supplies(
 async fn a_prune_stopped_at_any_record_leaves_a_state_an_archive_supplies() {
     let whole = db();
     let (local, target, _) = stopped_prune(&whole, 0, false, false).unwrap();
-    let held = rewind_shard_state(&local, &filter(), &listed(&target)).await;
+    let held = rewind_shard_state(&local, &filter(), &listed(&target), None).await;
     assert_eq!(held.unwrap(), ShardRewind::Held { removed: 1 });
 
     let (mut found, mut unfound) = (0, 0);
@@ -719,7 +747,7 @@ async fn a_prune_stopped_at_any_record_leaves_a_state_an_archive_supplies() {
         // Whether the search still finds the state's root tells the two
         // apart: a node missing below the shard's, or on the way to it.
         let resolved = local.resolve_root(&filter(), 0, target[0]).is_some();
-        let gone = rewind_shard_state(&local, &filter(), &listed(&target)).await;
+        let gone = rewind_shard_state(&local, &filter(), &listed(&target), None).await;
         if matches!(gone, Ok(ShardRewind::Held { .. })) {
             // Only records of versions before the state are gone.
             assert_eq!((found, unfound), (0, 0), "nodes {nodes}");
@@ -800,9 +828,11 @@ async fn a_leaf_removed_for_an_archives_state_stays_in_a_snapshot_taken_before()
     let (version, _) = local.serve_forest_head(&APP, 0).unwrap();
     let syncer = Trees::new(&local, Some(archive()));
     let roots = listed(&roots_of(&archive()));
-    assert!(restore_committed_state(&syncer, &filter(), &roots, TIP)
-        .await
-        .unwrap());
+    assert!(
+        restore_committed_state(&syncer, &filter(), &roots, TIP, None)
+            .await
+            .unwrap()
+    );
     let read = |leaf: u8, phase: &str| {
         pinned
             .load_vertex_underlying_raw("vertex", phase, &shard_key(), &inside(leaf).to_id())
@@ -846,7 +876,7 @@ async fn a_start_after_a_state_was_put_back_has_its_sizes() {
         let syncer = Trees::new(&local, Some(archive()));
         *syncer.leaves_after.lock().unwrap() = leaves_after;
         let roots = listed(&roots_of(&archive()));
-        let restored = restore_committed_state(&syncer, &filter(), &roots, TIP).await;
+        let restored = restore_committed_state(&syncer, &filter(), &roots, TIP, None).await;
         assert_eq!(restored.is_ok(), leaves_after.is_none(), "{restored:?}");
 
         if held && loaded {
@@ -883,13 +913,15 @@ async fn a_rewind_that_cannot_read_a_head_does_not_take_its_state_for_absent() {
         .head_version_put(&APP, quil_forest::PHASES[0], 0)
         .unwrap();
     let unreadable = quil_store::testing::UnreadableValue::new(&store.inner(), &head);
-    let refused = restore_committed_state(&syncer, &filter(), &roots, TIP).await;
+    let refused = restore_committed_state(&syncer, &filter(), &roots, TIP, None).await;
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(syncer.calls(), ["rewind"], "READ-AS-ABSENT");
     unreadable.repair();
-    assert!(restore_committed_state(&syncer, &filter(), &roots, TIP)
-        .await
-        .unwrap());
+    assert!(
+        restore_committed_state(&syncer, &filter(), &roots, TIP, None)
+            .await
+            .unwrap()
+    );
     assert_restored(&local, &target);
     assert_eq!(syncer.calls(), ["rewind", "rewind"]);
 }
@@ -907,7 +939,7 @@ async fn a_rewind_that_cannot_read_the_root_index_does_not_take_its_state_for_ab
     let entry = encoding::hypergraph_root_version_key("vertex", "adds", &APP, &roots[0]);
     let unreadable = quil_store::testing::UnreadableValue::new(&store.inner(), &entry);
     let roots = listed(&roots);
-    let refused = rewind_shard_state(&local, &APP, &roots).await;
+    let refused = rewind_shard_state(&local, &APP, &roots, None).await;
     assert!(
         refused
             .as_ref()
@@ -915,7 +947,9 @@ async fn a_rewind_that_cannot_read_the_root_index_does_not_take_its_state_for_ab
         "READ-AS-ABSENT: {refused:?}"
     );
     unreadable.repair();
-    let rewound = rewind_shard_state(&local, &APP, &roots).await.unwrap();
+    let rewound = rewind_shard_state(&local, &APP, &roots, None)
+        .await
+        .unwrap();
     assert_eq!(rewound, ShardRewind::Held { removed: 1 });
 }
 
@@ -1025,7 +1059,7 @@ async fn the_other_syncs_of_a_shard_remove_nothing() {
         Ok(Some(listed(&target)))
     })
     .await;
-    let _ = sync_pinned_origins(&syncer, &origins, None).await;
+    let _ = sync_pinned_origins(&syncer, &filter, &origins, TIP, None).await;
     let _ = sync_origins(&syncer, &filter, &[], None).await;
 
     assert_eq!(syncer.calls(), ["sync"; 4], "REMOVES");
@@ -1038,6 +1072,261 @@ async fn the_other_syncs_of_a_shard_remove_nothing() {
     }
     let after = roots_of(&local);
     assert_eq!(after[1], before[1], "REMOVED: a removal was undone");
+}
+
+/// A sync of a state GLOBAL sealed.
+#[derive(Clone, Copy, Debug)]
+enum Caller {
+    Sealed,
+    FrameZero,
+    Origins,
+}
+const CALLERS: [Caller; 3] = [Caller::Sealed, Caller::FrameZero, Caller::Origins];
+
+impl Caller {
+    /// Whether the state came in, for a shard at the height it has now.
+    async fn sync(self, syncer: &Trees, target: [[u8; 32]; 4]) -> Result<bool> {
+        let filter = filter();
+        let origins = [(filter.clone(), target)];
+        let since = ShardHeight::read(&syncer.local, &filter)?;
+        let since = Some(&since);
+        Ok(match self {
+            Self::Sealed => matches!(
+                sync_unexecuted_base(
+                    syncer,
+                    &filter,
+                    &origins,
+                    frame(TIP, &target),
+                    since,
+                    &mut |_| async { unreachable!("the origins are pinned") }
+                )
+                .await?,
+                ShardSyncResult::Inherited { pinned: true }
+            ),
+            Self::FrameZero => sync_origins(syncer, &filter, &origins, since)
+                .await?
+                .is_ok(),
+            Self::Origins => sync_pinned_origins(syncer, &filter, &origins, TIP, since)
+                .await?
+                .is_none(),
+        })
+    }
+}
+
+/// [`local`], with the shard's cursor at `frame`.
+fn local_at(db: &RocksDb, held: bool, frame: u64) -> Arc<HypergraphCrdt> {
+    let local = local(db, held);
+    let cursor = encoding::consensus_materialized_cursor_key(&filter());
+    local.checkpoint_frame_cursor(frame, &cursor).unwrap();
+    local
+}
+
+/// A member with leaves past a state GLOBAL sealed goes back to it, from its
+/// own store or an archive, and on with the shard from there.
+#[tokio::test]
+async fn a_member_with_leaves_past_its_base_goes_back_and_on() {
+    for held in [true, false] {
+        for (caller, height) in [
+            (Caller::Sealed, 0),
+            (Caller::FrameZero, 0),
+            (Caller::Origins, 0),
+            (Caller::Origins, TIP - 1),
+        ] {
+            let case = format!("{caller:?}, held: {held}, height: {height}");
+            let store = db();
+            let local = local_at(&store, held, height);
+            let archive = archive();
+            let target = roots_of(&archive);
+            let syncer = Trees::new(&local, Some(archive.clone()));
+            let synced = caller.sync(&syncer, target).await;
+            assert!(matches!(synced, Ok(true)), "STALLED: {case}: {synced:?}");
+            let steps: &[_] = if held {
+                &["sync", "rewind"]
+            } else {
+                &["sync", "rewind", "replace"]
+            };
+            assert_eq!(syncer.calls(), steps, "{case}");
+            assert_restored(&local, &target);
+
+            for crdt in [&local, &archive] {
+                add(crdt, &[inside(8)]);
+                commit(crdt, HEAD + 1);
+            }
+            let next = roots_of(&archive);
+            assert_eq!(roots_of(&local), next, "NOT-ON: {case}");
+            let on = syncer.sync_shard_tree(&filter(), &listed(&next)).await;
+            assert!(matches!(on, Ok(true)), "NOT-ON: {case}: {on:?}");
+        }
+    }
+}
+
+/// A shard whose own frames reached the one after its base keeps its leaves:
+/// the base is behind them.
+#[tokio::test]
+async fn a_shard_at_a_frame_over_its_base_does_not_go_back() {
+    for caller in CALLERS {
+        let store = db();
+        let local = local_at(&store, true, TIP);
+        let before = rows(&store);
+        let syncer = Trees::new(&local, Some(archive()));
+        let synced = caller.sync(&syncer, roots_of(&archive())).await;
+        assert!(!matches!(synced, Ok(true)), "PAST-BASE-REWOUND: {caller:?}");
+        assert_eq!(syncer.calls(), ["sync"], "PAST-BASE-REWOUND: {caller:?}");
+        assert!(rows(&store) == before, "PAST-BASE-REWOUND: {caller:?}");
+    }
+}
+
+/// An archive that cannot be reached, or lacks the state, is no reason to
+/// remove anything, though this member holds the state itself.
+#[tokio::test]
+async fn an_archive_that_failed_rewinds_nothing() {
+    let failures: [Failure; 5] = [
+        || Err(QuilError::P2p("connect refused".into())),
+        || Err(QuilError::ExecutionUnavailable("no archive known".into())),
+        || Err(QuilError::NotFound("root".into())),
+        || Err(QuilError::Internal("sync leaf values: went away".into())),
+        || Ok(false),
+    ];
+    for (nr, failure) in failures.into_iter().enumerate() {
+        for caller in CALLERS {
+            let store = db();
+            let local = local_at(&store, true, 0);
+            let before = rows(&store);
+            let syncer = Trees::new(&local, Some(archive()));
+            *syncer.fails.lock().unwrap() = Some(failure);
+            let synced = caller.sync(&syncer, roots_of(&archive())).await;
+            assert!(!matches!(synced, Ok(true)), "REWOUND: {nr}, {caller:?}");
+            assert_eq!(syncer.calls(), ["sync"], "REWOUND: {nr}, {caller:?}");
+            assert!(rows(&store) == before, "REWOUND: {nr}, {caller:?}");
+        }
+    }
+}
+
+/// A split child's worker with no frame of its own yet, whose origin sealed
+/// the archive's state.
+#[derive(Default)]
+struct Child {
+    cursor: AtomicU64,
+    /// The recovery said the state is in: the worker votes from it.
+    opened: AtomicBool,
+}
+
+#[async_trait]
+impl ShardRecoveryTarget for Child {
+    fn materialized(&self) -> u64 {
+        self.cursor.load(Ordering::Relaxed)
+    }
+    async fn replay(&self, _: AppShardFrame, _: Vec<AppShardFrame>) -> Result<u64> {
+        unreachable!("no archive holds a frame past the worker's")
+    }
+    async fn validate(&self, _: AppShardFrame, _: Option<AppShardFrame>) -> Result<bool> {
+        Ok(true)
+    }
+    async fn install(&self, _: AppShardFrame, _: Option<AppShardFrame>) -> Result<()> {
+        self.opened.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+    fn inherited(&self) {
+        self.opened.store(true, Ordering::Relaxed);
+    }
+    async fn origin_anchors(&self) -> Result<Vec<(Vec<u8>, [[u8; 32]; 4])>> {
+        Ok(vec![(filter(), roots_of(&archive()))])
+    }
+}
+
+/// Frame 1 of the shard, over the archive's state.
+fn materialize_first(local: &HypergraphCrdt) {
+    add(local, &[inside(3)]);
+    local.remove_vertex(&inside(1)).unwrap();
+    commit(local, 1);
+}
+
+/// The worker materializes its first frame between two phases of the sync of
+/// its base, which then finds that frame's leaves past the state it was asked
+/// for. The state is retained here, so that a rewind would reach it.
+#[tokio::test]
+async fn a_frame_materialized_between_the_phases_of_a_base_sync_keeps_its_leaves() {
+    let store = Arc::new(db());
+    let local = crdt_on(&store);
+    // All of the state but one leaf.
+    add(&local, &[inside(1), inside(6), sibling(1)]);
+    local.remove_vertex(&inside(6)).unwrap();
+    commit(&local, 0);
+    let syncer = Trees::new(&local, Some(archive()));
+    syncer.frameless.store(true, Ordering::Relaxed);
+    let after = Arc::new(Mutex::new(Vec::new()));
+    let (from, to, seen) = (store.clone(), local.clone(), after.clone());
+    *syncer.between.lock().unwrap() = Some(Box::new(move || {
+        materialize_first(&to);
+        *seen.lock().unwrap() = rows(&from);
+    }));
+    let child = Child::default();
+    let ended = recover_shard_from_latest(&syncer, &filter(), None, &child, &[], None).await;
+    assert!(!after.lock().unwrap().is_empty(), "premise: {ended:?}");
+    assert!(
+        rows(&store) == *after.lock().unwrap(),
+        "FRAME-REMOVED: {ended:?}"
+    );
+    assert!(
+        !child.opened.load(Ordering::Relaxed),
+        "VOTES-FROM-THE-BASE: {ended:?}"
+    );
+    assert!(
+        ended
+            .as_ref()
+            .is_err_and(quil_hypergraph::crdt::sync_phase_advanced),
+        "NOT-RETRIED: {ended:?}"
+    );
+    assert_eq!(syncer.calls(), ["sync", "rewind"]);
+}
+
+/// A claim can wait hours for its turn while the worker materializes its
+/// first frames: the attempt then starts from them, and not from the state
+/// the claim was made on.
+#[tokio::test]
+async fn a_claim_that_waited_recovers_from_the_frames_materialized_meanwhile() {
+    let store = db();
+    let local = crdt_on(&store);
+    add(&local, &[inside(1), inside(2), inside(6), sibling(1)]);
+    local.remove_vertex(&inside(6)).unwrap();
+    commit(&local, 0);
+    assert_eq!(roots_of(&local), roots_of(&archive()), "premise");
+    let syncer = Trees::new(&local, Some(archive()));
+    syncer.frameless.store(true, Ordering::Relaxed);
+    let child = Child::default();
+    let turns = crate::recovery_turns::RecoveryTurns::new(1);
+    let execution = crate::worker_execution::SharedWorkerExecution::default();
+    // Asked when the claim is made, and again once it has its turn.
+    let asked = AtomicU64::new(0);
+    let after = Mutex::new(Vec::new());
+    let ended = recover_in_turns(
+        &turns,
+        &syncer,
+        &filter(),
+        1,
+        &child,
+        &execution,
+        || {
+            let first = child.cursor.load(Ordering::Relaxed) == 1;
+            Ok(first.then(|| frame(1, &roots_of(&archive()))))
+        },
+        |_| {
+            if asked.fetch_add(1, Ordering::Relaxed) == 1 {
+                materialize_first(&local);
+                child.cursor.store(1, Ordering::Relaxed);
+                *after.lock().unwrap() = rows(&store);
+            }
+            false
+        },
+    )
+    .await;
+    assert_eq!(asked.load(Ordering::Relaxed), 2, "premise: {ended:?}");
+    assert!(
+        rows(&store) == *after.lock().unwrap(),
+        "WAITED-FRAME-REMOVED: {ended:?}"
+    );
+    assert_eq!(syncer.calls(), [""; 0], "WAITED-FRAME-REMOVED: {ended:?}");
+    assert!(!child.opened.load(Ordering::Relaxed));
 }
 
 /// The base state a certified first frame attests replaces the shard's tree
@@ -1129,7 +1418,8 @@ async fn a_wider_origin_sheds_the_leaves_its_state_lacks() {
                 .await;
                 matches!(synced, Ok(ShardSyncResult::Inherited { pinned: true }))
             } else {
-                let synced = sync_pinned_origins(&syncer, &origins, Some(&since)).await;
+                let synced =
+                    sync_pinned_origins(&syncer, &filter(), &origins, TIP, Some(&since)).await;
                 matches!(synced, Ok(None))
             };
             assert_eq!(trees.calls(), [call], "ORIGIN-CALL: {case}");
@@ -1234,7 +1524,7 @@ async fn assert_a_swept_shard_is_rebuilt(bits: &[bool], changed: bool, label: &s
         let store = db();
         let local = left_for(&store, &left, first, true);
         let before = rows(&store);
-        let refused = rewind_shard_state(&local, &left, &target).await;
+        let refused = rewind_shard_state(&local, &left, &target, None).await;
         assert!(rows(&store) == before, "REFUSED-REWIND-WROTE: {first:#x}");
         if !refused
             .as_ref()
@@ -1244,7 +1534,7 @@ async fn assert_a_swept_shard_is_rebuilt(bits: &[bool], changed: bool, label: &s
             continue;
         }
         let syncer = Trees::new(&local, Some(archive.clone()));
-        let restored = restore_committed_state(&syncer, &left, &target, TIP).await;
+        let restored = restore_committed_state(&syncer, &left, &target, TIP, None).await;
         assert!(restored.unwrap(), "NOT-RESTORED: {first:#x}");
         assert_eq!(syncer.calls(), ["rewind", "replace"]);
         assert_taken_from(&local, &archive, &left, first);
@@ -1285,7 +1575,7 @@ async fn a_shard_whose_payload_alone_was_evicted_gets_it_from_an_archive() {
         assert_eq!(roots_in(&local, &left), target, "premise: the tree is held");
         assert_eq!(local.get_vertex_data(&inside(1)), None, "premise");
         let syncer = Trees::new(&local, Some(archive.clone()));
-        let restored = restore_committed_state(&syncer, &left, &listed(&target), TIP).await;
+        let restored = restore_committed_state(&syncer, &left, &listed(&target), TIP, None).await;
         assert!(restored.unwrap(), "NOT-RESTORED");
         assert_eq!(syncer.calls(), ["rewind", "sync"], "HELD-WITHOUT-BLOBS");
         assert_taken_from(&local, &archive, &left, SERVED[0]);
@@ -1340,7 +1630,7 @@ async fn assert_damage_is_an_error(
         // Started again: nothing is read from memory.
         let local = crdt_on(&store);
         let damaged = damage(&store, &node);
-        let rewound = rewind_shard_state(&local, &filter(), &listed(&target)).await;
+        let rewound = rewind_shard_state(&local, &filter(), &listed(&target), None).await;
         if let Err(error) = &rewound {
             assert!(!crate::app_handoff::not_retained(error), "{label}: {error}");
             refusals += 1;

@@ -1261,12 +1261,22 @@ pub(crate) async fn sync_shard_phases(
     Ok(synced.ok())
 }
 
+/// A phase the pinned state has empty holds leaves here, which a sync that
+/// only adds never removes.
+pub(crate) fn phase_not_empty(phase: u32) -> QuilError {
+    QuilError::SyncRootsDiffer(format!(
+        "phase {phase} is empty in the pinned state and not here"
+    ))
+}
+
 /// [`sync_shard_phases_verified`] over an already connected archive client;
 /// with `pinned_only`, only the phases `expected` pins are synced, and an
 /// unpinned phase is left as it is rather than taken from the peer's head.
 /// With `hold` and `pace`, see [`sync_prover_tree_paced`]; with `install`,
-/// [`ShardInstall`]. The inner error is why this archive did not give the
-/// tree, where [`sync_shard_phases_verified`] returns `None`.
+/// [`ShardInstall`], where a phase only this node's tree keeps from the pinned
+/// state is an error ([`phase_not_empty`]). The inner error is why this
+/// archive did not give the tree, where [`sync_shard_phases_verified`] returns
+/// `None`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_shard_phases_on(
     client: &mut ArchiveClient,
@@ -1312,6 +1322,9 @@ pub(crate) async fn sync_shard_phases_on(
             // The caller tries another archive, or retries at its next pass,
             // and logs its own outcome.
             let (failure, reason) = match phase_anchor(exp) {
+                Ok(Some(anchor)) if is_empty_phase_root(&anchor) && install.is_some() => {
+                    return Err(phase_not_empty(phase));
+                }
                 Ok(Some(anchor)) if is_empty_phase_root(&anchor) => (
                     Failure::OwnTree,
                     "the committed phase is empty but this node's is not",

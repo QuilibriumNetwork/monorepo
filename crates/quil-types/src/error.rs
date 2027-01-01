@@ -97,6 +97,13 @@ pub enum QuilError {
     #[error("internal error: {0}")]
     Internal(String),
 
+    /// A sync's diff against its authenticated source is complete, and the
+    /// local state holds leaves that source lacks: adding what is missing
+    /// never reaches the source's roots, only removing does. Never a failure
+    /// to reach or read the source.
+    #[error("internal error: {0}")]
+    SyncRootsDiffer(String),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -231,6 +238,12 @@ impl QuilError {
     /// ([`Self::StateRefused`]).
     pub fn is_state_refused(&self) -> bool {
         matches!(self, Self::StateRefused(_))
+    }
+
+    /// Whether a complete diff showed local leaves the source lacks
+    /// ([`Self::SyncRootsDiffer`]).
+    pub fn is_sync_roots_differ(&self) -> bool {
+        matches!(self, Self::SyncRootsDiffer(_))
     }
 
     pub fn is_no_vote(&self) -> bool {
