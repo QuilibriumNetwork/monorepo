@@ -25,11 +25,16 @@ pub struct ShardHeight {
 
 impl ShardHeight {
     pub fn read(crdt: &quil_hypergraph::HypergraphCrdt, filter: &[u8]) -> Result<Self> {
-        let cursor = quil_store::encoding::consensus_materialized_cursor_key(filter);
-        Ok(Self {
+        let mut height = Self {
             filter: filter.to_vec(),
-            frame: crdt.read_frame_cursor(&cursor)?,
-        })
+            frame: 0,
+        };
+        height.frame = crdt.read_frame_cursor(&height.cursor())?;
+        Ok(height)
+    }
+
+    fn cursor(&self) -> Vec<u8> {
+        quil_store::encoding::consensus_materialized_cursor_key(&self.filter)
     }
 }
 
@@ -66,11 +71,14 @@ pub trait ProverTreeSyncer: Send + Sync {
     /// Put `filter`'s state back at `expected_roots` from what this node
     /// retains, asking no archive ([`rewind_shard_state`]). An error for
     /// which [`crate::app_handoff::not_retained`] holds changed nothing: only
-    /// an archive has that state. Default for syncers without a local state.
+    /// an archive has that state. `since` as in
+    /// [`Self::sync_shard_tree_since`]. Default for syncers without a local
+    /// state.
     async fn rewind_shard_tree(
         &self,
         _filter: &[u8],
         _expected_roots: &[Vec<u8>],
+        _since: Option<&ShardHeight>,
     ) -> Result<ShardRewind> {
         Ok(ShardRewind::NeedsArchive)
     }
@@ -192,12 +200,14 @@ pub enum ShardRewind {
 }
 
 /// Rewind `filter`'s shard of `shard` to the retained state whose roots are
-/// `roots` ([`quil_hypergraph::HypergraphCrdt::rewind_app_shard`]) and check
-/// it whole, off the async threads.
+/// `roots` ([`quil_hypergraph::HypergraphCrdt::rewind_app_shard_since`]) and check
+/// it whole, off the async threads. Refused with nothing written if a frame
+/// materialized after `since` was read.
 pub async fn rewind_shard_state(
     shard: &Arc<quil_hypergraph::HypergraphCrdt>,
     filter: &[u8],
     roots: &[Vec<u8>],
+    since: Option<&ShardHeight>,
 ) -> Result<ShardRewind> {
     let pinned: Option<Vec<[u8; 32]>> = roots
         .iter()
@@ -214,8 +224,10 @@ pub async fn rewind_shard_state(
     };
     let started = Instant::now();
     let (state, scope) = (shard.clone(), filter.to_vec());
+    let since = since.map(|height| (height.cursor(), height.frame));
     let rewind = tokio::task::spawn_blocking(move || -> Result<ShardRewind> {
-        let removed = state.rewind_app_shard(&scope, &pinned)?;
+        let since = since.as_ref().map(|(key, frame)| (key.as_slice(), *frame));
+        let removed = state.rewind_app_shard_since(&scope, &pinned, since)?;
         let whole = state.settle_synced_subtree(&scope[..32], &bits, &pinned)?;
         Ok(if whole {
             ShardRewind::Held { removed }
@@ -240,23 +252,24 @@ pub async fn rewind_shard_state(
 /// `frame`, whatever this node holds past it: from what is retained here
 /// ([`ProverTreeSyncer::rewind_shard_tree`]), and from an archive, removing
 /// what that state lacks, only when it is not
-/// ([`ProverTreeSyncer::replace_shard_tree`]). `false`: the archive asked
+/// ([`ProverTreeSyncer::sync_shard_tree_since`]). `since`: the shard's height
+/// before `roots` were looked up; a frame materialized after it ends this
+/// with an error and keeps its leaves. `false`: the archive asked
 /// does not hold it. One line logs the end either way.
 pub async fn restore_committed_state(
     syncer: &dyn ProverTreeSyncer,
     filter: &[u8],
     roots: &[Vec<u8>],
     frame: u64,
+    since: Option<&ShardHeight>,
 ) -> Result<bool> {
     let started = Instant::now();
-    let (method, restored) = match syncer.rewind_shard_tree(filter, roots).await {
+    let from_archive = |removes| syncer.sync_shard_tree_since(filter, roots, removes, since);
+    let (method, restored) = match syncer.rewind_shard_tree(filter, roots, since).await {
         Ok(ShardRewind::Held { removed }) => ("local", Ok(Some(removed))),
-        Ok(ShardRewind::NeedsArchive) => {
-            let synced = syncer.sync_shard_tree(filter, roots).await;
-            ("archive", synced.map(|synced| synced.then_some(0)))
-        }
+        Ok(ShardRewind::NeedsArchive) => ("archive", from_archive(false).await),
         Err(error) if crate::app_handoff::not_retained(&error) => {
-            ("archive", syncer.replace_shard_tree(filter, roots).await)
+            ("archive", from_archive(true).await)
         }
         Err(error) => ("local", Err(error)),
     };
@@ -281,6 +294,39 @@ pub async fn restore_committed_state(
         }
     }
     Ok(restored?.is_some())
+}
+
+/// Sync `source`, an origin of `filter`'s shard, to `roots`, the state GLOBAL
+/// sealed before the shard's `frame`, removing what it lacks only where
+/// [`removes_for_origin`] allows. An adding sync whose complete diff shows
+/// leaves here that the state lacks never reaches the roots: the state is put
+/// back at them ([`restore_committed_state`]), within the shard's own range
+/// and while the shard, at `since`, is not at `frame` or past it; never for an
+/// archive that could not be reached or lacks the state.
+async fn sync_or_restore(
+    syncer: &dyn ProverTreeSyncer,
+    filter: &[u8],
+    source: &[u8],
+    roots: &[Vec<u8>],
+    frame: u64,
+    since: Option<&ShardHeight>,
+) -> Result<bool> {
+    let removes = removes_for_origin(syncer, source, since).await?;
+    let synced = syncer
+        .sync_shard_tree_since(source, roots, removes, since)
+        .await;
+    match synced {
+        Err(error)
+            if error.is_sync_roots_differ()
+                && since.is_some_and(|height| height.frame < frame)
+                && quil_forest::shard_filter_extends(source, filter, 32) =>
+        {
+            tracing::info!(filter = %hex::encode(filter), source = %hex::encode(source), frame,
+                "this worker holds leaves the shard's state lacks; putting the state back");
+            restore_committed_state(syncer, source, roots, frame, since).await
+        }
+        synced => Ok(synced?.is_some()),
+    }
 }
 
 /// The copies of a shard frame's header GLOBAL frames carry
@@ -1320,8 +1366,11 @@ impl ProverTreeSyncer for CountedSyncs<'_> {
         &self,
         filter: &[u8],
         expected_roots: &[Vec<u8>],
+        since: Option<&ShardHeight>,
     ) -> Result<ShardRewind> {
-        self.syncer.rewind_shard_tree(filter, expected_roots).await
+        self.syncer
+            .rewind_shard_tree(filter, expected_roots, since)
+            .await
     }
     async fn replace_shard_tree(
         &self,
@@ -1411,12 +1460,17 @@ pub(crate) async fn recover_shard_from_latest(
 ) -> Result<ShardRecoveryProgress> {
     use crate::worker_execution::recovery_phase;
     let syncer = CountedSyncs { syncer, turn };
+    // Before any state to install is looked up: a frame that materializes
+    // later ends the install, which would undo it.
+    let height = syncer.shard_height(filter)?;
     // No archive extends a head the fence discarded: the local lineage is
     // not replayed, and the shard is anchored again.
     match target.reanchor_fence().await {
         ReanchorAttempt::Take(fence) => {
             crate::worker_execution::recovery_kind(crate::recovery_turns::RecoveryKind::Reanchor);
-            let result = handed_back(reanchor_shard_at_fence(syncer, filter, fence, target).await);
+            let result = handed_back(
+                reanchor_shard_at_fence(syncer, filter, fence, height.as_ref(), target).await,
+            );
             match &result {
                 Ok(ShardRecoveryProgress::NotReady(reason)) => {
                     target.reanchor_failed((*reason).to_string())
@@ -1440,10 +1494,11 @@ pub(crate) async fn recover_shard_from_latest(
     // successor's start refused the state, every 10 s for good (…091f80 at
     // frame 4693, 2026-10-23).
     if let Some(mismatch) = target.sealed_state_mismatch().await {
-        return handed_back(install_sealed_state(&syncer, filter, mismatch, target).await);
+        return handed_back(
+            install_sealed_state(&syncer, filter, mismatch, height.as_ref(), target).await,
+        );
     }
     let sync_wait = &GlobalSyncWait::default();
-    let height = syncer.shard_height(filter)?;
     // The latest frame archives hold of a re-created shard is its old one,
     // which GLOBAL sealed: installed as a checkpoint, it brings the state from
     // before the shard was split or merged away.
@@ -1718,10 +1773,12 @@ pub(crate) const SEALED_STATE_NOT_INSTALLED: &str =
 /// the sealed roots ([`restore_committed_state`]), and the actor is told
 /// once its committed roots are the sealed ones. The cursor stays at
 /// the checkpoint, and the successor's start compares the state again.
+/// `since`: the shard's height before `mismatch` was looked up.
 async fn install_sealed_state(
     syncer: &dyn ProverTreeSyncer,
     filter: &[u8],
     mismatch: crate::app_handoff::SealedStateMismatch,
+    since: Option<&ShardHeight>,
     target: &dyn ShardRecoveryTarget,
 ) -> Result<ShardRecoveryProgress> {
     use crate::app_handoff::SealedStateMismatch;
@@ -1731,7 +1788,7 @@ async fn install_sealed_state(
         .iter()
         .map(|root| root.to_vec())
         .collect();
-    if !restore_committed_state(syncer, filter, &pinned, mismatch.frame).await? {
+    if !restore_committed_state(syncer, filter, &pinned, mismatch.frame, since).await? {
         return Ok(ShardRecoveryProgress::NotReady(SEALED_STATE_UNAVAILABLE));
     }
     if target.sealed_state_mismatch().await.is_some() {
@@ -1777,7 +1834,9 @@ async fn install_inherited_base(
         }
     } else {
         recovery_phase("installing_leaves");
-        if let Some(unsynced) = sync_pinned_origins(syncer, &base.anchors, since).await? {
+        let next = base.frame.saturating_add(1);
+        let unsynced = sync_pinned_origins(syncer, filter, &base.anchors, next, since);
+        if let Some(unsynced) = unsynced.await? {
             log_base_state_wait(filter, &base, &unsynced);
             return Ok(ShardRecoveryProgress::NotReady(BASE_STATE_UNAVAILABLE));
         }
@@ -1966,6 +2025,8 @@ pub(crate) async fn recover_in_turns(
                 execution.successor_blocked_flag(),
                 execution.lagging_voter_flag(),
             );
+            // The worker can have materialized frames while the claim waited.
+            let local = lineage()?;
             recover_shard_from_latest(
                 syncer,
                 filter,
@@ -2053,11 +2114,13 @@ fn on_this_node(
 /// roots ([`restore_committed_state`]), without the leaves the discarded
 /// frames added; the actor then rebases the shard's frames and cursor below
 /// it and replays it. Nothing is inherited unpinned: without an
-/// archive that serves the anchor and its state, the shard waits.
+/// archive that serves the anchor and its state, the shard waits. `since`:
+/// the shard's height before `fence` was looked up.
 async fn reanchor_shard_at_fence(
     syncer: CountedSyncs<'_>,
     filter: &[u8],
     fence: u64,
+    since: Option<&ShardHeight>,
     target: &dyn ShardRecoveryTarget,
 ) -> Result<ShardRecoveryProgress> {
     use crate::worker_execution::recovery_phase;
@@ -2099,7 +2162,7 @@ async fn reanchor_shard_at_fence(
         .map(|header| header.state_roots.clone())
         .unwrap_or_default();
     recovery_phase("installing_leaves");
-    if !restore_committed_state(&syncer, filter, &roots, committed).await? {
+    if !restore_committed_state(&syncer, filter, &roots, committed, since).await? {
         return Ok(ShardRecoveryProgress::NotReady(REANCHOR_UNAVAILABLE));
     }
     recovery_phase("installing_checkpoint");
@@ -2855,9 +2918,7 @@ where
         recovery_phase("installing_leaves");
         for (source, roots) in origin_anchors {
             let pinned: Vec<Vec<u8>> = roots.iter().map(|root| root.to_vec()).collect();
-            let removes = removes_for_origin(syncer, source, since).await?;
-            let synced = syncer.sync_shard_tree_since(source, &pinned, removes, since);
-            if synced.await?.is_none() {
+            if !sync_or_restore(syncer, filter, source, &pinned, FIRST_FRAME, since).await? {
                 return Ok(ShardSyncResult::NotReady(
                     "the archive does not hold the session's certified base state, or its roots differ",
                 ));
@@ -2981,21 +3042,26 @@ async fn removes_for_origin(
     syncer.only_shard_within(filter, source).await
 }
 
+/// The first frame of a shard's chain.
+const FIRST_FRAME: u64 = 1;
+
 /// Sync each origin's range pinned to its sealed roots, which the sync
-/// verifies; the first an archive did not supply ends it. `since`: the height
-/// of the shard they are for, before its origins were looked up.
+/// verifies ([`sync_or_restore`]); the first an archive did not supply ends
+/// it. `frame`: the first frame of `filter`'s shard over that state; `since`:
+/// the shard's height before its origins were looked up.
 async fn sync_pinned_origins<'a>(
     syncer: &dyn ProverTreeSyncer,
+    filter: &[u8],
     origin_anchors: &'a [(Vec<u8>, [[u8; 32]; 4])],
+    frame: u64,
     since: Option<&ShardHeight>,
 ) -> Result<Option<UnsyncedOrigin<'a>>> {
     for (source, roots) in origin_anchors {
         let pinned_roots: Vec<Vec<u8>> = roots.iter().map(|root| root.to_vec()).collect();
-        let removes = removes_for_origin(syncer, source, since).await?;
-        let synced = syncer.sync_shard_tree_since(source, &pinned_roots, removes, since);
+        let synced = sync_or_restore(syncer, filter, source, &pinned_roots, frame, since);
         let failure = match synced.await {
-            Ok(Some(_)) => continue,
-            Ok(None) => "the archive does not hold it or the synced roots differ".to_string(),
+            Ok(true) => continue,
+            Ok(false) => "the archive does not hold it or the synced roots differ".to_string(),
             Err(error)
                 if crate::worker_execution::turn_spent(&error)
                     || tree_syncs_full(&error)
@@ -3029,7 +3095,9 @@ async fn sync_origins(
     // inherit the covered archive subtree unpinned, as before.
     crate::worker_execution::recovery_phase("installing_leaves");
     if !origin_anchors.is_empty() {
-        let Some(unsynced) = sync_pinned_origins(syncer, origin_anchors, since).await? else {
+        // No archive holds a frame of the shard: its first is still to come.
+        let unsynced = sync_pinned_origins(syncer, filter, origin_anchors, FIRST_FRAME, since);
+        let Some(unsynced) = unsynced.await? else {
             log_bootstrapped(filter, origin_anchors);
             return Ok(Ok(true));
         };

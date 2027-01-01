@@ -6849,6 +6849,7 @@ pub fn gap_fetch_asks_next_source(prepare_error: Option<&quil_types::error::Quil
                 | QuilError::Io(_)
                 | QuilError::P2p(_)
                 | QuilError::Internal(_)
+                | QuilError::SyncRootsDiffer(_)
         )
     })
 }

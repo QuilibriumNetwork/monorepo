@@ -1529,7 +1529,7 @@ impl ProdProverTreeSyncer {
                         &self.crdt.current_forest_phase_root(id, phase as usize)?,
                     ) {
                         warn!(phase, shard = %hex::encode(id), "committed empty split phase still has local data");
-                        return Ok(false);
+                        return Err(crate::forest_sync::phase_not_empty(phase));
                     }
                 }
                 continue;
@@ -1651,7 +1651,12 @@ impl ProdProverTreeSyncer {
                     .sub_shard_commitment_for_filter(set, phase_name, filter);
                 if !is_empty_phase_root(&local) {
                     warn!(phase, filter = %hex::encode(filter), "committed empty shard phase has stale or unreadable local state");
-                    return Ok(false);
+                    // An unreadable root says nothing about what is held.
+                    return if local.is_empty() {
+                        Ok(false)
+                    } else {
+                        Err(crate::forest_sync::phase_not_empty(phase))
+                    };
                 }
                 continue;
             }
@@ -1810,6 +1815,16 @@ impl ProdProverTreeSyncer {
     }
 }
 
+/// Whether a sync ended for a reason of this node's own, no failure of the
+/// archive it read: a turn handed back at its hold limit, local leaves the
+/// state it served lacks, or local writes under it, committed or staged.
+fn ended_here(error: &QuilError) -> bool {
+    quil_engine::worker_execution::turn_spent(error)
+        || error.is_sync_roots_differ()
+        || quil_hypergraph::crdt::sync_phase_advanced(error)
+        || quil_hypergraph::crdt::sync_staged_writes(error)
+}
+
 #[async_trait]
 impl ProverTreeSyncer for ProdProverTreeSyncer {
     async fn sync_prover_tree(&self, expected_roots: &[Vec<u8>]) -> Result<bool> {
@@ -1829,11 +1844,7 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
             .sync_single_shard(&addr, vec![0xffu8; 32], expected_roots, None)
             .await;
         // As for a shard tree: the next attempt starts at another archive.
-        if !matches!(synced, Ok(true))
-            && !synced
-                .as_ref()
-                .is_err_and(quil_engine::worker_execution::turn_spent)
-        {
+        if !matches!(synced, Ok(true)) && !synced.as_ref().is_err_and(ended_here) {
             source_failed(&addr);
         }
         synced
@@ -1848,14 +1859,20 @@ impl ProverTreeSyncer for ProdProverTreeSyncer {
         &self,
         filter: &[u8],
         expected_roots: &[Vec<u8>],
+        since: Option<&ShardHeight>,
     ) -> Result<ShardRewind> {
         if self.caught_up_to_anchor(filter, expected_roots)
             && self.settle_incomplete(filter, expected_roots).await?
         {
             return Ok(ShardRewind::Held { removed: 0 });
         }
-        quil_engine::prover_tree_syncer::rewind_shard_state(&self.crdt, filter, expected_roots)
-            .await
+        quil_engine::prover_tree_syncer::rewind_shard_state(
+            &self.crdt,
+            filter,
+            expected_roots,
+            since,
+        )
+        .await
     }
 
     async fn replace_shard_tree(
@@ -2550,8 +2567,6 @@ impl ProdProverTreeSyncer {
         let synced = self
             .sync_shard_tree_from(&addr, filter, expected_roots, Some(install))
             .await;
-        // Neither a turn handed back at its hold limit nor a frame of the
-        // shard materialized under the sync is a failure of the archive.
         let advanced = synced
             .as_ref()
             .is_err_and(quil_hypergraph::crdt::sync_phase_advanced);
@@ -2560,12 +2575,7 @@ impl ProdProverTreeSyncer {
                 "shard sync stopped: a frame of the shard materialized under it; that frame's \
                  state is kept and the next recovery picks a newer checkpoint");
         }
-        if !matches!(synced, Ok(true))
-            && !advanced
-            && !synced
-                .as_ref()
-                .is_err_and(quil_engine::worker_execution::turn_spent)
-        {
+        if !matches!(synced, Ok(true)) && !synced.as_ref().is_err_and(ended_here) {
             // The next attempt starts at another archive when one is known;
             // what this one installed stays.
             source_failed(&addr);
@@ -3344,7 +3354,7 @@ mod archive_routing_tests {
         let syncer = tree_syncer(closed.local_addr().unwrap().to_string(), store, &crdt);
         assert!(
             matches!(
-                syncer.rewind_shard_tree(&app, &roots).await,
+                syncer.rewind_shard_tree(&app, &roots, None).await,
                 Ok(ShardRewind::Held { removed: 1 })
             ),
             "NOT-PUT-BACK"
@@ -3400,6 +3410,130 @@ mod archive_routing_tests {
                 Some(blob),
                 "LEAF-DIFFERS"
             );
+        }
+    }
+
+    /// Local leaves the pinned state lacks are told apart from an archive
+    /// that failed: in a phase the archive serves, and in one the state has
+    /// empty, of a prefix and of a whole application.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn leaves_a_state_lacks_are_not_a_failure_of_its_archive() {
+        let app = [6u8; 32];
+        let prefix = quil_forest::encode_shard_bit_path(&app, &[false]);
+        for filter in [app.to_vec(), prefix] {
+            for removed in [false, true] {
+                let case = format!("{} bytes, removed: {removed}", filter.len());
+                let (one, two) = (leaf_at(app, 1, 1), leaf_at(app, 1, 2));
+                let (_source_db, _, source) = versioned_tree();
+                source.add_vertex(&one, b"one").unwrap();
+                source.commit(1).unwrap();
+                let roots = pinned_roots(&source, &filter);
+                assert_eq!(roots[1], [0; 32], "premise: no removes");
+
+                let (_db, store, crdt) = versioned_tree();
+                crdt.add_vertex(&one, b"one").unwrap();
+                if !removed {
+                    crdt.add_vertex(&two, b"two").unwrap();
+                }
+                crdt.commit(1).unwrap();
+                if removed {
+                    crdt.remove_vertex(&one).unwrap();
+                    crdt.commit(2).unwrap();
+                }
+                let held = pinned_roots(&crdt, &filter);
+                let archive = archive_of(source).await;
+                let syncer = tree_syncer(archive.clone(), store.clone(), &crdt);
+                let differs = syncer.sync_shard_tree(&filter, &roots).await;
+                assert!(
+                    differs
+                        .as_ref()
+                        .is_err_and(|error| error.is_sync_roots_differ()),
+                    "DIFFERENCE-NOT-SAID: {case}: {differs:?}"
+                );
+                assert!(!recently_failed(&archive), "ARCHIVE-BLAMED: {case}");
+
+                let closed = tokio::net::TcpSocket::new_v4().unwrap();
+                closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let dead = closed.local_addr().unwrap().to_string();
+                let syncer = tree_syncer(dead.clone(), store, &crdt);
+                // The leaves of an adds phase show only against an archive.
+                let mut roots = roots;
+                roots[0] = vec![7; 32];
+                let failed = syncer.sync_shard_tree(&filter, &roots).await;
+                assert!(
+                    !matches!(failed, Ok(true))
+                        && !failed.is_err_and(|error| error.is_sync_roots_differ()),
+                    "FAILURE-TAKEN-FOR-DIFFERENCE: {case}"
+                );
+                assert_eq!(pinned_roots(&crdt, &filter), held, "CHANGED: {case}");
+            }
+        }
+    }
+
+    /// A frame that lands in the last phase of an install, which the state
+    /// has empty, keeps its leaf, and the install neither succeeds nor is
+    /// unlisted: whether it changes that phase or one emptied before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_frame_in_an_installs_last_phase_leaves_it_listed() {
+        let app = [6u8; 32];
+        let prefix = quil_forest::encode_shard_bit_path(&app, &[false]);
+        for (filter, changed) in [
+            (app.to_vec(), 1),
+            (app.to_vec(), 3),
+            (prefix.clone(), 1),
+            (prefix, 3),
+        ] {
+            let case = format!("{} bytes, phase {changed}", filter.len());
+            let (leaf, edge) = (leaf_at(app, 1, 1), leaf_at(app, 1, 3));
+            let (gone, gone_edge) = (leaf_at(app, 2, 2), leaf_at(app, 2, 4));
+            let (_source_db, _, source) = versioned_tree();
+            source.add_vertex(&leaf, b"one").unwrap();
+            source.add_hyperedge(&edge, b"edge").unwrap();
+            source.commit(1).unwrap();
+            let roots = pinned_roots(&source, &filter);
+
+            let (_db, store, crdt) = versioned_tree();
+            let bits = crdt.canonical_bits_for_filter(&filter).unwrap();
+            for vertex in [&leaf, &gone] {
+                crdt.add_vertex(vertex, b"one").unwrap();
+            }
+            for hyperedge in [&edge, &gone_edge] {
+                crdt.add_hyperedge(hyperedge, b"edge").unwrap();
+            }
+            crdt.commit(1).unwrap();
+            crdt.remove_vertex(&gone).unwrap();
+            crdt.remove_hyperedge(&gone_edge).unwrap();
+            crdt.commit(2).unwrap();
+            let install = ShardInstall::prepare(&crdt, &filter, &roots, true, None).unwrap();
+            let worker = crdt.clone();
+            let frame = move |phase| {
+                if phase == 3 {
+                    match changed {
+                        1 => worker.remove_vertex(&leaf).unwrap(),
+                        _ => worker.remove_hyperedge(&edge).unwrap(),
+                    }
+                    worker.commit(3).unwrap();
+                }
+            };
+            assert!(install.between_reads.set(Box::new(frame)).is_ok());
+            let archive = archive_of(source).await;
+            let syncer = tree_syncer(archive.clone(), store, &crdt);
+            let synced = syncer.install_shard_tree(&filter, &roots, &install).await;
+            assert!(
+                synced
+                    .as_ref()
+                    .is_err_and(quil_hypergraph::crdt::sync_phase_advanced),
+                "LAST-PHASE-FRAME-READ-AS-INSTALLED: {case}: {synced:?}"
+            );
+            assert!(
+                crdt.sync_incomplete(&app, &bits).unwrap(),
+                "LAST-PHASE-REFUSAL-UNLISTED: {case}"
+            );
+            assert!(
+                !crate::forest_sync::is_empty_phase_root(&pinned_roots(&crdt, &filter)[changed]),
+                "FRAME-WIPED: {case}"
+            );
+            assert!(!recently_failed(&archive), "ARCHIVE-BLAMED: {case}");
         }
     }
 
@@ -3653,6 +3787,57 @@ mod archive_routing_tests {
                 .sync_shard_tree_since(&filter, &roots, true, height.as_ref())
                 .await;
             assert!(matches!(synced, Ok(Some(2))), "{synced:?}");
+        }
+    }
+
+    /// A frame that materialized after the height was read keeps its leaves
+    /// when the state before it is put back, whether that state is retained
+    /// here or only an archive has it; with the height it then has, the state
+    /// is put back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_state_put_back_removes_no_leaf_of_a_frame_materialized_since() {
+        use quil_engine::prover_tree_syncer::restore_committed_state;
+        let app = [6u8; 32];
+        let filter = quil_forest::encode_shard_bit_path(&app, &[false]);
+        let cursor = quil_store::encoding::consensus_materialized_cursor_key(&filter);
+        let (_source_db, _, source) = versioned_tree();
+        source.add_vertex(&leaf_at(app, 1, 1), b"one").unwrap();
+        source.commit(1).unwrap();
+        let roots = pinned_roots(&source, &filter);
+        let archive = archive_of(source).await;
+        for held in [true, false] {
+            let (_db, store, crdt) = versioned_tree();
+            if held {
+                crdt.add_vertex(&leaf_at(app, 1, 1), b"one").unwrap();
+                crdt.commit(1).unwrap();
+            }
+            crdt.add_vertex(&leaf_at(app, 1, 2), b"two").unwrap();
+            crdt.commit(2).unwrap();
+            let syncer = tree_syncer(archive.clone(), store, &crdt);
+            let before = syncer.shard_height(&filter).unwrap();
+            crdt.add_vertex(&leaf_at(app, 1, 4), b"frame").unwrap();
+            crdt.commit_with_frame_cursor(3, &cursor).unwrap();
+            let certified = pinned_roots(&crdt, &filter);
+
+            let refused =
+                restore_committed_state(&syncer, &filter, &roots, 1, before.as_ref()).await;
+            assert_eq!(
+                pinned_roots(&crdt, &filter),
+                certified,
+                "RESTORE-UNDID-FRAME: held {held}: {refused:?}"
+            );
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(quil_hypergraph::crdt::sync_phase_advanced),
+                "held {held}: {refused:?}"
+            );
+            assert!(!recently_failed(&archive), "ARCHIVE-BLAMED: held {held}");
+
+            let now = syncer.shard_height(&filter).unwrap();
+            let restored = restore_committed_state(&syncer, &filter, &roots, 1, now.as_ref()).await;
+            assert!(matches!(restored, Ok(true)), "held {held}: {restored:?}");
+            assert_eq!(pinned_roots(&crdt, &filter), roots, "held {held}");
         }
     }
 
