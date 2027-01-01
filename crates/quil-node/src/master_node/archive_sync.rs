@@ -1409,7 +1409,7 @@ const LAST_FRAME_REFETCH: std::time::Duration = std::time::Duration::from_secs(6
 /// The duty of repairing that frame's record once its header is known.
 const LAST_FRAME_REPAIR: &str =
     "repairing the record of the last GLOBAL frame before the committee succession (GLOBAL \
-     consensus has its header and goes on; a whole copy is fetched from another archive; if this \
+     consensus has its header and goes on; other archives are asked for the whole frame; if this \
      persists, check this node's disk and its connections to archives that keep that frame's \
      requests)";
 
