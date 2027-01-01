@@ -6,7 +6,9 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use quil_engine::frame_materializer::{ForkTarget, FORK_TARGET_AGE};
+use quil_engine::frame_materializer::{
+    ForkTarget, CONTESTED_FORK_TARGET_AGE, FORK_TARGET_AGE, LONE_FORK_TARGET_AGE,
+};
 use quil_hypergraph::HypergraphCrdt;
 use quil_types::{proto::global::GlobalFrame, store::ClockStore as _};
 
@@ -641,6 +643,8 @@ async fn a_proposal_pins_the_repair_when_no_frame_finalizes() {
         "WAITS_FOR_EVER: the proposal over the cursor did not pin the repair"
     );
     assert!(!votes(&second, &third));
+    // The usable state has had its turn: another one would be next.
+    prover_tree_pull(Some(&source), true);
     assert_eq!(
         source.fork_target().map(|target| target.frame),
         Some(1),
@@ -756,7 +760,8 @@ async fn a_notarized_frame_of_unknown_height_pins_the_repair() {
 
 /// A leader may declare any state over the published frame, and nothing
 /// certified it: the repair is pinned once more leaders than can be faulty
-/// declared the same one.
+/// declared the same one, and then no longer held back than a state two
+/// leaders declare. One leader's word never pins it, however old.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_forged_declaration_pins_nothing() {
     let rig = Rig::new();
@@ -781,6 +786,12 @@ async fn one_forged_declaration_pins_nothing() {
             "FORGED: one leader's declaration pinned the repair"
         );
     }
+    let later = std::time::Instant::now() + CONTESTED_FORK_TARGET_AGE;
+    assert_eq!(
+        source.due_fork_target(later),
+        None,
+        "FORGED_LATE: one leader's declaration pins the repair in the end"
+    );
     assert_eq!(pinned(&honest, 2), None, "two leaders that differ");
     assert_eq!(
         pinned(&honest, 3),
@@ -795,7 +806,8 @@ async fn one_forged_declaration_pins_nothing() {
 }
 
 /// The same for an archive with a whole tree but no receipt for it, which
-/// reconciles toward the state the proposals declare.
+/// reconciles toward the state the proposals declare. There one leader's word
+/// is only held back longer: in a halt it may be the one leader up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_forged_declaration_starts_no_reconcile() {
     let rig = Rig::new();
@@ -824,10 +836,46 @@ async fn one_forged_declaration_starts_no_reconcile() {
             "FORGED_FORK: one leader's declaration started a reconcile"
         );
     }
+    let late = std::time::Instant::now() + LONE_FORK_TARGET_AGE;
+    assert_eq!(
+        source.due_fork_target(late).map(|due| due.target.root),
+        Some(vec![7; 32]),
+        "WAITS_FOR_EVER: the one leader's state never comes due"
+    );
     assert_eq!(
         flagged(2),
         Some((vec![7; 32], 1)),
         "NO_RECONCILE: two of four leaders declare another state"
+    );
+}
+
+/// In a committee of one no leader can be faulty, yet the word of one leader
+/// alone is held back over a whole tree as in any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lone_declaration_is_held_back_in_the_smallest_committee() {
+    let rig = Rig::new();
+    let first = first_frame(&rig);
+    tokio::task::block_in_place(|| rig.source.materialize(&first)).unwrap();
+    rig.db
+        .inner()
+        .delete(quil_store::encoding::global_execution_checkpoint_key())
+        .unwrap();
+    let (_, source, seam) = rig.restarted_voter();
+    let mut other = uncertified(rig.next_frame(&first, Vec::new()));
+    other.header.as_mut().unwrap().prover_tree_commitment = vec![7; 32];
+    assert!(!tokio::task::block_in_place(|| {
+        rig.votes(&seam, &first, &other)
+    }));
+    assert_eq!(
+        source.fork_target(),
+        None,
+        "TOO_EARLY: one leader's word is due as soon as two leaders'"
+    );
+    let late = std::time::Instant::now() + LONE_FORK_TARGET_AGE;
+    assert_eq!(
+        source.due_fork_target(late).map(|due| due.target.root),
+        Some(vec![7; 32]),
+        "SETUP: the declaration was heard"
     );
 }
 

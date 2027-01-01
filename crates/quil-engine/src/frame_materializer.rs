@@ -2791,7 +2791,7 @@ impl FrameMaterializer {
 
     /// Whether, by `now`, a declared state became due that this did not
     /// report yet: the pull loop then need not wait for its period. Also logs
-    /// the waits for a state one leader alone declares, which can last an
+    /// the waits for a state too few leaders declare, which can last an
     /// hour, at their start and at intervals.
     pub fn take_fork_target_wake(&self, now: std::time::Instant) -> bool {
         if self.fork_refusals.lock().unwrap().is_empty() {
@@ -2811,15 +2811,16 @@ impl FrameMaterializer {
                 leader = fork_refusals::leader_name(wait.leader),
                 root = hex::encode(&wait.root),
                 contested = wait.contested,
+                declarers = wait.declarers,
                 waited_secs = wait.waited.as_secs(),
                 left_secs = wait.left.as_secs(),
                 highest_finalized = finalized,
                 scope = "this node or that leader",
                 action = "none while GLOBAL frames finalize; in a halt, compare this archive's \
                           prover root with other archives'",
-                "waiting to pull the prover root one leader alone declares: it is pulled after \
-                 left_secs if no GLOBAL frame finalizes at its number, sooner if a second leader \
-                 declares it, later if another leader declares this node's (contested)"
+                "waiting to pull the prover root too few leaders declare: it is pulled after \
+                 left_secs if no GLOBAL frame finalizes at its number, sooner if more leaders \
+                 declare it, later if another leader declares this node's (contested)"
             );
         }
         wake

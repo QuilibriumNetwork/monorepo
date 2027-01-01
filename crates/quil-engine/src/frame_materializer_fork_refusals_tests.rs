@@ -307,6 +307,41 @@ fn a_leader_that_comes_round_no_longer_declares_the_refused_state() {
     assert!(refusals.refused(101, &[7; 32]), "it was refused here");
 }
 
+/// How many leaders vouch for a state is told with it: two are too few where
+/// both may be faulty, and one is enough for a certified state. The wait of
+/// each leader of a state not vouched for is logged.
+#[test]
+fn a_state_is_vouched_for_by_as_many_leaders_as_it_takes() {
+    let start = Instant::now();
+    let mut refusals = ForkRefusals::default();
+    let mut refuse = |leader: u8, byte: u8, enough: usize| {
+        let state = DeclaredState::refused(declared(byte, 100), Some([leader; 32]));
+        refusals.record(state.vouched_by(enough), 100, 100, start);
+        due_byte(&refusals, start + FORK_TARGET_AGE)
+    };
+    assert_eq!(refuse(1, 7, 3), None);
+    assert_eq!(refuse(2, 7, 3), None, "TOO_FEW: two leaders of three");
+    assert_eq!(
+        refuse(3, 7, 3),
+        Some(7),
+        "NOT_ENOUGH: three leaders of three"
+    );
+    assert_eq!(refuse(3, 8, 3), None, "TOO_FEW: the third gave it up");
+    assert_eq!(refuse(4, 9, 1), Some(9), "NOT_ENOUGH: a certified state");
+    let waits = refusals.waits_to_log(100, start + FORK_TARGET_AGE);
+    let waits: Vec<_> = waits.iter().map(|w| (w.root[0], w.declarers)).collect();
+    assert_eq!(waits, [(7, 2), (7, 2), (8, 1)], "UNLOGGED");
+    let late = start + LONE_FORK_TARGET_AGE;
+    refusals.settle(&[9; 32]);
+    let state = DeclaredState::refused(declared(7, 100), ONE).vouched_by(usize::MAX);
+    refusals.record(state, 100, 100, late);
+    assert_eq!(
+        due_byte(&refusals, late + CONTESTED_FORK_TARGET_AGE),
+        Some(7),
+        "WAITS_FOR_EVER: no number of leaders is enough"
+    );
+}
+
 /// A state two leaders declared goes before one a single leader declared
 /// later: a faulty leader cannot turn the pull to its own.
 #[test]

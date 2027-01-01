@@ -690,7 +690,7 @@ fn the_wait_for_a_lone_leaders_state_says_for_whom_and_how_long() {
         for at in secs.step_by(5) {
             source.take_fork_target_wake(start + SECOND * at);
         }
-        captured.lines_with("waiting to pull the prover root one leader alone declares")
+        captured.lines_with("waiting to pull the prover root too few leaders declare")
     };
     assert_eq!(checks(0..60).len(), 0, "a second leader may still come");
     let lines = checks(60..400);

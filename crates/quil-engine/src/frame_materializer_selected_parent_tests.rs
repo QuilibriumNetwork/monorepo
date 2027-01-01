@@ -3638,7 +3638,7 @@ fn only_an_unreceipted_voter_reconciles_toward_the_proposers_parent_root() {
     assert!(!seam.verify_with_context(context, id(&child), Some(encoded)));
     assert_eq!(
         *flagged.lock().unwrap(),
-        vec![DeclaredState::refused(declared, context.leader)],
+        vec![DeclaredState::refused(declared, context.leader).vouched_by(2)],
         "WRONG_TARGET: the flagged state is not the one the proposal declares, by its leader"
     );
     // A leader that declares the state here is told of too.

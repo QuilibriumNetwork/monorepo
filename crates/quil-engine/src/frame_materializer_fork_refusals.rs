@@ -3,11 +3,12 @@
 //! leader's word is no authority: while frames finalize, the latest finalized
 //! header is the target, and a declared state becomes one only once GLOBAL has
 //! finalized nothing at its proposal's frame for a time. That is
-//! [`FORK_TARGET_AGE`] for a state two leaders declared. A state one leader
-//! alone declared, which in a halt may be an older frame's that peers still
-//! serve, waits longer: [`LONE_FORK_TARGET_AGE`], or
-//! [`CONTESTED_FORK_TARGET_AGE`] once another leader's proposal declared the
-//! state here. No wait is without an end: a halt may leave one leader up.
+//! [`FORK_TARGET_AGE`] for a state vouched for: enough leaders declared it
+//! ([`DeclaredState::enough`]). One fewer declared, which in a halt may be an
+//! older frame's that peers still serve, waits longer:
+//! [`LONE_FORK_TARGET_AGE`], or [`CONTESTED_FORK_TARGET_AGE`] once another
+//! leader's proposal declared the state here. No wait is without an end: a
+//! halt may leave one leader up.
 //!
 //! Nor does another leader's state prolong a wait: a pull that converged
 //! restarts the age of the state it adopted alone, and of the states due the
@@ -21,22 +22,22 @@ use std::time::{Duration, Instant};
 
 use super::ForkTarget;
 
-/// How long after the first refusal at a frame number a prover state two
+/// How long after the first refusal at a frame number a prover state enough
 /// leaders declared there is held back. On this node's monotonic clock: later
 /// views and refusals at that number do not restart it, and no leader's
 /// timestamp is read.
 pub const FORK_TARGET_AGE: Duration = Duration::from_secs(60);
 
-/// How long a state one leader alone declares is held back, from its first
-/// proposal with it: time for every other leader that is up to have its turn.
+/// How long a state too few leaders declare is held back, from a leader's
+/// first proposal with it: time for every other leader that is up to have its turn.
 pub const LONE_FORK_TARGET_AGE: Duration = Duration::from_secs(600);
 
 /// The same where another leader's proposal at that number declared the state
 /// here: one word against another's.
 pub const CONTESTED_FORK_TARGET_AGE: Duration = Duration::from_secs(3600);
 
-/// How often the wait for a state one leader alone declares is logged, from
-/// [`FORK_TARGET_AGE`] on: until then a second leader is likely to come.
+/// How often the wait for a state too few leaders declare is logged, from
+/// [`FORK_TARGET_AGE`] on: until then another leader is likely to come.
 const LONE_WAIT_LOG_EVERY: Duration = Duration::from_secs(300);
 
 /// How long after a wake of the pull loop for a state the next one for it may
@@ -64,6 +65,8 @@ pub struct DeclaredState {
     pub leader: Leader,
     /// Whether it is the state here; the proposal was refused for it if not.
     pub agrees: bool,
+    /// The leaders that must declare the state for it to be vouched for.
+    pub enough: usize,
 }
 
 impl DeclaredState {
@@ -73,7 +76,13 @@ impl DeclaredState {
             state,
             leader,
             agrees: false,
+            enough: 2,
         }
+    }
+
+    /// The same, vouched for once `enough` leaders declared it.
+    pub fn vouched_by(self, enough: usize) -> Self {
+        Self { enough, ..self }
     }
 
     /// The `state` of a proposal by `leader`, which is the one here.
@@ -82,6 +91,7 @@ impl DeclaredState {
             state,
             leader,
             agrees: true,
+            enough: 2,
         }
     }
 
@@ -98,6 +108,8 @@ struct Declaration {
     since: Option<Instant>,
     /// No pull has converged since the latest of them.
     pending: bool,
+    /// [`DeclaredState::enough`].
+    enough: usize,
     /// When this leader's wait was last logged, for whatever root.
     logged: Option<Instant>,
 }
@@ -142,7 +154,7 @@ struct Refusal {
     pulls: BTreeMap<Vec<u8>, Pulls>,
 }
 
-/// By preference: a state two leaders declared, then one not pulled yet or
+/// By preference: a state vouched for, then one not pulled yet or
 /// pulled longest ago, as no peer may serve the oldest, then the oldest.
 type Rank = (bool, Reverse<Option<Instant>>, Reverse<Instant>);
 
@@ -153,7 +165,7 @@ struct Candidate<'a> {
     declarers: usize,
 }
 
-/// A wait for a state one leader alone declares.
+/// A wait for a state too few leaders declare.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LoneWait {
     /// The proposal's frame number.
@@ -162,6 +174,8 @@ pub(super) struct LoneWait {
     pub(super) root: Vec<u8>,
     /// Another leader declared the state here.
     pub(super) contested: bool,
+    /// The leaders that declare `root`.
+    pub(super) declarers: usize,
     pub(super) waited: Duration,
     pub(super) left: Duration,
 }
@@ -175,12 +189,22 @@ impl Refusal {
             .count()
     }
 
+    /// Whether enough leaders declare `root`.
+    fn vouched(&self, root: &[u8]) -> bool {
+        let words = self.declared.values();
+        let enough = words
+            .filter(|declared| declared.pending && declared.root == root)
+            .map(|declared| declared.enough)
+            .min();
+        enough.is_some_and(|enough| self.declarers(root) >= enough)
+    }
+
     /// Whether a leader's latest word is the state here.
     fn contested(&self) -> bool {
         self.agreed.values().any(|root| *root == self.here)
     }
 
-    /// How long a state one leader alone declares is held back.
+    /// How long a state too few leaders declare is held back.
     fn lone_age(&self) -> Duration {
         if self.contested() {
             CONTESTED_FORK_TARGET_AGE
@@ -196,7 +220,7 @@ impl Refusal {
             .filter(|declared| declared.pending)
             .filter_map(|declared| {
                 let declarers = self.declarers(&declared.root);
-                let vouched = declarers >= 2;
+                let vouched = self.vouched(&declared.root);
                 let since = declared.since?;
                 let (from, age) = if vouched {
                     (self.first, FORK_TARGET_AGE)
@@ -253,6 +277,7 @@ impl ForkRefusals {
             state,
             leader,
             agrees,
+            enough,
         } = declared;
         let height = state.frame.saturating_add(1);
         if state.root.is_empty() || height <= finalized {
@@ -307,14 +332,15 @@ impl ForkRefusals {
                 root: state.root,
                 since: Some(since),
                 pending: true,
+                enough,
                 logged,
             },
         );
         first
     }
 
-    /// The state to pull at `now`: of those due, one two leaders declared
-    /// before one that a single leader did, then the one whose turn it is
+    /// The state to pull at `now`: of those due, one vouched for before one
+    /// that too few leaders declared, then the one whose turn it is
     /// ([`Rank`]), then that of the highest number.
     pub(super) fn due(&self, finalized: u64, now: Instant) -> Option<DueForkTarget> {
         self.heights
@@ -357,19 +383,19 @@ impl ForkRefusals {
         Some(refusal.pulls.entry(target.root).or_default())
     }
 
-    /// The waits for a state one leader alone declares that are to be logged
+    /// The waits for a state too few leaders declare that are to be logged
     /// at `now`: one a leader and frame number each [`LONE_WAIT_LOG_EVERY`].
     pub(super) fn waits_to_log(&mut self, finalized: u64, now: Instant) -> Vec<LoneWait> {
         let mut waits = Vec::new();
         for (height, refusal) in self.heights.range_mut(finalized.saturating_add(1)..) {
             let (contested, age) = (refusal.contested(), refusal.lone_age());
-            let lone: Vec<Leader> = refusal
+            let lone: Vec<(Leader, usize)> = refusal
                 .declared
                 .iter()
-                .filter(|(_, d)| d.pending && refusal.declarers(&d.root) == 1)
-                .map(|(leader, _)| *leader)
+                .filter(|(_, d)| d.pending && !refusal.vouched(&d.root))
+                .map(|(leader, d)| (*leader, refusal.declarers(&d.root)))
                 .collect();
-            for leader in lone {
+            for (leader, declarers) in lone {
                 let Some(declared) = refusal.declared.get_mut(&leader) else {
                     continue;
                 };
@@ -388,6 +414,7 @@ impl ForkRefusals {
                     leader,
                     root: declared.root.clone(),
                     contested,
+                    declarers,
                     waited,
                     left: age - waited,
                 });

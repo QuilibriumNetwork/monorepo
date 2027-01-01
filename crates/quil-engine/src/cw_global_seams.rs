@@ -952,6 +952,8 @@ impl GlobalSeamProposer {
     /// in its quorum executed the published frame and found the state the
     /// notarized header declares. A proposal directly over the published frame
     /// is its leader's word, so more leaders than can be faulty must agree.
+    /// The state named here is vouched for, so the limits on a lone leader's
+    /// word do not hold it back.
     fn pin_repair(
         &self,
         executor: &crate::frame_materializer::GlobalParentExecutor,
@@ -963,21 +965,33 @@ impl GlobalSeamProposer {
         }
         let clock = self.clock_store.as_ref();
         let published = executor.published_frame();
-        let target = if executor.identity_at(clock, published) == Some(context.parent) {
+        let named = if executor.identity_at(clock, published) == Some(context.parent) {
             // A header of another height declares another frame's state.
             (published.checked_add(1) == Some(header.frame_number)
                 && self.declared_by_an_honest_leader(context, header))
-            .then(|| ForkTarget::declared_by(header))
+            .then(|| DeclaredState::refused(ForkTarget::declared_by(header), context.leader))
         } else {
             self.block_store.as_ref().and_then(|blocks| {
                 let child =
                     executor.notarized_over(published, context, clock, blocks, &self.verifier)?;
-                child.header.as_ref().map(ForkTarget::declared_by)
+                // Its certificate's word, not that of this proposal's leader.
+                let state = child.header.as_ref().map(ForkTarget::declared_by)?;
+                Some(DeclaredState::refused(state, None))
             })
         };
-        if let (Some(target), Some(cb)) = (target, self.on_prover_fork.as_ref()) {
-            cb(DeclaredState::refused(target, context.leader));
+        if let (Some(named), Some(cb)) = (named, self.on_prover_fork.as_ref()) {
+            cb(named.vouched_by(1));
         }
+    }
+
+    /// The leaders of `frame`'s committee of whom one is honest: more than can
+    /// be faulty. No number of an unknown committee is enough.
+    fn leaders_with_an_honest_one(&self, frame: u64) -> usize {
+        let (_, committee) = self.verifier.committee_for_frame(frame);
+        if committee.is_empty() {
+            return usize::MAX;
+        }
+        <N3f1 as Faults>::max_faults(committee.len() as u32) as usize + 1
     }
 
     /// Whether, with this proposal, more leaders of the frame's committee than
@@ -989,11 +1003,7 @@ impl GlobalSeamProposer {
         context: ProposalContext,
         header: &GlobalFrameHeader,
     ) -> bool {
-        let (_, committee) = self.verifier.committee_for_frame(header.frame_number);
-        if committee.is_empty() {
-            return false;
-        }
-        let faults = <N3f1 as Faults>::max_faults(committee.len() as u32) as usize;
+        let enough = self.leaders_with_an_honest_one(header.frame_number);
         let declared = ForkTarget::declared_by(header);
         let mut states = self
             .declared_states
@@ -1001,7 +1011,7 @@ impl GlobalSeamProposer {
             .unwrap_or_else(|p| p.into_inner());
         // A context Simplex did not make names no leader; those count as one.
         states.insert(context.leader.unwrap_or_default(), declared.clone());
-        states.values().filter(|state| **state == declared).count() > faults
+        states.values().filter(|state| **state == declared).count() >= enough
     }
 
     fn selected_parent_number(&self, digest: Digest) -> Option<u64> {
@@ -1707,10 +1717,11 @@ impl GlobalProposer for GlobalSeamProposer {
                         "cw verify: unreceipted local prover tree differs from the proposal's parent; refusing it");
                 }
                 if let Some(cb) = self.on_prover_fork.as_ref() {
-                    cb(DeclaredState::refused(
-                        ForkTarget::declared_by(header),
-                        context.leader,
-                    ));
+                    // No certificate names the state, so one word is never
+                    // enough, whatever the committee.
+                    let enough = self.leaders_with_an_honest_one(header.frame_number).max(2);
+                    let state = ForkTarget::declared_by(header);
+                    cb(DeclaredState::refused(state, context.leader).vouched_by(enough));
                 }
             }
             return Ok(false);
@@ -3159,6 +3170,32 @@ mod ingress_tests {
         bytes.extend_from_slice(&(bundle.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&bundle);
         (digest, bytes)
+    }
+
+    /// More leaders than can be faulty vouch for a state: one of them is
+    /// honest. An unknown committee vouches for nothing.
+    #[test]
+    fn more_leaders_than_can_be_faulty_vouch_for_a_state() {
+        for (members, enough) in [(0, usize::MAX), (1, 1), (4, 2), (7, 3), (10, 4)] {
+            let committee = (0..members).map(|member| vec![member; 8]).collect();
+            let proposer = GlobalSeamProposer::new(
+                Arc::new(NoProposal),
+                Arc::new(
+                    GlobalFrameVerifier::new(Arc::new(quil_crypto::WesolowskiFrameProver::new(
+                        2048,
+                    )))
+                    .with_global_committee(committee),
+                ),
+                vec![],
+                Arc::new(quil_store::testing::InMemoryClockStore::new()),
+                None,
+            );
+            assert_eq!(
+                proposer.leaders_with_an_honest_one(1),
+                enough,
+                "VOUCHERS: in a committee of {members}"
+            );
+        }
     }
 
     /// One line for a refusal that repeats with each proposal, not one each.
