@@ -239,6 +239,103 @@ fn reproduces_a_finalized_global_frame_from_another_members_body() {
     );
 }
 
+/// What the warning of slow checks says.
+const SLOW: &str = "GLOBAL consensus waited for the checks of a certified frame's bodies";
+
+/// Checks header proofs, each for longer than half a second.
+struct SlowProver(quil_crypto::WesolowskiFrameProver);
+
+impl quil_types::crypto::FrameProver for SlowProver {
+    fn prove_frame_header(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+        _: &[Vec<u8>],
+        _: &[u8],
+        _: i64,
+        _: u32,
+        _: u64,
+        _: u64,
+        _: &[u8],
+        _: u64,
+    ) -> quil_types::error::Result<quil_types::proto::global::FrameHeader> {
+        unreachable!()
+    }
+    fn prove_global_frame_header(
+        &self,
+        _: &GlobalFrameHeader,
+        _: &[Vec<u8>],
+        _: &[u8],
+        _: &[Vec<u8>],
+        _: &[u8],
+        _: u64,
+        _: &dyn quil_types::crypto::Signer,
+        _: i64,
+        _: u32,
+        _: u8,
+    ) -> quil_types::error::Result<GlobalFrameHeader> {
+        unreachable!()
+    }
+    fn verify_global_frame_header(
+        &self,
+        header: &GlobalFrameHeader,
+    ) -> quil_types::error::Result<Vec<u8>> {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        self.0.verify_global_frame_header(header)
+    }
+    fn calculate_multi_proof(
+        &self,
+        _: &[u8; 32],
+        _: u32,
+        _: &[&[u8]],
+        _: u32,
+    ) -> quil_types::error::Result<Vec<u8>> {
+        unreachable!()
+    }
+    fn verify_multi_proof(
+        &self,
+        _: &[u8; 32],
+        _: u32,
+        _: &[&[u8]],
+        _: &[&[u8]],
+    ) -> quil_types::error::Result<bool> {
+        unreachable!()
+    }
+}
+
+/// The checks of every body tried for one report count together: each takes
+/// under a second here, both over one. A second such report adds no line.
+#[test]
+fn slow_checks_of_certified_bodies_are_warned_of_once() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let replica = Replica::new();
+    let bytes: usize = replica
+        .store
+        .candidates(&replica.digest)
+        .iter()
+        .map(Vec::len)
+        .sum();
+    let prover = SlowProver(quil_crypto::WesolowskiFrameProver::new(2048));
+    let verifier = Arc::new(GlobalFrameVerifier::new(Arc::new(prover)));
+    for _ in 0..2 {
+        replica.report_to(
+            replica.finalizer().with_verifier(verifier.clone()),
+            Activity::Notarization(notarization(replica.digest)),
+        );
+        assert!(replica.candidate(7), "the leader's body is the candidate");
+    }
+    let lines = logs.lines_with(SLOW);
+    assert_eq!(lines.len(), 1, "SLOW-CHECKS-LINES: {lines:?}");
+    let bytes = format!("bytes={bytes}");
+    for field in [
+        "WARN", "view=7", " frame=7", "bodies=2", "scope=", "action=", &bytes,
+    ] {
+        assert!(lines[0].contains(field), "no {field}: {lines:?}");
+    }
+}
+
 // Fix-only tests below (the base copy of this file ends here).
 
 fn verifier() -> Arc<GlobalFrameVerifier> {
@@ -381,4 +478,77 @@ fn a_global_hosts_finalizer_authenticates_certified_bodies() {
         Some(7),
         "the host's finalizer took no certified body it did not verify"
     );
+}
+
+/// Reports `activity` of `replica` with every check counted as slow.
+fn report_all_slow(replica: &Replica, activity: quil_cw_consensus::adapters::FalconActivity) {
+    let mut finalizer = replica.finalizer().with_verifier(verifier());
+    finalizer.slow_checks = std::time::Duration::ZERO;
+    replica.report_to(finalizer, activity);
+}
+
+/// A body this node verified is decoded and its requests root computed again:
+/// that counts too, for a notarization as for a finalization.
+#[test]
+fn the_requests_root_of_a_verified_body_counts_as_a_check() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let (leader, _) = bodies();
+    let bytes = encode_global_frame(&leader).unwrap();
+    let size = format!("bytes={}", bytes.len());
+    let replica = Replica::new();
+    let sealed = frame_digest(leader.header.as_ref().unwrap()).unwrap();
+    replica.store.seal(sealed, bytes);
+    report_all_slow(&replica, Activity::Notarization(notarization(sealed)));
+    report_all_slow(&replica, Activity::Finalization(finalization(sealed)));
+    for report in ["notarization", "finalization"] {
+        let lines = logs.lines_with(&format!("report=\"{report}\""));
+        assert_eq!(lines.len(), 1, "ROOT-CHECK-UNTIMED: {report}: {lines:?}");
+        for field in ["frame=7", "bodies=1", &size] {
+            assert!(lines[0].contains(field), "no {field}: {lines:?}");
+        }
+    }
+}
+
+/// Bodies of which none is the certified one are warned of too, with no frame:
+/// the number they claim is not proven.
+#[test]
+fn slow_checks_that_no_body_passed_are_warned_of_without_a_frame() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let (_, other) = bodies();
+    let digest = frame_digest(other.header.as_ref().unwrap()).unwrap();
+    let mut replica = Replica::new();
+    replica.store = BlockStore::new();
+    let bytes = encode_global_frame(&other).unwrap();
+    replica.store.put_from(digest, bytes, b"member");
+    report_all_slow(&replica, Activity::Notarization(notarization(digest)));
+    report_all_slow(&replica, Activity::Finalization(finalization(digest)));
+    let lines = logs.lines_with(SLOW);
+    assert_eq!(lines.len(), 2, "REFUSED-BODIES-UNSAID: {lines:?}");
+    for line in &lines {
+        assert!(
+            line.contains("bodies=1") && !line.contains(" frame="),
+            "{line}"
+        );
+    }
+}
+
+/// Checks within the limit say nothing.
+#[test]
+fn quick_checks_of_certified_bodies_are_not_warned_of() {
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let _logs = logs.install();
+    let replica = Replica::new();
+    let mut finalizer = replica.finalizer().with_verifier(verifier());
+    assert_eq!(finalizer.slow_checks, std::time::Duration::from_secs(1));
+    // A loaded machine may take longer than a second.
+    finalizer.slow_checks = std::time::Duration::from_secs(3600);
+    replica.report_to(
+        finalizer,
+        Activity::Notarization(notarization(replica.digest)),
+    );
+    assert!(replica.candidate(7), "the leader's body is the candidate");
+    let lines = logs.lines_with(SLOW);
+    assert!(lines.is_empty(), "QUICK-CHECKS-WARNED: {lines:?}");
 }

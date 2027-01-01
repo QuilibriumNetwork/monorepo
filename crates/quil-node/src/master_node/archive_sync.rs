@@ -1409,7 +1409,7 @@ const LAST_FRAME_REFETCH: std::time::Duration = std::time::Duration::from_secs(6
 /// The finalized last frame of a GLOBAL committee's epoch as this archive holds
 /// it, its record fetched again from another archive where it does not read:
 /// no backfill looks for that one, since it links down only from a record
-/// above, and there may be none. Its header is all that is read here, so where
+/// above, and there may be none. Its header is all that is waited for, so where
 /// no archive serves its requests, pruned or damaged, or this store refuses the
 /// copy, the header alone is taken, and [`Self::until_stored`] goes on with the
 /// record.
@@ -1537,10 +1537,10 @@ impl LastFrameOfEpoch {
         }
     }
 
-    /// Whether the record needs no repair. One that is missing needs none
-    /// either: the backfill looks for it.
+    /// Whether the record, with its requests, needs no repair. One that is
+    /// missing needs none either: the backfill looks for it.
     fn record_reads(&self) -> bool {
-        match self.clock.get_global_frame_header(self.number) {
+        match self.clock.get_global_frame(self.number) {
             Ok(_) | Err(quil_types::error::QuilError::NotFound(_)) => true,
             Err(_) => false,
         }

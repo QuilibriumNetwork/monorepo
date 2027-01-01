@@ -1989,6 +1989,30 @@ async fn a_last_frame_the_store_refuses_once_is_stored_after_all() {
     node.await.unwrap();
 }
 
+// Its header is good, so nothing waits for it, and with no record above no
+// backfill looks for it: the record stayed unreadable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_last_frame_with_damaged_requests_is_fetched_from_another_archive() {
+    let db = quil_store::RocksDb::open_in_memory().unwrap().inner();
+    let clock = quil_store::RocksClockStore::new(db.clone());
+    for number in LAST - 1..=LAST {
+        clock.put_global_frame(&committed(number), None).unwrap();
+    }
+    let key = quil_store::encoding::clock_global_frame_request_key(LAST, 0);
+    db.put(key, [0xff]).unwrap();
+    let clock = Arc::new(quil_store::RocksClockStore::new(db));
+    assert!(
+        clock.get_global_frame_header(LAST).is_ok() && clock.get_global_frame(LAST).is_err(),
+        "SETUP: the requests alone are damaged"
+    );
+    let (pool, _) = shaped_pool(&[committed]).await;
+    let (header, token, node) = read_in_a_node(last_frame(&clock, pool, true)).await;
+    assert_eq!(header, committed(LAST).header);
+    until_held(&clock, "DAMAGED-REQUESTS-LEFT").await;
+    token.cancel();
+    node.await.unwrap();
+}
+
 // Both what it waits for, a store that takes the copy and an archive that
 // serves one, may never come.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
