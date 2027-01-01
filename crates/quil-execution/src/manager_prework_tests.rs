@@ -545,7 +545,7 @@ fn a_claim_of_a_claimed_escrow_is_refused_before_any_proof_work() {
     let again = bundle(claim(30, 2, false, 300));
     let arrival = manager.arrival_operations(&global, &APPLICATION, &again);
     let proposal_drops =
-        ExecutionEngineManager::decided_globally(global.clone(), &APPLICATION, &again);
+        ExecutionEngineManager::decided_globally(global.clone(), &APPLICATION, &again).is_some();
     let (fees, decision) = commit(&global, 102, tp, &claim(30, 2, false, 300));
     assert_eq!(fees, 0, "a rejected claim credits no fee");
     assert!(
@@ -827,11 +827,14 @@ fn a_view_behind_global_holds_what_it_lacks_and_refuses_only_what_no_frame_lifts
     for pending in [transfer(9, 6, 7), claim(31, 1, false, 300)] {
         assert_eq!(outlook(pending.clone()), CommitOutlook::Pending);
         assert_eq!(arrival(pending.clone()), Err(ArrivalRefusal::Pending));
-        assert!(!ExecutionEngineManager::decided_globally(
-            global.clone(),
-            &APPLICATION,
-            &bundle(pending)
-        ));
+        assert_eq!(
+            ExecutionEngineManager::decided_globally(
+                global.clone(),
+                &APPLICATION,
+                &bundle(pending)
+            ),
+            None
+        );
     }
     // The view catches up.
     publish_root(&global, 9);

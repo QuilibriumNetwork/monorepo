@@ -290,6 +290,17 @@ impl ProofFailures {
 /// [`CommitOutlook::Settled`]'s reason for a bundle the commit decided whole.
 pub const EVERY_REQUEST_DECIDED: &str = "every request already decided";
 
+/// How GLOBAL state settles a canonical bundle
+/// ([`ExecutionEngineManager::decided_globally`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalDecision {
+    /// The global commit committed every operation.
+    Committed,
+    /// It rejected an operation, or can only reject one it has not decided.
+    /// Others of the bundle may have committed.
+    Rejected,
+}
+
 /// What the global commit can make of a canonical bundle, read ahead of it
 /// from this node's GLOBAL view and shard store
 /// ([`ExecutionEngineManager::commit_outlook`]).
@@ -1966,49 +1977,62 @@ impl ExecutionEngineManager {
         }
     }
 
-    /// Whether no shard needs to execute a canonical bundle again: the global
-    /// commit has decided every request, or GLOBAL state alone shows it can
-    /// only reject one (a re-shield of a shielded coin, a re-spend of a spent
-    /// key image, a claim of a claimed escrow). Only globally committed
-    /// operations are ever decided, so a bundle holding anything else is
-    /// not, unless one of its operations can only be rejected. `global`
-    /// holds GLOBAL state; false when it cannot say. `address` is the
-    /// application, or a shard filter under it (its first 32 bytes).
-    /// [`Self::commit_outlook`] also reads this node's store.
+    /// How GLOBAL settled a canonical bundle no shard needs to execute again:
+    /// the global commit has decided every request, or GLOBAL state alone
+    /// shows it can only reject one it has not decided (a re-shield of a
+    /// shielded coin, a re-spend of a spent key image, a claim of a claimed
+    /// escrow). Only globally committed operations are ever decided, so a
+    /// bundle holding anything else is not, unless one of its operations can
+    /// only be rejected. `global` holds GLOBAL state; `None` when it cannot
+    /// say. `address` is the application, or a shard filter under it (its
+    /// first 32 bytes). [`Self::commit_outlook`] also reads this node's store.
     pub fn decided_globally(
         global: Arc<quil_hypergraph::HypergraphCrdt>,
         address: &[u8],
         bundle_bytes: &[u8],
-    ) -> bool {
+    ) -> Option<GlobalDecision> {
         #[cfg(feature = "native-proof")]
         {
             use crate::token_intrinsic::global_commit;
-            let Some(Ok(application)) = address.get(..32).map(<[u8; 32]>::try_from) else {
-                return false;
-            };
-            let Ok(bundle) =
+            let application = <[u8; 32]>::try_from(address.get(..32)?).ok()?;
+            let bundle =
                 crate::message_envelope::CanonicalMessageBundle::from_canonical_bytes(bundle_bytes)
-            else {
-                return false;
-            };
+                    .ok()?;
             if bundle.requests.is_empty() {
-                return false;
+                return None;
             }
             let state = crate::hypergraph_state::HypergraphState::new(global);
-            if bundle.requests.iter().flatten().any(|request| {
-                matches!(
+            let (mut open, mut rejected) = (false, false);
+            for request in &bundle.requests {
+                let Some(request) = request else {
+                    open = true;
+                    continue;
+                };
+                // Before the decision: a committed operation consumed its own
+                // markers, so one committing between the two reads is not
+                // taken for a rejected one.
+                let refused = matches!(
                     Self::request_standing(&state, None, &application, request),
                     Some(global_commit::Standing::Lasting(_))
-                )
-            }) {
-                return true;
+                );
+                let tx_id = global_commit::tx_id(&request.inner_bytes);
+                match global_commit::committed(&state, &application, &tx_id) {
+                    Ok(Some(true)) => {}
+                    Ok(Some(false)) => rejected = true,
+                    Ok(None) if refused => return Some(GlobalDecision::Rejected),
+                    Ok(None) | Err(_) => open = true,
+                }
             }
-            Self::all_decided(&state, &application, &bundle)
+            match (open, rejected) {
+                (true, _) => None,
+                (false, true) => Some(GlobalDecision::Rejected),
+                (false, false) => Some(GlobalDecision::Committed),
+            }
         }
         #[cfg(not(feature = "native-proof"))]
         {
             let _ = (global, address, bundle_bytes);
-            false
+            None
         }
     }
 
@@ -4073,7 +4097,8 @@ mod tests {
             global.clone(),
             &application,
             &bundle(&second),
-        );
+        )
+        .is_some();
         // What the global commit makes of it once it was verified.
         let (fees, decision) = commit(&second, 101);
         assert_eq!(fees, 0, "a rejected shield credits no fee");
@@ -4172,11 +4197,10 @@ mod tests {
         assert!(manager
             .arrival_operations(&global, &application, &bundle)
             .is_ok());
-        assert!(!ExecutionEngineManager::decided_globally(
-            global.clone(),
-            &application,
-            &bundle
-        ));
+        assert_eq!(
+            ExecutionEngineManager::decided_globally(global.clone(), &application, &bundle),
+            None
+        );
         // Another operation spent the image.
         let state = crate::hypergraph_state::HypergraphState::new(global.clone());
         let entry = global_commit::SpendEntry {
@@ -4209,8 +4233,9 @@ mod tests {
             Err(ArrivalRefusal::Rejected),
             "a re-spend of a spent key image passed arrival"
         );
-        assert!(
+        assert_eq!(
             ExecutionEngineManager::decided_globally(global.clone(), &application, &bundle),
+            Some(GlobalDecision::Rejected),
             "a re-spend of a spent key image passed the shard proposal filter"
         );
     }
@@ -4346,7 +4371,7 @@ mod tests {
             .to_canonical_bytes()
             .unwrap()
         };
-        let (first, second) = (op(0x0512, 1), op(0x0512, 2));
+        let (first, second, respend) = (op(0x0512, 1), op(0x0512, 2), op(0x0512, 4));
         let both = bundle(vec![Some(first.clone()), Some(second.clone())]);
         let decide = |request: &CanonicalMessageRequest, marker: u8| {
             let entry = global_commit::SpendEntry {
@@ -4373,64 +4398,78 @@ mod tests {
             .unwrap();
             state.commit().unwrap();
         };
-        assert!(!ExecutionEngineManager::decided_globally(
-            global.clone(),
-            &app,
-            &both
-        ));
+        assert_eq!(
+            ExecutionEngineManager::decided_globally(global.clone(), &app, &both),
+            None
+        );
         decide(&first, 20);
-        assert!(
-            !ExecutionEngineManager::decided_globally(global.clone(), &app, &both),
+        assert_eq!(
+            ExecutionEngineManager::decided_globally(global.clone(), &app, &both),
+            None,
             "one still undecided"
         );
-        assert!(ExecutionEngineManager::decided_globally(
-            global.clone(),
-            &app,
-            &bundle(vec![Some(first.clone())])
-        ));
+        assert_eq!(
+            ExecutionEngineManager::decided_globally(
+                global.clone(),
+                &app,
+                &bundle(vec![Some(first.clone())])
+            ),
+            Some(GlobalDecision::Committed)
+        );
         decide(&second, 21);
-        assert!(ExecutionEngineManager::decided_globally(
-            global.clone(),
-            &app,
-            &both
-        ));
+        assert_eq!(
+            ExecutionEngineManager::decided_globally(global.clone(), &app, &both),
+            Some(GlobalDecision::Committed)
+        );
+        // A rejected operation commits nothing: its bundle is no committed one.
+        decide(&respend, 20);
+        for rejected in [
+            vec![Some(respend.clone())],
+            vec![Some(first.clone()), Some(respend.clone())],
+        ] {
+            assert_eq!(
+                ExecutionEngineManager::decided_globally(global.clone(), &app, &bundle(rejected)),
+                Some(GlobalDecision::Rejected)
+            );
+        }
         // Anything the global commit does not decide keeps the bundle pending.
         let mixed = bundle(vec![Some(first.clone()), Some(op(0x0404, 3))]);
-        assert!(!ExecutionEngineManager::decided_globally(
-            global.clone(),
-            &app,
-            &mixed
-        ));
-        assert!(!ExecutionEngineManager::decided_globally(
-            global.clone(),
-            &app,
-            &bundle(vec![Some(first), None])
-        ));
-        assert!(!ExecutionEngineManager::decided_globally(
-            global.clone(),
-            &app,
-            &bundle(Vec::new())
-        ));
-        assert!(
-            !ExecutionEngineManager::decided_globally(global.clone(), &[7; 32], &both),
+        assert_eq!(
+            ExecutionEngineManager::decided_globally(global.clone(), &app, &mixed),
+            None
+        );
+        assert_eq!(
+            ExecutionEngineManager::decided_globally(
+                global.clone(),
+                &app,
+                &bundle(vec![Some(first), None])
+            ),
+            None
+        );
+        assert_eq!(
+            ExecutionEngineManager::decided_globally(global.clone(), &app, &bundle(Vec::new())),
+            None
+        );
+        assert_eq!(
+            ExecutionEngineManager::decided_globally(global.clone(), &[7; 32], &both),
+            None,
             "decisions are per application"
         );
         // A shard engine passes its filter, the application plus its bit path.
         let shard_filter = quil_forest::encode_shard_bit_path(&app, &[true, false, true]);
-        assert!(
+        assert_eq!(
             ExecutionEngineManager::decided_globally(global.clone(), &shard_filter, &both),
+            Some(GlobalDecision::Committed),
             "a shard filter names its application"
         );
-        assert!(!ExecutionEngineManager::decided_globally(
-            global.clone(),
-            &app[..31],
-            &both
-        ));
-        assert!(!ExecutionEngineManager::decided_globally(
-            global,
-            &app,
-            b"not a bundle"
-        ));
+        assert_eq!(
+            ExecutionEngineManager::decided_globally(global.clone(), &app[..31], &both),
+            None
+        );
+        assert_eq!(
+            ExecutionEngineManager::decided_globally(global, &app, b"not a bundle"),
+            None
+        );
     }
 
     fn build_manager(include_global: bool) -> ExecutionEngineManager {

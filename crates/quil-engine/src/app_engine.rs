@@ -20773,16 +20773,53 @@ struct AgedOut {
     bytes: u64,
     confidential: u64,
     /// Verified ones this shard was admitted to propose, GLOBAL not known
-    /// to have decided them.
+    /// to have decided them: lost here.
     verified: u64,
-    /// Those GLOBAL already decided, or can only reject.
-    decided: u64,
+    /// Those GLOBAL already committed.
+    committed: u64,
+    /// Those of which GLOBAL rejected an operation, or can only reject one.
+    rejected: u64,
     /// Verified ones whose turn on this shard had not come.
     verified_elsewhere: u64,
     /// Names of `verified` ones.
     bundles: Vec<String>,
+    /// The last line, of either level.
     logged: Option<std::time::Instant>,
+    /// The last warning.
+    warned: Option<std::time::Instant>,
 }
+
+impl AgedOut {
+    /// What is counted, when a line is due at `now`: a loss waits only for
+    /// the last warning's interval, never for a routine line's.
+    fn take_due(&mut self, now: std::time::Instant) -> Option<Self> {
+        let lost = self.verified > 0;
+        let last = if lost { self.warned } else { self.logged };
+        if self.messages == 0
+            || last.is_some_and(|at| now.saturating_duration_since(at) < AGED_OUT_LOG_EVERY)
+        {
+            return None;
+        }
+        let next = Self {
+            logged: Some(now),
+            warned: if lost { Some(now) } else { self.warned },
+            ..Self::default()
+        };
+        Some(std::mem::replace(self, next))
+    }
+
+    /// Move the last lines `by` into the past.
+    #[cfg(test)]
+    fn rewind(&mut self, by: std::time::Duration) {
+        for at in [&mut self.logged, &mut self.warned].into_iter().flatten() {
+            *at = at.checked_sub(by).unwrap();
+        }
+    }
+}
+
+/// [`AgedOut`] by shard filter.
+static AGED_OUT: std::sync::LazyLock<std::sync::Mutex<HashMap<Vec<u8>, AgedOut>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Aged messages read closely per turn: a flood's can take long to classify.
 const AGED_OUT_SAMPLE: usize = 64;
@@ -20790,13 +20827,16 @@ const AGED_OUT_SAMPLE: usize = 64;
 const AGED_OUT_NAMED: usize = 8;
 const AGED_OUT_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Count `left`, what this collection pruned and nothing filed again; at most one line
-/// per [`AGED_OUT_LOG_EVERY`] per shard while it keeps leaving. A warning when
-/// a verified bundle left that this shard was admitted to propose
-/// ([`routed_selection`] over `shards`, the live ones, and its wait in
-/// `clock`), which nothing else reports and the wallet is not told of. Every
-/// shard of the application holds a copy, so one whose turn here had not come
-/// is only counted; forged submissions ageing out are routine. One admitted
+/// Count `left`, what this collection pruned and nothing filed again, and log
+/// what is counted: at most one warning and one routine line per
+/// [`AGED_OUT_LOG_EVERY`] per shard. A routine line never holds back a
+/// warning; what the interval holds back is in the first line due after it,
+/// though nothing more leaves. A warning when a verified bundle left that this
+/// shard was admitted to propose ([`routed_selection`] over `shards`, the
+/// live ones, and its wait in `clock`), which nothing else reports and the
+/// wallet is not told of. Every shard of the application holds a copy, so one
+/// whose turn here had not come is only counted; forged submissions ageing
+/// out are routine. One admitted
 /// earlier and routed away since, by a changed list, is carried until its turn
 /// returns, so the rule at its leaving misses none.
 ///
@@ -20810,8 +20850,8 @@ const AGED_OUT_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(6
 ///
 /// Only a turn that collects ages anything out: one that is halted, drains
 /// or closes its session prunes and reports nothing, and the first to collect
-/// after it reports what left then. `shards` is asked at most once, with no
-/// lock held.
+/// after it reports what left then or was held back. `shards` is asked at most
+/// once, with no lock held.
 fn note_aged_out(
     filter: &[u8],
     rank: u64,
@@ -20821,9 +20861,17 @@ fn note_aged_out(
     clock: &RoutingClock,
     shards: impl FnOnce() -> Vec<Vec<u8>>,
 ) {
-    static AGED: std::sync::LazyLock<std::sync::Mutex<HashMap<Vec<u8>, AgedOut>>> =
-        std::sync::LazyLock::new(Default::default);
+    use quil_execution::manager::GlobalDecision;
+    let now = std::time::Instant::now();
     if left.is_empty() {
+        let due = AGED_OUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(filter)
+            .and_then(|out| out.take_due(now));
+        if let Some(due) = due {
+            log_aged_out(filter, rank, &due);
+        }
         return;
     }
     let application = &filter[..filter.len().min(32)];
@@ -20846,7 +20894,6 @@ fn note_aged_out(
         })
         .map(|(data, operations)| (canonical_app_message(data), *operations))
         .unzip();
-    let now = std::time::Instant::now();
     let hashes: Vec<[u8; 32]> = verified.iter().map(|canon| routing_key(canon)).collect();
     let admitted = if hashes.is_empty() {
         Vec::new()
@@ -20876,21 +20923,19 @@ fn note_aged_out(
             ROUTED_FALLBACK,
         )
     };
-    let decided: Vec<bool> = verified
+    let decided: Vec<Option<GlobalDecision>> = verified
         .iter()
         .zip(&admitted)
         .map(|(canon, admitted)| {
-            *admitted
-                && global.is_some_and(|global| {
-                    quil_execution::ExecutionEngineManager::decided_globally(
-                        global.clone(),
-                        application,
-                        canon,
-                    )
-                })
+            let global = global.filter(|_| *admitted)?;
+            quil_execution::ExecutionEngineManager::decided_globally(
+                global.clone(),
+                application,
+                canon,
+            )
         })
         .collect();
-    let mut all = AGED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = AGED_OUT.lock().unwrap_or_else(|e| e.into_inner());
     let out = all.entry(filter.to_vec()).or_default();
     out.messages += left.len() as u64;
     out.bytes += left.iter().map(|data| data.len() as u64).sum::<u64>();
@@ -20900,28 +20945,26 @@ fn note_aged_out(
             out.verified_elsewhere += 1;
             continue;
         }
-        if *decided {
-            out.decided += 1;
-            continue;
-        }
-        out.verified += 1;
-        if out.bundles.len() < AGED_OUT_NAMED {
-            out.bundles.push(hex::encode(&hash[..4]));
+        match decided {
+            Some(GlobalDecision::Committed) => out.committed += 1,
+            Some(GlobalDecision::Rejected) => out.rejected += 1,
+            None => {
+                out.verified += 1;
+                if out.bundles.len() < AGED_OUT_NAMED {
+                    out.bundles.push(hex::encode(&hash[..4]));
+                }
+            }
         }
     }
-    if out
-        .logged
-        .is_some_and(|at| now.saturating_duration_since(at) < AGED_OUT_LOG_EVERY)
-    {
-        return;
+    let due = out.take_due(now);
+    drop(all);
+    if let Some(due) = due {
+        log_aged_out(filter, rank, &due);
     }
-    let logged = std::mem::replace(
-        out,
-        AgedOut {
-            logged: Some(now),
-            ..Default::default()
-        },
-    );
+}
+
+/// The line of [`note_aged_out`] for `logged`.
+fn log_aged_out(filter: &[u8], rank: u64, logged: &AgedOut) {
     let bundles = logged.bundles.join(",");
     if logged.verified > 0 {
         warn!(
@@ -20931,20 +20974,47 @@ fn note_aged_out(
             bytes = logged.bytes,
             confidential = logged.confidential,
             verified = logged.verified,
-            decided = logged.decided,
+            committed = logged.committed,
+            rejected = logged.rejected,
             verified_elsewhere = logged.verified_elsewhere,
             bundles = %bundles,
             sampled_per_turn = AGED_OUT_SAMPLE,
             scope = "this shard",
-            action = "check the shard's frames, this proposal's among them, then the wallet; send a named bundle's operation again only after the wallet shows its coins unspent and no pending operation: a second submission that picks other coins can pay twice",
+            action = "check the shard's frames, this proposal's among them, then the wallet; send an operation of a named or rejected bundle again only after the wallet shows its coins unspent and no pending operation: a second submission that picks other coins can pay twice",
             "submissions left this shard's mempool by age, verified ones among them"
         );
     } else {
-        let reason = match (logged.decided > 0, logged.verified_elsewhere > 0) {
-            (true, true) => "GLOBAL already decided each decided bundle, or can only reject it; another shard is designated to propose each verified_elsewhere bundle, whose turn here had not come",
-            (true, false) => "GLOBAL already decided each decided bundle, or can only reject it",
-            (false, true) => "another shard is designated to propose each verified_elsewhere bundle; this shard's turn had not come",
-            (false, false) => "nothing verified among those read",
+        let reasons: Vec<&str> = [
+            (
+                logged.committed,
+                "GLOBAL already committed each committed bundle",
+            ),
+            (
+                logged.rejected,
+                "GLOBAL rejected an operation of each rejected bundle, or can only reject \
+                 one",
+            ),
+            (
+                logged.verified_elsewhere,
+                "another shard is designated to propose each verified_elsewhere bundle; this \
+                 shard's turn had not come",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(count, reason)| (count > 0).then_some(reason))
+        .collect();
+        let reason = if reasons.is_empty() {
+            "nothing verified among those read".to_string()
+        } else {
+            reasons.join("; ")
+        };
+        let action = if logged.rejected > 0 {
+            "none on this node; the sender of a rejected bundle: the wallet's `token inclusion` \
+             shows a recorded rejection and its reason; a rejected operation spent nothing, so \
+             build it anew and send it only after the wallet shows its coins unspent and no \
+             pending operation"
+        } else {
+            "none"
         };
         info!(
             filter = %hex::encode(filter),
@@ -20953,12 +21023,13 @@ fn note_aged_out(
             bytes = logged.bytes,
             confidential = logged.confidential,
             verified = 0u64,
-            decided = logged.decided,
+            committed = logged.committed,
+            rejected = logged.rejected,
             verified_elsewhere = logged.verified_elsewhere,
             sampled_per_turn = AGED_OUT_SAMPLE,
-            reason,
+            reason = %reason,
             scope = "this shard",
-            action = "none",
+            action,
             "submissions left this shard's mempool by age"
         );
     }
