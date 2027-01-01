@@ -12,9 +12,11 @@
 #![cfg(feature = "testing-stubs")]
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use quil_execution::global_intrinsic::prover_release::{write_release, Release};
+use quil_execution::global_intrinsic::prover_rings::{write_key, RingKey};
 use quil_execution::global_intrinsic::storage_seat::{self, Seat};
 use quil_execution::global_intrinsic::{handoff, materialize};
 use quil_execution::global_schema::{write_field, GLOBAL_INTRINSIC_ADDRESS};
@@ -68,12 +70,69 @@ fn merge() -> PendingShardChange {
     }
 }
 
+/// How a prover stands on its shards as the change comes due.
+#[derive(Clone, Copy, PartialEq)]
+enum Standing {
+    Active,
+    Joining,
+    Leaving,
+    Paused,
+    /// Kicked from the shard, still a prover.
+    Kicked,
+    /// Kicked from the network.
+    Evicted,
+}
+
+/// A prover of the shards that change.
+#[derive(Clone, Copy)]
+struct Member<'a> {
+    shards: &'a [&'a [bool]],
+    standing: Standing,
+    /// The ring key and the release its allocations recorded.
+    ring: Option<RingKey>,
+    release: Option<Release>,
+}
+
+impl Member<'_> {
+    /// Whether a committee session of `bits` seats it.
+    fn seated(&self, bits: &[bool]) -> bool {
+        matches!(self.standing, Standing::Active | Standing::Leaving) && self.shards.contains(&bits)
+    }
+}
+
+const fn member<'a>(shards: &'a [&'a [bool]], standing: Standing) -> Member<'a> {
+    Member {
+        shards,
+        standing,
+        ring: None,
+        release: None,
+    }
+}
+
+/// An allocation recorded with a ring key and this build's release. The later
+/// members have the higher prover seniority, so a falling `seniority` puts
+/// them in another order than an allocation without a key has.
+const fn recorded<'a>(shards: &'a [&'a [bool]], standing: Standing, seniority: u64) -> Member<'a> {
+    Member {
+        ring: Some(RingKey {
+            cohort: 1,
+            seniority,
+        }),
+        release: Some(Release::current()),
+        ..member(shards, standing)
+    }
+}
+
 /// What a store holds beside the change that comes due.
 struct Setup<'a> {
     change: PendingShardChange,
     grid: &'a [&'a [bool]],
     /// The shard of each member, by position.
     members: &'a [&'a [bool]],
+    /// Provers numbered after `members`.
+    extra: &'a [Member<'a>],
+    /// Changes due beside `change`.
+    also: &'a [PendingShardChange],
     /// Whether a committee session governs each shard with members.
     sessions: bool,
     /// Provers on other shards, 16 allocations each.
@@ -92,13 +151,18 @@ const SPLIT: Setup = Setup {
     },
     grid: &[&[false], P],
     members: &[P, P, P, P, P],
+    extra: &[],
+    also: &[],
     sessions: true,
     others: 40,
     leaves: 300,
 };
 
 struct World {
-    _db: Arc<quil_store::RocksDb>,
+    db: Arc<quil_store::RocksDb>,
+    shards: Arc<quil_store::RocksShardsStore>,
+    /// The registry of the node's own, canonical execution.
+    canonical: Arc<SharedProverRegistry>,
     store: Arc<quil_store::RocksHypergraphStore>,
     manager: ExecutionEngineManager,
 }
@@ -126,26 +190,60 @@ fn row(bits: &[bool]) -> ShardInfo {
     }
 }
 
-/// Write prover `n` with an active allocation on each of `filters`, at the
-/// address its key gives it, or at a counted one for the provers a change
-/// does not move. A member also gets its seat, sealed for the due epoch.
-fn seed(state: &HypergraphState, n: usize, filters: &[Vec<u8>], member: bool) {
+/// The allocation of `member` at `address` on `filter`, as it stands.
+fn allocated(
+    address: &[u8; 32],
+    filter: &[u8],
+    member: Option<&Member>,
+) -> quil_tries::VectorCommitmentTree {
+    let mut tree = materialize::create_allocation_vertex_tree(address, filter, 1).unwrap();
+    write_field(&mut tree, ALLOCATION, "Status", &[1]).unwrap();
+    for (field, value) in [("JoinConfirmFrameNumber", 0), ("Epoch", DUE / EPOCH + 1000)] {
+        write_field(&mut tree, ALLOCATION, field, &u64::to_be_bytes(value)).unwrap();
+    }
+    let Some(member) = member else { return tree };
+    match member.standing {
+        Standing::Active => {}
+        Standing::Joining => {
+            write_field(&mut tree, ALLOCATION, "Status", &[0]).unwrap();
+            let joined = u64::to_be_bytes(DUE - 10);
+            write_field(&mut tree, ALLOCATION, "JoinFrameNumber", &joined).unwrap();
+        }
+        Standing::Leaving => materialize::materialize_prover_leave(&mut tree, DUE - 10).unwrap(),
+        Standing::Paused => materialize::materialize_prover_pause(&mut tree, DUE - 10).unwrap(),
+        Standing::Kicked | Standing::Evicted => {
+            materialize::materialize_prover_kick_allocation(&mut tree, DUE - 10).unwrap()
+        }
+    }
+    if let Some(key) = member.ring {
+        write_key(&mut tree, key).unwrap();
+    }
+    if let Some(release) = &member.release {
+        write_release(&mut tree, release).unwrap();
+    }
+    tree
+}
+
+/// Write prover `n` with an allocation on each of `filters`, at the address
+/// its key gives it, or an active one at a counted address for the provers a
+/// change does not move. A member also gets its seat, sealed for the due epoch.
+fn seed(state: &HypergraphState, n: usize, filters: &[Vec<u8>], member: Option<&Member>) {
     let adds = vertex_adds_discriminator().unwrap();
     let global = &GLOBAL_INTRINSIC_ADDRESS[..];
     let public_key = key(n);
     let address = materialize::prover_address_from_pubkey(&public_key).unwrap();
     let mut prover = materialize::create_prover_vertex_tree(&public_key, 10 + n as u64).unwrap();
     write_field(&mut prover, "prover:Prover", "Status", &[1]).unwrap();
+    if member.is_some_and(|member| member.standing == Standing::Evicted) {
+        materialize::materialize_prover_kick(&mut prover, DUE - 10).unwrap();
+    }
     state
         .set(global, &address, &adds, 1, vertex_tree_to_blob(&prover))
         .unwrap();
+    let mut allocations = Vec::new();
     for (at, filter) in filters.iter().enumerate() {
-        let mut tree = materialize::create_allocation_vertex_tree(&address, filter, 1).unwrap();
-        write_field(&mut tree, ALLOCATION, "Status", &[1]).unwrap();
-        for (field, value) in [("JoinConfirmFrameNumber", 0), ("Epoch", DUE / EPOCH + 1000)] {
-            write_field(&mut tree, ALLOCATION, field, &u64::to_be_bytes(value)).unwrap();
-        }
-        let at = if member {
+        let tree = allocated(&address, filter, member);
+        let at = if member.is_some() {
             materialize::allocation_address(&public_key, filter).unwrap()
         } else {
             let mut address = [0x77; 32];
@@ -154,17 +252,19 @@ fn seed(state: &HypergraphState, n: usize, filters: &[Vec<u8>], member: bool) {
         };
         let blob = vertex_tree_to_blob(&tree);
         state.set(global, &at, &adds, 1, blob).unwrap();
-        if member {
-            let edges =
-                materialize::build_prover_allocation_hyperedge_blob(&address, &[(at, &tree)])
-                    .unwrap();
-            let edge_adds = hyperedge_adds_discriminator().unwrap();
-            state.set(global, &address, &edge_adds, 1, edges).unwrap();
+        if member.is_some() {
+            allocations.push((at, tree));
             let mut seat = Seat::new(address, filter.clone());
             seat.register(DUE / EPOCH, &[vec![0]], DUE - 10);
             assert!(seat.seal(DUE / EPOCH, DUE - 5));
             storage_seat::write(state, 1, &seat).unwrap();
         }
+    }
+    if member.is_some() {
+        let atoms: Vec<_> = allocations.iter().map(|(at, tree)| (*at, tree)).collect();
+        let edges = materialize::build_prover_allocation_hyperedge_blob(&address, &atoms).unwrap();
+        let edge_adds = hyperedge_adds_discriminator().unwrap();
+        state.set(global, &address, &edge_adds, 1, edges).unwrap();
     }
 }
 
@@ -203,9 +303,10 @@ impl World {
         );
         // As on an archive: a branch gets a registry only when its source
         // has one, and without it every pass scans in full.
+        let canonical = Arc::new(SharedProverRegistry::new());
         manager
             .install_global_frame_header_deps(
-                Arc::new(SharedProverRegistry::new()),
+                canonical.clone(),
                 Arc::new(quil_engine::OptRewardIssuance),
                 Arc::new(quil_crypto::FalconKeyConstructor),
                 Arc::new(quil_tries::ShaInclusionProver),
@@ -217,20 +318,27 @@ impl World {
         for bits in setup.grid {
             shards.put_app_shard(txn.as_ref(), &row(bits)).unwrap();
         }
-        shards
-            .put_pending_shard_change(txn.as_ref(), &setup.change)
-            .unwrap();
+        for change in std::iter::once(&setup.change).chain(setup.also) {
+            shards
+                .put_pending_shard_change(txn.as_ref(), change)
+                .unwrap();
+        }
         txn.commit().unwrap();
 
         let state = HypergraphState::new(crdt.clone());
-        for (n, bits) in setup.members.iter().enumerate() {
-            seed(&state, n, &[shard(bits)], true);
+        let members: Vec<_> = (setup.members.iter())
+            .map(|bits| member(std::slice::from_ref(bits), Standing::Active))
+            .chain(setup.extra.iter().copied())
+            .collect();
+        for (n, member) in members.iter().enumerate() {
+            let filters: Vec<_> = member.shards.iter().map(|bits| shard(bits)).collect();
+            seed(&state, n, &filters, Some(member));
         }
         for n in 0..setup.others {
             let filters: Vec<_> = (0..16u8)
                 .map(|at| quil_forest::encode_shard_bit_path(&[at; 32], &[n % 2 == 0]))
                 .collect();
-            seed(&state, 1000 + n, &filters, false);
+            seed(&state, 1000 + n, &filters, None);
         }
         // The first child holds the most, so the split's order follows the
         // sizes and not the children's names.
@@ -245,15 +353,18 @@ impl World {
             state.set(&APP, &address, &adds, 1, leaf.clone()).unwrap();
         }
         if setup.sessions {
-            let mut filters: Vec<&[bool]> = setup.members.to_vec();
+            let mut filters: Vec<&[bool]> = members
+                .iter()
+                .flat_map(|member| member.shards.iter().copied())
+                .collect();
             filters.sort();
             filters.dedup();
             for bits in filters {
-                let mut members: Vec<_> = (0..setup.members.len())
-                    .filter(|n| setup.members[*n] == bits)
+                let mut seated: Vec<_> = (0..members.len())
+                    .filter(|n| members[*n].seated(bits))
                     .map(key)
                     .collect();
-                members.sort();
+                seated.sort();
                 let session = quil_cw_consensus::handoff::Session {
                     chain_id: [0x51; 32],
                     filter: shard(bits),
@@ -261,7 +372,7 @@ impl World {
                     genesis: quil_crypto::poseidon::hash_bytes_to_32(&[0; 32]).unwrap(),
                     base_frame: 0,
                     authorization: [0; 32],
-                    members,
+                    members: seated,
                 };
                 handoff::initialize(&state, 1, &session).unwrap();
             }
@@ -272,7 +383,9 @@ impl World {
             .unwrap();
         crdt.enable_watched_journal();
         Self {
-            _db: db,
+            db,
+            shards,
+            canonical,
             store,
             manager,
         }
@@ -348,11 +461,17 @@ impl Left {
 }
 
 fn commit(branch: &ExecutionBranch, change: &PendingShardChange) -> Left {
-    let crdt = branch.manager().crdt();
+    let shards = branch.shards_store().unwrap();
+    let mut left = left(&branch.manager().crdt(), shards.as_ref(), change);
+    // A branch keeps its writes when it commits.
+    let written = branch.overlay().stats();
+    left.written = (written.delta_entries, written.delta_bytes);
+    left
+}
+
+fn left(crdt: &Arc<HypergraphCrdt>, shards: &dyn ShardsStore, change: &PendingShardChange) -> Left {
     crdt.commit_with_global_cursor(DUE, &quil_store::encoding::global_materialized_cursor_key())
         .unwrap();
-    let shards = branch.shards_store().unwrap();
-    let written = branch.overlay().stats();
     let mut roots = Vec::new();
     for app in [[0xff; 32], APP] {
         for phase in 0..4 {
@@ -375,27 +494,132 @@ fn commit(branch: &ExecutionBranch, change: &PendingShardChange) -> Left {
             .iter()
             .map(|change| format!("{:?} {}", change.kind, hex::encode(&change.parent)))
             .collect(),
-        scheduled: handoff::schedule::topology_targets(&HypergraphState::new(crdt), change)
+        scheduled: handoff::schedule::topology_targets(&HypergraphState::new(crdt.clone()), change)
             .unwrap()
             .map(|targets| targets.len()),
-        written: (written.delta_entries, written.delta_bytes),
+        written: (0, 0),
     }
 }
 
-/// `run` on a fork of a node that reads every committed prover, then of an
-/// archive, over one store: both must leave the same. Returns what they left.
-fn same_as_full_scan(what: &str, setup: &Setup, run: impl Fn(&ExecutionBranch)) -> Left {
-    let world = World::new(setup);
-    let full = world.fork(&world.registry());
-    run(&full);
-    let full = commit(&full, &setup.change);
-    quil_execution::enable_archive_execution();
-    let archive = world.fork(&world.registry());
-    run(&archive);
-    let archive = commit(&archive, &setup.change);
+/// Records the `reason` of each info event that has one.
+#[derive(Clone, Default)]
+struct Reasons(Arc<Mutex<Vec<String>>>);
+
+impl tracing::field::Visit for Reasons {
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "reason" {
+            self.0.lock().unwrap().push(value.into());
+        }
+    }
+}
+
+impl tracing::Subscriber for Reasons {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::INFO
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let target = event.metadata().target();
+        if target.ends_with("global_intrinsic::intrinsic") {
+            event.record(&mut self.clone());
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// What `run`'s due passes built their prover scans from, and each reason they
+/// logged for reading every prover.
+fn scans(run: impl FnOnce()) -> (Vec<&'static str>, Vec<String>) {
+    let reasons = Reasons::default();
+    let steps = quil_execution::step_timing::collect();
+    tracing::subscriber::with_default(reasons.clone(), run);
+    let built = steps
+        .finish()
+        .into_iter()
+        .filter_map(|(step, ..)| {
+            step.strip_prefix("topology: ")?
+                .strip_suffix(" prover scan")
+        })
+        .collect();
+    let reasons = reasons.0.lock().unwrap().clone();
+    (built, reasons)
+}
+
+/// The full scan's `full` against an archive's `archive`, with what each built
+/// its scan from: the same state, by the registry's rows or, when `declined`
+/// says why not, by a full scan that logs so once.
+fn assert_same(
+    what: &str,
+    declined: Option<&str>,
+    (full, by): (Left, (Vec<&'static str>, Vec<String>)),
+    (archive, source): (Left, (Vec<&'static str>, Vec<String>)),
+) -> Left {
     eprintln!("{what} left {archive:?}");
     assert_eq!(archive, full, "{what}: an archive left another state");
+    // An archive in both places would compare the rows with themselves.
+    assert_eq!(by, (vec!["full"], vec![]), "{what}: not a full scan");
+    let expected = match declined {
+        None => (vec!["indexed"], vec![]),
+        Some(reason) => (vec!["full"], vec![reason.to_string()]),
+    };
+    assert_eq!(source, expected, "{what}: another source of the scan");
     archive
+}
+
+/// `run` on a fork of a node that reads every committed prover, then of an
+/// archive, over one store that `prepare` has changed: both must leave the
+/// same. Returns what they left. Once a process: an archive stays one.
+fn forks_agree(
+    what: &str,
+    setup: &Setup,
+    declined: Option<&str>,
+    prepare: impl Fn(&World),
+    run: impl Fn(&ExecutionBranch),
+) -> Left {
+    let world = World::new(setup);
+    prepare(&world);
+    let execute = || {
+        let branch = world.fork(&world.registry());
+        let source = scans(|| run(&branch));
+        (commit(&branch, &setup.change), source)
+    };
+    let full = execute();
+    quil_execution::enable_archive_execution();
+    assert_same(what, declined, full, execute())
+}
+
+fn same_as_full_scan(what: &str, setup: &Setup, run: impl Fn(&ExecutionBranch)) -> Left {
+    forks_agree(what, setup, None, |_| {}, run)
+}
+
+/// [`forks_agree`] for the node's own execution, whose registry was read
+/// before `written` reached the store.
+fn canonical_agrees(
+    what: &str,
+    setup: &Setup,
+    declined: Option<&str>,
+    written: impl Fn(&World),
+) -> Left {
+    let worlds = [World::new(setup), World::new(setup)];
+    let execute = |world: &World| {
+        world
+            .canonical
+            .refresh_from_store(world.store.as_ref())
+            .unwrap();
+        written(world);
+        let source = scans(|| world.manager.apply_global_due_shard_changes(DUE).unwrap());
+        let crdt = world.manager.crdt();
+        (left(&crdt, world.shards.as_ref(), &setup.change), source)
+    };
+    let full = execute(&worlds[0]);
+    quil_execution::enable_archive_execution();
+    assert_same(what, declined, full, execute(&worlds[1]))
 }
 
 fn applied(branch: &ExecutionBranch) {
@@ -440,36 +664,194 @@ fn scheduling_a_due_split_reads_no_more_than_the_change_needs() {
     assert_reads_only_the_change(true);
 }
 
+/// A due change applies at once, or waits for the committees that govern its
+/// sources to seal (`sessions`).
+fn assert_split(sessions: bool, left: &Left) {
+    assert_eq!(left.pending.len(), usize::from(sessions));
+    assert_eq!(left.scheduled, sessions.then_some(3));
+    assert_eq!(left.shards_of_app(), if sessions { 2 } else { 4 });
+}
+
+fn assert_merge(sessions: bool, left: &Left) {
+    assert_eq!(left.pending.len(), usize::from(sessions));
+    assert_eq!(left.scheduled, sessions.then_some(1));
+    assert_eq!(left.shards_of_app(), if sessions { 4 } else { 3 });
+}
+
+fn split_agrees(what: &str, sessions: bool, extra: &[Member]) {
+    let setup = Setup {
+        change: split(),
+        extra,
+        sessions,
+        ..SPLIT
+    };
+    assert_split(sessions, &same_as_full_scan(what, &setup, applied));
+}
+
+fn merge_agrees(what: &str, sessions: bool, extra: &[Member]) {
+    let setup = Setup {
+        change: merge(),
+        grid: &[&[false], SPINE, C0, C1],
+        members: &[C0, C0, C1, C1, C1],
+        extra,
+        sessions,
+        ..SPLIT
+    };
+    assert_merge(sessions, &same_as_full_scan(what, &setup, applied));
+}
+
 #[test]
 fn a_due_split_leaves_the_state_of_the_full_scan() {
-    for sessions in [true, false] {
-        let setup = Setup {
-            change: split(),
-            sessions,
-            ..SPLIT
-        };
-        let left = same_as_full_scan("SPLIT", &setup, applied);
-        assert_eq!(left.pending.len(), usize::from(sessions));
-        assert_eq!(left.scheduled, sessions.then_some(3));
-        assert_eq!(left.shards_of_app(), if sessions { 2 } else { 4 });
-    }
+    split_agrees("SPLIT", false, &[]);
+}
+
+#[test]
+fn scheduling_a_due_split_leaves_the_state_of_the_full_scan() {
+    split_agrees("SPLIT", true, &[]);
 }
 
 #[test]
 fn a_due_merge_leaves_the_state_of_the_full_scan() {
-    for sessions in [true, false] {
-        let setup = Setup {
-            change: merge(),
-            grid: &[&[false], SPINE, C0, C1],
-            members: &[C0, C0, C1, C1, C1],
-            sessions,
-            ..SPLIT
-        };
-        let left = same_as_full_scan("MERGE", &setup, applied);
-        assert_eq!(left.pending.len(), usize::from(sessions));
-        assert_eq!(left.scheduled, sessions.then_some(1));
-        assert_eq!(left.shards_of_app(), if sessions { 4 } else { 3 });
-    }
+    merge_agrees("MERGE", false, &[]);
+}
+
+#[test]
+fn scheduling_a_due_merge_leaves_the_state_of_the_full_scan() {
+    merge_agrees("MERGE", true, &[]);
+}
+
+/// Provers of every standing on the split's parent.
+const MIXED_SPLIT: &[Member] = &[
+    recorded(&[P], Standing::Active, 900),
+    recorded(&[P], Standing::Active, 90),
+    recorded(&[P], Standing::Active, 9),
+    member(&[P], Standing::Joining),
+    recorded(&[P], Standing::Leaving, 400),
+    recorded(&[P], Standing::Paused, 40),
+    recorded(&[P], Standing::Kicked, 700),
+    recorded(&[P], Standing::Evicted, 70),
+];
+
+#[test]
+fn a_due_split_of_provers_in_every_standing_leaves_the_state_of_the_full_scan() {
+    split_agrees("MIXED-SPLIT", false, MIXED_SPLIT);
+}
+
+#[test]
+fn scheduling_a_due_split_of_provers_in_every_standing_leaves_the_state_of_the_full_scan() {
+    split_agrees("MIXED-SPLIT", true, MIXED_SPLIT);
+}
+
+/// Provers of every standing on the merged children, three on both.
+const MIXED_MERGE: &[Member] = &[
+    recorded(&[C0, C1], Standing::Active, 900),
+    member(&[C1, C0], Standing::Active),
+    recorded(&[C0, C1], Standing::Leaving, 90),
+    member(&[C0], Standing::Joining),
+    recorded(&[C1], Standing::Leaving, 400),
+    recorded(&[C0], Standing::Paused, 40),
+    recorded(&[C1], Standing::Kicked, 700),
+    recorded(&[C0], Standing::Evicted, 70),
+];
+
+#[test]
+fn a_due_merge_of_provers_in_every_standing_leaves_the_state_of_the_full_scan() {
+    merge_agrees("MIXED-MERGE", false, MIXED_MERGE);
+}
+
+#[test]
+fn scheduling_a_due_merge_of_provers_in_every_standing_leaves_the_state_of_the_full_scan() {
+    merge_agrees("MIXED-MERGE", true, MIXED_MERGE);
+}
+
+/// The key of the row of `phase` for the vertex `id` of `domain` in the store.
+fn prover_row(phase: &str, domain: [u8; 32], id: [u8; 32]) -> Vec<u8> {
+    let vertex = [domain, id].concat();
+    let shard = quil_store::encoding::prover_registry_shard();
+    quil_store::encoding::hypergraph_vertex_data_key("vertex", phase, &shard, &vertex)
+}
+
+/// A row the registry does not read and the full scan does puts a kicked
+/// member back on the split's parent, so an archive must read every prover. It
+/// says why once, though two changes need the scan.
+fn assert_declined(sessions: bool) {
+    let west = |bits: &[bool]| shard(&[&[false], bits].concat());
+    let also = [PendingShardChange {
+        parent: west(&[]),
+        children: vec![west(&[true, false]), west(&[true, true])],
+        ..split()
+    }];
+    let setup = Setup {
+        change: split(),
+        extra: &[
+            member(&[P], Standing::Kicked),
+            member(&[&[false]], Standing::Active),
+            member(&[&[false]], Standing::Active),
+        ],
+        also: &also,
+        sessions,
+        ..SPLIT
+    };
+    let foreign = |world: &World| {
+        let kicked = materialize::prover_address_from_pubkey(&key(setup.members.len())).unwrap();
+        let row = allocated(&kicked, &shard(P), None);
+        world
+            .db
+            .set(
+                &prover_row("adds", [0x77; 32], [0x77; 32]),
+                &vertex_tree_to_blob(&row),
+            )
+            .unwrap();
+    };
+    let reason = "the prover shard holds a row of another domain";
+    let left = forks_agree("DECLINED", &setup, Some(reason), foreign, applied);
+    assert_eq!(left.pending.len(), if sessions { 2 } else { 0 });
+}
+
+#[test]
+fn a_due_split_whose_registry_is_declined_leaves_the_state_of_the_full_scan() {
+    assert_declined(false);
+}
+
+#[test]
+fn scheduling_a_due_split_whose_registry_is_declined_leaves_the_state_of_the_full_scan() {
+    assert_declined(true);
+}
+
+#[test]
+fn a_due_split_on_the_canonical_registry_leaves_the_state_of_the_full_scan() {
+    let setup = Setup {
+        change: split(),
+        extra: MIXED_SPLIT,
+        sessions: false,
+        ..SPLIT
+    };
+    let left = canonical_agrees("CANONICAL", &setup, None, |_| {});
+    assert_split(false, &left);
+}
+
+/// The least senior member's allocation is removed after the registry was read:
+/// a pass that still counts it sends another member to another child.
+#[test]
+fn a_due_split_on_a_stale_canonical_registry_leaves_the_state_of_the_full_scan() {
+    let setup = Setup {
+        change: split(),
+        sessions: false,
+        ..SPLIT
+    };
+    let removed = |world: &World| {
+        let allocation = materialize::allocation_address(&key(0), &shard(P)).unwrap();
+        world
+            .db
+            .set(
+                &prover_row("removes", GLOBAL_INTRINSIC_ADDRESS, allocation),
+                b"removed",
+            )
+            .unwrap();
+    };
+    let reason = "the registry is not of the store's latest prover rows";
+    let left = canonical_agrees("STALE", &setup, Some(reason), removed);
+    assert_split(false, &left);
 }
 
 /// A leader's trial runs the pass inside its first message. Stopped there for

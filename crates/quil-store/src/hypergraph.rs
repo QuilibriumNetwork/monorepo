@@ -70,16 +70,21 @@ fn registry_prefix_bounds() -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
         .map(|fixed| (fixed[..fixed.len() - 32].to_vec(), fixed))
 }
 
+/// Why decoded registry rows cannot stand for a full committee scan.
+const UNWATCHED_ROWS: &str = "the store does not watch prover rows";
+const FOREIGN_ROW: &str = "the prover shard holds a row of another domain";
+
 /// The canonical view can reuse decoded registry rows only when there are
 /// no additional domains in the ranges the authoritative scan would visit.
+/// The inner error says why there is no such view.
 pub fn committee_capture_point(
     db: &quil_forest::CoordinatedDb,
-) -> Result<Option<quil_types::store::CapturePoint>> {
+) -> Result<std::result::Result<quil_types::store::CapturePoint, &'static str>> {
     let Some((snapshot, point)) = db
         .watched_snapshot(&crate::encoding::prover_registry_key_prefixes())
         .map_err(|e| QuilError::Store(e.to_string()))?
     else {
-        return Ok(None);
+        return Ok(Err(UNWATCHED_ROWS));
     };
     for (lower, fixed) in registry_prefix_bounds() {
         let mut options = sweep_read_options();
@@ -88,10 +93,10 @@ pub fn committee_capture_point(
         iter.seek(&lower);
         iter.status().map_err(|e| QuilError::Store(e.to_string()))?;
         if iter.valid() {
-            return Ok(None);
+            return Ok(Err(FOREIGN_ROW));
         }
     }
-    Ok(Some(point))
+    Ok(Ok(point))
 }
 
 /// A pinned branch view and the physical keys whose committed rows must be
@@ -175,19 +180,23 @@ impl OverlayHypergraphStore {
     }
 
     /// Pin one view for the coverage probes, the cumulative write list and
-    /// every replacement row. Decline when a deleted range cannot be listed.
-    pub fn committee_rows(&self, indexed_generation: u64) -> Result<Option<CommitteeOverlayRows>> {
+    /// every replacement row. Decline, saying why, when a deleted range cannot
+    /// be listed.
+    pub fn committee_rows(
+        &self,
+        indexed_generation: u64,
+    ) -> Result<std::result::Result<CommitteeOverlayRows, &'static str>> {
         let snapshot = self.db.snapshot();
         let view = snapshot.read_view()?;
         let prefixes = crate::encoding::prover_registry_key_prefixes();
         if !view.watches_all(&prefixes) {
-            return Ok(None);
+            return Ok(Err(UNWATCHED_ROWS));
         }
         let written = if view.delta_generation() == indexed_generation {
             Vec::new()
         } else {
             let Some(keys) = view.written_keys_under(&prefixes) else {
-                return Ok(None);
+                return Ok(Err("the branch deleted a range of prover rows"));
             };
             keys
         };
@@ -202,10 +211,10 @@ impl OverlayHypergraphStore {
             let mut foreign = view.cursor(&lower, &fixed).map_err(error)?;
             foreign.seek(&lower).map_err(error)?;
             if foreign.valid() {
-                return Ok(None);
+                return Ok(Err(FOREIGN_ROW));
             }
         }
-        Ok(Some(CommitteeOverlayRows {
+        Ok(Ok(CommitteeOverlayRows {
             snapshot: Arc::new(OverlayHypergraphSnapshot { snapshot }),
             written,
         }))
