@@ -115,6 +115,9 @@ pub(crate) use frame_verifier_tests::VerifierLines;
 mod due_near_tests;
 
 #[cfg(test)]
+mod behind_due_tests;
+
+#[cfg(test)]
 mod settlement_sum_tests;
 
 #[cfg(test)]
@@ -906,6 +909,20 @@ pub fn reserve_until_near(
     near_from: u64,
 ) -> Option<Reservation> {
     admission().reserve_due_near(bytes, expired, near, near_from)
+}
+
+/// [`reserve_until_near`] for work due now that may come to nothing (the
+/// lookup of a leaf too late to label, of use only if the leaf is stored
+/// already): granted as work due now is, alone beyond the share too, but
+/// behind all other work due now, here and in the host's other processes,
+/// whose labelling ahead gives no memory back to it.
+pub fn reserve_behind_due(
+    bytes: u64,
+    expired: &dyn Fn() -> bool,
+    near: &dyn Fn() -> bool,
+    near_from: u64,
+) -> Option<Reservation> {
+    admission().reserve_behind_due(bytes, expired, near, near_from)
 }
 
 /// When work due now is near its window's end ([`reserve_until_near`]).
@@ -2135,7 +2152,8 @@ struct Waiting {
     bytes: u64,
     /// Its place in line, first lowest: work due now smallest first, those
     /// of one size in the order asked; then work ahead in its order
-    /// ([`AheadOrder`]), in the order asked within one.
+    /// ([`AheadOrder`]), in the order asked within one, after work due now
+    /// that goes behind the rest ([`reserve_behind_due`]).
     place: (u8, u64, u64, u64, u64),
     /// Whether, granted, it gives its memory back when asked.
     yields: bool,
@@ -2152,9 +2170,15 @@ struct Waiting {
 
 impl Waiting {
     /// How urgent it is, most first: work due now, work ahead that could not
-    /// be done when needed, work ahead that could.
+    /// be done when needed (and [`reserve_behind_due`]), work ahead that
+    /// could.
     fn rank(&self) -> u8 {
         self.place.0
+    }
+
+    /// Whether it is work due now that goes behind no other class.
+    fn first_rank(&self) -> bool {
+        self.rank() == 0
     }
 }
 
@@ -2469,11 +2493,7 @@ impl Admission {
         let held = crate::storage_ledger::Held {
             bytes: state.reserved,
             ahead: state.yielding.len() as u64,
-            due_waiting: for_memory
-                && state
-                    .waiting
-                    .iter()
-                    .any(|waiting| waiting.urgency != Urgency::Ahead),
+            due_waiting: for_memory && state.waiting.iter().any(Waiting::first_rank),
             frame_waiting: for_memory
                 && state
                     .waiting
@@ -2648,6 +2668,36 @@ impl Admission {
             bytes,
             Urgency::Due,
             None,
+            true,
+            false,
+            false,
+            expired,
+            Some(near),
+        )
+    }
+
+    /// [`reserve_behind_due`] under this admission.
+    fn reserve_behind_due(
+        &'static self,
+        bytes: u64,
+        expired: &dyn Fn() -> bool,
+        near: &dyn Fn() -> bool,
+        near_from: u64,
+    ) -> Option<Reservation> {
+        let order = AheadOrder {
+            deferrable: false,
+            seat_leaves: 0,
+            seat: self.next_ticket(),
+            leaf: 0,
+        };
+        let near = Near {
+            reached: near,
+            from: Some(near_from),
+        };
+        self.reserve_classed(
+            bytes,
+            Urgency::Due,
+            Some(order),
             true,
             false,
             false,
@@ -2833,12 +2883,13 @@ impl Admission {
         let ticket = state.next_ticket;
         state.next_ticket += 1;
         // Work due now goes before every reservation for work ahead, and
-        // before larger ones for work due now: the shortest ends first.
-        let place = match urgency {
-            Urgency::Due | Urgency::Verification | Urgency::FrameVerification => {
+        // before larger ones for work due now: the shortest ends first. Given
+        // an order, work due now waits in it, behind the rest.
+        let place = match (urgency, order) {
+            (Urgency::Due | Urgency::Verification | Urgency::FrameVerification, None) => {
                 (0, bytes, ticket, 0, 0)
             }
-            Urgency::Ahead => {
+            (_, order) => {
                 let order = order.unwrap_or(AheadOrder {
                     deferrable: false,
                     seat_leaves: 0,
@@ -3397,7 +3448,8 @@ impl Admission {
     /// so a stream of checks running alone one after another keeps it
     /// waiting no longer. Only work that fits once no job holds memory:
     /// the checks wait for it, and one that never would fit would keep
-    /// every frame from executing. Forgets what no longer waits; logged
+    /// every frame from executing. Nor work that goes behind other work due
+    /// now ([`reserve_behind_due`]). Forgets what no longer waits; logged
     /// once per reservation, but a verification not at all: its wait is
     /// the proof verifier's.
     ///
@@ -3417,6 +3469,7 @@ impl Admission {
         let due: Vec<Waiting> = waiting
             .iter()
             .filter(|w| matches!(w.urgency, Urgency::Due | Urgency::Verification))
+            .filter(|w| w.first_rank())
             .filter(|w| {
                 frame_held.get(&w.ticket).is_some_and(|held| {
                     held.grants >= PASS_LIMIT || held.first.elapsed() >= self.pass_window

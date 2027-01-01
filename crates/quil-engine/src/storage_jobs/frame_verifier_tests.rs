@@ -8,7 +8,7 @@ use super::*;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::mpsc;
 
-const GIB: u64 = 1 << 30;
+pub(super) const GIB: u64 = 1 << 30;
 
 /// The lines of a test that drives a proof verifier's reservation of
 /// `bytes`, checked as it ends: a verifier's wait is the proof
@@ -81,7 +81,7 @@ fn spawn<T: Send + 'static>(
     std::thread::spawn(carried(run))
 }
 
-fn warning() -> HostMemory {
+pub(super) fn warning() -> HostMemory {
     HostMemory {
         pressure: Some(2),
         capacity: None,
@@ -107,7 +107,7 @@ fn stop_asked() -> bool {
 
 /// A frame's check whose test ends before its place's wait: long enough
 /// that no scheduling delay under parallel load ends it first.
-const PLACE: Duration = Duration::from_secs(30);
+pub(super) const PLACE: Duration = Duration::from_secs(30);
 
 /// A frame's check whose test asserts it returns at once: a wait in its
 /// place would show as seconds.
@@ -193,6 +193,12 @@ impl Admission {
             std::thread::sleep(Duration::from_millis(5));
         }
         false
+    }
+
+    /// Whether work due now waits behind the rest of it.
+    pub(crate) fn waits_behind_due_for_tests(&self) -> bool {
+        let behind = |waiting: &Waiting| waiting.urgency == Urgency::Due && waiting.rank() > 0;
+        self.state().waiting.iter().any(behind)
     }
 
     /// What the work due now on `receiver` returned, granted by a pass of
@@ -424,11 +430,11 @@ fn a_frames_check_refused_at_critical_pressure_runs_once_it_drops() {
     );
 }
 
-const MIB: u64 = 1 << 20;
+pub(super) const MIB: u64 = 1 << 20;
 
 /// A bound only a test whose awaited progress never comes reaches: tests
 /// below wait on a pass, a record or a thread's result, never on time.
-const HANG: Duration = Duration::from_secs(120);
+pub(super) const HANG: Duration = Duration::from_secs(120);
 
 /// A frame's check whose test waits for it to leave at the end of its
 /// place's wait: long beside the few milliseconds its setup takes.
@@ -582,7 +588,7 @@ fn work_due_now_waits_while_a_frames_check_waits_for_memory() {
 /// A storage process and a verifier process of the node on one host
 /// ledger in `dir`: the storage process holds a job due now, and the
 /// verifier's frame check waits for that memory in its place.
-fn elsewhere(
+pub(super) fn elsewhere(
     dir: &tempfile::TempDir,
     memory: fn() -> HostMemory,
     stopping: fn() -> bool,
