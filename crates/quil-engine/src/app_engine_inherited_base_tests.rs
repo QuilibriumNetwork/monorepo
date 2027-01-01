@@ -1371,6 +1371,43 @@ async fn a_checkpoint_without_a_certificate_over_an_old_frame_stays() {
     );
 }
 
+/// The old shard's frame that an archive's checkpoint leaves at GLOBAL's
+/// executed tip, certified or not, says nothing of the state above it: the
+/// member is not said to hold another frame than GLOBAL executed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_frame_left_at_the_tip_under_a_checkpoint_is_not_named() {
+    let shard = recreated();
+    let second = shard.certified(2, BASE + 2, &identity(&shard.first_frame()));
+    let checkpoint = shard.uncertified(BASE + 3, 3, &second);
+    shard.execute_first_frame();
+    for (case, left) in [
+        ("certified", shard.discarded()),
+        (
+            "uncertified",
+            shard.uncertified(BASE + 1, BASE + 1, &shard.old_frame),
+        ),
+    ] {
+        let stores = stores();
+        install_sealed(&shard, &stores);
+        stores.hold(&shard, &[left.clone(), checkpoint.clone()]);
+        stores.apply(&shard, BASE + 3);
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logging = logs.install();
+        let refused = refusal(&shard, &stores).await;
+        assert!(stores.holds(&shard, &left), "{case}: {refused:?}");
+        let (engine, _handle, _events) = engine(&shard, &stores);
+        let tip = crate::app_handoff::head_at_tip(
+            &shard.global,
+            stores.clock.as_ref(),
+            &shard.half,
+            engine.last_materialized_frame,
+        );
+        assert!(tip.unwrap().is_some(), "{case}: no frame at the tip judged");
+        let named = logs.lines_with("do not vouch for this worker's shard head");
+        assert_eq!(named, Vec::<String>::new(), "{case}: {refused:?}");
+    }
+}
+
 /// A member whose old state ends at a frame without a certificate is taken
 /// back to the base when held frames link it to the old session: to its
 /// certified frame below or above, or to the frame after the base, which
