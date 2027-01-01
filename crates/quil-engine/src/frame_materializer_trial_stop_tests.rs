@@ -174,6 +174,35 @@ fn a_trial_that_fails_for_no_cap_is_warned_of_once_and_proposed_as_proved() {
     );
 }
 
+/// A trial stops its first message for time and then fails for something this
+/// node lacks: the warning of the failure counts the stop, which no other line
+/// of that trial tells.
+#[test]
+fn the_warning_of_a_failed_trial_counts_the_messages_it_stopped() {
+    let (rig, raw) = rig_with_paid_bundles(&[&[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let executor = executor_stopping_the_first(&rig);
+    trial_fault::set(Some("planted trial fault"));
+    let lines = logged(|| {
+        proposed_frame(&rig, &executor, &parent);
+    });
+    trial_fault::set(None);
+    let failed: Vec<_> = lines
+        .lines()
+        .filter(|line| line.contains("GLOBAL proposal write trial failed"))
+        .collect();
+    assert_eq!(failed.len(), 1, "one trial failed: {lines}");
+    assert!(
+        failed[0].contains(" stopped=1 "),
+        "FAILED-STOPPED: the warning does not count the stop: {}",
+        failed[0]
+    );
+}
+
 /// A message whose own writes pass the frame's budget is stopped once they
 /// do, however fast it executes.
 #[test]
@@ -499,6 +528,53 @@ fn a_members_execution_reads_no_trial_limit() {
     drop(lease);
     let trimmed = proposed_frame(&rig, &late, &parent);
     assert!(trimmed.requests.is_empty(), "the leader's own trial does");
+}
+
+/// A leader's trial stops a message for time and its frame leaves it out. This
+/// leader, a node whose trial met no limit and one that ran no trial at all
+/// execute that frame to the same state.
+#[test]
+fn a_frame_proposed_past_a_stop_leaves_one_state_on_every_node() {
+    let many = [0usize; 800];
+    let (rig, raw) = rig_with_paid_bundles(&[&many, &[0], &[0]]);
+    let parent = rig.deploy();
+    rig.put(&parent);
+    for message in &raw {
+        assert!(rig.collector.add_message(1, message.clone()));
+    }
+    let work = work_of_proposal(&rig, &parent);
+    let step = LEADER_TIMEOUT.mul_f64(TRIAL_MESSAGE_SHARE * 2.0) / u32::try_from(work).unwrap();
+    let stopping = timed_executor(&rig, &Arc::new(WorkClock::default()), step);
+    let frame = proposed_frame(&rig, &stopping, &parent);
+    assert_eq!(
+        carried(&frame.requests),
+        raw[1..].to_vec(),
+        "the trial did not stop the first message"
+    );
+
+    rig.put(&frame);
+    let context = ProposalContext {
+        epoch: 0,
+        view: 74,
+        parent_view: frame.header.as_ref().unwrap().rank,
+        parent: id(&frame),
+        leader: None,
+    };
+    let (_, child) = rig
+        .seam(&frame)
+        .propose_with_context(context)
+        .expect("a leader without the stop proves on it");
+    let child = crate::consensus_wire::decode_global_frame(&child).unwrap();
+    let member = Arc::new(executor_within(&rig, |_| {}));
+    for (node, executor) in [("its leader", &stopping), ("a member", &member)] {
+        let lease = executor
+            .prepare(context, 2, &rig.blocks, &rig.verifier, false)
+            .expect("it executes the frame");
+        assert!(
+            lease.matches_child(child.header.as_ref().unwrap()),
+            "ONE-STATE: {node} executed the frame to another state"
+        );
+    }
 }
 
 /// The part of the leader timeout `readings` of `step` are.

@@ -2569,6 +2569,23 @@ fn executor_within(
     .with_trial_clock(Arc::new(|| std::time::Duration::ZERO))
 }
 
+/// An executor over the rig whose leader's trial of a proposal takes, during
+/// its first message, all the time one may, and none before or after: that one
+/// is stopped and those behind it get their turn.
+fn executor_stopping_the_first(rig: &Rig) -> Arc<GlobalParentExecutor> {
+    use crate::frame_materializer::selected_parent::{TRIAL_MESSAGE_SHARE, TRIAL_SHARE};
+    let spent = GlobalParentLimits::default()
+        .leader_timeout
+        .mul_f64((TRIAL_MESSAGE_SHARE + TRIAL_SHARE) / 2.0);
+    let readings = std::sync::atomic::AtomicUsize::new(0);
+    // Read as the turn starts and as the first message does.
+    let clock = move || match readings.fetch_add(1, Ordering::Relaxed) {
+        0 | 1 => std::time::Duration::ZERO,
+        _ => spent,
+    };
+    Arc::new(executor_within(rig, |_| {}).with_trial_clock(Arc::new(clock)))
+}
+
 /// GLOBAL halted at a certified frame no member could execute as a parent:
 /// its leader proved it with its parent still unpublished, and parent
 /// execution held the delta of both frames to one frame's cap. Each frame

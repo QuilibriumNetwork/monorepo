@@ -85,6 +85,14 @@ pub enum QuilError {
     #[error("refused by the committed state: {0}")]
     StateRefused(String),
 
+    /// A leader's trial of its own proposal stopped the message it executes,
+    /// for what that costs. It says nothing about the message or the state, so
+    /// no step may take it for a refusal: every step passes it on to the
+    /// trial. Not "unavailable", which would end the whole trial. No other
+    /// execution returns it.
+    #[error("stopped in this leader's trial: {0}")]
+    TrialStopped(String),
+
     #[error("serialization error: {0}")]
     Serialization(String),
 
@@ -261,6 +269,11 @@ impl QuilError {
     /// ([`Self::SyncRootsDiffer`]).
     pub fn is_sync_roots_differ(&self) -> bool {
         matches!(self, Self::SyncRootsDiffer(_))
+    }
+
+    /// Whether a leader's trial stopped the message ([`Self::TrialStopped`]).
+    pub fn is_trial_stopped(&self) -> bool {
+        matches!(self, Self::TrialStopped(_))
     }
 
     pub fn is_no_vote(&self) -> bool {

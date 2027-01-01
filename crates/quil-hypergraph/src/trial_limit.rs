@@ -72,8 +72,8 @@ const NEARLY: f64 = 0.9;
 const MORE_TIME: f64 = 1.25;
 
 /// Stops a message of a trial once it passes the [`TrialBudget`]. Stopped, a
-/// message fails its every later write, so it is refused and rolled back
-/// like any other and the messages after it are still measured. Checked
+/// message fails its every later write with [`QuilError::TrialStopped`], so it
+/// is rolled back and the messages after it are still measured. Checked
 /// between messages and at each write: a proof that verifies for longer is
 /// not interrupted.
 ///
@@ -169,10 +169,10 @@ impl TrialLimit {
     }
 
     /// The current message's writes are about to stay: refuse them if it is
-    /// stopped, which one of its steps can have taken for its own refusal,
-    /// or if they do not fit beside those kept, which no write of one that
-    /// rides last was refused for. Its cost is then known whole. The clock
-    /// is not read: its last write was checked against it.
+    /// stopped, whatever its steps made of that, or if they do not fit beside
+    /// those kept, which no write of one that rides last was refused for. Its
+    /// cost is then known whole. The clock is not read: its last write was
+    /// checked against it.
     pub(crate) fn admit_commit(&self) -> Result<()> {
         let mut progress = self.progress();
         if progress.done {
@@ -283,13 +283,10 @@ impl TrialLimit {
     }
 }
 
-/// The current message's stop as an error. Not "unavailable", which would
-/// end the whole trial.
+/// The current message's stop as an error.
 fn refusal(progress: &Progress) -> Result<()> {
     match progress.messages.last().and_then(|message| message.stop) {
-        Some(stop) => Err(QuilError::InvalidArgument(format!(
-            "stopped in this leader's trial: {stop:?}"
-        ))),
+        Some(stop) => Err(QuilError::TrialStopped(format!("{stop:?}"))),
         None => Ok(()),
     }
 }
@@ -332,7 +329,11 @@ mod tests {
         write(0, 900).unwrap();
         write(0, 900).expect("REWRITE: a row written again was counted again");
         let stopped = write(1, 0).unwrap_err();
-        assert!(!stopped.is_execution_unavailable());
+        assert!(
+            !matches!(stopped, QuilError::InvalidArgument(_))
+                && !stopped.is_execution_unavailable(),
+            "STOP-KIND: a step takes {stopped:?} for a refusal, or it ends the trial"
+        );
         assert!(write(1, 0).is_err(), "it stays stopped");
         limit.begin_message().unwrap();
         for row in 0..4 {

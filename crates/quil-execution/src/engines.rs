@@ -2128,7 +2128,8 @@ pub(crate) fn invoke_global_message(
 }
 
 /// Global lifecycle rejections remain per-operation skips. Infrastructure
-/// failures must reach the frame caller. Neither may retain partial step writes.
+/// failures must reach the frame caller, and a leader's trial learns of its own
+/// stop, which refuses nothing. None may retain partial step writes.
 /// A rejection also says so at info, bounded: the sender was told only that
 /// the message went out. Logging only; every node decides the same either way.
 fn finish_global_step(
@@ -2140,7 +2141,7 @@ fn finish_global_step(
     error: QuilError,
 ) -> Result<()> {
     state.rollback_to(checkpoint);
-    if error.is_execution_unavailable() {
+    if error.is_execution_unavailable() || error.is_trial_stopped() {
         return Err(error);
     }
     tracing::debug!(inner_type, %error, "global operation rejected");
@@ -3828,9 +3829,9 @@ mod tests {
         }
     }
 
-    /// A leader's trial stops a bundle in its second step. The step takes that
-    /// for its own refusal and the bundle goes on, but nothing of it may stay:
-    /// the proposal leaves the bundle out.
+    /// A leader's trial stops a bundle in its second step. The step passes the
+    /// stop on and logs no rejection, and nothing of the bundle may stay: the
+    /// proposal leaves it out.
     #[test]
     fn a_bundle_stopped_in_a_later_step_commits_none_of_its_steps() {
         use crate::hypergraph_state::{vertex_adds_discriminator, HypergraphState};
@@ -3866,8 +3867,16 @@ mod tests {
         let stopped = state
             .set(&[7; 32], &[9; 32], &va, 1, b"second step".to_vec())
             .unwrap_err();
-        finish_global_step(&state, checkpoint, 1, &[], 0, stopped)
-            .expect("the step takes the stop for its own refusal");
+        let lines = InfoLines::default();
+        let step = tracing::subscriber::with_default(lines.clone(), || {
+            finish_global_step(&state, checkpoint, 1, &[], 0, stopped)
+        });
+        assert!(
+            step.is_err_and(|error| error.to_string().contains("Writes")),
+            "STEP-STOP: the step took the trial's stop for a refusal of its own"
+        );
+        let lines = lines.0.lock().unwrap();
+        assert!(lines.is_empty(), "STEP-STOP: {lines:?}");
         let published = publish_execution_changes(Some(&state), 0);
         eprintln!("REACH stopped bundle published {published:?}");
         assert_eq!(limit.messages()[0].stop, Some(TrialStop::Writes));
