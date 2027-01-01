@@ -11,10 +11,12 @@
 //!
 //! Nor does another leader's state prolong a wait: a pull that converged
 //! restarts the age of the state it adopted alone, and of the states due the
-//! one waiting longest is pulled first, after those not pulled yet.
+//! one waiting longest is pulled first, after those not pulled yet. Nor does a
+//! pull shorten one: the leaders that declared the adopted state agree with
+//! this node from then on.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use super::ForkTarget;
@@ -36,6 +38,11 @@ pub const CONTESTED_FORK_TARGET_AGE: Duration = Duration::from_secs(3600);
 /// How often the wait for a state one leader alone declares is logged, from
 /// [`FORK_TARGET_AGE`] on: until then a second leader is likely to come.
 const LONE_WAIT_LOG_EVERY: Duration = Duration::from_secs(300);
+
+/// How long after a wake of the pull loop for a state the next one for it may
+/// come, once a pull adopted that state: the loop's own period, so that states
+/// adopted in turn, each replaced by the next, do not keep it pulling.
+const WAKE_AGAIN_AFTER: Duration = Duration::from_secs(300);
 
 /// The frame numbers kept at once: a proposal's parent is at most 32 frames
 /// above the executed one. Past it the least recently refused goes.
@@ -98,10 +105,26 @@ struct Declaration {
 /// What the pull loop did for a root declared at a frame number.
 #[derive(Default)]
 struct Pulls {
-    /// It was woken for it.
-    woken: bool,
+    /// When it was last woken for it.
+    woken: Option<Instant>,
+    /// A pull adopted the root since: it may be woken for it again.
+    adopted: bool,
     /// When it last chose the root to pull, whatever came of it.
     tried: Option<Instant>,
+}
+
+impl Pulls {
+    /// Whether the loop is to be woken for the root at `now`, noted as done.
+    fn take_wake(&mut self, now: Instant) -> bool {
+        let wake = self
+            .woken
+            .is_none_or(|at| self.adopted && now.saturating_duration_since(at) >= WAKE_AGAIN_AFTER);
+        if wake {
+            self.woken = Some(now);
+            self.adopted = false;
+        }
+        wake
+    }
 }
 
 /// The refusals at one proposed frame number.
@@ -109,9 +132,13 @@ struct Refusal {
     first: Instant,
     last: Instant,
     declared: BTreeMap<Leader, Declaration>,
-    /// The leaders whose latest proposal declared the state here.
-    agreed: BTreeSet<Leader>,
-    /// By root, of those still declared.
+    /// The leaders whose latest proposal declared a state that was then the
+    /// one here, or that a pull adopted since, and its root.
+    agreed: BTreeMap<Leader, Vec<u8>>,
+    /// The root of the state here, as last declared or adopted.
+    here: Vec<u8>,
+    /// By root, of those still declared or that the pull loop was woken for
+    /// in the last [`WAKE_AGAIN_AFTER`].
     pulls: BTreeMap<Vec<u8>, Pulls>,
 }
 
@@ -148,12 +175,17 @@ impl Refusal {
             .count()
     }
 
+    /// Whether a leader's latest word is the state here.
+    fn contested(&self) -> bool {
+        self.agreed.values().any(|root| *root == self.here)
+    }
+
     /// How long a state one leader alone declares is held back.
     fn lone_age(&self) -> Duration {
-        if self.agreed.is_empty() {
-            LONE_FORK_TARGET_AGE
-        } else {
+        if self.contested() {
             CONTESTED_FORK_TARGET_AGE
+        } else {
+            LONE_FORK_TARGET_AGE
         }
     }
 
@@ -228,7 +260,8 @@ impl ForkRefusals {
         }
         if agrees {
             if let Some(refusal) = self.heights.get_mut(&height) {
-                refusal.agreed.insert(leader);
+                refusal.here.clone_from(&state.root);
+                refusal.agreed.insert(leader, state.root);
                 if let Some(earlier) = refusal.declared.get_mut(&leader) {
                     earlier.pending = false;
                     earlier.since = None;
@@ -247,11 +280,21 @@ impl ForkRefusals {
             first: now,
             last: now,
             declared: BTreeMap::new(),
-            agreed: BTreeSet::new(),
+            agreed: BTreeMap::new(),
+            here: Vec::new(),
             pulls: BTreeMap::new(),
         });
         refusal.last = refusal.last.max(now);
         refusal.agreed.remove(&leader);
+        // Before this word replaces the leader's last one: a root given up and
+        // declared again does not wake the pull loop as a new one would.
+        let declared = &refusal.declared;
+        refusal.pulls.retain(|root, pulls| {
+            declared.values().any(|d| d.root == *root)
+                || pulls
+                    .woken
+                    .is_some_and(|at| now.saturating_duration_since(at) < WAKE_AGAIN_AFTER)
+        });
         let earlier = refusal.declared.get(&leader);
         let since = earlier
             .filter(|earlier| earlier.root == state.root)
@@ -267,10 +310,6 @@ impl ForkRefusals {
                 logged,
             },
         );
-        let declared = &refusal.declared;
-        refusal
-            .pulls
-            .retain(|root, _| declared.values().any(|d| d.root == *root));
         first
     }
 
@@ -294,13 +333,14 @@ impl ForkRefusals {
     }
 
     /// Whether the state to pull at `now` is one the pull loop was not woken
-    /// for yet. One not to pull now has its own wake when its turn comes.
+    /// for yet, or not since a pull adopted it ([`WAKE_AGAIN_AFTER`]). One not
+    /// to pull now has its own wake when its turn comes.
     pub(super) fn take_wake(&mut self, finalized: u64, now: Instant) -> bool {
         let Some(due) = self.due(finalized, now) else {
             return false;
         };
         self.pulls_of(due.target)
-            .is_some_and(|pulls| !std::mem::replace(&mut pulls.woken, true))
+            .is_some_and(|pulls| pulls.take_wake(now))
     }
 
     /// `target` is the state chosen to pull at `now`: whether or not it
@@ -322,7 +362,7 @@ impl ForkRefusals {
     pub(super) fn waits_to_log(&mut self, finalized: u64, now: Instant) -> Vec<LoneWait> {
         let mut waits = Vec::new();
         for (height, refusal) in self.heights.range_mut(finalized.saturating_add(1)..) {
-            let (contested, age) = (!refusal.agreed.is_empty(), refusal.lone_age());
+            let (contested, age) = (refusal.contested(), refusal.lone_age());
             let lone: Vec<Leader> = refusal
                 .declared
                 .iter()
@@ -357,17 +397,24 @@ impl ForkRefusals {
     }
 
     /// A pull converged on `adopted`: only a later refusal makes a state due
-    /// again, and what agreed did so with the state before it. The age of
-    /// `adopted` starts again; the leaders of the others waited in vain, and
-    /// theirs goes on.
+    /// again. The state here is `adopted` now, so the leaders that agree are
+    /// those whose latest word it is, not those of the state before it. The
+    /// age of `adopted` starts again, and it may wake the pull loop again; the
+    /// leaders of the others waited in vain, and their age goes on.
     pub(super) fn settle(&mut self, adopted: &[u8]) {
         for refusal in self.heights.values_mut() {
-            refusal.agreed.clear();
-            for declared in refusal.declared.values_mut() {
+            refusal.here = adopted.to_vec();
+            for (leader, declared) in &mut refusal.declared {
                 declared.pending = false;
                 if declared.root == adopted {
                     declared.since = None;
+                    // One that agreed since has a later word than this.
+                    let word = refusal.agreed.entry(*leader);
+                    word.or_insert_with(|| adopted.to_vec());
                 }
+            }
+            if let Some(pulls) = refusal.pulls.get_mut(adopted) {
+                pulls.adopted = true;
             }
         }
     }

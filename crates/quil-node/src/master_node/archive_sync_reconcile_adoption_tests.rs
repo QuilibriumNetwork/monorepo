@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use quil_engine::frame_materializer::{
-    DeclaredState, DueForkTarget, ForkTarget, FIRST_RECONCILE_WAIT, FORK_TARGET_AGE,
-    LONE_FORK_TARGET_AGE,
+    DeclaredState, DueForkTarget, ForkTarget, CONTESTED_FORK_TARGET_AGE, FIRST_RECONCILE_WAIT,
+    FORK_TARGET_AGE, LONE_FORK_TARGET_AGE,
 };
 use quil_types::proto::global::{FrameHeader, GlobalFrame};
 
@@ -374,7 +374,8 @@ async fn a_halt_ends_the_wait_for_a_state_no_peer_holds() {
     assert!(!here.source.prover_root_mismatch_detected());
 
     // Both are refused again. The adoption ended the age of the state it
-    // adopted, not of the other one.
+    // adopted, not of the other one, which leader 2's word, the adopted state,
+    // still contests.
     let again = due + SECOND;
     let refuse = |state: &ForkTarget, leader: u8, at| {
         let state = DeclaredState::refused(state.clone(), Some([leader; 32]));
@@ -382,7 +383,7 @@ async fn a_halt_ends_the_wait_for_a_state_no_peer_holds() {
     };
     refuse(&declared, 1, again);
     refuse(&other, 3, again);
-    let next = here.source.due_fork_target(due + LONE_FORK_TARGET_AGE);
+    let next = here.source.due_fork_target(due + CONTESTED_FORK_TARGET_AGE);
     assert_eq!(
         next.map(|due| due.target),
         Some(other),

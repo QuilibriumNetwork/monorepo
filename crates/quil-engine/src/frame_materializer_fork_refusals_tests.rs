@@ -449,3 +449,148 @@ fn a_state_no_peer_serves_does_not_keep_the_others_waiting() {
         "NO TURN: the oldest first, then each in turn"
     );
 }
+
+/// `leader`'s proposal declares the state `byte`, the one here, at `now`.
+fn agree(refusals: &mut ForkRefusals, leader: u8, byte: u8, now: Instant) {
+    let state = DeclaredState::agreed(declared(byte, 100), Some([leader; 32]));
+    refusals.record(state, 100, 100, now);
+}
+
+/// A faulty leader alone declares one state, two honest ones another, which is
+/// adopted after some failed pulls. From then on the two agree with this node:
+/// the faulty leader's state waits longest, whoever's turn comes first.
+#[test]
+fn the_leaders_of_an_adopted_state_contest_the_others() {
+    let start = Instant::now();
+    let adopted = start + Duration::from_secs(700);
+    for order in [
+        [1, 2, 3],
+        [1, 3, 2],
+        [2, 1, 3],
+        [3, 1, 2],
+        [2, 3, 1],
+        [3, 2, 1],
+    ] {
+        let mut refusals = ForkRefusals::default();
+        for leader in [1, 2, 3] {
+            refuse(
+                &mut refusals,
+                leader,
+                if leader == 1 { 7 } else { 8 },
+                start,
+            );
+        }
+        assert_eq!(due_byte(&refusals, adopted), Some(8), "SETUP");
+        refusals.settle(&[8; 32]);
+        let mut now = adopted;
+        for leader in order {
+            now += VIEW;
+            if leader == 1 {
+                refuse(&mut refusals, 1, 7, now);
+            } else {
+                agree(&mut refusals, leader, 8, now);
+            }
+            assert_eq!(
+                due_byte(&refusals, now),
+                None,
+                "CONTEST LOST: at the turn of {leader} in {order:?}"
+            );
+        }
+        let last = start + CONTESTED_FORK_TARGET_AGE;
+        let early = last - Duration::from_millis(1);
+        assert_eq!(due_byte(&refusals, early), None, "TOO_EARLY: {order:?}");
+        assert_eq!(due_byte(&refusals, last), Some(7), "AGE LOST: {order:?}");
+    }
+}
+
+/// Whom an adoption makes agree: each leader whose latest word is the adopted
+/// root, however it was given, and none that says otherwise after it.
+#[test]
+fn an_adoption_goes_by_each_leaders_latest_word() {
+    let start = Instant::now();
+    let now = start + LONE_FORK_TARGET_AGE;
+    let due_after = |words: &dyn Fn(&mut ForkRefusals)| {
+        let mut refusals = ForkRefusals::default();
+        refuse(&mut refusals, 1, 7, start);
+        words(&mut refusals);
+        refuse(&mut refusals, 1, 7, now);
+        due_byte(&refusals, now)
+    };
+    let again = due_after(&|refusals| {
+        agree(refusals, 2, 3, start);
+        refusals.settle(&[3; 32]);
+    });
+    assert_eq!(
+        again, None,
+        "AGREEMENT LOST: the state here was adopted again"
+    );
+    let back = due_after(&|refusals| {
+        agree(refusals, 2, 3, start);
+        refusals.settle(&[8; 32]);
+        refusals.settle(&[3; 32]);
+    });
+    assert_eq!(back, None, "AGREEMENT LOST: the state here came back");
+    let earlier = due_after(&|refusals| {
+        refuse(refusals, 2, 8, start);
+        agree(refusals, 2, 3, start);
+        refusals.settle(&[8; 32]);
+    });
+    assert_eq!(earlier, Some(7), "STALE_WORD: it gave up the adopted root");
+    let otherwise = due_after(&|refusals| {
+        refuse(refusals, 2, 8, start);
+        refusals.settle(&[8; 32]);
+        refuse(refusals, 2, 9, now);
+    });
+    assert_eq!(otherwise, Some(7), "STALE_WORD: it says otherwise since");
+}
+
+/// A wrong state is adopted after the right one, which two leaders declare
+/// again: it is due at once, and wakes the pull loop once more.
+#[test]
+fn an_adopted_state_wakes_the_pull_loop_again() {
+    let start = Instant::now();
+    let mut refusals = ForkRefusals::default();
+    both_declare(&mut refusals, declared(7, 100), (100, 100), start);
+    let first = start + FORK_TARGET_AGE;
+    assert!(refusals.take_wake(100, first), "SETUP");
+    refusals.settle(&[7; 32]);
+    refusals.settle(&[9; 32]);
+    let soon = first + VIEW;
+    both_declare(&mut refusals, declared(7, 100), (100, 100), soon);
+    assert_eq!(due_byte(&refusals, soon), Some(7), "SETUP");
+    assert!(
+        !refusals.take_wake(100, soon),
+        "NO REST: woken a view later"
+    );
+    let rested = first + Duration::from_secs(300);
+    assert!(refusals.take_wake(100, rested), "NOT WOKEN AGAIN");
+    let later = rested + Duration::from_secs(300);
+    assert!(!refusals.take_wake(100, later), "WOKEN_TWICE: not adopted");
+}
+
+/// Two states are adopted in turn for an hour, each declared by two leaders as
+/// soon as the other is here: by two pairs, or by one that changes its word.
+/// Each wakes the pull loop again, but no more than once in its period.
+#[test]
+fn states_adopted_in_turn_do_not_keep_the_pull_loop_awake() {
+    let start = Instant::now();
+    for pairs in [[1, 3], [1, 1]] {
+        let mut refusals = ForkRefusals::default();
+        let (mut here, mut woken) = (0, 0);
+        for view in 0..3600 / 17 {
+            let now = start + VIEW * view;
+            let other = 1 - here;
+            for leader in [pairs[other], pairs[other] + 1] {
+                refuse(&mut refusals, leader, [7, 8][other], now);
+            }
+            if refusals.take_wake(100, now) {
+                woken += 1;
+                let root = due_byte(&refusals, now).expect("SETUP: woken for it");
+                refusals.settle(&[root; 32]);
+                here = other;
+            }
+        }
+        assert!(woken > 4, "NOT WOKEN AGAIN: {woken} by {pairs:?}");
+        assert!(woken <= 26, "NO REST: woken {woken} times by {pairs:?}");
+    }
+}
