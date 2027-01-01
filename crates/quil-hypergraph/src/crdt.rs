@@ -9755,6 +9755,32 @@ impl HypergraphCrdt {
         Ok(false)
     }
 
+    /// Whether the added vertices or hyperedges under `bits` at `versions` are
+    /// another state than `roots`, for which [`Self::snapshot_versions`] found
+    /// them: a wiped phase counts its versions anew, so what is written after
+    /// the wipe can reach a version it had before. A version without a tree, or
+    /// one that cannot be read, is left to [`Self::snapshot_pruned`].
+    pub fn snapshot_replaced(
+        &self,
+        app: &[u8; 32],
+        bits: &[bool],
+        roots: &[[u8; 32]; 4],
+        versions: &[Option<u64>; 4],
+    ) -> bool {
+        let Ok(forest) = self.forest.read() else {
+            return false;
+        };
+        [0, 2].into_iter().any(|phase_idx| {
+            let phase = PHASES[phase_idx];
+            versions[phase_idx].is_some_and(|version| {
+                matches!(forest.shard_phase_root(app, phase, version), Ok(Some(_)))
+                    && forest
+                        .app_subtree_root(app, phase, version, bits)
+                        .is_ok_and(|found| found != roots[phase_idx])
+            })
+        })
+    }
+
     /// The committed versions of `app`'s unified vertex and hyperedge add
     /// trees, by phase index, one absent when nothing was ever added to it.
     /// A head whose root the store does not hold is an error.

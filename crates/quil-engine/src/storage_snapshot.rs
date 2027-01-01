@@ -258,6 +258,13 @@ fn capture_until(
         .iter()
         .map(|relative| leaf_prefix(relative))
         .collect();
+    // Last: a source read here was found before a later one was waited for.
+    if captured.replaced() {
+        return Err(unavailable(format!(
+            "this node's store of {} took another state while its epoch {epoch} snapshot was taken",
+            hex::encode(filter)
+        )));
+    }
     Ok(captured)
 }
 
@@ -282,6 +289,20 @@ impl Captured {
         self.scoped(&self.bits)
             .filter(|(source, _)| source.synced.is_none())
             .any(|(source, scope)| pruned_here(&source.crdt, &self.app, scope, &source.versions))
+    }
+
+    /// Whether a source taken from this node's own store is another state there
+    /// by now ([`HypergraphCrdt::snapshot_replaced`]).
+    fn replaced(&self) -> bool {
+        self.sources.iter().any(|source| {
+            source.synced.is_none()
+                && source.crdt.snapshot_replaced(
+                    &self.app,
+                    &source.bits,
+                    &source.roots,
+                    &source.versions,
+                )
+        })
     }
 
     /// The summed size of the added vertices and hyperedges under `bits`.
@@ -1974,8 +1995,10 @@ fn take_kept_before(
 /// retention removed a part of the kept one. That one is returned where it
 /// cannot be taken again before the seal's window is near its end
 /// ([`settlement_near_from`]), as most of it can still be read and the seal
-/// then still has the time to be proved. Without one, a download is waited for
-/// until that window closes.
+/// then still has the time to be proved. Without one, or where this store has
+/// another state at its versions by now, a download is waited for until that
+/// window closes; where that state came during the wait, the wait's error is
+/// returned.
 pub fn captured_for(
     crdt: &Arc<HypergraphCrdt>,
     replicas: &ReplicaStore,
@@ -1985,11 +2008,16 @@ pub fn captured_for(
     let kept = kept()
         .lock()
         .ok()
-        .and_then(|kept| kept.get(&(filter.to_vec(), epoch)).cloned());
+        .and_then(|kept| kept.get(&(filter.to_vec(), epoch)).cloned())
+        .filter(|kept| !kept.replaced());
     match kept {
         None => capture_recorded(crdt, replicas, filter, epoch, false),
         Some(kept) if !kept.pruned() => Ok(kept),
         Some(kept) => capture_recorded(crdt, replicas, filter, epoch, true).or_else(|error| {
+            // Checked again: the download was waited for.
+            if kept.replaced() {
+                return Err(error);
+            }
             warn!(filter = %hex::encode(filter), epoch, %error,
                 "a storage snapshot was pruned in part here and is not taken from another node: \
                  a seal that reads the missing part fails; the next one asks again, or takes up \
@@ -4263,6 +4291,29 @@ pub(crate) mod tests {
                 .0
         }
 
+        /// Empty the store's tree, as a rewind to a state without data does.
+        fn empty(&self) {
+            self.crdt
+                .rewind_app_shard(&self.app, &[[0; 32]; 4])
+                .unwrap();
+            assert!(!self.rooted(), "premise: emptied");
+        }
+
+        /// Empty the store's tree and write another state to it, past the
+        /// versions it had.
+        fn write_anew(&self) {
+            self.empty();
+            for frame in 4..12 {
+                let vertex = Location {
+                    app_address: self.app,
+                    data_address: address(frame as u8, 6),
+                };
+                self.crdt.add_vertex(&vertex, &[9; 120]).unwrap();
+                self.crdt.commit(frame).unwrap();
+            }
+            assert!(!self.rooted(), "premise: another state");
+        }
+
         /// Whether the store still has the source's roots.
         fn rooted(&self) -> bool {
             let roots = &self.source.snapshot.roots;
@@ -4368,6 +4419,137 @@ pub(crate) mod tests {
         assert!(node.prune(2) == 2 && node.rooted(), "premise: cut");
         assert!(node.fault(&first).is_some(), "premise: read from here");
         assert_eq!(node.fault(&taken()), None, "KEPT-PRUNED");
+    }
+
+    /// A restore that empties the shard removes the snapshot kept of it, which
+    /// is then synced from a node that holds it.
+    #[test]
+    fn a_kept_snapshot_of_an_emptied_shard_is_synced_from_a_node_that_retains_it() {
+        let node = HeldElsewhere::new([0x50; 32]);
+        let replicas = node.recorded();
+        let taken = || captured_for(&node.crdt, &replicas, &node.app, HeldElsewhere::EPOCH);
+        let first = taken().unwrap();
+        node.empty();
+        assert!(node.fault(&first).is_some(), "premise: read from here");
+        assert_eq!(node.fault(&taken().unwrap()), None, "KEPT-EMPTIED");
+        assert_eq!(node.fault(&node.capture().unwrap()), None, "TAKEN-EMPTIED");
+    }
+
+    /// An emptied shard counts its versions anew, and what is written to it
+    /// then has the versions of the kept snapshot. That one is neither read
+    /// there nor returned where no other node gives it: the seal would prove
+    /// another state's data.
+    #[test]
+    fn a_kept_snapshot_is_not_read_from_a_shard_emptied_and_written_anew() {
+        let node = HeldElsewhere::new([0x51; 32]);
+        let replicas = node.recorded();
+        let taken = || captured_for(&node.crdt, &replicas, &node.app, HeldElsewhere::EPOCH);
+        let first = taken().unwrap();
+        let version = first.sources[0].versions[0].unwrap();
+        node.write_anew();
+        let (head, _) = node.crdt.serve_forest_head(&node.app, 0).unwrap();
+        assert!(head > version, "premise: its version is written anew");
+        assert!(!first.pruned(), "premise: whole, of another state");
+        remote_of(&node.app, Remote::Fails);
+        assert!(taken().is_err(), "REPLACED-RETURNED");
+        held_remotely(&node.app, &node.holder);
+        assert_eq!(node.fault(&taken().unwrap()), None, "REPLACED-READ-HERE");
+    }
+
+    /// Another state can also come while the download of a kept snapshot
+    /// pruned in part is waited for. Where that download then fails, its error
+    /// is the seal's: the kept snapshot was checked before the wait only, and
+    /// was returned with the other state's data.
+    #[test]
+    fn a_kept_snapshot_is_not_returned_once_replaced_during_its_download() {
+        let node = HeldElsewhere::new([0x54; 32]);
+        let replicas = node.recorded();
+        let kept = captured_for(&node.crdt, &replicas, &node.app, HeldElsewhere::EPOCH).unwrap();
+        assert!(node.prune(2) == 2 && kept.pruned(), "premise: cut");
+        remote_of(&node.app, Remote::Silent);
+        let read = node.seal_reads(&replicas);
+        remotes().wait_asked(&node.app, 1);
+        node.write_anew();
+        let fault = node.fault(&kept);
+        assert_eq!(fault.as_deref(), Some("other data"), "premise: replaced");
+        remote_of(&node.app, Remote::Fails);
+        let read = read.recv_timeout(HANGS).unwrap();
+        assert!(read.is_err(), "REPLACED-IN-WAIT-RETURNED");
+    }
+
+    /// Of a merge's sources one can be held here while another is waited for.
+    /// Where this store takes another state meanwhile, the snapshot is not
+    /// taken: the held source was checked before the wait only.
+    #[test]
+    fn a_source_read_here_is_checked_again_after_another_is_waited_for() {
+        let node = HeldElsewhere::new([0x55; 32]);
+        let filter = |bit| quil_forest::encode_shard_bit_path(&node.app, &[bit]);
+        let other = test_crdt();
+        let vertex = Location {
+            app_address: node.app,
+            data_address: address(0xAB, 6),
+        };
+        other.add_vertex(&vertex, &[5; 120]).unwrap();
+        other.commit(1).unwrap();
+        let epoch = HeldElsewhere::EPOCH;
+        let here = current_source(&node.holder, &filter(false), epoch);
+        let sources = [here, current_source(&other, &filter(true), epoch)];
+        let (crdt, app) = (node.crdt.clone(), node.app);
+        let take = move || capture_at(&crdt, &app, epoch, &sources);
+        held_remotely(&filter(true), &other);
+        let whole = take().unwrap();
+        let synced = [0, 1].map(|source: usize| whole.sources[source].synced.is_some());
+        assert_eq!(synced, [false, true], "premise: one held, one not");
+        let data = || whole.leaf_data(&whole.prefixes[0]).unwrap();
+        let before = data();
+
+        remote_of(&filter(true), Remote::Silent);
+        let taken = std::thread::spawn(take);
+        remotes().wait_asked(&filter(true), 2);
+        node.write_anew();
+        assert!(data() != before, "premise: another state at its version");
+        held_remotely(&filter(true), &other);
+        assert!(taken.join().unwrap().is_err(), "SOURCE-REPLACED-READ-HERE");
+    }
+
+    /// While an install of the shard is unfinished, its snapshot is taken from
+    /// this store, and a kept one returned, as long as its version is held: the
+    /// install writes later versions. Once it is not, it is synced into a store
+    /// of its own, and the shard stays listed as partly installed.
+    #[test]
+    fn a_snapshot_is_read_beside_an_unfinished_install_of_its_shard() {
+        let node = HeldElsewhere::new([0x52; 32]);
+        let replicas = node.recorded();
+        let taken =
+            || captured_for(&node.crdt, &replicas, &node.app, HeldElsewhere::EPOCH).unwrap();
+        let first = taken();
+        let nothing = quil_forest::Forest::in_memory();
+        let mut plan = node
+            .crdt
+            .prepare_phase_sync(
+                &nothing.shard_phase_reader(&node.app, quil_forest::PHASES[0]),
+                0,
+                &node.app,
+                0,
+                &[],
+                Some(quil_forest::SubtreeSyncAnchor::SubtreeRoot([0; 32])),
+                Some(&vec![vec![0; 32]; 4]),
+            )
+            .unwrap();
+        plan.part_of_install();
+        node.crdt.apply_sync_chunk(&mut plan, &[vec![]]).unwrap();
+        let listed = || node.crdt.sync_incomplete(&node.app, &[]).unwrap();
+        assert!(listed() && !plan.remaining().is_empty(), "premise: midway");
+
+        assert!(Arc::ptr_eq(&first, &taken()), "LISTED-KEPT-DROPPED");
+        let here = node.capture().unwrap();
+        assert!(here.sources[0].synced.is_none(), "LISTED-NOT-READ-HERE");
+        assert_eq!(node.fault(&here), None, "LISTED-MIXED");
+
+        node.prune(1024);
+        assert!(!node.rooted(), "premise: pruned");
+        assert_eq!(node.fault(&taken()), None, "LISTED-NOT-SYNCED");
+        assert!(listed(), "LISTED-SETTLED: by a snapshot's download");
     }
 
     /// While the node asked for a pruned snapshot does not answer, its seal
