@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -32,7 +32,7 @@ use crate::{
     app_engine::DeliveryFrameSource,
     frame_validator::{
         app_frame_links_to_child, hold_linked, validate_archive_replay_chain, without_body,
-        BlsAppFrameValidator, MAX_REPLAY_DESCENDANTS,
+        BlsAppFrameValidator, MAX_LINKED_HEADER_BYTES, MAX_REPLAY_DESCENDANTS,
     },
     off_runtime::checked,
 };
@@ -47,6 +47,9 @@ type Roots = [[u8; 32]; 4];
 fn unavailable(message: impl Into<String>) -> QuilError {
     QuilError::ExecutionUnavailable(format!("app history recovery: {}", message.into()))
 }
+
+/// The check of a finished walk's head, as its warnings name it.
+const HEAD_CHECK: &str = "the check that this member's head is the network's";
 
 /// How the refusal of a head that is not the network's ends.
 const FOREIGN_HEAD: &str = "is not the one the network's frames extend";
@@ -107,6 +110,11 @@ fn next_batch_at(
 #[derive(Default)]
 pub(crate) struct WalkPace {
     next: Option<(Session, u64, Instant)>,
+    /// What unfinished batches read for the next ones, a start attempt's too.
+    pub(crate) kept: KeptRuns,
+    /// The head the last batch's walk finished on without a source for its
+    /// check, and why none told.
+    unread_head: Option<(u64, String)>,
 }
 
 impl WalkPace {
@@ -119,6 +127,10 @@ impl WalkPace {
         began: Instant,
         now: Instant,
     ) {
+        self.unread_head = batch
+            .as_ref()
+            .ok()
+            .and_then(|batch| Some((through, batch.unread_head.clone()?)));
         self.next = match batch {
             Ok(batch) if !batch.complete => {
                 let mut paid = NODE_PEER_READS_PAID
@@ -133,6 +145,23 @@ impl WalkPace {
 
     pub(crate) fn clear(&mut self) {
         self.next = None;
+        self.unread_head = None;
+    }
+
+    /// Say that `filter`'s consensus started on a head its check could not
+    /// read: once per start, whatever the check's own bounded lines left out.
+    pub(crate) fn started(&mut self, filter: &[u8]) {
+        if let Some((frame, error)) = self.unread_head.take() {
+            tracing::warn!(
+                filter = hex::encode(filter),
+                frame,
+                error,
+                scope = "this node",
+                until = "its next start checks again; if this member's votes then count towards \
+                         no frame, its head is not the network's",
+                "consensus started on a head that could not be checked against the network's"
+            );
+        }
     }
 
     /// When the next batch is due, if one is.
@@ -147,6 +176,92 @@ impl WalkPace {
             .take()
             .filter(|(_, through, _)| *through == cursor)
             .map(|(session, through, _)| (session, through))
+    }
+}
+
+/// Walks whose headers are kept between batches: one start attempt can walk a
+/// predecessor's history before its own session's.
+const MAX_KEPT_RUNS: usize = 4;
+/// Headers kept for one walk: a heartbeat below the frame it is at, and a full
+/// run above that frame.
+const MAX_KEPT_HEADERS: usize = HEARTBEAT_FRAMES as usize + MAX_REPLAY_DESCENDANTS + 1;
+/// Encoded bytes of the headers kept for one walk.
+const MAX_KEPT_BYTES: usize = MAX_LINKED_HEADER_BYTES / MAX_KEPT_RUNS;
+
+/// What a walk's kept headers were read for: another head or another audit has
+/// no use for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Audit {
+    session: [u8; 32],
+    cursor: u64,
+    roots: Roots,
+    done: u64,
+}
+
+/// Headers without a certificate that peers served a walk which could not yet
+/// use them. Nothing here is trusted: a batch takes each as if a peer had just
+/// served it, so a run is validated whole before any of it is used.
+struct KeptRun {
+    audit: Audit,
+    headers: BTreeMap<u64, FrameHeader>,
+    bytes: usize,
+    /// Whether the running batch kept a header.
+    added: bool,
+    /// The most frames a batch prepared since the walk last moved.
+    prepared: usize,
+}
+
+impl KeptRun {
+    fn new(audit: Audit) -> Self {
+        Self {
+            audit,
+            headers: BTreeMap::new(),
+            bytes: 0,
+            added: false,
+            prepared: 0,
+        }
+    }
+
+    /// Keep `header`, dropping the highest past the bounds: a walk reads
+    /// downward.
+    fn keep(&mut self, header: FrameHeader) {
+        let number = header.frame_number;
+        self.bytes += header.encoded_len();
+        if let Some(old) = self.headers.insert(number, header) {
+            self.bytes -= old.encoded_len();
+        }
+        while self.headers.len() > MAX_KEPT_HEADERS || self.bytes > MAX_KEPT_BYTES {
+            let Some((_, highest)) = self.headers.pop_last() else {
+                break;
+            };
+            self.bytes -= highest.encoded_len();
+        }
+        self.added |= self.headers.contains_key(&number);
+    }
+}
+
+/// The kept headers of this engine's latest walks, the latest last.
+#[derive(Default)]
+pub(crate) struct KeptRuns(Mutex<Vec<KeptRun>>);
+
+impl KeptRuns {
+    /// What was kept for `audit`, or nothing when its walk was on another.
+    fn take(&self, audit: Audit) -> KeptRun {
+        let mut runs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let at = runs
+            .iter()
+            .position(|run| run.audit.session == audit.session);
+        at.map(|at| runs.remove(at))
+            .filter(|run| run.audit == audit)
+            .unwrap_or_else(|| KeptRun::new(audit))
+    }
+
+    fn put(&self, run: KeptRun) {
+        let mut runs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        runs.push(run);
+        if runs.len() > MAX_KEPT_RUNS {
+            runs.remove(0);
+        }
     }
 }
 
@@ -268,7 +383,8 @@ struct Progress {
     implied: Option<(u64, Vec<u8>)>,
     /// The walk asked, before its first batch, whether the frame at its
     /// cursor is the network's. False only on a record written before walks
-    /// asked, midway or finished: the next start asks it once.
+    /// asked, midway or finished: it is asked once the walk is done, before
+    /// the member starts.
     #[serde(default)]
     head_checked: bool,
 }
@@ -450,13 +566,23 @@ pub(crate) fn committed_digest(
 
 /// Headers one batch keeps authenticated for the frames below them.
 const MAX_AUTHENTICATED: usize = 2 * MAX_REPLAY_DESCENDANTS + MAX_FRAMES;
-/// Frames one batch may ask peers for, runs up to a certified descendant
-/// and second reads of a local frame included.
+
+/// How long one batch may read headers: one frame fetched from a peer
+/// ([`FRAME_FETCH_BUDGET`]) and prepared ([`FRAME_HISTORY_BUDGET`]). The batch
+/// checks its 3 s only between frames, and one frame's run up to a certified
+/// descendant can read many. The engine's loop answers nothing meanwhile, so
+/// what it is asked must still be answered in time after it.
+const BATCH_TIME: Duration = Duration::from_secs(25);
+const _: () = assert!(
+    BATCH_TIME.as_secs() >= FRAME_FETCH_BUDGET.as_secs() + FRAME_HISTORY_BUDGET.as_secs()
+        && BATCH_TIME.as_secs() + 5 <= crate::app_engine::REPLY_TIMEOUT.as_secs()
+);
+/// How long the head check of a finished walk may take. It reads nothing else
+/// and the member starts after it, so it gets longer than a batch of a walk.
+const LAST_CHECK_TIME: Duration = Duration::from_secs(30);
+/// Frames one batch may ask peers for, runs up to a certified descendant and
+/// second reads of a local frame included.
 const MAX_PEER_FETCHES: usize = 2 * MAX_REPLAY_DESCENDANTS;
-/// How long one batch may spend reading headers: one frame fetched from a
-/// peer and prepared, with margin. The batch checks its 3 s only between
-/// frames, and one frame's run up to a certified descendant can read many.
-const BATCH_BUDGET: Duration = Duration::from_secs(30);
 
 struct Headers<'a> {
     filter: &'a [u8],
@@ -470,9 +596,19 @@ struct Headers<'a> {
     /// one authenticates the frame below it when that frame has no
     /// certificate of its own.
     authenticated: Mutex<BTreeMap<u64, FrameHeader>>,
-    /// When this batch stops reading ([`BATCH_BUDGET`]).
+    /// When this batch stops reading, unless it is a finished walk's.
     deadline: Instant,
+    /// This batch only checks the head of a finished walk.
+    last_check: AtomicBool,
     peer_fetches: AtomicUsize,
+    /// Where the headers a batch could not use yet wait for the next one, and
+    /// those of the walk this batch is of.
+    kept: Option<&'a KeptRuns>,
+    run: Mutex<Option<KeptRun>>,
+    /// Frames this batch prepared.
+    prepared: AtomicUsize,
+    /// Why the head of a finished walk was not read.
+    unread_head: Mutex<Option<String>>,
     fetch_us: AtomicU64,
     prepare_us: AtomicU64,
     validate_us: AtomicU64,
@@ -481,6 +617,18 @@ struct Headers<'a> {
 #[async_trait::async_trait]
 trait VerifiedHeaders: Sync {
     async fn get(&self, number: u64) -> Result<FrameHeader>;
+
+    /// [`Self::get`] for the head of a finished walk, the batch's only read.
+    async fn check_head(&self, number: u64) -> Result<FrameHeader> {
+        self.get(number).await
+    }
+
+    /// Read on from what earlier batches kept for `audit`.
+    fn resume(&self, _audit: Audit) {}
+
+    /// Keep for the next batch what this one, which ended with `batch`, read
+    /// and could not use.
+    fn settle(&self, _batch: &Result<bool>) {}
 
     /// Whether the local store holds another frame at `header`'s number: the
     /// authenticated one then came from a peer ([`Headers::linked`]).
@@ -554,8 +702,13 @@ impl<'a> Headers<'a> {
             source,
             committed,
             authenticated: Mutex::new(BTreeMap::new()),
-            deadline: Instant::now() + BATCH_BUDGET,
+            deadline: Instant::now() + BATCH_TIME,
+            last_check: AtomicBool::new(false),
             peer_fetches: AtomicUsize::new(0),
+            kept: None,
+            run: Mutex::new(None),
+            prepared: AtomicUsize::new(0),
+            unread_head: Mutex::new(None),
             fetch_us: AtomicU64::new(0),
             prepare_us: AtomicU64::new(0),
             validate_us: AtomicU64::new(0),
@@ -589,21 +742,54 @@ impl<'a> Headers<'a> {
         }
     }
 
+    fn kept_header(&self, number: u64) -> Option<FrameHeader> {
+        let run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+        run.as_ref()?.headers.get(&number).cloned()
+    }
+
+    /// Keep `header`, which a peer served and nothing authenticated yet, as
+    /// [`hold_linked`] leaves it.
+    fn keep(&self, header: &FrameHeader) {
+        let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(run) = run.as_mut() else {
+            return;
+        };
+        let held = hold_linked(header_only(header), &mut 0).and_then(|frame| frame.header);
+        if let Some(header) = held.filter(|held| run.headers.get(&held.frame_number) != Some(held))
+        {
+            run.keep(header);
+        }
+    }
+
     /// The time left of this batch's budget for reading frame `number`.
     fn remaining(&self, number: u64) -> Result<Duration> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
+        let (deadline, budget) = if self.last_check.load(Ordering::Relaxed) {
+            (
+                self.deadline + (LAST_CHECK_TIME - BATCH_TIME),
+                LAST_CHECK_TIME,
+            )
+        } else {
+            (self.deadline, BATCH_TIME)
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(unavailable(format!(
                 "reading historical frame {number} would pass the batch's {} s budget; the next start resumes",
-                BATCH_BUDGET.as_secs(),
+                budget.as_secs(),
             )));
         }
         Ok(left)
     }
 
-    /// Frame `number` from the local store, or from a peer when the store
-    /// lacks it or `from_peer`, and whether the store supplied it.
+    /// Frame `number` as an earlier batch kept it, from the local store, or
+    /// from a peer when neither has it or `from_peer`, and whether the store
+    /// supplied it.
     async fn fetch(&self, number: u64, from_peer: bool) -> Result<(AppShardFrame, bool)> {
+        if !from_peer {
+            if let Some(header) = self.kept_header(number) {
+                return Ok((header_only(&header), false));
+            }
+        }
         let stored = if from_peer {
             None
         } else {
@@ -622,8 +808,8 @@ impl<'a> Headers<'a> {
                 })?;
                 if self.peer_fetches.fetch_add(1, Ordering::Relaxed) >= MAX_PEER_FETCHES {
                     return Err(unavailable(format!(
-                        "historical frame {number}: this batch already asked peers for {MAX_PEER_FETCHES} \
-                         frames; the next start resumes"
+                        "historical frame {number}: this batch already asked peers for \
+                         {MAX_PEER_FETCHES} frames; the next start resumes"
                     )));
                 }
                 let budget = FRAME_FETCH_BUDGET.min(self.remaining(number)?);
@@ -681,7 +867,9 @@ impl<'a> Headers<'a> {
             .map_err(|error| match error {
                 QuilError::ExecutionUnavailable(message) => unavailable(format!("historical frame {number}: {message}")),
                 other => other,
-            })
+            })?;
+        self.prepared.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Authenticate `frame` by itself: by its own certificate, or by the
@@ -751,6 +939,9 @@ impl<'a> Headers<'a> {
     /// without being authenticated are bounded together ([`hold_linked`]).
     async fn linked(&self, header: FrameHeader, stored: bool) -> Result<FrameHeader> {
         let number = header.frame_number;
+        if !stored {
+            self.keep(&header);
+        }
         // The run's frames, and whether the local store supplied each.
         let mut run = vec![(header, stored)];
         let terminal = loop {
@@ -790,6 +981,7 @@ impl<'a> Headers<'a> {
                 {
                     let below = run.len().checked_sub(2).map(|i| &run[i].0);
                     if below.is_none_or(|below| app_frame_links_to_child(below, &parent)) {
+                        self.keep(&parent);
                         *run.last_mut().expect("the run holds the frame") = (parent, false);
                     }
                 }
@@ -823,6 +1015,9 @@ impl<'a> Headers<'a> {
                 }
                 run.push((child_header.clone(), child_stored));
                 break child_header;
+            }
+            if !child_stored {
+                self.keep(&child_header);
             }
             run.push((child_header, child_stored));
         };
@@ -875,6 +1070,46 @@ impl VerifiedHeaders for Headers<'_> {
         // Recovery consumes authenticated headers only. Unchecked request
         // bodies are never installed into the canonical frame store.
         Ok(header)
+    }
+
+    async fn check_head(&self, number: u64) -> Result<FrameHeader> {
+        self.last_check.store(true, Ordering::Relaxed);
+        let head = self.get(number).await;
+        *self.unread_head.lock().unwrap_or_else(|e| e.into_inner()) =
+            head.as_ref().err().map(|error| error.to_string());
+        head
+    }
+
+    fn resume(&self, audit: Audit) {
+        if let Some(kept) = self.kept {
+            *self.run.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept.take(audit));
+        }
+    }
+
+    // A batch that got no further on what is kept drops it: a peer may have
+    // served a frame of no use, and the next batch reads the run afresh.
+    fn settle(&self, batch: &Result<bool>) {
+        let run = self.run.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let (Some(kept), Some(mut run)) = (self.kept, run) else {
+            return;
+        };
+        let prepared = self.prepared.load(Ordering::Relaxed);
+        let of_use = match batch {
+            Ok(finished) => {
+                run.prepared = 0;
+                !finished
+            }
+            Err(error) if foreign_head(error) => false,
+            Err(_) => {
+                let further = run.added || prepared > run.prepared;
+                run.prepared = run.prepared.max(prepared);
+                further
+            }
+        };
+        if of_use && !run.headers.is_empty() {
+            run.added = false;
+            kept.put(run);
+        }
     }
 
     // A local frame that does not read shows no difference: a peer's stands in
@@ -1060,12 +1295,16 @@ pub struct WalkBatch {
     pub complete: bool,
     /// Frames it asked peers for.
     peer_reads: u64,
+    /// Why the walk is complete without its head's check, if it is.
+    unread_head: Option<String>,
 }
 
 /// One bounded batch. Completed records and the next recovery position share
 /// one write. `global` supplies the digests GLOBAL committed for the shard's
-/// frames, which authenticate a frame without a certificate of its own.
-pub async fn recover(
+/// frames, which authenticate a frame without a certificate of its own. `kept`
+/// holds what the walk's earlier batches read and could not use yet.
+#[allow(clippy::too_many_arguments)] // each is another source of the engine's
+pub(crate) async fn recover(
     session: &Session,
     manager: Arc<ExecutionEngineManager>,
     clock: Arc<dyn ClockStore>,
@@ -1073,24 +1312,43 @@ pub async fn recover(
     global: Option<&Arc<quil_hypergraph::HypergraphCrdt>>,
     source: Option<&DeliveryFrameSource>,
     expected_cursor: u64,
+    kept: &KeptRuns,
 ) -> Result<WalkBatch> {
     let committed = |number: u64| committed_digest(global, &session.filter, number);
-    let headers = Headers::new(
-        &session.filter,
-        Some(session.generation),
-        clock.as_ref(),
-        validator.as_ref(),
-        source,
-        &committed,
-    );
+    let headers = Headers {
+        kept: Some(kept),
+        ..Headers::new(
+            &session.filter,
+            Some(session.generation),
+            clock.as_ref(),
+            validator.as_ref(),
+            source,
+            &committed,
+        )
+    };
     let complete = recover_with_headers(session, manager, &headers, expected_cursor).await?;
     Ok(WalkBatch {
         complete,
-        peer_reads: headers.peer_fetches.load(Ordering::Relaxed) as u64,
+        peer_reads: headers.costs().peer_fetches,
+        unread_head: headers
+            .unread_head
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner()),
     })
 }
 
 async fn recover_with_headers(
+    session: &Session,
+    manager: Arc<ExecutionEngineManager>,
+    headers: &dyn VerifiedHeaders,
+    expected_cursor: u64,
+) -> Result<bool> {
+    let batch = recover_batch(session, manager, headers, expected_cursor).await;
+    headers.settle(&batch);
+    batch
+}
+
+async fn recover_batch(
     session: &Session,
     manager: Arc<ExecutionEngineManager>,
     headers: &dyn VerifiedHeaders,
@@ -1128,19 +1386,42 @@ async fn recover_with_headers(
     if finished && progress.head_checked {
         return Ok(true);
     }
+    headers.resume(Audit {
+        session: progress.session,
+        cursor: expected_cursor,
+        roots: snapshot.roots,
+        done: progress.done,
+    });
     let resting = progress.next == progress.done;
-    let tip = if resting || !progress.head_checked {
+    // A walk saved midway before walks asked for their head checks it once
+    // done: read beside the walk, a head that peers are slow to serve took the
+    // time of a batch's own frames, or held the engine's loop past its callers'
+    // timeouts.
+    let tip = if resting {
         // The durable cursor denotes locally executed post-state. Authenticate
         // its certified frame before deriving the report from this snapshot.
         // Read from a peer in place of another local frame, it says nothing
         // of the local state: a walk that went on let a member start on a head
         // the network's frames do not extend, and a running one is never
         // re-anchored (`AppConsensusEngine::note_unlinked_replay`).
-        match headers.get(expected_cursor).await {
+        let head = if finished {
+            headers.check_head(expected_cursor).await
+        } else {
+            headers.get(expected_cursor).await
+        };
+        if head.is_ok() {
+            crate::bounded_warn::note_shard_retry(
+                HEAD_CHECK,
+                &session.filter,
+                expected_cursor,
+                None::<&QuilError>,
+            );
+        }
+        match head {
             Ok(tip) if headers.differs_locally(&tip) => {
                 // What was audited may have followed the local frame: after the
                 // re-anchor the walk covers the whole session again.
-                if progress.done > session.base_frame || !resting {
+                if progress.done > session.base_frame {
                     let encoded = serde_json::to_vec(&Progress::fresh(session)?)
                         .map_err(|e| unavailable(e.to_string()))?;
                     shard.checkpoint_shard_records(
@@ -1159,16 +1440,15 @@ async fn recover_with_headers(
                 progress.head_checked = true;
                 Some(tip)
             }
-            // A walk past its first batch needs nothing else of this frame,
-            // and one no source serves any longer must not stop the member for
-            // good: the next start asks again.
-            Err(error) if finished || !resting => {
-                tracing::warn!(
-                    filter = hex::encode(&session.filter),
-                    generation = session.generation,
-                    frame = expected_cursor,
-                    %error,
-                    "could not check that this member's head is the network's; the next start checks again"
+            // A finished walk needs nothing else of this frame, and one no
+            // source serves any longer must not stop the member for good: the
+            // next start asks again.
+            Err(error) if finished => {
+                crate::bounded_warn::note_shard_retry(
+                    HEAD_CHECK,
+                    &session.filter,
+                    expected_cursor,
+                    Some(&error),
                 );
                 None
             }
@@ -1190,7 +1470,7 @@ async fn recover_with_headers(
         }
         return Ok(true);
     }
-    if let Some(tip) = tip.filter(|_| resting) {
+    if let Some(tip) = tip {
         let anchor = tip.global_frame_number;
         let manager = manager.clone();
         let records = snapshot.records.clone();
@@ -1416,9 +1696,21 @@ async fn recover_with_headers(
         );
     }
     if let Some(error) = blocked {
-        tracing::warn!(filter = hex::encode(&session.filter), %error, "outgoing history recovery remains incomplete");
+        const REASON: &str = "history walk batch cut short";
+        if let Some(occurrences) = crate::bounded_warn::due(REASON, &session.filter, &[]) {
+            tracing::warn!(
+                filter = hex::encode(&session.filter),
+                generation = session.generation,
+                next = progress.next,
+                %error,
+                occurrences,
+                "outgoing history recovery remains incomplete"
+            );
+        }
     }
-    Ok(progress.done == expected_cursor)
+    // A head still unchecked is asked for before the member starts, with
+    // nothing else to read in that batch.
+    Ok(progress.done == expected_cursor && progress.head_checked)
 }
 
 /// Fill the accumulator records of the carry window below this member's tip
@@ -2398,6 +2690,7 @@ mod tests {
                 None,
                 Some(&source),
                 95,
+                &KeptRuns::default(),
             )
             .await
             .unwrap_err();
@@ -2833,9 +3126,10 @@ mod tests {
     }
 
     /// A progress record written before walks asked whether their head is the
-    /// network's, midway or finished, asks it at the next start: once when it
-    /// is, at each start while it is not, and again when no source tells. A
-    /// foreign head leaves nothing audited, for the walk after its re-anchor.
+    /// network's, midway or finished, asks it before the member starts: once
+    /// when it is, at each start while it is not, and again when no source
+    /// tells. A foreign head leaves nothing audited, for the walk after its
+    /// re-anchor.
     #[tokio::test]
     async fn a_walk_recorded_before_heads_were_checked_checks_its_head_once() {
         let session = session();
@@ -2909,10 +3203,20 @@ mod tests {
                     &committed,
                 )
             };
+            // The outcome that ends the walk's batches.
+            let ended = || async {
+                for _ in 0..8 {
+                    let batch =
+                        recover_with_headers(&session, manager.clone(), &headers(), 95).await;
+                    if !matches!(batch, Ok(false)) {
+                        return batch;
+                    }
+                }
+                Ok(false)
+            };
             if foreign {
                 for start in 1..=2 {
-                    let refused =
-                        recover_with_headers(&session, manager.clone(), &headers(), 95).await;
+                    let refused = ended().await;
                     assert!(
                         refused.as_ref().is_err_and(foreign_head),
                         "OLD-WALK-UNCHECKED: {state}, start {start}: {refused:?}"
@@ -2926,8 +3230,8 @@ mod tests {
                 }
                 continue;
             }
-            let walked = recover_with_headers(&session, manager.clone(), &headers(), 95).await;
-            assert!(walked.is_ok(), "{state}: {walked:?}");
+            let walked = ended().await;
+            assert!(matches!(walked, Ok(true)), "{state}: {walked:?}");
             assert!(saved().head_checked, "HEAD-CHECK-REPEATED: {state}");
             let later = VerifiedFixture {
                 frames: network
@@ -2945,6 +3249,263 @@ mod tests {
                 "HEAD-CHECK-REPEATED: {state}"
             );
         }
+    }
+
+    /// A walk saved midway before walks asked for their head, and the records
+    /// of the member's head.
+    fn midway_unchecked(session: &Session) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut saved = progress(session);
+        saved.next = 90;
+        saved.reports = vec![([[0; 32]; 4], vec![])];
+        saved.head_checked = false;
+        let mut records = tip(session, 95);
+        records.push((
+            encoding::app_history_recovery_key(&session.filter, &session.id().unwrap()),
+            serde_json::to_vec(&saved).unwrap(),
+        ));
+        records
+    }
+
+    /// Peers that take longer than a batch has to say that they lack the head
+    /// do not keep the walk from its own frames.
+    #[tokio::test]
+    async fn a_midway_walk_goes_on_while_slow_peers_lack_its_head() {
+        let directory = Directory::new();
+        let session = session();
+        let (db, _store, manager) = open(&directory.0);
+        let clock = quil_store::RocksClockStore::new(db.inner());
+        let chain = uncertified_chain(&session, 78, 94, [[0; 32]; 4]);
+        for header in &chain {
+            store(&clock, header);
+        }
+        let top = digest(chain.last().unwrap());
+        let committed = move |n: u64| -> Result<Option<[u8; 32]>> { Ok((n == 94).then_some(top)) };
+        let cursor_key = encoding::consensus_materialized_cursor_key(&session.filter);
+        manager
+            .crdt()
+            .commit_with_frame_cursor_and_records(95, &cursor_key, &midway_unchecked(&session))
+            .unwrap();
+        let progress_key =
+            encoding::app_history_recovery_key(&session.filter, &session.id().unwrap());
+        let saved = || -> Progress {
+            let snapshot = manager
+                .crdt()
+                .capture_committed_shard(&session.filter)
+                .unwrap();
+            let bytes = snapshot.records.read_record(&progress_key).unwrap();
+            serde_json::from_slice(&bytes.unwrap()).unwrap()
+        };
+        let slow: DeliveryFrameSource = Arc::new(|_, _| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                None
+            })
+        });
+        let validator = validator();
+        let walk = || async {
+            let mut headers = Headers::new(
+                &session.filter,
+                Some(session.generation),
+                &clock,
+                &validator,
+                Some(&slow),
+                &committed,
+            );
+            headers.deadline = Instant::now() + Duration::from_secs(2);
+            recover_with_headers(&session, manager.clone(), &headers, 95).await
+        };
+        let mut before = saved();
+        while before.done < 95 {
+            let walked = walk().await;
+            let after = saved();
+            assert!(
+                walked.is_ok() && (after.done == 95 || after.next < before.next),
+                "HEAD-CHECK-STOPPED-WALK: at {}: {walked:?}",
+                before.next
+            );
+            assert!(
+                matches!(walked, Ok(false)),
+                "UNCHECKED-HEAD-STARTED: at {}: {walked:?}",
+                before.next
+            );
+            before = after;
+        }
+        let asked = walk().await;
+        assert!(matches!(asked, Ok(true)), "UNREAD-HEAD-REFUSED: {asked:?}");
+        assert!(
+            !saved().head_checked,
+            "a head no source tells of stays owed"
+        );
+    }
+
+    /// What the engine is asked while its loop runs a batch is answered in
+    /// time: the batch reads no head beside its walk, and ends before a caller
+    /// gives up. The last check, which decides the start, keeps its time.
+    #[tokio::test]
+    async fn a_batch_ends_before_the_engines_callers_give_up() {
+        let directory = Directory::new();
+        let session = session();
+        let (db, _store, manager) = open(&directory.0);
+        let clock = quil_store::RocksClockStore::new(db.inner());
+        let chain = uncertified_chain(&session, 78, 94, [[0; 32]; 4]);
+        for header in &chain {
+            store(&clock, header);
+        }
+        let top = digest(chain.last().unwrap());
+        let committed = move |n: u64| -> Result<Option<[u8; 32]>> { Ok((n == 94).then_some(top)) };
+        let cursor_key = encoding::consensus_materialized_cursor_key(&session.filter);
+        manager
+            .crdt()
+            .commit_with_frame_cursor_and_records(95, &cursor_key, &midway_unchecked(&session))
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source = serving(&[], calls.clone());
+        let validator = validator();
+        let headers = Headers::new(
+            &session.filter,
+            Some(session.generation),
+            &clock,
+            &validator,
+            Some(&source),
+            &committed,
+        );
+        let walked = recover_with_headers(&session, manager.clone(), &headers, 95).await;
+        assert!(matches!(walked, Ok(false)), "{walked:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "MIDWAY-HEAD-ASKED: every frame of the walk is local"
+        );
+        let left = headers.remaining(90).unwrap();
+        assert!(
+            left <= Duration::from_secs(25),
+            "BATCH-PAST-REPLY: {left:?} left"
+        );
+        headers.check_head(95).await.unwrap_err();
+        let left = headers.remaining(95).unwrap();
+        assert!(
+            left > Duration::from_secs(25),
+            "LAST-CHECK-SHORTENED: {left:?} left"
+        );
+    }
+
+    /// A walk that stops short of a batch, or cannot check its head, says so
+    /// once and then at the bounded rate, not at each batch.
+    #[tokio::test]
+    async fn a_walks_repeated_warnings_are_bounded() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logs = logs.install();
+        let directory = Directory::new();
+        let session = session();
+        let (_db, _store, manager) = open(&directory.0);
+        let cursor_key = encoding::consensus_materialized_cursor_key(&session.filter);
+        manager
+            .crdt()
+            .commit_with_frame_cursor_and_records(95, &cursor_key, &midway_unchecked(&session))
+            .unwrap();
+        // Each batch stops at a frame no source has yet, and none has the head.
+        for (missing, started) in [
+            (Some(88), false),
+            (Some(84), false),
+            (None, false),
+            (None, true),
+            (None, true),
+        ] {
+            let headers = VerifiedFixture {
+                frames: (78..=94)
+                    .map(|n| (n, header(&session, n, [[0; 32]; 4])))
+                    .collect(),
+                fail_at: Mutex::new(missing),
+                reads: Mutex::new(vec![]),
+            };
+            let walked = recover_with_headers(&session, manager.clone(), &headers, 95).await;
+            assert!(matches!(walked, Ok(done) if done == started), "{walked:?}");
+        }
+        let later = Instant::now() + crate::bounded_warn::WARN_REPEAT;
+        let reason = "history walk batch cut short";
+        for (line, reason) in [
+            ("this member's head is the network's", "history walk head"),
+            ("outgoing history recovery remains incomplete", reason),
+        ] {
+            let lines = logs.lines_with(line);
+            assert_eq!(lines.len(), 1, "UNBOUNDED-WARN {reason}: {lines:?}");
+        }
+        assert_eq!(
+            crate::bounded_warn::due_at(reason, &session.filter, &[], later),
+            Some(2),
+            "the next line counts the batch left out: {reason}"
+        );
+    }
+
+    /// A batch that read nothing from peers and ended so.
+    fn ended(complete: bool) -> WalkBatch {
+        WalkBatch {
+            complete,
+            peer_reads: 0,
+            unread_head: None,
+        }
+    }
+
+    /// Note the outcome of a finished walk's batch as the engine does, and the
+    /// start after it.
+    fn start(pace: &mut WalkPace, session: &Session, headers: Headers<'_>) {
+        let batch = WalkBatch {
+            unread_head: headers.unread_head.into_inner().unwrap(),
+            ..ended(true)
+        };
+        let now = Instant::now();
+        pace.note(session, 95, &Ok(batch), now, now);
+        pace.started(&session.filter);
+    }
+
+    /// Each start on a head no source told of says so, whatever was warned
+    /// before it, and a check that succeeds after a warning says that.
+    #[tokio::test]
+    async fn every_start_on_an_unread_head_says_so_and_the_checks_recovery_too() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _logs = logs.install();
+        let directory = Directory::new();
+        let session = session();
+        let (db, _store, manager) = open(&directory.0);
+        let clock = quil_store::RocksClockStore::new(db.inner());
+        let chain = uncertified_chain(&session, 78, 96, [[0; 32]; 4]);
+        let mut finished = progress(&session);
+        (finished.done, finished.next, finished.head_checked) = (95, 95, false);
+        let mut records = tip(&session, 95);
+        records.push((
+            encoding::app_history_recovery_key(&session.filter, &session.id().unwrap()),
+            serde_json::to_vec(&finished).unwrap(),
+        ));
+        let cursor_key = encoding::consensus_materialized_cursor_key(&session.filter);
+        manager
+            .crdt()
+            .commit_with_frame_cursor_and_records(95, &cursor_key, &records)
+            .unwrap();
+        let top = digest(chain.last().unwrap());
+        let committed = move |n: u64| -> Result<Option<[u8; 32]>> { Ok((n == 96).then_some(top)) };
+        let asked = Arc::new(AtomicUsize::new(0));
+        let lacking = serving(&[], asked.clone());
+        let holding = serving(&chain, asked);
+        let validator = validator();
+        let mut pace = WalkPace::default();
+        for (source, unread) in [(&lacking, 1), (&lacking, 2), (&holding, 2), (&holding, 2)] {
+            let headers = Headers::new(
+                &session.filter,
+                Some(session.generation),
+                &clock,
+                &validator,
+                Some(source),
+                &committed,
+            );
+            let walked = recover_with_headers(&session, manager.clone(), &headers, 95).await;
+            assert!(matches!(walked, Ok(true)), "{walked:?}");
+            start(&mut pace, &session, headers);
+            let lines = logs.lines_with("consensus started on a head that could not be checked");
+            assert_eq!(lines.len(), unread, "UNREAD-START-SILENT: {lines:?}");
+        }
+        let ends = logs.lines_with("succeeded after failures");
+        assert_eq!(ends.len(), 1, "CHECK-END-SILENT: {ends:?}");
+        assert!(ends[0].contains("attempts=2"), "{ends:?}");
     }
 
     #[tokio::test]
@@ -3103,6 +3664,194 @@ mod tests {
             "{second}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 64);
+    }
+
+    /// `headers` of a walk that reads on from what its earlier batches kept.
+    fn resuming<'a>(headers: Headers<'a>, kept: &'a KeptRuns) -> Headers<'a> {
+        Headers {
+            kept: Some(kept),
+            ..headers
+        }
+    }
+
+    /// The numbers of the headers kept for a walk, ascending.
+    fn kept_numbers(kept: &KeptRuns) -> Vec<u64> {
+        let runs = kept.0.lock().unwrap();
+        runs.iter()
+            .flat_map(|run| run.headers.keys().copied())
+            .collect()
+    }
+
+    /// A batch reads a run of frames without certificates only as far as its
+    /// time lets it. The next one reads on from there: each began the run
+    /// again, so with slow peers a long run never ended.
+    #[tokio::test]
+    async fn a_run_longer_than_a_batch_ends_over_several() {
+        let directory = Directory::new();
+        let session = session();
+        let (db, _store, manager) = open(&directory.0);
+        let clock = quil_store::RocksClockStore::new(db.inner());
+        let chain = uncertified_chain(&session, 78, 110, [[0; 32]; 4]);
+        let top = digest(chain.last().unwrap());
+        let committed = move |n: u64| -> Result<Option<[u8; 32]>> { Ok((n == 110).then_some(top)) };
+        let cursor_key = encoding::consensus_materialized_cursor_key(&session.filter);
+        manager
+            .crdt()
+            .commit_with_frame_cursor_and_records(95, &cursor_key, &tip(&session, 95))
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let answer = serving(&chain, calls.clone());
+        let slow: DeliveryFrameSource = Arc::new(move |filter, number| {
+            let frame = answer(filter, number);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                frame.await
+            })
+        });
+        let validator = validator();
+        let kept = KeptRuns::default();
+        let (mut batches, mut failed, mut finished) = (0, 0, false);
+        while !finished && batches < 20 {
+            let mut headers = resuming(
+                Headers::new(
+                    &session.filter,
+                    Some(session.generation),
+                    &clock,
+                    &validator,
+                    Some(&slow),
+                    &committed,
+                ),
+                &kept,
+            );
+            // The run above frame 95 takes three seconds.
+            headers.deadline = Instant::now() + Duration::from_millis(1200);
+            let batch = recover_with_headers(&session, manager.clone(), &headers, 95).await;
+            batches += 1;
+            failed += usize::from(batch.is_err());
+            finished = matches!(batch, Ok(true));
+        }
+        assert!(
+            finished,
+            "RUN-NEVER-ENDS: {batches} batches, {failed} failed, {} frames asked for",
+            calls.load(Ordering::SeqCst)
+        );
+        assert!(failed > 0, "the run takes more than one batch");
+        assert!(
+            kept_numbers(&kept).is_empty(),
+            "a finished walk keeps nothing"
+        );
+    }
+
+    /// Headers kept between batches are trusted no more than a peer's: another
+    /// chain's are refused, then read afresh.
+    #[tokio::test]
+    async fn headers_kept_between_batches_are_validated_and_read_afresh_when_refused() {
+        let directory = Directory::new();
+        let session = session();
+        let (db, _store, manager) = open(&directory.0);
+        let clock = quil_store::RocksClockStore::new(db.inner());
+        let chain = uncertified_chain(&session, 78, 97, [[0; 32]; 4]);
+        let other = uncertified_chain(&session, 78, 96, [[5; 32]; 4]);
+        let top = digest(chain.last().unwrap());
+        let committed = move |n: u64| -> Result<Option<[u8; 32]>> { Ok((n == 97).then_some(top)) };
+        let cursor_key = encoding::consensus_materialized_cursor_key(&session.filter);
+        manager
+            .crdt()
+            .commit_with_frame_cursor_and_records(95, &cursor_key, &tip(&session, 95))
+            .unwrap();
+        let validator = validator();
+        let kept = KeptRuns::default();
+        let none = Arc::new(AtomicUsize::new(0));
+        let bad = serving(&other, none.clone());
+        let good = serving(&chain, none);
+        let mut outcomes = vec![];
+        for source in [&bad, &good, &good] {
+            let headers = resuming(
+                Headers::new(
+                    &session.filter,
+                    Some(session.generation),
+                    &clock,
+                    &validator,
+                    Some(source),
+                    &committed,
+                ),
+                &kept,
+            );
+            let batch = recover_with_headers(&session, manager.clone(), &headers, 95).await;
+            outcomes.push((batch.is_ok(), kept_numbers(&kept)));
+        }
+        assert_eq!(outcomes[0], (false, vec![95, 96]), "the bad run is kept");
+        assert_eq!(
+            outcomes[1],
+            (false, vec![]),
+            "KEPT-RUN-TRUSTED: another chain's run is used or kept on"
+        );
+        assert!(outcomes[2].0, "the run read afresh is walked");
+    }
+
+    /// The kept headers are bounded in count and bytes, and go with the head
+    /// and the audit they were read for.
+    #[test]
+    fn headers_kept_between_batches_are_bounded_and_dropped_with_their_audit() {
+        let session = session();
+        let audit = Audit {
+            session: [1; 32],
+            cursor: 95,
+            roots: [[0; 32]; 4],
+            done: 77,
+        };
+        let kept = KeptRuns::default();
+        let filled = || {
+            let mut run = kept.take(audit);
+            run.keep(header(&session, 95, [[0; 32]; 4]));
+            kept.put(run);
+        };
+        for other in [
+            Audit {
+                cursor: 96,
+                ..audit
+            },
+            Audit {
+                roots: [[1; 32]; 4],
+                ..audit
+            },
+            Audit { done: 78, ..audit },
+        ] {
+            filled();
+            assert_eq!(kept.take(audit).headers.len(), 1);
+            filled();
+            assert!(
+                kept.take(other).headers.is_empty(),
+                "KEPT-PAST-AUDIT: {other:?}"
+            );
+            assert!(kept.take(audit).headers.is_empty(), "nothing comes back");
+        }
+        let mut run = KeptRun::new(audit);
+        for n in (100..200).rev() {
+            run.keep(header(&session, n, [[0; 32]; 4]));
+        }
+        assert_eq!(run.headers.len(), 65, "KEPT-UNBOUNDED: headers");
+        assert_eq!(run.headers.keys().next(), Some(&100), "the lowest stay");
+        let mut large = header(&session, 99, [[0; 32]; 4]);
+        large.settlements = vec![1; MAX_KEPT_BYTES / 2];
+        for n in [99, 98, 97] {
+            large.frame_number = n;
+            run.keep(large.clone());
+        }
+        let held: usize = run.headers.values().map(|h| h.encoded_len()).sum();
+        assert_eq!(held, run.bytes, "the bytes are counted");
+        assert!(held <= MAX_KEPT_BYTES, "KEPT-UNBOUNDED: {held} bytes");
+        for n in 0..10 {
+            kept.put(KeptRun::new(Audit {
+                session: [n; 32],
+                ..audit
+            }));
+        }
+        assert_eq!(
+            kept.0.lock().unwrap().len(),
+            MAX_KEPT_RUNS,
+            "KEPT-UNBOUNDED: walks"
+        );
     }
 
     #[tokio::test]
@@ -3480,12 +4229,7 @@ mod tests {
     fn a_failed_batch_leaves_the_walk_to_the_retry_timer_until_one_succeeds() {
         let session = session();
         let now = Instant::now();
-        let unfinished = || {
-            Ok(WalkBatch {
-                complete: false,
-                peer_reads: 0,
-            })
-        };
+        let unfinished = || Ok(ended(false));
         let mut pace = WalkPace::default();
         assert_eq!(pace.due_at(), None);
         pace.note(&session, 95, &unfinished(), now, now);
@@ -3499,10 +4243,7 @@ mod tests {
         pace.note(&session, 95, &unfinished(), now, now);
         assert!(pace.take(96).is_none(), "the cursor moved");
         assert_eq!(pace.due_at(), None);
-        let done = Ok(WalkBatch {
-            complete: true,
-            peer_reads: 0,
-        });
+        let done = Ok(ended(true));
         pace.note(&session, 95, &unfinished(), now, now);
         pace.note(&session, 95, &done, now, now);
         assert_eq!(pace.due_at(), None, "a finished walk has no next batch");
@@ -3533,10 +4274,7 @@ mod tests {
         let mut pace = WalkPace::default();
         let batch = |pace: &mut WalkPace, outcome: Result<bool>| {
             let now = Instant::now();
-            let outcome = outcome.map(|complete| WalkBatch {
-                complete,
-                peer_reads: 0,
-            });
+            let outcome = outcome.map(ended);
             let complete = matches!(outcome, Ok(WalkBatch { complete: true, .. }));
             pace.note(&session, 95, &outcome, now, now);
             complete
