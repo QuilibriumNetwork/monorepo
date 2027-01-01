@@ -994,8 +994,8 @@ async fn fetch_remote_blobs(
                         let served = client
                             .get_vertex_blob_at(shard_bytes, phase, id, version)
                             .await;
-                        if let Ok(Some(blob)) = &served {
-                            spent.fetched(blob.len());
+                        if let Ok(blob) = &served {
+                            spent.fetched(blob.as_ref().map_or(0, Vec::len));
                         }
                         served
                     }
@@ -1038,7 +1038,7 @@ async fn sync_phase_data(
     pace: Option<&Arc<PeerPace>>,
     install: Option<&ShardInstall>,
 ) -> Result<[u8; 32]> {
-    let spent = Spent::for_install();
+    let spent = Spent::for_archive(pace.cloned());
     let mut remote =
         RemoteTreeReader::new(client.clone(), handle.clone(), shard_id.to_vec(), phase)
             .labelled(filter.to_vec())

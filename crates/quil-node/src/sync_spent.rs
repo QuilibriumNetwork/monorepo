@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use quil_rpc::forest_sync_reader::WalkMeter;
+use quil_rpc::sync_pace::PeerPace;
 use quil_types::error::Result;
 use tokio::time::Instant;
 use tracing::info;
@@ -24,7 +25,7 @@ tokio::task_local! {
 }
 
 /// The time and bytes of one install, or of one shard's sync over its pulls.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Spent {
     walk_us: AtomicU64,
     walk_bytes: AtomicU64,
@@ -39,16 +40,25 @@ pub(crate) struct Spent {
     out: Mutex<(usize, Option<Instant>)>,
     /// The shard sync this install belongs to, whose totals it adds to.
     shard: Option<Arc<Spent>>,
+    /// Told of each answer of the archive.
+    pace: Option<Arc<PeerPace>>,
 }
 
 impl Spent {
+    /// [`Self::for_install`], of an install that tells `pace`, if any, of
+    /// each answer of its archive.
+    pub(crate) fn for_archive(pace: Option<Arc<PeerPace>>) -> Arc<Self> {
+        Arc::new(Self {
+            shard: SHARD.try_with(Arc::clone).ok(),
+            pace,
+            ..Self::default()
+        })
+    }
+
     /// The totals of an install starting now, added also to the shard sync it
     /// runs under, if any ([`shard_sync`]).
     pub(crate) fn for_install() -> Arc<Self> {
-        Arc::new(Self {
-            shard: SHARD.try_with(Arc::clone).ok(),
-            ..Self::default()
-        })
+        Self::for_archive(None)
     }
 
     /// Milliseconds spent waiting for the archive's roots and tree nodes.
@@ -90,8 +100,15 @@ impl Spent {
         self.fetched_bytes.load(Ordering::Relaxed)
     }
 
-    /// The archive served `bytes` of leaf data.
+    fn received(&self, bytes: usize) {
+        if let Some(pace) = &self.pace {
+            pace.received(bytes);
+        }
+    }
+
+    /// The archive answered a request with `bytes` of leaf data.
     pub(crate) fn fetched(&self, bytes: usize) {
+        self.received(bytes);
         self.add(|spent| &spent.fetched_bytes, bytes as u64);
     }
 
@@ -165,6 +182,7 @@ impl WalkMeter for Spent {
     }
 
     fn served(&self, bytes: usize) {
+        self.received(bytes);
         self.add(|spent| &spent.walk_bytes, bytes as u64);
     }
 }

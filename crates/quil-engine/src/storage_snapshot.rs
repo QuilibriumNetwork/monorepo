@@ -69,7 +69,8 @@ pub struct Synced {
 
 /// Sync the subtree of shard `filter` (`app`, `bits`) pinned to `roots` from
 /// a node that retains it, on a thread of its own, until it is no longer
-/// wanted ([`SourceDownload::unwanted`]).
+/// wanted ([`SourceDownload::unwanted`]). It reports what it receives
+/// ([`SourceDownload::received`]): one that stalls is replaced.
 pub type RemoteSnapshot = dyn Fn(&[u8], &[u8; 32], &[bool], &[[u8; 32]; 4], &Arc<SourceDownload>) -> Result<Synced>
     + Send
     + Sync;
@@ -3993,6 +3994,8 @@ pub(crate) mod tests {
         /// The downloads under way or whose synced source is held, by filter,
         /// and how many ended.
         live: std::sync::Mutex<std::collections::HashMap<Vec<u8>, (usize, usize)>>,
+        /// Each download asked for, by filter.
+        asked_by: std::sync::Mutex<Vec<(Vec<u8>, Arc<SourceDownload>)>>,
         changed: std::sync::Condvar,
     }
 
@@ -4011,7 +4014,9 @@ pub(crate) mod tests {
     }
 
     impl Remotes {
-        fn ask(&self, filter: &[u8], download: &SourceDownload) -> Result<Synced> {
+        fn ask(&self, filter: &[u8], download: &Arc<SourceDownload>) -> Result<Synced> {
+            let asked_by = (filter.to_vec(), download.clone());
+            self.asked_by.lock().unwrap().push(asked_by);
             let scratch = Scratch(filter.to_vec());
             let live = |of: fn(&mut (usize, usize)) -> &mut usize| {
                 let mut live = self.live.lock().unwrap();
@@ -4070,6 +4075,14 @@ pub(crate) mod tests {
         fn scratch(&self, filter: &[u8]) -> (usize, usize) {
             let live = self.live.lock().unwrap();
             live.get(filter).copied().unwrap_or_default()
+        }
+
+        /// Have `filter`'s first download seem to run for `ran` and to have
+        /// received nothing for `quiet`.
+        fn set_clock(&self, filter: &[u8], ran: std::time::Duration, quiet: std::time::Duration) {
+            let asked_by = self.asked_by.lock().unwrap();
+            let (_, download) = asked_by.iter().find(|(of, _)| of == filter).unwrap();
+            download.set_clock(ran, quiet);
         }
 
         /// Whether `filter`'s scratch stores and ended downloads come to be
@@ -4514,6 +4527,36 @@ pub(crate) mod tests {
                 "{what}: scratch stores and downloads ended {:?}",
                 remotes().scratch(&node.app)
             );
+        }
+    }
+
+    /// A download that receives nothing more is ended and replaced for the
+    /// seal that takes it up, which is then recorded; one that still receives
+    /// is not, however long it runs. The seal waited for the first until its
+    /// window closed.
+    #[test]
+    fn a_stalled_download_is_replaced_for_its_seal_and_a_slow_one_is_not() {
+        let epoch = HeldElsewhere::EPOCH;
+        let (stalled, slow) = (registers(0x4a), registers(0x4b));
+        for lead in [0x4a, 0x4b] {
+            note_grace_passed(&[lead; 32], epoch);
+            assert!(crate::storage_jobs::wait_lane_idle(&[lead], HANGS));
+        }
+        let (long, quiet) = (HANGS * 1000, std::time::Duration::from_secs(660));
+        remotes().set_clock(&stalled.app, long, quiet);
+        remotes().set_clock(&slow.app, long, quiet / 2);
+        let reads = [&stalled, &slow].map(|node| node.seal_reads(&node.recorded()));
+        assert!(
+            remotes().comes_to(&stalled.app, |scratch| scratch == (1, 1)),
+            "NOT-REPLACED: scratch stores and downloads ended {:?}",
+            remotes().scratch(&stalled.app)
+        );
+        std::thread::sleep(STILL_WAITS);
+        assert_eq!(remotes().scratch(&slow.app), (1, 0), "SLOW-CUT-OFF");
+        for (node, read) in [&stalled, &slow].into_iter().zip(reads) {
+            held_remotely(&node.app, &node.holder);
+            let sealed = read.recv_timeout(HANGS).unwrap();
+            assert!(sealed.is_ok(), "SEAL-LOST: {:?}", sealed.err());
         }
     }
 

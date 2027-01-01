@@ -2518,7 +2518,7 @@ impl ProdProverTreeSyncer {
         let mut failures = ArchiveFailures::default();
         let mut last_error =
             QuilError::ExecutionUnavailable("no archive retains the storage snapshot".into());
-        for addr in endpoints {
+        for addr in download.in_turn(endpoints) {
             match self
                 .sync_snapshot_source_from(&addr, scratch, filter, app, bits, roots, download)
                 .await
@@ -2550,7 +2550,11 @@ impl ProdProverTreeSyncer {
         download: &Arc<SourceDownload>,
     ) -> std::result::Result<quil_engine::storage_snapshot::Synced, (Failure, QuilError)> {
         use quil_rpc::sync_pace::{PeerPace, Wait};
-        let pace = Arc::new(PeerPace::until(download.unwanted()));
+        download.asks(addr);
+        let received = download.clone();
+        let pace = Arc::new(PeerPace::until(download.unwanted(), move |bytes| {
+            received.received(bytes);
+        }));
         let unwanted = || {
             let error = "the storage snapshot is no longer needed".into();
             (Failure::SyncFailed, QuilError::ExecutionUnavailable(error))
@@ -4607,6 +4611,7 @@ mod archive_routing_tests {
         let stores = || std::fs::read_dir(scratch.path()).unwrap().count();
         asks.wait_for(|asked| *asked > 0).await.unwrap();
         assert_eq!(stores(), 1, "premise: a scratch store is written");
+        let walked = download.bytes();
         download.unwanted().cancel();
         let hangs = std::time::Duration::from_secs(30);
         let ended = tokio::time::timeout(hangs, syncing).await;
@@ -4615,8 +4620,48 @@ mod archive_routing_tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let ended = ended.expect("GOES-ON: no longer needed").unwrap();
         assert!(ended.is_err(), "nothing was synced");
+        assert!(walked > 0, "WALK-UNREPORTED");
         assert_eq!(*asks.borrow(), 1, "ASKED-ON: {ended:?}");
         assert_eq!(stores(), 0, "FILES-LEFT: {ended:?}");
+    }
+
+    /// A download replacing one that stalled takes its source from another
+    /// archive, and reports the bytes it receives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replaced_snapshot_download_asks_another_archive() {
+        const DATA: usize = 50_000;
+        let app = [0x5B; 32];
+        let (_source_db, _, source) = versioned_tree();
+        let data = vec![7; DATA];
+        source.add_vertex(&leaf_at(app, 1, 1), &data).unwrap();
+        source.commit(1).unwrap();
+        let roots = source.capture_committed_shard(&app).unwrap().roots;
+        let archive = |answers: bool| {
+            let (asked, asks) = tokio::sync::watch::channel(0);
+            let trees = crate::master_node::grpc::CrdtForestServer(source.clone());
+            let archive = BlobsHeldBack {
+                trees,
+                asked,
+                answers: answers.into(),
+            };
+            (Arc::new(archive), asks)
+        };
+        // One that answers, so that a download asking it ends and is counted.
+        let ((first, first_asks), (next, _)) = (archive(true), archive(true));
+        let (first, next) = (archive_serving(first).await, archive_serving(next).await);
+        let mut syncer = reading_from(std::time::Duration::ZERO, &[&first, &next]).await;
+        syncer.falcon_signing_key = quil_p2p::generate_falcon_signing_key();
+        let stalled = SourceDownload::default();
+        stalled.asks(&first);
+        let download = Arc::new(stalled.replacement());
+        let scratch = tempfile::tempdir().unwrap();
+        let synced = syncer
+            .sync_snapshot_source(scratch.path(), &app, &app, &[], &roots, &download)
+            .await;
+        assert!(synced.is_ok(), "{:?}", synced.err());
+        assert_eq!(*first_asks.borrow(), 0, "STALLED-FIRST");
+        let bytes = download.bytes();
+        assert!(bytes >= DATA as u64, "BLOBS-UNREPORTED: {bytes}");
     }
 
     /// A syncer reading from a pool of `archives`.

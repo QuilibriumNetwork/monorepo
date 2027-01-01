@@ -277,7 +277,7 @@ const WALK_LOG_AFTER: Duration = Duration::from_secs(30);
 pub trait WalkMeter: Send + Sync {
     /// A read waited `took` for the archive, its retries included.
     fn waited(&self, took: Duration);
-    /// The archive served `bytes` of tree nodes or leaves.
+    /// The archive answered a request with `bytes` of tree nodes or leaves.
     fn served(&self, bytes: usize);
 }
 
@@ -466,7 +466,11 @@ impl RemoteTreeReader {
         if self.batched.load(std::sync::atomic::Ordering::Relaxed) {
             let fetched = fetch_in_batches(keys.clone(), |chunk: Vec<Vec<u8>>| {
                 let (mut client, shard_id) = (client.clone(), shard_id.clone());
-                async move { client.get_forest_nodes(shard_id, phase, chunk).await }
+                async move {
+                    let nodes = client.get_forest_nodes(shard_id, phase, chunk).await?;
+                    self.served(nodes.iter().flatten().map(Vec::len).sum());
+                    Ok(nodes)
+                }
             })
             .await;
             match fetched {
@@ -481,7 +485,11 @@ impl RemoteTreeReader {
                     retry_forest_read(|| {
                         let (mut client, shard_id, key) =
                             (client.clone(), shard_id.clone(), key.clone());
-                        async move { client.get_forest_node(shard_id, phase, key).await }
+                        async move {
+                            let node = client.get_forest_node(shard_id, phase, key).await?;
+                            self.served(node.as_ref().map_or(0, Vec::len));
+                            Ok(node)
+                        }
                     })
                     .await
                 }
@@ -544,7 +552,11 @@ impl RemoteTreeReader {
         if self.batched.load(std::sync::atomic::Ordering::Relaxed) {
             let fetched = fetch_in_batches(reads.clone(), |chunk: Vec<(u64, Vec<u8>)>| {
                 let (mut client, shard_id) = (client.clone(), shard_id.clone());
-                async move { client.get_forest_values(shard_id, phase, chunk).await }
+                async move {
+                    let values = client.get_forest_values(shard_id, phase, chunk).await?;
+                    self.served(values.iter().flatten().map(Vec::len).sum());
+                    Ok(values)
+                }
             })
             .await;
             match fetched {
@@ -559,7 +571,13 @@ impl RemoteTreeReader {
                     retry_forest_read(|| {
                         let (mut client, shard_id, key) =
                             (client.clone(), shard_id.clone(), key.clone());
-                        async move { client.get_forest_value(shard_id, phase, version, key).await }
+                        async move {
+                            let value = client
+                                .get_forest_value(shard_id, phase, version, key)
+                                .await?;
+                            self.served(value.as_ref().map_or(0, Vec::len));
+                            Ok(value)
+                        }
                     })
                     .await
                 }
@@ -583,7 +601,6 @@ impl quil_forest::BatchTreeReader for RemoteTreeReader {
         let answers = self
             .wait(self.nodes(encoded))?
             .map_err(|e| anyhow::anyhow!("remote get_forest_nodes: {e}"))?;
-        self.served(answers.iter().flatten().map(Vec::len).sum());
         answers
             .into_iter()
             .map(|bytes| {
@@ -628,7 +645,6 @@ impl quil_forest::BatchTreeReader for RemoteTreeReader {
         let values = self
             .wait(self.values(reads))?
             .map_err(|e| anyhow::anyhow!("remote get_forest_values: {e}"))?;
-        self.served(values.iter().flatten().map(Vec::len).sum());
         Ok(values)
     }
 }

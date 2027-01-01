@@ -42,7 +42,12 @@ pub struct PeerPace {
     /// flight began; 0 when none is.
     waiting_since: AtomicU64,
     given_up: CancellationToken,
+    /// Told the bytes of each answer ([`PeerPace::received`]).
+    on_received: Option<OnReceived>,
 }
+
+/// What a sync tells the bytes of each answer of its archive.
+type OnReceived = Box<dyn Fn(usize) + Send + Sync>;
 
 /// One reading of a [`PeerPace`] for its watchdog.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,16 +107,29 @@ impl Default for PeerPace {
             chunk_max_ms: AtomicU64::new(0),
             waiting_since: AtomicU64::new(0),
             given_up: CancellationToken::new(),
+            on_received: None,
         }
     }
 }
 
 impl PeerPace {
-    /// The pace of a sync that also gives up once `unwanted` is cancelled.
-    pub fn until(unwanted: &CancellationToken) -> Self {
+    /// The pace of a sync that also gives up once `unwanted` is cancelled,
+    /// and tells `on_received` the bytes of each answer as it comes in.
+    pub fn until(
+        unwanted: &CancellationToken,
+        on_received: impl Fn(usize) + Send + Sync + 'static,
+    ) -> Self {
         Self {
             given_up: unwanted.child_token(),
+            on_received: Some(Box::new(on_received)),
             ..Self::default()
+        }
+    }
+
+    /// The archive answered one request with `bytes`.
+    pub fn received(&self, bytes: usize) {
+        if let Some(on_received) = &self.on_received {
+            on_received(bytes);
         }
     }
 
