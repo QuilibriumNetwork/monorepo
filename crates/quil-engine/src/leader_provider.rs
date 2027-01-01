@@ -444,19 +444,51 @@ fn anchor_closing(anchor: u64, frame_number: u64) -> bool {
 /// GLOBAL frame, executed within the frame cadence. Twice that keeps a frame
 /// that catches shards up within about three times a routine frame's
 /// materialization, while about 100 shards 300–600 frames behind are carried
-/// again within about 100 GLOBAL frames. `QUIL_PROPOSAL_APP_FRAME_BUDGET`
-/// overrides it. Leader policy only: which headers a proposal carries is the
-/// leader's choice, and verification and execution are unchanged.
+/// again within about 100 GLOBAL frames.
+///
+/// This is the least. A proposal's budget is
+/// [`PROPOSAL_APP_FRAMES_PER_SHARD`] times the distinct shards whose bodies
+/// the leader holds, at most [`PROPOSAL_APP_FRAME_BUDGET_MAX`]
+/// ([`scaled_app_frame_budget`]): each producing shard adds about one
+/// application frame per GLOBAL frame, so a fixed budget below the shard
+/// count leaves the excess further behind at every proposal, while twice the
+/// count carries every shard and has as much again to catch up with.
+/// `QUIL_PROPOSAL_APP_FRAME_BUDGET`, when set, replaces all of it, unclamped.
+/// Leader policy only: which headers a proposal carries is the leader's
+/// choice, and verification and execution are unchanged.
 const PROPOSAL_APP_FRAME_BUDGET: u64 = 256;
 
-fn proposal_app_frame_budget() -> u64 {
-    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// The budget's application frames per distinct shard whose bodies are held.
+const PROPOSAL_APP_FRAMES_PER_SHARD: u64 = 2;
+
+/// The most a scaled budget reaches, at 512 shards: what a GLOBAL frame that
+/// makes archives materialize more application frames than this costs them is
+/// unmeasured.
+const PROPOSAL_APP_FRAME_BUDGET_MAX: u64 = 1024;
+
+/// The application frame budget of a proposal whose leader holds the bodies
+/// of `shards` distinct shards ([`PROPOSAL_APP_FRAME_BUDGET`]).
+fn scaled_app_frame_budget(shards: usize) -> u64 {
+    (shards as u64)
+        .saturating_mul(PROPOSAL_APP_FRAMES_PER_SHARD)
+        .clamp(PROPOSAL_APP_FRAME_BUDGET, PROPOSAL_APP_FRAME_BUDGET_MAX)
+}
+
+/// The budget `QUIL_PROPOSAL_APP_FRAME_BUDGET` sets, in place of the scaled
+/// one; none when unset or not a number.
+fn set_app_frame_budget() -> Option<u64> {
+    static BUDGET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        std::env::var("QUIL_PROPOSAL_APP_FRAME_BUDGET")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(PROPOSAL_APP_FRAME_BUDGET)
+        parse_app_frame_budget(
+            std::env::var("QUIL_PROPOSAL_APP_FRAME_BUDGET")
+                .ok()
+                .as_deref(),
+        )
     })
+}
+
+fn parse_app_frame_budget(value: Option<&str>) -> Option<u64> {
+    value.and_then(|value| value.parse().ok())
 }
 
 /// The bodies the shard headers a proof bundle carries need. A header voting
@@ -602,6 +634,9 @@ pub(crate) struct ShardProofSelection {
     /// Proofs whose bodies are held, left in the mempool while archives
     /// verify the expensive confidential operations they would sequence.
     pub settling: usize,
+    /// The application frame budget used: the one set, or scaled by the
+    /// shards whose bodies are held ([`PROPOSAL_APP_FRAME_BUDGET`]).
+    pub budget: u64,
     /// Application frames the proofs that ride make archives materialize.
     pub frames: u64,
     /// Proofs whose bodies are held, left for a later proposal by the budget.
@@ -637,9 +672,11 @@ pub(crate) struct HeldShard {
 /// proposal within its anchor window once the bodies arrive.
 ///
 /// Of the proofs whose bodies are held, those making archives materialize
-/// the fewest application frames ride first, within `budget` frames, so as
-/// many shards as fit stay current. Of those that do not fit, the one
-/// furthest behind rides too, whatever its size; the rest stay in the
+/// the fewest application frames ride first, within the budget, so as many
+/// shards as fit stay current. The budget is `set_budget`, or without one
+/// scales with the distinct shards whose bodies are held, those still
+/// settling included ([`scaled_app_frame_budget`]). Of those that do not fit,
+/// the one furthest behind rides too, whatever its size; the rest stay in the
 /// mempool and ride a later proposal, with the shard's newer header. Carried
 /// all at once after headers were held back for long, about 100 shards
 /// 300–600 frames behind would make every archive materialize some 45,000
@@ -667,7 +704,7 @@ pub(crate) fn hold_back_unavailable_shard_proofs(
     proofs: Vec<Vec<u8>>,
     available: &dyn Fn(&[ShardBodyNeed]) -> Vec<Option<u64>>,
     settlement: Option<SettlementCheck<'_>>,
-    budget: u64,
+    set_budget: Option<u64>,
 ) -> ShardProofSelection {
     let needs: Vec<Vec<ShardBodyNeed>> = proofs.iter().map(|raw| shard_body_needs(raw)).collect();
     let all: Vec<ShardBodyNeed> = needs.iter().flatten().cloned().collect();
@@ -675,6 +712,7 @@ pub(crate) fn hold_back_unavailable_shard_proofs(
     let mut selection = ShardProofSelection::default();
     // (proof, the frames it makes archives materialize, its shards)
     let mut held: Vec<(Vec<u8>, u64, Vec<HeldShard>)> = Vec::with_capacity(proofs.len());
+    let mut held_shards = std::collections::HashSet::new();
     for (raw, needs) in proofs.into_iter().zip(needs) {
         let before = selection.missing.len();
         let closing = settlement.is_some_and(|check| {
@@ -706,6 +744,7 @@ pub(crate) fn hold_back_unavailable_shard_proofs(
             }
         }
         if selection.missing.len() == before {
+            held_shards.extend(shards.iter().map(|shard| shard.address.clone()));
             if !closing
                 && settlement.is_some_and(|check| {
                     shards.iter().any(|shard| {
@@ -729,6 +768,8 @@ pub(crate) fn hold_back_unavailable_shard_proofs(
             selection.left_out.note_bundle(&raw, Reason::NoBodies);
         }
     }
+    let budget = set_budget.unwrap_or_else(|| scaled_app_frame_budget(held_shards.len()));
+    selection.budget = budget;
     let mut order: Vec<usize> = (0..held.len()).collect();
     order.sort_by_key(|&index| (held[index].1, index));
     let mut rides = vec![false; held.len()];
@@ -2542,7 +2583,6 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                 if let Some(available) = self.body_availability.as_ref() {
                     let kept = std::mem::take(&mut tips.kept);
                     let offered = kept.len();
-                    let budget = proposal_app_frame_budget();
                     let settlement =
                         self.proof_settlement
                             .as_ref()
@@ -2550,8 +2590,12 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                                 frame_number,
                                 settling: &**settling,
                             });
-                    let selection =
-                        hold_back_unavailable_shard_proofs(kept, &**available, settlement, budget);
+                    let selection = hold_back_unavailable_shard_proofs(
+                        kept,
+                        &**available,
+                        settlement,
+                        set_app_frame_budget(),
+                    );
                     tips.kept = selection.ready;
                     left_out.merge(selection.left_out);
                     let held_back =
@@ -2570,7 +2614,7 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                     );
                     crate::inclusion_summary::note_budget(
                         frame_number,
-                        budget,
+                        selection.budget,
                         &selection.shards,
                         selection.furthest.as_ref(),
                         selection.deferred,
@@ -2587,7 +2631,7 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
                         deferred_app_frames = selection.deferred_frames,
                         largest_deferred_gap = selection.largest_deferred,
                         settling = selection.settling,
-                        budget,
+                        budget = selection.budget,
                         "shard tips selected for this GLOBAL proposal: those whose application frame bodies this \
                          archive holds, smallest gap first within the application frame budget, and the furthest \
                          behind of the rest"
@@ -4603,7 +4647,7 @@ mod tests {
         assert_eq!(superseded.len(), 1);
         let ShardProofSelection {
             mut ready, missing, ..
-        } = hold_back_unavailable_shard_proofs(kept, &available, None, u64::MAX);
+        } = hold_back_unavailable_shard_proofs(kept, &available, None, Some(u64::MAX));
         ready.sort();
         let mut want = vec![held, junk];
         want.sort();
@@ -4628,7 +4672,7 @@ mod tests {
         // Nothing held: every proof with a shard header stays back.
         let none_held = |needs: &[ShardBodyNeed]| vec![None; needs.len()];
         let ShardProofSelection { ready, missing, .. } =
-            hold_back_unavailable_shard_proofs(vec![withheld], &none_held, None, u64::MAX);
+            hold_back_unavailable_shard_proofs(vec![withheld], &none_held, None, Some(u64::MAX));
         assert!(ready.is_empty());
         assert_eq!(missing, vec![need(0x22, 9)]);
     }
@@ -4668,7 +4712,7 @@ mod tests {
             assert_eq!(shard_body_needs(&frame).len(), 1, "{anchor} {vote}");
             assert!(crate::message_collector::bundle_has_shard_frame(&frame));
             let selection =
-                hold_back_unavailable_shard_proofs(vec![frame], &none_held, None, u64::MAX);
+                hold_back_unavailable_shard_proofs(vec![frame], &none_held, None, Some(u64::MAX));
             assert!(selection.ready.is_empty(), "{anchor} {vote}");
         }
         for vote in [0, 89, 111, -1] {
@@ -4685,7 +4729,7 @@ mod tests {
                 vec![evidence.clone()],
                 &none_held,
                 None,
-                u64::MAX,
+                Some(u64::MAX),
             );
             assert_eq!(selection.ready, vec![evidence], "vote {vote}");
         }
@@ -4796,7 +4840,7 @@ mod tests {
         // Budget 100: 10 + 20 + 30 = 60 fit, 200 does not; of 200, 480 and
         // 640, the furthest behind rides and the others wait. 0x05 is held
         // back for its body.
-        let selection = hold_back_unavailable_shard_proofs(with_junk, &available, None, 100);
+        let selection = hold_back_unavailable_shard_proofs(with_junk, &available, None, Some(100));
         assert_eq!(
             selection.ready,
             vec![
@@ -4855,14 +4899,14 @@ mod tests {
             vec![proofs[5].clone(), proofs[0].clone()],
             &available,
             None,
-            100,
+            Some(100),
         );
         assert_eq!(selection.ready, vec![proofs[5].clone()]);
         assert_eq!((selection.deferred, selection.largest_deferred), (1, 480));
 
         // Within the budget everything rides and nothing is deferred.
         let selection =
-            hold_back_unavailable_shard_proofs(proofs.clone(), &available, None, u64::MAX);
+            hold_back_unavailable_shard_proofs(proofs.clone(), &available, None, Some(u64::MAX));
         assert_eq!(selection.ready.len(), proofs.len() - 1);
         assert_eq!(selection.deferred, 0);
         assert_eq!(selection.furthest, None);
@@ -4894,7 +4938,7 @@ mod tests {
         // Budget 6: 0x02 and 0x04 fit; 0x03 would not, but it settles and
         // takes none of it.
         let selection =
-            hold_back_unavailable_shard_proofs(proofs.clone(), &available, settlement, 6);
+            hold_back_unavailable_shard_proofs(proofs.clone(), &available, settlement, Some(6));
         assert_eq!(selection.ready, vec![proofs[0].clone(), proofs[2].clone()]);
         assert_eq!(
             (selection.settling, selection.deferred, selection.frames),
@@ -4914,11 +4958,12 @@ mod tests {
         );
         settled.store(true, std::sync::atomic::Ordering::SeqCst);
         let selection =
-            hold_back_unavailable_shard_proofs(proofs.clone(), &available, settlement, 9);
+            hold_back_unavailable_shard_proofs(proofs.clone(), &available, settlement, Some(9));
         assert_eq!(selection.ready, proofs, "once settled it rides");
         assert_eq!(selection.settling, 0);
         settled.store(false, std::sync::atomic::Ordering::SeqCst);
-        let selection = hold_back_unavailable_shard_proofs(proofs.clone(), &available, None, 9);
+        let selection =
+            hold_back_unavailable_shard_proofs(proofs.clone(), &available, None, Some(9));
         assert_eq!(selection.ready, proofs);
     }
 
@@ -5003,7 +5048,7 @@ mod tests {
                     frame_number: global,
                     settling: &settling,
                 }),
-                u64::MAX,
+                Some(u64::MAX),
             );
             held += selection.settling;
             if !selection.ready.is_empty() {
@@ -5046,7 +5091,7 @@ mod tests {
                     frame_number,
                     settling: &always,
                 }),
-                u64::MAX,
+                Some(u64::MAX),
             )
             .ready
             .is_empty()
@@ -5068,6 +5113,7 @@ mod tests {
     }
 
     /// What [`drive_budget`] saw.
+    #[derive(Debug, PartialEq)]
     struct BudgetRun {
         /// Per shard, the most GLOBAL frames between its carries, counting
         /// from the start and, at the end, to the last proposal.
@@ -5081,23 +5127,41 @@ mod tests {
         most_deferred: u64,
         /// The fewest proofs one proposal carried.
         fewest_carried: usize,
+        /// The budget each proposal used.
+        budgets: Vec<u64>,
+        /// The most application frames one proposal carried beside the shard
+        /// furthest behind, which rides whatever its size.
+        most_within_budget: u64,
+    }
+
+    /// The address of shard `k` in [`drive_budget`].
+    fn indexed_address(k: usize) -> Vec<u8> {
+        let mut address = vec![0x77; 32];
+        address[..2].copy_from_slice(&(k as u16).to_be_bytes());
+        address
+    }
+
+    /// The shard [`indexed_address`] names.
+    fn address_index(address: &[u8]) -> usize {
+        u16::from_be_bytes([address[0], address[1]]) as usize
     }
 
     /// Runs `proposals` GLOBAL proposals through
-    /// [`hold_back_unavailable_shard_proofs`] with `budget`. Shard `k`
-    /// (address `k + 1`) starts `start[k]` application frames above its
-    /// cursor and adds `rate(k, proposal)` before each proposal; each shard
-    /// with frames above its cursor offers one tip, and a carried shard's
-    /// cursor moves to its tip.
+    /// [`hold_back_unavailable_shard_proofs`], each with the budget
+    /// `set_budget(proposal)` sets, or the scaled one. Shard `k` starts
+    /// `start[k]` application frames above its cursor and adds
+    /// `rate(k, proposal)` before each proposal; each shard with frames above
+    /// its cursor offers one tip, and a carried shard's cursor moves to its
+    /// tip.
     fn drive_budget(
         start: &[u64],
-        budget: u64,
+        set_budget: impl Fn(u64) -> Option<u64>,
         proposals: u64,
         settle: u64,
         rate: impl Fn(usize, u64) -> u64,
     ) -> BudgetRun {
         let tips: Vec<Vec<u8>> = (0..start.len())
-            .map(|k| make_shard_frame(k as u8 + 1, 7))
+            .map(|k| make_shard_frame_at(indexed_address(k), 7))
             .collect();
         let mut behind = start.to_vec();
         let mut last = vec![0u64; start.len()];
@@ -5107,6 +5171,8 @@ mod tests {
             most_behind: 0,
             most_deferred: 0,
             fewest_carried: usize::MAX,
+            budgets: Vec::new(),
+            most_within_budget: 0,
         };
         for proposal in 1..=proposals {
             for (k, frames) in behind.iter_mut().enumerate() {
@@ -5120,10 +5186,14 @@ mod tests {
             let available = move |needs: &[ShardBodyNeed]| -> Vec<Option<u64>> {
                 needs
                     .iter()
-                    .map(|need| Some(now[need.address[0] as usize - 1]))
+                    .map(|need| Some(now[address_index(&need.address)]))
                     .collect()
             };
-            let selection = hold_back_unavailable_shard_proofs(offered, &available, None, budget);
+            let selection =
+                hold_back_unavailable_shard_proofs(offered, &available, None, set_budget(proposal));
+            run.budgets.push(selection.budget);
+            let beyond = selection.furthest.as_ref().map_or(0, |shard| shard.frames);
+            run.most_within_budget = run.most_within_budget.max(selection.frames - beyond);
             if proposal >= settle {
                 run.most_behind = run
                     .most_behind
@@ -5132,7 +5202,7 @@ mod tests {
             }
             run.fewest_carried = run.fewest_carried.min(selection.ready.len());
             for shard in selection.shards.iter().filter(|shard| shard.rides) {
-                let k = shard.address[0] as usize - 1;
+                let k = address_index(&shard.address);
                 run.longest_wait[k] = run.longest_wait[k].max(proposal - last[k]);
                 if run.first_carried[k].is_none() {
                     run.first_carried[k] = Some(proposal);
@@ -5156,7 +5226,7 @@ mod tests {
     /// that does not fit left 14 shards behind for good.
     #[test]
     fn app_frame_budget_carries_every_shard_within_d_plus_one_frames_at_one_rate() {
-        let run = drive_budget(&[0; 100], 256, 400, 1, |_, _| 3);
+        let run = drive_budget(&[0; 100], |_| Some(256), 400, 1, |_, _| 3);
         let d = run.most_deferred;
         assert_eq!(d, 14);
         assert_eq!(
@@ -5183,7 +5253,7 @@ mod tests {
     /// the most one adds per frame, and every shard keeps riding.
     #[test]
     fn app_frame_budget_bounds_how_far_behind_shards_fall_at_unequal_rates() {
-        let run = drive_budget(&[0; 100], 256, 400, 1, |k, _| 1 + (k as u64 % 5));
+        let run = drive_budget(&[0; 100], |_| Some(256), 400, 1, |k, _| 1 + (k as u64 % 5));
         assert!(run.most_deferred > 0, "inflow exceeds the budget");
         assert!(
             run.most_behind <= (run.most_deferred + 1) * 5,
@@ -5207,7 +5277,7 @@ mod tests {
             (x ^ (x >> 29)) % 7
         };
         // The first 20 proposals let shards start apart.
-        let run = drive_budget(&[0; 100], 256, 400, 20, noise);
+        let run = drive_budget(&[0; 100], |_| Some(256), 400, 20, noise);
         assert!(run.most_deferred > 0, "inflow exceeds the budget");
         assert!(
             run.most_behind <= (run.most_deferred + 1) * 6,
@@ -5229,7 +5299,7 @@ mod tests {
     #[test]
     fn app_frame_budget_drains_a_backlog_furthest_behind_first() {
         let start: Vec<u64> = (0..100).map(|k| 300 + 3 * k).collect();
-        let run = drive_budget(&start, 256, 400, 200, |_, _| 3);
+        let run = drive_budget(&start, |_| Some(256), 400, 200, |_, _| 3);
         let first: Vec<u64> = run.first_carried.iter().map(|at| at.unwrap()).collect();
         assert_eq!(
             first,
@@ -5249,16 +5319,211 @@ mod tests {
         );
     }
 
+    /// 314 producing shards, each adding one application frame per GLOBAL
+    /// frame: the budget scales to 628, every proposal carries every shard
+    /// and none falls further behind than the frame it just added. A budget
+    /// fixed at 256 deferred 57 shards at each proposal.
+    #[test]
+    fn app_frame_budget_carries_314_shards_every_proposal() {
+        let run = drive_budget(&[0; 314], |_| None, 40, 1, |_, _| 1);
+        assert_eq!(
+            run.most_deferred, 0,
+            "budget-314: a proposal deferred {} of 314 shards",
+            run.most_deferred
+        );
+        assert_eq!((run.most_behind, run.fewest_carried), (1, 314));
+        assert_eq!(run.budgets, vec![628; 40]);
+    }
+
+    /// 600 producing shards at one application frame per GLOBAL frame all
+    /// ride every proposal, though the budget is clamped at 1,024.
+    #[test]
+    fn app_frame_budget_carries_600_shards_every_proposal() {
+        let run = drive_budget(&[0; 600], |_| None, 40, 1, |_, _| 1);
+        assert_eq!(
+            run.most_deferred, 0,
+            "budget-600: a proposal deferred {} of 600 shards",
+            run.most_deferred
+        );
+        assert_eq!((run.most_behind, run.fewest_carried), (1, 600));
+        assert_eq!(run.budgets, vec![1024; 40]);
+    }
+
+    /// A spend commits only while a carried header's relay window covers its
+    /// frame. With 314 shards and one GLOBAL leader in four scaling its
+    /// budget, no header advances a shard by more than that window; while
+    /// every leader keeps 256, shards fall far beyond it.
+    #[test]
+    fn app_frame_budget_of_one_leader_in_four_keeps_shards_in_the_relay_window() {
+        use quil_execution::token_intrinsic::spend_relay::RELAY_WINDOW_FRAMES;
+        let fixed = drive_budget(&[0; 314], |_| Some(256), 400, 1, |_, _| 1);
+        assert!(
+            fixed.most_behind > RELAY_WINDOW_FRAMES,
+            "premise: 256 alone leaves shards {} frames behind",
+            fixed.most_behind
+        );
+        let mixed = drive_budget(
+            &[0; 314],
+            |proposal| (proposal % 4 != 0).then_some(256),
+            400,
+            1,
+            |_, _| 1,
+        );
+        assert!(
+            mixed.most_behind <= RELAY_WINDOW_FRAMES,
+            "budget-relay: a header advanced a shard {} frames, beyond the relay window of {}",
+            mixed.most_behind,
+            RELAY_WINDOW_FRAMES
+        );
+    }
+
+    /// A backlog of 314 shards 300 application frames behind drains within
+    /// one proposal per shard, and no proposal carries more than its budget
+    /// of 628 beside the one shard furthest behind.
+    #[test]
+    fn app_frame_budget_bounds_each_proposal_of_a_314_shard_backlog() {
+        let run = drive_budget(&[300; 314], |_| None, 400, 320, |_, _| 1);
+        assert!(
+            run.most_within_budget <= 628,
+            "budget-backlog: a proposal carried {} application frames beside the furthest behind, over 628",
+            run.most_within_budget
+        );
+        assert!(
+            run.first_carried
+                .iter()
+                .all(|at| at.is_some_and(|at| at <= 314)),
+            "{:?}",
+            run.first_carried
+        );
+        assert_eq!(
+            (run.most_deferred, run.most_behind),
+            (0, 1),
+            "drained: every shard rides every proposal again"
+        );
+    }
+
+    /// Up to 128 shards the budget stays 256, and 100 shards adding 3
+    /// application frames each ride exactly as with 256 set.
+    #[test]
+    fn app_frame_budget_stays_256_for_few_shards() {
+        let scaled = drive_budget(&[0; 100], |_| None, 400, 1, |_, _| 3);
+        assert_eq!(
+            scaled.budgets,
+            vec![256; 400],
+            "budget-floor: under 256 for 100 shards"
+        );
+        assert_eq!((scaled.most_deferred, scaled.fewest_carried), (14, 86));
+        let fixed = drive_budget(&[0; 100], |_| Some(256), 400, 1, |_, _| 3);
+        assert_eq!(scaled, fixed);
+    }
+
+    /// The budget `QUIL_PROPOSAL_APP_FRAME_BUDGET` sets replaces the scaled
+    /// one, below its least and above its most.
+    #[test]
+    fn app_frame_budget_set_by_the_environment_wins_unclamped() {
+        for (value, budget) in [("100", 100), ("5000", 5000)] {
+            let set = parse_app_frame_budget(Some(value));
+            let run = drive_budget(&[0; 314], |_| set, 1, 1, |_, _| 1);
+            assert_eq!(
+                run.budgets,
+                vec![budget],
+                "budget-override: {value} was set"
+            );
+            assert_eq!(run.fewest_carried as u64, 314.min(budget + 1));
+        }
+        for value in [None, Some(""), Some("many")] {
+            assert_eq!(parse_app_frame_budget(value), None, "{value:?}");
+        }
+    }
+
+    /// The scaled budget stops at 1,024: of 600 shards 2 application frames
+    /// behind, 512 fit, one more rides as the furthest behind and 87 wait.
+    #[test]
+    fn app_frame_budget_scales_to_1024_at_most() {
+        let run = drive_budget(&[0; 600], |_| None, 1, 1, |_, _| 2);
+        assert_eq!(
+            run.budgets,
+            vec![1024],
+            "budget-clamp: 600 shards scale past 1,024"
+        );
+        assert_eq!((run.fewest_carried, run.most_deferred), (513, 87));
+        assert_eq!(run.most_within_budget, 1024);
+    }
+
+    /// The budget of one proposal offering `per_shard` tips of each of 200
+    /// shards, the bodies of the first `unheld` not held and the next
+    /// `settling` still settling.
+    fn budget_of_200_shards(per_shard: u64, unheld: usize, settling: usize) -> u64 {
+        let tips: Vec<Vec<u8>> = (0..200)
+            .flat_map(|k| {
+                (0..per_shard).map(move |frame| make_shard_frame_at(indexed_address(k), 7 + frame))
+            })
+            .collect();
+        let available = |needs: &[ShardBodyNeed]| -> Vec<Option<u64>> {
+            needs
+                .iter()
+                .map(|need| (address_index(&need.address) >= unheld).then_some(1))
+                .collect()
+        };
+        let settles = |address: &[u8], _: u64, _: u64| address_index(address) < unheld + settling;
+        let selection = hold_back_unavailable_shard_proofs(
+            tips,
+            &available,
+            Some(SettlementCheck {
+                frame_number: 100,
+                settling: &settles,
+            }),
+            None,
+        );
+        assert_eq!(selection.missing.len(), unheld * per_shard as usize);
+        assert_eq!(selection.settling, settling * per_shard as usize);
+        selection.budget
+    }
+
+    /// Two proofs of one shard count as one shard.
+    #[test]
+    fn app_frame_budget_counts_a_shard_once() {
+        assert_eq!(
+            budget_of_200_shards(2, 0, 0),
+            400,
+            "budget-distinct: two proofs of each of 200 shards"
+        );
+    }
+
+    /// A shard whose bodies are not held adds nothing to the budget.
+    #[test]
+    fn app_frame_budget_counts_only_shards_whose_bodies_are_held() {
+        assert_eq!(
+            budget_of_200_shards(1, 60, 0),
+            280,
+            "budget-held: 60 of 200 shards lack bodies"
+        );
+    }
+
+    /// A shard whose proofs still settle has its bodies held and counts.
+    #[test]
+    fn app_frame_budget_counts_settling_shards() {
+        assert_eq!(
+            budget_of_200_shards(1, 0, 60),
+            400,
+            "budget-settling: 60 of 200 shards settle"
+        );
+    }
+
     /// The identity of a test header without an output.
     fn no_output_selector() -> Option<[u8; 32]> {
         quil_crypto::poseidon::hash_bytes_to_32(&[]).ok()
     }
 
     fn make_shard_frame(addr: u8, local_frame: u64) -> Vec<u8> {
+        make_shard_frame_at(vec![addr; 32], local_frame)
+    }
+
+    fn make_shard_frame_at(address: Vec<u8>, local_frame: u64) -> Vec<u8> {
         use quil_execution::global_intrinsic::frame_header::{FrameHeader, TYPE_FRAME_HEADER};
         use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
         let fh = FrameHeader {
-            address: vec![addr; 32],
+            address,
             frame_number: local_frame,
             global_frame_number: 99,
             ..Default::default()
@@ -5448,7 +5713,7 @@ mod tests {
     fn a_shard_proof_whose_bodies_are_not_held_is_left_out() {
         let none = |needs: &[ShardBodyNeed]| -> Vec<Option<u64>> { vec![None; needs.len()] };
         let proofs = vec![make_shard_frame(0x11, 7)];
-        let selection = hold_back_unavailable_shard_proofs(proofs, &none, None, 100);
+        let selection = hold_back_unavailable_shard_proofs(proofs, &none, None, Some(100));
         assert_eq!(
             selection.left_out.reasons(),
             vec![(0x11, 7, Reason::NoBodies)],
@@ -5465,7 +5730,7 @@ mod tests {
             settling: &settling,
         });
         let proofs = vec![make_shard_frame(0x11, 7), make_shard_frame(0x22, 7)];
-        let selection = hold_back_unavailable_shard_proofs(proofs, &held, settlement, 100);
+        let selection = hold_back_unavailable_shard_proofs(proofs, &held, settlement, Some(100));
         assert_eq!(
             selection.left_out.reasons(),
             vec![(0x11, 7, Reason::Settling)],
@@ -5480,7 +5745,7 @@ mod tests {
             needs.iter().map(|n| Some(n.address[0] as u64)).collect()
         };
         let proofs = vec![make_shard_frame(0x11, 7), make_shard_frame(0x22, 7)];
-        let selection = hold_back_unavailable_shard_proofs(proofs, &behind, None, 1);
+        let selection = hold_back_unavailable_shard_proofs(proofs, &behind, None, Some(1));
         assert_eq!(
             selection.left_out.reasons(),
             vec![(0x11, 7, Reason::AppFrameBudget)],
