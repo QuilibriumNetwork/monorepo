@@ -4129,6 +4129,14 @@ impl ScanSource {
             Self::Declined(_) => Some("full"),
         }
     }
+
+    /// Why an archive's registry rows were declined.
+    pub(crate) fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Committed | Self::Indexed => None,
+            Self::Declined(reason) => Some(reason),
+        }
+    }
 }
 
 impl CommittedProverScan {
