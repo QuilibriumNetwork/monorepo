@@ -417,10 +417,10 @@ pub(crate) fn global_committed_frames(
 ///
 /// A frame `clock` holds was certified over the roots its members had: its
 /// first names them, and only a tree it names zeros for is dropped. So do the
-/// roots attested for this data at the shard's base
-/// ([`crate::app_handoff::attested_base`]), without a first frame. With later
-/// frames alone, whose first state is unknown, every tree stays. Returns how
-/// many trees were dropped.
+/// roots attested at the shard's base ([`crate::app_handoff::attested_base`]),
+/// without a first frame over this data. Roots over other data say nothing
+/// about this. With none for this data beside a frame, its first state is
+/// unknown and every tree stays. Returns how many trees were dropped.
 pub(crate) fn drop_unframed_empty_trees(
     clock: &dyn ClockStore,
     own: &HypergraphCrdt,
@@ -437,19 +437,18 @@ pub(crate) fn drop_unframed_empty_trees(
     if same_root(&data, &[0; 32]) {
         return Ok(0);
     }
-    let first = match clock.get_shard_clock_frame_header(filter, 1) {
+    let framed = match clock.get_shard_clock_frame_header(filter, 1) {
         Ok(header) => Some(header.state_roots),
-        Err(QuilError::NotFound(_)) => {
-            // Roots attested over other data say nothing about this.
-            let attested =
-                crate::app_handoff::attested_base(clock, filter)?.filter(|roots| roots[0] == data);
-            if attested.is_none() && clock.get_latest_shard_clock_frame_number(filter)? > Some(0) {
-                return Ok(0);
-            }
-            attested
-        }
+        Err(QuilError::NotFound(_)) => None,
         Err(error) => return Err(error),
     };
+    let mut first = framed.filter(|roots| roots.first().is_some_and(|root| *root == data));
+    if first.is_none() {
+        first = crate::app_handoff::attested_base(clock, filter)?.filter(|roots| roots[0] == data);
+    }
+    if first.is_none() && clock.get_latest_shard_clock_frame_number(filter)? > Some(0) {
+        return Ok(0);
+    }
     let mut dropped = 0;
     for phase in 1..4 {
         let kept = first
@@ -461,6 +460,24 @@ pub(crate) fn drop_unframed_empty_trees(
         }
     }
     Ok(dropped)
+}
+
+/// `error` of a step over the phase trees of the whole application `filter` in
+/// a worker's store `own`, with what the operator does if it is of a lost
+/// tree: no sync builds on one, so none repairs it.
+pub(crate) fn name_lost_trees(own: &HypergraphCrdt, filter: &[u8], error: QuilError) -> QuilError {
+    let lost = match filter.get(..32).map(|app| own.lost_phase_trees(app)) {
+        Some(Ok(lost)) if !lost.is_empty() => lost,
+        _ => return error,
+    };
+    // The step names no core; the log line tells which worker it is.
+    let next_step = quil_forest::storage_health::damaged_state_next_step(Some(
+        quil_forest::StoreRole::Worker(0),
+    ));
+    QuilError::ExecutionUnavailable(format!(
+        "{error}; this worker's store lost the trees of phases {lost:?} and kept their records, \
+         which no sync repairs: {next_step}"
+    ))
 }
 
 /// End a removal of phase trees of the whole application `filter` that stopped

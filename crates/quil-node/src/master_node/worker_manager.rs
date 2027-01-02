@@ -246,6 +246,37 @@ fn unified_cutover_begun_key(application: &[u8; 32]) -> Vec<u8> {
     key
 }
 
+/// Store key recording the check for phases a conversion of `application`'s
+/// tree never reached: its value is [`PHASES_CHECKED`], or a bit for each
+/// phase it found, until all of them have their tree. A build that recorded
+/// no beginning took a store a stopped conversion left for one tree.
+fn unified_cutover_phases_key(application: &[u8; 32]) -> Vec<u8> {
+    let mut key = b"\x00__quil_worker_unified_cutover_phases__".to_vec();
+    key.extend_from_slice(application);
+    key
+}
+
+/// No phase is left without its tree ([`unified_cutover_phases_key`]).
+const PHASES_CHECKED: u8 = 0;
+
+/// A bit for each phase of `app` that holds records and was never committed:
+/// no head and no node, which a tree migrated at version zero has.
+fn phases_without_their_tree(
+    hg: &quil_store::RocksHypergraphStore,
+    forest: &quil_forest::Forest,
+    app: &[u8; 32],
+) -> anyhow::Result<u8> {
+    let mut found = 0;
+    for (index, (_, _, tree)) in UNIFIED_PHASES.into_iter().enumerate() {
+        if forest.shard_phase_is_physically_empty(app, tree)?
+            && quil_hypergraph::crdt::holds_phase_record(hg, app, index)?
+        {
+            found |= 1 << index;
+        }
+    }
+    Ok(found)
+}
+
 /// Fold the application `filter` names into its single unified app tree
 /// (empty prefix = the whole app rebuilt from its vertices), once per worker
 /// store. A no-op at genesis (empty app).
@@ -260,19 +291,14 @@ fn unified_cutover_begun_key(application: &[u8; 32]) -> Vec<u8> {
 /// block failed). An app tree that already exists is therefore never rebuilt,
 /// unless a conversion that stopped left it ([`unified_cutover_begun_key`]),
 /// and a first conversion commits each phase above the blobs it already holds.
+/// A phase an earlier build's conversion never reached gets its tree once
+/// ([`unified_cutover_phases_key`]); those with one stay as they are.
 pub(crate) fn unified_cutover_conversion(
     hg: &quil_store::RocksHypergraphStore,
     filter: &[u8],
 ) -> bool {
-    unified_cutover_conversion_by(hg, filter, |forest, shard_key, versions| {
-        quil_forest_migrate::convert_app_at_versions(
-            hg,
-            forest,
-            shard_key,
-            versions,
-            &[Vec::new()],
-        )?;
-        Ok(())
+    unified_cutover_conversion_by(hg, filter, |forest, shard_key, versions, phases| {
+        quil_forest_migrate::convert_phases_at_versions(hg, forest, shard_key, versions, phases)
     })
 }
 
@@ -285,6 +311,7 @@ fn unified_cutover_conversion_by(
         &quil_forest::Forest,
         &quil_types::store::ShardKey,
         [u64; 4],
+        &[quil_forest::Phase],
     ) -> anyhow::Result<()>,
 ) -> bool {
     let Some(app) = filter
@@ -294,7 +321,11 @@ fn unified_cutover_conversion_by(
         return false;
     };
     let marker = unified_cutover_marker_key(&app);
-    if hg.raw_db().get(&marker).ok().flatten().is_some() {
+    let marked = hg.raw_db().get(&marker).ok().flatten().is_some();
+    let phases_key = unified_cutover_phases_key(&app);
+    let checked = hg.raw_db().get(&phases_key).ok().flatten();
+    let checked = checked.and_then(|value| value.first().copied());
+    if marked && checked == Some(PHASES_CHECKED) {
         return true;
     }
     let shard_key = quil_types::store::ShardKey {
@@ -311,7 +342,30 @@ fn unified_cutover_conversion_by(
             blobs[index] = hg.max_vertex_v2_version(set, phase, &shard_key)?;
         }
         let begun = unified_cutover_begun_key(&app);
-        if hg.raw_db().get(&begun)?.is_none() && heads.iter().any(Option::is_some) {
+        let versions = blobs.map(|blob| blob.map_or(0, |version| version + 1));
+        if hg.raw_db().get(&begun)?.is_none() && (marked || heads.iter().any(Option::is_some)) {
+            let found = match checked {
+                Some(found) => found,
+                None => phases_without_their_tree(hg, &forest, &app)?,
+            };
+            if found != PHASES_CHECKED {
+                let missing: Vec<_> = (UNIFIED_PHASES.iter().enumerate())
+                    .filter(|(index, _)| found & (1 << index) != 0)
+                    .map(|(_, (_, _, tree))| *tree)
+                    .collect();
+                hg.raw_db().put(&phases_key, [found])?;
+                convert(&forest, &shard_key, versions, &missing)?;
+                for (index, (_, _, tree)) in UNIFIED_PHASES.into_iter().enumerate() {
+                    heads[index] = forest.read_head_version(&app, tree)?;
+                }
+                tracing::info!(app = %hex::encode(app), phases = ?missing,
+                    "an earlier conversion of this worker's store stopped before these phases; \
+                     their trees are now built from their records");
+            }
+            hg.raw_db().put(&phases_key, [PHASES_CHECKED])?;
+            if marked {
+                return Ok(());
+            }
             // Committed as one tree already: a single-shard app before the
             // cutover, or a store an earlier conversion rebuilt. A store whose
             // blobs lie above its tree already reads stale values.
@@ -327,8 +381,8 @@ fn unified_cutover_conversion_by(
             return Ok(());
         }
         hg.raw_db().put(&begun, [1u8])?;
-        let versions = blobs.map(|blob| blob.map_or(0, |version| version + 1));
-        convert(&forest, &shard_key, versions)?;
+        convert(&forest, &shard_key, versions, &quil_forest::PHASES)?;
+        hg.raw_db().put(&phases_key, [PHASES_CHECKED])?;
         // Before any commit over the tree: a later run would rebuild it.
         hg.raw_db().delete(&begun)?;
         Ok(())
@@ -2581,7 +2635,7 @@ mod tests {
         assert!(whole.iter().all(Option::is_some), "premise: {whole:?}");
 
         let (_db, hg) = open();
-        let stopped = unified_cutover_conversion_by(&hg, &app, |forest, _, versions| {
+        let stopped = unified_cutover_conversion_by(&hg, &app, |forest, _, versions, _| {
             let phase = quil_forest::Phase::VertexAdds;
             let leaf = quil_tries::vertex_leaf_value(b"vertex")?;
             forest.commit_shard_phase_raw(&app, phase, versions[0], [(id[32..].to_vec(), leaf)])?;
@@ -2593,6 +2647,82 @@ mod tests {
         assert_eq!(trees(&hg)[2], None, "premise: the third is not");
         assert!(unified_cutover_conversion(&hg, &app));
         assert_eq!(trees(&hg), whole, "CONVERSION-LEFT-IN-PART");
+    }
+
+    /// A store an earlier build's conversion left with the first phase alone,
+    /// and took for one tree, gets the others' trees once, also if that stops;
+    /// the first stays as the commits since left it.
+    #[test]
+    fn a_store_converted_in_part_by_an_earlier_build_is_completed_once() {
+        let app = [0x2d; 32];
+        let id = [app, [0x07; 32]].concat();
+        let shard_key = quil_types::store::ShardKey {
+            l1: quil_hypergraph::addressing::get_bloom_filter_indices(&app, 256, 3),
+            l2: app,
+        };
+        let commit = |forest: &quil_forest::Forest, tree, blob: &[u8], version| {
+            let leaf = quil_tries::vertex_leaf_value(blob).unwrap();
+            forest
+                .commit_shard_phase_raw(&app, tree, version, [(id[32..].to_vec(), leaf)])
+                .unwrap();
+        };
+        let [first, _, missing, _] = quil_forest::PHASES;
+        for marked in [true, false] {
+            let db = quil_store::RocksDb::open_in_memory().unwrap();
+            let hg = quil_store::RocksHypergraphStore::new(db.inner());
+            let forest =
+                quil_forest::Forest::with_namespace(hg.raw_db(), quil_store::FOREST_NAMESPACE);
+            let txn = quil_types::store::HypergraphStore::new_transaction(&hg, false).unwrap();
+            for (set, blob, version) in [("vertex", b"vertex", 9), ("hyperedge", b"edges!", 4)] {
+                quil_types::store::HypergraphStore::save_vertex_underlying_versioned(
+                    &hg,
+                    txn.as_ref(),
+                    set,
+                    "adds",
+                    &shard_key,
+                    &id,
+                    blob,
+                    version,
+                )
+                .unwrap();
+            }
+            txn.commit().unwrap();
+            // Below its blob, where a rebuild would not commit it.
+            commit(&forest, first, b"vertex", 3);
+            forest.write_head_version(&app, first, 3).unwrap();
+            if marked {
+                let marker = unified_cutover_marker_key(&app);
+                hg.raw_db().put(&marker, [1u8]).unwrap();
+            }
+            let heads =
+                || UNIFIED_PHASES.map(|(_, _, tree)| forest.read_head_version(&app, tree).unwrap());
+            assert_eq!(heads(), [Some(3), None, None, None], "premise");
+
+            let stopped =
+                unified_cutover_conversion_by(&hg, &app, |forest, _, versions, phases| {
+                    assert_eq!(phases, [missing], "OTHER-PHASES-REBUILT: {marked}");
+                    commit(forest, missing, b"edges!", versions[2]);
+                    anyhow::bail!("stopped")
+                });
+            assert!(!stopped, "PHASE-WITHOUT-ITS-TREE-KEPT: marked {marked}");
+            assert!(unified_cutover_conversion(&hg, &app));
+            assert_eq!(
+                heads(),
+                [Some(3), None, Some(5), None],
+                "STOPPED-COMPLETION-NOT-RESUMED: marked {marked}"
+            );
+            let whole = quil_forest::Forest::in_memory();
+            commit(&whole, missing, b"edges!", 5);
+            assert_eq!(
+                forest.app_subtree_root(&app, missing, 5, &[]).unwrap(),
+                whole.app_subtree_root(&app, missing, 5, &[]).unwrap(),
+                "COMPLETED-TREE-DIFFERS: marked {marked}"
+            );
+
+            forest.reset_shard_phase_tree(&app, missing).unwrap();
+            assert!(unified_cutover_conversion(&hg, &app));
+            assert_eq!(heads()[2], None, "CHECKED-AGAIN: marked {marked}");
+        }
     }
 
     /// A first conversion over versioned blobs written before it (no app tree

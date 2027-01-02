@@ -507,6 +507,43 @@ const PHASE_STR: [(&str, &str); 4] = [
     ("hyperedge", "removes"),
 ];
 
+/// Whether `store` holds a record of a leaf of the phase `phase_idx` of `app`.
+/// In a removes phase every record is one, and all are empty: a sync or rewind
+/// deletes those of the leaves it drops. In an adds phase both leave an empty
+/// record for a dropped leaf, which does not count.
+pub fn holds_phase_record(
+    store: &dyn HypergraphStore,
+    app: &[u8; 32],
+    phase_idx: usize,
+) -> Result<bool> {
+    let shard = ShardKey {
+        l1: crate::addressing::get_bloom_filter_indices(app, 256, 3),
+        l2: *app,
+    };
+    let (set, kind) = PHASE_STR[phase_idx];
+    let mut after = None;
+    loop {
+        let limits = quil_types::store::VertexPageLimits {
+            max_entries: 64,
+            max_bytes: usize::MAX,
+        };
+        let page =
+            store.page_vertex_underlying_fixed(set, kind, &shard, app, after.as_ref(), limits)?;
+        let removes = phase_idx % 2 == 1;
+        if page
+            .entries
+            .iter()
+            .any(|(_, blob)| removes || !blob.is_empty())
+        {
+            return Ok(true);
+        }
+        after = page.entries.last().map(|(address, _)| *address);
+        if !page.has_more || after.is_none() {
+            return Ok(false);
+        }
+    }
+}
+
 /// Bound the readable data held by one sync write batch. A large bootstrap
 /// commits several batches, each with its leaves and blobs in one transaction.
 pub const MAX_SYNC_CHUNK_BYTES: usize = 64 * 1024 * 1024;
@@ -5810,7 +5847,7 @@ impl HypergraphCrdt {
         let _guard = self.commit_lock.lock().map_err(|_| poisoned("commit"))?;
         let mut finished = Vec::new();
         for (phase_idx, version) in self.orphaned_phase_heads(&app)? {
-            if self.holds_phase_record(&app, phase_idx)? {
+            if holds_phase_record(self.store.as_ref(), &app, phase_idx)? {
                 continue;
             }
             if finished.is_empty() {
@@ -5823,43 +5860,20 @@ impl HypergraphCrdt {
         Ok(finished)
     }
 
-    /// Whether the store holds a record of a leaf of the phase `phase_idx` of
-    /// `app`. In a removes phase every record is one, and all are empty: a
-    /// sync or rewind deletes those of the leaves it drops. In an adds phase
-    /// both leave an empty record for a dropped leaf, which does not count.
-    fn holds_phase_record(&self, app: &[u8; 32], phase_idx: usize) -> Result<bool> {
-        let shard = ShardKey {
-            l1: crate::addressing::get_bloom_filter_indices(app, 256, 3),
-            l2: *app,
-        };
-        let (set, kind) = PHASE_STR[phase_idx];
-        let mut after = None;
-        loop {
-            let limits = quil_types::store::VertexPageLimits {
-                max_entries: 64,
-                max_bytes: usize::MAX,
-            };
-            let page = self.store.page_vertex_underlying_fixed(
-                set,
-                kind,
-                &shard,
-                app,
-                after.as_ref(),
-                limits,
-            )?;
-            let removes = phase_idx % 2 == 1;
-            if page
-                .entries
-                .iter()
-                .any(|(_, blob)| removes || !blob.is_empty())
-            {
-                return Ok(true);
-            }
-            after = page.entries.last().map(|(address, _)| *address);
-            if !page.has_more || after.is_none() {
-                return Ok(false);
+    /// The phases of the single-shard tree `shard_id` (a 32-byte application
+    /// address) whose tree is lost: its marker and a record of its leaves are
+    /// there, but no key of it ([`Self::finish_stopped_phase_resets`]).
+    pub fn lost_phase_trees(&self, shard_id: &[u8]) -> Result<Vec<usize>> {
+        let app: [u8; 32] = shard_id.try_into().map_err(|_| {
+            QuilError::InvalidArgument("a lost phase tree needs a 32-byte shard".into())
+        })?;
+        let mut lost = Vec::new();
+        for (phase_idx, _) in self.orphaned_phase_heads(&app)? {
+            if holds_phase_record(self.store.as_ref(), &app, phase_idx)? {
+                lost.push(phase_idx);
             }
         }
+        Ok(lost)
     }
 
     pub fn current_forest_phase_root(&self, shard_id: &[u8], phase_idx: usize) -> Result<[u8; 32]> {

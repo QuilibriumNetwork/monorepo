@@ -213,6 +213,65 @@ fn overlay_fold_merges_versions_and_tombstones_without_changing_primary() {
     assert!(store.new_transaction(false).is_err());
 }
 
+/// Removals a split application's live commits wrote, their tree lost to a
+/// conversion that stopped: a worker builds it from the records as the
+/// archives' fold at the cutover does, not with the sizes live commits write.
+#[test]
+fn a_removes_tree_built_from_records_is_the_archives() {
+    let phase = Phase::VertexRemoves;
+    let root = |forest: &Forest, app: &[u8; 32]| {
+        let head = forest.read_head_version(app, phase).unwrap().unwrap();
+        forest.app_subtree_root(app, phase, head, &[]).unwrap()
+    };
+    // The records of live commits; their trees stay in `forest`.
+    let live = |fixture: &Fixture, forest: Forest, unified: bool| {
+        let crdt = quil_hypergraph::HypergraphCrdt::new(
+            Arc::new(RocksHypergraphStore::new(fixture.db.inner())),
+            Arc::new(quil_hypergraph::testing::StubProver),
+        );
+        crdt.set_forest(forest);
+        crdt.set_app_shard_prefixes(fixture.shard.l2, vec![vec![0], vec![1]]);
+        crdt.set_unified_tree(unified);
+        let at = |n| quil_hypergraph::Location {
+            app_address: fixture.shard.l2,
+            data_address: [n; 32],
+        };
+        for n in [1, 2, 0x81] {
+            crdt.add_vertex(&at(n), &blob(&[n; 40])).unwrap();
+        }
+        crdt.commit(1).unwrap();
+        for n in [1, 0x81] {
+            crdt.remove_vertex(&at(n)).unwrap();
+        }
+        crdt.commit(2).unwrap();
+    };
+    let own = |fixture: &Fixture| {
+        Forest::with_namespace(fixture.db.inner(), quil_store::FOREST_NAMESPACE)
+    };
+
+    let unified = Fixture::new();
+    live(&unified, own(&unified), true);
+    let sized = root(&own(&unified), &unified.shard.l2);
+
+    // An in-memory forest keeps no head, so the worker's tree has its own store.
+    let (fixture, trees) = (Fixture::new(), Fixture::new());
+    let (app, archive, worker) = (fixture.shard.l2, own(&fixture), own(&trees));
+    live(&fixture, Forest::in_memory(), false);
+    run_unified_consolidation(&fixture.store, &archive, &fixture.shards, 2, 256).unwrap();
+    crate::convert_phases_at_versions(&fixture.store, &worker, &fixture.shard, [9; 4], &[phase])
+        .unwrap();
+    assert_eq!(
+        root(&worker, &app),
+        root(&archive, &app),
+        "REMOVES-TREE-NOT-THE-ARCHIVES"
+    );
+    assert_ne!(
+        root(&worker, &app),
+        sized,
+        "premise: a live commit writes the removed size"
+    );
+}
+
 #[test]
 fn overlay_fold_rejects_foreign_providers_and_resource_exhaustion() {
     let fixture = Fixture::new();
