@@ -8341,8 +8341,18 @@ impl AppConsensusEngine {
     /// `reason`. One that only GLOBAL's state not being ready ended, which
     /// its reason names, is no failure: it is requested again by the first
     /// start check that finds that state. Attempts that keep ending so for
-    /// [`GLOBAL_WAIT_OVERDUE`] are warned about.
+    /// [`GLOBAL_WAIT_OVERDUE`] are warned about. One that ends with no
+    /// re-anchor owed any more counts for none: a later one starts afresh.
     fn end_failed_reanchor(&mut self, reason: &str, now: std::time::Instant) {
+        if self.fence_reanchor.owed().is_none() {
+            debug!(
+                core_id = self.core_id,
+                filter = hex::encode(&self.filter),
+                reason,
+                "an attempt of a shard re-anchor no longer owed ended"
+            );
+            return;
+        }
         if global_state_not_ready(&QuilError::ExecutionUnavailable(reason.into())) {
             if let Some((attempts, waited)) = self.fence_reanchor.withdraw(now) {
                 warn!(core_id = self.core_id, filter = hex::encode(&self.filter), attempts,

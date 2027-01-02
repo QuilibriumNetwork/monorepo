@@ -2799,6 +2799,44 @@ async fn reanchor_attempts_given_back_again_and_again_are_warned_about() {
     stop(engine).await;
 }
 
+/// The sync of a re-anchor may end, for GLOBAL's state or otherwise, after
+/// the re-anchor is no longer owed. That end is none of the next
+/// re-anchor's: its own first wait is expected, and it has not failed yet.
+#[tokio::test]
+async fn an_attempt_that_ends_with_no_reanchor_owed_is_not_counted() {
+    use crate::prover_tree_syncer::REANCHOR_UNAVAILABLE;
+    use quil_execution::global_intrinsic::handoff::GLOBAL_SYNC_IN_PROGRESS;
+    let _policy = install_policy(quil_types::consensus::LegacyHistory::Migrate);
+    let past = at_committed_tip(true);
+    let (mut engine, _base) = restarted_owing(&past).await;
+    let owed = engine.fence_reanchor.marker;
+    let logs = CapturedLogs::default();
+    let _guard = logs.install();
+    let start = std::time::Instant::now();
+    engine.request_fence_reanchor(start);
+    assert!(engine.fence_reanchor.take_attempt(start), "unowed_setup");
+    engine.finish_reanchor(start);
+    engine.end_failed_reanchor(GLOBAL_SYNC_IN_PROGRESS, start);
+
+    engine.fence_reanchor.marker = owed;
+    let later = start + GLOBAL_WAIT_OVERDUE;
+    engine.end_failed_reanchor(GLOBAL_SYNC_IN_PROGRESS, later);
+    let lines = logs.lines_with(REANCHOR_KEEPS_WAITING);
+    assert!(lines.is_empty(), "unowed_is_not_given_back: {lines:?}");
+    // The wait of the re-anchor owed now is still warned about.
+    engine.end_failed_reanchor(GLOBAL_SYNC_IN_PROGRESS, later + GLOBAL_WAIT_OVERDUE);
+    let lines = logs.lines_with(REANCHOR_KEEPS_WAITING);
+    assert!(
+        lines.len() == 1 && lines[0].contains("attempts=2"),
+        "owed_is_given_back: {lines:?}"
+    );
+
+    engine.finish_reanchor(later);
+    engine.end_failed_reanchor(REANCHOR_UNAVAILABLE, later);
+    assert_eq!(engine.fence_reanchor.failures, 0, "unowed_is_no_failure");
+    stop(engine).await;
+}
+
 /// An attempt of the owed re-anchor that only a GLOBAL sync kept from its
 /// anchor counts as no failure and is asked for again at once; one an
 /// archive failed keeps its interval.
