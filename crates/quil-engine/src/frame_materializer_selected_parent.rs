@@ -434,6 +434,52 @@ impl WriteExcess {
     }
 }
 
+/// What one write trial's line reports besides its proof.
+#[derive(Default)]
+struct TrialLog {
+    capture: Duration,
+    store: Duration,
+    execution: Duration,
+    usage: Duration,
+    release: Duration,
+    /// What the trial added; `None` when it ended before that was read.
+    delta_bytes: Option<usize>,
+    delta_entries: Option<usize>,
+    /// Its execution failed for no limit; a warning of its own says why.
+    unmeasured: bool,
+}
+
+impl TrialLog {
+    /// How the trial that ended in `trial` judged its frame, and what the
+    /// leader does with it.
+    fn verdict(&self, trial: &WriteTrial) -> &'static str {
+        match trial {
+            WriteTrial::Fits if self.unmeasured => "not measured: proposed as proved",
+            WriteTrial::Fits => "fits: proposed as proved",
+            WriteTrial::Unverified { .. } => {
+                "a proof in it is not verified here: proved again without it"
+            }
+            WriteTrial::Excess(excess) if excess.fits.is_none() => {
+                "refused by a limit or not readable: proved again with fewer messages"
+            }
+            WriteTrial::Excess(excess) if excess.stopped_any() => {
+                "some messages stopped: proved again with those that fit"
+            }
+            WriteTrial::Excess(_) => "over one frame's limits: proved again with fewer messages",
+        }
+    }
+}
+
+/// What an operator does about a trial that held a proposal back for
+/// `trial_ms`, where a frame is due every `target_ms`.
+pub(super) fn trial_check(trial_ms: u64, target_ms: u64) -> &'static str {
+    if trial_ms.saturating_mul(5) > target_ms {
+        "this trial took over a fifth of the frame target: if most do, check this node's CPU load and its store's drive; if both are idle, report this line"
+    } else {
+        "no action: this trial took at most a fifth of the frame target"
+    }
+}
+
 /// The positions in `weights`, ascending, whose sum stays within `share` of
 /// the total, each taken in order when it still fits: one that does not
 /// keeps no later one out. Never `left_out`, nor one of unknown weight. When
@@ -972,9 +1018,13 @@ impl PreparedGlobalParent {
             .as_ref()
             .ok_or_else(|| unavailable("selected GLOBAL parent missing header"))?;
         let parent = self.context.parent.as_ref().to_vec();
-        let prove =
-            || leader.prove_next_state(self.context.view, filter, header.frame_number, &parent);
-        let mut state = prove()?;
+        let prove = || {
+            let started = Instant::now();
+            leader
+                .prove_next_state(self.context.view, filter, header.frame_number, &parent)
+                .map(|state| (state, started.elapsed()))
+        };
+        let (mut state, mut proved) = prove()?;
         // Members execute this frame only as the parent of the next one, so
         // a frame past one frame's write budget is caught here or nowhere.
         for proof in 1..MAX_PROPOSAL_PROOFS {
@@ -988,7 +1038,7 @@ impl PreparedGlobalParent {
                 .iter()
                 .map(|bundle| canonical_request(bundle, header.frame_number + 1))
                 .collect();
-            let excess = match self.write_trial(&frame) {
+            let excess = match self.write_trial(&frame, proof, proved) {
                 WriteTrial::Fits => {
                     if proof == 1 {
                         self.trim_halvings.store(0, Ordering::Relaxed);
@@ -1015,7 +1065,7 @@ impl PreparedGlobalParent {
                     }
                     leader.carry_only(kept.iter().map(|&at| messages[at].as_slice()));
                     self.check()?;
-                    state = prove()?;
+                    (state, proved) = prove()?;
                     continue;
                 }
             };
@@ -1079,7 +1129,7 @@ impl PreparedGlobalParent {
             );
             leader.carry_only(kept.iter().map(|&at| messages[at].as_slice()));
             self.check()?;
-            state = prove()?;
+            (state, proved) = prove()?;
             if fits_as_executed {
                 break;
             }
@@ -1160,11 +1210,59 @@ impl PreparedGlobalParent {
     /// Measured above the executed ancestry, the delta leaves out rewrites
     /// of keys it holds, which [`TRIM_MARGIN`] covers. Any cap that refuses
     /// the trial refuses the frame to members executing it as a parent.
-    /// Its messages may cost it [`GlobalParentLimits::trial_budget`].
-    fn write_trial(&self, frame: &GlobalFrame) -> WriteTrial {
-        let budget = self.limits.branch.execution.state.overlay;
+    /// Its messages may cost it [`GlobalParentLimits::trial_budget`]. Each
+    /// trial logs its stage times beside `proved`, the time its `proof` took.
+    fn write_trial(&self, frame: &GlobalFrame, proof: usize, proved: Duration) -> WriteTrial {
+        let started = Instant::now();
+        let mut log = TrialLog::default();
         let before = self.branch.storage_usage();
+        log.usage = started.elapsed();
+        let mark = Instant::now();
         let mut trial = self.branch.capture_child(self.limits.ancestry_branch());
+        log.capture = mark.elapsed();
+        let verdict = self.run_trial(frame, &mut trial, before, &mut log);
+        let mark = Instant::now();
+        drop(trial);
+        log.release = mark.elapsed();
+        let budget = self.limits.branch.execution.state.overlay;
+        let number = frame.header.as_ref().map_or(0, |h| h.frame_number);
+        let target_ms = quil_types::consensus::ideal_frame_time_ms_at(number);
+        let ms = |time: Duration| time.as_millis() as u64;
+        let trial_ms = ms(started.elapsed());
+        tracing::info!(
+            frame = number,
+            rank = self.context.view,
+            proof,
+            carried = frame.requests.len(),
+            prove_ms = ms(proved),
+            trial_ms,
+            frame_target_ms = target_ms,
+            capture_ms = ms(log.capture),
+            store_ms = ms(log.store),
+            execution_ms = ms(log.execution),
+            usage_ms = ms(log.usage),
+            release_ms = ms(log.release),
+            delta_bytes = log.delta_bytes,
+            max_delta_bytes = budget.max_delta_bytes,
+            delta_entries = log.delta_entries,
+            max_delta_entries = budget.max_delta_entries,
+            verdict = log.verdict(&verdict),
+            check = trial_check(trial_ms, target_ms),
+            "GLOBAL proposal write trial timed: this leader's proposal waited for it",
+        );
+        verdict
+    }
+
+    /// [`Self::write_trial`] by `trial`, a child that adds to `before`; its
+    /// stage times and what it added go to `log`.
+    fn run_trial(
+        &self,
+        frame: &GlobalFrame,
+        trial: &mut Result<MaterializerBranch>,
+        before: quil_forest::OverlayStats,
+        log: &mut TrialLog,
+    ) -> WriteTrial {
+        let budget = self.limits.branch.execution.state.overlay;
         let limit = Arc::new(
             TrialLimit::new(
                 self.limits
@@ -1173,7 +1271,7 @@ impl PreparedGlobalParent {
             )
             .riding_last(self.riding_last(frame)),
         );
-        if let Ok(trial) = &trial {
+        if let Ok(trial) = &*trial {
             trial
                 .execution()
                 .manager()
@@ -1194,17 +1292,21 @@ impl PreparedGlobalParent {
                 self.set_aside_oversized(frame);
                 return Err("GLOBAL proposal is over the frame byte limit".into());
             }
+            let mark = Instant::now();
             let clock = trial.execution().clock_store().clone();
             let txn = clock.new_transaction(false).map_err(|e| e.to_string())?;
             clock
                 .put_global_clock_frame(frame, txn.as_ref())
                 .map_err(|e| e.to_string())?;
             txn.commit().map_err(|e| e.to_string())?;
+            log.store = mark.elapsed();
+            let mark = Instant::now();
             let _scope = quil_execution::manager::cached_only_scope();
             let executed = trial.materialize(frame).map_err(|e| {
                 unverified = quil_execution::manager::is_not_verified_here_yet(&e);
                 e.to_string()
             });
+            log.execution = mark.elapsed();
             #[cfg(test)]
             trial_fault::raise()?;
             executed
@@ -1221,9 +1323,11 @@ impl PreparedGlobalParent {
                 stopped,
             };
         }
+        let mark = Instant::now();
         let after = trial.as_ref().map_or(before, |trial| trial.storage_usage());
         let delta_bytes = after.delta_bytes.saturating_sub(before.delta_bytes);
         let delta_entries = after.delta_entries.saturating_sub(before.delta_entries);
+        (log.delta_bytes, log.delta_entries) = (Some(delta_bytes), Some(delta_entries));
         // One frame's metadata cap holds only here: members execute an
         // ancestor under `max_ancestors` times that, which this keeps enough.
         let state = self.limits.branch.execution.state;
@@ -1238,6 +1342,7 @@ impl PreparedGlobalParent {
                 .crdt()
                 .execution_metadata_usage()
         });
+        log.usage += mark.elapsed();
         let unread = metadata.as_ref().err().map(ToString::to_string);
         let metadata = metadata.unwrap_or_default();
         let metadata_fit = (state.max_metadata_entries as f64 / metadata.entries.max(1) as f64)
@@ -1268,6 +1373,7 @@ impl PreparedGlobalParent {
                 (None, error, by_entries)
             }
             Err(error) => {
+                log.unmeasured = true;
                 if let Some(since_last) =
                     crate::bounded_warn::due("GLOBAL proposal write trial failed", &[], &[])
                 {

@@ -2695,7 +2695,19 @@ fn a_proposal_past_one_frames_write_budget_is_trimmed_and_defers_the_rest() {
     );
     let cap = (fitting + full_writes) / 2;
 
-    let trimmed = proposed_frame(&rig, &Arc::new(capped_executor(&rig, cap)), &parent);
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let trimmed = {
+        let _logs = logs.install();
+        proposed_frame(&rig, &Arc::new(capped_executor(&rig, cap)), &parent)
+    };
+    let trials = logs.lines_with(TRIAL_TIMED);
+    assert!(
+        trials
+            .first()
+            .is_some_and(|line| line.contains("proof=1")
+                && line.contains("proved again with fewer messages")),
+        "TRIAL-OVER: a frame past the budget logs that verdict: {trials:?}"
+    );
     eprintln!(
         "REACH capped proposal proved, carrying {}",
         trimmed.requests.len()
@@ -2721,6 +2733,131 @@ fn a_proposal_past_one_frames_write_budget_is_trimmed_and_defers_the_rest() {
 /// The most deploys a bundle carries, beside the claim that pays them, and
 /// still rides a proposal in its turn; one of more goes last.
 const IN_TURN: usize = 15;
+
+/// The numeric fields of a captured log line, by name.
+fn numeric_fields(line: &str) -> std::collections::HashMap<String, u128> {
+    line.split_whitespace()
+        .filter_map(|word| word.split_once('='))
+        .filter_map(|(k, v)| Some((k.to_owned(), v.parse().ok()?)))
+        .collect()
+}
+
+/// The line each of a leader's write trials logs.
+const TRIAL_TIMED: &str = "GLOBAL proposal write trial timed";
+
+/// A leader logs each write trial its proposal waits for in one line: its
+/// stages, its delta against the budget and its verdict beside the time of
+/// the proof it follows. The proposed bytes are the same where nothing logs.
+#[test]
+fn a_proposal_write_trial_logs_its_stages_and_leaves_the_frame_alone() {
+    let rig = Rig::paying();
+    let parent = rig.deploy();
+    rig.put(&parent);
+    let raw = paid_request(&rig);
+    assert!(rig.collector.add_message(1, raw.clone()));
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    let logged = {
+        let _logs = logs.install();
+        proposed_frame(&rig, &rig.executor, &parent)
+    };
+    let mut quiet =
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            proposed_frame(&rig, &rig.executor, &parent)
+        });
+    // The two were proved at two moments: the only fields read from a clock.
+    let (at, header) = (
+        logged.header.as_ref().unwrap(),
+        quiet.header.as_mut().unwrap(),
+    );
+    (header.timestamp, header.difficulty) = (at.timestamp, at.difficulty);
+    let bytes = |frame| crate::consensus_wire::encode_global_frame(frame).unwrap();
+    assert!(
+        bytes(&logged) == bytes(&quiet),
+        "TRIAL-FRAME: the logged write trial changed the proposed frame"
+    );
+    assert_eq!(carried(&logged.requests), vec![raw], "premise: it rides");
+    let lines = logs.lines_with(TRIAL_TIMED);
+    assert_eq!(
+        lines.len(),
+        1,
+        "TRIAL-LINE: one carried proof logs one trial line: {lines:?}"
+    );
+    let line = &lines[0];
+    assert!(
+        line.contains("verdict=\"fits: proposed as proved\""),
+        "TRIAL-VERDICT: a frame that fits logs its verdict: {line}"
+    );
+    let fields = numeric_fields(line);
+    let field = |name: &str| {
+        *fields
+            .get(name)
+            .unwrap_or_else(|| panic!("TRIAL-FIELD: no {name} in {line}"))
+    };
+    assert_eq!(field("frame"), 2, "{line}");
+    assert_eq!(field("proof"), 1, "{line}");
+    assert_eq!(field("carried"), 1, "{line}");
+    assert!(field("delta_bytes") > 0, "{line}");
+    assert!(field("delta_bytes") <= field("max_delta_bytes"), "{line}");
+    assert!(
+        field("delta_entries") <= field("max_delta_entries"),
+        "{line}"
+    );
+    let _ = field("prove_ms");
+    let stages: u128 = [
+        "capture_ms",
+        "store_ms",
+        "execution_ms",
+        "usage_ms",
+        "release_ms",
+    ]
+    .iter()
+    .map(|name| field(name))
+    .sum();
+    assert!(
+        stages <= field("trial_ms"),
+        "the stages fall within the trial: {line}"
+    );
+    assert_eq!(
+        line.contains("over a fifth of the frame target"),
+        field("trial_ms") * 5 > field("frame_target_ms"),
+        "TRIAL-CHECK: the line misjudges its trial's time: {line}"
+    );
+}
+
+/// A trial's line tells its operator to look once it took over a fifth of the
+/// frame target, and not before.
+#[test]
+fn a_write_trial_over_a_fifth_of_the_frame_target_says_so() {
+    use crate::frame_materializer::selected_parent::trial_check;
+    assert!(trial_check(2_000, 10_000).starts_with("no action"));
+    assert!(
+        trial_check(2_001, 10_000).contains("over a fifth of the frame target"),
+        "TRIAL-FIFTH: a slow trial's line asks for no check"
+    );
+}
+
+/// A trial that fails for no limit measured nothing, and its line does not
+/// claim that the frame fits.
+#[test]
+fn a_failed_write_trial_is_logged_as_not_measured() {
+    use crate::frame_materializer::selected_parent::trial_fault;
+    let rig = Rig::paying();
+    let parent = rig.deploy();
+    rig.put(&parent);
+    assert!(rig.collector.add_message(1, paid_request(&rig)));
+    let logs = crate::outage::test_logs::CapturedLogs::default();
+    trial_fault::set(Some("planted trial fault"));
+    {
+        let _logs = logs.install();
+        proposed_frame(&rig, &rig.executor, &parent);
+    }
+    trial_fault::set(None);
+    let lines = logs.lines_with(TRIAL_TIMED);
+    assert!(
+        lines.len() == 1 && lines[0].contains("verdict=\"not measured: proposed as proved\""),
+        "TRIAL-UNMEASURED: a failed trial's line claims a measurement: {lines:?}"
+    );
+}
 
 /// A rig whose genesis pays for each of `bundles`, and those bundles as
 /// its mempool takes them. A bundle is the lengths of its deploys' names.
