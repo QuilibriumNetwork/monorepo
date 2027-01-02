@@ -893,6 +893,11 @@ impl GlobalSeamProposer {
         self
     }
 
+    /// Where the published frame's line learns what this node did in a view.
+    fn turns(&self) -> Option<&crate::global_turn::GlobalTurns> {
+        self.finalizer.as_ref()?.turns()
+    }
+
     #[cfg(test)]
     pub(crate) fn with_unheld_patience(mut self, patience: std::time::Duration) -> Self {
         self.unheld_patience = patience;
@@ -1361,6 +1366,7 @@ impl GlobalProposer for GlobalSeamProposer {
             }
         };
         executor.settle_proposals(&prepared);
+        crate::global_turn::start_proofs();
         let state = prepared.prove(&self.filter)
             .inspect_err(|error| if let Some(attempts) = crate::bounded_warn::due("private GLOBAL proposal failed", &[], &[]) {
                 tracing::warn!(attempts, view = context.view, %error, "private GLOBAL proposal failed");
@@ -1423,6 +1429,11 @@ impl GlobalProposer for GlobalSeamProposer {
         if let Ok(routed) = executor.routed_bundles(&frame) {
             executor.note_proposal(context.view, (header.frame_number, digest), &routed, true);
         }
+        if let Some(turns) = self.turns() {
+            let proving = crate::global_turn::take_proofs();
+            let now = std::time::Instant::now();
+            turns.proposed(context.view, now - started, proving, now);
+        }
         // One line per leader turn this node wins; the other members vote.
         tracing::info!(
             view = context.view,
@@ -1463,6 +1474,9 @@ impl GlobalProposer for GlobalSeamProposer {
         };
         if !executor.accepts_context(context) || !executor.binds_clock(self.clock_store.as_ref()) {
             return Ok(false);
+        }
+        if let Some(turns) = self.turns() {
+            turns.voting(context.view, std::time::Instant::now());
         }
         if executor.busy() {
             return Err(self.defer_vote(context.view, Deferral::OwnExecution).into());
@@ -2250,6 +2264,10 @@ impl GlobalSeamFinalizer {
         self
     }
 
+    fn turns(&self) -> Option<&crate::global_turn::GlobalTurns> {
+        self.pipeline.as_ref().map(|pipeline| pipeline.turns())
+    }
+
     /// The checks made so far for the certificate now reported, whose body is
     /// `body`.
     fn take_checks(&self, body: Option<&[u8]>) -> BodyChecks {
@@ -2321,6 +2339,9 @@ impl GlobalSeamFinalizer {
             return;
         }
         checks.frame = Some(header.frame_number);
+        if let Some(turns) = self.turns() {
+            turns.certified(view, bytes.len());
+        }
         let stored = timed_write(
             "notarized GLOBAL candidate",
             header.frame_number,
@@ -2339,6 +2360,12 @@ impl GlobalSeamFinalizer {
 }
 
 impl FrameFinalizer for GlobalSeamFinalizer {
+    fn on_votes(&self, view: u64, quorum: bool) {
+        if let Some(turns) = self.turns() {
+            turns.votes(view, quorum, std::time::Instant::now());
+        }
+    }
+
     fn on_notarized(&self, view: u64, digest: Digest, bytes: Option<Vec<u8>>) {
         let mut checks = self.take_checks(bytes.as_deref());
         if let Some(bytes) = bytes {
@@ -2506,6 +2533,9 @@ impl GlobalSeamFinalizer {
                 return false;
             }
             checks.frame = Some(h.frame_number);
+            if let Some(turns) = self.turns() {
+                turns.certified(view, bytes.len());
+            }
         }
         // Attach the simplex FINALIZATION cert to the frame header so followers
         // can verify this CW-finalized global frame against the fixed global

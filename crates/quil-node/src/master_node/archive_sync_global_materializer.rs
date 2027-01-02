@@ -444,7 +444,7 @@ impl GlobalMaterializer {
                                     cf.rank_epoch(),
                                 );
                                 if let Some(pipeline) = pipeline.as_ref() {
-                                    if pipeline.finish_legacy(&frame) {
+                                    if pipeline.finish_canonical(&frame, Some(&result)) {
                                         pipeline.announce(&frame);
                                     }
                                 }

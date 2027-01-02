@@ -28,6 +28,7 @@ use crate::frame_materializer::{
     GlobalFinalizationAttempt, GlobalParentExecutor, TentativeFrameResult,
 };
 use crate::frame_validator::GlobalFrameVerifier;
+use crate::global_turn::{GlobalTurns, Publication, TurnLine};
 use crate::legacy_publications::{LegacyFrame, LegacyPublications};
 
 /// Gossip is skipped for a finalized frame whose encoding exceeds this. The
@@ -301,6 +302,8 @@ pub struct GlobalFinalizationPipeline {
     limits: GlobalFinalizationLimits,
     state: Mutex<State>,
     sequenced_ingest: Option<SequencedIngest>,
+    /// What this node saw of the views whose frames are not published yet.
+    turns: GlobalTurns,
 }
 
 impl GlobalFinalizationPipeline {
@@ -319,6 +322,21 @@ impl GlobalFinalizationPipeline {
             limits,
             state: Mutex::new(State::default()),
             sequenced_ingest: None,
+            turns: GlobalTurns::default(),
+        }
+    }
+
+    pub(crate) fn turns(&self) -> &GlobalTurns {
+        &self.turns
+    }
+
+    /// The one line of a finalized frame, once it is executed here.
+    fn log_turn(&self, frame: &GlobalFrame, publication: Publication, what: &'static str) {
+        let view = frame.header.as_ref().map_or(0, |h| h.rank);
+        let turn = self.turns.take(view);
+        let local = &self.announcer.local_prover_address;
+        if let Some(line) = TurnLine::of(frame, turn, local, publication) {
+            line.log(what);
         }
     }
 
@@ -538,6 +556,28 @@ impl GlobalFinalizationPipeline {
     /// The legacy materializer completed `frame`. True when it is the queued
     /// consensus finalization at that height, which the caller then announces.
     pub fn finish_legacy(&self, frame: &GlobalFrame) -> bool {
+        self.finish_canonical(frame, None)
+    }
+
+    /// [`Self::finish_legacy`], with the `result` of an atomic publication of
+    /// the canonical record.
+    pub fn finish_canonical(
+        &self,
+        frame: &GlobalFrame,
+        result: Option<&TentativeFrameResult>,
+    ) -> bool {
+        let finalized = self.end_canonical(frame);
+        if finalized {
+            self.log_turn(
+                frame,
+                result.map(Publication::from).unwrap_or_default(),
+                "GLOBAL frame executed from its canonical record",
+            );
+        }
+        finalized
+    }
+
+    fn end_canonical(&self, frame: &GlobalFrame) -> bool {
         let Some(header) = frame.header.as_ref() else {
             return false;
         };
@@ -659,11 +699,10 @@ impl GlobalFinalizationPipeline {
         match attempt {
             GlobalFinalizationAttempt::Published(result) => {
                 self.finish(next, "published");
-                tracing::info!(
-                    frame = next,
-                    processed = result.processed,
-                    skipped = result.skipped,
-                    "GLOBAL frame published atomically"
+                self.log_turn(
+                    &frame,
+                    Publication::from(&result),
+                    "GLOBAL frame published atomically",
                 );
                 FinalizationStep::Published { frame, result }
             }

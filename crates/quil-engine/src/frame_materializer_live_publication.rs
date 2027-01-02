@@ -151,7 +151,18 @@ impl FrameMaterializer {
             }
             // Committed: an attempt that failed before here counted only
             // as abandoned.
-            if let Some(execution) = published.execution.take() {
+            let execution = published.execution.take();
+            published.times = crate::global_turn::PublicationTimes {
+                execute_ms: timing.step_ms("execute frame"),
+                publish_ms: timing
+                    .step_ms("prepare snapshot")
+                    .zip(timing.step_ms("publish"))
+                    .map(|(prepare, commit)| prepare + commit),
+                reward_ms: execution
+                    .as_ref()
+                    .and_then(|execution| execution.section_ms("rewards")),
+            };
+            if let Some(execution) = execution {
                 execution.completed();
             }
             // Left out of the branch's own completion: a branch may be

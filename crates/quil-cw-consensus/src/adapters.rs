@@ -1694,6 +1694,11 @@ pub trait FrameFinalizer: Send + Sync + 'static {
     /// A frame was NOTARIZED (2-phase candidate). Write it as a candidate so a
     /// later `propose` can build on this uncommitted tip.
     fn on_notarized(&self, view: u64, digest: Digest, bytes: Option<Vec<u8>>);
+    /// A member's vote to notarize `view`'s proposal arrived, or with `quorum`
+    /// its notarization or finalization certificate. Called for each, before
+    /// the certificate's body is checked, so it must return at once. After a
+    /// restart the journal's votes and certificates are reported again.
+    fn on_votes(&self, _view: u64, _quorum: bool) {}
     /// A frame was FINALIZED (committed). Materialize + persist + rewards/lifecycle.
     /// `cert` is the serialized simplex finalization certificate (proposal +
     /// Falcon quorum cert) — carried so the finalizer can attach it to a coverage
@@ -3330,6 +3335,7 @@ impl<Fin: FrameFinalizer> Reporter for FalconReporter<Fin> {
             Activity::Notarization(n) => {
                 let digest = n.proposal.payload;
                 let view: u64 = n.proposal.round.view().get();
+                self.finalizer.on_votes(view, true);
                 if let Some(late) = self.late.as_ref() {
                     late.notarized(view, std::time::Instant::now());
                 }
@@ -3347,6 +3353,7 @@ impl<Fin: FrameFinalizer> Reporter for FalconReporter<Fin> {
             Activity::Finalization(f) => {
                 let digest = f.proposal.payload;
                 let view: u64 = f.proposal.round.view().get();
+                self.finalizer.on_votes(view, true);
                 // Before the finalizer can hand the certificate to the
                 // engine, which asks for its window.
                 if let Some(late) = self.late.as_ref() {
@@ -3372,6 +3379,10 @@ impl<Fin: FrameFinalizer> Reporter for FalconReporter<Fin> {
             | Activity::ConflictingFinalize(_)
             | Activity::NullifyFinalize(_) => {
                 self.finalizer.on_equivocation(0);
+            }
+            Activity::Notarize(vote) => {
+                self.finalizer
+                    .on_votes(vote.proposal.round.view().get(), false);
             }
             // Each member's first finalize vote of a view, unverified: one
             // that missed the certificate can still sign the copy published

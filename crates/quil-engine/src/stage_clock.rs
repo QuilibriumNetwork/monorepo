@@ -269,6 +269,12 @@ impl StageClock {
         clock
     }
 
+    /// How long the closed step `name` took, if the work reached it.
+    pub(crate) fn step_ms(&self, name: &str) -> Option<u64> {
+        let (_, ms) = self.steps.iter().find(|(step, _)| *step == name)?;
+        Some(*ms as u64)
+    }
+
     /// Close the step that ends now.
     pub(crate) fn mark(&mut self, step: &'static str) {
         let now = Instant::now();

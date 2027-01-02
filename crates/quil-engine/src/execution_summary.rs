@@ -692,6 +692,13 @@ impl PendingExecution {
         }
     }
 
+    /// Time the execution spent in `section`, if it entered it.
+    pub fn section_ms(&self, section: &str) -> Option<u64> {
+        let sections = &self.summary.as_ref()?.sections;
+        let (_, _, took) = sections.iter().find(|(name, _, _)| *name == section)?;
+        Some(took.as_millis() as u64)
+    }
+
     pub fn completed(mut self) {
         if let Some(summary) = self.summary.take() {
             observe_execution(self.frame, self.role, summary);

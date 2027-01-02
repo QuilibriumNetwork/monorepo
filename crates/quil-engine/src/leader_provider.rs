@@ -2877,7 +2877,9 @@ impl LeaderProvider<GlobalState> for GlobalLeaderProvider {
             difficulty as u32,
             prover_index_u8,
         )?;
-        crate::metrics::record_vdf_prove_duration(prove_start.elapsed().as_secs_f64());
+        let proving = prove_start.elapsed();
+        crate::metrics::record_vdf_prove_duration(proving.as_secs_f64());
+        crate::global_turn::note_proof(proving);
         clock.mark("vdf");
 
         // ------------------------------------------------------------------

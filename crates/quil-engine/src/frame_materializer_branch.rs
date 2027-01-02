@@ -110,6 +110,8 @@ pub struct TentativeFrameResult {
     pub(crate) proof_outcomes: Option<crate::proof_outcome_tally::ProofOutcomeTally>,
     /// A publication's execution, recorded once its batch commits.
     pub(crate) execution: Option<crate::execution_summary::PendingExecution>,
+    /// What a publication cost, known once its batch commits.
+    pub(crate) times: crate::global_turn::PublicationTimes,
 }
 
 /// No primary-store, notification or writable materializer handles are exposed.
@@ -329,6 +331,7 @@ impl MaterializerBranch {
             prover_ops: result.prover_ops,
             proof_outcomes: result.proof_outcomes,
             execution: result.execution,
+            times: Default::default(),
         })
     }
 }
