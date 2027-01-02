@@ -18,8 +18,9 @@ use super::{
     fh_r1_tests::{frame_carrying, open_crdt, single, Rig},
     first_archive, gap_backfill_pass, note_shard_info_failure, read_last_frame, records_to_fill,
     resume_execution, run_all_gap_backfill, run_record_only_backfill, run_state_jump,
-    LastFrameOfEpoch, LongWait, RecordWait, UnservedRecord, EXECUTION_GAP_PASS, FIRST_ARCHIVE,
-    LAST_FRAME_REFETCH, RUNTIME_GAP_CHECK, SHARD_INFO, START_WAIT, STATE_JUMP_RETRY_BACKOFF,
+    LastFrameOfEpoch, LongWait, RecordWait, StateClaim, StateWriter, UnservedRecord,
+    EXECUTION_GAP_PASS, FIRST_ARCHIVE, LAST_FRAME_REFETCH, RUNTIME_GAP_CHECK, SHARD_INFO,
+    START_WAIT, STATE_JUMP_RETRY_BACKOFF,
 };
 
 fn output(number: u64) -> Vec<u8> {
@@ -136,6 +137,11 @@ impl quil_rpc::FrameLookup for Shaped {
 
 /// Serves `peer` on the authenticated listener archives dial: its address.
 async fn serve(peer: impl quil_rpc::FrameLookup + 'static) -> String {
+    serve_service(quil_rpc::GlobalRpcServer::new(Arc::new(peer))).await
+}
+
+/// The same of a whole `service`.
+async fn serve_service(service: quil_rpc::GlobalRpcServer) -> String {
     let key = quil_p2p::generate_falcon_signing_key();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -151,7 +157,6 @@ async fn serve(peer: impl quil_rpc::FrameLookup + 'static) -> String {
         let stream = streams.recv().await?;
         Some((Ok::<_, std::io::Error>(stream), streams))
     });
-    let service = quil_rpc::GlobalRpcServer::new(Arc::new(peer));
     tokio::spawn(
         quil_rpc::pqnoise_channel::peer_server()
             .add_service(GlobalServiceServer::new(service))
@@ -1585,6 +1590,32 @@ async fn state_jump_checked(
     retry: bool,
     cancel: tokio_util::sync::CancellationToken,
 ) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
+    let claim = Default::default();
+    state_jump_claiming(
+        db,
+        shards,
+        pool,
+        validate,
+        inline_frames,
+        retry,
+        claim,
+        cancel,
+    )
+    .await
+}
+
+/// The same claiming the state through `claim`.
+#[allow(clippy::too_many_arguments)] // `run_state_jump`'s own, less what is fixed here.
+async fn state_jump_claiming(
+    db: Arc<quil_store::RocksDb>,
+    shards: Option<Arc<dyn quil_types::store::ShardsStore>>,
+    pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    validate: quil_rpc::frame_sync::FrameValidator,
+    inline_frames: crate::master_node::inline_frames::SharedInlineFrames,
+    retry: bool,
+    claim: StateClaim,
+    cancel: tokio_util::sync::CancellationToken,
+) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
     let clock = Arc::new(quil_store::RocksClockStore::new(db.inner()));
     let all = shards.is_some();
     let jumped = run_state_jump(
@@ -1600,10 +1631,331 @@ async fn state_jump_checked(
         all,
         false,
         retry,
+        claim,
         cancel,
     )
     .await;
     (clock, jumped)
+}
+
+/// An archive's boot jump on an empty store, claiming the state through
+/// `claim`, from a peer whose head `validate` checks.
+async fn archive_jump(
+    claim: &StateClaim,
+    validate: quil_rpc::frame_sync::FrameValidator,
+) -> (Arc<quil_store::RocksClockStore>, Option<u64>) {
+    let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+    let shards: Arc<dyn quil_types::store::ShardsStore> =
+        Arc::new(quil_store::RocksShardsStore::new(db.inner()));
+    let (pool, _) = shaped_pool(&[committed]).await;
+    let (frames, cancel) = Default::default();
+    let claim = claim.clone();
+    state_jump_claiming(
+        db,
+        Some(shards),
+        pool,
+        validate,
+        frames,
+        true,
+        claim,
+        cancel,
+    )
+    .await
+}
+
+// An archive executes GLOBAL frames on the state the boot jump replaces: once
+// it began, a jump that finds its peer late takes none of that peer's state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_jump_takes_nothing_once_execution_began() {
+    let claim = StateClaim::default();
+    let (_, jumped) = archive_jump(&claim, Arc::new(|_: &GlobalFrame| true)).await;
+    assert_eq!(jumped, Some(SHAPED_HEAD), "SETUP: an archive jumps");
+
+    let claim = StateClaim::default();
+    let cancel = Default::default();
+    assert!(claim.execution(std::time::Duration::ZERO, &cancel).await);
+    let (clock, jumped) = archive_jump(&claim, Arc::new(|_: &GlobalFrame| true)).await;
+    assert_eq!(
+        (jumped, clock.get_global_materialized_cursor()),
+        (None, None),
+        "JUMPED UNDER EXECUTION: the jump replaced the state frames execute on"
+    );
+    assert!(
+        clock.get_global_frame(SHAPED_HEAD).is_err(),
+        "JUMPED UNDER EXECUTION: the jump stored its peer's head"
+    );
+}
+
+// While a jump replaces the state no GLOBAL frame executes; once it ended,
+// whatever came of it, execution begins. Without any jump it begins after its
+// wait, as a network whose archives all start afresh has no peer to jump to.
+#[tokio::test(start_paused = true)]
+async fn execution_waits_for_a_state_jump() {
+    let wait = std::time::Duration::from_secs(30);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let claim = StateClaim::default();
+    let ends = claim.end_jump_on_drop();
+    assert!(claim.jump(), "SETUP: the jump claims the state");
+    let begins = claim.execution(wait, &cancel);
+    tokio::pin!(begins);
+    let early = tokio::time::timeout(wait * 20, &mut begins).await;
+    assert!(
+        early.is_err(),
+        "EXECUTED UNDER A JUMP: frame execution began while a jump replaced its state"
+    );
+    drop(ends);
+    assert!(begins.await, "EXECUTION HELD: the jump ended");
+    assert!(!claim.jump(), "EXECUTION BEGAN: no jump may start");
+
+    let started = tokio::time::Instant::now();
+    assert!(StateClaim::default().execution(wait, &cancel).await);
+    let waited = started.elapsed();
+    assert!(
+        waited >= wait && waited < wait * 2,
+        "NO JUMP: its wait alone, not {waited:?}"
+    );
+    let claim = StateClaim::default();
+    let _ends = claim.end_jump_on_drop();
+    assert!(claim.jump());
+    cancel.cancel();
+    assert!(
+        !claim.execution(wait, &cancel).await,
+        "a stop ends the wait"
+    );
+}
+
+/// A frame whose prover tree its [`Shaped`] peer does not hold.
+fn unserved(number: u64) -> GlobalFrame {
+    let mut frame = committed(number);
+    frame.header.as_mut().unwrap().prover_tree_commitment = vec![7; 32];
+    frame
+}
+
+// A jump whose peers cannot serve the state they commit to takes none of it:
+// it gives the state back after each pass, so frames execute and the jump
+// ends. One that took part of a state keeps it, until a pass completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_jump_that_took_nothing_lets_execution_begin() {
+    let limit = std::time::Duration::from_secs(60);
+    for (shape, took) in [(unserved as fn(u64) -> GlobalFrame, false), (bare, true)] {
+        let claim = StateClaim::default();
+        // Who had the state as each pass began, before it may claim it.
+        let (seen, mut passes) = tokio::sync::mpsc::unbounded_channel();
+        let at_pass = claim.clone();
+        let validate = Arc::new(move |_: &GlobalFrame| {
+            let _ = seen.send(*at_pass.0.borrow());
+            true
+        });
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let shards: Arc<dyn quil_types::store::ShardsStore> =
+            Arc::new(quil_store::RocksShardsStore::new(db.inner()));
+        let (pool, _) = shaped_pool(&[shape]).await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (jumps, stop) = (claim.clone(), cancel.clone());
+        let jump = tokio::spawn(async move {
+            let frames = Default::default();
+            state_jump_claiming(db, Some(shards), pool, validate, frames, true, jumps, stop).await
+        });
+        let first = tokio::time::timeout(limit, passes.recv()).await.unwrap();
+        assert_eq!(first, Some(StateWriter::Undecided), "SETUP: first pass");
+        let second = tokio::time::timeout(limit, passes.recv()).await.unwrap();
+        if took {
+            assert_eq!(
+                second,
+                Some(StateWriter::Jump),
+                "PART OF A STATE EXECUTED: the jump gave back a state it replaced in part"
+            );
+            cancel.cancel();
+        } else {
+            assert_eq!(
+                second,
+                Some(StateWriter::Undecided),
+                "EXECUTION HELD BY NOTHING: the jump keeps a state it took nothing of"
+            );
+            let begins = claim.execution(std::time::Duration::ZERO, &cancel);
+            let begun = tokio::time::timeout(limit, begins).await;
+            assert_eq!(begun, Ok(true), "EXECUTION HELD BY NOTHING");
+        }
+        let (_, jumped) = tokio::time::timeout(limit, jump)
+            .await
+            .expect("JUMP UNENDED: it goes on under execution")
+            .unwrap();
+        assert_eq!(jumped, None);
+    }
+}
+
+/// A peer archive whose prover tree is `0`'s and ends after its first phase:
+/// of the next one pulled, it names a root it holds nothing of.
+struct CutOff(crate::master_node::grpc::CrdtForestServer);
+
+impl quil_rpc::global_service::ForestServer for CutOff {
+    fn serve_node(&self, shard: &[u8], phase: u32, key: &[u8]) -> Option<Vec<u8>> {
+        self.0.serve_node(shard, phase, key)
+    }
+    fn serve_value(&self, s: &[u8], phase: u32, version: u64, key: [u8; 32]) -> Option<Vec<u8>> {
+        self.0.serve_value(s, phase, version, key)
+    }
+    fn serve_head(&self, shard: &[u8], phase: u32) -> Option<(u64, [u8; 32])> {
+        match phase {
+            0 => self.0.serve_head(shard, phase),
+            _ => Some((1, [9; 32])),
+        }
+    }
+    fn serve_preimage(&self, shard: &[u8], phase: u32, key: [u8; 32]) -> Option<Vec<u8>> {
+        self.0.serve_preimage(shard, phase, key)
+    }
+    fn serve_vertex_blob(
+        &self,
+        s: &[u8],
+        phase: u32,
+        id: &[u8],
+        v: Option<u64>,
+    ) -> Option<Vec<u8>> {
+        self.0.serve_vertex_blob(s, phase, id, v)
+    }
+    fn serve_leaves(
+        &self,
+        shard: &[u8],
+        phase: u32,
+        version: u64,
+        first: &[u8; 32],
+        last: &[u8; 32],
+        after: Option<&[u8; 32]>,
+    ) -> Option<(Vec<([u8; 32], Vec<u8>)>, bool)> {
+        self.0
+            .serve_leaves(shard, phase, version, first, last, after)
+    }
+    fn resolve_root(&self, shard: &[u8], phase: u32, root: [u8; 32]) -> Option<(u64, u64)> {
+        self.0.resolve_root(shard, phase, root)
+    }
+    fn serve_app_manifest(
+        &self,
+        app: &[u8],
+        phase: u32,
+        root: [u8; 32],
+    ) -> Option<Vec<(Vec<u8>, [u8; 32], u64)>> {
+        self.0.serve_app_manifest(app, phase, root)
+    }
+}
+
+/// A peer archive at [`SHAPED_HEAD`] whose state is `0`'s.
+struct AtHead(Vec<u8>);
+
+impl quil_rpc::FrameLookup for AtHead {
+    fn get_latest_frame(&self) -> Result<GlobalFrame, String> {
+        self.get_frame(SHAPED_HEAD)
+    }
+    fn get_frame(&self, number: u64) -> Result<GlobalFrame, String> {
+        let mut frame = committed(number);
+        frame.header.as_mut().unwrap().prover_tree_commitment = self.0.clone();
+        Ok(frame)
+    }
+}
+
+/// An archive's boot jump on `db` from `pool`, until it ends or `passes`
+/// passes began: who had the state as each of them did, and what came of it.
+async fn boot_jump(
+    db: &Arc<quil_store::RocksDb>,
+    pool: Arc<quil_rpc::ArchiveEndpointPool>,
+    passes: usize,
+) -> (Vec<StateWriter>, Option<u64>) {
+    let claim = StateClaim::default();
+    let (seen, mut began) = tokio::sync::mpsc::unbounded_channel();
+    let at_pass = claim.clone();
+    let validate = Arc::new(move |_: &GlobalFrame| {
+        let _ = seen.send(*at_pass.0.borrow());
+        true
+    });
+    let shards: Arc<dyn quil_types::store::ShardsStore> =
+        Arc::new(quil_store::RocksShardsStore::new(db.inner()));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (db, stop) = (db.clone(), cancel.clone());
+    let jump = tokio::spawn(async move {
+        let frames = Default::default();
+        state_jump_claiming(db, Some(shards), pool, validate, frames, true, claim, stop).await
+    });
+    let mut writers = Vec::new();
+    while writers.len() < passes {
+        match tokio::time::timeout(std::time::Duration::from_secs(120), began.recv()).await {
+            Ok(Some(writer)) => writers.push(writer),
+            Ok(None) => return (writers, jump.await.unwrap().1),
+            // No pass began: the caller's check of `writers` says what of it.
+            Err(_) => break,
+        }
+    }
+    cancel.cancel();
+    (writers, jump.await.unwrap().1)
+}
+
+// A pull that fails after its first phase leaves the prover tree part of two
+// states. The archive that restarts on it waits as the run before did: no
+// frame executes until a jump completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archive_restarted_on_part_of_a_state_executes_no_frame() {
+    let peer = Rig::new();
+    peer.publish_through(&peer.pipeline(), 2);
+    let root = |crdt: &quil_hypergraph::HypergraphCrdt| {
+        crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap()
+    };
+    let anchor = root(&peer.crdt);
+    let trees = CutOff(crate::master_node::grpc::CrdtForestServer(
+        peer.crdt.clone(),
+    ));
+    let service = quil_rpc::GlobalRpcServer::new(Arc::new(AtHead(anchor.to_vec())))
+        .with_forest_server(Arc::new(trees));
+    let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(
+        std::time::Duration::from_secs(60),
+    ));
+    pool.add(serve_service(service).await).await;
+
+    let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+    let (writers, jumped) = boot_jump(&db, pool, 2).await;
+    assert_eq!(jumped, None, "SETUP: the pull fails");
+    assert_eq!(
+        root(&open_crdt(&db)),
+        anchor,
+        "SETUP: after its first phase"
+    );
+    assert_eq!(writers, [StateWriter::Undecided, StateWriter::Jump]);
+
+    let (pool, _) = shaped_pool(&[unserved]).await;
+    let (writers, jumped) = boot_jump(&db, pool, 2).await;
+    assert_eq!(jumped, None, "SETUP: nothing to jump to");
+    assert_eq!(
+        writers,
+        [StateWriter::Jump, StateWriter::Jump],
+        "PART OF A STATE EXECUTED: the restart lost that the jump before it took part"
+    );
+}
+
+// The mark of an unfinished jump goes once its state is whole, and where the
+// jump took nothing; a peer hardly ahead completes one that took some.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unfinished_state_jump_is_marked_until_one_completes() {
+    let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+    let clock = quil_store::RocksClockStore::new(db.inner());
+    let roots = super::prover_tree_roots(&open_crdt(&db)).unwrap().concat();
+    clock.set_state_jump_mark(Some(&roots)).unwrap();
+    let (pool, _) = shaped_pool(&[unserved]).await;
+    let (writers, _) = boot_jump(&db, pool, 2).await;
+    assert_eq!(
+        writers,
+        [StateWriter::Undecided, StateWriter::Undecided],
+        "HELD BY NOTHING: the jump before took no state"
+    );
+
+    clock.set_state_jump_mark(Some(&[])).unwrap();
+    clock
+        .put_global_frame(&committed(SHAPED_HEAD - 1), None)
+        .unwrap();
+    let (pool, _) = shaped_pool(&[committed]).await;
+    let (writers, jumped) = boot_jump(&db, pool, 2).await;
+    assert_eq!(
+        (&writers[..], jumped),
+        (&[StateWriter::Jump][..], Some(SHAPED_HEAD)),
+        "LEFT IN PART: a peer one frame ahead completes the state"
+    );
+    assert_eq!(clock.state_jump_mark().unwrap(), None, "HELD FOR EVER");
 }
 
 // The cursor may only pass a head whose record is held: a head without its

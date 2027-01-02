@@ -35,6 +35,85 @@ enum Delivery {
     ConnectFailed { error: String },
 }
 
+impl Delivery {
+    fn reached(&self) -> bool {
+        matches!(self, Self::Sent | Self::Resent { .. })
+    }
+}
+
+/// How long the line about a proposal's sends waits for the last of them: a
+/// peer that has not taken a block by then is too late for its view.
+const PROPOSAL_REPORT_WAIT: Duration = Duration::from_secs(30);
+
+/// What became of the sends of this node's own proposal of one view.
+struct ProposalSends {
+    view: u64,
+    bytes: usize,
+    peers: usize,
+    reached: usize,
+    failed: usize,
+}
+
+impl ProposalSends {
+    /// Count the `peers` deliveries `sent` reports, until all are in or
+    /// [`PROPOSAL_REPORT_WAIT`] passed, then log one line.
+    async fn report(mut self, mut sent: tokio::sync::mpsc::UnboundedReceiver<bool>) {
+        let started = tokio::time::Instant::now();
+        let all = async {
+            while let Some(reached) = sent.recv().await {
+                match reached {
+                    true => self.reached += 1,
+                    false => self.failed += 1,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(PROPOSAL_REPORT_WAIT, all).await;
+        self.log(started.elapsed());
+    }
+
+    fn log(&self, took: Duration) {
+        let Self {
+            view,
+            bytes,
+            peers,
+            reached,
+            failed,
+        } = *self;
+        let waiting = peers.saturating_sub(reached + failed);
+        let ms = took.as_millis() as u64;
+        if reached == 0 {
+            tracing::warn!(
+                view,
+                result = "reached no peer",
+                reached,
+                peers,
+                failed,
+                waiting,
+                bytes,
+                ms,
+                check = "this node's outbound connections to the archives: the view passes without its block",
+                "GLOBAL leader block sent"
+            );
+        } else {
+            let result = match reached == peers {
+                true => "reached every peer",
+                false => "reached some peers",
+            };
+            tracing::info!(
+                view,
+                result,
+                reached,
+                peers,
+                failed,
+                waiting,
+                bytes,
+                ms,
+                "GLOBAL leader block sent"
+            );
+        }
+    }
+}
+
 /// Failed sends to one peer, by outcome.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FailureCounts {
@@ -310,8 +389,9 @@ impl DirectGlobalConsensusPublisher {
     /// committee archive over `SubmitGlobalConsensus`, plus optionally to
     /// ourselves via loopback. Non-blocking: the consensus task returns
     /// immediately; delivery happens on detached tasks, one per archive so
-    /// a slow/unreachable peer can't delay the others.
-    fn fan_out(&self, bitmask: Vec<u8>, data: Vec<u8>, loopback: bool) {
+    /// a slow/unreachable peer can't delay the others. `proposal`: the view
+    /// `data` is this node's own block of, whose sends get one line.
+    fn fan_out(&self, bitmask: Vec<u8>, data: Vec<u8>, loopback: bool, proposal: Option<u64>) {
         if loopback {
             let lb = self.loopback_tx.clone();
             let self_id = self.self_peer_id.clone();
@@ -340,7 +420,19 @@ impl DirectGlobalConsensusPublisher {
         let failures = self.failures.clone();
         self.spawner.detach("direct-consensus-fanout", async move {
             let addrs = pool.archives().await;
+            let (sent, sends) = tokio::sync::mpsc::unbounded_channel();
+            if let Some(view) = proposal {
+                let report = ProposalSends {
+                    view,
+                    bytes: data.len(),
+                    peers: addrs.len(),
+                    reached: 0,
+                    failed: 0,
+                };
+                tokio::spawn(report.report(sends));
+            }
             for addr in addrs {
+                let sent = sent.clone();
                 let bitmask = bitmask.clone();
                 let data = data.clone();
                 let clients = clients.clone();
@@ -361,6 +453,7 @@ impl DirectGlobalConsensusPublisher {
                                 c
                             }
                             Err(e) => {
+                                let _ = sent.send(false);
                                 let delivery = Delivery::ConnectFailed {
                                     error: e.to_string(),
                                 };
@@ -426,6 +519,7 @@ impl DirectGlobalConsensusPublisher {
                             }
                         }
                     };
+                    let _ = sent.send(delivery.reached());
                     failures
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -443,7 +537,15 @@ impl DirectGlobalConsensusPublisher {
     /// cutover's `GlobalConsensusTransport`.
     pub(crate) fn submit_cw_channel(&self, channel: u64, data: Vec<u8>) {
         let bitmask = quil_engine::bitmasks::global_cw_channel_bitmask(channel).to_vec();
-        self.fan_out(bitmask, data, false);
+        self.fan_out(bitmask, data, false, None);
+    }
+
+    /// Deliver this node's own block of `view` on the block channel, and log
+    /// one line of how many archives took it.
+    pub(crate) fn submit_cw_proposal(&self, view: u64, data: Vec<u8>) {
+        let channel = quil_engine::cw_global_seams::CW_BLOCK_CHANNEL;
+        let bitmask = quil_engine::bitmasks::global_cw_channel_bitmask(channel).to_vec();
+        self.fan_out(bitmask, data, false, Some(view));
     }
 }
 
@@ -490,6 +592,116 @@ mod tests {
         tracing::subscriber::with_default(subscriber, run);
         let out = buffer.0.lock().unwrap().clone();
         String::from_utf8(out).unwrap()
+    }
+
+    /// A leader's block gets one line, with its result, the peers reached,
+    /// its bytes and the time, naming no peer: also when a peer never
+    /// answers, and when none is known.
+    #[test]
+    fn a_leader_block_gets_one_line_naming_no_peer() {
+        let line = |peers: usize, outcomes: &'static [bool], hangs: bool| {
+            let out = captured(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .start_paused(true)
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let (sent, sends) = tokio::sync::mpsc::unbounded_channel();
+                    for reached in outcomes {
+                        sent.send(*reached).unwrap();
+                    }
+                    let open = hangs.then(|| sent.clone());
+                    drop(sent);
+                    let report = ProposalSends {
+                        view: 42,
+                        bytes: 1_000,
+                        peers,
+                        reached: 0,
+                        failed: 0,
+                    };
+                    report.report(sends).await;
+                    drop(open);
+                });
+            });
+            assert_eq!(out.lines().count(), 1, "ONE LINE A VIEW: {out}");
+            out
+        };
+        let has = |line: &str, fields: &[&str]| {
+            for field in fields {
+                assert!(line.contains(field), "{field} missing: {line}");
+            }
+        };
+        let all = line(2, &[true, true], false);
+        has(
+            &all,
+            &["INFO", "view=42", "every peer", "reached=2", "peers=2"],
+        );
+        has(&all, &["bytes=1000", "ms=0"]);
+        let some = line(3, &[true, false], true);
+        has(&some, &["INFO", "some peers", "reached=1", "failed=1"]);
+        has(&some, &["waiting=1", "ms=30000"]);
+        let none = line(1, &[false], false);
+        has(&none, &["WARN", "no peer", "reached=0", "check="]);
+        has(&line(0, &[], false), &["WARN", "peers=0"]);
+    }
+
+    /// The publisher logs that line for a leader's own block alone, with the
+    /// block's size; a vote or a forwarded block gets none.
+    #[test]
+    fn only_a_leader_block_logs_its_sends() {
+        let out = captured(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let pool = Arc::new(quil_rpc::ArchiveEndpointPool::new(Duration::from_secs(60)));
+                // Nothing listens on the discard port: the connect fails.
+                pool.add("127.0.0.1:9".into()).await;
+                let (loopback, _inbox) = tokio::sync::mpsc::channel(1);
+                let mut supervisor = quil_lifecycle::Supervisor::<anyhow::Error>::new();
+                // Detached tasks run only while the supervisor does.
+                supervisor.spawn("the node", |stop| async move {
+                    stop.cancelled().await;
+                    Ok(())
+                });
+                let publisher = DirectGlobalConsensusPublisher::new(
+                    pool,
+                    quil_p2p::generate_falcon_signing_key(),
+                    loopback,
+                    Vec::new(),
+                    supervisor.detached_spawner(),
+                );
+                tokio::spawn(supervisor.run());
+                publisher.submit_cw_channel(3, vec![0; 11]);
+                publisher.submit_cw_proposal(7, vec![0; 22]);
+                let failures = publisher.failures.clone();
+                let failed = || -> u64 {
+                    let failures = failures.lock().unwrap();
+                    failures.peers.values().map(|p| p.run.dropped()).sum()
+                };
+                while failed() < 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+            });
+        });
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|line| line.contains("GLOBAL leader block sent"))
+            .collect();
+        assert_eq!(lines.len(), 1, "LEADER SEND UNLOGGED: {out}");
+        for field in ["view=7", "bytes=22", "reached=0", "peers=1", "failed=1"] {
+            assert!(lines[0].contains(field), "{field} missing: {}", lines[0]);
+        }
+        assert!(
+            !lines[0].contains("127.0.0.1"),
+            "A PEER NAMED: {}",
+            lines[0]
+        );
     }
 
     #[test]

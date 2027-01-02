@@ -456,7 +456,7 @@ fn a_turn_on_an_operation_state_refuses_settles_nothing() {
         2,
     )
     .unwrap();
-    assert_eq!(operations, 1);
+    assert_eq!(operations.len(), 1);
     assert_eq!(
         job(),
         LaneVerdict::Refused,

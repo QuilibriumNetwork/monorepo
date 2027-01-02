@@ -909,6 +909,33 @@ async fn a_refused_arrival_is_charged_once() {
     set_batch_shield_frame_for_thread(None);
 }
 
+/// A bundle proposed several times pauses longer than one proposed once. When
+/// the shard's pauses are full, one that ended makes room, not the longer one
+/// that started before it and still runs.
+#[test]
+fn a_running_pause_outlives_the_ended_ones() {
+    let start = Instant::now();
+    let at = |secs: u64| start + Duration::from_secs(secs);
+    let shard = [1u8; 4];
+    let mut holds = LongHolds::default();
+    holds.pause(&shard, [255; 32], at(0));
+    // Its second pause runs from 60 s to 180 s.
+    holds.pause(&shard, [255; 32], at(60));
+    for n in 1..PAUSES_PER_SHARD as u8 {
+        holds.pause(&shard, [n; 32], at(61));
+    }
+    assert_eq!(holds.paused.len(), PAUSES_PER_SHARD, "SETUP: full");
+    assert!(holds.paused(&shard, &[255; 32], at(130)), "SETUP: runs");
+    assert!(!holds.paused(&shard, &[1; 32], at(130)), "SETUP: ended");
+    holds.pause(&shard, [0; 32], at(130));
+    assert_eq!(holds.paused.len(), PAUSES_PER_SHARD, "PAUSES UNBOUNDED");
+    assert!(
+        holds.paused(&shard, &[255; 32], at(130)),
+        "RUNNING PAUSE EVICTED: ended pauses were kept instead"
+    );
+    assert!(holds.paused(&shard, &[0; 32], at(130)));
+}
+
 /// A long bundle the worker rejected waits for nothing and no other waits for
 /// it: the valid one beside it is carried at its own time.
 #[test]

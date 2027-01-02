@@ -523,6 +523,11 @@ impl State {
                     break;
                 };
                 self.failures.remove(&oldest);
+                crate::bounded_warn::note_full(
+                    "admission proof failures",
+                    capacity,
+                    "the proof worker fails many bundles: a forgotten one is tried again from its first attempt",
+                );
             }
             self.failure_order.push_back(digest);
         }
@@ -574,6 +579,11 @@ impl State {
             if let Some(dropped) = self.aside.remove(index) {
                 self.holders.remove(&dropped.digest);
                 self.end_long(&dropped.digest, CheckEnd::Displaced);
+                crate::bounded_warn::note_full(
+                    "bundles set aside after worker failures",
+                    MAX_SET_ASIDE,
+                    "the proof worker fails many bundles: check its memory and CPU; a dropped one is verified only when sent again",
+                );
             }
         }
         self.aside.push_back(Item {
@@ -674,6 +684,11 @@ impl State {
                 if let Some(oldest) = self.took_order.pop_front() {
                     self.took.remove(&oldest);
                 }
+                crate::bounded_warn::note_full(
+                    "admission verification times",
+                    capacity,
+                    "expected on a long-running node: a forgotten bundle's logged verification time starts again at 0",
+                );
             }
             self.took_order.push_back(digest);
         }
@@ -856,6 +871,11 @@ impl State {
             };
             if self.follows(&oldest, at) {
                 self.undesignated.remove(&oldest);
+                crate::bounded_warn::note_full(
+                    "undesignated arrivals followed",
+                    UNDESIGNATED_ENTRIES,
+                    "a flood of confidential bundles: the count of arrivals no frame carried is too low",
+                );
             }
         }
         self.undesignated.insert(digest, (now, cost_secs));
@@ -2950,6 +2970,8 @@ pub type Arrival = (Instant, ArrivalVerdict);
 /// Submissions whose arrival this node remembers ([`note_arrival`]); past it
 /// the oldest is forgotten.
 pub const ARRIVAL_ENTRIES: usize = 4096;
+/// An arrival forgotten sooner than this is worth a line.
+const ARRIVAL_KEPT: Duration = Duration::from_secs(600);
 
 /// Bundles one line describes ([`describe_arrivals`]); the rest are counted.
 pub const DESCRIBED_BUNDLES: usize = 4;
@@ -2979,8 +3001,15 @@ impl ArrivalLog {
             return;
         }
         if self.order.len() >= self.max {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
+            let oldest = self.order.pop_front();
+            let gone = oldest.and_then(|oldest| self.entries.remove(&oldest));
+            // Older ones leave in normal running.
+            if gone.is_some_and(|(at, _)| now.saturating_duration_since(at) < ARRIVAL_KEPT) {
+                crate::bounded_warn::note_full(
+                    "confidential bundle arrivals",
+                    self.max,
+                    "a flood of confidential bundles: a waiting frame's line may call a forgotten one not seen arriving",
+                );
             }
         }
         self.order.push_back(digest);

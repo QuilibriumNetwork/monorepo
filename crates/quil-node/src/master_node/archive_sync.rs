@@ -3663,6 +3663,187 @@ pub(super) fn apps_to_sync(
         .collect())
 }
 
+/// How long an archive's execution start waits for the boot state jump to
+/// claim the state or end: a network whose archives all start afresh has no
+/// peer to jump to until they run. Also how long a jump no peer can serve
+/// holds it up, as each pass that took no state gives its claim back. An
+/// archive that finds its first peer later does not jump in this run: it
+/// executes the frames one by one, and may jump at its next start.
+const JUMP_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Who writes this node's GLOBAL state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StateWriter {
+    /// Nobody yet: the boot state jump may still claim it, or try again after
+    /// a pass that took no state.
+    #[default]
+    Undecided,
+    /// A state jump, which replaces the state tree by tree. Kept from its
+    /// first write until it ends, over passes that fail: the state is then
+    /// part of two until one completes.
+    Jump,
+    /// The last jump ended.
+    JumpEnded,
+    /// Frame execution, for good.
+    Execution,
+}
+
+/// Keeps a state jump and an archive's GLOBAL frame execution apart: a frame
+/// executed while a jump replaces the state reads part of two states, and
+/// its writes land on the state of another frame. A regular node never begins
+/// execution here, so its jumps always go on.
+#[derive(Clone, Default)]
+pub(super) struct StateClaim(Arc<tokio::sync::watch::Sender<StateWriter>>);
+
+impl StateClaim {
+    /// Claim the state for a jump, before its first write; false once
+    /// execution began.
+    fn jump(&self) -> bool {
+        self.0.send_if_modified(|writer| {
+            let free = *writer != StateWriter::Execution;
+            if free {
+                *writer = StateWriter::Jump;
+            }
+            free
+        })
+    }
+
+    /// Give back a jump's claim under which it wrote nothing.
+    fn release(&self) {
+        self.0.send_if_modified(|writer| {
+            let jump = *writer == StateWriter::Jump;
+            if jump {
+                *writer = StateWriter::Undecided;
+            }
+            jump
+        });
+    }
+
+    /// Let execution begin once the jump that calls this returns.
+    fn end_jump_on_drop(&self) -> JumpEnds {
+        JumpEnds(self.clone())
+    }
+
+    /// Claim the state for frame execution: once the boot jump ended, or has
+    /// no claim after `wait`. False if `cancel` came first.
+    async fn execution(
+        &self,
+        wait: std::time::Duration,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        let started = tokio::time::Instant::now();
+        let mut writer = self.0.subscribe();
+        loop {
+            let overdue = started.elapsed() >= wait;
+            let begun = self.0.send_if_modified(|writer| {
+                let free = match *writer {
+                    StateWriter::Jump => false,
+                    StateWriter::Undecided => overdue,
+                    StateWriter::JumpEnded | StateWriter::Execution => true,
+                };
+                if free {
+                    *writer = StateWriter::Execution;
+                }
+                free
+            });
+            if begun {
+                return true;
+            }
+            let jumping = *writer.borrow_and_update() == StateWriter::Jump;
+            if jumping {
+                if let Some(attempts) =
+                    quil_engine::bounded_warn::due("execution waits for the state jump", &[], &[])
+                {
+                    info!(
+                        attempts,
+                        waited_secs = started.elapsed().as_secs(),
+                        check = "the state-jump lines: expected until the jump completes",
+                        "GLOBAL frame execution waits for the boot state jump"
+                    );
+                }
+            }
+            let pause = match jumping {
+                true => std::time::Duration::from_secs(60),
+                false => wait.saturating_sub(started.elapsed()),
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => return false,
+                _ = writer.changed() => {}
+                _ = tokio::time::sleep(pause) => {}
+            }
+        }
+    }
+}
+
+/// Ends its jump when dropped ([`StateClaim::end_jump_on_drop`]).
+struct JumpEnds(StateClaim);
+
+impl Drop for JumpEnds {
+    fn drop(&mut self) {
+        self.0 .0.send_if_modified(|writer| {
+            let jump = *writer != StateWriter::Execution;
+            if jump {
+                *writer = StateWriter::JumpEnded;
+            }
+            jump
+        });
+    }
+}
+
+/// The roots of this node's GLOBAL prover tree, which every write of it
+/// moves; `None` where one does not read.
+fn prover_tree_roots(crdt: &quil_hypergraph::HypergraphCrdt) -> Option<[[u8; 32]; 4]> {
+    let mut roots = [[0; 32]; 4];
+    for (phase, root) in roots.iter_mut().enumerate() {
+        *root = crdt.current_forest_phase_root(&[0xff; 32], phase).ok()?;
+    }
+    Some(roots)
+}
+
+/// Put or delete the mark of an archive's unfinished state jump
+/// ([`quil_store::encoding::CONSENSUS_STATE_JUMP_UNFINISHED`]), repeated until
+/// it is stored; `false` once cancelled.
+async fn mark_state_jump(
+    clock_store: &quil_store::RocksClockStore,
+    mark: Option<&[u8]>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> bool {
+    store_until_ok(
+        "recording the mark of an unfinished state jump (the jump waits for it)",
+        cancel,
+        || clock_store.set_state_jump_mark(mark),
+    )
+    .await
+    .is_some()
+}
+
+/// Whether a state jump of an earlier run ended with part of a peer's state
+/// taken, maybe inside a pull; `None` once cancelled. Installs the persistent
+/// forest to compare with the roots that jump began at.
+async fn state_jump_left_part(
+    clock_store: &quil_store::RocksClockStore,
+    hg_store: &quil_store::RocksHypergraphStore,
+    crdt: &quil_hypergraph::HypergraphCrdt,
+    mainnet_quil_grid: bool,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<bool> {
+    let mark = store_until_ok(
+        "reading the mark of an unfinished state jump (startup waits for it)",
+        cancel,
+        || clock_store.state_jump_mark(),
+    )
+    .await?;
+    let Some(before) = mark else {
+        return Some(false);
+    };
+    quil_forest_migrate::install_forest_for_sync(crdt, hg_store, mainnet_quil_grid);
+    let untouched = prover_tree_roots(crdt).is_some_and(|roots| roots.concat() == before);
+    if untouched && !mark_state_jump(clock_store, None, cancel).await {
+        return None;
+    }
+    Some(!untouched)
+}
+
 /// Full-state "state jump" for a far-behind node (gap to head ≥
 /// [`STATE_JUMP_MIN_GAP`]): hypersync the prover tree + EVERY app-shard tree
 /// (all four phases) to a peer's snapshot at frame N — every pull pinned to N's
@@ -3704,8 +3885,19 @@ async fn run_state_jump(
     // through to the poller and grind ancient history. `false` (runtime re-fire):
     // one best-effort pass; on failure the caller forward-fills instead.
     retry: bool,
+    // Claimed before the jump's first write, until it returns or a pass ends
+    // with nothing written.
+    claim: StateClaim,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Option<u64> {
+    let _ends = claim.end_jump_on_drop();
+    // An archive past the ceiling needs no peer to know that it does not
+    // jump: its frame execution waits for this.
+    if sync_all_shards
+        && state_jump_local_head(&clock_store, retry, &cancel).await? >= STATE_JUMP_MAX_FRAME
+    {
+        return None;
+    }
     // Retry loop. Each pass re-reads the local head + pool (PeerInfo may have
     // added archives since) and tries every endpoint. The loop resolves to:
     //   * Some(N)  — a jump completed (or, at boot, keeps retrying until one does);
@@ -3715,6 +3907,24 @@ async fn run_state_jump(
     // Crucially it never returns None merely because the pool was momentarily
     // empty/failing at boot — that was the bug that dropped far-behind nodes into
     // the forward-fill grind.
+    let mut took_state = false;
+    // An archive that restarts holding part of a peer's state executes no
+    // frame on it, as in the run that took it: another jump has to complete.
+    if sync_all_shards && claim.jump() {
+        took_state =
+            state_jump_left_part(&clock_store, &hg_store, &crdt, mainnet_quil_grid, &cancel)
+                .await?;
+        if took_state {
+            warn!(
+                scope = "this node",
+                action = "none: the jump is tried again; if this repeats, check that archive peers are reachable",
+                "state-jump: an earlier run ended with part of a peer's state taken; GLOBAL frame \
+                 execution waits for a jump that completes"
+            );
+        } else {
+            claim.release();
+        }
+    }
     loop {
         // Wait for at least one endpoint (mirrors the poller) so we never no-op on
         // an empty pool during early-boot PeerInfo discovery.
@@ -3731,6 +3941,12 @@ async fn run_state_jump(
             return None;
         }
         let endpoints = pool.archives().await;
+        // Verifying forward from a state that is part of two cannot work, so an
+        // archive that holds one jumps however near its peers are.
+        let jump_gap = |took_state: bool| match sync_all_shards && took_state {
+            true => 0,
+            false => state_jump_min_gap(),
+        };
         // Did we read a head from any peer this pass, and the max head among peers
         // we would actually jump to (i.e. passing the archive ceiling policy)?
         // These decide far-behind vs caught-up when no jump completes.
@@ -3791,7 +4007,7 @@ async fn run_state_jump(
             // Within MIN_GAP of head → the verified poller catches up fine; don't
             // snapshot THIS peer. (Another peer may still be far enough ahead, so try
             // the rest rather than aborting the whole jump.)
-            if target <= local_head.saturating_add(state_jump_min_gap()) {
+            if target <= local_head.saturating_add(jump_gap(took_state)) {
                 continue;
             }
             let validate = frame_validate.clone();
@@ -3841,6 +4057,15 @@ async fn run_state_jump(
                     continue;
                 }
             };
+            if !claim.jump() {
+                info!(
+                    local_head,
+                    target,
+                    "state-jump: not started, as GLOBAL frame execution began; the poller \
+                     catches up"
+                );
+                return None;
+            }
             info!(%addr, local_head, target, "state-jump: syncing FULL state pinned to frame N");
 
             // Onboarding: a fresh node boots on the ephemeral in-memory forest, so
@@ -3855,6 +4080,13 @@ async fn run_state_jump(
                 mainnet_quil_grid,
             ) {
                 info!("state-jump: installed persistent forest for onboarding sync");
+            }
+            let before = prover_tree_roots(&crdt);
+            if sync_all_shards && !took_state {
+                let mark = before.map(|roots| roots.concat()).unwrap_or_default();
+                if !mark_state_jump(&clock_store, Some(&mark), &cancel).await {
+                    return None;
+                }
             }
 
             // Prover tree — the global prover shard is a single-shard forest app
@@ -3871,15 +4103,27 @@ async fn run_state_jump(
             // `prover_root_at(N-1)`, so `G == target - 1` — and the cursor is pinned
             // there so startup RE-MATERIALIZES frame `target` forward from the
             // authenticated pre-state (rather than skipping it, which would fork).
-            let prover_pinned_frame = match crate::forest_sync::sync_shard_phases_verified(
+            let pulled = crate::forest_sync::sync_shard_phases_verified(
                 &addr,
                 &seed,
                 crdt.clone(),
                 &[0xffu8; 32],
                 crate::forest_sync::prover_tree_pins(&anchor, &hdr.prover_tree_aux_roots),
             )
-            .await
+            .await;
+            // A failed pull may have installed part of the tree.
+            let takes = matches!(pulled, Ok(Some(_)))
+                || before.is_none()
+                || prover_tree_roots(&crdt) != before;
+            if takes
+                && sync_all_shards
+                && !took_state
+                && !mark_state_jump(&clock_store, Some(&[]), &cancel).await
             {
+                return None;
+            }
+            took_state |= takes;
+            let prover_pinned_frame = match pulled {
                 Ok(Some(g)) => g,
                 Ok(None) => {
                     if let Some(attempts) = quil_engine::bounded_warn::due(
@@ -4093,6 +4337,15 @@ async fn run_state_jump(
             return Some(target);
         }
 
+        // Peers that cannot serve their heads' state must not hold up frame
+        // execution, which then goes on from this node's own.
+        if !took_state {
+            // First the mark: execution moves the roots it would be judged by.
+            if sync_all_shards && !mark_state_jump(&clock_store, None, &cancel).await {
+                return None;
+            }
+            claim.release();
+        }
         // No jump completed this pass. Decide caught-up vs retry:
         //   * reachable && NOT far behind → we're within `STATE_JUMP_MIN_GAP` of
         //     every reachable peer (caught up), or an archive whose only ahead
@@ -4101,8 +4354,11 @@ async fn run_state_jump(
         //   * otherwise we ARE far behind, or we couldn't read a usable peer this
         //     pass (empty/failing pool at early boot) → retry (boot) or give up to
         //     the caller (runtime re-fire).
-        let far_behind = best_jumpable > local_head.saturating_add(state_jump_min_gap());
-        if !far_behind && reachable {
+        //   * an archive that holds part of a peer's state is not caught up, but
+        //     for one whose every peer is past the ceiling, which no jump can help.
+        let far_behind = best_jumpable > local_head.saturating_add(jump_gap(took_state));
+        let part = sync_all_shards && took_state;
+        if !far_behind && reachable && (!part || best_jumpable == 0) {
             return None;
         }
         if !retry {
@@ -5814,6 +6070,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
         // the POST-jump head and never replays (re-materializes) below the
         // synced frame. The barrier lifts whether the jump did work or no-op'd.
         let (bootstrap_tx, bootstrap_rx) = tokio::sync::oneshot::channel();
+        let state_claim = StateClaim::default();
         let poller_startup_barrier: Option<tokio::sync::oneshot::Receiver<()>> = {
             let (sj_tx, sj_rx) = tokio::sync::oneshot::channel::<()>();
             let sj_pool = archive_pool.clone();
@@ -5835,6 +6092,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             let sj_all_shards = archive_mode;
             let sj_mainnet_quil_grid = network == 0;
             let sj_frames = inline_frames.clone();
+            let sj_claim = state_claim.clone();
             let seed = seed.clone();
             detach_boot_state_jump(&spawner, bootstrap_tx, sj_tx, |cancel| {
                 run_state_jump(
@@ -5854,6 +6112,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     // into the forward-fill grind because the pool was momentarily
                     // empty/failing during PeerInfo discovery.
                     true,
+                    sj_claim,
                     cancel,
                 )
             });
@@ -5933,8 +6192,19 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                     let frames = fb_frames.clone();
                     Box::pin(async move {
                         let jumped = run_state_jump(
-                            pool, seed, cs, hg, ss, fv, pr, crdt, frames,
-                            /*sync_all_shards*/ false, fb_mainnet, /*retry*/ false,
+                            pool,
+                            seed,
+                            cs,
+                            hg,
+                            ss,
+                            fv,
+                            pr,
+                            crdt,
+                            frames,
+                            /*sync_all_shards*/ false,
+                            fb_mainnet,
+                            /*retry*/ false,
+                            StateClaim::default(),
                             // The poller's cancel — so `run_state_jump`'s internal
                             // `wait_nonempty` is interrupted on node shutdown rather
                             // than hanging this supervised task.
@@ -6675,6 +6945,12 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                 // first load ends, it shows no prover on any shard.
                 if sync_archive_mode
                     && !await_registry_load(&sync_pr, &sync_token, "GLOBAL frame materialization").await
+                {
+                    return Ok(());
+                }
+                // From here on this archive executes GLOBAL frames.
+                if sync_archive_mode
+                    && !state_claim.execution(JUMP_CLAIM_WAIT, &sync_token).await
                 {
                     return Ok(());
                 }
