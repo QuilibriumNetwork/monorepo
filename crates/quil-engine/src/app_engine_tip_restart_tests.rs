@@ -1281,6 +1281,7 @@ async fn a_seed_follows_the_cutovers_consolidation() {
         "SEEDED-AFTER-FAILED-CONSOLIDATION"
     );
     works.store(true, Ordering::SeqCst);
+    *engine.cutover_failed.lock().unwrap() = None;
     let _ = start(&mut engine).await;
     assert_eq!(
         (fresh.own.unified_tree(), fresh.held(1), fresh.held(0x81)),
@@ -1864,6 +1865,167 @@ async fn a_start_drops_what_the_attested_roots_name_zeros() {
     }
 }
 
+/// A stored first frame over other data hides neither the roots attested for
+/// this data nor, without those, that the first state is unknown.
+#[tokio::test]
+async fn a_first_frame_over_other_data_does_not_hide_the_attested_roots() {
+    let ended = super::tests::EndedAtBase::new(APP.to_vec());
+    let master = master_store(&[(1, b"low")]);
+    let trees = roots_of(&seeded_after_the_conversion(), &APP);
+    let mut zeros = trees.clone();
+    zeros[1..].fill(vec![0; 32]);
+    let over_other_data = |roots: &[Vec<u8>; 4]| {
+        let mut roots = roots.clone();
+        roots[0] = vec![0x22; 32];
+        roots
+    };
+    for (case, framed, attested, expected) in [
+        ("they name the trees", &zeros, Some(&trees), &trees),
+        ("they name zeros", &trees, Some(&zeros), &zeros),
+        ("there are none", &zeros, None, &trees),
+    ] {
+        let fresh = seeded_after_the_conversion();
+        if let Some(named) = attested {
+            let (mut engine, _base) =
+                fresh.engine(APP.to_vec(), Some(ended.global.clone()), &master);
+            let roots = engine
+                .discarded_base_roots(ended.frame_one(named.to_vec()))
+                .await;
+            assert_eq!(roots.unwrap(), Some(named.to_vec()), "attest_setup");
+        }
+        store_frame_over(&fresh, 1, &over_other_data(framed));
+        start_past_cutover(&fresh, &APP, &master);
+        assert_eq!(
+            &roots_of(&fresh, &APP),
+            expected,
+            "FRAME-OVER-OTHER-DATA-FOLLOWED: {case}"
+        );
+    }
+}
+
+/// A lost tree beside synced data keeps the gate shut, and no sync builds on
+/// it: the line names what the operator does, at the periodic check and at a
+/// start.
+#[tokio::test]
+async fn a_lost_tree_beside_the_data_names_the_operators_step() {
+    let master = master_store(&[(1, b"low")]);
+    let next_step = quil_forest::storage_health::damaged_state_next_step(Some(
+        quil_forest::StoreRole::Worker(0),
+    ));
+    for at_start in [false, true] {
+        let fresh = seeded_after_the_conversion();
+        store_data(&fresh, 2, b"gone");
+        remove_data(&fresh, 2);
+        let plans = || {
+            let empty = quil_forest::Forest::in_memory();
+            let source = empty.shard_phase_reader(&APP, quil_forest::PHASES[1]);
+            let anchor = quil_forest::SubtreeSyncAnchor::SubtreeRoot([0; 32]);
+            let roots = vec![vec![0; 32]; 4];
+            fresh
+                .own
+                .prepare_phase_sync(&source, 0, &APP, 1, &[], Some(anchor), Some(&roots))
+                .is_ok()
+        };
+        assert!(plans(), "lost_setup: a sync builds on the tree");
+        stop_a_reset_of(&fresh, 1);
+        assert!(!plans(), "SYNC-BUILDS-ON-A-LOST-TREE");
+
+        let (mut engine, _base) = fresh.engine(APP.to_vec(), None, &master);
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        engine
+            .data_ready
+            .store(false, std::sync::atomic::Ordering::Release);
+        if at_start {
+            engine.seed_from_storage_source();
+        } else {
+            engine.request_data_bootstrap_if_unstaged();
+        }
+        assert!(!ready(&engine), "GATE-OPENED-OVER-A-LOST-TREE");
+        let lines = logs.lines_with(OWN_STORE_SYNC);
+        assert!(
+            lines.iter().any(|line| line.contains(&next_step)),
+            "LOST-TREE-WITHOUT-A-STEP: at a start {at_start}: {lines:?}"
+        );
+        // A failure under way gets no line of its own in the next case.
+        note_shard_seed(&APP, 0, &Ok(Some(0)));
+    }
+}
+
+/// A consolidation that keeps failing runs again after a wait, not at each
+/// call of the engine's loop.
+#[tokio::test]
+async fn a_failed_consolidation_waits_before_it_runs_again() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let fresh = Fresh::new();
+    fresh.global_at(cutover() + 1);
+    let (mut engine, _base) = fresh.engine(half(false), None, &master_store(&[]));
+    let (runs, works) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (hook_runs, hook_works) = (runs.clone(), works.clone());
+    engine.unified_cutover_hook = Some(Arc::new(move |_: &[u8], _| {
+        hook_runs.fetch_add(1, Ordering::SeqCst);
+        hook_works.load(Ordering::SeqCst)
+    }));
+    let logs = CapturedLogs::default();
+    let _guard = logs.install();
+    for _ in 0..3 {
+        assert!(
+            !engine.maybe_flip_unified_at_cutover(),
+            "CUTOVER-NOT-DEFERRED"
+        );
+    }
+    assert_eq!(
+        (
+            runs.load(Ordering::SeqCst),
+            logs.lines_with("unified cutover consolidation failed")
+                .len()
+        ),
+        (1, 1),
+        "CONSOLIDATED-AGAIN-AT-ONCE"
+    );
+    works.store(true, Ordering::SeqCst);
+    *engine.cutover_failed.lock().unwrap() = std::time::Instant::now().checked_sub(CUTOVER_RETRY);
+    assert!(
+        engine.maybe_flip_unified_at_cutover(),
+        "NOT-CONSOLIDATED-AFTER-THE-WAIT"
+    );
+    assert!(engine.maybe_flip_unified_at_cutover());
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+/// A consolidation that fails again names what the operator does; the first
+/// failure may pass by itself.
+#[tokio::test]
+async fn a_consolidation_that_fails_again_names_the_operators_step() {
+    let fresh = Fresh::new();
+    fresh.global_at(cutover() + 1);
+    let (mut engine, _base) = fresh.engine(half(false), None, &master_store(&[]));
+    engine.unified_cutover_hook = Some(Arc::new(|_: &[u8], _| false));
+    let next_step = quil_forest::storage_health::damaged_state_next_step(Some(
+        quil_forest::StoreRole::Worker(0),
+    ));
+    let logs = CapturedLogs::default();
+    let _guard = logs.install();
+    for _ in 0..3 {
+        *engine.cutover_failed.lock().unwrap() =
+            std::time::Instant::now().checked_sub(CUTOVER_RETRY);
+        assert!(!engine.maybe_flip_unified_at_cutover());
+    }
+    let named: Vec<bool> = logs
+        .lines_with("unified cutover consolidation failed")
+        .iter()
+        .map(|line| line.contains(&next_step))
+        .collect();
+    assert_eq!(
+        named,
+        [false, true, true],
+        "REPEATED-FAILURE-WITHOUT-A-STEP"
+    );
+}
+
 /// While the empty trees beside synced data cannot be dropped, the member's
 /// roots are not the other members' and it does not vote. The periodic check
 /// drops them once it can, and opens the gate.
@@ -1937,6 +2099,7 @@ async fn a_seeds_wait_after_a_failed_consolidation_is_logged() {
         "harness: the consolidation did not fail first"
     );
     works.store(true, Ordering::SeqCst);
+    *engine.cutover_failed.lock().unwrap() = None;
     engine.seed_from_storage_source();
     engine.seed_from_storage_source();
     waits_quietly(&logs, "WAIT-AFTER-CONSOLIDATION-UNLOGGED");

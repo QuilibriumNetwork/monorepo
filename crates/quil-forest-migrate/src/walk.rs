@@ -225,17 +225,44 @@ pub fn convert_app_at_versions(
     versions: [u64; 4],
     prefixes: &[Vec<u32>],
 ) -> anyhow::Result<Option<(AppEntry, usize)>> {
-    convert_app_phases(hg, forest, app_shard_key, versions, prefixes, false)
+    convert_app_phases(
+        hg,
+        forest,
+        app_shard_key,
+        versions,
+        prefixes,
+        &PHASES,
+        false,
+    )
 }
 
-/// [`convert_app_at_versions`]; `worker_store` writes the trees as a worker's
-/// live commits would (see [`commit_subshard_phase`]).
+/// [`convert_app_at_versions`] of the whole application as one shard, writing
+/// the trees of `phases` alone. Removals get a tombstone of size zero, not the
+/// removed size a live commit writes: the archives' fold at the unified cutover
+/// ([`crate::run_unified_consolidation`]) gives that, and a phase without its
+/// tree has no removal committed since.
+pub fn convert_phases_at_versions(
+    hg: &RocksHypergraphStore,
+    forest: &Forest,
+    app_shard_key: &ShardKey,
+    versions: [u64; 4],
+    phases: &[Phase],
+) -> anyhow::Result<()> {
+    let whole = [Vec::new()];
+    convert_app_phases(hg, forest, app_shard_key, versions, &whole, phases, false)?;
+    Ok(())
+}
+
+/// [`convert_app_at_versions`] of `phases`, the others' roots counting as
+/// zeros; `worker_store` writes the trees as a worker's live commits would
+/// (see [`commit_subshard_phase`]).
 fn convert_app_phases(
     hg: &RocksHypergraphStore,
     forest: &Forest,
     app_shard_key: &ShardKey,
     versions: [u64; 4],
     prefixes: &[Vec<u32>],
+    phases: &[Phase],
     worker_store: bool,
 ) -> anyhow::Result<Option<(AppEntry, usize)>> {
     // Canonical bit-path per shard (resolves the QUIL-vs-split-marker overload +
@@ -254,7 +281,7 @@ fn convert_app_phases(
     // decision and the returned nonempty count.
     let mut sub_has_state = vec![false; n];
 
-    for phase in PHASES {
+    for &phase in phases {
         let (set, ph) = phase_strs(phase);
         let version = versions[phase as usize];
         let removed_sizes = match ph {
@@ -837,7 +864,7 @@ pub fn run_worker_conversion_in_place(
             vec![Vec::new()]
         };
         let Some((app_entry, nonempty_shards)) =
-            convert_app_phases(hg, &forest, &shard_key, versions, &prefixes, true)?
+            convert_app_phases(hg, &forest, &shard_key, versions, &prefixes, &PHASES, true)?
         else {
             continue;
         };

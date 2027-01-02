@@ -3659,7 +3659,14 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                             own_crdt,
                             &self.filter,
                             anchor_gfn,
-                        );
+                        )
+                        .map_err(|error| {
+                            crate::app_shard_metadata::name_lost_trees(
+                                own_crdt,
+                                &self.filter,
+                                error,
+                            )
+                        });
                         note_shard_seed(&self.filter, frame_number, &seeded);
                         if let Ok(Some(copied @ 1..)) = seeded {
                             tracing::info!(
@@ -4489,6 +4496,11 @@ pub struct AppConsensusEngine {
     shard_drain: Option<Arc<crate::shard_drain::ShardDrain>>,
     /// Unified-cutover consolidation hook (see `AppEngineDeps`).
     unified_cutover_hook: Option<Arc<dyn Fn(&[u8], u64) -> bool + Send + Sync>>,
+    /// When that hook last failed; it runs again after [`CUTOVER_RETRY`].
+    cutover_failed: std::sync::Mutex<Option<std::time::Instant>>,
+    /// How often it failed in this process; from the second on the line names
+    /// the operator's step.
+    cutover_failures: std::sync::atomic::AtomicU32,
     execution_engine: Option<Arc<quil_execution::ExecutionEngineManager>>,
     inclusion_prover: Option<Arc<dyn quil_types::crypto::InclusionProver>>,
 
@@ -4585,6 +4597,9 @@ pub struct AppConsensusEngine {
     /// When a frame last found this worker's state not whole after an
     /// unfinished install ([`Self::settle_unfinished_install`]).
     install_not_whole: std::sync::Mutex<Option<std::time::Instant>>,
+    /// When another shard's commit last moved the tree under that check,
+    /// which then said nothing ([`Self::note_install_check`]).
+    install_check_moved: std::sync::Mutex<Option<std::time::Instant>>,
     /// The cursor a shard sync left this worker at, until the first frame
     /// materialized after it compares its report with the records below.
     /// Zero: none pending.
@@ -4999,6 +5014,8 @@ impl AppConsensusEngine {
             global_delivery_source: None,
             delivery_sources: Default::default(),
             unified_cutover_hook: deps.unified_cutover_hook,
+            cutover_failed: Default::default(),
+            cutover_failures: Default::default(),
             execution_engine: deps.execution_engine,
             inclusion_prover: deps.inclusion_prover,
             current_difficulty: Arc::new(std::sync::atomic::AtomicU32::new(50000)),
@@ -5031,6 +5048,7 @@ impl AppConsensusEngine {
             pre_state_heal: (0, None),
             data_import_hold: Default::default(),
             install_not_whole: Default::default(),
+            install_check_moved: Default::default(),
             report_check_after_sync: std::sync::atomic::AtomicU64::new(0),
             frame_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
             frame_attestations: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -6483,7 +6501,8 @@ impl AppConsensusEngine {
     /// is shut, which the listing keeps so; a voting worker does not stop to
     /// read its state. Found not whole, it is checked again after
     /// [`DATA_IMPORT_HOLD_REPEAT`], and the recovery fetches what is missing
-    /// ([`Self::unwhole_state`]).
+    /// ([`Self::unwhole_state`]); a check another shard's commit ended, after
+    /// [`INSTALL_CHECK_RETRY`].
     async fn settle_unfinished_install(&self, frame_number: u64, pre_state: &[Vec<u8>]) {
         let gated = !self.data_ready.load(std::sync::atomic::Ordering::Acquire);
         let listed = || {
@@ -6494,11 +6513,9 @@ impl AppConsensusEngine {
         if !gated || !listed() {
             return;
         }
-        let tried = *self
-            .install_not_whole
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if tried.is_some_and(|at| at.elapsed() < DATA_IMPORT_HOLD_REPEAT) {
+        if tried_within(&self.install_not_whole, DATA_IMPORT_HOLD_REPEAT)
+            || tried_within(&self.install_check_moved, INSTALL_CHECK_RETRY)
+        {
             return;
         }
         let roots: Option<Vec<[u8; 32]>> = pre_state
@@ -6528,7 +6545,12 @@ impl AppConsensusEngine {
         })
         .await
         .unwrap_or_else(|error| Err(QuilError::Internal(format!("shard state check: {error}"))));
-        let check_ms = started.elapsed().as_millis() as u64;
+        self.note_install_check(frame_number, started.elapsed().as_millis() as u64, whole);
+    }
+
+    /// Log how a check of [`Self::settle_unfinished_install`] ended, and when
+    /// the next may start.
+    fn note_install_check(&self, frame_number: u64, check_ms: u64, whole: Result<bool>) {
         let reason = match whole {
             Ok(true) => {
                 info!(core_id = self.core_id, filter = hex::encode(&self.filter), frame = frame_number, check_ms,
@@ -6536,8 +6558,19 @@ impl AppConsensusEngine {
                     pre-state and every record of it is here");
                 return;
             }
-            // Another shard's commit moved the tree: the next frame asks again.
-            Err(error) if quil_hypergraph::crdt::sync_phase_advanced(&error) => return,
+            // Another shard's commit moved the tree, which says nothing of
+            // this one. A busy one would end the next frame's check too.
+            Err(error) if quil_hypergraph::crdt::sync_phase_advanced(&error) => {
+                *self
+                    .install_check_moved
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+                info!(core_id = self.core_id, filter = hex::encode(&self.filter), frame = frame_number, check_ms,
+                    retry_secs = INSTALL_CHECK_RETRY.as_secs(),
+                    "the check of this worker's shard after an unfinished install stopped: another shard's \
+                    commit moved the tree it read; it is made again");
+                return;
+            }
             Ok(false) => "a record of the state is missing here".to_string(),
             Err(error) => error.to_string(),
         };
@@ -10708,7 +10741,13 @@ impl AppConsensusEngine {
     /// before the cutover. Every worker on the shard runs it at the same anchored
     /// frame over committed state, so producers and verifiers flip together and
     /// agree on the post-cutover roots. Called before producing/validating a frame.
-    /// `false` while a failed consolidation or anchor read defers the flip.
+    /// `false` while a failed consolidation or anchor read defers the flip; a
+    /// consolidation that failed runs again after [`CUTOVER_RETRY`]. It defers
+    /// however often it fails: a commit over a phase without its tree would
+    /// start one that lacks the phase's records. A session that runs meanwhile
+    /// goes on, as a vote compares the declared state roots with this worker's
+    /// own: an application that is one shard has the same roots either way,
+    /// and a split one's differ, so neither side votes for the other's frames.
     fn maybe_flip_unified_at_cutover(&self) -> bool {
         let Some(hg) = self.hypergraph.as_ref() else {
             return true;
@@ -10726,11 +10765,36 @@ impl AppConsensusEngine {
             return true;
         }
         if let Some(hook) = self.unified_cutover_hook.as_ref() {
+            if tried_within(&self.cutover_failed, CUTOVER_RETRY) {
+                return false;
+            }
             if !hook(&self.filter, anchor_gfn) {
+                *self
+                    .cutover_failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+                let failures = 1 + self
+                    .cutover_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let step = if failures > 1 {
+                    format!(
+                        ". Check the disk, its free space and earlier store errors, then restart \
+                         the worker. If this repeats, its store is damaged: {}",
+                        quil_forest::storage_health::damaged_state_next_step(Some(
+                            quil_forest::StoreRole::Worker(0),
+                        )),
+                    )
+                } else {
+                    String::new()
+                };
                 tracing::warn!(
                     core_id = self.core_id,
                     anchor_gfn,
-                    "unified cutover consolidation failed — deferring flip this cycle"
+                    failures,
+                    retry_secs = CUTOVER_RETRY.as_secs(),
+                    "unified cutover consolidation failed; until a later try succeeds this worker \
+                     keeps its state roots from before the cutover and votes only on frames that \
+                     declare the same roots{step}"
                 );
                 return false;
             }
@@ -10798,7 +10862,8 @@ impl AppConsensusEngine {
                     self.drop_trees_beside_the_seed(source, own)?;
                 }
                 Ok(copied)
-            });
+            })
+            .map_err(|error| crate::app_shard_metadata::name_lost_trees(own, &self.filter, error));
         self.seed_due = seeded.is_err();
         note_shard_seed(&self.filter, self.last_materialized_frame, &seeded);
         match &seeded {
@@ -10863,7 +10928,8 @@ impl AppConsensusEngine {
                     return Ok(());
                 }
                 self.drop_trees_beside_the_seed(source, own)
-            });
+            })
+            .map_err(|error| crate::app_shard_metadata::name_lost_trees(own, &self.filter, error));
         let through = dropped.is_ok();
         // The end of a failure is the seed's to tell while that is still due.
         if !through || !self.seed_due {
@@ -26870,6 +26936,21 @@ enum MismatchCause {
 /// logged again ([`AppConsensusEngine::hold_for_data_import`]).
 const DATA_IMPORT_HOLD_REPEAT: Duration = Duration::from_secs(300);
 
+/// How long a check of an unfinished install waits after another shard's commit
+/// ended the last one: each reads every leaf of the shard.
+const INSTALL_CHECK_RETRY: Duration = Duration::from_secs(60);
+
+/// How long a failed consolidation at the unified cutover waits before it runs
+/// again: each run reads the whole application.
+const CUTOVER_RETRY: Duration = Duration::from_secs(60);
+
+/// Whether the time in `at` is less than `wait` ago.
+fn tried_within(at: &std::sync::Mutex<Option<std::time::Instant>>, wait: Duration) -> bool {
+    at.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|at| at.elapsed() < wait)
+}
+
 /// Archive recovery attempts that may end during a data-import hold before
 /// the recovery installs the shard's checkpoint instead of replaying
 /// ([`AppConsensusEngine::pass_data_import_hold_bound`]). While frames are
@@ -40187,6 +40268,48 @@ mod tests {
         assert!(
             engine.data_ready.load(std::sync::atomic::Ordering::Acquire),
             "LISTED-FOR-GOOD: the worker stays gated"
+        );
+    }
+
+    /// A check of an unfinished install that another shard's commit ended is
+    /// made again after a wait, not at each frame: it reads every leaf.
+    #[tokio::test]
+    async fn a_check_a_neighbours_commit_ended_waits_before_the_next() {
+        let app = quil_execution::domains::QUIL_TOKEN;
+        let worker = sub_shard_worker(&app);
+        let mut engine = worker.engine;
+        let crdt = worker.manager.crdt();
+        let leaf = quil_hypergraph::Location {
+            app_address: app,
+            data_address: [1; 32],
+        };
+        crdt.add_vertex(&leaf, &[1; 48]).unwrap();
+        crdt.add_hyperedge(&leaf, b"edge").unwrap();
+        crdt.commit(1).unwrap();
+        engine.set_materialized_frame(1);
+        stopped_install(&crdt, &app, &[]);
+        engine.request_data_bootstrap_if_unstaged();
+        let local = local_state_roots(&crdt, &app).unwrap();
+        engine.note_install_check(
+            1,
+            0,
+            Err(QuilError::ExecutionUnavailable(format!(
+                "{} during its check; retry",
+                quil_hypergraph::crdt::SYNC_PHASE_ADVANCED
+            ))),
+        );
+        assert!(engine.unwhole_state().is_none(), "MOVED-TREE-NOT-WHOLE");
+        engine.settle_unfinished_install(2, &local).await;
+        assert!(
+            crdt.sync_incomplete(&app, &[]).unwrap(),
+            "CHECKED-AGAIN-AT-ONCE"
+        );
+        *engine.install_check_moved.lock().unwrap() =
+            std::time::Instant::now().checked_sub(INSTALL_CHECK_RETRY);
+        engine.settle_unfinished_install(3, &local).await;
+        assert!(
+            !crdt.sync_incomplete(&app, &[]).unwrap(),
+            "NOT-CHECKED-AFTER-THE-WAIT"
         );
     }
 
