@@ -448,7 +448,7 @@ impl FrameMaterializer {
         let bytes = halt_guard
             .keys()
             .fold(
-                4096usize.checked_add(self._prover_address.len()),
+                4096usize.checked_add(self.prover_address.len()),
                 |total, key| {
                     total
                         .and_then(|v| v.checked_add(128))
@@ -494,7 +494,7 @@ impl FrameMaterializer {
             crdt,
             execution.hypergraph_store().clone(),
             self._reward_issuance.clone(),
-            self._prover_address.clone(),
+            self.prover_address.clone(),
             self.archive_mode,
         );
         materializer.tentative_execution = true;

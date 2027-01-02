@@ -395,10 +395,13 @@ fn a_held_back_state_is_one_line_a_frame_number() {
     let logs = crate::outage::test_logs::CapturedLogs::default();
     let _installed = logs.install();
     for (byte, parent) in [(7u8, 0u64), (8, 0), (7, 1), (7, 2)] {
-        fixture.source.flag_prover_root_mismatch(ForkTarget {
+        let state = ForkTarget {
             root: vec![byte; 32],
             frame: parent,
-        });
+        };
+        fixture
+            .source
+            .note_declared_state(DeclaredState::refused(state, None));
     }
     let held = logs.lines_with("prover root is held back");
     assert_eq!(held.len(), 3, "HELD_BACK_LINES: {held:?}");
@@ -415,7 +418,9 @@ fn a_held_back_state_is_one_line_a_frame_number() {
 
 /// A frame finalizes whose proposal this node refused for an auxiliary root:
 /// phase 0 matches, and the header proves the other phase's mismatch. It
-/// stands until a header's auxiliary roots match or a pull converges.
+/// stands until a header's auxiliary roots match or a pull converges. Without
+/// that refusal the header proves it over a tree this node did not execute,
+/// and not over one its receipt vouches for.
 #[test]
 fn a_finalized_auxiliary_root_a_refusal_named_proves_a_mismatch() {
     let key = quil_crypto::FalconSigner::generate().public_key().to_vec();
@@ -427,9 +432,16 @@ fn a_finalized_auxiliary_root_a_refusal_named_proves_a_mismatch() {
             .unwrap()
     };
     for index in [0usize, 2] {
-        for refused in [true, false] {
+        for (refused, executed) in [(true, true), (false, true), (false, false)] {
             let fixture = Fixture::new(Some(&key));
-            let mut input = frame(1, root(&fixture, 0));
+            let mut number = 1;
+            if executed {
+                let first = frame(1, root(&fixture, 0));
+                fixture.source.materialize(&first).unwrap();
+                number = 2;
+            }
+            let proves = refused || !executed;
+            let mut input = frame(number, root(&fixture, 0));
             let mut committed = vec![
                 root(&fixture, 1).to_vec(),
                 vec![0xee; 32],
@@ -440,20 +452,21 @@ fn a_finalized_auxiliary_root_a_refusal_named_proves_a_mismatch() {
             let header = input.header.as_mut().unwrap();
             header.prover_tree_aux_roots = committed;
             if refused {
-                fixture
-                    .source
-                    .flag_prover_root_mismatch(ForkTarget::declared_by(header));
+                fixture.source.note_declared_state(DeclaredState::refused(
+                    ForkTarget::declared_by(header),
+                    None,
+                ));
             }
             assert!(!fixture.source.prover_root_mismatch_detected());
             fixture.source.materialize(&input).unwrap();
             assert_eq!(
                 fixture.source.prover_root_mismatch_detected(),
-                refused,
-                "MISSES_AUX: phase {} refused={refused}",
+                proves,
+                "MISSES_AUX: phase {} refused={refused} executed={executed}",
                 index + 1
             );
-            if refused {
-                let mut next = frame(2, root(&fixture, 0));
+            if proves {
+                let mut next = frame(number + 1, root(&fixture, 0));
                 next.header.as_mut().unwrap().prover_tree_aux_roots = matching;
                 fixture.source.materialize(&next).unwrap();
                 assert!(!fixture.source.prover_root_mismatch_detected());
@@ -473,9 +486,12 @@ fn captured_materializer_matches_durable_execution_without_publication() {
     };
     // A refused proposal's state due for a pull is no mismatch, and neither
     // the branch nor its execution touches it.
-    primary
-        .source
-        .flag_prover_root_mismatch_at(target.clone(), refused_long_ago());
+    for leader in [[1; 32], [2; 32]] {
+        primary.source.note_declared_state_at(
+            DeclaredState::refused(target.clone(), Some(leader)),
+            refused_long_ago(),
+        );
+    }
     primary
         .source
         .set_coverage_halt_durations(std::collections::HashMap::from([(vec![6; 32], 41)]));

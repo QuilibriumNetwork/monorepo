@@ -3594,8 +3594,12 @@ fn only_an_unreceipted_voter_reconciles_toward_the_proposers_parent_root() {
     certify(&mut parent, &rig.signer, 0);
     rig.source.materialize(&parent).unwrap();
     save(rig.clock.as_ref(), &parent);
-    let context = rig.context(&parent);
+    let context = ProposalContext {
+        leader: Some([5; 32]),
+        ..rig.context(&parent)
+    };
     let mut child = state_frame(&rig.source, 2, context.view, context.parent);
+    let agreeing = child.clone();
     child.header.as_mut().unwrap().prover_tree_commitment[0] ^= 1;
     // Frame 2 declares the state after frame 1.
     let declared = ForkTarget {
@@ -3608,7 +3612,7 @@ fn only_an_unreceipted_voter_reconciles_toward_the_proposers_parent_root() {
         frame: 1,
     };
     let encoded = crate::consensus_wire::encode_global_frame(&child).unwrap();
-    let flagged = Arc::new(std::sync::Mutex::new(Vec::<ForkTarget>::new()));
+    let flagged = Arc::new(std::sync::Mutex::new(Vec::<DeclaredState>::new()));
     let seam = GlobalSeamProposer::new(
         rig.leader.clone(),
         rig.verifier.clone(),
@@ -3616,7 +3620,7 @@ fn only_an_unreceipted_voter_reconciles_toward_the_proposers_parent_root() {
         rig.clock.clone(),
         Some({
             let flagged = flagged.clone();
-            Arc::new(move |target: ForkTarget| flagged.lock().unwrap().push(target))
+            Arc::new(move |declared: DeclaredState| flagged.lock().unwrap().push(declared))
         }),
     )
     .with_block_store(rig.blocks.clone())
@@ -3634,8 +3638,17 @@ fn only_an_unreceipted_voter_reconciles_toward_the_proposers_parent_root() {
     assert!(!seam.verify_with_context(context, id(&child), Some(encoded)));
     assert_eq!(
         *flagged.lock().unwrap(),
-        vec![declared],
-        "WRONG_TARGET: the flagged state is not the one the proposal declares"
+        vec![DeclaredState::refused(declared, context.leader).vouched_by(2)],
+        "WRONG_TARGET: the flagged state is not the one the proposal declares, by its leader"
+    );
+    // A leader that declares the state here is told of too.
+    let state = ForkTarget::declared_by(agreeing.header.as_ref().unwrap());
+    let encoded = crate::consensus_wire::encode_global_frame(&agreeing).unwrap();
+    seam.verify_with_context(context, id(&agreeing), Some(encoded));
+    assert_eq!(
+        flagged.lock().unwrap().last(),
+        Some(&DeclaredState::agreed(state, context.leader)),
+        "UNHEARD: a leader that contradicts the refused one"
     );
 }
 

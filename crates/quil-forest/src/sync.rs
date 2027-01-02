@@ -501,7 +501,7 @@ fn descend_nibbles<R: TreeReader>(
 pub(crate) const PLACEHOLDER: [u8; 32] = *b"SPARSE_MERKLE_PLACEHOLDER_HASH__";
 
 /// The Merkle hash of a node (matching the forest's `Sha256Jmt`).
-fn node_hash(node: &Node) -> [u8; 32] {
+pub fn node_hash(node: &Node) -> [u8; 32] {
     match node {
         Node::Internal(int) => int.hash::<sha2::Sha256>(),
         Node::Leaf(leaf) => leaf.hash::<sha2::Sha256>(),

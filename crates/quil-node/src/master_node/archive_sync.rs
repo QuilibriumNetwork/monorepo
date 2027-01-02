@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use quil_engine::frame_materializer::{DueForkTarget, ForkTarget};
+use quil_engine::frame_materializer::{DeclaredState, DueForkTarget, ForkTarget};
 use quil_types::thread_probe::{self as probe, Section as ProbeSection};
 use tracing::{debug, info, warn};
 
@@ -512,9 +512,9 @@ async fn settle_verified_sync(
 /// session pass it would end just short of (`ViewRefresh::holds`). `clock`
 /// holds the received GLOBAL headers and, on a regular node, the cursor of the
 /// committed view the last verified pull recorded. The periodic pull also runs,
-/// once a frame number, as soon as `materializer` may pull a refused proposal's
-/// state, and once a minute while a frame waits for the prover tree its header
-/// commits; neither waits for a session pass.
+/// once a declared root, as soon as `materializer` may pull a refused
+/// proposal's state, and once a minute while a frame waits for the prover tree
+/// its header commits; neither waits for a session pass.
 async fn next_prover_tree_pull(
     periodic: &mut tokio::time::Interval,
     check: &mut tokio::time::Interval,
@@ -1762,7 +1762,7 @@ fn grid_change_between(
     shards: &dyn quil_types::store::ShardsStore,
     cursor: u64,
     head: u64,
-) -> Option<String> {
+) -> Option<GridChange> {
     use quil_types::proto::global::message_request::Request;
     if head <= cursor {
         return None;
@@ -1770,24 +1770,35 @@ fn grid_change_between(
     let epoch_length = quil_types::consensus::epoch_length_frames();
     let pending = match shards.all_pending_shard_changes() {
         Ok(pending) => pending,
-        Err(error) => return Some(format!("pending shard changes unreadable: {error}")),
+        Err(error) => {
+            return Some(GridChange::unchecked(format!(
+                "pending shard changes unreadable: {error}"
+            )))
+        }
     };
     if let Some(change) = pending.iter().find(|change| {
         let due = change.effective_epoch.saturating_mul(epoch_length);
         due > cursor && due <= head
     }) {
-        return Some(format!(
-            "the pending change of {} becomes due at frame {}",
-            hex::encode(&change.parent),
-            change.effective_epoch.saturating_mul(epoch_length),
-        ));
+        let due = change.effective_epoch.saturating_mul(epoch_length);
+        return Some(GridChange {
+            at: Some(due),
+            reason: format!(
+                "the pending change of {} becomes due at frame {due}",
+                hex::encode(&change.parent),
+            ),
+        });
     }
     for number in cursor + 1..=head {
         let Ok(frame) = clock.get_global_frame(number) else {
-            return Some(format!("frame {number} is not stored"));
+            return Some(GridChange::unchecked(format!(
+                "frame {number} is not stored"
+            )));
         };
         if quil_store::lacks_its_requests(&frame) {
-            return Some(format!("frame {number} is stored without its requests"));
+            return Some(GridChange::unchecked(format!(
+                "frame {number} is stored without its requests"
+            )));
         }
         if frame
             .requests
@@ -1800,7 +1811,10 @@ fn grid_change_between(
                 )
             })
         {
-            return Some(format!("frame {number} stages a shard split or merge"));
+            return Some(GridChange {
+                at: Some(number),
+                reason: format!("frame {number} stages a shard split or merge"),
+            });
         }
     }
     None
@@ -1840,7 +1854,8 @@ impl TreeHold {
                     frame,
                     cursor,
                     waited_secs = since.elapsed().as_secs(),
-                    "GLOBAL execution continues: the prover tree is whole again"
+                    "GLOBAL execution continues: the prover tree is whole again, and the next \
+                     finalized header is checked against it"
                 );
             }
             return Ok(false);
@@ -1861,7 +1876,11 @@ impl TreeHold {
                 source = "archive peers",
                 scope = "this node",
                 action = "none while a pull completes within minutes; if this repeats, check that \
-                          this node reaches other archives and receives GLOBAL frames",
+                          this node reaches other archives and receives GLOBAL frames; the state \
+                          it pulls may be one leader's word that no archive serves whole: a \
+                          finalized header, or more leaders declaring one state, replaces it; \
+                          if neither comes, stop it and adopt the prover root of an archive that \
+                          is whole at the same head with --adopt-prover-root",
                 "GLOBAL execution waits: a prover tree pull runs or stopped partway, and no \
                  frame executes until a pull leaves the tree whole"
             );
@@ -1892,6 +1911,22 @@ impl TreeHold {
 /// Records [`TreeHold::store_records`] stores or finds in one pass.
 const HELD_RECORDS_PER_PASS: usize = 256;
 
+/// Why frames may not be skipped: a shard-grid change among them, or one that
+/// cannot be checked for one.
+#[derive(Debug, PartialEq, Eq)]
+struct GridChange {
+    /// The frame that changes the grid. No pull is adopted until it has
+    /// executed. `None` where the check itself failed, which may pass.
+    at: Option<u64>,
+    reason: String,
+}
+
+impl GridChange {
+    fn unchecked(reason: String) -> Self {
+        Self { at: None, reason }
+    }
+}
+
 /// Why a diverged archive's reconcile does not run this cycle.
 #[derive(Debug, PartialEq, Eq)]
 enum ReconcileRefusal {
@@ -1907,7 +1942,7 @@ enum ReconcileRefusal {
     GridChange {
         cursor: u64,
         to: u64,
-        change: String,
+        change: GridChange,
     },
 }
 
@@ -1927,7 +1962,9 @@ impl ReconcileRefusal {
                         awaited_to = to,
                         scope = "this node",
                         action = "none once these GLOBAL frames arrive; if this repeats, \
-                                  check that this archive receives GLOBAL frames",
+                                  check that this archive receives GLOBAL frames; if none \
+                                  come, stop it and adopt the prover root of an archive \
+                                  that is whole at the same head with --adopt-prover-root",
                         "reconcile: the state to adopt is of a GLOBAL frame not stored \
                          yet; the prover tree is not pulled until the awaited frames are \
                          stored and checked for shard-grid changes",
@@ -1956,12 +1993,26 @@ impl ReconcileRefusal {
             Self::GridChange { cursor, to, change } => tracing::error!(
                 cursor,
                 head = to,
-                %change,
+                change = %change.reason,
                 "archive prover root diverged, but reconciling would move execution past \
                  a shard-grid change it never executed; not reconciling — restore this \
                  archive's store from a healthy archive: {}",
                 quil_forest::restore_keeps!()
             ),
+        }
+    }
+
+    /// End the wait of `materializer`'s next frame for a pull that is refused
+    /// for good. One refused for frames still to arrive, or to be checked, may
+    /// yet run.
+    fn end_futile_wait(
+        &self,
+        materializer: Option<&quil_engine::frame_materializer::FrameMaterializer>,
+    ) {
+        if let (Some(m), Self::GridChange { change, .. }) = (materializer, self) {
+            if let Some(at) = change.at {
+                m.end_refused_reconcile_wait(at, &change.reason);
+            }
         }
     }
 }
@@ -1974,7 +2025,9 @@ impl ReconcileRefusal {
 ///
 /// A partly pulled tree is of no frame, so its repair must reach the state of
 /// the cursor or a later frame: the stored head's, else the cursor's own, which
-/// skips no frame and so no shard-grid change, else a proposal's.
+/// skips no frame and so no shard-grid change, else a proposal's. A whole
+/// tree's pull is noted: the state it is pinned to may be pulled again on the
+/// same word if it stops partway.
 async fn checked_pull_anchor(
     clock: &Arc<quil_store::RocksClockStore>,
     shards: Arc<dyn quil_types::store::ShardsStore>,
@@ -1987,7 +2040,12 @@ async fn checked_pull_anchor(
     let cursor = m.last_materialized_frame();
     if !m.prover_tree_unfinished().unwrap_or(true) {
         let anchor = RegistrySyncAnchor::capture(clock.as_ref(), fork_target);
-        return grid_checked(clock, shards, cursor, anchor).await;
+        let anchor = grid_checked(clock, shards, cursor, anchor).await?;
+        m.note_whole_tree_pull(anchor.synced.map(|frame| ForkTarget {
+            root: anchor.root.clone(),
+            frame,
+        }));
+        return Ok(anchor);
     }
     let mut refusal = ReconcileRefusal::Awaits {
         cursor,
@@ -2047,7 +2105,7 @@ async fn grid_checked(
         Err(ReconcileRefusal::GridChange {
             cursor,
             to,
-            change: format!("grid check failed: {error}"),
+            change: GridChange::unchecked(format!("grid check failed: {error}")),
         })
     })?;
     Ok(anchor)
@@ -2073,12 +2131,25 @@ enum ProverTreePull {
     },
 }
 
-/// The pull of this cycle on a node whose materializer is `materializer`.
+/// The pull of this cycle on a node whose materializer is `materializer`. A
+/// refused proposal's state it chooses has had its turn, also where the pull is
+/// refused later or no peer serves it.
 fn prover_tree_pull(
     materializer: Option<&quil_engine::frame_materializer::FrameMaterializer>,
     archive_mode: bool,
 ) -> ProverTreePull {
-    prover_tree_pull_at(materializer, archive_mode, std::time::Instant::now())
+    let now = std::time::Instant::now();
+    let pull = prover_tree_pull_at(materializer, archive_mode, now);
+    if let (
+        Some(m),
+        ProverTreePull::Pull {
+            fork: Some(due), ..
+        },
+    ) = (materializer, &pull)
+    {
+        m.note_fork_pull(due, now);
+    }
+    pull
 }
 
 /// [`prover_tree_pull`] at `now`. A refused proposal's state still held back
@@ -2131,6 +2202,7 @@ fn log_fork_pull(registry_sync: u64, due: &DueForkTarget, anchor: &RegistrySyncA
         frame = due.target.frame.saturating_add(1),
         age_secs = due.age.as_secs(),
         highest_finalized = due.finalized,
+        declarers = due.declarers,
         root = hex::encode(&anchor.root),
         "pulling the prover root of a refused GLOBAL proposal: no GLOBAL frame \
          finalized at its number since it was first refused"
@@ -7682,11 +7754,11 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                                 on_prover_fork: frame_materializer
                                                     .clone()
                                                     .map(|fm| {
-                                                        std::sync::Arc::new(move |declared: ForkTarget| {
-                                                            fm.flag_prover_root_mismatch(declared)
+                                                        std::sync::Arc::new(move |declared: DeclaredState| {
+                                                            fm.note_declared_state(declared)
                                                         })
                                                             as std::sync::Arc<
-                                                                dyn Fn(ForkTarget) + Send + Sync,
+                                                                dyn Fn(DeclaredState) + Send + Sync,
                                                             >
                                                     }),
                                             };
@@ -7933,6 +8005,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 Ok(anchor) => anchor,
                                 Err(refusal) => {
                                     refusal.log();
+                                    refusal.end_futile_wait(sync_mat.as_deref());
                                     continue;
                                 }
                             };
@@ -9035,9 +9108,9 @@ mod validation_tests {
             "nothing skipped"
         );
         assert!(grid_change_between(&clock, &shards, 10, 13)
-            .is_some_and(|why| why.contains("frame 12 stages")));
+            .is_some_and(|why| why.reason.contains("frame 12 stages")));
         assert!(grid_change_between(&clock, &shards, 12, 14)
-            .is_some_and(|why| why.contains("frame 14 is not stored")));
+            .is_some_and(|why| why.reason.contains("frame 14 is not stored")));
         assert_eq!(
             grid_change_between(&clock, &shards, 2 * length - 2, 2 * length),
             None
@@ -9053,8 +9126,9 @@ mod validation_tests {
         .unwrap();
         txn.commit().unwrap();
         assert!(
-            grid_change_between(&clock, &shards, 12, 14)
-                .is_some_and(|why| why.contains("frame 14 is stored without its requests")),
+            grid_change_between(&clock, &shards, 12, 14).is_some_and(|why| why
+                .reason
+                .contains("frame 14 is stored without its requests")),
             "GRID-CHANGE-UNSEEN"
         );
 
@@ -9074,7 +9148,7 @@ mod validation_tests {
         txn.commit().unwrap();
         assert!(
             grid_change_between(&clock, &shards, 2 * length - 2, 2 * length)
-                .is_some_and(|why| why.contains("becomes due at frame"))
+                .is_some_and(|why| why.reason.contains("becomes due at frame"))
         );
         assert_eq!(
             grid_change_between(&clock, &shards, 2 * length, 2 * length + 1),
@@ -10268,8 +10342,9 @@ mod validation_tests {
     #[tokio::test(start_paused = true)]
     async fn a_due_refused_state_wakes_an_archives_pull_once() {
         let rig = fh_r1_tests::Rig::new();
-        rig.source.flag_prover_root_mismatch_at(
-            fork_target(7, 4).unwrap(),
+        reconcile_hold_tests::refuse_at(
+            &rig.source,
+            &fork_target(7, 4).unwrap(),
             std::time::Instant::now()
                 .checked_sub(quil_engine::frame_materializer::FORK_TARGET_AGE)
                 .unwrap(),

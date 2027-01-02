@@ -11,7 +11,9 @@
 //! No archive may hold that state any more, or none may answer: the wait ends
 //! by itself then, and the frame executes on the state here, as it did before
 //! there was a wait. The next wait is twice as long, for a pull that takes
-//! longer than the last one lasted.
+//! longer than the last one lasted. It ends at once when the pull is refused
+//! for good: the state to adopt is past a shard-grid change, and every later
+//! header's is too ([`FrameMaterializer::end_refused_reconcile_wait`]).
 
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,8 @@ struct Wait {
     since: Instant,
     limit: Duration,
     woken: Option<Instant>,
+    /// [`ReconcileWait::last`] before this wait.
+    before: Option<Duration>,
 }
 
 /// What a frame whose header refutes the state here does.
@@ -55,12 +59,36 @@ pub(super) struct ReconcileWait {
     /// No wait begins before this: one that expired is followed by as long
     /// without one, so an archive nothing reconciles still executes frames.
     rests_until: Option<Instant>,
+    /// No wait begins for a frame up to this one: the pull is refused until it
+    /// has executed.
+    refused_through: u64,
 }
 
 impl ReconcileWait {
+    /// Every pull is refused until frame `change` has executed: the wait of a
+    /// frame up to it ends, and none begins for one. It proved nothing of how
+    /// long a pull takes, so the next is no longer for it. Whether one ended.
+    pub(super) fn refused(&mut self, cursor: u64, change: u64) -> bool {
+        if cursor >= change {
+            return false;
+        }
+        let Some(wait) = self.wait.take() else {
+            return false;
+        };
+        self.last = wait.before;
+        self.refused_through = change;
+        true
+    }
+
+    /// Whether a wait may begin for frame `number`.
+    pub(super) fn may_begin(&self, number: u64) -> bool {
+        number > self.refused_through
+    }
+
     /// A header refuted the state here at `now`. A wait begins only for a
-    /// frame `near_head`; one that began goes on however far the head moves.
-    pub(super) fn refuted(&mut self, near_head: bool, now: Instant) -> Refuted {
+    /// frame that `may_begin` one, near the head and not refused; one that
+    /// began goes on however far the head moves.
+    pub(super) fn refuted(&mut self, may_begin: bool, now: Instant) -> Refuted {
         if let Some(wait) = self.wait.as_ref() {
             if now.saturating_duration_since(wait.since) < wait.limit {
                 return Refuted::Waits { began: false };
@@ -72,17 +100,18 @@ impl ReconcileWait {
                 expired: Some(expired),
             };
         }
-        if !near_head || self.rests_until.is_some_and(|until| now < until) {
+        if !may_begin || self.rests_until.is_some_and(|until| now < until) {
             return Refuted::Executes { expired: None };
         }
         let limit = self.last.map_or(FIRST_RECONCILE_WAIT, |last| {
             last.saturating_mul(2).min(LONGEST_RECONCILE_WAIT)
         });
-        self.last = Some(limit);
+        let before = self.last.replace(limit);
         self.wait = Some(Wait {
             since: now,
             limit,
             woken: None,
+            before,
         });
         Refuted::Waits { began: true }
     }
@@ -176,7 +205,11 @@ impl FrameMaterializer {
             return false;
         }
         let near_head = self.near_record_head(number);
-        let refuted = self.reconcile_wait.lock().unwrap().refuted(near_head, now);
+        let (refuted, limit) = {
+            let mut wait = self.reconcile_wait.lock().unwrap();
+            let may_begin = near_head && wait.may_begin(number);
+            (wait.refuted(may_begin, now), wait.last)
+        };
         match refuted {
             Refuted::Waits { began } => {
                 if began {
@@ -184,6 +217,7 @@ impl FrameMaterializer {
                     self.verify_prover_root(number, expected, &live, &header.prover);
                     warn!(
                         frame = number,
+                        wait_at_most_secs = limit.map_or(0, |limit| limit.as_secs()),
                         scope = "this node",
                         action = "wait",
                         "GLOBAL execution waits for the prover tree: a finalized header commits \
@@ -209,6 +243,35 @@ impl FrameMaterializer {
                 }
                 false
             }
+        }
+    }
+
+    /// The pull was refused for the shard-grid change at frame `change`, which
+    /// `reason` names. Its state and every later header's are past that frame,
+    /// so no pull is adopted until it has executed here, and a frame that waits
+    /// for one waits for nothing: it executes on the state here, as after a
+    /// wait that expired. The frame after `change` may wait again.
+    pub fn end_refused_reconcile_wait(&self, change: u64, reason: &str) {
+        let cursor = self.last_materialized_frame();
+        let ended = self.reconcile_wait.lock().unwrap().refused(cursor, change);
+        if ended {
+            warn!(
+                frame = cursor.saturating_add(1),
+                refused_through = change,
+                reason,
+                scope = "this node",
+                action = concat!(
+                    "once the refused frames have executed, compare this archive with others: if \
+                     its prover root still differs, or if digest, pending_digest or quil_digest \
+                     in its next `local shard grid` line (at the first frame of an epoch) differs \
+                     from theirs at that frame (the grid can differ under a matching prover \
+                     root), stop the node and restore its store from a healthy archive: ",
+                    quil_forest::restore_keeps!()
+                ),
+                "GLOBAL execution no longer waits for the prover tree: the pull is refused \
+                 until the frames through a shard-grid change have executed here, and they \
+                 execute on the diverged one"
+            );
         }
     }
 

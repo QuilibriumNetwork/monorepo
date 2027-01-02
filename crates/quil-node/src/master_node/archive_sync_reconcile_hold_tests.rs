@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use quil_engine::frame_materializer::{
-    DueForkTarget, ForkTarget, FrameMaterializer, HeldBoundary, FORK_TARGET_AGE,
+    DeclaredState, DueForkTarget, ForkTarget, FrameMaterializer, HeldBoundary, FORK_TARGET_AGE,
 };
 use quil_types::proto::global::FrameHeader;
 use quil_types::store::HypergraphStore as _;
@@ -15,13 +15,26 @@ use super::{
     prover_tree_pull_at, ProverTreePull, ReconcileRefusal, RegistrySyncAnchor,
 };
 
-/// Refuse a proposal for the state it declares, long enough ago that it is
-/// due.
+/// At `now`, refuse a proposal of each of two leaders for the state both
+/// declare.
+pub(super) fn refuse_at(
+    materializer: &FrameMaterializer,
+    declared: &ForkTarget,
+    now: std::time::Instant,
+) {
+    for leader in [[1; 32], [2; 32]] {
+        materializer
+            .note_declared_state_at(DeclaredState::refused(declared.clone(), Some(leader)), now);
+    }
+}
+
+/// Refuse two leaders' proposals for the state they declare, long enough ago
+/// that it is due.
 pub(super) fn refuse_long_ago(materializer: &FrameMaterializer, declared: ForkTarget) {
     let first = std::time::Instant::now()
         .checked_sub(FORK_TARGET_AGE)
         .unwrap();
-    materializer.flag_prover_root_mismatch_at(declared, first);
+    refuse_at(materializer, &declared, first);
 }
 
 /// A finalized header commits another prover root than this archive's.
@@ -509,7 +522,7 @@ async fn a_target_flagged_during_the_grid_check_waits_for_its_own_check() {
         matches!(
             next.err(),
             Some(ReconcileRefusal::GridChange { cursor: 1, to: 2, change })
-                if change.contains("frame 2 stages")
+                if change.at == Some(2) && change.reason.contains("frame 2 stages")
         ),
         "the new target is checked in its turn"
     );
@@ -651,10 +664,11 @@ pub(super) fn execute_after_ingest(
 #[test]
 fn a_refused_proposal_alone_starts_no_prover_tree_pull() {
     let (materializer, _store) = archive_materializer();
-    materializer.flag_prover_root_mismatch(ForkTarget {
+    let state = ForkTarget {
         root: vec![7; 32],
         frame: 4,
-    });
+    };
+    materializer.note_declared_state(DeclaredState::refused(state, None));
     assert!(
         prover_tree_pull(Some(&materializer), true) == ProverTreePull::Healthy,
         "ONE_LEADERS_WORD: a refused proposal started a prover-tree pull"
@@ -676,8 +690,7 @@ fn a_stopped_global_reconciles_an_outlier_to_the_refused_state() {
         frame: latest,
     };
     let first = std::time::Instant::now();
-    rig.source
-        .flag_prover_root_mismatch_at(declared.clone(), first);
+    refuse_at(&rig.source, &declared, first);
     let second = std::time::Duration::from_secs(1);
     assert_eq!(
         prover_tree_pull_at(Some(&rig.source), true, first + FORK_TARGET_AGE - second),
@@ -687,6 +700,7 @@ fn a_stopped_global_reconciles_an_outlier_to_the_refused_state() {
         target: declared.clone(),
         age: FORK_TARGET_AGE,
         finalized: latest,
+        declarers: 2,
     };
     assert_eq!(
         prover_tree_pull_at(Some(&rig.source), true, first + FORK_TARGET_AGE),

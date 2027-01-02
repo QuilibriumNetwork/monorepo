@@ -102,3 +102,26 @@ fn a_waiting_frame_wakes_the_pull_loop_every_minute() {
         .collect();
     assert_eq!(woken, [0, 60], "the pull loop was woken at these seconds");
 }
+
+/// Every pull is refused until the frame that changes the shard grid has
+/// executed: the wait ends then and there, no frame up to that one waits, and
+/// the one after waits no longer than it would have.
+#[test]
+fn a_refused_pull_ends_the_wait_until_the_refused_frame_has_executed() {
+    let (mut wait, start) = (ReconcileWait::default(), Instant::now());
+    assert!(!wait.refused(9, 12), "no frame waits");
+    assert!(wait.may_begin(10), "BLOCKS UNASKED");
+    assert_eq!(wait.refuted(true, start), BEGINS);
+    assert!(!wait.refused(12, 12), "the refused frame has executed");
+    assert_eq!(wait.refuted(true, start), GOES_ON);
+    assert!(wait.refused(9, 12), "GOES ON: no pull is adopted for it");
+    assert!(!wait.take_wake(start + SECOND), "WAKES FOR NOTHING");
+    assert_eq!(
+        [10, 12, 13].map(|frame| wait.may_begin(frame)),
+        [false, false, true],
+        "WAITS FOR NOTHING: a frame no pull is adopted for"
+    );
+    let next = start + SECOND;
+    assert_eq!(wait.refuted(true, next), BEGINS);
+    assert_eq!(wait.refuted(true, next + FIRST), expired(FIRST), "DOUBLED");
+}
