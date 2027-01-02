@@ -1903,7 +1903,7 @@ impl HypergraphCrdt {
 
     /// READ-ONLY diagnostic (see [`AppForestStats`]): resolve each tree's exact
     /// committed version the same way the live reader does
-    /// ([`Self::read_shard_phase_root`]), then read the UNIFIED app tree (keyed by
+    /// ([`Self::read_shard_phase_root_checked`]), then read the UNIFIED app tree (keyed by
     /// the bare app address) and the 64 LEGACY per-prefix byte-suffix trees. If
     /// the unified VertexAdds count is ~total and legacy is ~0, state is where the
     /// live path reads it; if unified is ~0 while legacy holds the leaves, the
@@ -3034,6 +3034,7 @@ impl HypergraphCrdt {
 
     /// The current 32-byte root of one shard/phase tree at its last committed
     /// version (`[0; 32]` if there is no such tree). `forest` is the held guard.
+    /// A head without its root, like a failed read, is an error.
     ///
     /// When neither the in-memory map nor a persisted head version identifies the
     /// tree — which is the case for state written by the MIGRATION converter,
@@ -3041,16 +3042,6 @@ impl HypergraphCrdt {
     /// global forest version (0 on a freshly-migrated node), matching the legacy
     /// `commit_inner` read. Without this, migrated-but-untouched shards would read
     /// as empty and corrupt the app root.
-    fn read_shard_phase_root(
-        &self,
-        forest: &Forest,
-        shard_id: &[u8],
-        phase_idx: usize,
-    ) -> [u8; 32] {
-        self.read_shard_phase_root_checked(forest, shard_id, phase_idx)
-            .unwrap_or([0; 32])
-    }
-
     fn read_shard_phase_root_checked(
         &self,
         forest: &Forest,
@@ -3080,6 +3071,30 @@ impl HypergraphCrdt {
             .shard_phase_root(shard_id, PHASES[phase_idx], version)
             .map_err(|e| QuilError::ExecutionUnavailable(format!("read phase root: {e}")))?;
         Ok((head, root))
+    }
+
+    /// [`Forest::app_subtree_root`] at `head`, where a tree whose root the
+    /// store lost reads as absent (zeros). For a caller that goes on to restore
+    /// the tree, or whose error would keep that from happening: a sync reads a
+    /// lost root as an empty target and fetches every leaf again. Anything else
+    /// the store lacks or cannot read is an error.
+    fn subtree_root_or_absent(
+        forest: &Forest,
+        app: &[u8],
+        phase_idx: usize,
+        head: Option<u64>,
+        bits: &[bool],
+    ) -> anyhow::Result<[u8; 32]> {
+        let (phase, version) = (PHASES[phase_idx], head.unwrap_or(0));
+        match forest.app_subtree_root(app, phase, version, bits) {
+            Err(e)
+                if e.is::<quil_forest::NotHeld>()
+                    && forest.phase_root_lost(app, phase, version)? =>
+            {
+                Ok([0; 32])
+            }
+            read => read,
+        }
     }
 
     fn current_app_phase_root(
@@ -5534,11 +5549,11 @@ impl HypergraphCrdt {
                     quil_forest::shard_bit_path_from_prefix(prefix)
                         .unwrap_or_else(|| quil_forest::prefix_to_bits(prefix, 6))
                 });
-            let ver = self
-                .resolve_phase_version_checked(&forest, app, phase_idx)?
-                .unwrap_or(0);
-            forest
-                .app_subtree_root(app, PHASES[phase_idx], ver, &bits)
+            let head = self.resolve_phase_version_checked(&forest, app, phase_idx)?;
+            // A lost root states zero: an error would refuse every retry of a
+            // sync whose source holds nothing here, which installs nothing and
+            // so leaves the root lost.
+            Self::subtree_root_or_absent(&forest, app, phase_idx, head, &bits)
                 .map(|r| r.to_vec())
                 .map_err(|e| QuilError::ExecutionUnavailable(format!("read shard root: {e}")))
         } else {
@@ -5716,18 +5731,18 @@ impl HypergraphCrdt {
                         &vertex_blob,
                     )
                     .map_err(|e| QuilError::Internal(format!("build_membership_proof: {e}")))?;
-                let shard_phase_root = self.read_shard_phase_root(&forest, &shard_id, phase_idx);
-                let all_roots: Vec<(Vec<bool>, [u8; 32])> = prefixes
+                // No verifier accepts a proof over a zero in place of a root.
+                let shard_phase_root =
+                    self.read_shard_phase_root_checked(&forest, &shard_id, phase_idx)?;
+                let all_roots = prefixes
                     .iter()
                     .zip(&bit_paths)
                     .map(|(p, bits)| {
                         let sid = Forest::addr_path_shard_id(&shard_key.l2, p);
-                        (
-                            bits.clone(),
-                            self.read_shard_phase_root(&forest, &sid, phase_idx),
-                        )
+                        let root = self.read_shard_phase_root_checked(&forest, &sid, phase_idx)?;
+                        Ok((bits.clone(), root))
                     })
-                    .collect();
+                    .collect::<Result<Vec<(Vec<bool>, [u8; 32])>>>()?;
                 let prefix_bits = bit_paths[pi].clone();
                 let copath = app_membership_path_dynamic(&all_roots, &prefix_bits);
                 vp.shard_aggregation = Some(quil_forest::ShardAggregation {
@@ -6008,9 +6023,9 @@ impl HypergraphCrdt {
             for phase_idx in 0..4 {
                 let version = self.resolve_phase_version_checked(&forest, &app, phase_idx)?;
                 versions[phase_idx] = version;
-                let root = forest
-                    .app_subtree_root(&app, PHASES[phase_idx], version.unwrap_or(0), bit_path)
-                    .map_err(|e| QuilError::Internal(format!("settled root: {e}")))?;
+                let root =
+                    Self::subtree_root_or_absent(&forest, &app, phase_idx, version, bit_path)
+                        .map_err(|e| QuilError::Internal(format!("settled root: {e}")))?;
                 if !same_root(&roots[phase_idx], &root) {
                     return Ok(false);
                 }
@@ -6132,14 +6147,11 @@ impl HypergraphCrdt {
                 && anchor.is_some());
         let forest = self.forest.read().unwrap();
         let base_version = self.resolve_phase_version_checked(&forest, shard_id, phase_idx)?;
-        let local_root = forest
-            .app_subtree_root(
-                shard_id,
-                PHASES[phase_idx],
-                base_version.unwrap_or(0),
-                bit_path,
-            )
-            .map_err(|e| QuilError::Internal(format!("local sync root: {e}")))?;
+        // This sync restores a lost root.
+        let read_local =
+            || Self::subtree_root_or_absent(&forest, shard_id, phase_idx, base_version, bit_path);
+        let local_root =
+            read_local().map_err(|e| QuilError::Internal(format!("local sync root: {e}")))?;
         let repair_existing = local_root != [0; 32]
             && local_root != *b"SPARSE_MERKLE_PLACEHOLDER_HASH__"
             && !self.sync_data_ready(shard_id, phase_idx, bit_path)?;
@@ -6217,14 +6229,7 @@ impl HypergraphCrdt {
         drop(source);
         let leaves: Vec<_> = updates.into_iter().collect();
         if leaves.is_empty() {
-            let local = forest
-                .app_subtree_root(
-                    shard_id,
-                    PHASES[phase_idx],
-                    base_version.unwrap_or(0),
-                    bit_path,
-                )
-                .map_err(|e| QuilError::Internal(format!("sync root: {e}")))?;
+            let local = read_local().map_err(|e| QuilError::Internal(format!("sync root: {e}")))?;
             if !reaches_target(&target_root, &local, bit_path, base_version) {
                 return Err(differs(
                     "sync would retain leaves absent from its source".into(),
@@ -6662,14 +6667,15 @@ impl HypergraphCrdt {
                 "{SYNC_PHASE_ADVANCED} before completion; retry"
             )));
         }
-        let root = forest
-            .app_subtree_root(
-                &plan.shard_id,
-                PHASES[plan.phase_idx],
-                current.unwrap_or(0),
-                &plan.bit_path,
-            )
-            .map_err(|e| QuilError::Internal(format!("synced root: {e}")))?;
+        // A plan over a lost root whose source holds nothing installs nothing.
+        let root = Self::subtree_root_or_absent(
+            &forest,
+            &plan.shard_id,
+            plan.phase_idx,
+            current,
+            &plan.bit_path,
+        )
+        .map_err(|e| QuilError::Internal(format!("synced root: {e}")))?;
         if !reaches_target(&plan.target_root, &root, &plan.bit_path, current) {
             return Err(QuilError::ExecutionUnavailable(
                 "sync root changed before completion; retry".into(),
@@ -6697,6 +6703,8 @@ impl HypergraphCrdt {
     }
 
     /// The roots under `bits` of `app`'s four phase trees at their heads.
+    /// A lost root reads as absent: a rewind over it restores every leaf of its
+    /// target.
     fn head_roots(
         &self,
         forest: &Forest,
@@ -6707,8 +6715,7 @@ impl HypergraphCrdt {
         for (phase_idx, root) in roots.iter_mut().enumerate() {
             if let Some(head) = self.resolve_phase_version_checked(forest, app, phase_idx)? {
                 *root = Some(
-                    forest
-                        .app_subtree_root(app, PHASES[phase_idx], head, bits)
+                    Self::subtree_root_or_absent(forest, app, phase_idx, Some(head), bits)
                         .map_err(|e| QuilError::Internal(format!("rewind root: {e}")))?,
                 );
             }
@@ -7649,8 +7656,8 @@ impl HypergraphCrdt {
         if changed.is_empty() {
             let forest = self.forest.read().unwrap();
             let ver = v_t_opt.unwrap_or(0);
-            let local = forest
-                .app_subtree_root(app, PHASES[phase_idx], ver, bit_path)
+            // As in `finish_phase_sync`.
+            let local = Self::subtree_root_or_absent(&forest, app, phase_idx, v_t_opt, bit_path)
                 .map_err(|e| QuilError::Internal(format!("app_subtree_root: {e}")))?;
             if anchor.is_some() && local != src_subtree_root {
                 return Err(QuilError::Internal(
@@ -7852,7 +7859,7 @@ impl HypergraphCrdt {
         let head = self.resolve_phase_version_checked(&forest, app, phase_idx);
         let resolved = head.as_ref().ok().copied().flatten();
         // Fall back to the global forest version — NOT 0 — exactly like
-        // `read_shard_phase_root`. The unified app tree's version is often not
+        // `read_shard_phase_root_checked`. The unified app tree's version is often not
         // tracked under the app-address key (no phase_versions entry / head
         // marker), so `resolve` returns None; reading at version 0 sees an EMPTY
         // tree (leaf_count 0 → empty-split guard → NO split ever proposed), while
@@ -7896,7 +7903,7 @@ impl HypergraphCrdt {
         };
         // Split-proposer diagnostic: pins WHY an over-crowded shard does / doesn't
         // produce children. `resolved_version=None` ⇒ version fell back to 0 (an
-        // empty read → leaf_count 0 → no split; the read_shard_phase_root path
+        // empty read → leaf_count 0 → no split; the read_shard_phase_root_checked path
         // instead falls back to forest_version); `parent_leaves<2` ⇒ empty-split
         // guard fired; `children=0` with parent_leaves≥2 ⇒ data too clustered to
         // bifurcate within the bit budget, or `withheld_empty_side` names the
@@ -8074,16 +8081,28 @@ impl HypergraphCrdt {
         // Version is exact; a subtree lookup has no recorded global frame. Its
         // sync caller uses the certified shard header's frame, never this zero,
         // to advance its materialized cursor.
-        let found = forest
-            .app_subtree_version_of(
-                app,
-                PHASES[phase_idx],
-                head,
-                &bits,
-                root,
-                SUBTREE_ROOT_LOOKBACK,
-            )
-            .map_err(|e| QuilError::ExecutionUnavailable(format!("search a shard root: {e}")))?;
+        let unread =
+            |e: anyhow::Error| QuilError::ExecutionUnavailable(format!("search a shard root: {e}"));
+        let found = match forest.app_subtree_version_of(
+            app,
+            PHASES[phase_idx],
+            head,
+            &bits,
+            root,
+            SUBTREE_ROOT_LOOKBACK,
+        ) {
+            // The search starts at the head, so without its root this node holds
+            // no version. That answer sends a rewind to the archives.
+            Err(e)
+                if e.is::<quil_forest::NotHeld>()
+                    && forest
+                        .phase_root_lost(app, PHASES[phase_idx], head)
+                        .map_err(unread)? =>
+            {
+                None
+            }
+            found => found.map_err(unread)?,
+        };
         match found {
             Some(version) => Ok(Some((version, 0))),
             None => indexed,
@@ -8293,7 +8312,8 @@ impl HypergraphCrdt {
     ///
     /// The head-root equality guard makes it race-safe against a concurrent commit
     /// that moved the head to a different root: we index the version at which the
-    /// synced root actually lives, or skip if the head no longer matches.
+    /// synced root actually lives, or skip if the head no longer matches. A head
+    /// without a root has nothing to serve and is skipped too.
     ///
     /// A root already indexed at that version keeps its frame if that is no
     /// later: the sync left the phase as it was, and a peer tells by the frame
@@ -8312,14 +8332,9 @@ impl HypergraphCrdt {
             return Ok(());
         }
         let (set, phase) = PHASE_STR[phase_idx];
-        let (head_root, ver) = {
-            let forest = self.forest.read().unwrap();
-            (
-                self.read_shard_phase_root(&forest, shard_id, phase_idx),
-                self.resolve_phase_version_checked(&forest, shard_id, phase_idx)?,
-            )
-        };
-        if head_root.as_slice() != expect_root {
+        let (ver, head_root) =
+            self.read_phase_head_and_root(&self.forest.read().unwrap(), shard_id, phase_idx)?;
+        if head_root.is_none_or(|root| root != expect_root) {
             return Ok(()); // head moved under us (concurrent commit) — don't mis-map
         }
         let Some(ver) = ver else { return Ok(()) };
@@ -9732,10 +9747,11 @@ impl HypergraphCrdt {
 
     /// Whether retention removed a part of the added vertices or hyperedges
     /// under `bits` at `versions` ([`Self::snapshot_versions`], which reads
-    /// only the way to `bits`): a node, a value or a blob. Then this store does
-    /// not hold that state, and another node may. A missing part that the
-    /// phase's head names too is damage and not reported here: a read of the
-    /// state fails on it ([`Forest::app_subtree_pruned`], and its cost).
+    /// only the way to `bits`), a node, a value or a blob, or a wipe the whole
+    /// phase. Then this store does not hold that state, and another node may.
+    /// A missing part that the phase's head names too is damage and not
+    /// reported here: a read of the state fails on it
+    /// ([`Forest::app_subtree_pruned`], and its cost).
     pub fn snapshot_pruned(
         &self,
         app: &[u8; 32],
@@ -9756,9 +9772,10 @@ impl HypergraphCrdt {
             let Some(version) = versions[phase_idx] else {
                 continue;
             };
-            let head = self
-                .resolve_phase_version_checked(&forest, app, phase_idx)?
-                .unwrap_or(version);
+            // It had a head when `version` was found: the phase was wiped since.
+            let Some(head) = self.resolve_phase_version_checked(&forest, app, phase_idx)? else {
+                return Ok(true);
+            };
             let (set, phase) = PHASE_STR[phase_idx];
             let blob_held = |key: &[u8; 32], version: u64, value: &[u8]| {
                 let id = [app.as_slice(), key].concat();
@@ -9782,6 +9799,32 @@ impl HypergraphCrdt {
         Ok(false)
     }
 
+    /// Whether the added vertices or hyperedges under `bits` at `versions` are
+    /// another state than `roots`, for which [`Self::snapshot_versions`] found
+    /// them: a wiped phase counts its versions anew, so what is written after
+    /// the wipe can reach a version it had before. A version without a tree, or
+    /// one that cannot be read, is left to [`Self::snapshot_pruned`].
+    pub fn snapshot_replaced(
+        &self,
+        app: &[u8; 32],
+        bits: &[bool],
+        roots: &[[u8; 32]; 4],
+        versions: &[Option<u64>; 4],
+    ) -> bool {
+        let Ok(forest) = self.forest.read() else {
+            return false;
+        };
+        [0, 2].into_iter().any(|phase_idx| {
+            let phase = PHASES[phase_idx];
+            versions[phase_idx].is_some_and(|version| {
+                matches!(forest.shard_phase_root(app, phase, version), Ok(Some(_)))
+                    && forest
+                        .app_subtree_root(app, phase, version, bits)
+                        .is_ok_and(|found| found != roots[phase_idx])
+            })
+        })
+    }
+
     /// The committed versions of `app`'s unified vertex and hyperedge add
     /// trees, by phase index, one absent when nothing was ever added to it.
     /// A head whose root the store does not hold is an error.
@@ -9796,7 +9839,7 @@ impl HypergraphCrdt {
         let mut versions = [(0, None), (2, None)];
         for (phase_idx, version) in &mut versions {
             let head = self.resolve_phase_version_checked(&forest, app, *phase_idx)?;
-            // A migrated tree has no head marker: see `read_shard_phase_root`.
+            // A migrated tree has no head marker: see `read_shard_phase_root_checked`.
             let at = head.unwrap_or_else(|| self.forest_version.load(Ordering::SeqCst));
             let root = forest
                 .shard_phase_root(app, PHASES[*phase_idx], at)
@@ -12195,6 +12238,64 @@ mod phase_wipe_tests {
         hg.rewind_app_shard(&filter, &[[0; 32]; 4]).unwrap();
         assert!(store.coin_change_installing());
         assert_eq!(hg.current_forest_phase_root(&app, 0).unwrap(), root);
+    }
+
+    /// An app with a vertex and a hyperedge over `db`, and its versions.
+    fn snapshot_in(db: &quil_store::RocksDb, app: [u8; 32]) -> (HypergraphCrdt, [Option<u64>; 4]) {
+        let hg = snapshot_over(db);
+        hg.add_vertex(&at(app, 1), &[1; 40]).unwrap();
+        hg.add_hyperedge(&at(app, 2), &[2; 40]).unwrap();
+        hg.commit(1).unwrap();
+        let roots = hg.capture_committed_shard(&app).unwrap().roots;
+        let versions = hg.snapshot_versions(&app, &[], &roots).unwrap();
+        assert!(versions[0].is_some() && versions[2].is_some());
+        assert!(!hg.snapshot_pruned(&app, &[], &versions).unwrap());
+        (hg, versions)
+    }
+
+    fn snapshot_over(db: &quil_store::RocksDb) -> HypergraphCrdt {
+        let store = Arc::new(quil_store::RocksHypergraphStore::new(db.inner()));
+        let hg = HypergraphCrdt::new(store, Arc::new(StubProver));
+        hg.set_forest(Forest::with_namespace(
+            db.inner(),
+            quil_store::FOREST_NAMESPACE,
+        ));
+        hg.set_unified_tree(true);
+        hg
+    }
+
+    /// A snapshot one of whose phases was wiped since is not held here, though
+    /// the phase has no head left to compare with.
+    #[test]
+    fn a_snapshot_with_a_wiped_phase_is_pruned() {
+        for phase in [0, 2] {
+            let app = [5; 32];
+            let db = quil_store::RocksDb::open_in_memory().unwrap();
+            let (hg, versions) = snapshot_in(&db, app);
+            let root = hg.current_forest_phase_root(&app, phase).unwrap();
+            assert_eq!(hg.wipe_shard_phase(&app, phase, root).unwrap(), 1);
+            assert!(
+                hg.snapshot_pruned(&app, &[], &versions).unwrap(),
+                "WIPED-HELD: phase {phase} is gone and is taken for held"
+            );
+        }
+    }
+
+    /// A head that cannot be read is no wiped phase: the error is passed on.
+    #[test]
+    fn a_snapshot_whose_phase_head_cannot_be_read_is_not_taken_for_pruned() {
+        let app = [5; 32];
+        let db = quil_store::RocksDb::open_in_memory().unwrap();
+        let (_, versions) = snapshot_in(&db, app);
+        let forest = Forest::with_namespace(db.inner(), quil_store::FOREST_NAMESPACE);
+        let (key, _) = forest.head_version_put(&app, PHASES[0], 1).unwrap();
+        db.inner().put(key, b"torn").unwrap();
+        // Opened again: the first one remembers the head it wrote.
+        let pruned = snapshot_over(&db).snapshot_pruned(&app, &[], &versions);
+        assert!(
+            pruned.is_err(),
+            "UNREADABLE-PRUNED: {pruned:?} of a head that cannot be read"
+        );
     }
 
     /// A phase wipe empties one phase tree with the blobs of its leaves, so a

@@ -1676,6 +1676,8 @@ impl Forest {
     ///
     /// `version` MUST be the app tree's exact committed version for the phase (as
     /// the CRDT resolves via `resolve_phase_version`), matching [`crate::sync`].
+    /// A version without a tree reads as the empty placeholder; one whose root
+    /// the store lost ([`Self::phase_root_lost`]) is a [`crate::NotHeld`] error.
     pub fn app_subtree_root(
         &self,
         app_address: &[u8],
@@ -1686,6 +1688,25 @@ impl Forest {
         Ok(self
             .app_subtree_root_changed(app_address, phase, version, bit_path)?
             .0)
+    }
+
+    /// Whether `version` is the head of a phase whose records are there but not
+    /// its root node. That is damage: a commit writes the head with its root,
+    /// and a prune keeps both. Not lost are a tree without a head marker (never
+    /// committed, or migrated at version 0), a version below the head, which a
+    /// prune may have removed, and a head a reset left behind
+    /// ([`Self::orphaned_phase_head`]).
+    pub fn phase_root_lost(&self, shard_id: &[u8], phase: Phase, version: u64) -> Result<bool> {
+        let TreeStore::Rocks(store) = self.store(&TreeId::shard_phase(shard_id, phase)) else {
+            return Ok(false);
+        };
+        let at_head =
+            || Ok::<_, anyhow::Error>(self.read_head_version(shard_id, phase)? == Some(version));
+        // The head again, last: a reset removes it with the records.
+        Ok(at_head()?
+            && self.shard_phase_root(shard_id, phase, version)?.is_none()
+            && store.has_any_key()?
+            && at_head()?)
     }
 
     /// [`Self::app_subtree_root`] and the version, at or below `version`, at
@@ -1704,6 +1725,9 @@ impl Forest {
         // Empty tree → placeholder; empty path → whole app-phase root.
         let root_hash = match Sha256Jmt::new(&store).get_root_hash_option(version)? {
             Some(r) => r.0,
+            None if self.phase_root_lost(app_address, phase, version)? => {
+                return Err(crate::NotHeld("the root node of the head version is missing").into())
+            }
             None => return Ok(([0u8; 32], 0)),
         };
         if bit_path.is_empty() {
@@ -2797,6 +2821,70 @@ mod tests {
             self.forest
                 .app_subtree_layout_checked(&Self::APP, Self::PHASE, version, &[])
         }
+    }
+
+    /// A head whose root node is gone is damage. A tree without a head keeps
+    /// its answers: a migrated one at version 0 its root, and a version that
+    /// is not there, like a pruned one below the head, zeros.
+    #[test]
+    fn a_lost_root_under_a_head_is_an_error() {
+        let tree = SizedTree::new();
+        let (app, phase) = (SizedTree::APP, SizedTree::PHASE);
+        let read =
+            |version, bits: &[bool]| tree.forest.app_subtree_root(&app, phase, version, bits);
+        let whole = read(0, &[]).unwrap();
+        assert_ne!(
+            whole, [0; 32],
+            "HEADLESS-FAILS: a migrated tree has its root"
+        );
+        assert_eq!(read(3, &[]).unwrap(), [0; 32], "no such version");
+
+        let root = borsh::to_vec(&tree.node(0, &[])).unwrap();
+        let (key, value) = tree.lose(b'n', &root);
+        assert_eq!(
+            read(0, &[]).ok(),
+            Some([0; 32]),
+            "HEADLESS-FAILS: no head names a version whose root could be lost"
+        );
+
+        tree.forest.write_head_version(&app, phase, 0).unwrap();
+        for bits in [&[][..], &[false; 4], &[true]] {
+            let lost = read(0, bits);
+            assert!(
+                lost.as_ref()
+                    .is_err_and(|error| error.is::<crate::NotHeld>()),
+                "LOST-ROOT-ZEROS: {lost:?}"
+            );
+        }
+        tree.db.put(&key, &value).unwrap();
+        assert_eq!(read(0, &[]).unwrap(), whole);
+
+        tree.commit(1, [(0x00, Some(9))]);
+        tree.forest.write_head_version(&app, phase, 1).unwrap();
+        tree.lose(b'n', &root);
+        assert_eq!(
+            read(0, &[]).ok(),
+            Some([0; 32]),
+            "PRUNED-FAILS: a version below the head is not held, not damaged"
+        );
+    }
+
+    /// A phase that a reset emptied reads as empty, also where the reset left
+    /// the head behind.
+    #[test]
+    fn a_reset_phase_is_empty_with_and_without_its_head() {
+        let tree = SizedTree::new();
+        let (app, phase) = (SizedTree::APP, SizedTree::PHASE);
+        tree.forest.write_head_version(&app, phase, 0).unwrap();
+        tree.forest.reset_shard_phase_tree(&app, phase).unwrap();
+        let read = || tree.forest.app_subtree_root(&app, phase, 0, &[]);
+        assert_eq!(read().unwrap(), [0; 32]);
+        tree.forest.write_head_version(&app, phase, 0).unwrap();
+        assert_eq!(
+            read().ok(),
+            Some([0; 32]),
+            "ORPHAN-IS-LOST: a head a reset left names an empty tree"
+        );
     }
 
     /// A leaf value that carries `size`.

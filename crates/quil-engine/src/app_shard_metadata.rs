@@ -826,8 +826,10 @@ pub fn request_storage_snapshots(
                 }
                 partition => partition?,
             };
-        // A snapshot given up renews its seat without it.
-        if partition.is_none() && !crate::storage_snapshot::snapshot_given_up(member, filter, epoch)
+        // A snapshot given up, or past the grace, renews its seat without it.
+        if partition.is_none()
+            && !crate::storage_snapshot::snapshot_given_up(member, filter, epoch)
+            && !crate::storage_snapshot::seat_past_grace(member, filter, epoch)
         {
             crate::storage_snapshot::request_member(
                 crdt.clone(),

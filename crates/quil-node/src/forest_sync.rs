@@ -994,8 +994,8 @@ async fn fetch_remote_blobs(
                         let served = client
                             .get_vertex_blob_at(shard_bytes, phase, id, version)
                             .await;
-                        if let Ok(Some(blob)) = &served {
-                            spent.fetched(blob.len());
+                        if let Ok(blob) = &served {
+                            spent.fetched(blob.as_ref().map_or(0, Vec::len));
                         }
                         served
                     }
@@ -1038,7 +1038,7 @@ async fn sync_phase_data(
     pace: Option<&Arc<PeerPace>>,
     install: Option<&ShardInstall>,
 ) -> Result<[u8; 32]> {
-    let spent = Spent::for_install();
+    let spent = Spent::for_archive(pace.cloned());
     let mut remote =
         RemoteTreeReader::new(client.clone(), handle.clone(), shard_id.to_vec(), phase)
             .labelled(filter.to_vec())
@@ -1394,7 +1394,8 @@ pub async fn sync_one_phase(
 
 /// Pull only the covered subtree of shard `filter` from a unified
 /// application, pinned to the subtree commitment carried in the trusted
-/// shard header. With `install`, see [`ShardInstall`].
+/// shard header. Its archive reads count in `pace` and fail once that gives
+/// up. With `install`, see [`ShardInstall`].
 #[allow(clippy::too_many_arguments)]
 pub async fn sync_subtree_one_phase(
     client: &mut ArchiveClient,
@@ -1406,6 +1407,7 @@ pub async fn sync_subtree_one_phase(
     source_version: u64,
     bit_path: Vec<bool>,
     pinned_subtree_root: Option<[u8; 32]>,
+    pace: Option<&Arc<PeerPace>>,
     install: Option<&ShardInstall>,
 ) -> Result<[u8; 32]> {
     sync_phase_data(
@@ -1419,7 +1421,7 @@ pub async fn sync_subtree_one_phase(
         bit_path,
         pinned_subtree_root.map(quil_forest::SubtreeSyncAnchor::SubtreeRoot),
         false,
-        None,
+        pace,
         install,
     )
     .await

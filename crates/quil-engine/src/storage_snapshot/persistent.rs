@@ -6056,7 +6056,7 @@ pub(super) mod tests {
             let syncs = Arc::new(AtomicU64::new(0));
             let (held, counted) = (holder.clone(), syncs.clone());
             super::super::install_remote(Arc::new(
-                move |_: &[u8], _: &[u8; 32], _: &[bool], _: &[[u8; 32]; 4]| {
+                move |_: &[u8], _: &[u8; 32], _: &[bool], _: &[[u8; 32]; 4], _: &Arc<_>| {
                     counted.fetch_add(1, Ordering::SeqCst);
                     Ok(super::super::Synced {
                         crdt: held.clone(),
@@ -6302,6 +6302,26 @@ pub(super) mod tests {
             "the wait's end comes before the encode starts:\n{all}"
         );
         assert_eq!(lines("waits no more"), 1, "its end is logged once:\n{all}");
+        gates(false);
+    }
+    /// A seat waiting for its sector's certificate as GLOBAL reaches its
+    /// renewal's grace frame is not tried again, whether its leaves are kept
+    /// or captured anew, though its member notes no grace.
+    #[test]
+    fn a_seat_waiting_for_its_certificate_is_not_tried_past_the_grace_frame() {
+        use super::super::tests::a_job_is_retried;
+        let first = JoinerSeat::new([0x69; 32], [0x6a; 32]);
+        let grace_frame = crate::app_shard_metadata::renewal_grace_frame(JoinerSeat::EPOCH);
+        super::super::note_global_frame(grace_frame - 1);
+        first.try_once(vec![first.source()]);
+        assert!(a_job_is_retried(), "premise: it waits before the grace");
+        super::super::note_global_frame(grace_frame);
+        first.try_once(vec![first.source()]);
+        assert!(!a_job_is_retried(), "KEPT-LEAVES-WAIT-ON");
+        let member = [0x6b; 32];
+        let second = JoinerSeat { member, ..first };
+        second.try_once(vec![second.source()]);
+        assert!(!a_job_is_retried(), "CAPTURED-LEAVES-WAIT-ON");
         gates(false);
     }
     /// A seat still waiting when its renewal's grace frame passes keeps
