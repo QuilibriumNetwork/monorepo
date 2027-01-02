@@ -42,6 +42,7 @@ use quil_types::error::QuilError;
 use quil_types::proto::global::AppShardFrame;
 
 use crate::app_types::AppShardState;
+use crate::cw_global_seams::{BodyChecks, SLOW_CHECKS};
 use crate::frame_validator::BlsAppFrameValidator;
 
 /// simplex channel id reserved for out-of-band app block (frame-bytes) delivery
@@ -2550,6 +2551,32 @@ struct DropReport {
     since_head: HashSet<Digest>,
 }
 
+/// What ran the checks of a certified app body, and so waited for them.
+#[derive(Clone, Copy)]
+enum BodyCheckCaller {
+    Notarized,
+    Finalized,
+    RetryTimer,
+    PeerBlock,
+    SessionStart,
+}
+
+impl BodyCheckCaller {
+    /// Its name, and what waited for it.
+    fn told(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Notarized => ("notarization report", "this node's votes in this shard"),
+            Self::Finalized => ("finalization report", "this node's votes in this shard"),
+            Self::RetryTimer => (
+                "retry timer",
+                "the sending of this shard's consensus messages",
+            ),
+            Self::PeerBlock => ("arrived block", "this shard's engine"),
+            Self::SessionStart => ("session start", "the start of this shard's session"),
+        }
+    }
+}
+
 /// What [`AppSeamFinalizer::retry_pending_at`] told the operator.
 #[derive(Debug, PartialEq, Eq)]
 enum HeadSignal {
@@ -2616,6 +2643,8 @@ pub struct AppSeamFinalizer {
     missing_bodies: Mutex<HashSet<Digest>>,
     /// The session, and the waits its notarized seals start.
     reseal_waits: Option<([u8; 32], Arc<ResealWaits>)>,
+    /// [`SLOW_CHECKS`], or a test's own.
+    slow_checks: std::time::Duration,
 }
 
 impl AppSeamFinalizer {
@@ -2647,6 +2676,41 @@ impl AppSeamFinalizer {
             committee: None,
             missing_bodies: Default::default(),
             reseal_waits: None,
+            slow_checks: SLOW_CHECKS,
+        }
+    }
+
+    /// Warn, bounded, when the `checks` that `caller` ran of the bodies
+    /// certified at `view` took long. `unnamed` says why, where the checks
+    /// name no frame.
+    fn warn_of_slow_checks(
+        &self,
+        caller: BodyCheckCaller,
+        view: u64,
+        checks: &BodyChecks,
+        unnamed: &'static str,
+    ) {
+        if checks.took <= self.slow_checks {
+            return;
+        }
+        let (caller, waited) = caller.told();
+        let reason = "slow checks of certified app bodies";
+        if let Some(attempts) = crate::bounded_warn::due(reason, &self.filter, caller.as_bytes()) {
+            tracing::warn!(
+                attempts,
+                filter = %hex::encode(&self.filter),
+                caller,
+                waited,
+                view,
+                frame = checks.frame,
+                no_frame = checks.frame.is_none().then_some(unnamed),
+                bodies = checks.bodies,
+                bytes = checks.bytes,
+                ms = checks.took.as_millis() as u64,
+                scope = "this node",
+                action = "check this node's CPU load",
+                "the checks of an app shard's certified bodies took long"
+            );
         }
     }
 
@@ -2777,7 +2841,7 @@ impl AppSeamFinalizer {
                 .or_insert_with(|| (view, cert, false));
             replayed += 1;
         }
-        self.retry_pending();
+        self.deliver_pending(BodyCheckCaller::SessionStart, std::time::Instant::now());
         Ok(replayed)
     }
 
@@ -2822,7 +2886,7 @@ impl AppSeamFinalizer {
             submission.certificate,
             true,
         ));
-        self.retry_pending();
+        self.deliver_pending(BodyCheckCaller::SessionStart, std::time::Instant::now());
         Ok(true)
     }
 
@@ -3006,7 +3070,11 @@ impl AppSeamFinalizer {
 
     /// Hand one pending finalization to the engine, or say why it is still
     /// held. One that can never be delivered here is dropped instead.
-    fn try_deliver(&self, digest: Digest) -> Result<(), (Held, Option<u64>)> {
+    fn try_deliver(
+        &self,
+        digest: Digest,
+        checks: &mut BodyChecks,
+    ) -> Result<(), (Held, Option<u64>)> {
         // Serializes delivery across the host, ingress and retry timer. The
         // engine callback only attempts a nonblocking channel send.
         let mut pending = self.pending.lock().unwrap();
@@ -3014,17 +3082,20 @@ impl AppSeamFinalizer {
             return Ok(());
         };
         let view = *view;
-        let Some((bytes, locally_verified)) = self.deliverable_body(&digest) else {
+        let Some((bytes, locally_verified)) = checks.time(|| self.deliverable_body(&digest)) else {
             return Err((Held::BodyMissing, None));
         };
+        (checks.bodies, checks.bytes) = (1, bytes.len());
         if Seal::is_encoding(&bytes) {
-            let Some(seal) = Seal::decode(&bytes)
+            let Some(seal) = checks
+                .time(|| Seal::decode(&bytes))
                 .ok()
                 .filter(|seal| seal.digest() == digest.0)
             else {
                 return Err((Held::BodyMismatch, None));
             };
             let checkpoint = Some(seal.checkpoint.frame);
+            checks.frame = checkpoint;
             // A terminal seal is not a data frame. Only a session host installs
             // the sink; elsewhere the reserved encoding can never be delivered,
             // and kept, it would hold back every later finalization.
@@ -3058,7 +3129,8 @@ impl AppSeamFinalizer {
                 self.seal_persist_error
                     .store(false, std::sync::atomic::Ordering::Relaxed);
             }
-            let implied = self.seal_implied(&seal);
+            let implied = checks.time(|| self.seal_implied(&seal));
+            count_implied(checks, &implied);
             let through = implied
                 .last()
                 .and_then(|(frame, _, _)| frame.header.as_ref().map(|h| h.frame_number));
@@ -3084,16 +3156,18 @@ impl AppSeamFinalizer {
             }
             return Err((Held::SinkRefused, checkpoint));
         }
-        let Some(frame) = decode_app_frame(&bytes) else {
+        let Some(frame) = checks.time(|| decode_app_frame(&bytes)) else {
             return Err((Held::BodyMismatch, None));
         };
         let delivered = frame.header.as_ref().map(|h| h.frame_number);
         if frame.header.as_ref().map(|h| h.address.as_slice()) != Some(self.filter.as_slice())
-            || app_frame_digest(&frame) != Some(digest)
+            || checks.time(|| app_frame_digest(&frame)) != Some(digest)
         {
             return Err((Held::BodyMismatch, delivered));
         }
-        let implied = self.implied_ancestors(&frame);
+        checks.frame = delivered;
+        let implied = checks.time(|| self.implied_ancestors(&frame));
+        count_implied(checks, &implied);
         // Durable before the queue send: a restart between the send and the
         // engine's commit must not lose a finalized frame.
         if let (Some(records), Some(number)) = (self.finalized_records.as_ref(), delivered) {
@@ -3150,17 +3224,25 @@ impl AppSeamFinalizer {
         self.retry_pending_at(std::time::Instant::now());
     }
 
+    fn retry_pending_at(&self, now: std::time::Instant) -> Option<HeadSignal> {
+        self.deliver_pending(BodyCheckCaller::RetryTimer, now)
+    }
+
     /// Deliver pending finalizations in view order, up to the first that
     /// cannot be delivered, and warn at `now` when that head stays stuck.
-    fn retry_pending_at(&self, now: std::time::Instant) -> Option<HeadSignal> {
-        let mut head = self.deliver_in_order();
+    fn deliver_pending(
+        &self,
+        caller: BodyCheckCaller,
+        now: std::time::Instant,
+    ) -> Option<HeadSignal> {
+        let mut head = self.deliver_in_order(caller);
         if head.is_some() && self.drop_materialized(now) > 0 {
-            head = self.deliver_in_order();
+            head = self.deliver_in_order(caller);
         }
         self.note_head(head, now)
     }
 
-    fn deliver_in_order(&self) -> Option<Head> {
+    fn deliver_in_order(&self, caller: BodyCheckCaller) -> Option<Head> {
         let mut entries: Vec<_> = self
             .pending
             .lock()
@@ -3173,7 +3255,14 @@ impl AppSeamFinalizer {
         for (index, (view, digest)) in entries.into_iter().enumerate() {
             // Do not knowingly deliver newer finalizations ahead of a missing
             // earlier body or a backpressured notification.
-            if let Err((held, frame)) = self.try_deliver(digest) {
+            let mut checks = BodyChecks::default();
+            let delivered = self.try_deliver(digest, &mut checks);
+            let unnamed = match checks.bodies {
+                0 => "this node does not hold the finalized body",
+                _ => "no body held is the finalized one",
+            };
+            self.warn_of_slow_checks(caller, view, &checks, unnamed);
+            if let Err((held, frame)) = delivered {
                 if held == Held::BodyMissing {
                     self.note_missing_body(digest, view);
                 }
@@ -3351,15 +3440,37 @@ impl AppSeamFinalizer {
     }
 }
 
+/// Count the bodies of `implied` into `checks`.
+fn count_implied(checks: &mut BodyChecks, implied: &[(AppShardFrame, bool, Vec<u8>)]) {
+    checks.bodies += implied.len();
+    checks.bytes += implied
+        .iter()
+        .map(|(_, _, bytes)| bytes.len())
+        .sum::<usize>();
+}
+
 impl FrameFinalizer for AppSeamFinalizer {
     fn on_notarized(&self, view: u64, digest: Digest, bytes: Option<Vec<u8>>) {
         if let Some((session, waits)) = self.reseal_waits.as_ref() {
             waits.seal_notarized(*session, view, &digest, bytes.as_deref());
         }
         let Some(bytes) = bytes else { return };
-        let Some(frame) = decode_app_frame(&bytes) else {
-            return;
+        let mut checks = BodyChecks {
+            bodies: 1,
+            bytes: bytes.len(),
+            ..Default::default()
         };
+        let frame = checks.time(|| decode_app_frame(&bytes));
+        checks.frame = frame
+            .as_ref()
+            .and_then(|frame| frame.header.as_ref())
+            .map(|header| header.frame_number);
+        let unnamed = match Seal::is_encoding(&bytes) {
+            true => "the notarized body is the session's closing seal",
+            false => "the notarized body does not decode as a frame",
+        };
+        self.warn_of_slow_checks(BodyCheckCaller::Notarized, view, &checks, unnamed);
+        let Some(frame) = frame else { return };
         (self.on_notarized)(frame);
     }
 
@@ -3384,7 +3495,7 @@ impl FrameFinalizer for AppSeamFinalizer {
             .entry(digest)
             .or_insert_with(|| (view, cert.unwrap_or_default(), true));
         drop(pending);
-        self.retry_pending();
+        self.deliver_pending(BodyCheckCaller::Finalized, std::time::Instant::now());
     }
 }
 
@@ -3973,7 +4084,7 @@ pub fn activate_app_consensus_cw(
             ingress(bytes, Some(sender), &|digest, view| {
                 finalizer.note_body_arriving(digest, view, waited)
             });
-            finalizer.retry_pending();
+            finalizer.deliver_pending(BodyCheckCaller::PeerBlock, std::time::Instant::now());
         });
 
     Ok(AppConsensusCwHandle {
@@ -4635,6 +4746,110 @@ mod tests {
         let (_, restarted) = implied_host(&directory, 1, again.clone());
         assert_eq!(restarted.replay_finalized_records().unwrap(), 1);
         assert_eq!(*again.lock().unwrap(), vec![(3, vec![3], vec![2])]);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// What the warning of slow body checks says.
+    const SLOW: &str = "the checks of an app shard's certified bodies took long";
+
+    /// The checks of a finalized body and of the parent it makes final count
+    /// together, as do those of a notarized one; each report says it once.
+    #[test]
+    fn slow_checks_of_certified_app_bodies_are_warned_of_once() {
+        let directory = test_directory("slow-body-checks");
+        let frames = linked_frames(1, 4);
+        let delivered: Delivered = Default::default();
+        let (store, mut finalizer) = implied_host(&directory, 1, delivered.clone());
+        assert_eq!(finalizer.slow_checks, std::time::Duration::from_secs(1));
+        finalizer.slow_checks = std::time::Duration::ZERO;
+        let bodies: Vec<_> = frames.iter().map(encode_app_frame).collect();
+        for (frame, body) in frames.iter().zip(&bodies).skip(1) {
+            store.seal(app_frame_digest(frame).unwrap(), body.clone());
+        }
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        for (view, at) in [(13, 2), (14, 3)] {
+            let digest = app_frame_digest(&frames[at]).unwrap();
+            finalizer.on_notarized(view, digest, Some(bodies[at].clone()));
+            finalizer.on_finalized(view, digest, None, Some(vec![3]), true);
+        }
+        assert_eq!(
+            delivered.lock().unwrap().len(),
+            2,
+            "premise: both delivered"
+        );
+        let of_both = bodies[1].len() + bodies[2].len();
+        for (caller, count, bytes) in [
+            ("notarization report", 1, bodies[2].len()),
+            ("finalization report", 2, of_both),
+        ] {
+            let lines = logs.lines_with(&format!("caller=\"{caller}\""));
+            assert_eq!(
+                lines.len(),
+                1,
+                "APP-BODY-CHECKS-UNTIMED: {caller}: {lines:?}"
+            );
+            assert!(!lines[0].contains("no_frame="), "{lines:?}");
+            let (bodies, bytes) = (format!("bodies={count} "), format!("bytes={bytes} "));
+            for field in ["WARN", SLOW, "view=13 ", " frame=3 ", &bodies, &bytes] {
+                assert!(lines[0].contains(field), "no {field}: {lines:?}");
+            }
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A held body that is not the certified one is warned of with no frame;
+    /// checks within the limit say nothing.
+    #[test]
+    fn checks_that_no_app_body_passed_name_no_frame_and_quick_ones_say_nothing() {
+        let directory = test_directory("slow-refused-body-checks");
+        let frames = linked_frames(1, 3);
+        let (store, mut finalizer) = implied_host(&directory, 1, Default::default());
+        // A loaded machine may take longer than a second.
+        finalizer.slow_checks = std::time::Duration::from_secs(3600);
+        let digest = app_frame_digest(&frames[2]).unwrap();
+        store.put(digest, encode_app_frame(&frames[1]));
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        finalizer.on_finalized(13, digest, None, Some(vec![3]), false);
+        let lines = logs.lines_with(SLOW);
+        assert!(lines.is_empty(), "QUICK-APP-CHECKS-WARNED: {lines:?}");
+        finalizer.slow_checks = std::time::Duration::ZERO;
+        finalizer.retry_pending();
+        let lines = logs.lines_with(SLOW);
+        assert!(
+            matches!(&lines[..], [line] if line.contains("bodies=1 ") && !line.contains(" frame=")),
+            "REFUSED-APP-BODY-UNSAID: {lines:?}"
+        );
+        // The timer ran them, not the voter.
+        for field in [
+            "caller=\"retry timer\"",
+            "waited=\"the sending of this shard's consensus messages\"",
+            "no_frame=\"no body held is the finalized one\"",
+        ] {
+            assert!(lines[0].contains(field), "TIMER-CHECKS-MISTOLD: {lines:?}");
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A notarized seal is no frame: the line says that, not that the body is
+    /// a wrong one.
+    #[test]
+    fn slow_checks_of_a_notarized_seal_say_that_it_is_one() {
+        let directory = test_directory("slow-seal-checks");
+        let (_, mut finalizer) = implied_host(&directory, 1, Default::default());
+        finalizer.slow_checks = std::time::Duration::ZERO;
+        let (_, seal, _) = closing_test_certificate();
+        let digest = digest_from_identity(seal.digest());
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let _installed = logs.install();
+        finalizer.on_notarized(13, digest, Some(seal.encode()));
+        let lines = logs.lines_with(SLOW);
+        let told = "no_frame=\"the notarized body is the session's closing seal\"";
+        assert!(
+            matches!(&lines[..], [line] if line.contains(told) && !line.contains(" frame=")),
+            "NOTARIZED-SEAL-MISTOLD: {lines:?}"
+        );
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
