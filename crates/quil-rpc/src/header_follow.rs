@@ -32,7 +32,7 @@ use prost::Message as _;
 use quil_engine::frame_validator::{global_frame_body_matches_requests_root, GlobalFrameVerifier};
 use quil_engine::own_prover_ops::OwnProverOps;
 use quil_store::{header_is_enough, lacks_its_requests, RocksClockStore};
-use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader};
+use quil_types::proto::global::{GlobalFrame, GlobalFrameHeader, MessageBundle};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -72,6 +72,8 @@ const BODY_RETRY: Duration = Duration::from_secs(5);
 /// Bodies owed at most, about 15 minutes of frames; the lowest go first.
 const MAX_OWED: usize = 64;
 const REPORT_EVERY: Duration = Duration::from_secs(600);
+/// A check of a request body that takes longer is warned of.
+const SLOW_BODY_CHECK: Duration = Duration::from_secs(1);
 
 /// Leaves the GLOBAL frame topic (`false`) or joins it (`true`).
 pub type TopicSwitch = Arc<dyn Fn(bool) -> BoxFuture<'static, ()> + Send + Sync>;
@@ -657,21 +659,27 @@ impl HeaderFollow {
             };
             let number = header.frame_number;
             let answer = tokio::time::timeout(CALL_TIMEOUT * 3, archive.source.whole(number)).await;
-            if let Ok(Ok(frame)) = &answer {
-                let bytes = frame.encoded_len() as u64;
-                let mut counts = self.counts();
-                counts.own_bodies += 1;
-                counts.own_body_bytes += bytes;
-                drop(counts);
-                if global_frame_body_matches_requests_root(&header, &frame.requests) {
-                    // Gossip may have read it meanwhile.
-                    if self.owed().remove(&number).is_some() {
-                        config.ops.observe_frame(number, &frame.requests);
+            let error = match answer {
+                Ok(Ok(frame)) => {
+                    let bytes = frame.encoded_len() as u64;
+                    {
+                        let mut counts = self.counts();
+                        counts.own_bodies += 1;
+                        counts.own_body_bytes += bytes;
                     }
-                    continue;
+                    let (requests, good) = checked_body(header, frame.requests, bytes).await;
+                    if good {
+                        // Gossip may have read it meanwhile.
+                        if self.owed().remove(&number).is_some() {
+                            config.ops.observe_frame(number, &requests);
+                        }
+                        continue;
+                    }
+                    None
                 }
-            }
-            let error = answer.ok().and_then(Result::err);
+                Ok(Err(error)) => Some(error),
+                Err(_) => None,
+            };
             self.counts().failures += 1;
             debug!(
                 endpoint = %archive.endpoint,
@@ -717,6 +725,41 @@ impl HeaderFollow {
             );
         }
     }
+}
+
+/// `requests`, of `bytes`, with whether they are those `header` commits to.
+/// Checked off the runtime: a body can hold tens of megabytes.
+async fn checked_body(
+    header: GlobalFrameHeader,
+    requests: Vec<MessageBundle>,
+    bytes: u64,
+) -> (Vec<MessageBundle>, bool) {
+    let frame = header.frame_number;
+    let (requests, (good, took)) = quil_engine::off_runtime::checked(requests, move |requests| {
+        let started = std::time::Instant::now();
+        #[cfg(test)]
+        tests::body_check_begins();
+        let good = global_frame_body_matches_requests_root(&header, requests);
+        (good, started.elapsed())
+    })
+    .await;
+    if took > SLOW_BODY_CHECK {
+        let reason = "slow check of a GLOBAL body for this node's operation";
+        if let Some(attempts) = quil_engine::bounded_warn::due(reason, &[], &[]) {
+            warn!(
+                attempts,
+                frame,
+                bundles = requests.len(),
+                bytes,
+                ms = took.as_millis() as u64,
+                scope = "this node",
+                action = "check this node's CPU load: it learns later that its operation was \
+                          included",
+                "checking the requests of a GLOBAL frame for this node's operation took over 1 s"
+            );
+        }
+    }
+    (requests, good)
 }
 
 /// The duty of storing a header read off the topic.

@@ -30,6 +30,72 @@ const VIEW_KEPT: &str = "hold on the GLOBAL view from before a sync \
 const CURSOR_RECORD: &str = "record of a verified sync's GLOBAL cursor \
      (committee-session reads keep the view from before the sync)";
 const SHARD_INFO: &str = "shard info refresh";
+/// The wait of a regular node for the archive its first sync pulls from.
+const FIRST_ARCHIVE: &str = "finding a first archive for the initial prover tree sync (until then \
+     this node plans no shard joins or leaves; if this persists, check its outbound connections \
+     and DNS, and that it has peers)";
+
+/// How long a start may wait for something that it normally waits for a little,
+/// such as the first archive from its peers, before that is warned of.
+const START_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A wait retried in short steps: said from [`START_WAIT`] on, bounded, and
+/// its end if it was said.
+#[derive(Default)]
+struct LongWait {
+    since: Option<tokio::time::Instant>,
+}
+
+impl LongWait {
+    fn goes_on(&mut self, duty: &'static str, why: &str) {
+        let since = self.since.get_or_insert_with(tokio::time::Instant::now);
+        if since.elapsed() >= START_WAIT {
+            quil_engine::bounded_warn::note_retry(duty, 0, Some(why));
+        }
+    }
+
+    fn over(&mut self, duty: &'static str) {
+        self.since = None;
+        quil_engine::bounded_warn::note_retry(duty, 0, None::<&str>);
+    }
+}
+
+/// Wait until `pool` knows an archive; `false` once cancelled.
+async fn first_archive(
+    pool: &quil_rpc::ArchiveEndpointPool,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> bool {
+    let mut wait = LongWait::default();
+    while !cancel.is_cancelled() {
+        if pool.len().await > 0 {
+            wait.over(FIRST_ARCHIVE);
+            return true;
+        }
+        wait.goes_on(FIRST_ARCHIVE, "no archive known yet");
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+        }
+    }
+    false
+}
+
+/// Note that a shard info refresh failed. A start normally has no archive, or
+/// no shards of its own, for a while: those are a `wait`.
+fn note_shard_info_failure(wait: &mut LongWait, error: &quil_rpc::ShardInfoRefreshError) {
+    use quil_rpc::ShardInfoRefreshError as Failed;
+    let check = match error {
+        Failed::PoolEmpty => {
+            "check this node's outbound connections and DNS, and that it has peers"
+        }
+        Failed::NoLocalShards => "check that this node runs on the network its store is of",
+        _ => return quil_engine::bounded_warn::note_retry(SHARD_INFO, 0, Some(error)),
+    };
+    wait.goes_on(
+        SHARD_INFO,
+        &format!("{error}; until it ends this node keeps the shard sizes it has; {check}"),
+    );
+}
 
 /// Keep the authenticated frame paired with its root while an asynchronous
 /// registry sync runs. A later received header can belong to another root.
@@ -1429,7 +1495,8 @@ const LAST_FRAME_REPAIR: &str =
      requests)";
 
 /// The finalized last frame of a GLOBAL committee's epoch as this archive holds
-/// it, its record fetched again from another archive where it does not read:
+/// it, its record fetched again from another archive where it does not read, or
+/// not with the requests its header commits to:
 /// no backfill looks for that one, since it links down only from a record
 /// above, and there may be none. Its header is all that is waited for, so where
 /// no archive serves its requests, pruned or damaged, or this store refuses the
@@ -1584,13 +1651,49 @@ impl LastFrameOfEpoch {
         }
     }
 
-    /// Why the record, with its requests, needs a repair. One that is missing
-    /// needs none: the backfill looks for it.
+    /// Why the record, with its requests, needs a repair: it does not read, or
+    /// not with the requests its header commits to. One that is missing needs
+    /// none: the backfill looks for it.
     fn record_reads(&self) -> quil_types::error::Result<()> {
-        match self.clock.get_global_frame(self.number) {
-            Ok(_) | Err(quil_types::error::QuilError::NotFound(_)) => Ok(()),
-            Err(error) => Err(error),
+        use quil_types::error::QuilError;
+        let frame = match self.clock.get_global_frame(self.number) {
+            Ok(frame) => frame,
+            Err(QuilError::NotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let whole = self.keeps_header_alone()
+            || frame.header.as_ref().is_some_and(|header| {
+                quil_engine::frame_validator::global_frame_body_matches_requests_root(
+                    header,
+                    &frame.requests,
+                )
+            });
+        whole.then_some(()).ok_or_else(|| {
+            QuilError::Store("its stored requests are not those its header commits to".into())
+        })
+    }
+
+    /// Whether this store keeps the header alone at that height: it strips
+    /// requests there, or pruned them.
+    fn keeps_header_alone(&self) -> bool {
+        let kept_from = self.clock.global_requests_boundary();
+        self.clock.strips_at(self.number)
+            || matches!(kept_from, Ok(Some(from)) if self.number < from)
+    }
+
+    /// Store `frame`, the finalized one and whole, and say whether the record
+    /// then holds it. A fill keeps readable request rows beyond the frame's
+    /// own, which would have it fetched again for ever: those go.
+    fn put(&self, frame: &quil_types::proto::global::GlobalFrame) -> bool {
+        if !put_backfill_frame(&self.clock, BACKFILL_STORE, self.number, frame) {
+            return false;
         }
+        if self.record_reads().is_ok() {
+            return true;
+        }
+        let replaced = self.clock.replace_global_frame(frame);
+        quil_engine::bounded_warn::note_retry(BACKFILL_STORE, self.number, replaced.as_ref().err());
+        replaced.is_ok()
     }
 
     /// The whole copy that this store refused.
@@ -1601,9 +1704,7 @@ impl LastFrameOfEpoch {
 
     /// Write [`Self::refused_copy`] again, and say whether the store took it.
     fn store(&self) -> bool {
-        let stored = self.refused_copy().is_some_and(|frame| {
-            put_backfill_frame(&self.clock, BACKFILL_STORE, self.number, frame)
-        });
+        let stored = self.refused_copy().is_some_and(|frame| self.put(frame));
         if stored {
             info!(
                 frame = self.number,
@@ -1640,7 +1741,7 @@ impl LastFrameOfEpoch {
                 Ok(None) => {
                     info!(
                         frame = self.number,
-                        "replaced the unreadable last GLOBAL frame before the committee \
+                        "replaced the damaged last GLOBAL frame before the committee \
                          succession with another archive's copy"
                     );
                     self.refetch_failed = None;
@@ -1706,8 +1807,7 @@ impl LastFrameOfEpoch {
             self.is_the_frame(&frame).map_err(|_| whole)?;
         }
         // A store that refuses it says so there. The frame is no less proven.
-        let stored = !quil_store::lacks_its_requests(&frame)
-            && put_backfill_frame(&self.clock, BACKFILL_STORE, self.number, &frame);
+        let stored = !quil_store::lacks_its_requests(&frame) && self.put(&frame);
         Ok((!stored).then_some(frame))
     }
 
@@ -2760,8 +2860,9 @@ async fn run_record_only_backfill(
             lo,
             hi,
             "record-only backfill: no archive known yet; the next backfill pass retries \
-             (no action needed: a node that finds no archive warns 'initial prover tree \
-             sync failed on every archive')"
+             (no action needed: a node that still knows none when its shard info is due for a \
+             refresh, 60 frames after the last at most, warns 'shard info refresh failed' a \
+             minute later)"
         );
         return BackfillOutcome {
             filled: promoted_local,
@@ -6423,11 +6524,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                 // genesis from `establish_testnet_genesis_provers`.
                 if !sync_archive_mode {
                     // Wait for initial archive discovery before starting
-                    loop {
-                        if sync_token.is_cancelled() { return Ok(()); }
-                        if sync_pool.len().await > 0 { break; }
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    }
+                    if !first_archive(&sync_pool, &sync_token).await { return Ok(()); }
                 }
 
                 // Initial full sync — skipped when we're an archive
@@ -8356,6 +8453,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
             let mc_for_refresh = message_collector.clone();
             sup.spawn("archive-shard-info-refresh", move |cancel| async move {
                 let mut last_refresh_frame: u64 = 0;
+                let mut wait = LongWait::default();
                 // Starts empty, so a start without frozen shards logs nothing.
                 let mut last_frozen: Vec<Vec<u8>> = Vec::new();
                 // Each pool archive's latest shard list, to warn when archives
@@ -8431,11 +8529,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                     .collect(),
                             );
                             last_refresh_frame = now_frame.max(1);
-                            quil_engine::bounded_warn::note_retry(
-                                SHARD_INFO,
-                                0,
-                                None::<&quil_types::error::QuilError>,
-                            );
+                            wait.over(SHARD_INFO);
                             // Archives publish admission topology from the
                             // serial materializer after each durable commit.
                             // Keeping one writer avoids a slow periodic read
@@ -8459,21 +8553,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: ArchiveSyncAr
                                 "shard_info refresh: cache updated"
                             );
                         }
-                        Err(quil_rpc::ShardInfoRefreshError::PoolEmpty) => {
-                            // Archive pool not yet populated by PeerInfo
-                            // gossip — log at debug, retry next tick.
-                            tracing::debug!("shard_info refresh: archive pool empty, retrying");
-                        }
-                        Err(quil_rpc::ShardInfoRefreshError::NoLocalShards) => {
-                            // Local shards-store empty — genesis not
-                            // yet seeded, or the wrong network ID.
-                            tracing::debug!(
-                                "shard_info refresh: local shards-store empty, retrying"
-                            );
-                        }
-                        Err(e) => {
-                            quil_engine::bounded_warn::note_retry(SHARD_INFO, 0, Some(&e));
-                        }
+                        Err(e) => note_shard_info_failure(&mut wait, &e),
                     }
                 }
                 info!("shard_info refresh task stopped");

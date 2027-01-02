@@ -2168,23 +2168,23 @@ pub type HeadHook = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 /// How long the checks of a certified frame's bodies may take before they are
 /// warned of.
-const SLOW_CHECKS: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const SLOW_CHECKS: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The checks of the bodies held for one reported certificate. They run inside
 /// the voter, which sends no vote meanwhile; the writes that follow them are
 /// timed apart ([`timed_write`]).
 #[derive(Default)]
-struct BodyChecks {
+pub(crate) struct BodyChecks {
     /// Bodies checked, and their bytes.
-    bodies: usize,
-    bytes: usize,
-    took: std::time::Duration,
+    pub(crate) bodies: usize,
+    pub(crate) bytes: usize,
+    pub(crate) took: std::time::Duration,
     /// The frame number of the body that passed.
-    frame: Option<u64>,
+    pub(crate) frame: Option<u64>,
 }
 
 impl BodyChecks {
-    fn time<T>(&mut self, check: impl FnOnce() -> T) -> T {
+    pub(crate) fn time<T>(&mut self, check: impl FnOnce() -> T) -> T {
         let started = std::time::Instant::now();
         let checked = check();
         self.took += started.elapsed();

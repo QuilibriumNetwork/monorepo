@@ -985,8 +985,9 @@ impl RocksClockStore {
     }
 
     /// Replace all that is stored of `frame`'s record, its header and every
-    /// request row of its height, in one write that reads none of it.
-    fn replace_global_frame(&self, frame: &global::GlobalFrame) -> Result<()> {
+    /// request row of its height, in one write that reads none of it. The
+    /// caller has checked that `frame` is the one of its height and whole.
+    pub fn replace_global_frame(&self, frame: &global::GlobalFrame) -> Result<()> {
         let header = Self::storable_header(frame)?;
         let height = header.frame_number;
         let _writes = self.global_memory.lock_writes("GLOBAL frame replacement");

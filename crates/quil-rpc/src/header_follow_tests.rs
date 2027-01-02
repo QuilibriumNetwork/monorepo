@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 
 use quil_execution::global_intrinsic::prover_filter_ops::ProverLeave;
 use quil_execution::message_envelope::{CanonicalMessageBundle, CanonicalMessageRequest};
-use quil_types::proto::global::MessageBundle;
 
 use crate::frame_sync::{followed_head, ArchivePollerConfig};
 
@@ -15,6 +14,20 @@ const FRAME_SECS: u64 = 10;
 const LEFT: [u8; 32] = [7; 32];
 /// A header of this rank stands for one whose certificate does not hold.
 const FORGED: u64 = u64::MAX;
+
+/// The thread of each check of a request body, and what each waits first.
+static CHECKED_ON: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
+static CHECK_TAKES: Mutex<Duration> = Mutex::new(Duration::ZERO);
+
+pub(super) fn body_check_begins() {
+    let on = std::thread::current().id();
+    CHECKED_ON.lock().unwrap().push(on);
+    let takes = *CHECK_TAKES.lock().unwrap();
+    std::thread::sleep(takes);
+}
+
+/// What the warning of a slow body check says.
+const SLOW_CHECK: &str = "checking the requests of a GLOBAL frame for this node's operation";
 
 fn handoff_from(activation_frame: u64) {
     use quil_types::consensus::{
@@ -473,6 +486,54 @@ fn a_pending_operation_is_reported_included() {
         .lines
         .iter()
         .any(|line| line["message"].contains("own prover operation included")));
+}
+
+/// A check computes the root of a whole body: inline, it held up every other
+/// task of a runtime thread.
+#[test]
+fn a_body_for_a_pending_operation_is_checked_off_the_runtime() {
+    CHECKED_ON.lock().unwrap().clear();
+    let followed = Following {
+        leave_in: Some(FIRST + 28),
+        ..Default::default()
+    }
+    .run();
+    assert_eq!(followed.leave_included, Some(FIRST + 28));
+    let checked_on = CHECKED_ON.lock().unwrap();
+    assert!(!checked_on.is_empty(), "premise: a body was checked");
+    assert!(
+        !checked_on.contains(&std::thread::current().id()),
+        "BODY-CHECKED-ON-THE-RUNTIME"
+    );
+    let slow = followed.lines.iter();
+    let slow = slow.filter(|line| line["message"].contains(SLOW_CHECK));
+    assert_eq!(slow.count(), 0, "QUICK-BODY-CHECK-WARNED");
+}
+
+#[test]
+fn slow_checks_of_bodies_for_a_pending_operation_are_warned_of_once() {
+    *CHECK_TAKES.lock().unwrap() = SLOW_BODY_CHECK + Duration::from_millis(100);
+    let lines = crate::health_conditions::tests::logged(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (number, good) in [(7, true), (8, false)] {
+            let GlobalFrame { header, requests } = whole(number, false);
+            let requests = if good { requests } else { Vec::new() };
+            let checked = checked_body(header.unwrap(), requests.clone(), 40);
+            assert_eq!(runtime.block_on(checked), (requests, good));
+        }
+    });
+    let slow: Vec<_> = lines
+        .iter()
+        .filter(|line| line["message"].contains(SLOW_CHECK))
+        .collect();
+    assert_eq!(slow.len(), 1, "SLOW-BODY-CHECK-LINES: {lines:?}");
+    assert_eq!(slow[0]["level"], "WARN");
+    for (field, value) in [("frame", "7"), ("bundles", "1"), ("bytes", "40")] {
+        assert_eq!(slow[0][field], value, "{field}: {slow:?}");
+    }
+    assert!(slow[0]["ms"].parse::<u64>().unwrap() >= 1_100, "{slow:?}");
 }
 
 #[test]

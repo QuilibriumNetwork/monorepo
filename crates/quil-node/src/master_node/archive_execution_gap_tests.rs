@@ -16,9 +16,10 @@ use super::{
     canonical_atomic_attempts, canonical_hole_frame, executed_record_gaps, execution_record_gaps,
     execution_refuses,
     fh_r1_tests::{frame_carrying, open_crdt, single, Rig},
-    gap_backfill_pass, read_last_frame, records_to_fill, resume_execution, run_all_gap_backfill,
-    run_record_only_backfill, run_state_jump, LastFrameOfEpoch, RecordWait, UnservedRecord,
-    EXECUTION_GAP_PASS, LAST_FRAME_REFETCH, RUNTIME_GAP_CHECK, STATE_JUMP_RETRY_BACKOFF,
+    first_archive, gap_backfill_pass, note_shard_info_failure, read_last_frame, records_to_fill,
+    resume_execution, run_all_gap_backfill, run_record_only_backfill, run_state_jump,
+    LastFrameOfEpoch, LongWait, RecordWait, UnservedRecord, EXECUTION_GAP_PASS, FIRST_ARCHIVE,
+    LAST_FRAME_REFETCH, RUNTIME_GAP_CHECK, SHARD_INFO, START_WAIT, STATE_JUMP_RETRY_BACKOFF,
 };
 
 fn output(number: u64) -> Vec<u8> {
@@ -2034,6 +2035,235 @@ async fn a_last_frame_with_damaged_requests_is_fetched_from_another_archive() {
     until_held(&clock, "DAMAGED-REQUESTS-LEFT").await;
     token.cancel();
     node.await.unwrap();
+}
+
+/// Three bundles, so that one of them can be missing.
+fn of_three(number: u64) -> GlobalFrame {
+    let mut frame = committed(number);
+    frame.requests = (1..=3)
+        .map(|timestamp| quil_types::proto::global::MessageBundle {
+            timestamp,
+            ..Default::default()
+        })
+        .collect();
+    let root = requests_root(&frame.requests);
+    frame.header.as_mut().unwrap().requests_root = root;
+    frame
+}
+
+/// A store whose record of [`LAST`] is [`of_three`] after `damage` of the
+/// database: it reads, with other requests than its header commits to.
+fn with_other_rows(
+    damage: impl Fn(&quil_forest::CoordinatedDb),
+) -> Arc<quil_store::RocksClockStore> {
+    let db = quil_store::RocksDb::open_in_memory().unwrap().inner();
+    let clock = quil_store::RocksClockStore::new(db.clone());
+    clock.put_global_frame(&of_three(LAST), None).unwrap();
+    damage(&db);
+    let clock = Arc::new(quil_store::RocksClockStore::new(db));
+    let read = clock.get_global_frame(LAST).expect("SETUP: it reads");
+    assert_ne!(read, of_three(LAST), "SETUP: it is whole");
+    clock
+}
+
+fn request_key(row: u16) -> Vec<u8> {
+    quil_store::encoding::clock_global_frame_request_key(LAST, row)
+}
+
+fn without_a_row(db: &quil_forest::CoordinatedDb) {
+    db.delete(request_key(1)).unwrap();
+}
+
+fn another_row(db: &quil_forest::CoordinatedDb) {
+    put_row(db, 1);
+}
+
+fn a_row_too_many(db: &quil_forest::CoordinatedDb) {
+    put_row(db, 3);
+}
+
+/// A row that reads and is none of [`of_three`]'s.
+fn put_row(db: &quil_forest::CoordinatedDb, row: u16) {
+    use prost::Message as _;
+    let bundle = quil_types::proto::global::MessageBundle {
+        timestamp: 9,
+        ..Default::default()
+    };
+    db.put(request_key(row), bundle.encode_to_vec()).unwrap();
+}
+
+// It decodes, so it was taken as good: the record stayed short of a request,
+// or with another, and was served so.
+async fn is_repaired(damage: fn(&quil_forest::CoordinatedDb), told: &str) {
+    let clock = with_other_rows(damage);
+    let (pool, served) = shaped_pool(&[of_three]).await;
+    let (header, token, node) = read_in_a_node(last_frame(&clock, pool, true)).await;
+    assert_eq!(header, of_three(LAST).header);
+    let held = async {
+        while clock.get_global_frame(LAST).ok() != Some(of_three(LAST)) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let limit = std::time::Duration::from_secs(20);
+    assert!(tokio::time::timeout(limit, held).await.is_ok(), "{told}");
+    assert_eq!(served[0].load(Ordering::SeqCst), 1, "FETCHED-AGAIN");
+    token.cancel();
+    node.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_last_frame_with_a_missing_request_row_is_fetched_again() {
+    is_repaired(without_a_row, "MISSING-ROW-LEFT").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_last_frame_with_a_wrong_request_row_is_fetched_again() {
+    is_repaired(another_row, "WRONG-ROW-LEFT").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_last_frame_with_a_surplus_request_row_loses_it() {
+    is_repaired(a_row_too_many, "SURPLUS-ROW-LEFT").await;
+}
+
+// Its header is all such a store means to hold there: asked for again, the
+// frame would be stripped again, for ever.
+#[test]
+fn a_last_frame_kept_by_its_header_alone_needs_no_repair() {
+    let pool = || {
+        Arc::new(quil_rpc::ArchiveEndpointPool::new(
+            std::time::Duration::ZERO,
+        ))
+    };
+    let all_gone = |db: &quil_forest::CoordinatedDb| {
+        for row in 0..3 {
+            db.delete(request_key(row)).unwrap();
+        }
+    };
+    let whole = with_other_rows(all_gone);
+    let error = last_frame(&whole, pool(), true).record_reads();
+    assert!(error.is_err(), "HEADER-ALONE-TAKEN-AS-WHOLE");
+
+    let pruned = with_other_rows(|db| {
+        all_gone(db);
+        let from = quil_store::encoding::clock_global_requests_retained_index();
+        db.put(from, (LAST + 1).to_be_bytes()).unwrap();
+    });
+    let read = last_frame(&pruned, pool(), true).record_reads();
+    assert!(read.is_ok(), "PRUNED-RECORD-REFETCHED: {read:?}");
+
+    quil_types::consensus::set_committee_handoff_policy(Some(
+        quil_types::consensus::CommitteeHandoffPolicy {
+            activation_frame: 0,
+            chain_id: [7; 32],
+            legacy_history: quil_types::consensus::LegacyHistory::Discard,
+            membership_boundary_frame: u64::MAX,
+            first_session_boundary_frame: u64::MAX,
+        },
+    ));
+    whole.strip_global_requests();
+    let read = last_frame(&whole, pool(), true).record_reads();
+    assert!(read.is_ok(), "STRIPPED-RECORD-REFETCHED: {read:?}");
+}
+
+/// The lines of `duty` so far: warnings, and ends of one.
+fn said(logs: &crate::util::log_capture::Capture, duty: &str) -> (usize, usize) {
+    let lines = logs.lines_with(duty);
+    let warned = lines.iter().filter(|line| line.contains("WARN")).count();
+    let ended = lines
+        .iter()
+        .filter(|line| line.contains("succeeded after failures"));
+    (warned, ended.count())
+}
+
+// A regular node that found no archive waited without a line, for ever.
+#[tokio::test(start_paused = true)]
+async fn a_long_wait_for_the_first_archive_is_said_and_its_end() {
+    let logs = crate::util::log_capture::Capture::default();
+    let _logs = logs.install();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let pool = quil_rpc::ArchiveEndpointPool::new(std::time::Duration::ZERO);
+
+    // As at every start.
+    let (found, ()) = tokio::join!(first_archive(&pool, &cancel), async {
+        tokio::time::sleep(START_WAIT / 2).await;
+        assert_eq!(said(&logs, FIRST_ARCHIVE), (0, 0), "SHORT-WAIT-SAID");
+        pool.add("archive-a:1".into()).await;
+    });
+    assert!(found);
+    assert_eq!(said(&logs, FIRST_ARCHIVE), (0, 0), "SHORT-WAIT-SAID");
+
+    let pool = quil_rpc::ArchiveEndpointPool::new(std::time::Duration::ZERO);
+    let (found, ()) = tokio::join!(first_archive(&pool, &cancel), async {
+        tokio::time::sleep(3 * START_WAIT).await;
+        assert_eq!(
+            said(&logs, FIRST_ARCHIVE),
+            (1, 0),
+            "FIRST-ARCHIVE-WAIT-UNSAID"
+        );
+        pool.add("archive-a:1".into()).await;
+    });
+    assert!(found);
+    assert_eq!(
+        said(&logs, FIRST_ARCHIVE),
+        (1, 1),
+        "FIRST-ARCHIVE-END-UNSAID"
+    );
+
+    // A shutdown ends it at once.
+    let pool = quil_rpc::ArchiveEndpointPool::new(std::time::Duration::ZERO);
+    let started = tokio::time::Instant::now();
+    let (found, ()) = tokio::join!(first_archive(&pool, &cancel), async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        cancel.cancel();
+    });
+    assert!(!found);
+    assert_eq!(started.elapsed().as_secs(), 1, "WAIT-OUTLIVES-SHUTDOWN");
+}
+
+// Both were told at debug alone; any other failure is warned of at once.
+#[tokio::test(start_paused = true)]
+async fn a_shard_info_refresh_without_archives_or_shards_is_said_and_its_end() {
+    use quil_rpc::ShardInfoRefreshError as Failed;
+    let logs = crate::util::log_capture::Capture::default();
+    let _logs = logs.install();
+    let (mut warned, mut ended) = (0, 0);
+    for (error, check) in [
+        (Failed::PoolEmpty, "outbound connections"),
+        (Failed::NoLocalShards, "the network its store is of"),
+    ] {
+        let mut wait = LongWait::default();
+        for step in 0..30 {
+            note_shard_info_failure(&mut wait, &error);
+            let long = step * 5 >= START_WAIT.as_secs();
+            let now = (warned + usize::from(long), ended);
+            assert_eq!(
+                said(&logs, SHARD_INFO),
+                now,
+                "SHARD-INFO-WAIT: {error}: {step}"
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+        assert_eq!(logs.lines_with(check).len(), 1, "{error}");
+        wait.over(SHARD_INFO);
+        (warned, ended) = (warned + 1, ended + 1);
+        assert_eq!(
+            said(&logs, SHARD_INFO),
+            (warned, ended),
+            "SHARD-INFO-END-UNSAID"
+        );
+
+        // The next wait starts anew.
+        note_shard_info_failure(&mut wait, &error);
+        assert_eq!(said(&logs, SHARD_INFO), (warned, ended), "SHORT-WAIT-SAID");
+    }
+    let refused = Failed::AllEndpointsFailed("refused".into());
+    note_shard_info_failure(&mut LongWait::default(), &refused);
+    assert_eq!(
+        said(&logs, SHARD_INFO),
+        (warned + 1, ended),
+        "REFRESH-FAILURE-UNSAID"
+    );
 }
 
 // Consensus goes on with the good header, so nothing else tells the operator
