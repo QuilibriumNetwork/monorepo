@@ -1512,6 +1512,10 @@ impl GlobalService for GlobalRpcServer {
         request: Request<global::GetGlobalVertexProofRequest>,
     ) -> Result<Response<global::GetGlobalVertexProofResponse>, Status> {
         use quil_engine::storage_history::verify_global_vertex_proof;
+        // Only this node's own worker may have a proof fetched from an
+        // archive; from anyone else the flag is ignored, so a peer can take
+        // none of the few forwards this node's workers share.
+        let own = self.is_own_identity(request.extensions());
         let peer = forest_reader(request.extensions());
         let req = request.into_inner();
         let root: [u8; 32] = req
@@ -1528,7 +1532,7 @@ impl GlobalService for GlobalRpcServer {
             s.global_vertex_proof(root, address)
         })
         .await?;
-        if proof.is_none() && req.allow_forward {
+        if proof.is_none() && req.allow_forward && own {
             if let Some(source) = self.global_vertex_proof_source.as_ref() {
                 let _permit = HISTORY_FORWARD_WORKERS
                     .try_acquire()
@@ -4206,8 +4210,35 @@ mod historical_proof_tests {
         }
     }
 
-    #[tokio::test]
-    async fn historical_proof_forwarding_is_bounded_one_hop_and_root_verified() {
+    type ProofAnswer = std::pin::Pin<
+        Box<dyn std::future::Future<Output = quil_types::error::Result<Option<Vec<u8>>>> + Send>,
+    >;
+
+    /// A request from `peer`, or from a caller without an identity.
+    fn request_from(
+        peer: Option<quil_p2p::PeerId>,
+        root: Vec<u8>,
+        address: Vec<u8>,
+        allow_forward: bool,
+    ) -> Request<global::GetGlobalVertexProofRequest> {
+        let mut request = Request::new(global::GetGlobalVertexProofRequest {
+            root,
+            address,
+            allow_forward,
+        });
+        if let Some(peer_id) = peer {
+            request
+                .extensions_mut()
+                .insert(crate::peer_auth_middleware::AuthenticatedPeer {
+                    peer_id,
+                    falcon_public_key: Vec::new(),
+                });
+        }
+        request
+    }
+
+    /// A GLOBAL root, an address under it and the proof of that address.
+    fn proven_vertex() -> ([u8; 32], [u8; 32], Vec<u8>) {
         let address = [9; 32];
         let tree = quil_execution::global_intrinsic::materialize::create_leaf_root_vertex_tree(
             &[7; 32],
@@ -4245,31 +4276,137 @@ mod historical_proof_tests {
                 .unwrap()],
         }
         .to_bytes();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let source = {
-            let calls = calls.clone();
+        (root, address, bytes)
+    }
+
+    /// Answers every request with `bytes`, counting them in `calls`.
+    fn counting_source(
+        calls: Arc<AtomicUsize>,
+        bytes: Vec<u8>,
+    ) -> quil_engine::storage_history::GlobalVertexProofSource {
+        Arc::new(move |_: [u8; 32], _: [u8; 32]| {
+            calls.fetch_add(1, Ordering::SeqCst);
             let bytes = bytes.clone();
-            Arc::new(move |_: [u8; 32], _: [u8; 32]| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                let bytes = bytes.clone();
-                Box::pin(async move { Ok(Some(bytes)) })
-                    as std::pin::Pin<
-                        Box<
-                            dyn std::future::Future<
-                                    Output = quil_types::error::Result<Option<Vec<u8>>>,
-                                > + Send,
-                        >,
-                    >
-            }) as quil_engine::storage_history::GlobalVertexProofSource
-        };
+            Box::pin(async move { Ok(Some(bytes)) }) as ProofAnswer
+        })
+    }
+
+    /// A peer asking for a forward, and a caller without an identity, get
+    /// the answer they get without the flag: no archive is asked, and none
+    /// of the forwards this node's workers share is taken.
+    #[tokio::test]
+    async fn a_foreign_request_is_never_forwarded() {
+        let (root, address, bytes) = proven_vertex();
+        let calls = Arc::new(AtomicUsize::new(0));
         let server = GlobalRpcServer::new(Arc::new(EmptyLookup))
-            .with_global_vertex_proof_source(Some(source));
-        let request = |root: Vec<u8>, address: Vec<u8>, allow_forward| {
-            Request::new(global::GetGlobalVertexProofRequest {
-                root,
-                address,
-                allow_forward,
+            .with_self_peer_id(quil_p2p::PeerId::random().to_bytes())
+            .with_global_vertex_proof_source(Some(counting_source(calls.clone(), bytes)));
+        let ask = |peer, allow_forward| {
+            let request = request_from(peer, root.to_vec(), address.to_vec(), allow_forward);
+            let server = &server;
+            async move {
+                server
+                    .get_global_vertex_proof(request)
+                    .await
+                    .map(Response::into_inner)
+                    .map_err(|status| status.code())
+            }
+        };
+        for peer in [Some(quil_p2p::PeerId::random()), None] {
+            let unflagged = ask(peer, false).await;
+            assert_eq!(
+                unflagged,
+                Ok(global::GetGlobalVertexProofResponse {
+                    found: false,
+                    proof: Vec::new(),
+                })
+            );
+            let flagged = ask(peer, true).await;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "FOREIGN-FORWARDED: an archive was asked for {peer:?}"
+            );
+            assert_eq!(flagged, unflagged);
+            let held = HISTORY_FORWARD_WORKERS.try_acquire_many(4).unwrap();
+            assert_eq!(
+                ask(peer, true).await,
+                unflagged,
+                "FOREIGN-NEEDS-A-FORWARD: with none free, {peer:?} got another answer"
+            );
+            drop(held);
+        }
+    }
+
+    /// With as many foreign requests under way as there are forwards, each
+    /// for a proof no archive answers, this node's own request is forwarded.
+    #[tokio::test]
+    async fn our_own_request_is_forwarded_beside_foreign_ones() {
+        let (root, address, bytes) = proven_vertex();
+        let me = quil_p2p::PeerId::random();
+        let unanswered = [1; 32];
+        // One message for each foreign request that reached an archive or
+        // was answered.
+        let (seen, mut settled) = tokio::sync::mpsc::unbounded_channel();
+        let source: quil_engine::storage_history::GlobalVertexProofSource = {
+            let (seen, bytes) = (seen.clone(), bytes.clone());
+            Arc::new(move |root: [u8; 32], _: [u8; 32]| {
+                if root == unanswered {
+                    seen.send(()).unwrap();
+                    return Box::pin(std::future::pending()) as ProofAnswer;
+                }
+                let bytes = bytes.clone();
+                Box::pin(async move { Ok(Some(bytes)) }) as ProofAnswer
             })
+        };
+        let server = Arc::new(
+            GlobalRpcServer::new(Arc::new(EmptyLookup))
+                .with_self_peer_id(me.to_bytes())
+                .with_global_vertex_proof_source(Some(source)),
+        );
+        for _ in 0..4 {
+            let (server, seen) = (server.clone(), seen.clone());
+            let request = request_from(
+                Some(quil_p2p::PeerId::random()),
+                unanswered.to_vec(),
+                address.to_vec(),
+                true,
+            );
+            tokio::spawn(async move {
+                let _ = server.get_global_vertex_proof(request).await;
+                let _ = seen.send(());
+            });
+        }
+        for _ in 0..4 {
+            settled.recv().await.unwrap();
+        }
+        let own = server
+            .get_global_vertex_proof(request_from(
+                Some(me),
+                root.to_vec(),
+                address.to_vec(),
+                true,
+            ))
+            .await
+            .map(|response| response.into_inner().proof)
+            .map_err(|status| status.code());
+        assert_eq!(
+            own,
+            Ok(bytes),
+            "OWN-PROOF-REFUSED: foreign requests kept this node's own one out"
+        );
+    }
+
+    #[tokio::test]
+    async fn historical_proof_forwarding_is_bounded_one_hop_and_root_verified() {
+        let (root, address, bytes) = proven_vertex();
+        let me = quil_p2p::PeerId::random();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = GlobalRpcServer::new(Arc::new(EmptyLookup))
+            .with_self_peer_id(me.to_bytes())
+            .with_global_vertex_proof_source(Some(counting_source(calls.clone(), bytes.clone())));
+        let request = |root: Vec<u8>, address: Vec<u8>, allow_forward| {
+            request_from(Some(me), root, address, allow_forward)
         };
         let missing = server
             .get_global_vertex_proof(request(root.to_vec(), address.to_vec(), false))
@@ -4292,7 +4429,10 @@ mod historical_proof_tests {
             .await
             .unwrap()
             .into_inner();
-        assert!(valid.found);
+        assert!(
+            valid.found,
+            "OWN-NOT-FORWARDED: no archive was asked for this node's own request"
+        );
         assert_eq!(valid.proof, bytes);
         assert_eq!(
             server
@@ -4325,6 +4465,7 @@ mod historical_proof_tests {
         assert_eq!(calls.load(Ordering::SeqCst), before);
         drop(held);
         let unavailable = GlobalRpcServer::new(Arc::new(EmptyLookup))
+            .with_self_peer_id(me.to_bytes())
             .with_global_vertex_proof_source(Some(Arc::new(|_, _| {
                 Box::pin(async {
                     Err(quil_types::error::QuilError::ExecutionUnavailable(
