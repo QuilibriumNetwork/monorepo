@@ -121,8 +121,8 @@ const PARENT_CHECKS_ACTION: &str = "own_refused counts votes refused because the
      members that hold back";
 
 /// The same, when most refusals are this node's own calls being too slow.
-const SLOW_CALLS_ACTION: &str = "own_refused counts mostly views that ended before this node's own proposal checks \
-     started or returned: its checks or builds, which share its call slots, run too slowly; check this machine's CPU load and its seats per core (run fewer workers if it has \
+const SLOW_CALLS_ACTION: &str = "own_refused counts mostly views that ended 1 s or more after this node asked for \
+     its own checks of them, which had not started or returned: its checks or builds, which share its call slots, run too slowly; check this machine's CPU load and its seats per core (run fewer workers if it has \
      too many), then its disk (fsync latency, free space); 'this worker refused' lines of this shard name the call \
      that held a slot longest; if the machine is idle, report this line with its shard to the maintainer; \
      holding_back also names the other members that hold back";
@@ -982,7 +982,9 @@ mod tests {
     /// not reported as the proposals' contents; a lasting fault still leads.
     #[test]
     fn a_stall_of_mostly_slow_calls_names_them() {
-        use quil_cw_consensus::adapters::{CALL_OUTLASTED_VIEW, NO_CALL_SLOT};
+        use quil_cw_consensus::adapters::{
+            BRIEF_CALL, BRIEF_SLOT_WAIT, CALL_OUTLASTED_VIEW, NO_CALL_SLOT, REACHED_TOO_LATE,
+        };
         let action = |refused: &[(&'static str, u64)]| {
             OwnDecisions {
                 refused: refused.iter().copied().collect(),
@@ -1003,6 +1005,12 @@ mod tests {
             ("not at the parent frame", 4),
         ];
         assert_eq!(action(&split), SLOW_CALLS_ACTION);
+        for brief in [BRIEF_SLOT_WAIT, BRIEF_CALL, REACHED_TOO_LATE] {
+            assert!(
+                action(&[(brief, 9)]) == THIS_NODE_ACTION,
+                "stall_brief_calls_named_slow: {brief}"
+            );
+        }
         assert_eq!(beside(PARENT_STORE_FAULT, 1), STORE_ACTION);
     }
 

@@ -4141,6 +4141,40 @@ fn a_plain_leader_waits_for_another_private_execution_and_then_proposes() {
     );
 }
 
+/// A leader's build comes to every timed step, so none of them hides in the
+/// rest. Control: `QUIL_MUTATION_OUTLOOK_UNMARKED`.
+#[test]
+fn a_build_times_each_of_its_steps() {
+    use quil_cw_consensus::_consensus::Automaton as _;
+    use quil_cw_consensus::_runtime::{
+        tokio as cw_tokio, Clock as _, Runner as _, Supervisor as _,
+    };
+    use quil_cw_consensus::adapters::{BuildStep, Liveness};
+    let rig = rig();
+    let (proposer, _parents) = proposing(&rig);
+    let (frame, digest) = parent(&rig, 0);
+    materialize(&rig, &frame);
+    let liveness = Arc::new(Liveness::default());
+    let held = cw_tokio::Runner::default().start(|context| async move {
+        let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+            context.child("automaton"),
+            Arc::new(proposer),
+            rig.blocks.clone(),
+        )
+        .with_liveness(Some(liveness.clone()));
+        let proposal = automaton.propose(asked(RANK + 1, RANK, digest)).await;
+        assert!(proposal.await.is_ok(), "harness: the leader must build");
+        liveness.take_held_calls(context.current())
+    });
+    let build = held.longest_build.expect("the build is timed");
+    let missed: Vec<_> = BuildStep::ALL
+        .into_iter()
+        .filter(|step| build.step(*step).is_none())
+        .map(BuildStep::name)
+        .collect();
+    assert!(missed.is_empty(), "build_step_untimed: {missed:?}");
+}
+
 /// While one vote's private execution blocks, later votes that need another
 /// one leave their call slots, so a vote over the materialized tip is given.
 #[test]

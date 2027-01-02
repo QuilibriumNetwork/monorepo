@@ -13,7 +13,10 @@
 //! hands it to a standalone worker sends the wait so far, so the call between
 //! the two is not counted; one that sends none leaves the wait unknown.
 
-use quil_cw_consensus::adapters::{Liveness, BODY_WAIT, CALL_OUTLASTED_VIEW, NO_CALL_SLOT};
+use quil_cw_consensus::adapters::{
+    Liveness, BLOCK_AFTER_VIEW, BODY_WAIT, BRIEF_CALL, BRIEF_SLOT_WAIT, CALL_OUTLASTED_VIEW,
+    NO_CALL_SLOT, REACHED_TOO_LATE,
+};
 use quil_cw_consensus::handoff::automaton::{
     BLOCK_NOT_DELIVERED, CHECKPOINT_PROOF_WORKER_FAILED, PARENT_EXECUTION_LIMITED,
     PARENT_FAILS_CHECKS, PARENT_PROOF_WORKER_FAILED, PARENT_STORE_FAULT,
@@ -84,10 +87,14 @@ const PARENT_CHECKS_ACTION: &str = "this worker refuses proposals mostly because
     this node holds it, fails this node's own checks: check that this node runs the current \
     release, then report this line with its shard to the maintainer";
 const SLOW_CALLS_ACTION: &str = "this worker refuses proposals mostly because their views end \
-    before this node's own proposal checks start or return: its checks or builds, which share its \
-    call slots, run too slowly: check this machine's CPU load and its seats per \
+    1 s or more after it asked for its own checks of them, which had not started or returned: its \
+    checks or builds, which share its call slots, run too slowly: check this machine's CPU load and its seats per \
     core (run fewer workers if it has too many), then its disk (fsync latency, free space); 'this \
     worker refused' lines of this shard name the call that held a slot longest";
+const LATE_ACTION: &str = "this worker refuses proposals mostly because their views had ended, or \
+    ended within 1 s, when it came to them; its own checks are not the cause: check this node's \
+    line (latency, loss) and CPU load; a worker catching up with its committee does this until it \
+    has; if neither explains it, report this line with its shard to the maintainer";
 const OTHER_ACTION: &str = "refused_mostly names a reason other than a missing body, this node's \
     GLOBAL view or a frame not applied yet: if it repeats, report this line with its shard to the \
     maintainer";
@@ -116,15 +123,18 @@ enum Cause {
     Limit,
     /// A notarized parent that fails this node's checks.
     ParentChecks,
-    /// This node's own proposal checks or builds, which outlast their views.
+    /// This node's own proposal checks or builds, which outlast their views
+    /// by being slow (`adapters::LONG_CALL`).
     SlowCalls,
+    /// Views that were over, or nearly, when this node came to them.
+    Late,
     /// The proposal's contents or the session.
     Other,
 }
 
 fn cause(reason: &str) -> Cause {
     match reason {
-        BLOCK_NOT_DELIVERED => Cause::Link,
+        BLOCK_NOT_DELIVERED | BLOCK_AFTER_VIEW => Cause::Link,
         crate::app_stall::PARENT_UNAVAILABLE
         | "anchored GLOBAL frame missing"
         | "anchored GLOBAL frame not here yet" => Cause::GlobalView,
@@ -138,6 +148,7 @@ fn cause(reason: &str) -> Cause {
         reason if crate::cw_app_seams::is_store_fault(reason) => Cause::Store,
         PARENT_FAILS_CHECKS => Cause::ParentChecks,
         NO_CALL_SLOT | CALL_OUTLASTED_VIEW => Cause::SlowCalls,
+        BRIEF_SLOT_WAIT | BRIEF_CALL | REACHED_TOO_LATE => Cause::Late,
         reason if crate::cw_app_seams::is_record_not_held(reason) => Cause::Records,
         _ => Cause::Other,
     }
@@ -178,23 +189,53 @@ fn leading_cause(refused: &Refusals) -> Option<Cause> {
         .map(|(_, _, reason)| cause(reason.0))
 }
 
-/// Whether any of `reasons` is that this node's own calls were too slow.
-pub(crate) fn names_slow_calls<'a>(
+/// Whether any of `reasons` is a view that ended while this node's own call
+/// ran or waited for its slot, long or not.
+pub(crate) fn names_calls<'a>(
     reasons: impl IntoIterator<Item = (&'a &'static str, &'a u64)>,
 ) -> bool {
-    by_cause(reasons)
-        .get(&Cause::SlowCalls)
-        .is_some_and(|n| *n > 0)
+    let calls = [
+        NO_CALL_SLOT,
+        CALL_OUTLASTED_VIEW,
+        BRIEF_SLOT_WAIT,
+        BRIEF_CALL,
+    ];
+    reasons
+        .into_iter()
+        .any(|(reason, n)| *n > 0 && calls.contains(reason))
 }
 
-/// Whether that is more than half of all counted in `reasons`: the lines that
-/// ask this otherwise give advice covering several causes.
+/// Whether more than half of all counted in `reasons` have one of `causes`:
+/// the lines that ask this otherwise give advice covering several causes.
+fn mostly<'a>(
+    reasons: impl IntoIterator<Item = (&'a &'static str, &'a u64)>,
+    causes: &[Cause],
+) -> bool {
+    let sums = by_cause(reasons);
+    let named: u64 = causes.iter().filter_map(|cause| sums.get(cause)).sum();
+    named * 2 > sums.values().sum::<u64>()
+}
+
+/// Whether most of `reasons` are that this node's own calls were too slow.
 pub(crate) fn mostly_slow_calls<'a>(
     reasons: impl IntoIterator<Item = (&'a &'static str, &'a u64)>,
 ) -> bool {
-    let sums = by_cause(reasons);
-    let slow = sums.get(&Cause::SlowCalls).copied().unwrap_or_default();
-    slow * 2 > sums.values().sum::<u64>()
+    mostly(reasons, &[Cause::SlowCalls])
+}
+
+/// Whether most of `reasons` are views this node came to too late.
+pub(crate) fn mostly_late<'a>(
+    reasons: impl IntoIterator<Item = (&'a &'static str, &'a u64)>,
+) -> bool {
+    mostly(reasons, &[Cause::Late])
+}
+
+/// Whether most of `reasons` are state this worker has not applied or its
+/// GLOBAL view lacks yet.
+pub(crate) fn mostly_behind<'a>(
+    reasons: impl IntoIterator<Item = (&'a &'static str, &'a u64)>,
+) -> bool {
+    mostly(reasons, &[Cause::Apply, Cause::GlobalView])
 }
 
 /// Bodies that arrived after this worker's vote gave up on them or after
@@ -658,6 +699,7 @@ fn share_action(refused: &Refusals, late: &LateBodies) -> &'static str {
         Some(Cause::Limit) => LIMIT_ACTION,
         Some(Cause::ParentChecks) => PARENT_CHECKS_ACTION,
         Some(Cause::SlowCalls) => SLOW_CALLS_ACTION,
+        Some(Cause::Late) => LATE_ACTION,
         Some(Cause::Other) => OTHER_ACTION,
     }
 }
@@ -956,6 +998,19 @@ mod tests {
                 "share_slow_calls_unnamed: {reason}"
             );
         }
+        // Views this node came to too late blame no call of its own.
+        for reason in [BRIEF_SLOT_WAIT, BRIEF_CALL, REACHED_TOO_LATE] {
+            assert!(
+                share_action(&mix(&[(reason, 3), (BLOCK_NOT_DELIVERED, 2)]), &none) == LATE_ACTION,
+                "share_late_views_unnamed: {reason}"
+            );
+        }
+        let bodies = mix(&[
+            (BLOCK_AFTER_VIEW, 2),
+            (BLOCK_NOT_DELIVERED, 1),
+            (NO_CALL_SLOT, 2),
+        ]);
+        assert_eq!(share_action(&bodies, &none), LINK_ACTION);
         assert_eq!(
             share_action(
                 &mix(&[("digest mismatch", 3), (BLOCK_NOT_DELIVERED, 2)]),
@@ -1031,8 +1086,10 @@ mod tests {
         assert!(!mostly_slow_calls(&half), "half_is_not_most");
         assert_eq!(share_action(&half, &none), OTHER_ACTION);
         assert!(!mostly_slow_calls(&Refusals::new()));
-        assert!(names_slow_calls(&slow(0, 9)));
-        assert!(!names_slow_calls(&Refusals::from([("digest mismatch", 9)])));
+        assert!(names_calls(&slow(0, 9)));
+        assert!(names_calls(&Refusals::from([(BRIEF_CALL, 1)])));
+        let others = Refusals::from([("digest mismatch", 9), (REACHED_TOO_LATE, 9)]);
+        assert!(!names_calls(&others));
         // Another cause's reasons are summed the same way.
         let apply = Refusals::from([
             ("not at the parent frame", 3),
