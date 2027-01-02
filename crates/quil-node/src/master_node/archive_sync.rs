@@ -3665,16 +3665,22 @@ pub(super) fn apps_to_sync(
 
 /// How long an archive's execution start waits for the boot state jump to
 /// claim the state or end: a network whose archives all start afresh has no
-/// peer to jump to until they run.
+/// peer to jump to until they run. Also how long a jump no peer can serve
+/// holds it up, as each pass that took no state gives its claim back. An
+/// archive that finds its first peer later does not jump in this run: it
+/// executes the frames one by one, and may jump at its next start.
 const JUMP_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Who writes this node's GLOBAL state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum StateWriter {
-    /// Nobody yet: the boot state jump may still claim it.
+    /// Nobody yet: the boot state jump may still claim it, or try again after
+    /// a pass that took no state.
     #[default]
     Undecided,
-    /// A state jump, which replaces the state tree by tree.
+    /// A state jump, which replaces the state tree by tree. Kept from its
+    /// first write until it ends, over passes that fail: the state is then
+    /// part of two until one completes.
     Jump,
     /// The last jump ended.
     JumpEnded,
@@ -3702,13 +3708,24 @@ impl StateClaim {
         })
     }
 
+    /// Give back a jump's claim under which it wrote nothing.
+    fn release(&self) {
+        self.0.send_if_modified(|writer| {
+            let jump = *writer == StateWriter::Jump;
+            if jump {
+                *writer = StateWriter::Undecided;
+            }
+            jump
+        });
+    }
+
     /// Let execution begin once the jump that calls this returns.
     fn end_jump_on_drop(&self) -> JumpEnds {
         JumpEnds(self.clone())
     }
 
     /// Claim the state for frame execution: once the boot jump ended, or has
-    /// claimed nothing within `wait`. False if `cancel` came first.
+    /// no claim after `wait`. False if `cancel` came first.
     async fn execution(
         &self,
         wait: std::time::Duration,
@@ -3773,6 +3790,16 @@ impl Drop for JumpEnds {
     }
 }
 
+/// The roots of this node's GLOBAL prover tree, which every write of it
+/// moves; `None` where one does not read.
+fn prover_tree_roots(crdt: &quil_hypergraph::HypergraphCrdt) -> Option<[[u8; 32]; 4]> {
+    let mut roots = [[0; 32]; 4];
+    for (phase, root) in roots.iter_mut().enumerate() {
+        *root = crdt.current_forest_phase_root(&[0xff; 32], phase).ok()?;
+    }
+    Some(roots)
+}
+
 /// Full-state "state jump" for a far-behind node (gap to head ≥
 /// [`STATE_JUMP_MIN_GAP`]): hypersync the prover tree + EVERY app-shard tree
 /// (all four phases) to a peer's snapshot at frame N — every pull pinned to N's
@@ -3814,7 +3841,8 @@ async fn run_state_jump(
     // through to the poller and grind ancient history. `false` (runtime re-fire):
     // one best-effort pass; on failure the caller forward-fills instead.
     retry: bool,
-    // Claimed before the jump's first write, until it returns.
+    // Claimed before the jump's first write, until it returns or a pass ends
+    // with nothing written.
     claim: StateClaim,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Option<u64> {
@@ -3835,6 +3863,7 @@ async fn run_state_jump(
     // Crucially it never returns None merely because the pool was momentarily
     // empty/failing at boot — that was the bug that dropped far-behind nodes into
     // the forward-fill grind.
+    let mut took_state = false;
     loop {
         // Wait for at least one endpoint (mirrors the poller) so we never no-op on
         // an empty pool during early-boot PeerInfo discovery.
@@ -3971,6 +4000,7 @@ async fn run_state_jump(
                 return None;
             }
             info!(%addr, local_head, target, "state-jump: syncing FULL state pinned to frame N");
+            let before = prover_tree_roots(&crdt);
 
             // Onboarding: a fresh node boots on the ephemeral in-memory forest, so
             // `sync_shard_phase_from` below would write into memory (never persisted)
@@ -4000,15 +4030,19 @@ async fn run_state_jump(
             // `prover_root_at(N-1)`, so `G == target - 1` — and the cursor is pinned
             // there so startup RE-MATERIALIZES frame `target` forward from the
             // authenticated pre-state (rather than skipping it, which would fork).
-            let prover_pinned_frame = match crate::forest_sync::sync_shard_phases_verified(
+            let pulled = crate::forest_sync::sync_shard_phases_verified(
                 &addr,
                 &seed,
                 crdt.clone(),
                 &[0xffu8; 32],
                 crate::forest_sync::prover_tree_pins(&anchor, &hdr.prover_tree_aux_roots),
             )
-            .await
-            {
+            .await;
+            // A failed pull may have installed part of the tree.
+            took_state |= matches!(pulled, Ok(Some(_)))
+                || before.is_none()
+                || prover_tree_roots(&crdt) != before;
+            let prover_pinned_frame = match pulled {
                 Ok(Some(g)) => g,
                 Ok(None) => {
                     if let Some(attempts) = quil_engine::bounded_warn::due(
@@ -4222,6 +4256,11 @@ async fn run_state_jump(
             return Some(target);
         }
 
+        // Peers that cannot serve their heads' state must not hold up frame
+        // execution, which then goes on from this node's own.
+        if !took_state {
+            claim.release();
+        }
         // No jump completed this pass. Decide caught-up vs retry:
         //   * reachable && NOT far behind → we're within `STATE_JUMP_MIN_GAP` of
         //     every reachable peer (caught up), or an archive whose only ahead

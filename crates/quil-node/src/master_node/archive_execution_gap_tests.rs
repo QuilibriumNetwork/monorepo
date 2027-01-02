@@ -18,9 +18,9 @@ use super::{
     fh_r1_tests::{frame_carrying, open_crdt, single, Rig},
     first_archive, gap_backfill_pass, note_shard_info_failure, read_last_frame, records_to_fill,
     resume_execution, run_all_gap_backfill, run_record_only_backfill, run_state_jump,
-    LastFrameOfEpoch, LongWait, RecordWait, StateClaim, UnservedRecord, EXECUTION_GAP_PASS,
-    FIRST_ARCHIVE, LAST_FRAME_REFETCH, RUNTIME_GAP_CHECK, SHARD_INFO, START_WAIT,
-    STATE_JUMP_RETRY_BACKOFF,
+    LastFrameOfEpoch, LongWait, RecordWait, StateClaim, StateWriter, UnservedRecord,
+    EXECUTION_GAP_PASS, FIRST_ARCHIVE, LAST_FRAME_REFETCH, RUNTIME_GAP_CHECK, SHARD_INFO,
+    START_WAIT, STATE_JUMP_RETRY_BACKOFF,
 };
 
 fn output(number: u64) -> Vec<u8> {
@@ -1718,6 +1718,66 @@ async fn execution_waits_for_a_state_jump() {
         !claim.execution(wait, &cancel).await,
         "a stop ends the wait"
     );
+}
+
+/// A frame whose prover tree its [`Shaped`] peer does not hold.
+fn unserved(number: u64) -> GlobalFrame {
+    let mut frame = committed(number);
+    frame.header.as_mut().unwrap().prover_tree_commitment = vec![7; 32];
+    frame
+}
+
+// A jump whose peers cannot serve the state they commit to takes none of it:
+// it gives the state back after each pass, so frames execute and the jump
+// ends. One that took part of a state keeps it, until a pass completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_jump_that_took_nothing_lets_execution_begin() {
+    let limit = std::time::Duration::from_secs(60);
+    for (shape, took) in [(unserved as fn(u64) -> GlobalFrame, false), (bare, true)] {
+        let claim = StateClaim::default();
+        // Who had the state as each pass began, before it may claim it.
+        let (seen, mut passes) = tokio::sync::mpsc::unbounded_channel();
+        let at_pass = claim.clone();
+        let validate = Arc::new(move |_: &GlobalFrame| {
+            let _ = seen.send(*at_pass.0.borrow());
+            true
+        });
+        let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
+        let shards: Arc<dyn quil_types::store::ShardsStore> =
+            Arc::new(quil_store::RocksShardsStore::new(db.inner()));
+        let (pool, _) = shaped_pool(&[shape]).await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (jumps, stop) = (claim.clone(), cancel.clone());
+        let jump = tokio::spawn(async move {
+            let frames = Default::default();
+            state_jump_claiming(db, Some(shards), pool, validate, frames, true, jumps, stop).await
+        });
+        let first = tokio::time::timeout(limit, passes.recv()).await.unwrap();
+        assert_eq!(first, Some(StateWriter::Undecided), "SETUP: first pass");
+        let second = tokio::time::timeout(limit, passes.recv()).await.unwrap();
+        if took {
+            assert_eq!(
+                second,
+                Some(StateWriter::Jump),
+                "PART OF A STATE EXECUTED: the jump gave back a state it replaced in part"
+            );
+            cancel.cancel();
+        } else {
+            assert_eq!(
+                second,
+                Some(StateWriter::Undecided),
+                "EXECUTION HELD BY NOTHING: the jump keeps a state it took nothing of"
+            );
+            let begins = claim.execution(std::time::Duration::ZERO, &cancel);
+            let begun = tokio::time::timeout(limit, begins).await;
+            assert_eq!(begun, Ok(true), "EXECUTION HELD BY NOTHING");
+        }
+        let (_, jumped) = tokio::time::timeout(limit, jump)
+            .await
+            .expect("JUMP UNENDED: it goes on under execution")
+            .unwrap();
+        assert_eq!(jumped, None);
+    }
 }
 
 // The cursor may only pass a head whose record is held: a head without its
