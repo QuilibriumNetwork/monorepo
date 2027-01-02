@@ -38,10 +38,14 @@ fn storage(path: &std::path::Path) -> StorageHandles {
 }
 
 fn start(storage: &StorageHandles) -> anyhow::Result<EngineHandles> {
+    start_as(storage, true)
+}
+
+fn start_as(storage: &StorageHandles, archive_mode: bool) -> anyhow::Result<EngineHandles> {
     init_engines(
         storage,
         NETWORK,
-        true,
+        archive_mode,
         #[cfg(feature = "native-proof")]
         None,
     )
@@ -251,6 +255,226 @@ async fn a_failed_size_read_stops_the_start_and_keeps_the_stored_sizes() {
     let engines = start(&storage).unwrap();
     assert_eq!(engines.crdt.total_size(), total);
     assert_eq!(engines.crdt.dump_persisted_size_buckets(&APP).len(), 2);
+}
+
+const PROVER_TREE: [u8; 32] = [0xff; 32];
+const PROVER_SHARD: quil_types::store::ShardKey = quil_types::store::ShardKey {
+    l1: [0; 3],
+    l2: PROVER_TREE,
+};
+
+/// A store whose GLOBAL prover tree holds two vertices, a hyperedge and the
+/// removal of a third vertex, without the trees of `phases`, whose head markers
+/// and records stay.
+fn without_prover_trees(path: &std::path::Path, phases: &[quil_forest::Phase]) -> StorageHandles {
+    let node = storage(path);
+    let engines = start(&node).unwrap();
+    let edge = Location {
+        app_address: PROVER_TREE,
+        data_address: [0x20; 32],
+    };
+    engines.crdt.add_hyperedge(&edge, b"edge").unwrap();
+    write_to(&engines.crdt, PROVER_TREE, 1);
+    let gone = Location {
+        app_address: PROVER_TREE,
+        data_address: [0x40; 32],
+    };
+    engines.crdt.add_vertex(&gone, b"gone").unwrap();
+    engines.crdt.commit(2).unwrap();
+    engines.crdt.remove_vertex(&gone).unwrap();
+    engines.crdt.commit(3).unwrap();
+    drop(engines);
+    let forest =
+        quil_forest::Forest::with_namespace(node.db_arc.inner(), quil_store::FOREST_NAMESPACE);
+    for phase in phases {
+        let head = forest.read_head_version(&PROVER_TREE, *phase).unwrap();
+        let head = head.expect("premise: the phase was committed");
+        forest.reset_shard_phase_tree(&PROVER_TREE, *phase).unwrap();
+        forest
+            .write_head_version(&PROVER_TREE, *phase, head)
+            .unwrap();
+    }
+    node
+}
+
+/// Start `node`; its lines on dropped head markers.
+fn dropped_marker_lines(node: &StorageHandles) -> Vec<String> {
+    dropped_marker_lines_as(node, true)
+}
+
+fn dropped_marker_lines_as(node: &StorageHandles, archive_mode: bool) -> Vec<String> {
+    let (log, guard) = Log::start();
+    let started = start_as(node, archive_mode);
+    drop(guard);
+    started.expect("the node starts");
+    log.lines("head marker")
+}
+
+const STORE_STEP: &str = "move the master store's directory aside";
+
+/// A prover tree the store lost is not reported as one a reset emptied: its
+/// records are still there. The record of a removal is empty and counts.
+#[tokio::test]
+async fn a_lost_prover_tree_is_reported_as_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let phases = [
+        quil_forest::Phase::VertexAdds,
+        quil_forest::Phase::VertexRemoves,
+    ];
+    let node = without_prover_trees(dir.path(), &phases);
+    let lines = dropped_marker_lines(&node);
+    assert_eq!(lines.len(), 2, "one line per phase: {lines:?}");
+    for (phase, line) in lines.iter().enumerate() {
+        assert!(
+            line.contains("the store lost it")
+                && line.contains("it still holds records of it")
+                && line.contains(&format!("phase={phase} "))
+                && !line.contains("old reset"),
+            "LOST-NOT-NAMED: {line}"
+        );
+        assert!(
+            line.contains("or a reset stopped midway"),
+            "LOST-HIDES-A-STOPPED-RESET: {line}"
+        );
+        assert!(line.contains(STORE_STEP), "LOST-WITHOUT-A-STEP: {line}");
+    }
+    assert_eq!(dropped_marker_lines(&node), Vec::<String>::new());
+}
+
+/// An old reset deleted a phase's records with its tree and kept the marker.
+/// The line admits that a store which lost both looks the same.
+#[tokio::test]
+async fn a_prover_tree_an_old_reset_emptied_is_reported_as_emptied() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = without_prover_trees(dir.path(), &[quil_forest::Phase::VertexRemoves]);
+    node.hg_store.clear_shard_underlying(&PROVER_SHARD).unwrap();
+    let lines = dropped_marker_lines(&node);
+    assert_eq!(lines.len(), 1, "one line per phase: {lines:?}");
+    assert!(
+        lines[0].contains("an old reset emptied it")
+            && lines[0].contains("No action needed")
+            && !lines[0].contains(STORE_STEP),
+        "EMPTIED-NOT-NAMED: {}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains("or the store lost it with its records"),
+        "EMPTIED-HIDES-A-LOSS: {}",
+        lines[0]
+    );
+}
+
+/// A reset writes the adds phases again, so one that ended leaves neither
+/// without records.
+#[tokio::test]
+async fn an_adds_phase_without_records_is_not_reported_as_emptied() {
+    let dir = tempfile::tempdir().unwrap();
+    let phases = [
+        quil_forest::Phase::VertexAdds,
+        quil_forest::Phase::HyperedgeAdds,
+    ];
+    let node = without_prover_trees(dir.path(), &phases);
+    node.hg_store.clear_shard_underlying(&PROVER_SHARD).unwrap();
+    let lines = dropped_marker_lines(&node);
+    assert_eq!(lines.len(), 2, "one line per phase: {lines:?}");
+    for line in &lines {
+        assert!(
+            line.contains("which is unknown: no record of it is left")
+                && line.contains(STORE_STEP)
+                && !line.contains("No action needed"),
+            "ADDS-READ-AS-EMPTIED: {line}"
+        );
+    }
+}
+
+/// No GLOBAL header commits the hyperedge adds, so no frame shows an archive
+/// that it lost them: the line promises no pull and names the step at once.
+#[tokio::test]
+async fn an_archive_that_lost_the_hyperedge_adds_is_told_the_step_at_once() {
+    quil_forest::storage_health::set_archive_node(true);
+    let dir = tempfile::tempdir().unwrap();
+    let node = without_prover_trees(dir.path(), &[quil_forest::Phase::HyperedgeAdds]);
+    let lines = dropped_marker_lines(&node);
+    assert_eq!(lines.len(), 1, "one line per phase: {lines:?}");
+    assert!(
+        lines[0].contains("phase=2 ")
+            && lines[0].contains("No GLOBAL frame shows that this phase differs")
+            && lines[0].contains("restore it from a backup")
+            && !lines[0].contains("once a GLOBAL frame shows"),
+        "HYPEREDGE-LOSS-PROMISES-A-PULL: {}",
+        lines[0]
+    );
+}
+
+/// A regular node pulls the whole prover tree in every sync, so it gets lost
+/// hyperedge adds back without a step.
+#[tokio::test]
+async fn a_regular_node_that_lost_the_hyperedge_adds_is_told_of_its_next_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = without_prover_trees(dir.path(), &[quil_forest::Phase::HyperedgeAdds]);
+    let lines = dropped_marker_lines_as(&node, false);
+    assert_eq!(lines.len(), 1, "one line per phase: {lines:?}");
+    assert!(
+        lines[0].contains("phase=2 ")
+            && lines[0].contains("with its next prover tree sync")
+            && !lines[0].contains(STORE_STEP),
+        "HYPEREDGE-LOSS-NAMES-NO-SYNC: {}",
+        lines[0]
+    );
+}
+
+/// A start reads one page of records. One of removed leaves alone shows
+/// neither a reset nor a loss, and the line says so.
+#[tokio::test]
+async fn a_prover_tree_whose_records_do_not_tell_is_reported_as_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = with_removed_leaves_alone(dir.path(), 65);
+    assert_reported_as_unknown(&node, 64, "UNKNOWN-NOT-NAMED");
+}
+
+/// A few records of removed leaves are records that are left.
+#[tokio::test]
+async fn a_prover_tree_with_a_few_removed_leaves_is_reported_as_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = with_removed_leaves_alone(dir.path(), 3);
+    assert_reported_as_unknown(&node, 3, "REMOVED-LEAVES-NOT-NAMED");
+}
+
+/// A store without its GLOBAL vertex adds tree, whose only records of it are of
+/// `leaves` removed leaves.
+fn with_removed_leaves_alone(path: &std::path::Path, leaves: u8) -> StorageHandles {
+    use quil_types::store::HypergraphStore as _;
+    let node = without_prover_trees(path, &[quil_forest::Phase::VertexAdds]);
+    node.hg_store.clear_shard_underlying(&PROVER_SHARD).unwrap();
+    let txn = node.hg_store.new_transaction(false).unwrap();
+    for leaf in 0..leaves {
+        let id = [PROVER_TREE, [leaf; 32]].concat();
+        node.hg_store
+            .save_vertex_underlying_versioned(
+                txn.as_ref(),
+                "vertex",
+                "adds",
+                &PROVER_SHARD,
+                &id,
+                &[],
+                4,
+            )
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    node
+}
+
+fn assert_reported_as_unknown(node: &StorageHandles, read: usize, failure: &str) {
+    let lines = dropped_marker_lines(node);
+    assert_eq!(lines.len(), 1, "one line per phase: {lines:?}");
+    assert!(
+        lines[0].contains("emptied by an old reset or lost, which is unknown")
+            && lines[0].contains(&format!("its first {read} records are of removed leaves"))
+            && lines[0].contains(STORE_STEP),
+        "{failure}: {}",
+        lines[0]
+    );
 }
 
 /// A lost tree node that nothing proves may be lost on every archive, so none

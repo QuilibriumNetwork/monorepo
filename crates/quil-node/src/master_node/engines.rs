@@ -68,18 +68,10 @@ pub(crate) fn init_engines(
     // commit reads every untouched phase's root strictly and refuses such a
     // marker ("persisted phase head has no root"), so the first GLOBAL frame
     // after the upgrade could not commit. Drop markers that name no root on a
-    // tree holding no key: the state this build's reset leaves.
+    // tree holding no key: the state this build's reset leaves. A tree whose
+    // nodes were lost leaves the same marker.
     if crdt.forest_is_persistent() {
-        match crdt.drop_orphaned_phase_heads(&[0xffu8; 32]) {
-            Ok(dropped) => {
-                for (phase, version) in dropped {
-                    tracing::warn!(phase, version, "dropped an orphaned head marker on the GLOBAL prover tree (an old reset emptied the phase and kept its marker)");
-                }
-            }
-            Err(error) => {
-                tracing::error!(%error, "could not check the GLOBAL prover tree's head markers")
-            }
-        }
+        drop_orphaned_prover_heads(&crdt, archive_mode);
     }
     // Archives keep two epochs of GLOBAL state. Application histories stay
     // intact because an idle shard's recovery checkpoint may be older.
@@ -434,6 +426,43 @@ pub(crate) fn refresh_crdt_shard_prefixes(
     shards_store: &dyn quil_types::store::ShardsStore,
 ) -> quil_types::error::Result<usize> {
     apply_shard_layouts(crdt, &shards_store.range_app_shards()?)
+}
+
+/// Drop the GLOBAL prover tree's head markers that name no root, with one line
+/// for each: how its tree came to hold nothing, and what the operator does.
+fn drop_orphaned_prover_heads(crdt: &quil_hypergraph::HypergraphCrdt, archive_mode: bool) {
+    const PROVER_TREE: [u8; 32] = [0xff; 32];
+    /// The hyperedge adds, whose root no GLOBAL header commits.
+    const UNCOMMITTED_PHASE: usize = 2;
+    let dropped = match crdt.drop_orphaned_phase_heads(&PROVER_TREE) {
+        Ok(dropped) => dropped,
+        Err(error) => {
+            tracing::error!(%error, "could not check the GLOBAL prover tree's head markers");
+            return;
+        }
+    };
+    for (phase, version) in dropped {
+        let cause = crdt.orphaned_phase_cause(&PROVER_TREE, phase);
+        let action = match cause {
+            quil_hypergraph::OrphanedPhaseCause::Emptied => "No action needed: if it was lost, the node pulls it again from archives once a GLOBAL frame shows that it differs".to_owned(),
+            // An archive pulls the tree only after a frame shows a difference;
+            // a regular node pulls all of it in every sync.
+            _ if phase == UNCOMMITTED_PHASE && archive_mode => format!(
+                "Check the disk and the RAM. No GLOBAL frame shows that this phase differs, so the node does not pull it again by itself: {}",
+                damaged_master_next_step()
+            ),
+            _ if phase == UNCOMMITTED_PHASE => "Check the disk and the RAM. The node pulls this phase again from archives with its next prover tree sync".to_owned(),
+            _ => format!(
+                "Check the disk and the RAM. The node pulls the tree again from archives once a GLOBAL frame shows that it differs; if its prover root stays different: {}",
+                damaged_master_next_step()
+            ),
+        };
+        warn!(
+            phase,
+            version,
+            "dropped a head marker without a tree on the GLOBAL prover tree: {cause}. {action}"
+        );
+    }
 }
 
 /// The application shard rows, for a start.
