@@ -1220,7 +1220,10 @@ where
             "sync phase: installing changed leaves");
     }
     let mut next_report = 1024usize;
-    let mut staged_since: Option<std::time::Instant> = None;
+    let mut staged_since: Option<tokio::time::Instant> = None;
+    // The blobs of a chunk refused for staged local writes. The refusal leaves
+    // the plan as it was, so they are its next chunk's.
+    let mut kept: Option<Vec<Vec<u8>>> = None;
     loop {
         while !plan.remaining().is_empty() {
             let installed = log.planned.saturating_sub(plan.remaining().len());
@@ -1271,11 +1274,12 @@ where
             }
             let leaves = plan.remaining()[..take].to_vec();
             let gone = leaves.iter().filter(|(_, leaf)| leaf.is_none()).count();
-            let blobs = match pace {
-                None => fetch(leaves).await?,
+            let blobs = match (kept.take(), pace) {
+                (Some(blobs), _) => blobs,
+                (None, None) => fetch(leaves).await?,
                 // A chunk's wait counts toward its archive's pace; one
                 // given up on ends the install, its installed chunks kept.
-                Some(pace) => {
+                (None, Some(pace)) => {
                     let blobs = pace
                         .remote(Wait::Fetch, fetch(leaves))
                         .await
@@ -1285,9 +1289,9 @@ where
                 }
             };
             let c = crdt.clone();
-            let (returned, applied) = tokio::task::spawn_blocking(move || {
+            let (returned, blobs, applied) = tokio::task::spawn_blocking(move || {
                 let applied = c.apply_sync_chunk(&mut plan, &blobs);
-                (plan, applied)
+                (plan, blobs, applied)
             })
             .await
             .map_err(|e| QuilError::Internal(format!("sync installation task: {e}")))?;
@@ -1313,10 +1317,11 @@ where
                     }
                 }
                 Err(e) if sync_staged_writes(&e) => {
-                    let since = *staged_since.get_or_insert_with(std::time::Instant::now);
+                    let since = *staged_since.get_or_insert_with(tokio::time::Instant::now);
                     if since.elapsed() >= STAGED_WRITES_WAIT {
                         return Err(e);
                     }
+                    kept = Some(blobs);
                     let _waiting = spent.awaiting_staged();
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
@@ -2466,8 +2471,8 @@ mod tests {
                 .map(|installed| installed == root)
         });
         // One of the source's leaves, staged while the second chunk is
-        // fetched, so that chunk is refused, and committed while it is
-        // fetched again, so it is then rebased and fetched a third time.
+        // fetched, so that chunk is refused, and committed before its third
+        // retry, so it is then rebased and its rest fetched.
         let writes = async {
             let secs = |secs| tokio::time::sleep(std::time::Duration::from_secs(secs));
             secs(CHUNK + 1).await;
@@ -2478,7 +2483,8 @@ mod tests {
                 data_address: address,
             };
             target.add_vertex(&at, &blob_of(&address)).unwrap();
-            secs(CHUNK).await;
+            secs(CHUNK - 1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
             target.commit(1).unwrap();
         };
         let (installed, ()) = tokio::join!(install, writes);
@@ -2488,11 +2494,102 @@ mod tests {
             assert_eq!(line.len(), 1, "{line:?}");
             assert_eq!(
                 times(&line[0]),
-                [ASKED + HELD_BACK, HELD_BACK, CHECKED].map(|secs| 4 * secs * 1_000),
+                [ASKED + HELD_BACK, HELD_BACK, CHECKED].map(|secs| 3 * secs * 1_000),
                 "the wait for staged writes counted as this node's work"
             );
-            assert_eq!(field(&line[0], "staged_wait_ms"), 250);
+            assert_eq!(field(&line[0], "staged_wait_ms"), 750);
         }
+    }
+
+    /// Installs two chunks while a local write, staged as the second is
+    /// fetched, is committed after `commits_after` (`None`: never): how the
+    /// install ended, the leaves of each request and the seconds it took.
+    async fn install_under_a_staged_write(
+        commits_after: Option<std::time::Duration>,
+    ) -> (Result<bool>, Vec<usize>, u64) {
+        let app = [0x7a; 32];
+        let (source, version, root) = source_of(app, 1_100);
+        let target = memory_crdt();
+        let reader = quil_hypergraph::testing::CrdtTreeReader {
+            source,
+            shard_id: app.to_vec(),
+            phase: 0,
+        };
+        let requests = std::cell::RefCell::new(Vec::new());
+        let fetch = |leaves: Vec<([u8; 32], Option<Vec<u8>>)>| {
+            requests.borrow_mut().push(leaves.len());
+            if requests.borrow().len() == 2 {
+                // One of the chunk's own leaves.
+                let address = leaves[0].0;
+                let at = quil_hypergraph::Location {
+                    app_address: app,
+                    data_address: address,
+                };
+                target.add_vertex(&at, &blob_of(&address)).unwrap();
+            }
+            async move { Ok::<_, QuilError>(leaves.iter().map(|(key, _)| blob_of(key)).collect()) }
+        };
+        let started = tokio::time::Instant::now();
+        let spent = Spent::for_install();
+        let install = install_phase(
+            &target,
+            &app,
+            &app,
+            0,
+            version,
+            Vec::new(),
+            Some(quil_forest::SubtreeSyncAnchor::AppRoot(root)),
+            reader,
+            fetch,
+            false,
+            None,
+            &spent,
+            None,
+        );
+        let commit = async {
+            if let Some(after) = commits_after {
+                tokio::time::sleep(after).await;
+                target.commit(1).unwrap();
+            }
+        };
+        let bounded = tokio::time::timeout(std::time::Duration::from_secs(120), install);
+        let (installed, ()) = tokio::join!(bounded, commit);
+        let installed = installed.expect("the wait for staged writes has no end");
+        let took = started.elapsed().as_secs();
+        (
+            installed.map(|installed| installed == root),
+            requests.take(),
+            took,
+        )
+    }
+
+    /// A chunk refused while local writes are staged is kept over the wait:
+    /// the archive is asked for it once, then only for what the commit left.
+    #[tokio::test(start_paused = true)]
+    async fn a_chunk_is_asked_for_once_while_local_writes_are_staged() {
+        let after = std::time::Duration::from_millis(10_100);
+        let (installed, requests, took) = install_under_a_staged_write(Some(after)).await;
+        assert!(installed.unwrap());
+        assert_eq!(took, 10, "the install waited for the commit");
+        assert_eq!(
+            requests,
+            [1_024, 76, 75],
+            "a chunk was fetched again while local writes were staged"
+        );
+    }
+
+    /// Writes that stay staged end the install after the wait's bound.
+    #[tokio::test(start_paused = true)]
+    async fn writes_that_stay_staged_end_the_install() {
+        let (installed, requests, took) = install_under_a_staged_write(None).await;
+        assert!(
+            installed
+                .as_ref()
+                .is_err_and(quil_hypergraph::crdt::sync_staged_writes),
+            "{installed:?}"
+        );
+        assert_eq!(took, STAGED_WRITES_WAIT.as_secs());
+        assert_eq!(requests, [1_024, 76]);
     }
 
     /// A shard is reported synced once per start, with what every pull took:
