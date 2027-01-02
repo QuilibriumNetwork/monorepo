@@ -1126,6 +1126,126 @@ fn a_body_the_header_does_not_commit_to_is_refused_from_the_authentication_frame
     assert!(!execution_refuses(&committed(21)));
 }
 
+// The operator is told what ends the wait, and that it is not theirs to end.
+#[test]
+fn a_record_with_other_requests_is_said_to_be_fetched_again() {
+    let _authenticated = AuthenticatedFrom::set(21);
+    let logs = crate::util::log_capture::Capture::default();
+    let _logs = logs.install();
+    assert!(execution_refuses(&another_body(21)), "setup: refused");
+    let said = logs.lines_with("GLOBAL execution waits");
+    assert_eq!(said.len(), 1, "setup: {said:?}");
+    assert!(
+        said[0].contains("other requests than its header commits to")
+            && said[0].contains("the whole frame is asked for within a minute"),
+        "OTHER-BODY-MISTOLD: {said:?}"
+    );
+}
+
+// Execution refuses such a next frame, so the gap task has to look for it;
+// where the body is not compared it executes, and nothing is asked for.
+#[test]
+fn a_next_frame_held_with_other_requests_is_looked_for() {
+    let rig = Rig::new();
+    let parent = rig.publish_through(&rig.pipeline(), 2);
+    let mut next = rig.next_frame(&parent, Vec::new());
+    next.requests = committed(3).requests;
+    next.header.as_mut().unwrap().requests_root = requests_root(&next.requests);
+    let mut other = next.clone();
+    other.requests[0].timestamp += 1;
+    rig.clock.put_global_frame(&other, None).unwrap();
+    {
+        let _authenticated = AuthenticatedFrom::set(4);
+        assert!(wanted(&rig).is_empty(), "fetched though it executes");
+    }
+    let _authenticated = AuthenticatedFrom::set(3);
+    assert_eq!(wanted(&rig), [3], "OTHER-BODY-UNSEEN");
+    rig.clock.put_global_frame(&next, None).unwrap();
+    assert!(wanted(&rig).is_empty(), "fetched for ever");
+}
+
+/// A frame from which mainnet compares bodies, on every thread: the fills
+/// read records on blocking ones, which no test's own setting reaches.
+const COMPARED: u64 = 1_000_000;
+
+/// The finalized frame with its requests and one more.
+fn surplus_body(number: u64) -> GlobalFrame {
+    let mut frame = committed(number);
+    let mut surplus = frame.requests[0].clone();
+    surplus.timestamp += 1;
+    frame.requests.push(surplus);
+    frame
+}
+
+/// An archive that executed through [`COMPARED`] and holds the three frames
+/// above it as `held` shapes them, with a whole one above those or none.
+fn archive_holding(held: fn(u64) -> GlobalFrame, whole_above: bool) -> Archive {
+    assert!(
+        quil_types::consensus::global_sync_authenticated_at(COMPARED),
+        "setup: bodies are compared there"
+    );
+    let archive = Archive::new(COMPARED, [COMPARED]);
+    let above = whole_above.then(|| committed(COMPARED + 4));
+    for frame in (COMPARED + 1..COMPARED + 4).map(held).chain(above) {
+        archive.clock.put_global_frame(&frame, None).unwrap();
+        let number = frame.header.as_ref().unwrap().frame_number;
+        let stored = archive.clock.get_global_frame(number).unwrap();
+        assert_eq!(stored, frame, "setup: held as shaped");
+    }
+    archive
+}
+
+/// Each of those records is asked for once, and then is the finalized frame.
+async fn is_fetched_whole(held: fn(u64) -> GlobalFrame, told: &str) {
+    for whole_above in [true, false] {
+        let archive = archive_holding(held, whole_above);
+        let served = Arc::new(AtomicUsize::new(0));
+        let peer = Shaped(committed, served.clone());
+        archive.pool.add(serve(peer).await).await;
+        let mut unserved = None;
+        archive.awaited_pass(COMPARED + 1, &mut unserved).await;
+        for number in COMPARED + 1..COMPARED + 4 {
+            let stored = archive.clock.get_global_frame(number).unwrap();
+            assert_eq!(stored, committed(number), "{told}: {whole_above}");
+            assert!(!execution_refuses(&stored), "WHOLE-FRAME-REFUSED");
+        }
+        assert!(unserved.is_none(), "fetched for ever");
+        assert_eq!(served.load(Ordering::SeqCst), 3, "each record once");
+    }
+}
+
+// Nothing but a restored store ended the wait for such a record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_with_another_request_is_fetched_again() {
+    is_fetched_whole(another_body, "OTHER-BODY-KEPT").await;
+}
+
+// Storing the finalized frame over it leaves the row beyond its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_with_a_surplus_request_loses_it() {
+    is_fetched_whole(surplus_body, "SURPLUS-BODY-KEPT").await;
+}
+
+// No archive is asked for a frame this one still holds as a candidate.
+#[tokio::test]
+async fn a_record_with_a_surplus_request_is_replaced_by_its_candidate() {
+    use quil_types::store::ClockStore as _;
+    let archive = archive_holding(surplus_body, true);
+    let txn = archive.clock.new_transaction(false).unwrap();
+    for number in COMPARED + 1..COMPARED + 4 {
+        archive
+            .clock
+            .put_global_clock_frame_candidate(&committed(number), txn.as_ref())
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    archive.awaited_pass(COMPARED + 1, &mut None).await;
+    for number in COMPARED + 1..COMPARED + 4 {
+        let stored = archive.clock.get_global_frame(number).unwrap();
+        assert_eq!(stored, committed(number), "CANDIDATE-UNUSED");
+    }
+}
+
 // The last executed frame's requests are read again: to move shards before
 // the next frame, and to vote on it as the head's.
 #[tokio::test]
@@ -1521,10 +1641,21 @@ async fn a_record_without_its_requests_is_asked_of_another_peer() {
 
 // Every peer serves the frame without its requests: the pass ends after its
 // rounds, one line says why, and the hole waits for a later pass.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_record_every_peer_serves_without_its_requests_ends_the_pass() {
+#[test]
+fn a_record_every_peer_serves_without_its_requests_ends_the_pass() {
     let logs = crate::util::log_capture::Capture::default();
-    let _logs = logs.install();
+    let captured = logs.clone();
+    // The fill logs on a blocking thread: each thread keeps its capture.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .on_thread_start(move || std::mem::forget(captured.install()))
+        .build()
+        .unwrap();
+    runtime.block_on(every_peer_serves_it_bare(&logs));
+}
+
+async fn every_peer_serves_it_bare(logs: &crate::util::log_capture::Capture) {
     let mut archive = Archive::new(40, (1..10).chain(20..=60));
     let (pool, served) = shaped_pool(&[bare, bare]).await;
     archive.pool = pool;
