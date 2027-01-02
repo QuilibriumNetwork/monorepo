@@ -8688,6 +8688,10 @@ impl HypergraphCrdt {
                 key_hashes: Vec<quil_forest::SupersededKey>,
                 next: usize,
             },
+            /// Only the live replan of the tree's scope, which deletes its
+            /// expired root-index entries: the search for the tree's stale
+            /// nodes failed, so none of them go.
+            Replan { shard_id: Vec<u8>, phase_idx: usize },
         }
         impl Work {
             fn scope(&self) -> Scope {
@@ -8704,6 +8708,10 @@ impl HypergraphCrdt {
                         shard_id,
                         phase_idx,
                         ..
+                    }
+                    | Work::Replan {
+                        shard_id,
+                        phase_idx,
                     } => scope_of(shard_id, *phase_idx),
                 }
             }
@@ -8792,6 +8800,10 @@ impl HypergraphCrdt {
                             shard = %hex::encode(shard_id), phase = *phase_idx, error = %e,
                             "forest stale-node search of a shard/phase tree failed (will retry next cycle)");
                     }
+                    queue.push_back(Work::Replan {
+                        shard_id: shard_id.clone(),
+                        phase_idx: *phase_idx,
+                    });
                 }
             }
             if value_scan_budget == 0 {
@@ -8833,7 +8845,7 @@ impl HypergraphCrdt {
         queue.make_contiguous().sort_by_key(|work| {
             let rank = match work {
                 Work::Blobs { .. } => 0,
-                Work::Nodes { .. } => 1,
+                Work::Nodes { .. } | Work::Replan { .. } => 1,
                 Work::Values { .. } => 2,
             };
             (work.scope(), rank)
@@ -9104,6 +9116,8 @@ impl HypergraphCrdt {
                             break;
                         }
                     }
+                    // Done by the replan above.
+                    Work::Replan { .. } => {}
                 }
             }
             if self.commit_lock.waiters() > 0 {

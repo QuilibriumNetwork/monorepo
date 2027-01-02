@@ -1487,6 +1487,165 @@ fn a_damaged_blob_keyspace_is_kept_and_the_pass_goes_on() {
     );
 }
 
+/// A damaged block among a tree's stale node records keeps its nodes and is
+/// named; the tree's expired root-index entries still go, though the pass has
+/// no other work.
+#[test]
+fn a_damaged_stale_record_keeps_no_expired_root_entry() {
+    let fixture = Fixture::new();
+    let crdt = fixture.crdt();
+    commit_frames(&crdt, 1..=10);
+    // Nothing reads a stale record's value: this one marks its block.
+    let mark = crate::test_damage::noise(70_000, 8_192);
+    fixture.db.put(first_stale(&fixture), &mark).unwrap();
+    fixture.db.flush().unwrap();
+    crate::test_damage::flip_in_table(fixture._dir.path(), &mark);
+    let pass = crdt
+        .prune_retaining_with(3, 0, None)
+        .expect("a damaged stale record does not end the pass");
+    assert!(
+        pass.damage
+            .as_ref()
+            .is_some_and(|error| error.starts_with("shard 0909") && error.contains("Corruption")),
+        "{pass:?}"
+    );
+    assert_eq!((pass.failures, pass.nodes), (1, 0), "{pass:?}");
+    assert_eq!(
+        pass.roots, 6,
+        "the root entries of frames 1..=6 stay after a failed stale-record search: {pass:?}"
+    );
+    crate::test_damage::flip_in_table(fixture._dir.path(), &mark);
+    let repaired = crdt.prune_retaining_with(3, 0, None).unwrap();
+    assert!(repaired.failures == 0 && repaired.nodes > 0, "{repaired:?}");
+}
+
+/// Where the stale node records of [`APP`]'s vertex-adds tree start.
+fn first_stale(fixture: &Fixture) -> Vec<u8> {
+    quil_forest::Forest::with_namespace(fixture.db.clone(), FOREST_NAMESPACE)
+        .shard_phase_first_stale(&APP, quil_forest::Phase::VertexAdds)
+        .unwrap()
+        .unwrap()
+}
+
+/// Write `rows` back once a pass has scanned, below the positions it found;
+/// returns that pass and the next one.
+fn passes_around_rows_put_back(
+    fixture: &Fixture,
+    crdt: &HypergraphCrdt,
+    rows: &[(Vec<u8>, Vec<u8>)],
+) -> [quil_hypergraph::RetentionPass; 2] {
+    [true, false].map(|put_back| {
+        crdt.prune_retaining_observed(3, usize::MAX, Some(usize::MAX), &mut |step| {
+            if put_back && matches!(step, quil_hypergraph::RetentionStep::Scanned { .. }) {
+                for (key, value) in rows {
+                    fixture.db.put(key, value).unwrap();
+                }
+            }
+            if !put_back && matches!(step, quil_hypergraph::RetentionStep::Planned { .. }) {
+                for (key, _) in rows {
+                    assert!(
+                        fixture.db.get(key).unwrap().is_some(),
+                        "the pass before started past the row put back"
+                    );
+                }
+            }
+        })
+        .unwrap()
+    })
+}
+
+/// The oldest row of one kind, whose key `oldest` ends, is missing while a
+/// pass scans and written after: that pass starts past it, the next deletes it.
+fn a_row_put_back_below_the_found_position_goes_next(oldest: impl Fn(&Fixture) -> Vec<u8>) {
+    let fixture = Fixture::new();
+    let crdt = fixture.crdt();
+    commit_frames(&crdt, 1..=10);
+    let end = oldest(&fixture);
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = fixture
+        .db
+        .iterator(rocksdb::IteratorMode::Start)
+        .map(|entry| entry.unwrap())
+        .filter(|(key, _)| key.ends_with(&end))
+        .map(|(key, value)| (key.into_vec(), value.into_vec()))
+        .collect();
+    assert_eq!(rows.len(), 1, "one row ends in {}", hex::encode(&end));
+    fixture.db.delete(&rows[0].0).unwrap();
+    assert_ne!(oldest(&fixture), end, "a later row is the oldest now");
+    passes_around_rows_put_back(&fixture, &crdt, &rows);
+    assert!(
+        fixture.db.get(&rows[0].0).unwrap().is_none(),
+        "a row written below the position one pass found outlived the next pass"
+    );
+}
+
+#[test]
+fn a_stale_record_below_the_found_position_goes_in_the_next_pass() {
+    a_row_put_back_below_the_found_position_goes_next(first_stale);
+}
+
+#[test]
+fn a_leaf_value_below_the_found_version_goes_in_the_next_pass() {
+    a_row_put_back_below_the_found_position_goes_next(|fixture| {
+        let mut budget = usize::MAX;
+        let (keys, _) = quil_forest::Forest::with_namespace(fixture.db.clone(), FOREST_NAMESPACE)
+            .shard_phase_value_candidates(&APP, quil_forest::Phase::VertexAdds, 7, &mut budget)
+            .unwrap();
+        let (key_hash, oldest) = keys[0];
+        // The value tag first: the vertex's own blob ends in the rest.
+        [b"v", key_hash.as_slice(), &oldest.to_be_bytes()].concat()
+    });
+}
+
+#[test]
+fn a_blob_version_below_the_found_version_goes_in_the_next_pass() {
+    a_row_put_back_below_the_found_position_goes_next(|fixture| {
+        let keyspace = quil_types::store::RetentionKeyspace {
+            set: 0,
+            phase: 0,
+            application: APP,
+            watermark: 7,
+        };
+        // A vertex id followed by its oldest version.
+        let mut budget = usize::MAX;
+        let (mut vertices, _) = fixture
+            .store
+            .retention_blob_candidates(&keyspace, &mut budget)
+            .unwrap();
+        vertices.remove(0)
+    });
+}
+
+/// A pass that finds no stale record starts at the end of their range; the
+/// next one deletes those written since.
+#[test]
+fn stale_records_written_after_an_empty_search_go_in_the_next_pass() {
+    let whole = Fixture::new();
+    let crdt = whole.crdt();
+    commit_frames(&crdt, 1..=10);
+    let (_, nodes) = crdt.prune_retaining(3, usize::MAX).unwrap();
+    assert!(nodes > 1, "{nodes} nodes");
+
+    let fixture = Fixture::new();
+    let crdt = fixture.crdt();
+    commit_frames(&crdt, 1..=10);
+    let mut rows = Vec::new();
+    // The end of the range, found once it is empty, is no row.
+    loop {
+        let key = first_stale(&fixture);
+        let Some(value) = fixture.db.get(&key).unwrap() else {
+            break;
+        };
+        fixture.db.delete(&key).unwrap();
+        rows.push((key, value));
+    }
+    let [empty, next] = passes_around_rows_put_back(&fixture, &crdt, &rows);
+    assert_eq!((empty.trees, empty.nodes), (1, 0), "{empty:?}");
+    assert_eq!(
+        next.nodes, nodes,
+        "stale records written after an empty search outlived the next pass: {next:?}"
+    );
+}
+
 /// A blob scan that fails keeps no candidates, so it takes none of the
 /// budget the keyspaces after it share.
 #[test]
