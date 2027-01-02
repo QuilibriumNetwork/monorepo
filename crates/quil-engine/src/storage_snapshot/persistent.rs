@@ -1372,7 +1372,9 @@ pub(super) fn encode_leaf(
     // leaf stored before the failure again whole, 512 MB each, as an
     // alias of the epoch's own leaf is refused).
     let source = sector_leaf_source(captured, member, prefix, &sector.cert);
-    let lookups = super::encode_lookup_memory(replicas, captured.epoch, stop)?;
+    // Never late: nothing is labelled here, so it keeps its place in the
+    // memory queue until the grace frame.
+    let lookups = super::encode_lookup_memory(replicas, captured.epoch, stop, &|| false)?;
     match replicas.stored_from(captured.epoch, &leaf, &source, stop) {
         Ok(StoredFrom::Whole(_)) => {
             replicas.note_snapshot(captured.epoch, &leaf, &fingerprint)?;

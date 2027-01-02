@@ -1250,7 +1250,60 @@ fn encode_member_until(
         // longer hashes up to its registration. Aliased or encoded, its
         // source is recorded last, once all stored beside it is whole.
         let source = leaf_source(member, &leaf_id, captured.epoch, &plan, &params);
-        let lookups = encode_lookup_memory(replicas, captured.epoch, stop)?;
+        // What is left to label of the leaf, at the fewest nodes its values
+        // allow.
+        let least_work = || -> Result<LeastWork> {
+            let size = captured.leaf_size(prefix)?;
+            let nodes = data_node_count(u64::try_from(size).unwrap_or(u64::MAX));
+            let may_be_kept = store.is_some_and(|store| {
+                store
+                    .find(captured.epoch, member, &leaf_id, |n| n >= nodes)
+                    .is_some()
+            });
+            // Whole layers kept on disk shorten what is left to label.
+            let layers_kept = store
+                .and_then(|store| store.resumable(captured.epoch, member, &leaf_id, |n| n >= nodes))
+                .map_or(0, |(_, layers)| layers);
+            Ok(LeastWork {
+                nodes,
+                may_be_kept,
+                layers_kept,
+            })
+        };
+        let gives_up = |least: &LeastWork, counted: LeafCount| {
+            !least.may_be_kept
+                && gives_up_late_leaf(
+                    captured,
+                    member,
+                    &leaf_id,
+                    least.nodes,
+                    least.layers_kept,
+                    counted,
+                )
+        };
+        // Whether what was `left` to label misses the grace frame, and what
+        // is left now does too: while the leaf waits for memory, labelling
+        // ahead for a later epoch may finish it or keep more of its layers,
+        // where the epochs share its labels.
+        let misses = |left: &std::cell::Cell<LeastWork>| {
+            left.get().misses_grace(captured.epoch) && {
+                if let Ok(now) = least_work() {
+                    left.set(now);
+                }
+                left.get().misses_grace(captured.epoch)
+            }
+        };
+        // Beside a replica stored whole, looking the leaf up waits for memory
+        // first. Too late to label, the leaf waits on, for it may be stored
+        // already, but no longer before other seats' leaves.
+        let least_beside_whole = replicas
+            .records_beside_whole()?
+            .then(least_work)
+            .transpose()?
+            .map(std::cell::Cell::new);
+        let lookups = encode_lookup_memory(replicas, captured.epoch, stop, &|| {
+            least_beside_whole.as_ref().is_some_and(misses)
+        })?;
         let damaged = match replicas.stored_from(captured.epoch, &leaf_id, &source, stop) {
             Ok(StoredFrom::Whole(n)) => {
                 replicas.note_snapshot(captured.epoch, &leaf_id, &fingerprint)?;
@@ -1281,7 +1334,6 @@ fn encode_member_until(
         }
         // Not held while the encode waits for its own.
         drop(lookups);
-        let size = captured.leaf_size(prefix)?;
         // A leaf's data is at least its values (`Captured::leaf_size`), so a
         // leaf with no labels kept at that many nodes or more is labelled now
         // at no fewer. When even that many cannot be labelled by the
@@ -1290,26 +1342,8 @@ fn encode_member_until(
         // other seats' leaves and make labelling ahead give its memory back,
         // for nothing (2026-11-01: ten seats' large leaves waited for memory
         // through the grace each epoch, and none was labelled ahead).
-        let least = data_node_count(u64::try_from(size).unwrap_or(u64::MAX));
-        let may_be_kept = store.is_some_and(|store| {
-            store
-                .find(captured.epoch, member, &leaf_id, |n| n >= least)
-                .is_some()
-        });
-        // Whole layers kept on disk shorten what is left to label.
-        let kept_least = store
-            .and_then(|store| store.resumable(captured.epoch, member, &leaf_id, |n| n >= least))
-            .map_or(0, |(_, layers)| layers);
-        if !may_be_kept
-            && gives_up_late_leaf(
-                captured,
-                member,
-                &leaf_id,
-                least,
-                kept_least,
-                LeafCount::Least,
-            )
-        {
+        let least = std::cell::Cell::new(least_work()?);
+        if gives_up(&least.get(), LeafCount::Least) {
             return Err(stopped());
         }
         // A leaf whose seat's renewal is past its grace leaves the queue for
@@ -1320,17 +1354,7 @@ fn encode_member_until(
         // and renews without it at once, rather than wait for memory until
         // the grace frame (2026-11-03: each shard a split creates encodes in
         // a lane of its own, beside its siblings, and waits for memory there).
-        let late = || {
-            !may_be_kept
-                && gives_up_late_leaf(
-                    captured,
-                    member,
-                    &leaf_id,
-                    least,
-                    kept_least,
-                    LeafCount::Waiting,
-                )
-        };
+        let late = || misses(&least) && gives_up(&least.get(), LeafCount::Waiting);
         // Count canonical records and index bytes before allocating them.
         // Values alone can underestimate an index-heavy snapshot, and growing
         // a reservation after reading it cannot undo the memory peak.
@@ -1674,6 +1698,29 @@ fn gives_up_late_leaf(
              registration this epoch");
     }
     true
+}
+
+/// What labelling a leaf takes at least, told before its data is read.
+#[derive(Clone, Copy)]
+struct LeastWork {
+    /// The fewest nodes its values ([`Captured::leaf_size`]) allow.
+    nodes: u64,
+    /// Whether labels kept for it may fit its data: nothing is labelled then.
+    may_be_kept: bool,
+    /// Whole layers kept on disk, to go on from.
+    layers_kept: usize,
+}
+
+impl LeastWork {
+    /// Whether labelling it now would end past `epoch`'s renewal's grace
+    /// frame ([`misses_grace`]). False while this process has seen no GLOBAL
+    /// frame.
+    fn misses_grace(&self, epoch: u64) -> bool {
+        !self.may_be_kept
+            && global_frame().is_some_and(|frame| {
+                misses_grace(epoch, self.nodes, self.layers_kept, frame).is_some()
+            })
+    }
 }
 
 /// Snapshots this process's members encoded, kept for their seals' bindings
@@ -2791,21 +2838,36 @@ fn beside_whole_memory(
 
 /// [`beside_whole_memory`] for what an encode for `epoch` looks up before it
 /// has its own memory: the leaf as stored before, and the epoch it may
-/// reuse. Waited for as that is, until `stop` says so.
+/// reuse. Waited for as that is, until `stop` says so. Once `late`, asked
+/// only while it waits, says the leaf is too late to label, the wait goes on
+/// behind other work due now ([`crate::storage_jobs::reserve_behind_due`]):
+/// a leaf stored before, or the same as an earlier epoch's, needs no
+/// labelling and is found however late.
 fn encode_lookup_memory(
     replicas: &ReplicaStore,
     epoch: u64,
     stop: &dyn Fn() -> bool,
+    late: &dyn Fn() -> bool,
 ) -> Result<Option<crate::storage_jobs::Reservation>> {
+    let (near, near_from) = (|| near_grace(epoch), near_grace_from(epoch));
     beside_whole_memory(replicas, &|bytes| {
-        crate::storage_jobs::reserve_until_near(
-            bytes,
-            stop,
-            &|| near_grace(epoch),
-            near_grace_from(epoch),
-        )
-        .filter(|_| !stop())
-        .ok_or_else(|| unavailable("the storage snapshot's encode was stopped".into()))
+        let ends = || stop() || late();
+        let mut memory = crate::storage_jobs::reserve_until_near(bytes, &ends, &near, near_from);
+        if memory.is_none() && !stop() {
+            info!(
+                epoch,
+                bytes,
+                global_frame = global_frame(),
+                scope = "local",
+                "storage snapshot's lookup gives up its place for memory: its leaf can no longer \
+                 be labelled by the renewal's grace frame, but may be stored already, so it waits \
+                 behind other work due now until that frame: an expected wait"
+            );
+            memory = crate::storage_jobs::reserve_behind_due(bytes, stop, &near, near_from);
+        }
+        memory
+            .filter(|_| !stop())
+            .ok_or_else(|| unavailable("the storage snapshot's encode was stopped".into()))
     })
 }
 
@@ -3533,6 +3595,328 @@ pub(crate) mod tests {
             unreserved.is_empty(),
             "SOURCES-UNRESERVED: taking a snapshot again looked up {unreserved:?}"
         );
+    }
+
+    /// The fewest nodes the one leaf of `captured` can be labelled at.
+    fn least_nodes(captured: &Captured) -> u64 {
+        assert_eq!(captured.prefixes.len(), 1, "setup: one leaf");
+        let size = captured.leaf_size(&captured.prefixes[0]).unwrap();
+        quil_crypto::storage_proof::data_node_count(u64::try_from(size).unwrap())
+    }
+
+    /// A seat whose one leaf can be labelled by its renewal's grace frame
+    /// until GLOBAL reaches frame `late`, a while after the snapshot's.
+    struct LateLeaf {
+        app: [u8; 32],
+        member: [u8; 32],
+        epoch: u64,
+        crdt: Arc<HypergraphCrdt>,
+        source: Source,
+        leaf_id: Vec<u8>,
+        late: u64,
+        grace_frame: u64,
+    }
+
+    impl LateLeaf {
+        const LANE: &'static [u8] = b"test lane: late leaf";
+
+        /// Replica keys are stable from the epoch before its own on. This
+        /// process has seen no GLOBAL frame yet.
+        fn new(app: [u8; 32]) -> Self {
+            let (member, epoch) = ([0x6F; 32], 6);
+            quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(epoch - 2));
+            quil_types::consensus::set_stable_replica_key_epoch_for_thread(Some(epoch - 1));
+            // Data enough for an estimate of a second, the least it tells.
+            let crdt = test_crdt();
+            for d in 0..4u8 {
+                crdt.add_vertex(
+                    &Location {
+                        app_address: app,
+                        data_address: address(d, d),
+                    },
+                    &vec![d; 56 << 10],
+                )
+                .unwrap();
+            }
+            crdt.commit(1).unwrap();
+            let source = current_source(&crdt, &app, epoch);
+            let captured = capture_at(&crdt, &app, epoch, std::slice::from_ref(&source)).unwrap();
+            let least = least_nodes(&captured);
+            // Frames short enough that the leaf's estimate spans 100 of them.
+            let estimate_ms = label_estimate_from(least, 0).as_millis() as u64;
+            assert!(estimate_ms > 0, "setup: the leaf's estimate is no time");
+            quil_types::consensus::set_frame_time_schedule(vec![(0, estimate_ms / 100 + 1)]);
+            let snapshot_frame = quil_types::consensus::storage_snapshot_frame(epoch);
+            let grace_frame = snapshot_frame + crate::app_shard_metadata::storage_snapshot_grace();
+            let late = (snapshot_frame..grace_frame)
+                .find(|&frame| misses_grace(epoch, least, 0, frame).is_some())
+                .expect("setup: the leaf misses the grace before it ends");
+            assert!(late > snapshot_frame, "setup: late from the start");
+            let leaf_id =
+                quil_execution::global_intrinsic::leaf_id_bytes(&app, &captured.prefixes[0]);
+            Self {
+                app,
+                member,
+                epoch,
+                crdt,
+                source,
+                leaf_id,
+                late,
+                grace_frame,
+            }
+        }
+
+        /// Request its snapshot into `replicas` at the frame before `late`,
+        /// where it waits for the memory the returned reservation holds.
+        fn waits_for_memory(&self, replicas: &ReplicaStore) -> crate::storage_jobs::Reservation {
+            note_global_frame(self.late - 1);
+            crate::storage_jobs::set_available_for_test(Some(1 << 20));
+            let held = crate::storage_jobs::reserve(u64::MAX / 4);
+            request_member(
+                self.crdt.clone(),
+                replicas.clone(),
+                self.member.to_vec(),
+                Self::LANE,
+                self.app.to_vec(),
+                self.epoch,
+                vec![self.source.clone()],
+            );
+            assert!(
+                crate::storage_jobs::admission().waits_of_for_tests(2) && Self::waits(),
+                "setup: the encode waits for memory"
+            );
+            held
+        }
+
+        /// Whether the encode still waits for memory, looked at again since
+        /// this call; false once it ended.
+        fn waits() -> bool {
+            crate::storage_jobs::admission()
+                .still_waits_for_tests(&|| crate::storage_jobs::lane_state(Self::LANE).is_none())
+        }
+
+        fn given_up(&self) -> bool {
+            snapshot_given_up(&self.member, &self.app, self.epoch)
+        }
+
+        fn registered(&self, replicas: &ReplicaStore) -> bool {
+            let leaf = replicas.get_hash_leaf(self.epoch, &self.leaf_id);
+            leaf.unwrap().is_some() && !self.given_up()
+        }
+    }
+
+    impl Drop for LateLeaf {
+        fn drop(&mut self) {
+            crate::storage_jobs::set_available_for_test(None);
+            quil_types::consensus::set_frame_time_schedule(Vec::new());
+            quil_types::consensus::set_stable_replica_key_epoch_for_thread(None);
+            quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
+        }
+    }
+
+    /// An encode whose lookup waits for memory beside a replica stored whole
+    /// keeps its place until the first frame its leaf can no longer be
+    /// labelled by the renewal's grace frame, not one before. From then work
+    /// due now asked for later goes first, though larger. Its memory there
+    /// and nothing stored found, its seat is given up, warned once.
+    #[test]
+    fn a_late_encodes_lookup_waits_behind_other_work_due_now() {
+        let logs = capture_logs();
+        let seat = LateLeaf::new([0x7A; 32]);
+        let (_db, replicas) = BesideWhole::open();
+        let admission = crate::storage_jobs::admission();
+        let held = seat.waits_for_memory(&replicas);
+        assert!(
+            !admission.waits_behind_due_for_tests(),
+            "LOOKUP-EARLY: an encode's lookup gave up its place for memory while its leaf can \
+             still be labelled by the grace frame"
+        );
+        note_global_frame(seat.late);
+        // The lookup looks at the frame between passes.
+        for _ in 0..20 {
+            if !LateLeaf::waits() || admission.waits_behind_due_for_tests() {
+                break;
+            }
+        }
+        assert!(
+            admission.waits_behind_due_for_tests(),
+            "LOOKUP-KEPT-PLACE: an encode's lookup does not wait behind other work due now \
+             though its leaf would miss the grace frame"
+        );
+        let (granted, due) = std::sync::mpsc::channel();
+        let asked_later = std::thread::spawn(move || {
+            let _ = granted.send(crate::storage_jobs::reserve(u64::MAX / 4 + 1));
+        });
+        assert!(
+            admission.waits_of_for_tests(3),
+            "setup: the lookup and the work due now wait"
+        );
+        drop(held);
+        let due = due
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("setup: the work due now never started");
+        asked_later.join().unwrap();
+        assert!(
+            LateLeaf::waits() && !seat.given_up(),
+            "LOOKUP-FIRST: a late encode's lookup had its memory before work due now"
+        );
+        drop(due);
+        lanes_end(&[LateLeaf::LANE]);
+        assert!(seat.given_up() && !grace_passed(&seat.member, seat.epoch));
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let warned: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("WARN") && line.contains("storage snapshot given up"))
+            .collect();
+        assert!(
+            warned.len() == 1
+                && warned[0].contains(&hex::encode(seat.app))
+                && warned[0].contains(&format!("frames_left={}", seat.grace_frame - seat.late)),
+            "LOOKUP-WARNED: not one warning naming the shard and the frames left: {warned:?}"
+        );
+        let moved = logs
+            .lines()
+            .filter(|line| line.contains("lookup gives up its place for memory"));
+        assert_eq!(moved.count(), 1, "LOOKUP-MOVED: not logged once");
+    }
+
+    /// A leaf unchanged since the last epoch needs no labelling: its seat
+    /// registers it again though the lookup's memory came only once the leaf
+    /// could no longer be labelled by the grace frame.
+    #[test]
+    fn an_unchanged_leaf_is_registered_again_however_late_its_lookup_has_memory() {
+        let seat = LateLeaf::new([0x7C; 32]);
+        let (_db, replicas) = BesideWhole::open();
+        let sources = std::slice::from_ref(&seat.source);
+        let earlier = capture_at(&seat.crdt, &seat.app, seat.epoch - 1, sources).unwrap();
+        encode_member_with(&earlier, &seat.member, &replicas, None).unwrap();
+        let held = seat.waits_for_memory(&replicas);
+        note_global_frame(seat.late);
+        LateLeaf::waits();
+        drop(held);
+        lanes_end(&[LateLeaf::LANE]);
+        assert!(
+            seat.registered(&replicas),
+            "UNCHANGED-GIVEN-UP: a leaf unchanged since the last epoch was given up as too late \
+             to label"
+        );
+        assert!(outcomes(seat.epoch, &seat.app, LeafWork::LabellingNow).is_empty());
+    }
+
+    /// Whether a seat of `app` registers its leaf in `replicas` from labels
+    /// finished for the next epoch while its encode waited for memory, the
+    /// memory there only once the leaf was too late to label; `waited` looks
+    /// at the wait meanwhile.
+    fn registers_from_labels_finished_meanwhile(
+        app: [u8; 32],
+        replicas: &ReplicaStore,
+        waited: &dyn Fn(),
+    ) -> bool {
+        let name = format!("quil-labels-late-{:x}-{}", app[0], std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let aside = dir.with_extension("aside");
+        for dir in [&dir, &aside] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        crate::storage_labels::install_with_space(
+            dir.clone(),
+            crate::storage_labels::ample_space(),
+        );
+        let store = crate::storage_labels::installed().unwrap();
+        let seat = LateLeaf::new(app);
+        let next = seat.epoch + 1;
+        crate::storage_labels::precompute(store, &seat.crdt, &seat.member, &app, next).unwrap();
+        let kept = || store.holds(seat.epoch, &seat.member, &seat.leaf_id);
+        assert!(kept(), "setup: the epochs do not share their labels");
+        std::fs::rename(&dir, &aside).unwrap();
+        let held = seat.waits_for_memory(replicas);
+        assert!(!kept(), "setup: labels kept before the wait");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::rename(&aside, &dir).unwrap();
+        note_global_frame(seat.late);
+        LateLeaf::waits();
+        waited();
+        drop(held);
+        lanes_end(&[LateLeaf::LANE]);
+        let registered = seat.registered(replicas);
+        if registered {
+            assert_eq!(
+                outcomes(seat.epoch, &app, LeafWork::FromLabelsAhead),
+                vec![LeafOutcome::Completed]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        registered
+    }
+
+    /// Labels finished for the next epoch while an encode's lookup waits
+    /// for memory serve its leaf, which then keeps its place.
+    #[test]
+    fn labels_finished_while_an_encodes_lookup_waits_are_used() {
+        let (_db, replicas) = BesideWhole::open();
+        let registered = registers_from_labels_finished_meanwhile([0x7D; 32], &replicas, &|| {
+            assert!(
+                !crate::storage_jobs::admission().waits_behind_due_for_tests(),
+                "LOOKUP-LABELS-PLACE: a lookup gave up its place for a leaf whose labels are kept"
+            );
+        });
+        assert!(
+            registered,
+            "LOOKUP-LABELS-GIVEN-UP: a leaf whose labels were finished while its lookup waited \
+             for memory was given up as too late to label"
+        );
+    }
+
+    /// As [`labels_finished_while_an_encodes_lookup_waits_are_used`], while
+    /// the encode waits for its own memory.
+    #[test]
+    fn labels_finished_while_an_encode_waits_for_memory_are_used() {
+        let replicas = ReplicaStore::new(Arc::new(quil_store::RocksDb::open_in_memory().unwrap()));
+        assert!(
+            registers_from_labels_finished_meanwhile([0x7E; 32], &replicas, &|| {}),
+            "ENCODE-LABELS-GIVEN-UP: a leaf whose labels were finished while its encode waited \
+             for memory was given up as too late to label"
+        );
+    }
+
+    /// With memory free, an encode beside a replica stored whole keeps a leaf
+    /// it stored before a restart, though labelling it again would miss the
+    /// renewal's grace frame: nothing is left to label.
+    #[test]
+    fn a_leaf_stored_before_is_kept_however_late_beside_a_whole_replica() {
+        let (app, member, epoch) = ([0x7Bu8; 32], [0x70u8; 32], 6);
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(Some(epoch - 2));
+        let (_db, replicas) = BesideWhole::open();
+        // Data enough for an estimate of a second, the least it tells.
+        let crdt = test_crdt();
+        for d in 0..4u8 {
+            crdt.add_vertex(
+                &Location {
+                    app_address: app,
+                    data_address: address(d, d),
+                },
+                &vec![d; 56 << 10],
+            )
+            .unwrap();
+        }
+        crdt.commit(1).unwrap();
+        let source = current_source(&crdt, &app, epoch);
+        let captured = capture_at(&crdt, &app, epoch, &[source]).unwrap();
+        let snapshot_frame = quil_types::consensus::storage_snapshot_frame(epoch);
+        note_global_frame(snapshot_frame);
+        encode_member_with(&captured, &member, &replicas, None).unwrap();
+        let grace_frame = snapshot_frame + crate::app_shard_metadata::storage_snapshot_grace();
+        assert!(
+            misses_grace(epoch, least_nodes(&captured), 0, grace_frame).is_some(),
+            "setup: a leaf could still be labelled"
+        );
+        note_global_frame(grace_frame);
+        let again = encode_member_with(&captured, &member, &replicas, None);
+        assert!(
+            again.is_ok() && !snapshot_given_up(&member, &app, epoch),
+            "STORED-GIVEN-UP: a leaf already stored was given up as too late to label: {again:?}"
+        );
+        quil_types::consensus::set_hash_storage_proof_epoch_for_thread(None);
     }
 
     /// A seal's snapshot taken again beside a replica stored whole stops
