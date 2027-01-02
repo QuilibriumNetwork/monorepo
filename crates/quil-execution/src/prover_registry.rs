@@ -685,6 +685,19 @@ impl InMemoryProverRegistry {
         }
     }
 
+    /// Whether this cache may hold rows newer than a full read at `read`,
+    /// which began when the cache's scan was `base`: another refresh or
+    /// catch-up moved the scan since, and the two intervals do not prove the
+    /// read as late. One known to be older ([`Self::scanned_after_point`]) is
+    /// the caller's to drop.
+    fn moved_during(&self, base: Option<ScanPoint>, read: Option<ScanPoint>) -> bool {
+        let read_as_late = match (self.scanned, read) {
+            (Some(held), Some(read)) => held.database == read.database && held.to <= read.from,
+            _ => false,
+        };
+        self.scanned != base && !read_as_late
+    }
+
     /// Everything a refresh determines, in a fixed order (not the scan point).
     #[cfg(test)]
     fn content(&self) -> String {
@@ -1778,9 +1791,10 @@ fn initial_load_signal(loaded: bool) -> Arc<tokio::sync::watch::Sender<bool>> {
 
 /// Lets a full refresh read the store without holding the cache's lock.
 /// Refreshes of one cache run one at a time, so a slower read cannot
-/// replace a newer one; [`RegistryCell::edits`] counts the other writes to
-/// the cache, so a refresh that one overlapped reads the store again while
-/// it holds the writers off.
+/// replace a newer one; a capture taken before its refresh's turn is checked
+/// against the cache then. A catch-up does not wait for them: it moves the
+/// cache's scan, and [`RegistryCell::edits`] counts the other writes, so a
+/// refresh that one overlapped reads the store again.
 #[derive(Default)]
 struct RefreshGate {
     serial: std::sync::Mutex<()>,
@@ -1901,7 +1915,7 @@ struct RefreshTiming {
     list: std::time::Duration,
     /// Written keys the last listing held; `None` when it could not list them.
     listed: Option<usize>,
-    /// Over 1 when an edit overlapped a read.
+    /// Over 1 when another write overlapped a read.
     reads: u32,
     /// Prover vertices the reads visited.
     vertices: usize,
@@ -1950,6 +1964,10 @@ struct CacheScan {
     committee: Option<bool>,
     /// Its rows, when another registry shares them.
     shared: Option<Arc<registry_rows::RegistryRows>>,
+    /// [`InMemoryProverRegistry::diverged`].
+    diverged: bool,
+    /// It was never loaded, so no capture is older than it.
+    empty: bool,
 }
 
 impl CacheScan {
@@ -1962,13 +1980,32 @@ impl CacheScan {
                 .as_ref()
                 .filter(|rows| Arc::strong_count(rows) > 1)
                 .cloned(),
+            diverged: cache.diverged,
+            empty: cache.rows.is_none() && cache.prover_cache.is_empty(),
         }
+    }
+
+    /// Whether the scans prove which is later, the cache or a capture at
+    /// `point` taken before the cache was looked at. Intervals that touch
+    /// prove nothing, nor does the scan of a cache edited since.
+    fn ordered_with(&self, point: Option<ScanPoint>) -> bool {
+        let proved = match (self.scanned, point) {
+            (Some(held), Some(point)) => {
+                held.database == point.database && (held.to <= point.from || held.from > point.to)
+            }
+            _ => false,
+        };
+        self.empty || (proved && !self.diverged)
     }
 }
 
 /// What one read of a capture found, ready to install.
 enum CaptureRead {
-    Every(Box<InMemoryProverRegistry>),
+    Every {
+        fresh: Box<InMemoryProverRegistry>,
+        /// The cache's scan when the read began.
+        base: Option<ScanPoint>,
+    },
     Written {
         /// The scan of the cache the changes apply to.
         base: ScanPoint,
@@ -1983,7 +2020,7 @@ impl CaptureRead {
     /// How a catch-up that installs this read leaves the registry.
     fn outcome(&self) -> RegistryCatchUp {
         match self {
-            Self::Every(_) => RegistryCatchUp::Refreshed,
+            Self::Every { .. } => RegistryCatchUp::Refreshed,
             Self::Written { changes, .. } if changes.is_empty() => RegistryCatchUp::Current,
             Self::Written { changes, .. } => RegistryCatchUp::Updated {
                 rows: changes.len(),
@@ -2063,7 +2100,10 @@ fn read_capture(
     fresh.refresh_from_snapshot(view)?;
     timing.vertices += fresh.resource_usage.vertices;
     timing.read += started.elapsed();
-    Ok(CaptureRead::Every(Box::new(fresh)))
+    Ok(CaptureRead::Every {
+        fresh: Box::new(fresh),
+        base: cache.scanned,
+    })
 }
 
 impl InMemoryProverRegistry {
@@ -2079,22 +2119,23 @@ impl InMemoryProverRegistry {
         replaced: &mut Option<Box<InMemoryProverRegistry>>,
     ) -> QuilResult<CaptureInstall> {
         let read_at = match &read {
-            CaptureRead::Every(fresh) => fresh.scanned,
+            CaptureRead::Every { fresh, .. } => fresh.scanned,
             CaptureRead::Written { point, .. } => Some(*point),
         };
         timing.kept_newer = self.scanned_after_point(read_at);
         let installed = match read {
-            CaptureRead::Every(fresh) if timing.kept_newer => {
+            CaptureRead::Every { fresh, .. } if timing.kept_newer => {
                 *replaced = Some(fresh);
                 CaptureInstall::Done
             }
             CaptureRead::Written { .. } if timing.kept_newer => CaptureInstall::Done,
-            CaptureRead::Every(mut fresh) => {
-                if !edited {
+            CaptureRead::Every { mut fresh, base } => {
+                let overlapped = edited || self.moved_during(base, read_at);
+                if !overlapped {
                     std::mem::swap(self, &mut *fresh);
                 }
                 *replaced = Some(fresh);
-                if edited {
+                if overlapped {
                     CaptureInstall::Overlapped
                 } else {
                     CaptureInstall::Done
@@ -2661,7 +2702,9 @@ impl SharedProverRegistry {
     /// `hg_store` taken earlier: a caller that captured the store as one
     /// write left it reads that state, whatever was written since. A cache
     /// that already holds rows read at a later state of the same database
-    /// is kept, so readers never go back to an older registry.
+    /// is kept, so readers never go back to an older registry. Where the
+    /// scans do not prove which is later, or the cache was edited directly,
+    /// a new capture of `hg_store` takes the place of `snapshot`.
     ///
     /// Reads only the rows `written_since(database, sequence)` lists since
     /// the cache's scan ([`quil_forest::CoordinatedDb::watched_rows_since`]),
@@ -2700,25 +2743,28 @@ impl SharedProverRegistry {
         };
         let mut refresh = RegistryRefresh::default();
         let mut recaptured: Option<Arc<dyn SnapshotReadable>> = None;
-        let mut every_row = false;
+        let (mut every_row, mut overlapped) = (false, false);
         loop {
-            let view = recaptured.as_deref().unwrap_or(snapshot);
             // Counted before the cache is looked at: an edit after this
             // repeats the read.
             let edits = self.inner.edits();
             let cache = self.cache_scan()?;
+            // What reached the cache before this look does not repeat the
+            // read, so the capture must not miss it: one taken now cannot.
+            let point = recaptured.as_deref().unwrap_or(snapshot).scan_point();
+            if overlapped || !cache.ordered_with(point) {
+                recaptured = Some(hg_store.capture_tree_snapshot()?.ok_or_else(|| {
+                    QuilError::Store("prover registry requires a consistent store snapshot".into())
+                })?);
+                overlapped = false;
+            }
+            let view = recaptured.as_deref().unwrap_or(snapshot);
             let read = read_capture(cache, view, &written_since, every_row, None, &mut timing)?;
             refresh.written_rows = matches!(read, CaptureRead::Written { .. });
             match self.install_capture(read, edits, &mut timing)? {
                 CaptureInstall::Done => break,
                 CaptureInstall::NeedsEveryRow => every_row = true,
-                CaptureInstall::Overlapped if timing.reads < CAPTURE_READS => {
-                    recaptured = Some(hg_store.capture_tree_snapshot()?.ok_or_else(|| {
-                        QuilError::Store(
-                            "prover registry requires a consistent store snapshot".into(),
-                        )
-                    })?);
-                }
+                CaptureInstall::Overlapped if timing.reads < CAPTURE_READS => overlapped = true,
                 CaptureInstall::Overlapped => {
                     return Err(QuilError::ExecutionUnavailable(format!(
                         "prover registry changed during each of {CAPTURE_READS} reads"
@@ -2798,7 +2844,8 @@ impl SharedProverRegistry {
     /// prover vertex takes 18-29 s on a regular node's store (2026-10-24);
     /// under the write lock, every worker thread reading the registry
     /// stopped for that long. When another write reached the cache during
-    /// the read, `read` runs again with the other writers held off. Readers
+    /// the read, a catch-up's included unless the scans prove which is later,
+    /// `read` runs again with the other writers held off. Readers
     /// see the old cache until the install, so the initial load is reported
     /// only once the read registry is installed. Keeps a cache whose rows
     /// were read at a later state of the same database than the read's, and
@@ -2819,13 +2866,21 @@ impl SharedProverRegistry {
             ..RefreshTiming::default()
         };
         let edits = self.inner.edits();
+        let base = self.cache_scan()?.scanned;
         let read_started = std::time::Instant::now();
         let mut fresh = read()?;
         timing.read = read_started.elapsed();
         timing.vertices = fresh.resource_usage.vertices;
         {
             let writer = self.lock_writer(&mut timing)?;
-            if writer.edits() != edits {
+            let moved = {
+                let cache = self
+                    .inner
+                    .read()
+                    .map_err(|_| QuilError::prover_registry_unreadable())?;
+                !cache.scanned_after(&fresh) && cache.moved_during(base, fresh.scanned)
+            };
+            if moved || writer.edits() != edits {
                 let reread_started = std::time::Instant::now();
                 fresh = read()?;
                 timing.reads = 2;
