@@ -145,7 +145,7 @@ pub const FLOOR_CHECK_EVERY: Duration = Duration::from_secs(60);
 
 /// How long the bytes of the labels kept, as [`LabelStore::space`] counts
 /// them, serve before they are counted again: a count reads every leaf's
-/// directory, too much for each health report.
+/// and sector's directory, too much for each health report.
 pub const KEPT_BYTES_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// What this process's labels tell of their disk ([`LabelStore::space`]).
@@ -153,8 +153,8 @@ pub const KEPT_BYTES_EVERY: Duration = Duration::from_secs(10 * 60);
 pub struct LabelSpace {
     /// The labels' filesystem; `None` where it cannot be read.
     pub usage: Option<FsUsage>,
-    /// The bytes of the labels kept, counted at most [`KEPT_BYTES_EVERY`]
-    /// ago.
+    /// The bytes of the labels kept, the sectors' ([`SECTORS_DIR`]) among
+    /// them, counted at most [`KEPT_BYTES_EVERY`] ago.
     pub kept_bytes: u64,
     /// Attempts refused room for a leaf's labels at its snapshot, for want
     /// of free disk space, since this process started: a leaf tried again
@@ -945,10 +945,11 @@ impl LabelStore {
             match *kept {
                 Some((at, bytes)) if at.elapsed() < KEPT_BYTES_EVERY => bytes,
                 _ => {
+                    let (sectors, _) = crate::worker_count::dir_bytes(&self.dir.join(SECTORS_DIR));
                     let bytes = self
                         .candidates()
                         .iter()
-                        .fold(0u64, |sum, kept| sum.saturating_add(kept.bytes));
+                        .fold(sectors, |sum, kept| sum.saturating_add(kept.bytes));
                     *kept = Some((Instant::now(), bytes));
                     bytes
                 }
@@ -5125,6 +5126,29 @@ mod tests {
         assert!(at >= before, "{at} {before}");
         assert_eq!(needed, disk_floor(TOTAL) + DISK_MARGIN * label_bytes(n));
         assert_eq!(view.space().last_refusal, refused.last_refusal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The bytes kept are those of every label kept: the sectors'
+    /// ([`SECTORS_DIR`]), which no release for free space takes, beside the
+    /// leaves'.
+    #[test]
+    fn the_labels_space_counts_the_sectors_labels() {
+        let dir = temp_dir("space-sectors");
+        let store = LabelStore::with_space(dir.clone(), ample_space());
+        keep(&store, 9, &[7u8; 32], b"leaf", 3_000);
+        let leaves: u64 = store.candidates().iter().map(|kept| kept.bytes).sum();
+        assert!(leaves > 0);
+        for (sector, bytes) in [("a", 4_096), ("b", 1_000)] {
+            let sector = dir.join(SECTORS_DIR).join("member").join(sector);
+            fs::create_dir_all(&sector).unwrap();
+            fs::write(sector.join("last"), vec![0u8; bytes]).unwrap();
+        }
+        assert_eq!(
+            store.space().kept_bytes,
+            leaves + 5_096,
+            "the sectors' labels are kept beside the leaves'"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
