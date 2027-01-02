@@ -2649,6 +2649,53 @@ impl ProverLifecycle {
             .is_ok_and(|repeats| repeats.repeats_filters(filters))
     }
 
+    /// Log when the plan starts or stops withholding halt-risk swap leaves
+    /// because a shard's missing members are undecided leavers, and when the
+    /// shards or the swaps they would ask for change: never once per frame
+    /// (`PlanRepeats::leaver_held_due`).
+    fn report_leaver_held(
+        &self,
+        frame_number: u64,
+        swap_demand_withheld: usize,
+        leaver_held: &[(&Vec<u8>, u64)],
+    ) {
+        let held = if swap_demand_withheld == 0 {
+            super::plan_repeats::LeaverHeld::default()
+        } else {
+            super::plan_repeats::LeaverHeld {
+                swap_demand: swap_demand_withheld,
+                shards: leaver_held.iter().map(|(f, _)| (*f).clone()).collect(),
+            }
+        };
+        if !self
+            .plan_repeats
+            .lock()
+            .is_ok_and(|mut repeats| repeats.leaver_held_due(frame_number, held))
+        {
+            return;
+        }
+        if swap_demand_withheld == 0 {
+            info!(
+                frame = frame_number,
+                "plan_leaves: no halt-risk swap leave is withheld for undecided leavers any more"
+            );
+            return;
+        }
+        let shards = listed_leaver_held(leaver_held);
+        info!(
+            frame = frame_number,
+            swap_demand_withheld,
+            leaver_held_shards = leaver_held.len(),
+            undecided_leavers = leaver_held.iter().map(|(_, n)| n).sum::<u64>(),
+            ?shards,
+            "plan_leaves: halt-risk swap leaves withheld: the shards' missing members asked to \
+             leave and are undecided, so they still hold their seats; each leave is decided or \
+             expires within two epochs, and a confirmed or expired one counts as gone \
+             (swap_demand_withheld is what the shards would ask for, not what this node could \
+             release; shards lists the first of leaver_held_shards)"
+        );
+    }
+
     /// Log the transitions of a plan that repeats, with why it does, and say
     /// whether the plan holds new work, so its own line is logged only then.
     fn report_plan_repeats(
@@ -5026,12 +5073,45 @@ impl ProverLifecycle {
                 inflight.extend(filters.iter().cloned());
             }
         }
-        let available_replacements: Vec<ShardDescriptor> = proposal_descriptors
+        let open_replacements: Vec<ShardDescriptor> = proposal_descriptors
             .iter()
             .filter(|d| {
                 !inflight.contains(&d.filter) && !workers.iter().any(|w| w.filter == d.filter)
             })
             .cloned()
+            .collect();
+        // Whether to give up a held seat, at filing and at decision, reads a
+        // shard's undecided leavers as members: when a whole committee asks to
+        // leave, most of the leaves are rejected and the members stay, yet
+        // every other node read the shard as unstaffed and gave up a healthy
+        // seat for it. Not one that had lapsed before it asked: no committee
+        // seats it, so it holds nothing. The joins above keep the plain
+        // count: a free worker costs no other shard a member, and a join
+        // waits for nothing.
+        let undecided_leavers = |filter: &Vec<u8>| {
+            membership
+                .get(filter)
+                .map_or(0, |members| members.leaving_counted as u64)
+        };
+        let available_replacements: Vec<ShardDescriptor> = open_replacements
+            .iter()
+            .map(|d| {
+                counting_undecided_leavers(
+                    d.clone(),
+                    undecided_leavers(&d.filter),
+                    reward_rings.contains_key(&d.filter),
+                )
+            })
+            .collect();
+        // The shards only their undecided leavers keep out of the swap demand,
+        // with how many those are.
+        let leaver_held: Vec<(&Vec<u8>, u64)> = open_replacements
+            .iter()
+            .zip(&available_replacements)
+            .filter(|(plain, counted)| {
+                proposer::halt_risk_unstaffed(plain) && !proposer::halt_risk_unstaffed(counted)
+            })
+            .map(|(plain, _)| (&plain.filter, undecided_leavers(&plain.filter)))
             .collect();
 
         // 3) ProposeLeave — score-driven (Go-aligned, mirrors
@@ -5357,6 +5437,14 @@ impl ProverLifecycle {
                 );
                 plan
             };
+            if !replacement_pending {
+                let free = slots(all_lent, rejected_join_workers);
+                let swap_demand_withheld =
+                    proposer::halt_risk_swap_demand(&open_replacements, free).saturating_sub(
+                        proposer::halt_risk_swap_demand(&available_replacements, free),
+                    );
+                self.report_leaver_held(frame_number, swap_demand_withheld, &leaver_held);
+            }
             let score_driven_count = leave_plan.filters.len();
 
             let mut leave_candidates = leave_plan.filters.clone();
@@ -5576,6 +5664,8 @@ impl ProverLifecycle {
                     overcapacity = by_cause[4],
                     split_parent = by_cause[5],
                     retired = by_cause[6],
+                    leaver_held_shards = leaver_held.len(),
+                    undecided_leavers = leaver_held.iter().map(|(_, n)| n).sum::<u64>(),
                     auto_worker_capacity,
                     gone_waiting,
                     cooldown_suppressed,
@@ -6774,6 +6864,42 @@ fn build_decide_descriptors(
                 activating_count: 0,
             })
         })
+        .collect()
+}
+
+/// `candidate` as a node counts it when deciding whether to give up a held
+/// seat for it: its `undecided` leavers
+/// ([`quil_types::consensus::LifecycleMembers::leaving_counted`]) are members
+/// still. Confirmed leavers, leaves that expired undecided and leavers that had
+/// lapsed before they asked are not among them.
+/// `ring_estimated`: the candidate's ring is a reward-ring estimate, which
+/// counts leavers already; otherwise it follows the new total.
+fn counting_undecided_leavers(
+    mut candidate: ShardDescriptor,
+    undecided: u64,
+    ring_estimated: bool,
+) -> ShardDescriptor {
+    if undecided == 0 {
+        return candidate;
+    }
+    candidate.active_count += undecided;
+    candidate.total_active_joining += undecided;
+    if !ring_estimated {
+        let total = candidate.total_active_joining as usize;
+        candidate.ring = proposer::dampened_joiner_ring(total);
+        candidate.active_on_ring = proposer::compute_shard_ring_info(total).active_on_joiner_ring;
+    }
+    candidate
+}
+
+/// How many shards the line on withheld halt-risk swap leaves lists.
+const LEAVER_HELD_LISTED: usize = 8;
+
+/// The first [`LEAVER_HELD_LISTED`] of `held`, with their undecided leavers.
+fn listed_leaver_held(held: &[(&Vec<u8>, u64)]) -> Vec<String> {
+    held.iter()
+        .take(LEAVER_HELD_LISTED)
+        .map(|(filter, undecided)| format!("{}:undecided={undecided}", hex::encode(filter)))
         .collect()
 }
 
@@ -14443,6 +14569,343 @@ mod proposal_loop_tests {
         for member in kept {
             assert!(!proposes_leave(member), "the others stay without proposing");
         }
+    }
+
+    /// What the nodes of [`leaver_view`] see of the waiting shard, and what
+    /// this node holds.
+    #[derive(Clone, Copy, Default)]
+    struct LeaverView {
+        /// The waiting shard's Active members.
+        active: u32,
+        /// Its members whose leave, filed in [`LEAVES_FILED`], is undecided.
+        undecided: u8,
+        /// As `undecided`, but they missed a renewal before they filed.
+        lapsed: u8,
+        /// Its members whose leave is confirmed.
+        confirmed: u8,
+        /// No registry entry names the shard; only the archives' sizes do.
+        unlisted: bool,
+        /// This node also has an idle worker, and a better-paying shard of
+        /// eight members is open beside the waiting one.
+        free_worker: bool,
+        /// This node's leave of its healthy seat, filed in [`LEAVES_FILED`],
+        /// is up for decision.
+        pending_swap: bool,
+        /// Epochs since [`LEAVES_FILED`].
+        epoch: u64,
+    }
+
+    /// The epoch the leaves of [`leaver_view`] are filed in.
+    const LEAVES_FILED: u64 = 4;
+
+    const LEAVER_HEALTHY: u8 = 0xA2;
+    const LEAVER_WAITING: u8 = 0xB0;
+    const LEAVER_BETTER: u8 = 0xB1;
+
+    /// A node serving one seat of a healthy shard of eight members its shard
+    /// can spare, beside a small waiting shard, planned `passes` times.
+    /// Returns the last pass's actions.
+    fn leaver_view(view: LeaverView, passes: u64) -> Vec<LifecycleAction> {
+        let healthy = filter_bytes(LEAVER_HEALTHY);
+        let waiting = filter_bytes(LEAVER_WAITING);
+        let better = filter_bytes(LEAVER_BETTER);
+        let length = quil_types::consensus::epoch_length_frames();
+        let epoch = LEAVES_FILED + view.epoch;
+        let now = epoch * length + 80;
+        // Every seat's recorded epoch is real: a member serving now has
+        // renewed for the next epoch, and a leaver stopped renewing when it
+        // filed, or an epoch before.
+        let serving = |filter: &Vec<u8>| {
+            let mut seat = alloc(filter.clone(), ProverStatus::Active, 10);
+            seat.epoch = epoch + 1;
+            seat
+        };
+        let members: Vec<Vec<u8>> = (0x20u8..0x28).map(|b| vec![b; 32]).collect();
+        let me = members
+            .iter()
+            .find(|m| proposer::releasable_member(m, &healthy, &members))
+            .unwrap()
+            .clone();
+        let leaving = |filter: &Vec<u8>, confirm_frame| {
+            let mut seat = alloc(filter.clone(), ProverStatus::Leaving, 10);
+            seat.leave_frame_number = LEAVES_FILED * length + 90;
+            seat.leave_confirm_frame_number = confirm_frame;
+            seat.epoch = LEAVES_FILED;
+            seat
+        };
+        let lapsed = || {
+            let mut seat = leaving(&waiting, 0);
+            seat.epoch -= 1;
+            seat
+        };
+        let mut provers: Vec<ProverInfo> = members
+            .iter()
+            .map(|m| {
+                let seat = if view.pending_swap && *m == me {
+                    leaving(&healthy, 0)
+                } else {
+                    serving(&healthy)
+                };
+                prover(m.clone(), vec![seat])
+            })
+            .collect();
+        let peers = (0..view.active as u8)
+            .map(|_| serving(&waiting))
+            .chain((0..view.undecided).map(|_| leaving(&waiting, 0)))
+            .chain((0..view.lapsed).map(|_| lapsed()))
+            .chain((0..view.confirmed).map(|_| leaving(&waiting, now - 10)));
+        provers.extend((0x40u8..).zip(peers).map(|(b, seat)| {
+            let mut peer = prover(vec![b; 32], vec![seat]);
+            peer.status = peer.allocations[0].status;
+            peer
+        }));
+        let mut summaries = vec![shard_summary(
+            healthy.clone(),
+            8 - u32::from(view.pending_swap),
+        )];
+        let mut sizes = HashMap::from([
+            (healthy.clone(), 100_000_000u64),
+            (waiting.clone(), 1_000_000),
+        ]);
+        if !view.unlisted {
+            summaries.push(shard_summary(waiting, view.active));
+        }
+        let wm = Arc::new(ConfigurableWorkerManager::new());
+        wm.add(allocated_worker(1, healthy));
+        if view.free_worker {
+            wm.add(idle_worker(2));
+            provers.extend((0x60u8..0x68).map(|b| prover(vec![b; 32], vec![serving(&better)])));
+            summaries.push(shard_summary(better.clone(), 8));
+            sizes.insert(better, 50_000_000);
+        }
+        let reg = Arc::new(ConfigurableRegistry::new());
+        reg.set_provers(provers);
+        reg.set_summaries(summaries);
+        let lifecycle = make_lifecycle(
+            me,
+            wm.clone() as Arc<dyn WorkerManager>,
+            reg.clone() as Arc<dyn ProverRegistry>,
+        );
+        lifecycle.set_remote_shard_sizes(sizes);
+        let mut actions = Vec::new();
+        for frame in now..now + passes {
+            lifecycle.set_prover_root_verified_frame(frame);
+            actions = lifecycle
+                .evaluate(frame, 1, reg.as_ref(), wm.as_ref())
+                .unwrap();
+        }
+        actions
+    }
+
+    fn files_a_leave(actions: &[LifecycleAction]) -> bool {
+        actions
+            .iter()
+            .any(|a| matches!(a, LifecycleAction::ProposeLeave { .. }))
+    }
+
+    /// A whole committee that asked to leave still holds its seats until the
+    /// leaves are decided: no node gives up a healthy seat for the shard.
+    #[test]
+    fn undecided_leavers_draw_no_swap_leave() {
+        let view = LeaverView {
+            undecided: 7,
+            epoch: 1,
+            ..Default::default()
+        };
+        let actions = leaver_view(view, 1);
+        assert!(
+            !files_a_leave(&actions),
+            "LEAVERS-READ-AS-GONE: {actions:?}"
+        );
+    }
+
+    /// The decision reads the same count as the filing: a swap leave filed
+    /// before the committee asked to leave is rejected, not confirmed.
+    #[test]
+    fn a_pending_swap_leave_is_rejected_while_the_leavers_are_undecided() {
+        let view = LeaverView {
+            undecided: 7,
+            pending_swap: true,
+            epoch: 1,
+            ..Default::default()
+        };
+        let actions = leaver_view(view, 1);
+        let healthy = filter_bytes(LEAVER_HEALTHY);
+        assert!(
+            actions.iter().any(|a| matches!(a, LifecycleAction::RejectLeaves { filters, .. } if filters.contains(&healthy))),
+            "SWAP-CONFIRMED-FOR-LEAVERS: {actions:?}"
+        );
+    }
+
+    /// Leavers that had lapsed before they asked hold no seat: a shard with
+    /// three serving members is at halt risk, whatever they filed.
+    #[test]
+    fn lapsed_leavers_beside_three_members_still_draw_a_swap_leave() {
+        let view = LeaverView {
+            active: 3,
+            lapsed: 4,
+            epoch: 1,
+            ..Default::default()
+        };
+        let actions = leaver_view(view, 1);
+        assert!(
+            files_a_leave(&actions),
+            "LAPSED-READ-AS-HELD-AT-FILING: {actions:?}"
+        );
+    }
+
+    /// The swap filed for those three members is confirmed when the lapsed
+    /// seats' leaves landed after it.
+    #[test]
+    fn a_pending_swap_leave_is_confirmed_beside_lapsed_leavers() {
+        let view = LeaverView {
+            active: 3,
+            lapsed: 4,
+            pending_swap: true,
+            epoch: 1,
+            ..Default::default()
+        };
+        let actions = leaver_view(view, 1);
+        let healthy = filter_bytes(LEAVER_HEALTHY);
+        assert!(
+            actions.iter().any(|a| matches!(a, LifecycleAction::ConfirmLeaves { filters, .. } if filters.contains(&healthy))),
+            "LAPSED-READ-AS-HELD-AT-DECISION: {actions:?}"
+        );
+    }
+
+    /// A shard whose every member lapsed and then asked to leave is dead.
+    #[test]
+    fn a_shard_of_lapsed_leavers_reads_as_unstaffed() {
+        let view = LeaverView {
+            lapsed: 7,
+            epoch: 1,
+            ..Default::default()
+        };
+        let actions = leaver_view(view, 1);
+        assert!(
+            files_a_leave(&actions),
+            "DEAD-SHARD-READ-AS-STAFFED: {actions:?}"
+        );
+    }
+
+    /// A confirmed leaver departs whatever happens: with three members left,
+    /// the shard is at halt risk and draws the swap.
+    #[test]
+    fn confirmed_leavers_still_draw_a_swap_leave() {
+        let view = LeaverView {
+            active: 3,
+            confirmed: 4,
+            epoch: 1,
+            ..Default::default()
+        };
+        let actions = leaver_view(view, 1);
+        assert!(
+            files_a_leave(&actions),
+            "CONFIRMED-READ-AS-HELD: {actions:?}"
+        );
+    }
+
+    /// A free worker costs no other shard a member, so its join goes to the
+    /// shard whose members asked to leave first, before a better-paying one.
+    #[test]
+    fn a_free_worker_still_joins_the_shard_of_undecided_leavers_first() {
+        let view = LeaverView {
+            undecided: 7,
+            free_worker: true,
+            epoch: 1,
+            ..Default::default()
+        };
+        let actions = leaver_view(view, 1);
+        let waiting = filter_bytes(LEAVER_WAITING);
+        assert!(
+            actions.iter().any(|a| matches!(a, LifecycleAction::ProposeJoin { filters, .. } if filters == &vec![waiting.clone()])),
+            "JOIN-DELAYED: {actions:?}"
+        );
+    }
+
+    /// A leave nobody decided in its epoch has departed all the same.
+    #[test]
+    fn leavers_expired_undecided_draw_a_swap_leave() {
+        let view = LeaverView {
+            undecided: 7,
+            epoch: 2,
+            ..Default::default()
+        };
+        let actions = leaver_view(view, 1);
+        assert!(files_a_leave(&actions), "EXPIRED-READ-AS-HELD: {actions:?}");
+    }
+
+    /// A shard the registry view has no membership for keeps its plain count.
+    #[test]
+    fn a_shard_without_membership_still_draws_a_swap_leave() {
+        let view = LeaverView {
+            unlisted: true,
+            epoch: 1,
+            ..Default::default()
+        };
+        let actions = leaver_view(view, 1);
+        assert!(files_a_leave(&actions), "MISSING-READ-AS-HELD: {actions:?}");
+    }
+
+    /// The operator reads why no swap leave is filed, with the counts, once
+    /// and not every frame.
+    #[test]
+    fn swaps_withheld_for_undecided_leavers_are_logged_once() {
+        let logs = crate::outage::test_logs::CapturedLogs::default();
+        let guard = logs.install();
+        let view = LeaverView {
+            undecided: 7,
+            epoch: 1,
+            ..Default::default()
+        };
+        leaver_view(view, 5);
+        drop(guard);
+        let lines = logs.lines_with("halt-risk swap leaves withheld");
+        assert_eq!(lines.len(), 1, "WITHHELD-LINE-COUNT: {lines:?}");
+        assert!(
+            lines[0].contains("swap_demand_withheld=1 leaver_held_shards=1 undecided_leavers=7"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    /// The ring follows the corrected total only where no reward-ring estimate
+    /// set it: the estimate counts the leavers already.
+    #[test]
+    fn undecided_leavers_move_only_a_ring_no_estimate_set() {
+        let candidate = ShardDescriptor {
+            filter: filter_bytes(LEAVER_WAITING),
+            size: 1,
+            ring: 0,
+            shards: 1,
+            active_on_ring: 2,
+            total_active_joining: 1,
+            active_count: 0,
+            activating_count: 0,
+        };
+        let counted = |ring_estimated| {
+            let d = super::counting_undecided_leavers(candidate.clone(), 7, ring_estimated);
+            (
+                d.active_count,
+                d.total_active_joining,
+                d.ring,
+                d.active_on_ring,
+            )
+        };
+        assert_eq!(counted(false), (7, 8, 1, 1), "no estimate: the new total's");
+        assert_eq!(counted(true), (7, 8, 0, 2), "ESTIMATE-OVERWRITTEN");
+    }
+
+    /// The line names a few shards however many are held; their number is its
+    /// own field.
+    #[test]
+    fn the_withheld_line_lists_a_bounded_number_of_shards() {
+        let filters: Vec<Vec<u8>> = (0u8..30).map(filter_bytes).collect();
+        let held: Vec<(&Vec<u8>, u64)> = filters.iter().map(|f| (f, 7)).collect();
+        let listed = super::listed_leaver_held(&held);
+        assert_eq!(listed.len(), 8, "SHARD-LIST-UNCAPPED");
+        assert_eq!(listed[1], "0101010101010101:undecided=7");
+        assert_eq!(super::listed_leaver_held(&held[..2]).len(), 2);
     }
 
     /// The eighth worker of [`rejected_join_swap_fixture`].
