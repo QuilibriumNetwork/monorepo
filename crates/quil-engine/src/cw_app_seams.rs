@@ -24,8 +24,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use quil_cw_consensus::adapters::{
-    digest_from_identity, digest_to_identity, Deferral, Digest, FrameFinalizer, FrameSink,
-    GlobalProposer, Liveness, ProposalContext, Recipients, Step,
+    build_step, digest_from_identity, digest_to_identity, BuildStep, Deferral, Digest,
+    FrameFinalizer, FrameSink, GlobalProposer, Liveness, ProposalContext, Recipients, Step,
 };
 use quil_cw_consensus::falcon_base::FalconPublicKey;
 use quil_cw_consensus::handoff::automaton::{
@@ -785,6 +785,7 @@ impl<P: GlobalProposer> GlobalProposer for PersistingSeals<P> {
         context: ProposalContext,
     ) -> std::result::Result<Option<(Digest, Vec<u8>)>, Deferral> {
         let built = self.inner.propose_or_defer(context)?;
+        build_step(BuildStep::StoreWrite);
         Ok(built.filter(|(digest, bytes)| self.keep(digest, bytes)))
     }
     fn still_deferred(&self, context: ProposalContext) -> bool {
@@ -1093,6 +1094,7 @@ impl GlobalProposer for AppSeamProposer {
         &self,
         context: ProposalContext,
     ) -> std::result::Result<Option<(Digest, Vec<u8>)>, Deferral> {
+        build_step(BuildStep::Parent);
         self.height_unknown
             .store(false, std::sync::atomic::Ordering::Release);
         let Some(parents) = self.private_parents.as_ref() else {
@@ -1352,6 +1354,7 @@ impl AppSeamProposer {
             return None;
         }
         tracing::debug!(view, "cw app propose: building proposal");
+        build_step(BuildStep::StateRead);
         let prior_state_id: Vec<u8> = digest_to_identity(&parent_digest).to_vec();
         let height = height.or_else(|why| {
             let known = self.block_meta.lock().unwrap().get(&parent_digest).copied();
@@ -1427,6 +1430,7 @@ impl AppSeamProposer {
             }
         };
 
+        build_step(BuildStep::Other);
         // The engine assembles the FULL frame (header + recorded requests).
         let Some(frame) = (self.assemble)(&state) else {
             if let Some(attempts) =
@@ -1482,7 +1486,10 @@ impl AppSeamProposer {
         let frame_number = header.frame_number;
         let bytes = encode_app_frame(&frame);
 
-        if !self.persist_sealed(&digest, &bytes) {
+        build_step(BuildStep::StoreWrite);
+        let persisted = self.persist_sealed(&digest, &bytes);
+        build_step(BuildStep::Other);
+        if !persisted {
             self.note(
                 Step::Propose,
                 view,

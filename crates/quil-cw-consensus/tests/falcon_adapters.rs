@@ -1464,3 +1464,115 @@ fn a_relayed_copy_of_the_leaders_body_still_counts_as_the_leaders() {
     );
     assert_eq!(held, Some((b"leader body".to_vec(), true)));
 }
+
+/// Declines every turn, asked again a second later, and refuses every
+/// proposal; notes `why` when it has a reason, and says when it was asked.
+struct NeverReady {
+    liveness: Arc<quil_cw_consensus::adapters::Liveness>,
+    why: Option<&'static str>,
+    asked: tokio::sync::mpsc::UnboundedSender<()>,
+}
+impl NeverReady {
+    fn refuse(&self, step: quil_cw_consensus::adapters::Step, view: u64) {
+        if let Some(why) = self.why {
+            self.liveness.note(step, view, why, "");
+        }
+        let _ = self.asked.send(());
+    }
+}
+impl GlobalProposer for NeverReady {
+    fn propose(&self, view: u64, _: Sha256Digest) -> Option<(Sha256Digest, Vec<u8>)> {
+        self.refuse(quil_cw_consensus::adapters::Step::Propose, view);
+        None
+    }
+    fn propose_retry(&self) -> Option<Duration> {
+        Some(Duration::from_secs(1))
+    }
+    fn verify(&self, view: u64, _: Sha256Digest, _: Sha256Digest, _: Option<Vec<u8>>) -> bool {
+        self.refuse(quil_cw_consensus::adapters::Step::Verify, view);
+        false
+    }
+}
+
+/// Why a turn and a vote were lost that end once the proposer was asked
+/// `asks` times, and 0.1 s later unless it was not asked at all. The vote has
+/// its block when `body`.
+async fn lost<E>(
+    context: E,
+    why: Option<&'static str>,
+    asks: usize,
+    body: bool,
+) -> (&'static str, &'static str)
+where
+    E: commonware_runtime::Spawner + commonware_runtime::Clock + Send + 'static,
+{
+    use commonware_consensus::{simplex::types::Context, Automaton as _};
+    let liveness = Arc::new(quil_cw_consensus::adapters::Liveness::default());
+    let store = BlockStore::new();
+    let digest = Sha256Digest([7; 32]);
+    if body {
+        store.put(digest, vec![7]);
+    }
+    let (asked, mut was_asked) = tokio::sync::mpsc::unbounded_channel();
+    let proposer = NeverReady {
+        liveness: liveness.clone(),
+        why,
+        asked,
+    };
+    let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+        context.child("automaton"),
+        Arc::new(proposer),
+        store,
+    )
+    .with_liveness(Some(liveness.clone()));
+    let leader = FalconPrivateKey::random(commonware_utils::test_rng()).public_key();
+    let at = |view: u64| Context {
+        round: Round::new(Epoch::new(1), View::new(view)),
+        leader: leader.clone(),
+        parent: (View::new(view - 1), Sha256Digest([1; 32])),
+    };
+    let turn = automaton.propose(at(5)).await;
+    let vote = automaton.verify(at(6), digest).await;
+    if asks > 0 {
+        for _ in 0..asks {
+            was_asked.recv().await;
+        }
+        context.sleep(Duration::from_millis(100)).await;
+    }
+    drop((turn, vote));
+    loop {
+        let decisions = liveness.decisions();
+        let mut declined = decisions.declined.into_keys();
+        let mut refused = decisions.refused.into_keys();
+        if let (Some(declined), Some(refused)) = (declined.next(), refused.next()) {
+            return (declined, refused);
+        }
+        context.sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A turn or vote whose view was over when this node came to it says so; one
+/// whose view ended during an earlier wait names that wait, and keeps the
+/// reason an earlier try gave. Control: `QUIL_MUTATION_EVERY_END_IS_LATE`.
+#[test]
+fn a_lost_view_names_what_it_waited_for() {
+    use commonware_runtime::tokio as cw_tokio;
+    use quil_cw_consensus::adapters::{BLOCK_AFTER_VIEW, REACHED_TOO_LATE};
+    // Nothing runs before the views end.
+    let at_once = deterministic::Runner::timed(Duration::from_secs(60))
+        .start(|context| lost(context, None, 0, true));
+    assert_eq!(at_once, (REACHED_TOO_LATE, REACHED_TOO_LATE));
+    let waited = cw_tokio::Runner::default().start(|context| lost(context, None, 1, false));
+    assert_eq!(
+        waited,
+        ("view ended before the next try", BLOCK_AFTER_VIEW),
+        "wait_named_as_late_arrival"
+    );
+    let noted = Some("parent unavailable");
+    let tried = cw_tokio::Runner::default().start(|context| lost(context, noted, 2, true));
+    assert_eq!(
+        tried,
+        ("parent unavailable", "parent unavailable"),
+        "earlier_reason_replaced"
+    );
+}

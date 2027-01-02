@@ -46,6 +46,7 @@ use crate::message_router::{classify_consensus_message, ConsensusMessageKind};
 use crate::off_runtime::{checked, on_blocking_thread};
 pub use app_parent::{AppParentExecutor, PrivateAppParent};
 use app_parent::{PRIVATE_PARENT_MESSAGE_BYTES, PRIVATE_PARENT_MESSAGE_ITEMS};
+use quil_cw_consensus::adapters::{build_step, BuildStep};
 
 const CONSENSUS_QUEUE_SIZE: usize = 1000;
 
@@ -2351,6 +2352,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // shard state. `requests_root` is computed below over their
         // canonical RE-encodings (not the raw collected bytes) so that an
         // archive can recompute it byte-for-byte from `frame.requests`.
+        build_step(BuildStep::Collect);
         // A shard a recorded split or merge is retiring finalizes only empty
         // frames near its flip: GLOBAL may refuse them (crate::shard_drain).
         let draining = self.shard_drain.as_ref().is_some_and(|drain| {
@@ -2425,6 +2427,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // instead of being proposed again for every archive to verify.
         if let Some(manager) = self.execution_engine.as_ref() {
             use quil_execution::manager::CommitOutlook;
+            build_step(BuildStep::Outlook);
             let global = self
                 .storage_source_hypergraph
                 .clone()
@@ -2515,6 +2518,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 );
             }
         }
+        build_step(BuildStep::Collect);
         // A compute op naming another application, in a frame anchored before
         // the compute domain frame, is refused by voters that reached it, and
         // from it no frame runs the op: drop the bundle for good rather than
@@ -3246,6 +3250,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
                 |_| true,
             );
         }
+        build_step(BuildStep::Proofs);
         // Deliveries of globally committed outputs this shard owns, each its
         // own bundle, after the
         // collected requests. Every member derives the same pending set from
@@ -3413,6 +3418,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
         // reflects the cutover — no flip needed here (this is AppLeaderProvider,
         // which shares the worker's CRDT Arc with the engine).
         // They were read before the messages were collected.
+        build_step(BuildStep::StoreWrite);
         let state_roots: Vec<Vec<u8>> = match (self.hypergraph.as_ref(), parent_roots) {
             (Some(hg), Some(roots)) => {
                 let zero = vec![0u8; if hg.has_forest() { 32 } else { 64 }];
@@ -3462,6 +3468,7 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
             }
             _ => zero_roots(),
         };
+        build_step(BuildStep::Proofs);
 
         // Per-frame requests root over the messages included in this
         // proposal. Mirrors Go's `calculateRequestsRoot` +
@@ -25824,9 +25831,47 @@ const SLOW_CALLS_CHECK: &str =
      for the CPU, the disk or another thread; if the machine is idle, report this line with its \
      shard to the maintainer";
 
-/// Log one window's refusals. The `held_*` fields say what held this worker's
-/// call slots, only in a window where a turn or vote was lost to that; the
-/// text names the steps that held them, not those that were lost.
+/// What to check when this worker comes to its views too late.
+const LATE_CHECK: &str =
+    "check this node's line (latency, loss) and CPU load; a worker catching up with its committee \
+     does this until it has; if neither explains it, report this line with its shard to the \
+     maintainer";
+
+/// What the refusals of one window point at, as far as their reasons show it.
+enum RefusalLead {
+    /// Most views ended [`quil_cw_consensus::adapters::LONG_CALL`] or more
+    /// after this node asked for its own call.
+    SlowCalls,
+    /// Most views were over, or nearly, when this node came to them.
+    Late,
+    /// Most build on state this worker does not have yet.
+    Behind,
+    /// No one cause is most of them.
+    Mixed,
+}
+
+/// The largest step of `build`, its time and its own thread's CPU share of
+/// it, for the text.
+fn largest_step(build: &quil_cw_consensus::adapters::HeldBuild) -> String {
+    let (step, time) = build.largest();
+    let of = build.held_ms.saturating_add(build.waited_ms);
+    let cpu = time
+        .cpu_ms
+        .and_then(|cpu| cpu.saturating_mul(100).checked_div(time.ms))
+        .map_or_else(String::new, |share| {
+            format!(", {}% of it on its own thread's CPU", share.min(100))
+        });
+    format!(
+        "; the largest step of its longest build is {step}, {} of {of} ms{cpu}",
+        time.ms
+    )
+}
+
+/// Log one window's refusals. The `held_*` and `build_*` fields say what held
+/// this worker's call slots, only in a window where a turn or vote was lost
+/// during a call or its wait for a slot; the text names the steps that held
+/// them, not those that were lost, and only when they took long. A `build_*`
+/// field under 1 ms is left out.
 fn log_refusals(
     core_id: u32,
     filter: &[u8],
@@ -25835,108 +25880,196 @@ fn log_refusals(
     refusals: &RefusalSummary,
     held: &quil_cw_consensus::adapters::HeldCalls,
 ) {
+    use quil_cw_consensus::adapters::LONG_CALL;
     use tracing::field::display;
     let (refused, declined) = (by_reason(&refusals.refused), by_reason(&refusals.declined));
-    // Slow calls are most of what this line reports, and by which steps.
-    let slow = refusals.slow_calls().then(|| held.holders());
-    let held = crate::app_body_delivery::names_slow_calls(
-        refusals.refused.iter().chain(&refusals.declined),
-    )
-    .then_some(held);
+    let holders = held.holders();
+    let largest = held
+        .longest_build
+        .filter(|build| u128::from(build.held_ms) >= LONG_CALL.as_millis())
+        .filter(|_| holders.is_some_and(|steps| steps.contains("builds")))
+        .map_or_else(String::new, |build| largest_step(&build));
+    let held =
+        crate::app_body_delivery::names_calls(refusals.refused.iter().chain(&refusals.declined))
+            .then_some(held);
     let longest = held.and_then(|held| held.longest);
+    let build = held.and_then(|held| held.longest_build);
     let held_longest_cpu_ms = longest.map(|call| {
         display(call.cpu_ms.map_or_else(
             || "unknown (this system does not tell a thread's CPU time)".to_string(),
             |ms| ms.to_string(),
         ))
     });
-    if refusals.warns() {
-        let (action, message) = if let Some(steps) = slow {
-            (
-                format!(
-                    "this node's own {steps} run too slowly: each holds a call slot until it \
-                     returns, also after its view ended, and the others wait for one; \
-                     {SLOW_CALLS_CHECK}"
-                ),
-                format!(
-                    "this worker refused most proposals on its shard; its own {steps} run too slowly"
-                ),
-            )
-        } else {
-            (
-                "run `qclient node diagnostics health --self` and compare this worker's \
-                 LOCAL with COMMITTEE; if it is caught up and the reasons name the \
-                 proposals' contents (roots, digest, proposer), report this line with \
-                 its shard to the maintainer"
-                    .to_string(),
-                "this worker refused most proposals on its shard; it is likely behind its shard"
-                    .to_string(),
-            )
-        };
-        warn!(core_id, filter = hex::encode(filter),
-            generation, secs = refusals.secs,
-            refused_total = refusals.refused_total(), accepted = refusals.accepted,
-            refused = %refused, declined_total = refusals.declined_total(),
-            declined = %declined, proposed = refusals.proposed,
-            held_calls = held.map(|held| held.calls),
-            held_outlived_view = held.map(|held| held.outlived),
-            held_median_ms = held.map(|held| held.median_ms),
-            held_longest_ms = longest.map(|call| call.held_ms),
-            held_longest_step = longest.map(|call| display(call.step.call())),
-            held_longest_view = longest.map(|call| call.view),
-            held_longest_running = longest.map(|call| call.running),
-            held_longest_cpu_ms,
-            materialized, scope = "this node's worker", action,
-            "{message}");
+    let step = |step: BuildStep| build?.step(step).filter(|time| time.ms > 0);
+    let ms = |of: BuildStep| step(of).map(|time| time.ms);
+    let cpu = |of: BuildStep| step(of).and_then(|time| time.cpu_ms);
+    let (action, message) = if refusals.warns() {
+        refusals.warning(holders, &largest)
     } else {
-        let (action, message) = if let Some(steps) = slow {
-            (
-                format!(
-                    "consensus skips a refused proposal's view and the next leader proposes; if \
-                     this line repeats, this node's own {steps} run too slowly: {SLOW_CALLS_CHECK}"
-                ),
-                format!(
-                    "this worker refused some proposals or skipped leader turns on its shard, \
-                     mostly because its own {steps} run too slowly; consensus moved on without them"
-                ),
-            )
-        } else {
-            (
-                "no action needed: consensus skips a refused proposal's view and the \
-                 next leader proposes; 'not at the parent frame', 'block not \
-                 delivered' and 'parent body not held' end once this worker catches up"
-                    .to_string(),
-                "this worker refused some proposals or skipped leader turns on its shard; \
-                 consensus moved on without them"
-                    .to_string(),
-            )
+        refusals.notice(holders, &largest)
+    };
+    macro_rules! line {
+        ($level:ident) => {
+            $level!(core_id, filter = hex::encode(filter),
+                generation, secs = refusals.secs,
+                refused_total = refusals.refused_total(), accepted = refusals.accepted,
+                refused = %refused, declined_total = refusals.declined_total(),
+                declined = %declined, proposed = refusals.proposed,
+                held_calls = held.map(|held| held.calls),
+                held_outlived_view = held.map(|held| held.outlived),
+                held_median_ms = held.map(|held| held.median_ms),
+                held_longest_wait_ms = held.map(|held| held.longest_wait_ms),
+                held_longest_ms = longest.map(|call| call.held_ms),
+                held_longest_step = longest.map(|call| display(call.step.call())),
+                held_longest_view = longest.map(|call| call.view),
+                held_longest_running = longest.map(|call| call.running),
+                held_longest_cpu_ms,
+                build_ms = build.map(|build| build.held_ms),
+                build_slot_wait_ms = build.map(|build| build.waited_ms).filter(|ms| *ms > 0),
+                build_parent_ms = ms(BuildStep::Parent),
+                build_parent_cpu_ms = cpu(BuildStep::Parent),
+                build_state_read_ms = ms(BuildStep::StateRead),
+                build_state_read_cpu_ms = cpu(BuildStep::StateRead),
+                build_collect_ms = ms(BuildStep::Collect),
+                build_collect_cpu_ms = cpu(BuildStep::Collect),
+                build_outlook_ms = ms(BuildStep::Outlook),
+                build_outlook_cpu_ms = cpu(BuildStep::Outlook),
+                build_proofs_ms = ms(BuildStep::Proofs),
+                build_proofs_cpu_ms = cpu(BuildStep::Proofs),
+                build_store_write_ms = ms(BuildStep::StoreWrite),
+                build_store_write_cpu_ms = cpu(BuildStep::StoreWrite),
+                build_other_ms = ms(BuildStep::Other),
+                build_other_cpu_ms = cpu(BuildStep::Other),
+                materialized, scope = "this node's worker", action,
+                "{message}")
         };
-        info!(core_id, filter = hex::encode(filter),
-            generation, secs = refusals.secs,
-            refused_total = refusals.refused_total(), accepted = refusals.accepted,
-            refused = %refused, declined_total = refusals.declined_total(),
-            declined = %declined, proposed = refusals.proposed,
-            held_calls = held.map(|held| held.calls),
-            held_outlived_view = held.map(|held| held.outlived),
-            held_median_ms = held.map(|held| held.median_ms),
-            held_longest_ms = longest.map(|call| call.held_ms),
-            held_longest_step = longest.map(|call| display(call.step.call())),
-            held_longest_view = longest.map(|call| call.view),
-            held_longest_running = longest.map(|call| call.running),
-            held_longest_cpu_ms,
-            materialized, scope = "this node's worker", action,
-            "{message}");
+    }
+    if refusals.warns() {
+        line!(warn);
+    } else {
+        line!(info);
     }
 }
 
 impl RefusalSummary {
-    /// Whether most of what the summary's line reports is this node's own
-    /// calls being too slow: the refusals in the warning, which speaks only of
-    /// them, and the declined turns too in the info line.
-    fn slow_calls(&self) -> bool {
+    /// What most of what the summary's line reports points at: the refusals in
+    /// the warning, which speaks only of them, and the declined turns too in
+    /// the info line.
+    fn lead(&self) -> RefusalLead {
+        use crate::app_body_delivery::{mostly_behind, mostly_late, mostly_slow_calls};
         let declined = (!self.warns()).then_some(&self.declined);
-        crate::app_body_delivery::mostly_slow_calls(
-            self.refused.iter().chain(declined.into_iter().flatten()),
+        let reasons = || self.refused.iter().chain(declined.into_iter().flatten());
+        if mostly_slow_calls(reasons()) {
+            RefusalLead::SlowCalls
+        } else if mostly_late(reasons()) {
+            RefusalLead::Late
+        } else if mostly_behind(reasons()) {
+            RefusalLead::Behind
+        } else {
+            RefusalLead::Mixed
+        }
+    }
+
+    /// The action and message when this worker refused most proposals.
+    /// `holders` names the steps that held the call slots for long, and
+    /// `largest` the largest step of a slow build.
+    fn warning(&self, holders: Option<&str>, largest: &str) -> (String, String) {
+        let compare = "run `qclient node diagnostics health --self` and compare this worker's \
+                       LOCAL with COMMITTEE; if it is caught up and the reasons name the \
+                       proposals' contents (roots, digest, proposer), report this line with \
+                       its shard to the maintainer";
+        let (action, why) = match (self.lead(), holders) {
+            (RefusalLead::SlowCalls, Some(steps)) => (
+                format!(
+                    "this node's own {steps} run too slowly (1 s or more): each holds a call slot \
+                     until it returns, also after its view ended, and the others wait for one; \
+                     {SLOW_CALLS_CHECK}"
+                ),
+                format!("its own {steps} run too slowly{largest}"),
+            ),
+            (RefusalLead::SlowCalls, None) => (
+                format!(
+                    "this node's own proposal checks and builds wait 1 s or more for a call slot, \
+                     though none held one that long: too many come at once; {SLOW_CALLS_CHECK}"
+                ),
+                "its own checks and builds wait too long for a call slot".to_string(),
+            ),
+            (RefusalLead::Late, _) => (
+                format!(
+                    "most of their views had ended, or ended within 1 s, when this worker came to \
+                     them, so its own checks are not the cause: {LATE_CHECK}"
+                ),
+                "it comes to their views too late".to_string(),
+            ),
+            (RefusalLead::Behind, _) => (
+                compare.to_string(),
+                "it is likely behind its shard".to_string(),
+            ),
+            (RefusalLead::Mixed, _) => (
+                compare.to_string(),
+                "'refused' names the reasons".to_string(),
+            ),
+        };
+        (
+            action,
+            format!("this worker refused most proposals on its shard; {why}"),
+        )
+    }
+
+    /// As [`Self::warning`], of a window in which it accepted more.
+    fn notice(&self, holders: Option<&str>, largest: &str) -> (String, String) {
+        let skips = "consensus skips a refused proposal's view and the next leader proposes";
+        let (action, why) = match (self.lead(), holders) {
+            (RefusalLead::SlowCalls, Some(steps)) => (
+                format!(
+                    "{skips}; if this line repeats, this node's own {steps} run too slowly (1 s or \
+                     more): {SLOW_CALLS_CHECK}"
+                ),
+                format!(", mostly because its own {steps} run too slowly{largest}"),
+            ),
+            (RefusalLead::SlowCalls, None) => (
+                format!(
+                    "{skips}; if this line repeats, this node's own proposal checks and builds \
+                     wait 1 s or more for a call slot, though none held one that long: \
+                     {SLOW_CALLS_CHECK}"
+                ),
+                ", mostly because its own checks and builds wait too long for a call slot"
+                    .to_string(),
+            ),
+            (RefusalLead::Late, _) => (
+                format!("{skips}; if this line repeats, {LATE_CHECK}"),
+                ", mostly because it came to their views too late".to_string(),
+            ),
+            _ => {
+                // Only the reasons this window has.
+                let catching_up: Vec<String> = [
+                    "not at the parent frame",
+                    "block not delivered",
+                    "parent body not held",
+                ]
+                .into_iter()
+                .filter(|reason| {
+                    self.refused.contains_key(reason) || self.declined.contains_key(reason)
+                })
+                .map(|reason| format!("'{reason}'"))
+                .collect();
+                let ends = if catching_up.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; refusals for {} end once this worker catches up",
+                        catching_up.join(" and ")
+                    )
+                };
+                (format!("no action needed: {skips}{ends}"), String::new())
+            }
+        };
+        (
+            action,
+            format!(
+                "this worker refused some proposals or skipped leader turns on its shard{why}; \
+                 consensus moved on without them"
+            ),
         )
     }
 
@@ -26113,7 +26246,8 @@ mod refusal_window_tests {
     }
 
     use quil_cw_consensus::adapters::{
-        HeldCall, HeldCalls, Step, CALL_OUTLASTED_VIEW, NO_CALL_SLOT,
+        HeldBuild, HeldCall, HeldCalls, Step, StepTime, BRIEF_CALL, BRIEF_SLOT_WAIT,
+        CALL_OUTLASTED_VIEW, NO_CALL_SLOT, REACHED_TOO_LATE,
     };
 
     fn summary(accepted: u64, refused: &[(&'static str, u64)]) -> RefusalSummary {
@@ -26130,7 +26264,8 @@ mod refusal_window_tests {
         HeldCalls {
             calls: 2,
             outlived: 1,
-            outlived_builds: 0,
+            long_checks: 1,
+            long_builds: 0,
             median_ms: 61_000,
             longest: Some(HeldCall {
                 step: Step::Verify,
@@ -26139,6 +26274,50 @@ mod refusal_window_tests {
                 cpu_ms,
                 running: true,
             }),
+            longest_wait_ms: 166,
+            longest_build: None,
+        }
+    }
+
+    /// A build that held its slot for 4.6 s, most of it in its outlook.
+    fn slow_build() -> HeldBuild {
+        let mut steps = [None; BuildStep::ALL.len()];
+        for (step, ms, cpu_ms) in [
+            (BuildStep::Other, 0, 0),
+            (BuildStep::Parent, 150, 20),
+            (BuildStep::StateRead, 90, 30),
+            (BuildStep::Collect, 700, 600),
+            (BuildStep::Outlook, 3_200, 2_400),
+            (BuildStep::Proofs, 400, 390),
+            (BuildStep::StoreWrite, 60, 5),
+        ] {
+            let cpu_ms = Some(cpu_ms);
+            steps[step as usize] = Some(StepTime { ms, cpu_ms });
+        }
+        HeldBuild {
+            held_ms: 4_600,
+            waited_ms: 400,
+            steps,
+        }
+    }
+
+    /// The calls of a window whose slots `build` held.
+    fn built(build: HeldBuild) -> HeldCalls {
+        HeldCalls {
+            calls: 9,
+            outlived: 1,
+            long_checks: 0,
+            long_builds: u64::from(build.held_ms >= 1_000),
+            median_ms: 40,
+            longest: Some(HeldCall {
+                step: Step::Propose,
+                view: 41,
+                held_ms: build.held_ms,
+                cpu_ms: Some(3_445),
+                running: false,
+            }),
+            longest_wait_ms: build.waited_ms,
+            longest_build: Some(build),
         }
     }
 
@@ -26250,13 +26429,26 @@ mod refusal_window_tests {
             );
             super::tests::assert_action_names_its_fields(&line);
 
-            // Half of them is not most.
-            let lagging = summary(
+            // Half of them is not most, and neither is the other half.
+            let split = summary(
                 accepted,
                 &[
                     (NO_CALL_SLOT, 6),
                     (CALL_OUTLASTED_VIEW, 5),
                     ("not at the parent frame", 11),
+                ],
+            );
+            let line = logged(&lines, &split, &held(None));
+            assert!(
+                !line.contains("too slowly") && !line.contains("likely behind"),
+                "half_is_named_as_most: {line}"
+            );
+            let lagging = summary(
+                accepted,
+                &[
+                    (NO_CALL_SLOT, 6),
+                    (CALL_OUTLASTED_VIEW, 5),
+                    ("not at the parent frame", 12),
                 ],
             );
             let line = logged(&lines, &lagging, &held(None));
@@ -26301,14 +26493,15 @@ mod refusal_window_tests {
         };
         let slow = [(NO_CALL_SLOT, 12)];
         for lost in [summary(0, &slow), summary(50, &slow), lost_turns] {
-            for (outlived, outlived_builds, steps) in [
+            for (long_checks, long_builds, steps) in [
                 (2, 0, "proposal checks"),
-                (2, 2, "proposal builds"),
-                (2, 1, "proposal checks and builds"),
+                (0, 2, "proposal builds"),
+                (1, 1, "proposal checks and builds"),
             ] {
                 let held = HeldCalls {
-                    outlived,
-                    outlived_builds,
+                    outlived: 2,
+                    long_checks,
+                    long_builds,
                     ..held(None)
                 };
                 let line = logged(&lines, &lost, &held);
@@ -26319,6 +26512,120 @@ mod refusal_window_tests {
                 );
             }
         }
+    }
+
+    /// A slow build names its largest step and that step's CPU share, and
+    /// gives the time of each step that took any, with the longest wait for a
+    /// slot. Control: `QUIL_MUTATION_LARGEST_STEP_IS_COLLECT`.
+    #[test]
+    fn a_slow_build_names_its_largest_step() {
+        let lines = super::tests::capture_lines(tracing::Level::INFO);
+        for accepted in [0, 50] {
+            let lost = summary(accepted, &[(NO_CALL_SLOT, 12)]);
+            let line = logged(&lines, &lost, &built(slow_build()));
+            assert!(
+                line.contains(
+                    "own proposal builds run too slowly; the largest step of its longest build is \
+                     outlook, 3200 of 5000 ms, 75% of it on its own thread's CPU"
+                ),
+                "largest_step_unnamed: {line}"
+            );
+            for field in [
+                "held_longest_wait_ms=400",
+                "held_longest_step=build",
+                "build_ms=4600",
+                "build_slot_wait_ms=400",
+                "build_parent_ms=150",
+                "build_state_read_ms=90",
+                "build_collect_ms=700",
+                "build_outlook_ms=3200",
+                "build_outlook_cpu_ms=2400",
+                "build_proofs_ms=400",
+                "build_store_write_ms=60",
+                "build_store_write_cpu_ms=5",
+            ] {
+                assert!(line.contains(&format!(" {field} ")), "{field} in {line}");
+            }
+            assert!(!line.contains("build_other"), "a step under 1 ms: {line}");
+            super::tests::assert_action_names_its_fields(&line);
+            assert!(line.len() < 2_000, "{} bytes: {line}", line.len());
+        }
+    }
+
+    /// No slowness is named where no call or wait was long: 166 ms in the
+    /// queue, the longest check 193 ms. The line says the views were over, or
+    /// nearly, when this worker came to them. Control:
+    /// `QUIL_MUTATION_LATE_IS_SLOW`.
+    #[test]
+    fn a_brief_wait_or_a_late_arrival_is_not_called_slow() {
+        let lines = super::tests::capture_lines(tracing::Level::INFO);
+        let brief = HeldCalls {
+            outlived: 0,
+            ..built(HeldBuild {
+                held_ms: 193,
+                waited_ms: 166,
+                ..Default::default()
+            })
+        };
+        for reason in [BRIEF_SLOT_WAIT, BRIEF_CALL, REACHED_TOO_LATE] {
+            for accepted in [0, 50] {
+                let line = logged(&lines, &summary(accepted, &[(reason, 12)]), &brief);
+                assert!(
+                    !line.contains("too slowly") && !line.contains("largest step"),
+                    "brief_wait_called_slow: {line}"
+                );
+                assert!(line.contains("their views too late"), "{line}");
+                assert!(!line.contains("no action needed"), "{line}");
+                // A view it never asked for a slot in says nothing of the slots.
+                assert_eq!(
+                    line.contains(" held_longest_wait_ms=166 "),
+                    reason != REACHED_TOO_LATE,
+                    "{line}"
+                );
+                super::tests::assert_action_names_its_fields(&line);
+            }
+        }
+        // Long waits that no long call explains blame no call.
+        for accepted in [0, 50] {
+            let line = logged(&lines, &summary(accepted, &[(NO_CALL_SLOT, 12)]), &brief);
+            assert!(
+                !line.contains("too slowly") && line.contains("wait too long for a call slot"),
+                "unheld_slots_blamed_on_calls: {line}"
+            );
+        }
+    }
+
+    /// A lag is named only where most reasons show one, and the info line says
+    /// which of its own reasons end with the lag. Control:
+    /// `QUIL_MUTATION_ANY_REASON_IS_LAG`.
+    #[test]
+    fn a_refusal_for_the_proposals_contents_is_not_called_a_lag() {
+        let lines = super::tests::capture_lines(tracing::Level::INFO);
+        for reason in ["digest mismatch", "block not delivered"] {
+            let line = logged(&lines, &summary(0, &[(reason, 12)]), &held(None));
+            assert!(
+                !line.contains("likely behind") && line.contains("'refused' names the reasons"),
+                "contents_called_a_lag: {line}"
+            );
+        }
+        let line = logged(
+            &lines,
+            &summary(50, &[("digest mismatch", 12)]),
+            &held(None),
+        );
+        assert!(!line.contains("catches up"), "{line}");
+        let line = logged(
+            &lines,
+            &summary(
+                50,
+                &[("digest mismatch", 12), ("not at the parent frame", 1)],
+            ),
+            &held(None),
+        );
+        assert!(
+            line.contains("refusals for 'not at the parent frame' end once"),
+            "{line}"
+        );
     }
 
     /// A window without a turn or vote lost to a slow call prints no field of
