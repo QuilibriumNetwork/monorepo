@@ -1,4 +1,12 @@
-//! What one GLOBAL turn cost, in one line per finalized frame.
+//! What one GLOBAL turn cost, in at most one line per finalized frame.
+//!
+//! The line is logged once the frame executes here: always when it publishes
+//! atomically, and from its canonical record when this process queued it or
+//! wrote that record as a finalization. A record that sync or gossip wrote, or
+//! that was there when the node started, has no line: nothing tells a late
+//! finalization from history there. Lines from canonical records are bounded
+//! ([`RecordLines`]), as a node catching up executes thousands; the GLOBAL
+//! execution summary counts every frame.
 //!
 //! The stages of a turn run in different places: the proposer builds and
 //! proves, the consensus reporter sees votes and certificates, the worker
@@ -139,6 +147,31 @@ impl GlobalTurns {
         let turn = turns.remove(&view).unwrap_or_default();
         turns.retain(|held, _| *held > view);
         turn
+    }
+}
+
+/// Turn lines from canonical records in one [`RECORD_INTERVAL`]: a node at the
+/// head executes about 60 frames in it, so a catch-up logs no more than that.
+pub(crate) const MAX_RECORD_LINES: u32 = 64;
+pub(crate) const RECORD_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Bounds the turn lines of frames executed from their canonical record.
+#[derive(Default)]
+pub(crate) struct RecordLines {
+    /// When the current interval began, and its lines so far.
+    interval: Option<(Instant, u32)>,
+}
+
+impl RecordLines {
+    /// Whether one more line may be logged at `now`; true counts it.
+    pub(crate) fn admit(&mut self, now: Instant) -> bool {
+        let (began, lines) = self.interval.get_or_insert((now, 0));
+        if now.saturating_duration_since(*began) >= RECORD_INTERVAL {
+            (*began, *lines) = (now, 0);
+        }
+        let admitted = *lines < MAX_RECORD_LINES;
+        *lines += u32::from(admitted);
+        admitted
     }
 }
 

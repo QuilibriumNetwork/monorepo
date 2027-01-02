@@ -2620,6 +2620,10 @@ impl GlobalSeamFinalizer {
                 );
             }
         }
+        // Its turn line waits for its execution, as a queued frame's does.
+        if let Some(pipeline) = self.pipeline.as_ref() {
+            pipeline.note_recorded(&frame);
+        }
         // Durable commit, bump head atomics and gossip (proposer only), then
         // hand off to the materialize worker (non-blocking send; the worker
         // materializes in finalize order).
