@@ -325,6 +325,21 @@ impl PeerCoinReader {
         Ok(())
     }
 
+    /// Keep the bodies fetched for `held`, all checked, though others are
+    /// still to come: the page can be dropped for another peer's. It is no
+    /// page of the scan yet, so what it lists is not recorded.
+    pub(super) async fn keep_fetched(&self, ask: &PageAsk, held: &HeldPage, bodies: &BodyScan) {
+        let (Some(cache), true) = (self.coin_bodies.clone(), bodies.keeps) else {
+            return;
+        };
+        let coins: Vec<([u8; 32], Option<Vec<u8>>)> = (held.page.coins.iter())
+            .filter(|coin| held.fetched.contains(&coin.address))
+            .map(|coin| (coin.address, Some(body_of(coin))))
+            .collect();
+        let (domain, mut scan) = (ask.domain, *bodies);
+        let _ = blocking(move || cache.keep(&domain, &mut scan, &coins, true)).await;
+    }
+
     /// Keep what `held` got from the peer, all checked, and record what it
     /// lists. `replace` what is kept already: it was lost or damaged.
     async fn keep_bodies(
