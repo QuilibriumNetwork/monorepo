@@ -301,13 +301,23 @@ impl ArchiveEndpointPool {
     /// accepts, with what it returned. Picks run one at a time, so every
     /// endpoint is offered once whoever else picks meanwhile, and what `take`
     /// reserves is taken with the pick.
-    pub async fn pick<T>(&self, mut take: impl FnMut(&str) -> Option<T>) -> Option<(String, T)> {
+    pub async fn pick<T>(&self, take: impl FnMut(&str) -> Option<T>) -> Option<(String, T)> {
         let mut cursor = self.cursor.lock().await;
+        self.pick_from(&mut cursor, take)
+    }
+
+    /// [`Self::pick`], for a request that keeps its own place: from `cursor`
+    /// on, whatever its value, which is then set just past the endpoint
+    /// picked. The rotation is neither followed nor moved.
+    pub fn pick_from<T>(
+        &self,
+        cursor: &mut usize,
+        mut take: impl FnMut(&str) -> Option<T>,
+    ) -> Option<(String, T)> {
         let endpoints = self.lock().endpoints.clone();
         let len = endpoints.len();
-        let start = *cursor;
         for i in 0..len {
-            let idx = (start + i) % len;
+            let idx = (*cursor % len + i) % len;
             let candidate = &endpoints[idx];
             if self.lock().own.contains(candidate) {
                 continue;
@@ -2202,6 +2212,29 @@ mod pool_tests {
         pool.mark_own("a:1").await;
         pool.mark_own("b:1").await;
         assert_eq!(pool.any_known().await, None);
+    }
+
+    /// A pick from a request's cursor goes on past endpoints refused and this
+    /// node's own, moves that cursor past the one picked, and leaves the
+    /// rotation where it was.
+    #[tokio::test]
+    async fn a_pick_from_a_cursor_leaves_the_rotation() {
+        let pool = pool();
+        let take = |ep: &str| (ep != "c:1").then_some(());
+        let mut cursor = usize::MAX - 1;
+        assert_eq!(pool.pick_from(&mut cursor, take), None);
+        for ep in ["a:1", "b:1", "c:1", "d:1"] {
+            pool.add(ep.into()).await;
+        }
+        pool.mark_own("d:1").await;
+        assert_eq!(pool.next().await.as_deref(), Some("a:1"));
+        assert_eq!(pool.next().await.as_deref(), Some("b:1"));
+        // Falls on the third of four.
+        let picked = pool.pick_from(&mut cursor, take);
+        assert_eq!(picked, Some(("a:1".into(), ())), "PICK-FROM: picked");
+        assert_eq!(cursor, 1, "PICK-FROM: cursor");
+        let next = pool.next().await;
+        assert_eq!(next.as_deref(), Some("c:1"), "PICK-FROM: next in rotation");
     }
 
     #[tokio::test]

@@ -2653,11 +2653,15 @@ pub(crate) fn delivery_sources(
         return (None, None);
     };
     let global = crate::storage_history::global_requests_from_pool(pool.clone(), key.clone());
+    // Each frame keeps its own place among the archives, so one that an
+    // archive lacks is asked of another, whatever else the pool is used for.
+    let turns = crate::archive_turns::ArchiveTurns::default();
     let shard: quil_engine::app_engine::DeliveryFrameSource =
         Arc::new(move |filter: Vec<u8>, frame_number: u64| {
             let (pool, key) = (pool.clone(), key.clone());
+            let cursor = turns.of((&filter, frame_number));
             Box::pin(async move {
-                let endpoint = pool.next().await?;
+                let (endpoint, ()) = cursor.pick(&pool, |ep| pool.takes(ep).then_some(()))?;
                 // The connection this process shares with the archive, not
                 // one per frame.
                 let mut client = quil_rpc::ArchiveClient::shared(&endpoint, &key)

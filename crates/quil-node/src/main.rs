@@ -25,6 +25,7 @@ mod logging;
 
 mod archive_failures;
 mod archive_pace;
+mod archive_turns;
 mod forest_sync;
 mod prover_message_transport_prod;
 mod prover_tree_syncer_prod;
@@ -87,6 +88,9 @@ mod required_anchor_tests;
 
 #[cfg(test)]
 mod delivery_wiring_tests;
+
+#[cfg(test)]
+mod source_turns_tests;
 
 #[cfg(test)]
 mod fh_anchor_repro_tests;
