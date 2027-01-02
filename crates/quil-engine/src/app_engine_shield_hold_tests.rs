@@ -204,6 +204,7 @@ pub(super) fn rig(filter: Vec<u8>, proofs: Proofs) -> Rig {
         replicas_retired_below: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         routing_seen: engine.routing_seen.clone(),
         instance_committee_fp: None,
+        committee_members: 1,
         session_genesis: None,
         under_session: false,
         session_closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),

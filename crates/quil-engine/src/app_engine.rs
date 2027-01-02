@@ -1063,6 +1063,9 @@ struct AppLeaderProvider {
     /// GLOBAL authorization and verifiers resolve them by generation, so a
     /// registry change cannot make the certificate unverifiable.
     instance_committee_fp: Option<[u8; 32]>,
+    /// Members of the committee that signs this instance's frames: a proposal
+    /// keeps room for the certificate of all of them.
+    committee_members: usize,
     /// Set for an authorized committee session with a virtual genesis. Unset
     /// for generation zero, which chains on its legacy frames.
     session_genesis: Option<SessionGenesis>,
@@ -1658,6 +1661,7 @@ impl AppLeaderProvider {
             replicas_retired_below: self.replicas_retired_below.clone(),
             routing_seen: self.routing_seen.clone(),
             instance_committee_fp: self.instance_committee_fp,
+            committee_members: self.committee_members,
             session_genesis: self.session_genesis.clone(),
             under_session: self.under_session,
             session_closing: self.session_closing.clone(),
@@ -3122,23 +3126,30 @@ impl quil_consensus::leader_provider::LeaderProvider<AppShardState> for AppLeade
             frame_number,
         )
         .unwrap_or_default();
-        // The gossip refuses a proposal past `MAX_PROPOSAL_BYTES`, and a
-        // mempool filled while the shard proposed nothing holds several
-        // times that: the frame takes each bundle, in collection order, while
-        // it has room beside what its header relays. One that fits no frame
-        // by itself is not kept and ages out.
+        // The gossip refuses a message past 16 MiB, and a mempool filled
+        // while the shard proposed nothing holds several times that: the
+        // frame takes each bundle, in collection order, while it has room
+        // beside what its header relays and the certificate the header gains.
+        // One that fits no frame of this committee by itself is not kept and
+        // ages out.
         let bytes: Vec<usize> = request_bundles
             .iter()
             .map(crate::frame_bound::bundle_frame_bytes)
             .collect();
         let mut byte_budget = crate::frame_bound::ProposalByteBudget::beside(
             settlements.len() + accumulator.len() + spends.len(),
+            self.committee_members,
         );
         let fits = byte_budget.fit(bytes.iter().copied());
         if fits.contains(&false) {
             for (bundle, bytes) in canonical_requests.iter().zip(&bytes) {
                 if !byte_budget.fits_alone(*bytes) {
-                    crate::frame_bound::note_unproposable_bytes(&self.filter, bundle, *bytes);
+                    crate::frame_bound::note_unproposable_bytes(
+                        &self.filter,
+                        bundle,
+                        *bytes,
+                        &byte_budget,
+                    );
                 }
             }
             let later: Vec<bool> = fits
@@ -14526,6 +14537,7 @@ impl AppConsensusEngine {
             instance_committee_fp: session
                 .is_none()
                 .then(|| Self::committee_fp(&member_pubkeys)),
+            committee_members: member_pubkeys.len(),
             session_genesis,
             under_session: session.is_some(),
             session_closing: self.session_closing.clone(),
@@ -43930,6 +43942,10 @@ mod halted_age_tests;
 #[cfg(test)]
 #[path = "app_engine_halted_backlog_tests.rs"]
 mod halted_backlog_tests;
+
+#[cfg(test)]
+#[path = "app_engine_certificate_room_tests.rs"]
+mod certificate_room_tests;
 
 #[cfg(test)]
 #[path = "app_engine_proof_backlog_tests.rs"]

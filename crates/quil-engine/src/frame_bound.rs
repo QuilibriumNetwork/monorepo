@@ -27,9 +27,9 @@
 //! proposal past it, however its deliveries are bundled.
 //!
 //! None of these bounds a proposal's bytes, and the gossip refuses a message
-//! past 16 MiB. A leader keeps its frame's encoding within
-//! [`MAX_PROPOSAL_BYTES`] ([`ProposalByteBudget`]) and defers the rest;
-//! members judge no proposal by it.
+//! past 16 MiB. A leader keeps its frame's encoding, with the certificate of
+//! its whole committee, within that ([`ProposalByteBudget`]) and defers the
+//! rest; members judge no proposal by it.
 
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -933,37 +933,49 @@ impl DeliveryBudget {
     }
 }
 
-/// Bytes of an encoded frame a leader proposes at most: the gossip's
-/// [`MAX_MESSAGE_SIZE`], which bounds a message and the frame of the
-/// protocol that carries it, less room for that framing, the header's
-/// fields of a fixed size and the storage attestation, one root since the
-/// hash storage proof.
+/// Bytes of an encoded frame a leader proposes at most, whatever its
+/// committee: the gossip's [`MAX_MESSAGE_SIZE`], which bounds a message and
+/// the frame of the protocol that carries it, less 64 KiB. That holds the
+/// certificate of up to 85 members beside [`FIXED_PARTS`]; a larger
+/// committee's takes more ([`proposal_bytes`]).
 pub const MAX_PROPOSAL_BYTES: usize = MAX_MESSAGE_SIZE - (64 << 10);
-/// Bytes left for the certificate the header gains once the frame is
-/// finalized, before the full frame is published.
-const CERTIFICATE_RESERVE: usize = quil_cw_consensus::handoff::MAX_RECORD_BYTES;
+/// Bytes left for what a full frame holds beside its bundles, its relays and
+/// its certificate: the protocol's framing, the header's fields of a fixed
+/// size and the storage attestation, one root since the hash storage proof.
+const FIXED_PARTS: usize = 8 << 10;
 /// Bytes left for the coin deliveries added after the collected bundles, so a
 /// backlog of submissions does not keep the shard from delivering: about
 /// [`MAX_DELIVERIES_PER_FRAME`] of 16 KiB.
 const DELIVERY_RESERVE: usize = 1 << 20;
 
+/// Bytes of an encoded frame the leader of a committee of `members` proposes
+/// at most. The header gains the committee's certificate once the frame is
+/// finalized, before the full frame is published, so its room is kept here.
+fn proposal_bytes(members: usize) -> usize {
+    let certificate = quil_cw_consensus::app_cert::header_certificate_bytes(members);
+    MAX_PROPOSAL_BYTES.min(MAX_MESSAGE_SIZE.saturating_sub(FIXED_PARTS + certificate))
+}
+
 /// A proposal's running count of the bytes its bundles take in the frame's
-/// encoding, which keeps the frame within [`MAX_PROPOSAL_BYTES`]. Collected
-/// bundles leave room for the certificate and the coin deliveries; one that
-/// fits only without that room is taken when no other is, so it is not held
-/// for good.
+/// encoding, which keeps the frame, with its committee's certificate, within
+/// a message the gossip carries. Collected bundles leave room for the coin
+/// deliveries; one that fits only without that room is taken when no other
+/// is, so it is not held for good.
 #[derive(Debug)]
 pub struct ProposalByteBudget {
     bytes: usize,
     room: usize,
+    members: usize,
 }
 
 impl ProposalByteBudget {
-    /// The budget of a frame whose header relays `relayed` bytes.
-    pub fn beside(relayed: usize) -> Self {
+    /// The budget of a frame whose header relays `relayed` bytes and gains
+    /// the certificate of a committee of `members`.
+    pub fn beside(relayed: usize, members: usize) -> Self {
         Self {
             bytes: 0,
-            room: MAX_PROPOSAL_BYTES.saturating_sub(relayed),
+            room: proposal_bytes(members).saturating_sub(relayed),
+            members,
         }
     }
 
@@ -974,8 +986,7 @@ impl ProposalByteBudget {
 
     /// Bytes the collected bundles take at most, but for one taken alone.
     pub fn collected_limit(&self) -> usize {
-        self.room
-            .saturating_sub(CERTIFICATE_RESERVE + DELIVERY_RESERVE)
+        self.room.saturating_sub(DELIVERY_RESERVE)
     }
 
     /// Takes room for a collected bundle of `bytes`, if the proposal has it.
@@ -1015,10 +1026,16 @@ pub fn bundle_frame_bytes(bundle: &MessageBundle) -> usize {
     1 + prost::length_delimiter_len(len) + len
 }
 
-/// Logs that no leader of this build proposes `bundle` of the shard
-/// `filter`, whose `bytes` fit no frame: once, then at most once per ten
-/// minutes while it is pooled ([`crate::bounded_warn::due`]).
-pub(crate) fn note_unproposable_bytes(filter: &[u8], bundle: &[u8], bytes: usize) {
+/// Logs that no leader of this build and committee proposes `bundle` of the
+/// shard `filter`, whose `bytes` do not fit a frame by themselves under
+/// `budget`: once, then at most once per ten minutes while it is pooled
+/// ([`crate::bounded_warn::due`]).
+pub(crate) fn note_unproposable_bytes(
+    filter: &[u8],
+    bundle: &[u8],
+    bytes: usize,
+    budget: &ProposalByteBudget,
+) {
     let hash: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(bundle).into();
     let Some(attempts) = crate::bounded_warn::due("bundle bytes past a frame's", filter, &hash)
     else {
@@ -1028,10 +1045,11 @@ pub(crate) fn note_unproposable_bytes(filter: &[u8], bundle: &[u8], bytes: usize
         filter = %hex::encode(filter),
         bundle = %hex::encode(hash),
         bytes,
-        limit = MAX_PROPOSAL_BYTES,
+        limit = budget.room,
+        members = budget.members,
         proposals_since_last_line = attempts,
-        "bundle takes more bytes than a frame the network carries; no leader of this build \
-         proposes it; it ages out"
+        "bundle takes more bytes than a frame the network carries with its committee's \
+         certificate; no leader of this build proposes it; it ages out"
     );
 }
 
@@ -1251,14 +1269,184 @@ impl<'a> WireReader<'a> {
 mod tests {
     use super::*;
 
-    /// Collected bundles leave room for the certificate and the deliveries,
-    /// one alone may take that room too, and nothing passes the frame's.
+    /// Committees from the smallest to the largest a session holds.
+    const COMMITTEES: [usize; 6] = [1, 4, 32, 86, 96, MAX_MEMBERS];
+
+    /// A bundle that takes `bytes` of a frame's encoding.
+    fn bundle_taking(bytes: usize) -> MessageBundle {
+        let of = |len| MessageBundle {
+            requests: vec![MessageRequest {
+                request: Some(Request::CommitteeHandoff(vec![3; len])),
+                timestamp: 0,
+            }],
+            timestamp: 0,
+        };
+        let bundle = of(bytes - (bundle_frame_bytes(&of(bytes)) - bytes));
+        assert_eq!(bundle_frame_bytes(&bundle), bytes, "setup");
+        bundle
+    }
+
+    /// The bytes of the full frame a committee of `members`, all signing,
+    /// publishes: a real certificate beside `relayed` bytes and `bundles`.
+    fn published_bytes(members: usize, relayed: usize, bundles: Vec<MessageBundle>) -> usize {
+        use quil_cw_consensus::{
+            _consensus::{
+                simplex::types::{Finalization, Proposal, Subject},
+                types::{Epoch, Round, View},
+            },
+            _crypto::{
+                certificate::{Scheme as _, Signers},
+                sha256::Digest,
+                Signer as _,
+            },
+            _utils::{ordered::Set, Participant},
+            app_cert::{encode_finalization, wrap_cert_for_header},
+            falcon_base::{FalconPrivateKey, FalconPublicKey},
+            falcon_scheme::Certificate,
+            falcon_simplex::SimplexFalconScheme,
+        };
+        use quil_types::crypto::Signer as _;
+        let key = quil_crypto::FalconSigner::generate();
+        let key = FalconPrivateKey::from_bytes(key.private_key(), key.public_key()).unwrap();
+        let set: Set<FalconPublicKey> = vec![key.public_key()].try_into().unwrap();
+        let scheme = SimplexFalconScheme::signer(b"appshard", set, key).unwrap();
+        let proposal = Proposal::new(
+            Round::new(Epoch::new(u64::MAX), View::new(u64::MAX)),
+            View::new(u64::MAX),
+            Digest([9; 32]),
+        );
+        let signature = scheme
+            .sign(Subject::Finalize {
+                proposal: &proposal,
+            })
+            .unwrap()
+            .signature;
+        let certificate = Certificate {
+            signers: Signers::from(members, (0..members as u32).map(Participant::new)),
+            signatures: vec![signature; members].into(),
+        };
+        let certificate = encode_finalization(&Finalization {
+            proposal,
+            certificate,
+        });
+        let frame = AppShardFrame {
+            header: Some(FrameHeader {
+                address: vec![7; 64],
+                frame_number: u64::MAX,
+                rank: u64::MAX,
+                timestamp: i64::MAX,
+                difficulty: u32::MAX,
+                output: vec![1; 516],
+                parent_selector: vec![1; 32],
+                requests_root: vec![1; 64],
+                state_roots: vec![vec![1; 64]; 4],
+                prover: vec![1; 32],
+                fee_multiplier_vote: u64::MAX,
+                storage_attestation_root: vec![1; 74],
+                global_frame_number: u64::MAX,
+                fee_total: vec![1; 32],
+                settlements: vec![1; relayed],
+                public_key_signature_bls48581: Some(
+                    quil_types::proto::keys::Bls48581AggregateSignature {
+                        signature: wrap_cert_for_header(&certificate),
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            }),
+            requests: bundles,
+            storage_attestation: None,
+        };
+        prost::Message::encoded_len(&frame)
+    }
+
+    /// The gossip's limit, less 64 bytes for its framing of a message.
+    const CARRIED: usize = MAX_MESSAGE_SIZE - 64;
+
+    /// The bytes of the largest bundle `budget` takes alone.
+    fn largest_alone(budget: &ProposalByteBudget) -> usize {
+        let (mut fits, mut over) = (0, 2 * MAX_MESSAGE_SIZE);
+        while over - fits > 1 {
+            let middle = (fits + over) / 2;
+            if budget.fits_alone(middle) {
+                fits = middle;
+            } else {
+                over = middle;
+            }
+        }
+        fits
+    }
+
+    /// The largest bundle a frame takes alone leaves room for the certificate
+    /// its whole committee signs.
+    #[test]
+    fn a_lone_bundles_full_frame_is_one_the_gossip_carries() {
+        const RELAYED: usize = 1000;
+        for members in COMMITTEES {
+            let mut budget = ProposalByteBudget::beside(RELAYED, members);
+            let largest = largest_alone(&budget);
+            assert!(budget.take(largest), "{members} members");
+            let bytes = published_bytes(members, RELAYED, vec![bundle_taking(largest)]);
+            assert!(
+                bytes <= CARRIED,
+                "LONE BUNDLE PAST THE GOSSIP: {bytes} bytes with {members} members"
+            );
+        }
+    }
+
+    /// So do collected bundles with every delivery there is room for after
+    /// them.
+    #[test]
+    fn a_full_frame_of_deliveries_is_one_the_gossip_carries() {
+        const RELAYED: usize = 1000;
+        const DELIVERY: usize = 16_000;
+        for members in COMMITTEES {
+            let mut budget = ProposalByteBudget::beside(RELAYED, members);
+            let collected = budget.collected_limit();
+            assert!(budget.take(collected), "{members} members");
+            let mut bundles = vec![bundle_taking(collected)];
+            while budget.take_delivery(DELIVERY) {
+                bundles.push(bundle_taking(DELIVERY));
+            }
+            assert!(bundles.len() > 60, "deliveries have no room");
+            let bytes = published_bytes(members, RELAYED, bundles);
+            assert!(
+                bytes <= CARRIED,
+                "DELIVERIES PAST THE GOSSIP: {bytes} bytes with {members} members"
+            );
+        }
+    }
+
+    /// The certificate's room takes nothing from a committee whose
+    /// certificate the fixed 64 KiB held, and no committee's collected
+    /// bundles have less than beside the fixed 4 MiB kept before.
+    #[test]
+    fn a_small_committee_keeps_the_room_it_had() {
+        const RELAYED: usize = 1000;
+        let before = MAX_PROPOSAL_BYTES - RELAYED;
+        for members in COMMITTEES {
+            let budget = ProposalByteBudget::beside(RELAYED, members);
+            if members <= 85 {
+                assert!(
+                    budget.fits_alone(before) && !budget.fits_alone(before + 1),
+                    "SMALL COMMITTEE'S ROOM CHANGED: {members} members"
+                );
+            }
+            assert!(
+                budget.collected_limit() >= before - (4 << 20) - DELIVERY_RESERVE,
+                "COLLECTED ROOM REDUCED: {members} members"
+            );
+        }
+    }
+
+    /// Collected bundles leave room for the deliveries, one alone may take
+    /// that room too, and nothing passes the frame's.
     #[test]
     fn a_proposals_bytes_stay_within_a_message_the_gossip_carries() {
         const RELAYED: usize = 1000;
-        let budget = || ProposalByteBudget::beside(RELAYED);
+        let budget = || ProposalByteBudget::beside(RELAYED, 4);
         let room = MAX_PROPOSAL_BYTES - RELAYED;
-        let limit = room - CERTIFICATE_RESERVE - DELIVERY_RESERVE;
+        let limit = room - DELIVERY_RESERVE;
         assert_eq!(
             budget().fit([limit - 10, 11, 10, 1]),
             [true, false, true, false],
