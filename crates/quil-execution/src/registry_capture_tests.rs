@@ -355,6 +355,7 @@ type OnRowRead = Arc<dyn Fn(usize) + Send + Sync>;
 /// A capture that calls `on_read` before it reads a row.
 struct HookedCapture {
     inner: Arc<dyn SnapshotReadable>,
+    scan: Option<ScanPoint>,
     reads: Arc<std::sync::atomic::AtomicUsize>,
     on_read: OnRowRead,
 }
@@ -378,7 +379,7 @@ impl SnapshotReadable for HookedCapture {
     }
 
     fn scan_point(&self) -> Option<ScanPoint> {
-        self.inner.scan_point()
+        self.scan
     }
 }
 
@@ -387,13 +388,36 @@ fn hooked(
     store: &Arc<RocksHypergraphStore>,
     on_read: impl Fn(usize) + Send + Sync + 'static,
 ) -> quil_hypergraph::testing::MemStore {
+    hooked_beside_writes(store, 0, on_read)
+}
+
+/// [`hooked`], whose first `writes` captures each meet a write: prover 2's
+/// row changes once the snapshot is taken and before its scan interval ends,
+/// so the interval holds the sequences of both states.
+fn hooked_beside_writes(
+    store: &Arc<RocksHypergraphStore>,
+    writes: u64,
+    on_read: impl Fn(usize) + Send + Sync + 'static,
+) -> quil_hypergraph::testing::MemStore {
     let hooked = quil_hypergraph::testing::MemStore::new();
     let store = store.clone();
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let on_read: OnRowRead = Arc::new(on_read);
+    let captures = std::sync::atomic::AtomicU64::new(0);
     hooked.capture_from(move || {
         let inner = store.capture_tree_snapshot()?.unwrap();
-        Ok(Some(Arc::new(HookedCapture { inner, reads: reads.clone(), on_read: on_read.clone() })))
+        let mut scan = inner.scan_point().unwrap();
+        let capture = captures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if capture < writes {
+            put_row(&store, "adds", &[2; 32], Some(&synced_prover(2, 99 + capture)));
+            scan.to = store.capture_tree_snapshot()?.unwrap().scan_point().unwrap().to;
+        }
+        Ok(Some(Arc::new(HookedCapture {
+            inner,
+            scan: Some(scan),
+            reads: reads.clone(),
+            on_read: on_read.clone(),
+        })))
     });
     hooked
 }
@@ -526,6 +550,205 @@ fn a_catch_up_overtaken_by_a_refresh_never_goes_back() {
         assert_eq!(outcome.unwrap(), RegistryCatchUp::Updated { rows });
         assert_eq!(listings.get(), if later { 1 } else { 2 }, "reads, later refresh: {later}");
     }
+}
+
+/// `registry` holds `store`'s rows as they are now, not those of a full read
+/// that began before them.
+fn assert_newest(registry: &SharedProverRegistry, store: &RocksHypergraphStore, at: &str) {
+    let seniority = |r: &InMemoryProverRegistry| r.get_prover_info(&[2; 32]).unwrap().seniority;
+    let capture = store.capture_tree_snapshot().unwrap().unwrap();
+    let mut newest = InMemoryProverRegistry::new();
+    newest.refresh_from_snapshot(capture.as_ref()).unwrap();
+    let held = registry.read(seniority);
+    assert_eq!(held, seniority(&newest), "OLDER-SCAN-WON: {at}");
+    assert_full_read(registry, capture.as_ref(), at);
+}
+
+/// A refresh that ends while a catch-up reads every row can hold rows its
+/// capture lacks though their scan intervals touch. The catch-up reads again,
+/// and its last read holds the other writers off.
+#[test]
+fn a_full_catch_up_overtaken_by_a_refresh_keeps_the_newer_rows() {
+    for overtaken in 1..u64::from(CAPTURE_READS) {
+        let (_tmp, store, registry) = registry_behind_its_store();
+        let beside_writes = hooked_beside_writes(&store, overtaken, |_| ());
+        let listings = std::cell::Cell::new(0);
+        // Nothing can be listed, so every read is of every row.
+        let outcome = registry.catch_up(&beside_writes, |_, _| {
+            listings.set(listings.get() + 1);
+            if listings.get() <= overtaken {
+                registry.refresh_from_store(store.as_ref()).unwrap();
+            }
+            None
+        });
+        assert_eq!(outcome.unwrap(), RegistryCatchUp::Refreshed);
+        assert_newest(&registry, &store, "a catch-up that read every row");
+        assert_eq!(listings.get(), overtaken + 1, "one more read than refreshes that overtook it");
+    }
+}
+
+/// The same for a refresh from a capture, which a catch-up overtakes. It
+/// gives up, and says so, on a registry that moved during each of its reads.
+#[test]
+fn a_full_refresh_from_a_capture_overtaken_by_a_catch_up_keeps_the_newer_rows() {
+    for overtaken in [1, u64::MAX] {
+        let (_tmp, store, registry) = registry_behind_its_store();
+        let beside_writes = hooked_beside_writes(&store, overtaken, |_| ());
+        let capture = beside_writes.capture_tree_snapshot().unwrap().unwrap();
+        let listings = std::cell::Cell::new(0);
+        let refreshed = registry.refresh_from_capture(&beside_writes, capture.as_ref(), |_, _| {
+            listings.set(listings.get() + 1);
+            if listings.get() <= overtaken {
+                registry.catch_up(store.as_ref(), |d, s| store.prover_rows_since(d, s)).unwrap();
+            }
+            None
+        });
+        assert_newest(&registry, &store, "a refresh from a capture");
+        let reads = overtaken.saturating_add(1).min(u64::from(CAPTURE_READS));
+        assert_eq!(listings.get(), reads, "reads of a refresh overtaken {overtaken} times");
+        match refreshed {
+            Ok(refresh) => assert_eq!((refresh.mode(), overtaken), ("full", 1)),
+            Err(error) => {
+                assert_eq!(overtaken, u64::MAX, "{error}");
+                assert!(error.to_string().contains("changed during each of 3 reads"), "{error}");
+            }
+        }
+    }
+}
+
+/// A capture waits for its refresh's turn while another refresh installs newer
+/// rows. Their scan intervals touch, so nothing proves the capture older, and
+/// the refresh that got its turn reads a new one.
+#[test]
+fn a_capture_overtaken_before_its_refresh_keeps_the_newer_rows() {
+    let (_tmp, store, registry) = registry_behind_its_store();
+    let capture = hooked_beside_writes(&store, 1, |_| ()).capture_tree_snapshot().unwrap().unwrap();
+    registry.refresh_from_store(store.as_ref()).unwrap();
+    let refresh = registry.refresh_from_capture(store.as_ref(), capture.as_ref(), |_, _| None).unwrap();
+    assert_newest(&registry, &store, "a capture taken before the last refresh");
+    assert_eq!(refresh.mode(), "full");
+}
+
+/// The same where only the written rows are read: the registry and the capture
+/// have one scan interval, and the registry read the later state in it.
+#[test]
+fn written_rows_of_a_capture_older_than_the_registry_do_not_replace_newer_ones() {
+    let (_tmp, store, registry) = registry_behind_its_store();
+    let older = hooked_beside_writes(&store, 1, |_| ()).capture_tree_snapshot().unwrap().unwrap();
+    let newer = HookedCapture {
+        inner: store.capture_tree_snapshot().unwrap().unwrap(),
+        scan: older.scan_point(),
+        reads: Arc::default(),
+        on_read: Arc::new(|_| ()),
+    };
+    for (capture, at) in [(&newer as &dyn SnapshotReadable, "the later state"), (older.as_ref(), "the older state")] {
+        let refresh = refresh_at(&registry, &store, capture).unwrap();
+        let seniority = registry.read(|r| r.get_prover_info(&[2; 32]).unwrap().seniority);
+        assert_eq!(seniority, 99, "OLDER-ROWS-WON: {at} of one scan interval");
+        assert_eq!(refresh.mode(), "written rows", "{at}");
+    }
+    assert_newest(&registry, &store, "written rows of an older capture");
+}
+
+/// An eviction leaves the registry's scan as it was, so the scan does not prove
+/// a capture taken before it the later one.
+#[test]
+fn a_capture_older_than_an_eviction_does_not_undo_it() {
+    let (_tmp, store, registry) = registry_behind_its_store();
+    let capture = store.capture_tree_snapshot().unwrap().unwrap();
+    evict_prover_1(&registry, &store, 900);
+    refresh_at(&registry, &store, capture.as_ref()).unwrap();
+    let status = registry.read(|r| r.get_prover_info(&[1; 32]).unwrap().allocations[0].status);
+    assert_eq!(status, ProverStatus::Rejected, "EVICTION-UNDONE: by a capture taken before it");
+    assert_newest(&registry, &store, "a capture older than an eviction");
+}
+
+/// A repeated read's new capture can be overtaken before it is read, too.
+#[test]
+fn a_repeated_read_overtaken_after_its_capture_keeps_the_newer_rows() {
+    let (_tmp, store, registry) = registry_behind_its_store();
+    let capture = store.capture_tree_snapshot().unwrap().unwrap();
+    let beside_writes = hooked_beside_writes(&store, 1, |_| ());
+    let overtaken = quil_hypergraph::testing::MemStore::new();
+    {
+        let (store, registry) = (store.clone(), registry.clone());
+        overtaken.capture_from(move || {
+            let capture = beside_writes.capture_tree_snapshot();
+            registry.catch_up(store.as_ref(), |d, s| store.prover_rows_since(d, s)).unwrap();
+            capture
+        });
+    }
+    let listings = std::cell::Cell::new(0);
+    registry
+        .refresh_from_capture(&overtaken, capture.as_ref(), |_, _| {
+            listings.set(listings.get() + 1);
+            if listings.get() == 1 {
+                // Repeats the first read.
+                registry.update_prover_activity(&[1; 32], &[0xA1; 32], 50).unwrap();
+            }
+            None
+        })
+        .unwrap();
+    assert_newest(&registry, &store, "a repeated read's capture");
+}
+
+/// The same for a refresh from the store, which a catch-up overtakes.
+#[test]
+fn a_store_refresh_overtaken_by_a_catch_up_keeps_the_newer_rows() {
+    let (_tmp, store, registry) = registry_behind_its_store();
+    let overtaken = {
+        let (store, registry) = (store.clone(), registry.clone());
+        hooked_beside_writes(&store.clone(), 1, move |read| {
+            if read == 1 {
+                registry.catch_up(store.as_ref(), |d, s| store.prover_rows_since(d, s)).unwrap();
+            }
+        })
+    };
+    registry.refresh_from_store(&overtaken).unwrap();
+    assert_newest(&registry, &store, "a refresh from the store");
+}
+
+/// A scan that moved, but not past the full read, does not repeat it: every
+/// row takes tens of seconds to read.
+#[test]
+fn a_full_read_later_than_the_scan_that_moved_is_installed() {
+    let (_tmp, store, registry) = registry_behind_its_store();
+    let older = store.capture_tree_snapshot().unwrap().unwrap();
+    put_row(&store, "adds", &[3; 32], Some(&synced_prover(3, 10)));
+    let listings = std::cell::Cell::new(0);
+    let outcome = registry.catch_up(store.as_ref(), |_, _| {
+        listings.set(listings.get() + 1);
+        refresh_at(&registry, &store, older.as_ref()).unwrap();
+        None
+    });
+    assert_eq!(outcome.unwrap(), RegistryCatchUp::Refreshed);
+    assert_newest(&registry, &store, "a full read later than the scan that moved");
+    assert_eq!(listings.get(), 1, "FULL-READ-REPEATED: the scan that moved was older");
+}
+
+/// The written rows can delete the last prover row. They then cannot
+/// reproduce a full read, and the catch-up reads every row instead.
+#[test]
+fn a_catch_up_whose_written_rows_leave_none_reads_every_row() {
+    let (_tmp, store) = temp_store();
+    put_row(&store, "adds", &[1; 32], Some(&synced_prover(1, 10)));
+    let registry = SharedProverRegistry::new();
+    registry.refresh_from_store(store.as_ref()).unwrap();
+    // Starts the journal.
+    registry.catch_up(store.as_ref(), |d, s| store.prover_rows_since(d, s)).unwrap();
+    assert_eq!(registry.read(|r| r.distinct_provers()), 1);
+
+    put_row(&store, "adds", &[1; 32], None);
+    let listed = std::cell::RefCell::new(Vec::new());
+    let outcome = registry.catch_up(store.as_ref(), |database, sequence| {
+        let keys = store.prover_rows_since(database, sequence);
+        listed.borrow_mut().push(keys.as_ref().map(Vec::len));
+        keys
+    });
+    let held = registry.read(|r| r.distinct_provers());
+    assert_eq!(held, 0, "EVERY-ROW-SKIPPED: the deleted prover is still held");
+    assert_eq!(outcome.unwrap(), RegistryCatchUp::Refreshed);
+    assert_eq!(*listed.borrow(), [Some(1), Some(1)], "the written row, then every row");
 }
 
 /// The slow catch-up's log line names the rows the journal listed, every
