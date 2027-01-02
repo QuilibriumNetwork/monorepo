@@ -2,7 +2,7 @@
 //! error names more than the last archive's. No archive is named; each has a
 //! line of its own where it fails.
 
-use quil_engine::worker_execution::NO_CONNECTION_AT_ALL;
+use quil_engine::worker_execution::{NO_CONNECTION_AT_ALL, NO_CONNECTION_OR_ANSWER};
 use quil_rpc::archive_client::past_decoding_limit;
 use quil_rpc::ArchiveClientError;
 use quil_types::error::QuilError;
@@ -92,6 +92,12 @@ impl ArchiveFailures {
             [(Failure::NoConnection, _)] => {
                 format!("no archive gave {what}: {NO_CONNECTION_AT_ALL} {asked} tried")
             }
+            [(Failure::NoConnection, unconnected), (Failure::NoAnswer, unanswered)] => format!(
+                "no archive gave {what}: {NO_CONNECTION_OR_ANSWER} {asked} tried \
+                 ({unconnected} {}, {unanswered} {})",
+                Failure::NoConnection.text(),
+                Failure::NoAnswer.text()
+            ),
             [(failure, _)] => {
                 let network_wide =
                     asked > 1 && matches!(failure, Failure::NotHeld | Failure::Refused);
@@ -175,19 +181,55 @@ mod tests {
         }
     }
 
+    /// The class of a recovery that `of` failed.
+    fn class(of: &[Failure]) -> &'static str {
+        let last = QuilError::ExecutionUnavailable("last".into());
+        let error = failures(of).explain(last, "the GLOBAL headers");
+        quil_engine::worker_execution::failure_class(&error.to_string())
+    }
+
     /// A recovery that read no archive as none connected is classed so, not
     /// "other"; one an archive answered is not.
     #[test]
     fn no_connection_at_all_is_classed_as_a_connection_failure() {
-        let class = |of: &[Failure]| {
-            let last = QuilError::ExecutionUnavailable("last".into());
-            let error = failures(of).explain(last, "the GLOBAL headers");
-            quil_engine::worker_execution::failure_class(&error.to_string())
-        };
         let unconnected = class(&[Failure::NoConnection; 3]);
         assert_eq!(unconnected, "connect", "unconnected: its class");
         assert_eq!(class(&[Failure::NoConnection]), "connect");
         assert_eq!(class(&[Failure::NoConnection, Failure::NotHeld]), "other");
+    }
+
+    /// Archives that failed only by no connection and no answer point at this
+    /// node's link, whichever failed last.
+    #[test]
+    fn a_mix_of_no_connection_and_no_answer_is_a_connection_failure() {
+        use Failure::*;
+        for of in [
+            vec![NoConnection, NoAnswer],
+            vec![NoAnswer, NoConnection, NoAnswer],
+        ] {
+            assert_eq!(class(&of), "connect", "unreached mix: its class");
+        }
+        assert_eq!(
+            failures(&[NoAnswer, NoConnection, NoAnswer]).text("the tree"),
+            "no archive gave the tree: no connection or no answer at all 3 tried \
+             (1 no connection, 2 no answer)"
+        );
+    }
+
+    /// One archive that did answer shows this node's link works. Archives
+    /// that all connected and gave no answer are no connection failure.
+    #[test]
+    fn a_mix_with_an_answer_is_no_connection_failure() {
+        use Failure::*;
+        for of in [
+            vec![NoConnection, NoAnswer, Refused],
+            vec![NoConnection, Refused],
+            vec![NoAnswer, Refused],
+            vec![NoConnection, NoAnswer, NotHeld],
+            vec![NoAnswer; 2],
+        ] {
+            assert_eq!(class(&of), "other", "answered mix: its class, {of:?}");
+        }
     }
 
     /// An answer this node refused is not called the archives' refusal, nor
