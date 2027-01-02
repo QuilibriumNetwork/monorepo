@@ -96,7 +96,7 @@ pub use overlay::{
     OverlayCursor, OverlayLimits, OverlayMutation, OverlayReadView, OverlayStats,
     PreparedOverlayCommit, VersionedValue, DEFAULT_EXECUTION_VIEW_MAX_AGE,
 };
-pub use store::{ForestStore, MemTreeStore, RocksTreeStore, SizeIndex};
+pub use store::{ForestStore, MemTreeStore, RocksTreeStore, SizeIndex, SupersededKey};
 #[cfg(any(test, feature = "test-utils"))]
 pub use view_life::{advance_execution_clock, set_execution_free_bytes};
 pub use view_life::{

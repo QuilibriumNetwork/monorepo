@@ -2402,6 +2402,20 @@ impl Forest {
             .prune(min_readable_version)
     }
 
+    /// Where the first batch of [`Self::prune_shard_phase_batch`] can start,
+    /// found without a lock (see [`crate::RocksTreeStore::first_stale_record`]).
+    /// `None` for an in-memory forest, whose batch is the whole tree.
+    pub fn shard_phase_first_stale(
+        &self,
+        shard_id: &[u8],
+        phase: Phase,
+    ) -> Result<Option<Vec<u8>>> {
+        match self.store(&TreeId::shard_phase(shard_id, phase)) {
+            TreeStore::Rocks(store) => store.first_stale_record().map(Some),
+            TreeStore::Mem(_) => Ok(None),
+        }
+    }
+
     /// One bounded batch of [`Self::prune_shard_phase`]: at most
     /// `max_records` stale records from `from` on (see
     /// [`crate::RocksTreeStore::prune_batch`]). Returns the nodes reclaimed
@@ -2426,7 +2440,8 @@ impl Forest {
     }
 
     /// The key hashes of one shard/phase tree holding leaf values below its
-    /// retention watermark, found without deleting or locking (see
+    /// retention watermark, each with the oldest version it holds, found
+    /// without deleting or locking (see
     /// [`crate::RocksTreeStore::value_prune_candidates`]), and the records
     /// read. An in-memory forest keeps its values, so has none.
     pub fn shard_phase_value_candidates(
@@ -2435,31 +2450,31 @@ impl Forest {
         phase: Phase,
         min_readable_version: u64,
         budget: &mut usize,
-    ) -> Result<(Vec<[u8; 32]>, usize)> {
+    ) -> Result<(Vec<crate::SupersededKey>, usize)> {
         match self.store(&TreeId::shard_phase(shard_id, phase)) {
             TreeStore::Rocks(store) => store.value_prune_candidates(min_readable_version, budget),
             TreeStore::Mem(_) => Ok((Vec::new(), 0)),
         }
     }
 
-    /// Delete the superseded leaf values of `key_hashes` in one shard/phase
+    /// Delete the superseded leaf values of `keys` in one shard/phase
     /// tree below its retention watermark (see
     /// [`crate::RocksTreeStore::prune_values_of`]): the number deleted and
-    /// the number of `key_hashes` judged before `stop` said so.
+    /// the number of `keys` judged before `stop` said so.
     pub fn prune_shard_phase_values_of(
         &self,
         shard_id: &[u8],
         phase: Phase,
         min_readable_version: u64,
-        key_hashes: &[[u8; 32]],
+        keys: &[crate::SupersededKey],
         budget: &mut usize,
         stop: &dyn Fn() -> bool,
     ) -> Result<(usize, usize)> {
         match self.store(&TreeId::shard_phase(shard_id, phase)) {
             TreeStore::Rocks(store) => {
-                store.prune_values_of(min_readable_version, key_hashes, budget, stop)
+                store.prune_values_of(min_readable_version, keys, budget, stop)
             }
-            TreeStore::Mem(_) => Ok((0, key_hashes.len())),
+            TreeStore::Mem(_) => Ok((0, keys.len())),
         }
     }
 }

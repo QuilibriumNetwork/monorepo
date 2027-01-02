@@ -1207,7 +1207,8 @@ macro_rules! impl_hypergraph_storage {
                 let mut judge = |vertex: Option<Vec<u8>>, versions: &mut Vec<u64>, budget: &mut usize| {
                     let floor = versions.iter().copied().filter(|v| *v <= watermark).max();
                     let doomed = floor.map_or(0, |floor| versions.iter().filter(|v| **v < floor).count());
-                    if let (Some(vertex), true) = (vertex, doomed > 0) {
+                    if let (Some(mut vertex), Some(oldest), true) = (vertex, versions.first(), doomed > 0) {
+                        vertex.extend_from_slice(&oldest.to_be_bytes());
                         vertices.push(vertex);
                         *budget = budget.saturating_sub(doomed);
                     }
@@ -1291,34 +1292,33 @@ macro_rules! impl_hypergraph_storage {
                         break;
                     }
                     judged += 1;
-                    if vertex.len() != VERTEX_KEY {
+                    if vertex.len() != VERTEX_KEY && vertex.len() != VERTEX_KEY + 8 {
                         continue;
                     }
-                    let mut prefix = sprefix.clone();
-                    prefix.extend_from_slice(vertex);
-                    let mut versions: Vec<(u64, Vec<u8>)> = Vec::new();
-                    it.seek(&prefix);
+                    let (id, oldest) = vertex.split_at(VERTEX_KEY);
+                    let prefix = [sprefix.as_slice(), id].concat();
+                    // The newest version at or below the watermark stays.
+                    it.seek_for_prev([prefix.as_slice(), &watermark.to_be_bytes()].concat());
+                    it.status().map_err(|e| QuilError::Store(e.to_string()))?;
+                    let Some(floor) = it.key().filter(|k| k.starts_with(&prefix)).map(<[u8]>::to_vec) else {
+                        continue;
+                    };
+                    // From the oldest version the scan found to that one:
+                    // never over the versions deleted before or into the next
+                    // vertex's.
+                    it.seek([prefix.as_slice(), oldest].concat());
                     while let Some(k) = it.key() {
-                        if !k.starts_with(&prefix) {
+                        if *budget == 0 || k >= floor.as_slice() {
                             break;
                         }
                         if k.len() == prefix.len() + 8 {
-                            versions.push((u64::from_be_bytes(k[k.len() - 8..].try_into().unwrap()), k.to_vec()));
+                            txn.delete(k)?;
+                            *budget -= 1;
+                            deleted += 1;
                         }
                         it.next();
                     }
                     it.status().map_err(|e| QuilError::Store(e.to_string()))?;
-                    let Some(floor) = versions.iter().map(|(v, _)| *v).filter(|v| *v <= watermark).max() else {
-                        continue;
-                    };
-                    for (_, key) in versions.iter().filter(|(v, _)| *v < floor) {
-                        if *budget == 0 {
-                            break;
-                        }
-                        txn.delete(key)?;
-                        *budget -= 1;
-                        deleted += 1;
-                    }
                 }
                 // Each deletion above leaves the same vertex's floor key in
                 // this store. Count only those deletes, so any mixed batch

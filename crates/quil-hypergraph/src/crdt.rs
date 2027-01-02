@@ -8584,7 +8584,12 @@ impl HypergraphCrdt {
     ///
     /// The index, blob-version and leaf-value scans, which read the whole
     /// keyspace of every pruned tree, run without the commit lock: they only
-    /// find where superseded versions may lie. Every deletion is decided under
+    /// find where superseded versions may lie. So does the search for each
+    /// tree's first stale node record: it and the oldest version of each vertex
+    /// and leaf key lie behind the rows earlier passes deleted, which a seek
+    /// steps over until a compaction drops them, and no budget ends a seek.
+    /// The pass keeps no such position for the next one, as a rewind, an import
+    /// or a restart may put records below it. Every deletion is decided under
     /// the commit lock, from the live index and heads
     /// ([`HypergraphStore::retention_replan`]) and the versions the store holds
     /// then, exactly as a pass holding the lock throughout would decide it at
@@ -8679,7 +8684,8 @@ impl HypergraphCrdt {
             Values {
                 shard_id: Vec<u8>,
                 phase_idx: usize,
-                key_hashes: Vec<[u8; 32]>,
+                /// Each key hash with the oldest version the scan found.
+                key_hashes: Vec<quil_forest::SupersededKey>,
                 next: usize,
             },
         }
@@ -8773,11 +8779,21 @@ impl HypergraphCrdt {
         }
         let mut value_scan_budget = max_value_deletes.unwrap_or(0);
         for (shard_id, phase_idx, watermark) in &plan.trees {
-            queue.push_back(Work::Nodes {
-                shard_id: shard_id.clone(),
-                phase_idx: *phase_idx,
-                from: None,
-            });
+            match forest.shard_phase_first_stale(shard_id, PHASES[*phase_idx]) {
+                Ok(from) => queue.push_back(Work::Nodes {
+                    shard_id: shard_id.clone(),
+                    phase_idx: *phase_idx,
+                    from,
+                }),
+                Err(e) => {
+                    let tree = || format!("shard {} phase {phase_idx}", hex::encode(shard_id));
+                    if pass.tree_failed(forest.db(), tree, &e.to_string()) {
+                        tracing::warn!(
+                            shard = %hex::encode(shard_id), phase = *phase_idx, error = %e,
+                            "forest stale-node search of a shard/phase tree failed (will retry next cycle)");
+                    }
+                }
+            }
             if value_scan_budget == 0 {
                 continue;
             }
