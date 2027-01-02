@@ -153,6 +153,8 @@ impl CoinWitnessProvider for Snapshots {
 
 type Change = Box<dyn Fn(&mut ListShardCoinsResponse) + Send + Sync>;
 
+type Refuses = Box<dyn Fn(&ListShardCoinsRequest) -> bool + Send + Sync>;
+
 /// An archive's handler over [`Snapshots`], with what it was asked and sent.
 struct ArchiveState {
     handler: AppShardRpcServer,
@@ -161,6 +163,8 @@ struct ArchiveState {
     /// It runs a build that knows no lists.
     old: AtomicBool,
     change: parking_lot::Mutex<Option<Change>>,
+    /// The requests it fails.
+    refuses: parking_lot::Mutex<Option<Refuses>>,
 }
 
 #[derive(Clone)]
@@ -183,6 +187,7 @@ impl Archive {
             sent_bytes: AtomicU64::new(0),
             old: AtomicBool::new(false),
             change: Default::default(),
+            refuses: Default::default(),
         });
         let (endpoint, _) = serve(Served(state.clone())).await;
         Self {
@@ -194,6 +199,16 @@ impl Archive {
 
     fn change(&self, change: impl Fn(&mut ListShardCoinsResponse) + Send + Sync + 'static) {
         *self.state.change.lock() = Some(Box::new(change));
+    }
+
+    fn refuse(&self, refuses: impl Fn(&ListShardCoinsRequest) -> bool + Send + Sync + 'static) {
+        *self.state.refuses.lock() = Some(Box::new(refuses));
+    }
+
+    /// Fail the next `count` requests that are `of` a kind.
+    fn refuse_next(&self, count: u64, of: fn(&ListShardCoinsRequest) -> bool) {
+        let failed = AtomicU64::new(0);
+        self.refuse(move |request| of(request) && failed.fetch_add(1, Ordering::SeqCst) < count);
     }
 
     /// The requests since the last call.
@@ -262,6 +277,9 @@ impl AppShardService for Served {
         let old = self.0.old.load(Ordering::SeqCst);
         let mut asked = request.into_inner();
         self.0.asked.lock().push(asked.clone());
+        if (self.0.refuses.lock().as_ref()).is_some_and(|refuses| refuses(&asked)) {
+            return Err(Status::internal("refused by the test"));
+        }
         asked.omit_bodies &= !old;
         let mut page = self
             .0
@@ -734,6 +752,181 @@ async fn a_held_list_is_completed_by_a_smaller_page() {
     let page = page.expect("the smaller page completes the list");
     assert!(encoded(&page) == encoded(&expected));
     assert_eq!(without_snapshot(&archive.asked()), 1);
+}
+
+/// Whether a request is for bodies a list named.
+fn fetches(request: &ListShardCoinsRequest) -> bool {
+    !request.omit_bodies && !request.snapshot_id.is_empty()
+}
+
+/// A new coin that stands at place `from` or later, before `to`, among `coins`
+/// once it is added.
+fn new_coin_at(coins: &[CoinData], (from, to): (usize, usize)) -> CoinData {
+    (COINS..)
+        .map(coin)
+        .find(|new| (from..to).contains(&coins.partition_point(|coin| coin.address < new.address)))
+        .unwrap()
+}
+
+/// Two archives with the same coins, and a node that asks the first one first
+/// and lacks the bodies of some new coins.
+struct TwoArchives {
+    first: Archive,
+    second: Archive,
+    node: ForwardingNode,
+    reader: PeerCoinReader,
+    new: Vec<Vec<u8>>,
+}
+
+impl TwoArchives {
+    /// A new coin at each of `places`, in ascending order.
+    async fn with_new_coins(places: &[(usize, usize)]) -> Self {
+        let first = Archive::of(coins(0..COINS)).await;
+        let node = first.node(AMPLE).await;
+        node.warm(&first).await;
+        let mut all = first.snapshots.current();
+        let mut new = Vec::new();
+        for place in places {
+            let coin = new_coin_at(&all, *place);
+            new.push(coin.address.to_vec());
+            all.push(coin);
+            all.sort_by_key(|coin| coin.address);
+        }
+        let second = Archive::of(all.iter().map(copy).collect()).await;
+        first.snapshots.add(all);
+        // Longer than any test needs, so that a loaded host ends none.
+        let reader = plaintext_reader(&first.endpoint, Duration::from_secs(20))
+            .await
+            .with_coin_bodies(Some(node.cache.clone()));
+        reader.archive_pool.add(second.endpoint.clone()).await;
+        Self {
+            first,
+            second,
+            node,
+            reader,
+            new,
+        }
+    }
+
+    /// One new coin, on the first page.
+    async fn with_a_new_coin() -> Self {
+        Self::with_new_coins(&[(20, 40)]).await
+    }
+}
+
+/// A peer that lists and never delivers bodies, beside one that serves both:
+/// the list is completed once more, then the other peer gives the page.
+#[tokio::test]
+async fn a_list_whose_bodies_never_come_is_left_for_another_peer() {
+    let two = TwoArchives::with_a_new_coin().await;
+    let full = two.second.full_pages().await;
+    two.first.refuse(fetches);
+    let scanned = scan(&two.reader).await;
+    let scanned = scanned.unwrap_or_else(|error| panic!("the scan stays on one peer: {error}"));
+    assert!(scanned == full, "other pages than the second peer's");
+    let asked = two.first.asked();
+    assert_eq!((asked.len(), lists(&asked)), (3, 1), "of the first peer");
+}
+
+/// One failed fetch costs a peer neither its list nor the scan.
+#[tokio::test]
+async fn a_list_is_kept_through_one_failed_fetch() {
+    let two = TwoArchives::with_a_new_coin().await;
+    let full = two.first.full_pages().await;
+    two.first.refuse_next(1, fetches);
+    let scanned = scan(&two.reader).await.expect("the scan ends");
+    assert!(
+        scanned == full && two.second.asked().is_empty(),
+        "one failed fetch moved the scan"
+    );
+    assert_eq!(
+        lists(&two.first.asked()),
+        PAGES,
+        "one failed fetch cost the peer its list"
+    );
+}
+
+/// A later page's snapshot is on one peer alone: its list is completed there
+/// however often that fails.
+#[tokio::test]
+async fn a_pinned_page_keeps_its_list_and_its_peer() {
+    let two = TwoArchives::with_new_coins(&[(80, 100)]).await;
+    let full = two.first.full_pages().await;
+    two.first.refuse_next(5, fetches);
+    let scanned = scan(&two.reader).await.expect("the scan ends");
+    assert!(scanned == full && two.second.asked().is_empty());
+    let asked = two.first.asked();
+    assert_eq!(
+        (asked.len(), lists(&asked)),
+        (PAGES + 6, PAGES),
+        "a pinned list was dropped"
+    );
+}
+
+/// A peer that failed to complete its list twice is asked after the others,
+/// and serves the scan when they do not.
+#[tokio::test]
+async fn a_peer_that_failed_its_list_is_asked_last() {
+    let two = TwoArchives::with_a_new_coin().await;
+    let full = two.first.full_pages().await;
+    two.first.refuse_next(2, fetches);
+    two.second.refuse(|_| true);
+    let scanned = scan(&two.reader).await;
+    let scanned = scanned.unwrap_or_else(|error| panic!("the peer is never asked again: {error}"));
+    assert!(scanned == full);
+    assert_eq!(without_snapshot(&two.first.asked()), 2);
+    assert_eq!(
+        two.second.asked().len(),
+        1,
+        "the peer that failed was not asked last"
+    );
+}
+
+/// A body fetched for a list that is dropped is not fetched again.
+#[tokio::test]
+async fn bodies_of_a_dropped_list_stay_kept() {
+    // Further apart than one small page reaches.
+    let two = TwoArchives::with_new_coins(&[(5, 15), (35, 50)]).await;
+    let full = two.second.full_pages().await;
+    let served = AtomicBool::new(false);
+    two.first
+        .refuse(move |request| fetches(request) && served.swap(true, Ordering::SeqCst));
+    assert!(scan(&two.reader).await.expect("the scan ends") == full);
+    let asked = two.second.asked();
+    assert_eq!(
+        asked.iter().filter(|request| fetches(request)).count(),
+        1,
+        "a fetched body was lost with its list"
+    );
+}
+
+/// A peer that completes its list with a wrong body is not asked for another:
+/// each starts a scan there.
+#[tokio::test]
+async fn a_list_completed_wrongly_is_not_asked_for_again() {
+    let two = TwoArchives::with_a_new_coin().await;
+    let kept = two.node.cache.bodies();
+    two.first.refuse_next(1, fetches);
+    let new = two.new[0].clone();
+    two.first.change(move |page| {
+        for coin in &mut page.coins {
+            if coin.address == new && !coin.memo.is_empty() {
+                coin.memo[0] ^= 1;
+            }
+        }
+    });
+    two.second.refuse(|_| true);
+    let refusal = scan(&two.reader).await.expect_err("a wrong body");
+    assert!(refusal.contains("does not match its address"), "{refusal}");
+    assert_eq!(
+        (
+            without_snapshot(&two.first.asked()),
+            two.second.asked().len()
+        ),
+        (1, 1),
+        "lists asked for after a wrong body"
+    );
+    assert_eq!(two.node.cache.bodies(), kept, "a wrong body was kept");
 }
 
 /// What checking a whole scan's bodies costs this node, in the addresses

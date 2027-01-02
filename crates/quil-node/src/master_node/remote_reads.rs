@@ -1840,7 +1840,9 @@ impl PeerCoinReader {
             .map_or(max_coins, |asked| asked.min(max_coins));
         let (attempts_until, deadline) = (started + budget, started + budget + self.page_attempt);
         let mut failed_attempts = 0;
-        let mut held = None;
+        // A list still without some bodies, and the peers that failed twice to
+        // complete theirs, the latest last.
+        let (mut held, mut failed) = (None, Vec::new());
         let (page, endpoint, from_cache) = loop {
             let ask = PageAsk {
                 domain,
@@ -1850,7 +1852,13 @@ impl PeerCoinReader {
                 lists: bodies.lists,
             };
             let refusal = match self
-                .coin_page_once(&ask, held.take(), &mut bodies, &meter, deadline)
+                .coin_page_once(
+                    &ask,
+                    (held.take(), &mut failed),
+                    &mut bodies,
+                    &meter,
+                    deadline,
+                )
                 .await
             {
                 Ok(page) => break page,
@@ -1961,11 +1969,13 @@ impl PeerCoinReader {
 
     /// A page, the endpoint that served it (`None` for a final rootless
     /// first page that needs no continuation) and how many of its bodies were
-    /// kept ones. A page `held` from an earlier attempt is only completed.
+    /// kept ones. A page `held` from an earlier attempt is completed first. If
+    /// that fails on a scan's first page, the page is dropped for the other
+    /// endpoints', and its peer, added to `failed`, is asked after them.
     async fn coin_page_once(
         &self,
         ask: &PageAsk,
-        held: Option<HeldPage>,
+        (held, failed): (Option<HeldPage>, &mut Vec<ReadEndpoint>),
         bodies: &mut BodyScan,
         meter: &PageMeter,
         deadline: Instant,
@@ -1975,13 +1985,25 @@ impl PeerCoinReader {
             snapshot_id,
             ..
         } = *ask;
+        let mut declines = Declines::default();
+        let (mut transfer, mut last) = (false, false);
         if let Some(held) = held {
-            return self
-                .whole_page(ask, held, bodies, meter, deadline)
-                .await
-                .map_err(|(_, refusal)| refusal);
+            let endpoint = held.endpoint.clone();
+            let completed = self.whole_page(ask, held, bodies, meter, deadline).await;
+            let (reason, refusal) = match completed {
+                Ok(page) => return Ok(page),
+                Err(refused) => refused,
+            };
+            // No other peer has a later page's snapshot.
+            if snapshot_id.is_some() {
+                return Err(refusal);
+            }
+            declines.push(&reason);
+            (transfer, last) = (refusal.transfer, refusal.last);
+            failed.retain(|earlier| *earlier != endpoint);
+            failed.push(endpoint);
         }
-        let endpoints = match snapshot_id {
+        let mut endpoints = match snapshot_id {
             Some(id) => vec![self
                 .pinned_endpoint(ScanKind::Coins, domain, id)
                 .ok_or_else(|| PageRefusal {
@@ -1992,8 +2014,12 @@ impl PeerCoinReader {
                 })?],
             None => self.read_endpoints(&domain).await,
         };
-        let mut declines = Declines::default();
-        let (mut transfer, mut last) = (false, false);
+        if last {
+            // Its bodies were wrong: another list of it would start a scan
+            // there for nothing.
+            endpoints.retain(|endpoint| failed.last() != Some(endpoint));
+        }
+        endpoints.sort_by_key(|endpoint| failed.iter().position(|peer| peer == endpoint));
         // A peer's answer that the application has no coin root yet is held
         // back while another peer may still list coins: a lagging or
         // withholding peer must not hide what another can show.
@@ -2047,6 +2073,9 @@ impl PeerCoinReader {
         let completed = self.complete(ask, &mut held, bodies, meter, deadline).await;
         if let Err(decline) = completed {
             self.log_decline(&held.endpoint.addr, &ask.domain, &decline.reason);
+            if ask.snapshot_id.is_none() {
+                self.keep_fetched(ask, &held, bodies).await;
+            }
             let mut declines = Declines::default();
             declines.push(&decline.reason);
             let refusal = PageRefusal {
