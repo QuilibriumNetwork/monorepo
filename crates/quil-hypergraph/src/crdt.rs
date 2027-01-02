@@ -500,6 +500,42 @@ pub enum ProposalSnapshot {
     Busy,
 }
 
+/// How the tree of an orphaned head marker came to hold nothing, read from the
+/// records the store still has of the phase
+/// ([`HypergraphCrdt::orphaned_phase_cause`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrphanedPhaseCause {
+    /// No record of a removes phase is left: a reset deletes them with the
+    /// tree. A store that lost both looks the same.
+    Emptied,
+    /// A record is left, which a completed reset deletes.
+    Lost,
+    /// The records do not tell, and why.
+    Unknown(String),
+}
+
+impl std::fmt::Display for OrphanedPhaseCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Emptied => f.write_str(
+                "an old reset emptied it, or the store lost it with its records: none is left",
+            ),
+            Self::Lost => f.write_str(
+                "the store lost it, or a reset stopped midway: it still holds records of it",
+            ),
+            Self::Unknown(reason) => {
+                write!(
+                    f,
+                    "emptied by an old reset or lost, which is unknown: {reason}"
+                )
+            }
+        }
+    }
+}
+
+/// Records one page of a phase's record check reads.
+const PHASE_RECORD_PAGE: usize = 64;
+
 const PHASE_STR: [(&str, &str); 4] = [
     ("vertex", "adds"),
     ("vertex", "removes"),
@@ -516,32 +552,53 @@ pub fn holds_phase_record(
     app: &[u8; 32],
     phase_idx: usize,
 ) -> Result<bool> {
+    let mut after = None;
+    loop {
+        let page = page_phase_records(store, app, phase_idx, after.as_ref())?;
+        if page.holds || page.next.is_none() {
+            return Ok(page.holds);
+        }
+        after = page.next;
+    }
+}
+
+/// One page of [`holds_phase_record`].
+struct PhaseRecordPage {
+    /// Whether it holds a record that counts.
+    holds: bool,
+    /// Its records, those that do not count included.
+    records: usize,
+    /// Where the next page starts, if there is one.
+    next: Option<[u8; 32]>,
+}
+
+fn page_phase_records(
+    store: &dyn HypergraphStore,
+    app: &[u8; 32],
+    phase_idx: usize,
+    after: Option<&[u8; 32]>,
+) -> Result<PhaseRecordPage> {
     let shard = ShardKey {
         l1: crate::addressing::get_bloom_filter_indices(app, 256, 3),
         l2: *app,
     };
     let (set, kind) = PHASE_STR[phase_idx];
-    let mut after = None;
-    loop {
-        let limits = quil_types::store::VertexPageLimits {
-            max_entries: 64,
-            max_bytes: usize::MAX,
-        };
-        let page =
-            store.page_vertex_underlying_fixed(set, kind, &shard, app, after.as_ref(), limits)?;
-        let removes = phase_idx % 2 == 1;
-        if page
-            .entries
-            .iter()
-            .any(|(_, blob)| removes || !blob.is_empty())
-        {
-            return Ok(true);
-        }
-        after = page.entries.last().map(|(address, _)| *address);
-        if !page.has_more || after.is_none() {
-            return Ok(false);
-        }
-    }
+    let limits = quil_types::store::VertexPageLimits {
+        max_entries: PHASE_RECORD_PAGE,
+        max_bytes: usize::MAX,
+    };
+    let page = store.page_vertex_underlying_fixed(set, kind, &shard, app, after, limits)?;
+    let removes = phase_idx % 2 == 1;
+    let holds = page
+        .entries
+        .iter()
+        .any(|(_, blob)| removes || !blob.is_empty());
+    let last = page.entries.last().map(|(address, _)| *address);
+    Ok(PhaseRecordPage {
+        holds,
+        records: page.entries.len(),
+        next: last.filter(|_| page.has_more),
+    })
 }
 
 /// Bound the readable data held by one sync write batch. A large bootstrap
@@ -5909,6 +5966,27 @@ impl HypergraphCrdt {
             }
         }
         Ok(lost)
+    }
+
+    /// Why the tree of the phase `phase_idx` of `app`, whose head marker is or
+    /// was orphaned ([`Self::orphaned_phase_heads`]), holds nothing. Reads one
+    /// page of its records. A completed reset writes the adds phases again, so
+    /// only a removes phase without records reads as emptied.
+    pub fn orphaned_phase_cause(&self, app: &[u8; 32], phase_idx: usize) -> OrphanedPhaseCause {
+        match page_phase_records(self.store.as_ref(), app, phase_idx, None) {
+            Ok(page) if page.holds => OrphanedPhaseCause::Lost,
+            Ok(page) if page.records > 0 => OrphanedPhaseCause::Unknown(format!(
+                "its first {} records are of removed leaves",
+                page.records
+            )),
+            Ok(_) if phase_idx.is_multiple_of(2) => OrphanedPhaseCause::Unknown(
+                "no record of it is left, but a completed reset writes this phase again".into(),
+            ),
+            Ok(_) => OrphanedPhaseCause::Emptied,
+            Err(error) => {
+                OrphanedPhaseCause::Unknown(format!("its records could not be read: {error}"))
+            }
+        }
     }
 
     pub fn current_forest_phase_root(&self, shard_id: &[u8], phase_idx: usize) -> Result<[u8; 32]> {

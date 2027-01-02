@@ -27,11 +27,11 @@
 //! - Without `--adopt-commit` nothing is written: the root is pulled into
 //!   memory and every record and phase that would change is listed.
 //! - With it, the store is opened for writing (refused while its node runs,
-//!   which holds the lock) and pulled into directly, once. Head markers an old
-//!   reset left on emptied phases are dropped first (the sync's strict root
-//!   read refuses them), and afterwards every phase is checked against the
-//!   peer. A pull that stops part way is safe to rerun: installs are atomic
-//!   chunks and the rerun resumes.
+//!   which holds the lock) and pulled into directly, once. Head markers of
+//!   phases an old reset emptied, or whose tree was lost, are dropped first
+//!   (the sync's strict root read refuses them), and afterwards every phase is
+//!   checked against the peer. A pull that stops part way is safe to rerun:
+//!   installs are atomic chunks and the rerun resumes.
 
 #[cfg(test)]
 #[path = "adopt_prover_root_tests.rs"]
@@ -147,7 +147,8 @@ async fn adopt(
         );
     }
     for (phase, version) in &orphaned {
-        println!("        phase {phase}: head marker names version {version}, whose tree an old reset emptied (the sync refuses it; --adopt-commit drops it)");
+        let cause = local.orphaned_phase_cause(&PROVER_SHARD, *phase);
+        println!("        phase {phase}: head marker names version {version} without a tree: {cause} (the sync refuses the marker; --adopt-commit drops it)");
     }
 
     // What the peer holds: the target's frame, and each phase's head.
