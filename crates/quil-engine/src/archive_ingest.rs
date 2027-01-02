@@ -9203,7 +9203,7 @@ pub(crate) mod tests {
                 .collect()
         };
         let proof = shard_header_proof(filter, number);
-        hold_back_unavailable_shard_proofs(vec![proof.clone()], &available, None, 256).ready
+        hold_back_unavailable_shard_proofs(vec![proof.clone()], &available, None, Some(256)).ready
             == vec![proof]
     }
 

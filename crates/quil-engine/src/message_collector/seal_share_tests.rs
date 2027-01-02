@@ -68,11 +68,16 @@ fn header(addr: u8) -> Vec<u8> {
 
 /// A shard frame header for shard `addr` with `output` bytes of output.
 fn sized_header(addr: u8, output: usize) -> Vec<u8> {
+    sized_header_at(vec![addr; 32], output)
+}
+
+/// A shard frame header for the shard at `address`.
+fn sized_header_at(address: Vec<u8>, output: usize) -> Vec<u8> {
     let header = FrameHeader {
-        address: vec![addr; 32],
         frame_number: 1,
         global_frame_number: ANCHOR,
-        output: vec![addr; output],
+        output: vec![address[0]; output],
+        address,
         ..Default::default()
     };
     bundle(TYPE_FRAME_HEADER, header.to_canonical_bytes().unwrap())
@@ -117,6 +122,49 @@ fn a_global_proposal_carries_eight_mib_of_storage_epoch_proofs_beside_shard_proo
         headers_taken >= 4,
         "seal-share floor: the proposal carried {headers_taken} shard headers of 1 MiB, under the shard floor of 4 MiB"
     );
+}
+
+/// While other messages fill the rest of a GLOBAL proposal, the shard
+/// proofs' floor (4 MiB of 12) carries 314 shard headers of 11,500 bytes,
+/// about what one weighs on mainnet, and binds at 365: it holds 364.
+#[test]
+fn the_shard_floor_carries_314_headers_beside_a_full_proposal() {
+    const HEADER: usize = 11_500;
+    let bare = sized_header_at(vec![0; 32], 0).len();
+    let carried = |shards: u16| {
+        let mc = MessageCollector::new();
+        let others: Vec<Vec<u8>> = (0..1_200u32)
+            .map(|n| [b"other".as_slice(), &n.to_be_bytes(), &[0x55; 9_000]].concat())
+            .collect();
+        let headers: Vec<Vec<u8>> = (0..shards)
+            .map(|k| {
+                let mut address = vec![0x77; 32];
+                address[..2].copy_from_slice(&k.to_be_bytes());
+                sized_header_at(address, HEADER - bare)
+            })
+            .collect();
+        for message in others.iter().chain(&headers) {
+            assert!(mc.add_message(1, message.clone()));
+        }
+        assert!(headers.iter().all(|header| header.len() == HEADER));
+        let taken = mc
+            .snapshot_for_proposal(1, PROPOSAL, 100_000, Some(FRAME), &[])
+            .unwrap();
+        let (others, headers) = counted(&taken, &others, &headers);
+        let bytes: usize = taken.iter().map(|(data, _)| data.len()).sum();
+        eprintln!("REACH shard-floor shards={shards} others={others} headers={headers}");
+        assert!(
+            PROPOSAL - bytes < HEADER,
+            "premise: the proposal is full, {bytes} bytes"
+        );
+        headers
+    };
+    let held = carried(314);
+    assert_eq!(
+        held, 314,
+        "shard-floor: the proposal carried {held} of 314 shard headers beside other messages"
+    );
+    assert_eq!(carried(365), 364, "the floor binds at 365 shards");
 }
 
 /// The proposal line counts the storage epoch proofs a GLOBAL proposal

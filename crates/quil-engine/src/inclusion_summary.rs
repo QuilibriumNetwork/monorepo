@@ -117,6 +117,8 @@ struct Window {
     held_back: u64,
     deferred: u64,
     largest_deferred: u64,
+    /// The application frame budget of the last proposal.
+    app_frame_budget: u64,
     unavailable: u64,
     first_held_back: Option<(Vec<u8>, u64)>,
     recovered: u64,
@@ -543,6 +545,7 @@ pub(crate) fn note_budget(
 ) {
     with_state(|state| {
         state.waits.observe(frame, shards);
+        state.window.app_frame_budget = budget;
         let waits = &state.waits;
         let Some(furthest) = furthest.filter(|_| deferred > 0) else {
             if let Some(relief) = state.relief.take() {
@@ -758,6 +761,7 @@ impl State {
                     tips_held_back = w.held_back,
                     first_held_back_shard = %held_back_shard,
                     first_held_back_frame = held_back_frame,
+                    app_frame_budget = w.app_frame_budget,
                     tips_deferred_by_budget = w.deferred,
                     largest_deferred_gap = w.largest_deferred,
                     budget_furthest_carried = w.relief_carries,
@@ -795,7 +799,7 @@ impl State {
                     prefetch_asked = %prefetch.named(),
                     "application shard inclusion summary: shard tips (headers) this archive's GLOBAL proposals \
                      carried, held back because this archive lacks application frame bodies executing them needs, \
-                     or deferred by the application frame budget, and the shards furthest behind carried beyond \
+                     or deferred by the application frame budget (the last proposal's), and the shards furthest behind carried beyond \
                      it; shards whose headers wait further behind than \
                      the frame buffer; GLOBAL execution lease holds; shards with frame gaps the ingest asked for. \
                      Frames whose bodies the ingest asked for, per path: gap; held_back, below a header these \
@@ -1142,6 +1146,23 @@ mod tests {
             asked.named(),
             "aa000007:5,aa000002:3,aa000000:1,aa000001:1,aa000003:1",
             "most frames first, then by address; a shard past the bound is counted, not named"
+        );
+    }
+
+    /// The summary line names the application frame budget of the last
+    /// proposal.
+    #[test]
+    fn the_summary_names_the_application_frame_budget_used() {
+        let log = crate::frame_materializer::tests::logged(|| {
+            for (frame, budget) in [(10, 256), (11, 628)] {
+                note_proposal(frame, 1, 1, 0, None, 0, 0);
+                note_budget(frame, budget, &[shard(1, frame)], None, 0);
+            }
+            roll_now();
+        });
+        assert!(
+            log.contains("app_frame_budget=628 "),
+            "budget-line: the summary names no budget of 628: {log}"
         );
     }
 
