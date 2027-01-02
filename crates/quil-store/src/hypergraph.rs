@@ -2315,6 +2315,10 @@ mod retention_tests;
 mod retention_record_tests;
 
 #[cfg(test)]
+#[path = "hypergraph_retention_seek_tests.rs"]
+mod retention_seek_tests;
+
+#[cfg(test)]
 #[path = "hypergraph_orphaned_head_tests.rs"]
 mod orphaned_head_tests;
 

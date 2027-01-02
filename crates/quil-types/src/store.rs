@@ -1769,7 +1769,8 @@ pub trait HypergraphStore: Send + Sync {
     /// The vertices of one blob keyspace of a [`Self::retention_plan`] that
     /// hold a version below their newest one at or below `watermark`, read
     /// without any lock, until about `budget` such versions are found
-    /// (decremented). Returns them in key order and the keys read.
+    /// (decremented). Returns them in key order, each followed by the oldest
+    /// version it holds (8 bytes, big-endian), and the keys read.
     fn retention_blob_candidates(
         &self,
         _keyspace: &RetentionKeyspace,
@@ -1798,8 +1799,10 @@ pub trait HypergraphStore: Send + Sync {
     /// as the store holds them now, at most `budget` (decremented). The
     /// watermark must come from a [`Self::retention_replan`] under the same
     /// commit lock. Once `stop` says so, checked after each vertex (at least
-    /// one is judged), the rest are left for a later call. Returns the number
-    /// staged and the number of `vertices` judged.
+    /// one is judged), the rest are left for a later call. A vertex followed by
+    /// its oldest version, as [`Self::retention_blob_candidates`] returns it, is
+    /// read from there on, not over the versions deleted before. Returns the
+    /// number staged and the number of `vertices` judged.
     fn retention_prune_vertices(
         &self,
         _txn: &dyn Transaction,

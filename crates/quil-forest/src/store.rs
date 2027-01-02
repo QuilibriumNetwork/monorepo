@@ -298,6 +298,9 @@ const SEED_BATCH: usize = 65_536;
 /// backlog in memory at once.
 const PRUNE_BATCH: usize = 16_384;
 
+/// A leaf key hash holding superseded values, with the oldest version it holds.
+pub type SupersededKey = ([u8; 32], Version);
+
 /// A store that can memoize per-node subtree size sums (the [`TAG_SIZE`]
 /// side column). Split from [`TreeReader`] so the generic
 /// [`crate::subtree_size`] / [`crate::node_size_sum`] walkers work over both
@@ -995,6 +998,21 @@ impl RocksTreeStore {
         self.prune_batch_until(min_readable_version, from, batch_records, &|| false)
     }
 
+    /// Where this tree's stale records start now: the first one's key, or the
+    /// end of their range without one. Deleted records wait for a compaction,
+    /// and a seek from the start of the range steps over all of them; a caller
+    /// that holds a lock for [`Self::prune_batch_until`] finds the start here
+    /// before it takes the lock. Leaves the block cache alone.
+    pub fn first_stale_record(&self) -> Result<Vec<u8>> {
+        let (lo, hi) = self.stale_scan_bounds();
+        let mut options = rocksdb::ReadOptions::default();
+        options.fill_cache(false);
+        let mut it = self.db.iterator(&lo, &hi, options)?;
+        it.seek(&lo)?;
+        let first = it.valid().then(|| it.key().map(<[u8]>::to_vec)).flatten();
+        Ok(first.unwrap_or(hi))
+    }
+
     /// [`Self::prune_batch`], also ending the batch early once `stop` says so,
     /// checked after each record collected (at least one record goes): a
     /// caller holding a lock others wait for bounds its hold by one record.
@@ -1256,21 +1274,22 @@ impl RocksTreeStore {
     /// above the watermark have none. One sweep that leaves the block cache
     /// alone and deletes nothing, so it needs no lock; it stops once about
     /// `budget` such values are found (decremented), and only a completely
-    /// read key is judged. Returns the key hashes in key order and the value
-    /// records read; [`Self::prune_values_of`] deletes.
+    /// read key is judged. Returns the key hashes in key order, each with the
+    /// oldest version it holds, and the value records read;
+    /// [`Self::prune_values_of`] deletes.
     pub fn value_prune_candidates(
         &self,
         min_readable_version: Version,
         budget: &mut usize,
-    ) -> Result<(Vec<[u8; 32]>, usize)> {
+    ) -> Result<(Vec<SupersededKey>, usize)> {
         let khs = self.prefix.len() + 1;
         // A failed scan's candidates are lost, so it spends nothing.
         let mut left = *budget;
-        let mut candidates: Vec<[u8; 32]> = Vec::new();
+        let mut candidates: Vec<SupersededKey> = Vec::new();
         let mut read = 0usize;
         let judge = |group: Option<[u8; 32]>,
                      versions: &mut Vec<Version>,
-                     candidates: &mut Vec<[u8; 32]>,
+                     candidates: &mut Vec<SupersededKey>,
                      budget: &mut usize| {
             let floor = versions
                 .iter()
@@ -1278,8 +1297,8 @@ impl RocksTreeStore {
                 .filter(|v| *v <= min_readable_version)
                 .max();
             let doomed = floor.map_or(0, |floor| versions.iter().filter(|v| **v < floor).count());
-            if let (Some(group), true) = (group, doomed > 0) {
-                candidates.push(group);
+            if let (Some(group), Some(oldest), true) = (group, versions.first(), doomed > 0) {
+                candidates.push((group, *oldest));
                 *budget = budget.saturating_sub(doomed);
             }
             versions.clear();
@@ -1312,70 +1331,61 @@ impl RocksTreeStore {
         Ok((candidates, read))
     }
 
-    /// Delete the values of `key_hashes` that no read at a version
+    /// Delete the values of `keys` that no read at a version
     /// `>= min_readable_version` can return (see
     /// [`Self::value_prune_candidates`]), as the store holds them now, at most
     /// `budget` (decremented). Only sound at the same watermark
     /// [`ForestStore::prune`] uses, which the caller derives from the tree's
     /// retention history under the lock that orders its commits. Once `stop`
     /// says so, checked after each key (at least one is judged), the rest are
-    /// left for a later call. Returns the number deleted and the number of
-    /// `key_hashes` judged.
+    /// left for a later call. Each key is read from the oldest version the scan
+    /// found to the one that stays, never over the versions deleted before or
+    /// into the next key's. Returns the number deleted and the number of `keys`
+    /// judged.
     pub fn prune_values_of(
         &self,
         min_readable_version: Version,
-        key_hashes: &[[u8; 32]],
+        keys: &[SupersededKey],
         budget: &mut usize,
         stop: &dyn Fn() -> bool,
     ) -> Result<(usize, usize)> {
         let mut doomed: Vec<Vec<u8>> = Vec::new();
         let mut judged = 0usize;
         // One iterator over the span of the keys, sought to each in turn.
-        let (Some(first), Some(last)) = (key_hashes.iter().min(), key_hashes.iter().max()) else {
+        let (Some(first), Some(last)) = (keys.iter().min(), keys.iter().max()) else {
             return Ok((0, 0));
         };
-        let lower = self.value_prefix(&KeyHash(*first));
-        let mut upper = self.value_prefix(&KeyHash(*last));
+        let lower = self.value_prefix(&KeyHash(first.0));
+        let mut upper = self.value_prefix(&KeyHash(last.0));
         upper.extend_from_slice(&[0xff; 8]);
         upper.push(0);
         let mut it = self
             .db
             .iterator(&lower, &upper, rocksdb::ReadOptions::default())?;
-        for key_hash in key_hashes {
+        for (key_hash, oldest) in keys {
             if *budget == 0 || (judged > 0 && stop()) {
                 break;
             }
             judged += 1;
             let vp = self.value_prefix(&KeyHash(*key_hash));
-            let mut versions: Vec<(Version, Vec<u8>)> = Vec::new();
-            it.seek(&vp)?;
-            while it.valid() {
+            let at = |version: Version| [vp.as_slice(), &version.to_be_bytes()].concat();
+            // The newest version at or below the watermark stays.
+            it.seek_for_prev(&at(min_readable_version))?;
+            let floor = match it.key() {
+                Some(k) if it.valid() && k.starts_with(&vp) => k.to_vec(),
+                _ => continue,
+            };
+            it.seek(&at(*oldest))?;
+            while it.valid() && *budget > 0 {
                 let k = match it.key() {
-                    Some(k) if k.starts_with(&vp) => k,
+                    Some(k) if k < floor.as_slice() => k,
                     _ => break,
                 };
                 if k.len() == vp.len() + 8 {
-                    versions.push((
-                        Version::from_be_bytes(k[vp.len()..].try_into().unwrap()),
-                        k.to_vec(),
-                    ));
+                    doomed.push(k.to_vec());
+                    *budget -= 1;
                 }
                 it.next()?;
-            }
-            let Some(floor) = versions
-                .iter()
-                .map(|(v, _)| *v)
-                .filter(|v| *v <= min_readable_version)
-                .max()
-            else {
-                continue;
-            };
-            for (_, key) in versions.iter().filter(|(v, _)| *v < floor) {
-                if *budget == 0 {
-                    break;
-                }
-                doomed.push(key.clone());
-                *budget -= 1;
             }
         }
         drop(it);

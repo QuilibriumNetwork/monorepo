@@ -678,7 +678,7 @@ fn stopped_prune(
         }
     }
     if values {
-        let keys = [0x11, 0x12, 0x21, 0x22].map(|leaf| inside(leaf).data_address);
+        let keys = [0x11, 0x12, 0x21, 0x22].map(|leaf| (inside(leaf).data_address, 0));
         let mut budget = usize::MAX;
         let (deleted, _) = forest
             .prune_shard_phase_values_of(&APP, adds, head, &keys, &mut budget, &|| false)
@@ -809,7 +809,7 @@ async fn a_shard_of_one_leaf_whose_value_was_pruned_comes_from_an_archive() {
     let (head, _) = local.serve_forest_head(&APP, 0).unwrap();
     let forest = quil_forest::Forest::with_namespace(store.inner(), quil_store::FOREST_NAMESPACE);
     let adds = quil_forest::PHASES[0];
-    let key = [inside(0x11).data_address];
+    let key = [(inside(0x11).data_address, 0)];
     let mut budget = usize::MAX;
     let (deleted, _) = forest
         .prune_shard_phase_values_of(&APP, adds, head, &key, &mut budget, &|| false)
