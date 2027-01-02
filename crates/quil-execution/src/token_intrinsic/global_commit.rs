@@ -403,13 +403,24 @@ pub fn is_decided(
     application: &[u8; 32],
     tx_id: &[u8; 32],
 ) -> Result<bool> {
+    Ok(committed(state, application, tx_id)?.is_some())
+}
+
+/// Whether the global commit committed operation `tx_id` of `application`
+/// (`true`) or rejected it (`false`); `None` while it decided neither. One
+/// record read.
+pub fn committed(
+    state: &HypergraphState,
+    application: &[u8; 32],
+    tx_id: &[u8; 32],
+) -> Result<Option<bool>> {
     Ok(read(
         state,
         &decision_address(application, tx_id)?,
         KIND_DECISION,
         &[&[0]],
     )?
-    .is_some())
+    .map(|fields| fields[0] == [1]))
 }
 
 /// A consumption record's fields: the operation that consumed its marker.

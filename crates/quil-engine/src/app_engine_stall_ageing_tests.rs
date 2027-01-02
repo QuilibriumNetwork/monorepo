@@ -371,6 +371,17 @@ fn line_of_leaving(
 }
 
 fn line_over(rig: &Rig, bundles: &[Vec<u8>], ranks: std::ops::RangeInclusive<u64>) -> String {
+    let mut lines = lines_of_turns(rig, bundles, ranks);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    lines.remove(0)
+}
+
+/// The lines over the turns of `ranks`, by whose end `bundles` left by age.
+fn lines_of_turns(
+    rig: &Rig,
+    bundles: &[Vec<u8>],
+    ranks: std::ops::RangeInclusive<u64>,
+) -> Vec<String> {
     let logs = crate::outage::test_logs::CapturedLogs::default();
     let _guard = logs.install();
     for rank in ranks {
@@ -380,9 +391,14 @@ fn line_over(rig: &Rig, bundles: &[Vec<u8>], ranks: std::ops::RangeInclusive<u64
         bundles.iter().all(|data| !holds(rig, data)),
         "setup: they left by age"
     );
-    let mut lines = aged_lines(&logs);
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    lines.remove(0)
+    aged_lines(&logs)
+}
+
+/// Move every shard's last lines `by` into the past.
+fn rewind_lines(by: std::time::Duration) {
+    for out in AGED_OUT.lock().unwrap().values_mut() {
+        out.rewind(by);
+    }
 }
 
 fn name(data: &[u8]) -> String {
@@ -474,6 +490,13 @@ async fn a_warning_names_only_this_shards_bundles() {
 /// Record in the rig's GLOBAL state that GLOBAL committed each of `bundles`,
 /// all [`leaving_by_age`]'s, so of one operation each.
 fn decide_globally(rig: &Rig, bundles: &[Vec<u8>]) {
+    record_globally(rig, bundles, true);
+}
+
+/// [`decide_globally`], or, unless `commits`, that GLOBAL rejected them, for a
+/// context that is not the one an earlier commit gave the application: none of
+/// their coins is spent.
+fn record_globally(rig: &Rig, bundles: &[Vec<u8>], commits: bool) {
     use quil_execution::{
         message_envelope::CanonicalMessageBundle, token_intrinsic::global_commit,
     };
@@ -495,7 +518,7 @@ fn decide_globally(rig: &Rig, bundles: &[Vec<u8>]) {
                 kind: quil_execution::token_engine::TYPE_LATTICE_TRANSACTION,
                 tx_id,
                 source_frame: 5,
-                context: [8; 32],
+                context: if commits { [8; 32] } else { [99; 32] },
                 root_digest: None,
                 consumptions: vec![tx_id],
                 outputs: vec![output],
@@ -507,19 +530,20 @@ fn decide_globally(rig: &Rig, bundles: &[Vec<u8>]) {
             quil_types::execution::ShardPath::WHOLE,
         )
         .unwrap();
-        assert!(
+        assert_eq!(
             matches!(outcome, global_commit::Outcome::Committed { .. }),
+            commits,
             "setup: {outcome:?}"
         );
     }
     state.commit().unwrap();
     state.abort();
+    let exec = rig.engine.execution_engine.as_ref().unwrap();
     assert!(
         bundles.iter().all(|data| {
-            quil_execution::ExecutionEngineManager::decided_globally(
-                crdt.clone(),
-                &application,
-                &canonical_app_message(data),
+            matches!(
+                exec.commit_outlook(&crdt, &application, &canonical_app_message(data)),
+                quil_execution::manager::CommitOutlook::Settled(_)
             )
         }),
         "setup: GLOBAL decided them"
@@ -530,11 +554,182 @@ fn decide_globally(rig: &Rig, bundles: &[Vec<u8>]) {
 /// decided `decided` before it: a turn before the last one would drop those
 /// without a line.
 fn line_after_deciding(rig: &mut Rig, bundles: &[Vec<u8>], decided: &[Vec<u8>]) -> String {
+    line_after(rig, bundles, |rig| decide_globally(rig, decided))
+}
+
+/// [`line_after_deciding`], with `decide` what GLOBAL decides.
+fn line_after(rig: &mut Rig, bundles: &[Vec<u8>], decide: impl FnOnce(&Rig)) -> String {
     deliver(rig, bundles, b"relay");
     verify_all(rig, bundles);
     backdate(rig, ROUTED_FALLBACK);
-    decide_globally(rig, decided);
+    decide(rig);
     line_over(rig, bundles, 12..=12)
+}
+
+/// The line is routine and counts `committed` and `rejected` apart.
+fn assert_decided(line: &str, committed: usize, rejected: usize) {
+    assert!(line.contains("INFO"), "DECIDED BUNDLE WARNED: {line}");
+    let counts =
+        format!(" verified=0 committed={committed} rejected={rejected} verified_elsewhere=0 ");
+    assert!(
+        line.contains(&counts),
+        "REJECTED-AS-COMMITTED: not{counts}in {line}"
+    );
+}
+
+/// An operation GLOBAL rejected spent nothing, so its bundle is not counted
+/// with the committed ones and the line says what its sender can do.
+#[tokio::test]
+async fn a_rejected_bundle_leaving_by_age_is_not_counted_as_committed() {
+    let mut rig = two_shard_rig();
+    let bundles = leaving_by_age(false, 3);
+    let (committed, rejected) = bundles.split_at(1);
+    let line = line_after(&mut rig, &bundles, |rig| {
+        decide_globally(rig, committed);
+        record_globally(rig, rejected, false);
+    });
+    assert_decided(&line, 1, 2);
+    assert!(
+        line.contains("send it only after the wallet shows its coins unspent"),
+        "{line}"
+    );
+}
+
+/// Record in the rig's GLOBAL state that GLOBAL committed operation `tx_id`,
+/// or `operation` itself without one, spending the coins `operation` names.
+fn spend_globally(rig: &Rig, operation: &[u8], tx_id: Option<[u8; 32]>) {
+    use quil_execution::token_intrinsic::{global_commit, spend_entries};
+    let application = quil_execution::domains::QUIL_TOKEN;
+    let kind = quil_execution::token_engine::TYPE_LATTICE_TRANSACTION;
+    let needs = spend_entries::commit_needs(&application, kind, operation).unwrap();
+    let crdt = rig.engine.execution_engine.as_ref().unwrap().crdt();
+    let state = quil_execution::hypergraph_state::HypergraphState::new(crdt);
+    let outcome = global_commit::commit_entry(
+        &state,
+        100,
+        &application,
+        &global_commit::SpendEntry {
+            kind,
+            tx_id: tx_id.unwrap_or_else(|| global_commit::tx_id(operation)),
+            source_frame: 5,
+            context: needs.context,
+            root_digest: None,
+            consumptions: needs.consumptions,
+            outputs: vec![[8; 32]],
+            escrow_create: None,
+            escrow_claim: None,
+            fee: 2,
+            settlement: None,
+        },
+        quil_types::execution::ShardPath::WHOLE,
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, global_commit::Outcome::Committed { .. }),
+        "setup: {outcome:?}"
+    );
+    state.commit().unwrap();
+    state.abort();
+}
+
+/// Nor is one GLOBAL has not decided and can only reject, as another
+/// operation spent its coin.
+#[tokio::test]
+async fn a_bundle_global_can_only_reject_is_not_counted_as_committed() {
+    let mut rig = two_shard_rig();
+    let operation = junk_transfer(UNKNOWN_ROOT, 1, 40);
+    let bundles = vec![bundle(vec![operation.clone()])];
+    let line = line_after(&mut rig, &bundles, |rig| {
+        spend_globally(rig, &operation, Some([7; 32]))
+    });
+    assert_decided(&line, 0, 1);
+}
+
+/// A committed operation spent its own coins: that decides nothing about the
+/// one beside it, which is lost.
+#[tokio::test]
+async fn a_bundle_with_one_operation_undecided_warns() {
+    let mut rig = two_shard_rig();
+    let [committed, open] = [1, 2].map(|n| junk_transfer(UNKNOWN_ROOT, n, 40));
+    let bundles = vec![bundle(vec![committed.clone(), open])];
+    let line = line_after(&mut rig, &bundles, |rig| {
+        spend_globally(rig, &committed, None)
+    });
+    assert_warns(&line, &bundles, 0);
+}
+
+const SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Deliver `bundles`, verified, and return the lines over the turns of
+/// `ranks`, in which they leave by age.
+fn lines_of_leaving(
+    rig: &mut Rig,
+    bundles: &[Vec<u8>],
+    ranks: std::ops::RangeInclusive<u64>,
+) -> Vec<String> {
+    deliver(rig, bundles, b"relay");
+    verify_all(rig, bundles);
+    lines_of_turns(rig, bundles, ranks)
+}
+
+/// A routine line holds back no loss.
+#[tokio::test]
+async fn a_verified_loss_a_second_after_a_routine_line_warns() {
+    let mut rig = two_shard_rig();
+    let junk = vec![vec![0xa5; 4096]];
+    deliver(&mut rig, &junk, b"relay");
+    let routine = line_over(&rig, &junk, 1..=12);
+    assert!(routine.contains("INFO"), "setup: {routine}");
+    rewind_lines(SECOND);
+    let own = leaving_by_age(false, 1);
+    let lines = lines_of_leaving(&mut rig, &own, 13..=24);
+    assert_eq!(
+        lines.len(),
+        1,
+        "LOSS-HELD-BY-ROUTINE: a verified loss 1 s after a routine line printed {lines:?}"
+    );
+    assert_warns(&lines[0], &own, 0);
+}
+
+/// Losses repeat at most once per interval; the next line counts and names
+/// those held back.
+#[tokio::test]
+async fn a_second_verified_loss_within_the_interval_is_in_the_next_line() {
+    let mut rig = two_shard_rig();
+    let own = leaving_by_age(false, 3);
+    let lines = lines_of_leaving(&mut rig, &own[..1], 1..=12);
+    assert_eq!(lines.len(), 1, "setup: {lines:?}");
+    rewind_lines(SECOND);
+    let lines = lines_of_leaving(&mut rig, &own[1..2], 13..=24);
+    assert!(
+        lines.is_empty(),
+        "LOSS-UNBOUNDED: a second warning within the interval: {lines:?}"
+    );
+    rewind_lines(AGED_OUT_LOG_EVERY);
+    let lines = lines_of_leaving(&mut rig, &own[2..], 36..=36);
+    let both = lines.len() == 1 && lines[0].contains(" verified=2 ");
+    assert!(both, "HELD-LOSS-UNCOUNTED: {lines:?}");
+    assert_warns(&lines[0], &own[1..], 0);
+}
+
+/// A loss held back prints once its interval passed, though nothing more
+/// leaves.
+#[tokio::test]
+async fn a_held_back_verified_loss_prints_though_nothing_more_leaves() {
+    let mut rig = two_shard_rig();
+    let own = leaving_by_age(false, 2);
+    let lines = lines_of_leaving(&mut rig, &own[..1], 1..=12);
+    assert_eq!(lines.len(), 1, "setup: {lines:?}");
+    let lines = lines_of_leaving(&mut rig, &own[1..], 13..=24);
+    assert!(lines.is_empty(), "setup: {lines:?}");
+    rewind_lines(AGED_OUT_LOG_EVERY);
+    let lines = lines_of_turns(&rig, &own, 25..=26);
+    assert_eq!(
+        lines.len(),
+        1,
+        "HELD-LOSS-UNPRINTED: a held back loss printed {lines:?}"
+    );
+    assert_warns(&lines[0], &own[1..], 0);
 }
 
 /// GLOBAL decided it from another shard's frame: this copy leaving loses
@@ -544,12 +739,8 @@ async fn a_bundle_global_decided_leaving_by_age_is_only_counted() {
     let mut rig = two_shard_rig();
     let bundles = [leaving_by_age(true, 1), leaving_by_age(false, 1)].concat();
     let line = line_after_deciding(&mut rig, &bundles, &bundles);
-    assert!(line.contains("INFO"), "DECIDED BUNDLE WARNED: {line}");
-    assert!(
-        line.contains(" verified=0 decided=2 verified_elsewhere=0 "),
-        "{line}"
-    );
-    assert!(line.contains("GLOBAL already decided"), "{line}");
+    assert_decided(&line, 2, 0);
+    assert!(line.contains("GLOBAL already committed"), "{line}");
     for data in &bundles {
         assert!(!line.contains(&name(data)), "{line}");
     }
@@ -563,7 +754,7 @@ async fn a_bundle_global_has_not_decided_warns_after_its_turn_came() {
     decide_globally(&rig, &unrelated);
     let line = line_after_deciding(&mut rig, &other, &[]);
     assert_warns(&line, &other, 0);
-    assert!(line.contains(" decided=0 "), "{line}");
+    assert!(line.contains(" committed=0 "), "{line}");
 }
 
 /// Without GLOBAL state nothing says a bundle is decided, so it warns.
@@ -574,7 +765,7 @@ async fn without_global_state_a_decided_bundle_warns() {
     let other = leaving_by_age(true, 1);
     let line = line_after_deciding(&mut rig, &other, &other);
     assert_warns(&line, &other, 0);
-    assert!(line.contains(" decided=0 "), "{line}");
+    assert!(line.contains(" committed=0 "), "{line}");
 }
 
 /// Of a mix the warning names only what GLOBAL has not decided.
@@ -585,7 +776,7 @@ async fn a_warning_names_only_bundles_global_has_not_decided() {
     let (decided, open) = mix.split_at(3);
     let line = line_after_deciding(&mut rig, &mix, decided);
     assert_warns(&line, open, 0);
-    assert!(line.contains(" decided=3 "), "{line}");
+    assert!(line.contains(" committed=3 "), "{line}");
     for data in decided {
         assert!(!line.contains(&name(data)), "DECIDED NAMED: {line}");
     }
