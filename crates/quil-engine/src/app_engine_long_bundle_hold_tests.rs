@@ -582,7 +582,21 @@ async fn a_carried_long_bundle_is_reported_with_its_age_and_verdict() {
     set_batch_shield_frame_for_thread(Some(0));
     let lines = super::tests::capture_lines(tracing::Level::INFO);
     let named = |data: &[u8]| format!("bundle={}", hex::encode(&key(data)[..4]));
-    let reports = |of: &str, age: u64, verdict: &str| {
+    let reports = |of: &str, age: u64, hold: u64, carries: Option<u32>, verdict: &str| {
+        for field in [
+            "turn_secs=0 ".into(),
+            format!("hold_secs={hold} "),
+            "shards=".into(),
+        ] {
+            assert!(of.contains(&field), "CARRIED LINE WITHOUT {field}: {of}");
+        }
+        let counted = carries.map(|carries| format!("carries={carries} "));
+        assert_eq!(
+            of.contains("carries="),
+            counted.is_some(),
+            "counted with a proof worker only: {of}"
+        );
+        assert!(counted.is_none_or(|counted| of.contains(&counted)), "{of}");
         assert!(of.contains(&format!("verdict=\"{verdict}\"")), "{of}");
         let secs = |secs: u64| of.contains(&format!("age_secs={secs} "));
         assert!((age..age + 10).any(secs), "{of}");
@@ -598,7 +612,8 @@ async fn a_carried_long_bundle_is_reported_with_its_age_and_verdict() {
         aged(&verified, &data, age);
         lines.lock().unwrap().clear();
         assert!(carried_at(&verified, rank).contains(&key(&data)));
-        reports(&line(&lines, &[CARRIED, &named(&data)]), age, verdict);
+        let of = line(&lines, &[CARRIED, &named(&data)]);
+        reports(&of, age, HOLD, Some(1), verdict);
     }
     let mut unverified = rig(half(true), Proofs::Unconfigured);
     committee(&unverified, 19);
@@ -607,7 +622,8 @@ async fn a_carried_long_bundle_is_reported_with_its_age_and_verdict() {
     aged(&unverified, &data, BOUND + 20);
     lines.lock().unwrap().clear();
     assert_eq!(carried_at(&unverified, 1), vec![key(&data)]);
-    reports(&line(&lines, &[CARRIED]), BOUND + 20, "no_worker");
+    let of = line(&lines, &[CARRIED]);
+    reports(&of, BOUND + 20, BOUND, None, "no_worker");
     // No proposal carries one it could have verified and did not; the line
     // would say so.
     let (choices, _) = LongHolds::default().turn(
@@ -622,7 +638,13 @@ async fn a_carried_long_bundle_is_reported_with_its_age_and_verdict() {
         COMMITTEE_HOLD,
         Instant::now(),
     );
-    note_long_carried(&[1], 5, &[7; 32], None, choices[0].verdict);
+    let carried = LongCarried {
+        age: None,
+        verdict: choices[0].verdict,
+        shards: 1,
+        counted: false,
+    };
+    note_long_carried(&[1], 5, &[7; 32], &carried);
     let of = line(&lines, &[CARRIED, "verdict=\"not_queued\""]);
     assert!(!of.contains("age_secs"), "an unknown age is left out: {of}");
     set_batch_shield_frame_for_thread(None);
@@ -739,6 +761,154 @@ fn a_proposed_long_bundle_pauses_longer_each_time() {
     );
 }
 
+/// A later proposal of a long bundle counts once, however often it is
+/// checked, and tells how long ago the first was. A shard remembers a bounded
+/// number of bundles.
+#[test]
+fn a_proposal_of_a_long_bundle_is_counted_once() {
+    let start = Instant::now();
+    let at = |secs: u64| start + Duration::from_secs(secs);
+    let mut holds = LongHolds::default();
+    let mut count = |rank: u64, secs: u64| {
+        let proposed = holds.note_proposed(&[1; 4], [1; 32], rank, at(secs));
+        proposed.map(|seen| (seen.count, at(secs).duration_since(seen.first).as_secs()))
+    };
+    assert_eq!(count(5, 0), Some((1, 0)));
+    assert_eq!(count(5, 3), None, "the same proposal, checked again");
+    assert_eq!(count(9, 70), Some((2, 70)));
+    assert_eq!(count(7, 71), None, "an earlier proposal, checked late");
+    assert_eq!(count(12, 300), Some((3, 300)));
+    for n in 0..=PAUSES_PER_SHARD as u64 {
+        let mut digest = [2; 32];
+        digest[..8].copy_from_slice(&n.to_be_bytes());
+        assert!(holds.note_proposed(&[1; 4], digest, 20, at(301)).is_some());
+    }
+    assert_eq!(holds.proposed.len(), PAUSES_PER_SHARD, "UNBOUNDED");
+}
+
+/// A member that does not lead counts what it sees proposed: one node's log
+/// tells the first proposals seen and how many of them failed, and a repeated
+/// one has one line with the age of the first.
+#[tokio::test]
+async fn a_member_that_does_not_lead_reports_a_long_bundle_proposed_again() {
+    const AGAIN: &str = "a proposal carries long confidential bundles proposed before";
+    set_batch_shield_frame_for_thread(Some(0));
+    let lines = super::tests::capture_lines(tracing::Level::INFO);
+    let mut rig = rig(half(false), Proofs::Busy);
+    committee(&rig, 19);
+    let data = long_shield(&mut rig, b"AGAIN");
+    let ready = build_readiness_check(
+        rig.engine.execution_engine.clone().unwrap(),
+        rig.leader.app_address.clone(),
+        rig.leader.filter.clone(),
+        Some(rig.collector.clone()),
+    );
+    let proposed = |rank: u64| {
+        let mut frame = frame_of(&rig, std::slice::from_ref(&data));
+        frame.header.as_mut().unwrap().rank = rank;
+        assert!(ready(&frame).is_err(), "setup: it has no verdict");
+        let stats = crate::admission_verify::global().stats();
+        (stats.first_carries, stats.first_carries_failed)
+    };
+    let said = || String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+    assert_eq!(proposed(4), (1, 0), "FIRST CARRY NOT COUNTED");
+    assert_eq!(proposed(4), (1, 0), "a proposal checked again");
+    assert!(!said().contains(AGAIN), "nothing was repeated");
+    assert_eq!(
+        proposed(5),
+        (1, 1),
+        "REPEAT NOT COUNTED: on a member that does not lead"
+    );
+    let of = line(&lines, &[AGAIN]);
+    let bundle = format!(
+        "bundles=\"{} proposal 2, first ",
+        hex::encode(&key(&data)[..4])
+    );
+    for field in [
+        "rank=5",
+        "repeated=1",
+        "first_failed=1",
+        "first_age_secs=",
+        &bundle,
+    ] {
+        assert!(of.contains(field), "REPEAT LINE WITHOUT {field}: {of}");
+    }
+    assert_eq!(proposed(6), (1, 1), "only its first proposal is a first");
+    set_batch_shield_frame_for_thread(None);
+}
+
+/// A long bundle that arrives on a shard is reported when its check here
+/// ends, and its refusals by the proof worker are counted from the worker to
+/// the queue.
+#[tokio::test]
+async fn an_arriving_long_bundles_check_is_followed_to_its_end() {
+    const ENDED: &str = "the check of a long confidential bundle that arrived here ended";
+    set_batch_shield_frame_for_thread(Some(0));
+    let lines = super::tests::capture_lines(tracing::Level::INFO);
+    let queue = crate::admission_verify::global();
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !done() {
+            assert!(Instant::now() < deadline, "NEVER: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let mut busy = rig(half(false), Proofs::Busy);
+    let refused = key(&long_shield(&mut busy, b"REFUSED"));
+    until("a refusal of its check counted", &|| {
+        queue
+            .long_spent(&refused)
+            .is_some_and(|spent| spent.refused_shared_slot > 0)
+    });
+    let mut accepting = rig(half(false), Proofs::Accepting);
+    let data = long_shield(&mut accepting, b"ARRIVES");
+    let named = format!("bundle={}", hex::encode(&key(&data)[..4]));
+    let found = || {
+        let all = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+        let mut ended = all.lines().filter(|line| line.contains(ENDED));
+        ended.find(|line| line.contains(&named)).map(str::to_owned)
+    };
+    until("a line of its check", &|| found().is_some());
+    let of = found().unwrap();
+    let filter = format!("filter={}", hex::encode(&accepting.leader.filter));
+    for field in [filter.as_str(), "refused=0", "outcome=\"checked\""] {
+        assert!(of.contains(field), "ARRIVAL LINE WITHOUT {field}: {of}");
+    }
+    set_batch_shield_frame_for_thread(None);
+}
+
+/// An arrival the worker refused is charged to the arrival budget once: not
+/// for its tries here, nor when another shard of this node collects it while
+/// it waits for one.
+#[tokio::test]
+async fn a_refused_arrival_is_charged_once() {
+    use crate::admission_verify::{offer_arrival, AdmissionQueue, ArrivalVerdict};
+    set_batch_shield_frame_for_thread(Some(0));
+    let mut rig = rig(half(false), Proofs::Busy);
+    let data = long_shield(&mut rig, b"CHARGED");
+    let exec = rig.engine.execution_engine.clone().unwrap();
+    let queue = AdmissionQueue::new(8, 64 << 20, false);
+    let application = rig.leader.app_address.clone();
+    let canonical = canonical_app_message(&data);
+    let sizes = [canonical.len()];
+    let now = Instant::now();
+    let arrives = |designated: bool| {
+        let arrival = (sizes.as_slice(), designated, None);
+        let verdict = offer_arrival(&queue, &exec, &application, &canonical, arrival, now);
+        assert_eq!(verdict, ArrivalVerdict::Queued);
+        queue.arrival_credit()
+    };
+    let charged = arrives(false);
+    queue.hold_here(key(&data));
+    while queue.run_one() {}
+    assert_eq!(queue.refused_waiting(), [key(&data)], "setup: it waits");
+    assert_eq!(arrives(true), charged, "CHARGED AGAIN: as it arrived again");
+    queue.age_refused(Duration::from_secs(15));
+    assert!(queue.run_one(), "its turn");
+    assert_eq!(queue.arrival_credit(), charged, "CHARGED AGAIN: for a try");
+    set_batch_shield_frame_for_thread(None);
+}
+
 /// A long bundle the worker rejected waits for nothing and no other waits for
 /// it: the valid one beside it is carried at its own time.
 #[test]
@@ -853,6 +1023,7 @@ async fn a_proposal_pauses_only_the_long_bundles_this_node_holds() {
 #[tokio::test]
 async fn a_leader_leaves_a_paused_long_bundle_out_until_its_pause_ends() {
     set_batch_shield_frame_for_thread(Some(0));
+    let lines = super::tests::capture_lines(tracing::Level::INFO);
     let mut rig = rig(half(false), Proofs::Accepting);
     committee(&rig, 19);
     let data = long_shield(&mut rig, b"PAUSED");
@@ -872,6 +1043,9 @@ async fn a_leader_leaves_a_paused_long_bundle_out_until_its_pause_ends() {
             .unwrap();
         pause.from = Instant::now().checked_sub(pause.length).unwrap();
     }
+    lines.lock().unwrap().clear();
     assert_eq!(carried_at(&rig, 3), vec![key(&data)], "never again");
+    let of = line(&lines, &["confidential bundle carried"]);
+    assert!(of.contains("carries=2 "), "its second proposal: {of}");
     set_batch_shield_frame_for_thread(None);
 }

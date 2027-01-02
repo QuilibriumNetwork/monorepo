@@ -394,6 +394,7 @@ impl PrewarmShared {
                     background: false,
                     frame: quil_execution::manager::FrameCheck::No,
                     executing: ExecutingFrame::App(item.anchor),
+                    times: None,
                 },
             );
             let mut state = self.lock();
@@ -1095,6 +1096,7 @@ pub fn preverify_through_within(
                     background: false,
                     frame: quil_execution::manager::FrameCheck::No,
                     executing: ExecutingFrame::AppFrom(lowest.flatten()),
+                    times: None,
                 },
             );
             if report.rounds == 1 {

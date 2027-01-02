@@ -1,5 +1,7 @@
 #[cfg(feature = "confidential-tokens")]
-pub use quil_lattice_ct::confidential::relation::backend::worker_client::FrameCheck;
+pub use quil_lattice_ct::confidential::relation::backend::worker_client::{
+    CheckSpent, CheckTimes, FrameCheck,
+};
 #[cfg(all(test, feature = "confidential-tokens"))]
 use quil_lattice_ct::confidential::relation::membership::IDENTITY_BYTES;
 use std::collections::HashMap;
@@ -431,8 +433,9 @@ pub struct OperationEstimate {
 /// was not started stays unverified), as `background` work (no finalized
 /// frame waits on it) leaving the first node-wide worker slot free, told to
 /// the worker's memory admission as `frame` says (work a finalized frame
-/// waits on, or work that must not starve on a small host), and ahead of
-/// `executing` (default: a frame not known yet).
+/// waits on, or work that must not starve on a small host), ahead of
+/// `executing` (default: a frame not known yet), and recording in `times`
+/// what it took of the worker.
 #[derive(Default)]
 pub struct PreverifyPacing<'a> {
     pub parallelism: Option<usize>,
@@ -443,6 +446,8 @@ pub struct PreverifyPacing<'a> {
     #[cfg(feature = "confidential-tokens")]
     pub frame: FrameCheck,
     pub executing: ExecutingFrame,
+    #[cfg(feature = "confidential-tokens")]
+    pub times: Option<CheckTimes>,
 }
 
 /// The frame that executes an operation judged ahead of it, as far as the
