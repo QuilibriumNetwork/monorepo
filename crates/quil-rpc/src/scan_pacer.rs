@@ -26,6 +26,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use quil_config::{ScanPacing, DEFAULT_SCAN_BURST_BYTES, DEFAULT_SCAN_BYTES_PER_HOUR};
 use quil_hypergraph::snapshot::SCAN_IDLE;
+use quil_p2p::PeerId;
 use quil_types::proto::{global, node};
 use quil_types::store::scan_page_entries;
 use tokio::time::Instant;
@@ -98,6 +99,8 @@ struct Scan {
     /// The cursor of the last page asked for, and the one its answer gave.
     asked: Option<Id>,
     next: Option<Id>,
+    /// Coins asked for in its last page, when that was a list without bodies.
+    listed: Option<usize>,
     /// The cursor of the last page counted below: asked again, it is not
     /// counted twice.
     counted: Option<Id>,
@@ -126,6 +129,14 @@ impl Scan {
     /// not known.
     fn forgotten(&self, now: Duration) -> bool {
         self.in_flight == 0 && now.saturating_sub(self.used) >= SCAN_IDLE
+    }
+
+    /// Whether a page of `entries` whole coins after `after` is of coins that
+    /// the last list named, not the scan's next page.
+    fn fetches(&self, after: Option<Id>, entries: usize, now: Duration) -> bool {
+        self.listed.is_some_and(|listed| entries < listed)
+            && self.next != after
+            && !self.forgotten(now)
     }
 }
 
@@ -197,6 +208,18 @@ struct Counts {
     delay: Duration,
     delay_max: Duration,
     unpaced_pages: u64,
+    unfinished_pages: u64,
+    one_page_scans: u64,
+    body_pages: u64,
+    omitted_bytes: u64,
+}
+
+impl Counts {
+    /// `scan` ended before its last page.
+    fn unfinished(&mut self, scan: &Scan) {
+        self.unfinished_pages += scan.pages;
+        self.one_page_scans += u64::from(scan.pages == 1);
+    }
 }
 
 #[derive(Default)]
@@ -209,8 +232,15 @@ struct State {
 impl State {
     /// Forget scans nobody pages and callers with nothing left to remember.
     fn prune(&mut self, now: Duration) {
+        let counts = &mut self.counts;
         self.accounts.retain(|_, account| {
-            account.scans.retain(|scan| !scan.forgotten(now));
+            account.scans.retain(|scan| {
+                let forgotten = scan.forgotten(now);
+                if forgotten {
+                    counts.unfinished(scan);
+                }
+                !forgotten
+            });
             account.pages > 0
                 || !account.scans.is_empty()
                 || account.clock > now + account.late(now)
@@ -303,6 +333,8 @@ impl ScanPacer {
             first: request.snapshot_id.is_empty(),
             after: request.after.as_slice().try_into().ok(),
             entries: scan_page_entries(request.max_coins),
+            lists: request.omit_bodies,
+            fetches: false,
             asked: self.epoch.elapsed(),
             scan: None,
             ends_known: false,
@@ -330,6 +362,18 @@ impl ScanPacer {
                 let clock = account.clock;
                 let late = account.late(now);
                 account.used = now;
+                let fetched = (account.scans.iter_mut()).find(|scan| {
+                    !turn.lists
+                        && scan.snapshot == *snapshot
+                        && scan.fetches(turn.after, turn.entries, now)
+                });
+                if let Some(scan) = fetched {
+                    // Counted apart and never held back; its bytes are charged.
+                    scan.used = now;
+                    turn.fetches = true;
+                    account.owed = late;
+                    return Some(Duration::ZERO);
+                }
                 let Some(scan) = account.find(snapshot, turn.after, now) else {
                     account.owed = late;
                     return None;
@@ -431,18 +475,22 @@ impl ScanPacer {
         let now = self.epoch.elapsed();
         let faults = self.faults.swap(0, Ordering::Relaxed);
         let mut state = self.state.lock();
-        let counts = std::mem::take(&mut state.counts);
         let mut callers = HashSet::new();
         let mut sources: HashMap<IpAddr, usize> = HashMap::new();
         let mut started = Vec::new();
         let mut bytes = Vec::new();
         let mut callers_delayed = 0;
+        let mut most_started = (0, None);
         for (caller, account) in &mut state.accounts {
             if std::mem::take(&mut account.pages) == 0 {
                 continue;
             }
             callers.insert(caller.clone());
-            started.push(std::mem::take(&mut account.started));
+            let starts = std::mem::take(&mut account.started);
+            if let (true, Caller::Peer(peer)) = (starts > most_started.0, caller) {
+                most_started = (starts, Some(*peer));
+            }
+            started.push(starts);
             bytes.push(std::mem::take(&mut account.bytes));
             callers_delayed += usize::from(std::mem::take(&mut account.delayed));
             if let Some(source) = account.source {
@@ -450,9 +498,14 @@ impl ScanPacer {
             }
         }
         state.prune(now);
+        let counts = std::mem::take(&mut state.counts);
         drop(state);
         let unpaced_pages = counts.unpaced_pages + faults;
-        if callers.is_empty() && unpaced_pages == 0 && counts.expired == 0 {
+        if callers.is_empty()
+            && unpaced_pages == 0
+            && counts.expired == 0
+            && counts.unfinished_pages == 0
+        {
             return None;
         }
         let (listing_legacy_coins, calling_other_methods) = traffic.also_calling(&callers);
@@ -485,6 +538,11 @@ impl ScanPacer {
             delay_max: counts.delay_max,
             callers_delayed,
             unpaced_pages,
+            unfinished_pages: counts.unfinished_pages,
+            one_page_scans: counts.one_page_scans,
+            body_pages: counts.body_pages,
+            omitted_bytes: counts.omitted_bytes,
+            busiest_starter: most_started.1,
         })
     }
 }
@@ -497,6 +555,10 @@ pub(crate) struct Turn {
     first: bool,
     after: Option<Id>,
     entries: usize,
+    /// The page leaves the bodies out.
+    lists: bool,
+    /// The page is of bodies for a list: not a page of the scan.
+    fetches: bool,
     asked: Duration,
     /// The [`Scan::serial`] it continues; `None` when it starts one or its
     /// scan is not known.
@@ -512,11 +574,12 @@ impl Turn {
         (account.scans.iter_mut()).find(|scan| scan.serial == serial)
     }
 
-    /// Count the page's answer. `remaining` is how long the snapshot it names
-    /// can still be paged.
+    /// Count the page's answer, as sent: `omitted` bytes of it were left out.
+    /// `remaining` is how long the snapshot it names can still be paged.
     pub(crate) fn answered(
         self,
         answer: &Result<Response<node::ListCoinsResponse>, Status>,
+        omitted: u64,
         remaining: impl FnOnce(&Id) -> Option<Duration>,
     ) {
         let pacer = &self.pacer;
@@ -535,6 +598,7 @@ impl Turn {
             total: (answer.root_record.get(ROOT_COINS))
                 .and_then(|count| Some(u64::from_le_bytes(count.try_into().ok()?))),
             bytes: prost::Message::encoded_len(answer) as u64,
+            omitted,
             has_more: answer.has_more,
         };
         self.served(page, remaining);
@@ -557,9 +621,18 @@ impl Turn {
             .scan_in(&mut state)
             .is_some_and(|scan| scan.ends.is_some_and(|ends| ends <= now));
         if expired {
-            state.counts.expired += 1;
-            if let Some(account) = state.accounts.get_mut(&self.visitor.caller) {
-                account.scans.retain(|scan| Some(scan.serial) != self.scan);
+            let State {
+                accounts, counts, ..
+            } = &mut *state;
+            counts.expired += 1;
+            if let Some(account) = accounts.get_mut(&self.visitor.caller) {
+                account.scans.retain(|scan| {
+                    let expired = Some(scan.serial) == self.scan;
+                    if expired {
+                        counts.unfinished(scan);
+                    }
+                    !expired
+                });
             }
         }
     }
@@ -589,6 +662,13 @@ impl Turn {
             late
         };
         account.used = now;
+        counts.omitted_bytes += page.omitted;
+        if self.fetches {
+            counts.body_pages += 1;
+            let owed = account.owed;
+            self.pacer.charge(account, page.bytes, now, owed);
+            return;
+        }
         counts.page_entries_max = counts.page_entries_max.max(self.entries);
         if !self.pause.is_zero() {
             counts.delayed_pages += 1;
@@ -608,7 +688,7 @@ impl Turn {
                     .min_by_key(|(_, scan)| scan.used)
                     .map(|(index, _)| index);
                 if let Some(idle) = idle {
-                    account.scans.swap_remove(idle);
+                    counts.unfinished(&account.scans.swap_remove(idle));
                 }
             }
             if account.scans.len() < MAX_SCANS {
@@ -618,6 +698,7 @@ impl Turn {
                     snapshot: page.snapshot,
                     asked: None,
                     next: None,
+                    listed: None,
                     counted: None,
                     in_flight: 0,
                     started: self.asked,
@@ -645,6 +726,7 @@ impl Turn {
             scan.used = now;
             scan.ends = scan.ends.or(ends);
             scan.total = page.total.or(scan.total);
+            scan.listed = self.lists.then_some(self.entries);
             if scan.pages == 0 || scan.counted != self.after {
                 scan.counted = self.after;
                 scan.next = page.cursor;
@@ -680,11 +762,14 @@ struct Page {
     coins: u64,
     /// Coins of the whole snapshot.
     total: Option<u64>,
+    /// Bytes sent, and those of the bodies left out.
     bytes: u64,
+    omitted: u64,
     has_more: bool,
 }
 
-/// The coin scans peers paged between two reads. It names no caller.
+/// The coin scans peers paged between two reads. It names no caller but the
+/// busiest starter, whose build the log line gives.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanReport {
     /// Pages past a budget waited; otherwise the delays estimate what they
@@ -725,6 +810,16 @@ pub struct ScanReport {
     /// Pages answered at once because the pacer lacked room or knowledge to
     /// set a wait, or failed.
     pub unpaced_pages: u64,
+    /// Pages of scans that ended before their last page, and how many of
+    /// those scans ended after the first.
+    pub unfinished_pages: u64,
+    pub one_page_scans: u64,
+    /// Pages of the bodies a list named, not counted as a scan's pages.
+    pub body_pages: u64,
+    /// Bytes of the bodies left out of lists.
+    pub omitted_bytes: u64,
+    /// The peer that started the most scans.
+    pub busiest_starter: Option<PeerId>,
 }
 
 fn seconds(seconds: f64) -> Duration {

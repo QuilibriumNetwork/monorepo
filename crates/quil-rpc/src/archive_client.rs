@@ -1738,14 +1738,17 @@ impl ArchiveClient {
 
     /// Peer coin scan over the same authenticated :8340 channel: ask a node
     /// that covers `domain` for one page of up to `max_coins` coins (a peer
-    /// without the field answers eight). `Unavailable` means that peer does
-    /// not serve the application — try the next one, not an empty answer.
+    /// without the field answers eight), without their bodies if
+    /// `omit_bodies` (a peer without that field sends them). `Unavailable`
+    /// means that peer does not serve the application — try the next one, not
+    /// an empty answer.
     pub async fn list_shard_coins(
         &mut self,
         domain: Vec<u8>,
         snapshot_id: Vec<u8>,
         after: Vec<u8>,
         max_coins: u32,
+        omit_bodies: bool,
     ) -> Result<quil_types::proto::global::ListShardCoinsResponse, ArchiveClientError> {
         let limit = scan_reply_limit(max_coins);
         let answer = self
@@ -1757,6 +1760,7 @@ impl ArchiveClient {
                 snapshot_id,
                 after,
                 max_coins,
+                omit_bodies,
             })
             .await;
         Ok(answer
@@ -1836,6 +1840,7 @@ impl ArchiveClient {
                 snapshot_id,
                 after,
                 max_coins: max_escrows,
+                omit_bodies: false,
             })
             .await;
         Ok(answer
@@ -4843,7 +4848,7 @@ mod reply_bound_tests {
         match call {
             "ListShardCoins" => refused_at_length(
                 client
-                    .list_shard_coins(domain, Vec::new(), Vec::new(), 64)
+                    .list_shard_coins(domain, Vec::new(), Vec::new(), 64, false)
                     .await,
             ),
             "ListShardCoinChanges" => {

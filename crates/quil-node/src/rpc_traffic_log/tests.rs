@@ -238,7 +238,7 @@ async fn the_scan_line_counts_callers_and_names_none() {
         .with_writer(capture.clone())
         .with_ansi(false)
         .finish();
-    tracing::subscriber::with_default(subscriber, || log_scans(&report, 3, EVERY));
+    tracing::subscriber::with_default(subscriber, || log_scans(&report, None, 3, EVERY));
     let line = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     for counted in [" callers=1 ", " scans_finished=1 ", " snapshots_evicted=3 "] {
         assert!(line.contains(counted), "no{counted}in {line}");
@@ -265,6 +265,10 @@ fn the_scan_line_has_the_per_caller_figures() {
         delay: Duration::from_secs(12),
         delay_max: Duration::from_millis(4_500),
         callers_delayed: 2,
+        unfinished_pages: 21,
+        one_page_scans: 3,
+        body_pages: 17,
+        omitted_bytes: 900_000,
         ..Default::default()
     };
     let capture = Capture::default();
@@ -272,7 +276,9 @@ fn the_scan_line_has_the_per_caller_figures() {
         .with_writer(capture.clone())
         .with_ansi(false)
         .finish();
-    tracing::subscriber::with_default(subscriber, || log_scans(&report, 0, EVERY));
+    tracing::subscriber::with_default(subscriber, || {
+        log_scans(&report, Some("2.1.0.26".into()), 0, EVERY)
+    });
     let line = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     println!("{line}");
     assert_eq!(line.lines().count(), 1, "more than one line: {line}");
@@ -284,6 +290,11 @@ fn the_scan_line_has_the_per_caller_figures() {
         " delay_s=12 ",
         " delay_max_s=4.5 ",
         " callers_delayed=2 ",
+        " unfinished_pages=21 ",
+        " one_page_scans=3 ",
+        " body_pages=17 ",
+        " omitted_bytes=900000 ",
+        " busiest_starter_build=\"2.1.0.26\"",
     ] {
         assert!(line.contains(figure), "no{figure}in {line}");
     }

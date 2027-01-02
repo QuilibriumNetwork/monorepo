@@ -27,8 +27,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use quil_rpc::ArchiveClientError;
+use quil_store::coin_bodies::{BodyScan, CoinBodyCache};
 use quil_store::encoding::{COIN_FEED_ROUTES_KEY, COIN_FEED_ROUTE_TAGS};
 use quil_types::store::{CoinData, CoinPageData, EscrowPageData};
+
+mod bodies;
+use bodies::HeldPage;
 
 /// Separate budgets for covering peers and archive fallback. Unreachable or
 /// stale covering peers must not consume the archive attempts.
@@ -205,12 +209,38 @@ struct Decline {
     /// rather than the peer refusing: a smaller page can get through where
     /// this one did not.
     transfer: bool,
+    /// The peer sent coins without their bodies: no later attempt is made,
+    /// as each may start another scan on an archive.
+    last: bool,
+}
+
+/// What one request for coins asks a peer.
+#[derive(Clone, Copy)]
+struct PageAsk {
+    domain: [u8; 32],
+    snapshot_id: Option<[u8; 32]>,
+    after: Option<[u8; 32]>,
+    max_coins: u32,
+    /// Without the coins' bodies.
+    lists: bool,
+}
+
+/// What a page's requests took.
+#[derive(Default)]
+struct PageMeter {
+    dials: AtomicU64,
+    /// Bytes of the peers' answers.
+    bytes: AtomicU64,
 }
 
 /// Why nobody delivered a coin page on one attempt.
 struct PageRefusal {
     reasons: String,
     transfer: bool,
+    last: bool,
+    /// A list some bodies of which are still to come: the next attempt goes
+    /// on with it, on its snapshot.
+    held: Option<HeldPage>,
 }
 
 /// A status with its causes: tonic's message for a connection lost under an
@@ -431,6 +461,16 @@ struct PageCost {
     took: Duration,
     /// Attempts at this page that failed before one delivered it.
     failed_attempts: u64,
+    bodies: PageBodies,
+}
+
+/// Where the bodies of a coin page, or of a scan's pages so far, came from.
+#[derive(Clone, Copy, Default)]
+struct PageBodies {
+    from_cache: u64,
+    /// Bytes the peers sent, lists and bodies.
+    bytes: u64,
+    scan: BodyScan,
 }
 
 /// What a forwarded scan or listing cost so far, for the line its end logs.
@@ -446,6 +486,7 @@ struct ScanStats {
     page_time: Duration,
     slowest_page: Duration,
     failed_attempts: u64,
+    bodies: PageBodies,
 }
 
 impl ScanStats {
@@ -460,6 +501,7 @@ impl ScanStats {
             page_time: Duration::ZERO,
             slowest_page: Duration::ZERO,
             failed_attempts: 0,
+            bodies: PageBodies::default(),
         }
     }
 
@@ -474,6 +516,11 @@ impl ScanStats {
         self.page_time += page.took;
         self.slowest_page = self.slowest_page.max(page.took);
         self.failed_attempts += page.failed_attempts;
+        self.bodies = PageBodies {
+            from_cache: self.bodies.from_cache + page.bodies.from_cache,
+            bytes: self.bodies.bytes + page.bodies.bytes,
+            scan: page.bodies.scan,
+        };
     }
 }
 
@@ -519,21 +566,28 @@ fn log_scan_end(
         stats.dials,
         stats.failed_attempts,
     );
+    // Only a coin scan's pages count theirs.
+    let bytes = (stats.bodies.bytes > 0).then_some(stats.bodies.bytes);
+    let bodies_from_cache = bytes.map(|_| stats.bodies.from_cache);
+    let bodies_fetched = bodies_from_cache.map(|kept| coins.saturating_sub(kept));
     match stats.anomaly() {
         Some(ScanAnomaly::ShortPages) => tracing::warn!(
             %application, %endpoint, served_by, pages, coins, asked_per_page,
             %mean_per_page, short_pages = stats.short_pages, dials, failed_attempts,
-            mean_page_ms, slowest_page_ms, %elapsed_s, scope = "peer",
+            mean_page_ms, slowest_page_ms, %elapsed_s, bodies_from_cache, bodies_fetched, bytes,
+            scope = "peer",
             "forwarded {what} got pages smaller than asked: the serving peer runs a build without full pages; nothing to fix on this node"
         ),
         Some(ScanAnomaly::Slow) => tracing::warn!(
             %application, %endpoint, served_by, pages, coins, asked_per_page,
             %mean_per_page, dials, failed_attempts, mean_page_ms, slowest_page_ms, %elapsed_s,
+            bodies_from_cache, bodies_fetched, bytes,
             "forwarded {what} had a page over 10 s: a high mean_page_ms means a slow serving peer or path, a low one a single slow page; dials or failed_attempts near pages means this node's connections to it keep failing"
         ),
         None => tracing::info!(
             %application, %endpoint, served_by, pages, coins, asked_per_page,
             %mean_per_page, dials, failed_attempts, mean_page_ms, slowest_page_ms, %elapsed_s,
+            bodies_from_cache, bodies_fetched, bytes,
             "forwarded {what} finished"
         ),
     }
@@ -968,6 +1022,8 @@ pub struct PeerCoinReader {
     page_attempt: Duration,
     /// Endpoint → when its last decline was logged at info.
     declines_logged: parking_lot::Mutex<HashMap<String, Instant>>,
+    /// Bodies kept between scans; `None` asks for whole pages.
+    coin_bodies: Option<Arc<CoinBodyCache>>,
 }
 
 impl PeerCoinReader {
@@ -1008,7 +1064,14 @@ impl PeerCoinReader {
             read_retry: (READ_RETRY_BUDGET, READ_RETRY_DELAY),
             page_attempt: PAGE_ATTEMPT,
             declines_logged: parking_lot::Mutex::new(HashMap::new()),
+            coin_bodies: None,
         }
+    }
+
+    /// Keep the coins' bodies in `cache`, and ask for lists once it has them.
+    pub fn with_coin_bodies(mut self, cache: Option<Arc<CoinBodyCache>>) -> Self {
+        self.coin_bodies = cache;
+        self
     }
 
     /// Persist the backend routes embedded in wallet feed cursors. The table
@@ -1346,6 +1409,14 @@ impl PeerCoinReader {
             .map(|pin| pin.stats.asked)
     }
 
+    /// The kept bodies' part in a scan, as its last page left it.
+    fn pinned_bodies(&self, domain: [u8; 32], id: [u8; 32]) -> BodyScan {
+        self.served_by
+            .lock()
+            .get(&(ScanKind::Coins, domain, id))
+            .map_or(BodyScan::OFF, |pin| pin.stats.bodies.scan)
+    }
+
     fn pinned_endpoint(
         &self,
         kind: ScanKind,
@@ -1501,34 +1572,37 @@ impl PeerCoinReader {
         }
     }
 
-    /// Ask one endpoint for a page. `Err` is that peer's reason for not
+    /// Ask one endpoint for a page, and whether it left the coins' bodies out,
+    /// which a peer does only when asked. `Err` is that peer's reason for not
     /// answering (it does not serve the application, could not be reached,
     /// or sent a malformed page): try the next one. It is never read as
     /// "the application is empty". An attempt ends after `page_attempt` or at
     /// `deadline`, whichever comes first.
-    #[allow(clippy::too_many_arguments)] // the wire request, its bounds and the dial count
     async fn page_from(
         &self,
         endpoint: &ReadEndpoint,
-        domain: &[u8; 32],
-        snapshot_id: Option<&[u8; 32]>,
-        after: Option<&[u8; 32]>,
-        max_coins: u32,
-        dials: &AtomicU64,
+        ask: &PageAsk,
+        meter: &PageMeter,
         deadline: Instant,
-    ) -> Result<CoinPageData, Decline> {
+    ) -> Result<(CoinPageData, bool), Decline> {
+        let PageAsk {
+            domain,
+            max_coins,
+            lists,
+            ..
+        } = *ask;
         let attempt = self
             .page_attempt
             .min(deadline.saturating_duration_since(Instant::now()));
-        let call = self.connections.call(endpoint, dials, |mut client| {
+        let call = self.connections.call(endpoint, &meter.dials, |mut client| {
             let request = (
                 domain.to_vec(),
-                snapshot_id.map(|id| id.to_vec()).unwrap_or_default(),
-                after.map(|a| a.to_vec()).unwrap_or_default(),
+                ask.snapshot_id.map(|id| id.to_vec()).unwrap_or_default(),
+                ask.after.map(|a| a.to_vec()).unwrap_or_default(),
             );
             async move {
                 client
-                    .list_shard_coins(request.0, request.1, request.2, max_coins)
+                    .list_shard_coins(request.0, request.1, request.2, max_coins, lists)
                     .await
             }
         });
@@ -1538,6 +1612,7 @@ impl PeerCoinReader {
                 return Err(Decline {
                     reason: format!("dial failed: {}", with_causes(&error)),
                     transfer: false,
+                    last: false,
                 })
             }
             Ok(Err(CallError::Call(error))) => {
@@ -1548,7 +1623,11 @@ impl PeerCoinReader {
                     ArchiveClientError::Rpc(status) => status_reason(status),
                     other => with_causes(other),
                 };
-                return Err(Decline { reason, transfer });
+                return Err(Decline {
+                    reason,
+                    transfer,
+                    last: false,
+                });
             }
             Err(_) => {
                 return Err(Decline {
@@ -1557,16 +1636,27 @@ impl PeerCoinReader {
                         attempt.as_secs_f64()
                     ),
                     transfer: true,
+                    last: false,
                 })
             }
         };
+        let bytes = prost::Message::encoded_len(&page) as u64;
+        meter.bytes.fetch_add(bytes, Ordering::Relaxed);
+        let listed = page.bodies_omitted;
         let malformed = || Decline {
             reason: "malformed coin page".to_string(),
             transfer: false,
+            last: false,
         };
+        if listed && !lists {
+            return Err(Decline {
+                last: true,
+                ..malformed()
+            });
+        }
         let network: [u8; 32] = page.network.try_into().map_err(|_| malformed())?;
         let snapshot: [u8; 32] = page.snapshot_id.try_into().map_err(|_| malformed())?;
-        let coins = page
+        let mut coins = page
             .coins
             .into_iter()
             .map(|c| {
@@ -1581,13 +1671,16 @@ impl PeerCoinReader {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(malformed)?;
+        if listed {
+            coins.iter_mut().for_each(bodies::clear_body);
+        }
         let cursor = if page.cursor.is_empty() {
             None
         } else {
             Some(page.cursor.try_into().map_err(|_| malformed())?)
         };
         let change_cursor = match self
-            .wrap_coin_feed_cursor(domain, endpoint, &page.change_cursor)
+            .wrap_coin_feed_cursor(&domain, endpoint, &page.change_cursor)
             .await
         {
             Ok(cursor) => cursor,
@@ -1600,7 +1693,7 @@ impl PeerCoinReader {
                 Vec::new()
             }
         };
-        Ok(CoinPageData {
+        let page = CoinPageData {
             change_cursor,
             network,
             snapshot_id: snapshot,
@@ -1608,7 +1701,8 @@ impl PeerCoinReader {
             coins,
             cursor,
             has_more: page.has_more,
-        })
+        };
+        Ok((page, listed))
     }
 
     /// Coin witnesses for `domain` from a node that holds it — the membership
@@ -1735,21 +1829,34 @@ impl PeerCoinReader {
                 .ok_or_else(lost_pin)?;
         }
         let started = Instant::now();
-        let dials = AtomicU64::new(0);
+        let meter = PageMeter::default();
+        let mut bodies = match snapshot_id {
+            Some(id) => self.pinned_bodies(domain, id),
+            None => self.begin_bodies(domain).await,
+        };
         let (budget, delay) = self.read_retry;
         let mut entries = snapshot_id
             .and_then(|id| self.pinned_page_entries(ScanKind::Coins, domain, id))
             .map_or(max_coins, |asked| asked.min(max_coins));
         let (attempts_until, deadline) = (started + budget, started + budget + self.page_attempt);
         let mut failed_attempts = 0;
-        let (page, endpoint) = loop {
+        let mut held = None;
+        let (page, endpoint, from_cache) = loop {
+            let ask = PageAsk {
+                domain,
+                snapshot_id,
+                after,
+                max_coins: entries,
+                lists: bodies.lists,
+            };
             let refusal = match self
-                .coin_page_once(domain, snapshot_id, after, entries, &dials, deadline)
+                .coin_page_once(&ask, held.take(), &mut bodies, &meter, deadline)
                 .await
             {
                 Ok(page) => break page,
                 Err(refusal) => refusal,
             };
+            held = refusal.held;
             failed_attempts += 1;
             if refusal.transfer && smaller_page(entries) < entries {
                 entries = smaller_page(entries);
@@ -1761,7 +1868,7 @@ impl PeerCoinReader {
                      the rest of this scan"
                 );
             }
-            if Instant::now() + delay > attempts_until {
+            if refusal.last || Instant::now() + delay > attempts_until {
                 return Err(self.page_given_up(
                     domain,
                     snapshot_id,
@@ -1781,9 +1888,14 @@ impl PeerCoinReader {
             entries: page.coins.len(),
             asked: entries,
             has_more: page.has_more,
-            dials: dials.load(Ordering::Relaxed),
+            dials: meter.dials.load(Ordering::Relaxed),
             took: started.elapsed(),
             failed_attempts,
+            bodies: PageBodies {
+                from_cache,
+                bytes: meter.bytes.load(Ordering::Relaxed),
+                scan: bodies,
+            },
         };
         if let Some(stats) = self.remember_scan(
             ScanKind::Coins,
@@ -1798,6 +1910,7 @@ impl PeerCoinReader {
                 "archive"
             };
             log_scan_end("coin scan", &domain, &endpoint.addr, served_by, &stats);
+            self.finish_bodies(domain, bodies).await;
         }
         Ok(page)
     }
@@ -1846,70 +1959,109 @@ impl PeerCoinReader {
         }
     }
 
-    /// A page and the endpoint that served it; `None` for a final rootless
-    /// first page that needs no continuation.
+    /// A page, the endpoint that served it (`None` for a final rootless
+    /// first page that needs no continuation) and how many of its bodies were
+    /// kept ones. A page `held` from an earlier attempt is only completed.
     async fn coin_page_once(
         &self,
-        domain: [u8; 32],
-        snapshot_id: Option<[u8; 32]>,
-        after: Option<[u8; 32]>,
-        max_coins: u32,
-        dials: &AtomicU64,
+        ask: &PageAsk,
+        held: Option<HeldPage>,
+        bodies: &mut BodyScan,
+        meter: &PageMeter,
         deadline: Instant,
-    ) -> Result<(CoinPageData, Option<ReadEndpoint>), PageRefusal> {
+    ) -> Result<(CoinPageData, Option<ReadEndpoint>, u64), PageRefusal> {
+        let PageAsk {
+            domain,
+            snapshot_id,
+            ..
+        } = *ask;
+        if let Some(held) = held {
+            return self
+                .whole_page(ask, held, bodies, meter, deadline)
+                .await
+                .map_err(|(_, refusal)| refusal);
+        }
         let endpoints = match snapshot_id {
             Some(id) => vec![self
                 .pinned_endpoint(ScanKind::Coins, domain, id)
                 .ok_or_else(|| PageRefusal {
                     reasons: lost_pin(),
                     transfer: false,
+                    last: false,
+                    held: None,
                 })?],
             None => self.read_endpoints(&domain).await,
         };
         let mut declines = Declines::default();
-        let mut transfer = false;
+        let (mut transfer, mut last) = (false, false);
         // A peer's answer that the application has no coin root yet is held
         // back while another peer may still list coins: a lagging or
         // withholding peer must not hide what another can show.
         let mut rootless = None;
         for endpoint in endpoints {
-            match self
-                .page_from(
-                    &endpoint,
-                    &domain,
-                    snapshot_id.as_ref(),
-                    after.as_ref(),
-                    max_coins,
-                    dials,
-                    deadline,
-                )
-                .await
-            {
-                Ok(page) if page.root_record.is_empty() => {
+            match self.page_from(&endpoint, ask, meter, deadline).await {
+                Ok((page, _)) if page.root_record.is_empty() => {
                     if rootless.is_none() {
                         let pin =
                             (page.has_more || snapshot_id.is_some()).then(|| endpoint.clone());
-                        rootless = Some((page, pin));
+                        rootless = Some((page, pin, 0));
                     }
                 }
-                Ok(page) => {
-                    tracing::debug!(
-                        %endpoint, application = %hex::encode(domain),
-                        "served a coin page from a covering node or archive"
-                    );
-                    return Ok((page, Some(endpoint)));
+                Ok((page, listed)) => {
+                    let held = HeldPage::new(page, endpoint, listed, ask.max_coins);
+                    match self.whole_page(ask, held, bodies, meter, deadline).await {
+                        Ok(page) => return Ok(page),
+                        // Another peer can still have the coins.
+                        Err((reason, refusal)) if refusal.last => {
+                            declines.push(&reason);
+                            last = true;
+                        }
+                        Err((_, refusal)) => return Err(refusal),
+                    }
                 }
                 Err(decline) => {
                     self.log_decline(&endpoint.addr, &domain, &decline.reason);
                     declines.push(&decline.reason);
                     transfer |= decline.transfer;
+                    last |= decline.last;
                 }
             }
         }
         rootless.ok_or_else(|| PageRefusal {
             reasons: declines.summary(),
             transfer,
+            last,
+            held: None,
         })
+    }
+
+    /// `held` with all its bodies, or why not and the refusal that says so.
+    async fn whole_page(
+        &self,
+        ask: &PageAsk,
+        mut held: HeldPage,
+        bodies: &mut BodyScan,
+        meter: &PageMeter,
+        deadline: Instant,
+    ) -> Result<(CoinPageData, Option<ReadEndpoint>, u64), (String, PageRefusal)> {
+        let completed = self.complete(ask, &mut held, bodies, meter, deadline).await;
+        if let Err(decline) = completed {
+            self.log_decline(&held.endpoint.addr, &ask.domain, &decline.reason);
+            let mut declines = Declines::default();
+            declines.push(&decline.reason);
+            let refusal = PageRefusal {
+                reasons: declines.summary(),
+                transfer: decline.transfer,
+                last: decline.last,
+                held: (!decline.last).then_some(held),
+            };
+            return Err((decline.reason, refusal));
+        }
+        tracing::debug!(
+            endpoint = %held.endpoint, application = %hex::encode(ask.domain),
+            "served a coin page from a covering node or archive"
+        );
+        Ok((held.page, Some(held.endpoint), held.from_cache))
     }
 
     /// One page of `owner`'s legacy coins from an archive: only an archive
@@ -1936,6 +2088,7 @@ impl PeerCoinReader {
             dials: dials.load(Ordering::Relaxed),
             took: started.elapsed(),
             failed_attempts: 0,
+            bodies: PageBodies::default(),
         };
         if let Some(stats) = self.listing_page(domain, owner, after.is_none(), &cost) {
             log_scan_end("legacy listing", &domain, &endpoint, "archive", &stats);
@@ -2087,6 +2240,7 @@ impl PeerCoinReader {
                     dials: dials.load(Ordering::Relaxed),
                     took: started.elapsed(),
                     failed_attempts: 0,
+                    bodies: PageBodies::default(),
                 };
                 self.remember_scan(ScanKind::Escrows, domain, page.snapshot_id, endpoint, &cost);
                 return Some(page);
@@ -2112,6 +2266,8 @@ mod tests {
     };
     use std::slice::from_ref;
     use tonic::{Request, Response, Status};
+
+    mod bodies;
 
     fn plaintext_dial() -> Dial<quil_rpc::ArchiveClient> {
         Arc::new(|endpoint: ReadEndpoint| {
@@ -2394,6 +2550,7 @@ mod tests {
             dials: 0,
             took: Duration::ZERO,
             failed_attempts: 0,
+            bodies: PageBodies::default(),
         }
     }
 
@@ -2488,6 +2645,7 @@ mod tests {
                     .collect(),
                 cursor: vec![end - 1; 32],
                 has_more: end < 2 * self.pages,
+                ..Default::default()
             }))
         }
 
@@ -2790,6 +2948,7 @@ mod tests {
                     dials: 0,
                     took: *took,
                     failed_attempts: 0,
+                    bodies: PageBodies::default(),
                 },
             );
         }
@@ -2829,6 +2988,7 @@ mod tests {
             dials,
             took: Duration::from_millis(10),
             failed_attempts: 1,
+            bodies: PageBodies::default(),
         };
         let (domain, id) = ([1; 32], [2; 32]);
         assert!(reader

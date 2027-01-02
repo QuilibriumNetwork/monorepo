@@ -3094,6 +3094,23 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
         })
         .flatten()
     {
+        // Opens with the first forwarded scan: a node that serves every scan
+        // itself never makes it.
+        let coin_bodies = quil_store::coin_bodies::CoinBodyCache::new(
+            super::storage::db_path(&config).join("coin-bodies"),
+            config.db.coin_body_cache_bytes(),
+        )
+        .map(Arc::new);
+        if let Some(cache) = coin_bodies.clone() {
+            sup.run_until_cancelled("coin-body-cache", |_token| async move {
+                loop {
+                    let cache = cache.clone();
+                    // Its failure is not the node's.
+                    let _ = tokio::task::spawn_blocking(move || cache.expire()).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                }
+            });
+        }
         // Covering nodes are the registered provers serving the shards.
         let registry: Arc<dyn quil_types::consensus::ProverRegistry> = prover_registry.clone();
         let reader = crate::master_node::remote_reads::PeerCoinReader::new(
@@ -3103,6 +3120,7 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
             network,
         )
         .with_prover_registry(registry)
+        .with_coin_bodies(coin_bodies)
         .with_coin_feed_routes(db_arc.inner(), peer_id.to_string().into_bytes())?;
         let reader = Arc::new(reader);
         tracing::info!(
@@ -4377,7 +4395,19 @@ pub(crate) fn spawn_all(sup: &mut Supervisor<anyhow::Error>, args: GrpcArgs) -> 
     );
     sup.run_until_cancelled("rpc-traffic-log", {
         let scans = scan_pacer.clone();
-        |_token| crate::rpc_traffic_log::run(scans)
+        let peers = peer_info_cache.clone();
+        |_token| {
+            crate::rpc_traffic_log::run(scans, move |peer| {
+                let peers = peers.read();
+                let info = peers.get(peer)?;
+                let release = super::drain_raise_watch::peer_release(
+                    &info.version,
+                    &info.patch_number,
+                    info.release_subpatch(),
+                )?;
+                Some(release.to_string())
+            })
+        }
     });
 
     let stream_addr = match crate::util::multiaddr::stream_listen_host_port(
