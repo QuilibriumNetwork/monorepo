@@ -3151,12 +3151,32 @@ impl HypergraphCrdt {
     /// the instant frame `frame` finishes. Bounded to the most recent 256 frames.
     /// See [`prover_root_by_frame`](Self::prover_root_by_frame).
     pub fn record_prover_root(&self, frame: u64, root: Vec<u8>) {
+        self.record_frame_end(frame, root, None);
+    }
+
+    /// The live world size, as headers declare it.
+    pub fn live_world_size(&self) -> u64 {
+        use num_traits::ToPrimitive;
+        self.total_size().to_u64().unwrap_or(u64::MAX)
+    }
+
+    /// Stage `value` at `key` for the next commit, in whose batch it lands.
+    pub fn stage_record(&self, key: Vec<u8>, value: Vec<u8>) {
+        let _guard = self.commit_lock.lock().unwrap();
+        self.pending_records
+            .write()
+            .unwrap()
+            .insert(key, Some(value));
+    }
+
+    /// [`Self::record_prover_root`] with the world size at the end of `frame`
+    /// where the caller holds it; `None` captures the live one.
+    pub fn record_frame_end(&self, frame: u64, root: Vec<u8>, size: Option<u64>) {
         let _guard = self.commit_lock.lock().unwrap();
         // The world size is captured at the same instant: the materializer
         // records the root the moment frame `frame` finishes.
         {
-            use num_traits::ToPrimitive;
-            let size = self.total_size().to_u64().unwrap_or(u64::MAX);
+            let size = size.unwrap_or_else(|| self.live_world_size());
             let mut sizes = self.world_size_by_frame.write().unwrap();
             sizes.insert(frame, size);
             while sizes.len() > 256 {

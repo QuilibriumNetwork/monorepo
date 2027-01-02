@@ -218,6 +218,17 @@ pub(crate) struct IngestMarks {
     started: AtomicU64,
     /// Highest frame whose ingest is complete.
     done: AtomicU64,
+    /// Highest published frame whose own headers moved their shards, or 0:
+    /// not kept across a restart, after which the cursor's frame settles
+    /// again, which changes nothing that settled before.
+    settled: AtomicU64,
+}
+
+/// Whether published GLOBAL frame `frame`'s own headers move their shards as
+/// soon as it is published, before anything executes on it: from the follow
+/// executed tip frame, where `frame`'s execution has judged them.
+pub fn settles_when_published(frame: u64) -> bool {
+    frame > 0 && frame >= quil_execution::global_intrinsic::handoff::follow_executed_tip_frame()
 }
 
 impl IngestMarks {
@@ -235,6 +246,16 @@ impl IngestMarks {
 
     pub(crate) fn done(&self) -> u64 {
         self.done.load(Ordering::SeqCst)
+    }
+
+    /// Highest published frame that settled here.
+    pub(crate) fn settled(&self) -> u64 {
+        self.settled.load(Ordering::SeqCst)
+    }
+
+    /// Whether `published`, the highest published frame, has yet to settle.
+    pub(crate) fn unsettled(&self, published: u64) -> bool {
+        settles_when_published(published) && self.settled() < published
     }
 }
 
@@ -261,10 +282,12 @@ impl Drop for RunningIngest<'_> {
 #[derive(Clone)]
 pub struct SequencedIngest {
     run: Arc<IngestFn>,
+    settle: Arc<SettleFn>,
     marks: Arc<IngestMarks>,
 }
 
 type IngestFn = dyn Fn(&GlobalFrame) -> Result<bool> + Send + Sync;
+type SettleFn = dyn Fn(u64) -> Result<bool> + Send + Sync;
 
 impl SequencedIngest {
     pub fn new(ingest: impl Fn(&GlobalFrame) -> Result<bool> + Send + Sync + 'static) -> Self {
@@ -288,8 +311,36 @@ impl SequencedIngest {
         };
         Self {
             run: Arc::new(run),
+            settle: Arc::new(|_| Ok(true)),
             marks,
         }
+    }
+
+    /// Settle a published frame with `settle`, which takes its number: move
+    /// the shards its own headers name, as the ingest of the frame after it
+    /// would, and answer `Ok(false)` while that waits for something.
+    pub fn with_settle(
+        mut self,
+        settle: impl Fn(u64) -> Result<bool> + Send + Sync + 'static,
+    ) -> Self {
+        self.settle = Arc::new(settle);
+        self
+    }
+
+    /// Whether `published`, the highest published frame, has yet to settle.
+    pub fn settle_due(&self, published: u64) -> bool {
+        self.marks.unsettled(published)
+    }
+
+    /// Settle `published`, the highest published frame. Private executions on
+    /// it wait until this answered `Ok(true)`
+    /// ([`GlobalParentExecutor::sequenced_publication_wait`]).
+    pub fn settle(&self, published: u64) -> Result<bool> {
+        let settled = (self.settle)(published)?;
+        if settled {
+            self.marks.settled.fetch_max(published, Ordering::SeqCst);
+        }
+        Ok(settled)
     }
 }
 
@@ -354,7 +405,57 @@ impl GlobalFinalizationPipeline {
     pub fn with_sequenced_ingest(mut self, ingest: SequencedIngest) -> Self {
         self.executor.sequence_with_ingest(ingest.marks.clone());
         self.sequenced_ingest = Some(ingest);
+        self.note_durable();
         self
+    }
+
+    /// Note the certified frames the candidate store holds above the published
+    /// one, so that proposals and votes wait for them from the start. After a
+    /// restart nothing else has: the worker notes a frame only as it reaches
+    /// it, and a proposal or vote that came first executed it privately. Each
+    /// is authenticated first, as in [`Self::note_implied`]; one that fails is
+    /// left to the worker, which rejects it.
+    ///
+    /// From the follow executed tip frame only: before it, members differ in
+    /// what they execute then, as ever.
+    fn note_durable(&self) {
+        let mut next = self.executor.published_frame().saturating_add(1);
+        let last = next.saturating_add(self.limits.max_ahead);
+        let mut through = None;
+        while next < last && settles_when_published(next) {
+            let (frame, chain, descendant) = match self.durable(next) {
+                Some(frame) => (frame, Vec::new(), None),
+                None => match self.implied(next) {
+                    Some((frame, chain, descendant)) => (frame, chain, Some(descendant)),
+                    None => break,
+                },
+            };
+            let implied = descendant.as_ref().map(|top| (chain.as_slice(), top));
+            if let Err(error) =
+                self.executor
+                    .authenticate_for_legacy(&frame, implied, &self.verifier)
+            {
+                tracing::warn!(
+                    frame = next,
+                    %error,
+                    scope = "this node",
+                    action = "none: publication checks it again and refuses it",
+                    "stored certified GLOBAL frame failed authentication; not waiting for it"
+                );
+                break;
+            }
+            let top = next.saturating_add(descendant.map_or(0, |_| chain.len() as u64 + 1));
+            self.executor.note_finalized(top);
+            through = Some(top);
+            next = top.saturating_add(1);
+        }
+        if let Some(through) = through {
+            tracing::info!(
+                published = self.executor.published_frame(),
+                through,
+                "certified GLOBAL frames recovered from this node's store; proposals and votes wait for them to publish"
+            );
+        }
     }
 
     /// Apply the sequenced ingest `frame` requires. False: wait and retry.
@@ -649,7 +750,17 @@ impl GlobalFinalizationPipeline {
     /// the records above the cursor. True once it is stored.
     pub fn store_unexecuted(&self, next: u64) -> bool {
         let queued = self.lock().queued.get(&next).cloned();
-        let (frame, implied) = match queued.or_else(|| self.load_durable(next)) {
+        let durable = match queued {
+            Some(frame) => Some(frame),
+            None => match self.load_durable(next) {
+                Ok(frame) => frame,
+                Err((frame, error)) => {
+                    self.reject(next, *frame, error);
+                    return false;
+                }
+            },
+        };
+        let (frame, implied) = match durable {
             Some(frame) => (frame, None),
             None => match self.implied(next) {
                 Some((frame, chain, descendant)) => (frame, Some((chain, descendant))),
@@ -689,7 +800,14 @@ impl GlobalFinalizationPipeline {
     pub fn step_within(&self, next: u64, max_attempts: u32) -> FinalizationStep {
         let max_attempts = max_attempts.min(self.limits.max_attempts);
         let queued = self.lock().queued.get(&next).cloned();
-        let (frame, implied) = match queued.or_else(|| self.load_durable(next)) {
+        let durable = match queued {
+            Some(frame) => Some(frame),
+            None => match self.load_durable(next) {
+                Ok(frame) => frame,
+                Err((frame, error)) => return self.reject(next, *frame, error),
+            },
+        };
+        let (frame, implied) = match durable {
             Some(frame) => (frame, None),
             None => match self.implied(next) {
                 Some((frame, chain, descendant)) => (frame, Some((chain, descendant))),
@@ -992,7 +1110,34 @@ impl GlobalFinalizationPipeline {
 
     /// A certified candidate the finalizer persisted before a restart or a
     /// queue eviction. Unfinalized (certificate-less) candidates are ignored.
-    fn load_durable(&self, next: u64) -> Option<GlobalFrame> {
+    ///
+    /// Queueing one notes it as finalized, and the note never falls: from the
+    /// follow executed tip frame it is authenticated first, as in
+    /// [`Self::note_implied`]. An error names a frame that is not authentic.
+    #[allow(clippy::type_complexity)] // the refused frame and why
+    fn load_durable(
+        &self,
+        next: u64,
+    ) -> std::result::Result<Option<GlobalFrame>, (Box<GlobalFrame>, quil_types::error::QuilError)>
+    {
+        let Some(frame) = self.durable(next) else {
+            return Ok(None);
+        };
+        if settles_when_published(next) && self.executor.finalized_frame() < next {
+            if let Err(error) = self
+                .executor
+                .authenticate_for_legacy(&frame, None, &self.verifier)
+            {
+                return Err((Box::new(frame), error));
+            }
+        }
+        self.offer(frame.clone());
+        Ok(Some(frame))
+    }
+
+    /// The certified candidate at `next` in the durable store, unless it was
+    /// rejected: its certificate is read, not the rest of it.
+    fn durable(&self, next: u64) -> Option<GlobalFrame> {
         let candidates = match self
             .clock
             .range_global_clock_frame_candidates(next, next, 8)
@@ -1004,14 +1149,12 @@ impl GlobalFinalizationPipeline {
             }
         };
         let rejected = self.lock().rejected.clone();
-        let frame = candidates.into_iter().find(|frame| {
+        candidates.into_iter().find(|frame| {
             frame.header.as_ref().is_some_and(|h| {
                 h.frame_number == next
                     && !rejected.contains(&(next, h.output.clone()))
                     && self.verifier.global_finalization_parent(h).is_some()
             })
-        })?;
-        self.offer(frame.clone());
-        Some(frame)
+        })
     }
 }

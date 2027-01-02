@@ -54,7 +54,7 @@ mod selected_parent;
 pub use selected_parent::{
     GlobalFinalizationAttempt, GlobalParentExecutor, GlobalParentLimits, MAX_GLOBAL_FRAME_BYTES,
 };
-pub(crate) use selected_parent::{ParentStateDifference, RoutedBundles};
+pub(crate) use selected_parent::{ParentStateDifference, PublicationWait, RoutedBundles};
 
 /// Concrete prover registry handle exposing the `evict_inactive_provers`
 /// helper that the trait can't carry (the trait has no `HypergraphState`
@@ -811,6 +811,20 @@ pub struct MaterializeResult {
     /// A publication's execution, recorded once its batch commits; every
     /// other execution is recorded before this result returns.
     pub(crate) execution: Option<crate::execution_summary::PendingExecution>,
+}
+
+/// The value of [`quil_store::encoding::global_world_size_key`].
+fn world_size_record(frame: u64, size: u64) -> Vec<u8> {
+    [frame.to_be_bytes(), size.to_be_bytes()].concat()
+}
+
+/// `(frame, size)` of a [`world_size_record`]; `None` when malformed.
+fn read_world_size_record(value: &[u8]) -> Option<(u64, u64)> {
+    let (frame, size) = value.split_first_chunk::<8>()?;
+    Some((
+        u64::from_be_bytes(*frame),
+        u64::from_be_bytes(size.try_into().ok()?),
+    ))
 }
 
 impl FrameMaterializer {
@@ -2422,6 +2436,9 @@ impl FrameMaterializer {
         }
         enter(Stage::RootCommit);
 
+        // Nothing after this commit changes a size, so the size read here is
+        // the one recorded below.
+        let world_size = self.stage_world_size(frame_number);
         let post_root = if self.tentative_execution {
             self.hypergraph.commit(frame_number + 1)?;
             self.hypergraph
@@ -2459,7 +2476,8 @@ impl FrameMaterializer {
         } else {
             self.read_local_prover_root()
         };
-        self.hypergraph.record_prover_root(frame_number, recorded);
+        self.hypergraph
+            .record_frame_end(frame_number, recorded, world_size);
         enter(Stage::RegistryCatchUp);
 
         // Take in the rows this frame wrote, so the next capture (a proposal,
@@ -4171,7 +4189,69 @@ impl FrameMaterializer {
         let root = self
             .hypergraph
             .compute_shard_root("vertex", "adds", &global_shard);
-        self.hypergraph.record_prover_root(frame, root);
+        let size = self.recorded_world_size(frame);
+        self.hypergraph.record_frame_end(frame, root, size);
+    }
+
+    /// Stage the world size at the end of `frame` for the commit that
+    /// completes it, and return it. `None` before the follow executed tip
+    /// frame, from which a published frame's own headers move their shards
+    /// before the next frame executes.
+    fn stage_world_size(&self, frame: u64) -> Option<u64> {
+        if !crate::global_finalization::settles_when_published(frame) {
+            return None;
+        }
+        let size = self.hypergraph.live_world_size();
+        self.hypergraph.stage_record(
+            quil_store::encoding::global_world_size_key(),
+            world_size_record(frame, size),
+        );
+        Some(size)
+    }
+
+    /// The world size at the end of the cursor's frame `frame` from its
+    /// record ([`Self::stage_world_size`]); the live size may already hold
+    /// what `frame`'s own headers moved. A store has no record of `frame`
+    /// where an older build completed it, or where a reconcile moved the
+    /// cursor there: the live size then becomes the record, so a later
+    /// restart declares the same one. `None` before the follow executed tip
+    /// frame: the live size, as ever.
+    fn recorded_world_size(&self, frame: u64) -> Option<u64> {
+        if !crate::global_finalization::settles_when_published(frame) {
+            return None;
+        }
+        let key = quil_store::encoding::global_world_size_key();
+        let read = || -> Result<Option<Vec<u8>>> {
+            let txn = self.hypergraph_store.new_transaction(true)?;
+            let value = txn.get(&key);
+            txn.abort()?;
+            value
+        };
+        let (held, error) = match read() {
+            Ok(value) => (value.as_deref().and_then(read_world_size_record), None),
+            Err(error) => (None, Some(error)),
+        };
+        if let Some((_, size)) = held.filter(|(at, _)| *at == frame) {
+            return Some(size);
+        }
+        let live = self.hypergraph.live_world_size();
+        let write = || -> Result<()> {
+            let txn = self.hypergraph_store.new_transaction(false)?;
+            txn.set(&key, &world_size_record(frame, live))?;
+            txn.commit()
+        };
+        let error = error.or_else(|| write().err());
+        warn!(
+            frame,
+            recorded_at = held.map(|(at, _)| at),
+            world_size = live,
+            error = error.map(tracing::field::display),
+            scope = "this node",
+            action = "none, unless a 'declares another world size' warning follows",
+            "world size at the end of the cursor's frame has no record here (first start of a build \
+             that records it, or a reconciled prover tree): taking the live one"
+        );
+        Some(live)
     }
 
     /// Whether [`Self::frozen_era_skip`] skips `frame_number`, which then
@@ -4361,14 +4441,23 @@ pub(crate) fn global_message_route(
     else {
         return Ok(None);
     };
+    decoded_global_route(&bundle, frame_number, pricing_network, registry).map(Some)
+}
+
+/// [`global_message_route`] of a decoded message.
+pub(crate) fn decoded_global_route(
+    bundle: &quil_types::proto::global::MessageBundle,
+    frame_number: u64,
+    pricing_network: u8,
+    registry: &dyn ProverRegistry,
+) -> Result<Vec<u8>> {
     let uncovered_active = frame_number
         >= quil_execution::token_intrinsic::constants::global_uncovered_shard_tx_frame(
             pricing_network,
         );
-    bundle_global_route(&bundle, uncovered_active, |domain| {
+    bundle_global_route(bundle, uncovered_active, |domain| {
         shard_is_uncovered(registry, pricing_network, domain, frame_number)
     })
-    .map(Some)
 }
 
 /// A shard is "uncovered" when it has too few active provers to produce its
@@ -4438,7 +4527,7 @@ fn bundle_global_route(
     Ok(quil_execution::domains::GLOBAL.to_vec())
 }
 
-fn bundle_token_reward_domain(
+pub(crate) fn bundle_token_reward_domain(
     bundle: &quil_types::proto::global::MessageBundle,
 ) -> Option<Vec<u8>> {
     use quil_types::proto::global::message_request::Request;

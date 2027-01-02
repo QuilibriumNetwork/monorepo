@@ -84,8 +84,18 @@ impl Fixture {
         key: Option<&[u8]>,
         seed: impl FnOnce(&Arc<quil_hypergraph::HypergraphCrdt>),
     ) -> Self {
+        let stubs = quil_execution::testing::NoopExecutionCrypto::new();
+        Self::seeded_checking(key, stubs.key_manager, seed)
+    }
+
+    /// [`Self::seeded`], its engines checking signatures with `key_manager`.
+    fn seeded_checking(
+        key: Option<&[u8]>,
+        key_manager: Arc<dyn quil_types::crypto::KeyManager>,
+        seed: impl FnOnce(&Arc<quil_hypergraph::HypergraphCrdt>),
+    ) -> Self {
         let db = Arc::new(quil_store::RocksDb::open_in_memory().unwrap());
-        Self::open(
+        Self::open_with_keys(
             db,
             Some(|crdt: &Arc<quil_hypergraph::HypergraphCrdt>| {
                 if let Some(key) = key {
@@ -93,6 +103,7 @@ impl Fixture {
                 }
                 seed(crdt);
             }),
+            key_manager,
         )
     }
 

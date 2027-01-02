@@ -32,6 +32,8 @@ use super::{
 mod parent_pairs;
 #[path = "archive_sync_seal_overtakes_tests.rs"]
 mod seal_overtakes;
+#[path = "archive_sync_settle_tests.rs"]
+mod settle;
 
 /// What the body of [`Claim`] adds to the world, and the vertex root it leaves
 /// its shard with, on release base `d4c570418`.

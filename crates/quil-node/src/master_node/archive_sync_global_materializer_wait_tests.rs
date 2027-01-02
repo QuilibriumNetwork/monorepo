@@ -10,7 +10,7 @@ use quil_engine::frame_materializer::FrameMaterializer;
 use quil_engine::global_finalization::SequencedIngest;
 use quil_execution::domains::QUIL_TOKEN;
 use quil_lattice_ct::confidential::relation::backend::worker_client::WorkerVerifier;
-use quil_types::proto::global::{GlobalFrame, MessageBundle};
+use quil_types::proto::global::{FrameHeader, GlobalFrame, MessageBundle};
 
 use super::super::fh_r1_tests::{single, Rig, StubFrameProver, Tokens};
 use super::super::partial_pull_tests::stopped;
@@ -158,6 +158,8 @@ struct Archive {
     ingest_fails: Arc<AtomicBool>,
     /// The lowest GLOBAL frame its backfill fetches.
     record_floor: Option<u64>,
+    /// Idle while its loop waits for a signal.
+    probe: Arc<probe::ThreadProbe>,
 }
 
 impl Archive {
@@ -175,6 +177,7 @@ impl Archive {
             asked: Arc::default(),
             ingest_fails: Arc::default(),
             record_floor: None,
+            probe: probe::ThreadProbe::new(),
         }
     }
 
@@ -183,6 +186,26 @@ impl Archive {
         let frame = self.rig.next_frame(parent, requests);
         self.rig.clock.put_global_frame(&frame, None).unwrap();
         frame
+    }
+
+    /// Store frame 3, which carries `header`, and adopt into `m` the state a
+    /// peer has after it, as a prover tree reconcile does. This archive never
+    /// executes it.
+    fn adopt_third(&self, m: &FrameMaterializer, header: FrameHeader) {
+        let peer = self.rig.twin();
+        for number in 1..=2 {
+            let frame = self.rig.clock.get_global_frame(number).unwrap();
+            peer.clock.put_global_frame(&frame, None).unwrap();
+            peer.source.materialize(&frame).unwrap();
+        }
+        let third = self.store(&self.second, vec![single(header)]);
+        peer.clock.put_global_frame(&third, None).unwrap();
+        peer.source.materialize(&third).unwrap();
+        install_prover_tree(&peer, &self.rig);
+        let pulled = peer.crdt.current_forest_phase_root(&[0xff; 32], 0).unwrap();
+        adopt_synced_head(m, 3, [&pulled, &[], &[], &[]]);
+        assert_eq!(m.last_materialized_frame(), 3, "setup: adopted");
+        assert_eq!(self.rig.height(), 0, "setup: the shard has yet to move");
     }
 
     /// End the proof check, and every later one, with a refusal.
@@ -208,6 +231,20 @@ impl Archive {
         Signals,
         impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
     ) {
+        let (signals, live) = self.untold_worker(m, app_ingest);
+        signals.send((GlobalFrame::default(), target)).unwrap();
+        (signals, live)
+    }
+
+    /// [`Self::worker`], told of no frame.
+    fn untold_worker(
+        &self,
+        m: &Arc<FrameMaterializer>,
+        app_ingest: &AppIngestCell,
+    ) -> (
+        Signals,
+        impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) {
         let rig = &self.rig;
         let hook = sequenced_ingest_hook(
             app_ingest.clone(),
@@ -219,13 +256,15 @@ impl Archive {
         );
         let asked = self.asked.clone();
         let fails = self.ingest_fails.clone();
+        let settling = hook.clone();
         let ingest = SequencedIngest::new(move |frame: &GlobalFrame| {
             asked.fetch_add(1, Ordering::SeqCst);
             if fails.load(Ordering::SeqCst) {
                 return Err(quil_types::error::QuilError::Internal("ingest".into()));
             }
             hook(frame)
-        });
+        })
+        .with_settle(move |published| settling.settle(published));
         let worker = GlobalMaterializer {
             m: m.clone(),
             cov: Arc::new(quil_engine::coverage::CoverageMonitor::new(
@@ -247,10 +286,9 @@ impl Archive {
             app_ingest: app_ingest.clone(),
             records: rig.wanted.clone(),
             record_floor: self.record_floor,
-            materializer_probe: probe::ThreadProbe::new(),
+            materializer_probe: self.probe.clone(),
         };
         let (signals, rx) = tokio::sync::mpsc::unbounded_channel();
-        signals.send((GlobalFrame::default(), target)).unwrap();
         (signals, worker.run(rx))
     }
 
@@ -656,4 +694,92 @@ async fn a_catch_up_checks_a_proof_outside_the_frame_lock() {
     })
     .await;
     assert_eq!(archive.checks(), 1, "checked again");
+}
+
+// The last canonical frame carried a session header and nothing follows it:
+// its own headers still move their shards, since proposals and votes on it
+// wait for that, and the pass that finds no next frame would end first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_canonical_frame_settles_though_no_frame_follows() {
+    use quil_execution::global_intrinsic::handoff;
+    // Read once in this process; the loop runs on a thread of its own.
+    std::env::set_var("QUIL_PRESENCE_REPORT_FRAME", "0");
+    std::env::set_var("QUIL_FOLLOW_EXECUTED_TIP_FRAME", "3");
+    handoff::init_presence_report_frame(1);
+    assert_eq!(handoff::init_follow_executed_tip_frame(1), 3);
+    let archive = Archive::new();
+    let header = archive.rig.certified(1, 2);
+    archive.rig.admit_body(&header);
+    archive.store(&archive.second, vec![single(header)]);
+    let m = archive.rig.reopened();
+
+    let (_signals, live) = archive.worker(&m, &archive.rig.ingest, 3);
+    tokio::spawn(live);
+    until("setup: the frame does not execute", || {
+        m.last_materialized_frame() == 3
+    })
+    .await;
+    until("NEVER SETTLED: its header did not move its shard", || {
+        archive.rig.height() == 1
+    })
+    .await;
+}
+
+/// Set the follow executed tip frame, read once in this process: the loop runs
+/// on a thread of its own.
+fn follow_from_frame_3() {
+    use quil_execution::global_intrinsic::handoff;
+    std::env::set_var("QUIL_PRESENCE_REPORT_FRAME", "0");
+    std::env::set_var("QUIL_FOLLOW_EXECUTED_TIP_FRAME", "3");
+    handoff::init_presence_report_frame(1);
+    assert_eq!(handoff::init_follow_executed_tip_frame(1), 3);
+}
+
+// The archive has nothing to execute and its loop is idle when a reconcile
+// adopts the state after frame 3, whose record it holds and never executes. No
+// frame follows, so only the adoption can wake the loop, and what frame 3's
+// header names has yet to move its shard: until it does, proposals and votes
+// on frame 3 wait here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_frame_settles_though_no_frame_follows() {
+    follow_from_frame_3();
+    let archive = Archive::new();
+    let header = archive.rig.certified(1, 2);
+    archive.rig.admit_body(&header);
+    let m = archive.rig.reopened();
+
+    let (signals, live) = archive.worker(&m, &archive.rig.ingest, 2);
+    m.set_catchup_sender(signals.clone());
+    tokio::spawn(live);
+    until("setup: the loop does not come to rest", || {
+        archive.probe.snapshot().idle()
+    })
+    .await;
+    archive.adopt_third(&m, header);
+
+    until(
+        "NOT WOKEN: the adopted frame's header did not move its shard",
+        || archive.rig.height() == 1,
+    )
+    .await;
+}
+
+// A process starts at the state after frame 3, which moved no shard yet, and
+// nothing tells its loop of a frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_started_archive_settles_its_cursor_frame_unasked() {
+    follow_from_frame_3();
+    let archive = Archive::new();
+    let header = archive.rig.certified(1, 2);
+    archive.rig.admit_body(&header);
+    let m = archive.rig.reopened();
+    archive.adopt_third(&m, header);
+
+    let (_signals, live) = archive.untold_worker(&m, &archive.rig.ingest);
+    tokio::spawn(live);
+    until(
+        "NO FIRST PASS: the cursor frame's header did not move its shard",
+        || archive.rig.height() == 1,
+    )
+    .await;
 }

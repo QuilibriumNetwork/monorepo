@@ -57,7 +57,10 @@ impl GlobalMaterializer {
         // Highest signaled target. Atomic finalization
         // also retries on a timer without a new signal.
         let mut target = 0u64;
-        let mut retry: Option<std::time::Duration> = None;
+        // An archive makes one pass at once: the frame a restart finds at its
+        // cursor settles then, though no other follows. Proposals on it wait
+        // for that, and with every archive waiting no signal would come.
+        let mut retry = ingest.as_ref().map(|_| std::time::Duration::ZERO);
         let catch_up = std::sync::Arc::new(std::sync::Mutex::new(
             quil_engine::global_catch_up::CatchUp::default(),
         ));
@@ -295,6 +298,26 @@ impl GlobalMaterializer {
                     let now = std::time::Instant::now();
                     catch_up.observe_and_log(now, next - 1, head(), m.execution_counts());
                     summary.observe_and_log(now, next - 1, head());
+                    // The published frame's own headers move their shards
+                    // before anything can end this pass: proposals and votes
+                    // on it wait for that.
+                    if let Some(ingest) = ingest.as_ref().filter(|i| i.settle_due(next - 1)) {
+                        probe::step(ProbeSection::MaterializerIngest);
+                        let built = app_ingest.get().is_some();
+                        let settled = ingest.settle(next - 1);
+                        quil_engine::bounded_warn::note_retry(FRAME_SETTLE, next - 1, settled.as_ref().err());
+                        let wait = match settled {
+                            Ok(true) => None,
+                            Ok(false) => Some(std::time::Duration::from_secs(1)),
+                            Err(_) => Some(std::time::Duration::from_secs(5)),
+                        };
+                        if let Some(wait) = wait {
+                            if let Err(e) = record_wait.holds(&m) {
+                                break Err(e);
+                            }
+                            break if built { ahead_of_proofs(wait) } else { Ok(Some(wait)) };
+                        }
+                    }
                     if pipeline.is_none() && next > target {
                         break Ok(None);
                     }

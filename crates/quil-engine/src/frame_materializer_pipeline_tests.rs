@@ -10,6 +10,8 @@ use quil_hypergraph::ApplicationState;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
+#[path = "frame_materializer_implied_base_tests.rs"]
+mod implied_base_tests;
 #[path = "frame_materializer_staged_recheck_tests.rs"]
 mod staged_recheck_tests;
 
@@ -71,6 +73,18 @@ fn sequenced(
     ingest: impl Fn(&GlobalFrame) -> quil_types::error::Result<bool> + Send + Sync + 'static,
 ) -> SequencedIngest {
     SequencedIngest::new(ingest)
+}
+
+/// The wait for the frames above `published` through `finalized` to publish.
+fn publishing(
+    published: u64,
+    finalized: u64,
+) -> Option<crate::frame_materializer::PublicationWait> {
+    Some(crate::frame_materializer::PublicationWait {
+        published,
+        finalized,
+        settling: false,
+    })
 }
 
 fn certified_deploy(rig: &Rig) -> GlobalFrame {
@@ -1314,7 +1328,18 @@ fn rewarding_fixture(
     shard: &quil_crypto::FalconSigner,
     extra: bool,
 ) -> Fixture {
-    let fixture = Fixture::seeded(Some(global.public_key()), |crdt| {
+    let stubs = quil_execution::testing::NoopExecutionCrypto::new();
+    rewarding_fixture_checking(global, shard, extra, stubs.key_manager)
+}
+
+/// [`rewarding_fixture`], its engines checking signatures with `key_manager`.
+fn rewarding_fixture_checking(
+    global: &quil_crypto::FalconSigner,
+    shard: &quil_crypto::FalconSigner,
+    extra: bool,
+    key_manager: Arc<dyn quil_types::crypto::KeyManager>,
+) -> Fixture {
+    let fixture = Fixture::seeded_checking(Some(global.public_key()), key_manager, |crdt| {
         crate::genesis::seed_active_prover_on_filter(
             crdt,
             shard.public_key(),
@@ -1357,11 +1382,21 @@ fn install_header_deps(fixture: &Fixture) {
 }
 
 /// `parent` with a shard header of [`REWARDED_APP`] that `shard` certified.
-fn with_shard_header(mut parent: GlobalFrame, shard: &quil_crypto::FalconSigner) -> GlobalFrame {
+fn with_shard_header(parent: GlobalFrame, shard: &quil_crypto::FalconSigner) -> GlobalFrame {
+    with_shard_header_of(parent, shard, 1)
+}
+
+/// [`with_shard_header`] with the header of the shard's frame `number`.
+fn with_shard_header_of(
+    mut parent: GlobalFrame,
+    shard: &quil_crypto::FalconSigner,
+    number: u64,
+) -> GlobalFrame {
+    let rank = 4 + number;
     let mut header = quil_types::proto::global::FrameHeader {
         address: REWARDED_APP.to_vec(),
-        frame_number: 1,
-        rank: 5,
+        frame_number: number,
+        rank,
         timestamp: 1,
         difficulty: 200_000,
         parent_selector: vec![0; 32],
@@ -1393,7 +1428,7 @@ fn with_shard_header(mut parent: GlobalFrame, shard: &quil_crypto::FalconSigner)
     namespace.extend_from_slice(&REWARDED_APP);
     header.public_key_signature_bls48581 =
         Some(quil_types::proto::keys::Bls48581AggregateSignature {
-            signature: finalization_certificate(&namespace, shard, 0, 5, 0, &header.output),
+            signature: finalization_certificate(&namespace, shard, 0, rank, 0, &header.output),
             ..Default::default()
         });
     parent.requests = vec![quil_types::proto::global::MessageBundle {
@@ -2814,7 +2849,7 @@ fn a_restarted_archive_waits_for_a_frame_its_durable_descendant_finalized() {
     assert_eq!(pipeline.queued(), 0, "nothing was queued in this process");
     assert_eq!(
         rig.executor.sequenced_publication_wait(1).unwrap(),
-        Some((0, 2)),
+        publishing(0, 2),
         "IMPLIED-NOT-NOTED: the archive does not know that frame 2 is final"
     );
     assert!(vote_on(&seam, context, &child).is_err(), "the vote waits");

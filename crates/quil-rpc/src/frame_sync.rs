@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 use quil_engine::frame_validator::GlobalFrameVerifier;
 use quil_engine::off_runtime::checked;
 use quil_engine::outage::{Outage, OutageEvent, OUTAGE_LOG_EVERY};
+use quil_engine::poller_poke::PollerPoke;
 use quil_store::RocksClockStore;
 use quil_types::proto::global::GlobalFrame;
 use quil_types::thread_probe::{self as probe, Section as ProbeSection};
@@ -1052,6 +1053,11 @@ pub struct ArchivePollerConfig {
     /// GLOBAL topic the stored headers count as the frames gossip delivered,
     /// so the head is asked for whole only above them.
     pub header_follow: Option<Arc<crate::header_follow::HeaderFollow>>,
+    /// Set while GLOBAL proposals and votes wait for a certified frame this
+    /// node has not published: a poll that found nothing new is then followed
+    /// by one of the next endpoint, without its backoff, at most one every
+    /// [`POKED_POLL_FLOOR`]. `None` never cuts a backoff short.
+    pub poke: Option<Arc<PollerPoke>>,
 }
 
 impl Default for ArchivePollerConfig {
@@ -1069,7 +1075,44 @@ impl Default for ArchivePollerConfig {
             far_behind_jump: None,
             head_target: None,
             header_follow: None,
+            poke: None,
         }
+    }
+}
+
+/// The least time between two polls made for a poke. The poke is set again at
+/// every recheck of a waiting proposal or vote, each 0.2 to 1 s, and each poll
+/// made for it dials another archive and fetches its head: without a floor a
+/// wait that polling cannot end would dial the committee once a second for as
+/// long as it lasts. At 2 s a vote's 20 s of patience still sees about ten
+/// polls, each other archive of a small committee asked several times, where
+/// the 5 s backoff allows four, all of one or two archives.
+const POKED_POLL_FLOOR: Duration = Duration::from_secs(2);
+
+/// Wait out `backoff`, or until `poke` is set and [`POKED_POLL_FLOOR`] passed
+/// since `poked`, the last time a poke ended a backoff: `true`, the poke taken,
+/// when it did. Without a poke set a backoff is what it was.
+async fn back_off(
+    backoff: Duration,
+    poke: Option<&PollerPoke>,
+    poked: &mut Option<tokio::time::Instant>,
+) -> bool {
+    let set = async {
+        let Some(poke) = poke else {
+            return std::future::pending().await;
+        };
+        poke.wait().await;
+        if let Some(last) = *poked {
+            tokio::time::sleep_until(last + POKED_POLL_FLOOR).await;
+        }
+        poke.take()
+    };
+    tokio::select! {
+        taken = set => {
+            *poked = Some(tokio::time::Instant::now());
+            taken
+        }
+        _ = tokio::time::sleep(backoff) => false,
     }
 }
 
@@ -1403,6 +1446,8 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
     // Throttled liveness heartbeat so a not-advancing poller is diagnosable
     // without enabling debug logs (previously it was completely silent).
     let mut last_heartbeat = tokio::time::Instant::now();
+    // When a poke last ended a backoff.
+    let mut poked: Option<tokio::time::Instant> = None;
     const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 
     // Unfillable-gap detection for forward-fill. A single frame that NO
@@ -1693,12 +1738,22 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
             // the head nor reconnect-storms :8340 on rotation.
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(NO_PROGRESS_BACKOFF) => {}
+                taken = back_off(NO_PROGRESS_BACKOFF, config.poke.as_deref(), &mut poked) => {
+                    if taken {
+                        // This endpoint has nothing new: ask another.
+                        current_client = None;
+                        no_progress = 0;
+                    }
+                }
             }
             continue;
         }
         // The endpoint is ahead — we're going to make progress this tick.
         no_progress = 0;
+        // It answers any poke set by now; a wait it does not end sets another.
+        if let Some(poke) = config.poke.as_ref() {
+            poke.take();
+        }
         if let Some(head_target) = config.head_target.as_ref() {
             head_target.store(new_number, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1967,7 +2022,7 @@ pub(crate) async fn run_archive_poller_with_connector<S, F, C>(
                 current_client = None;
                 tokio::select! {
                     _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = back_off(Duration::from_secs(5), config.poke.as_deref(), &mut poked) => {}
                 }
                 continue;
             }
@@ -3209,6 +3264,10 @@ mod forward_fill_tests {
         gossip: bool,
         /// An endpoint added after this many seconds.
         learned: Option<(u64, &'a str)>,
+        /// The store holds the genesis frame, so the poller fills from it.
+        genesis: bool,
+        /// The poller's poke, and the seconds that set it.
+        poke: Option<(Arc<PollerPoke>, std::ops::RangeInclusive<u64>)>,
     }
 
     /// What a [`Polling`] did.
@@ -3258,6 +3317,9 @@ mod forward_fill_tests {
             let tmp = tempfile::TempDir::new().unwrap();
             let db = quil_store::RocksDb::open(tmp.path()).unwrap();
             let store = Arc::new(RocksClockStore::new(db.inner()));
+            if self.genesis {
+                store.put_global_frame(&mk_frame(0), None).unwrap();
+            }
             // No time out of the rotation: every tick may try each endpoint.
             let pool = Arc::new(ArchiveEndpointPool::new(Duration::ZERO));
             for endpoint in self.endpoints {
@@ -3286,6 +3348,7 @@ mod forward_fill_tests {
                     forward_fill: true,
                     gossip_freshness: gossip.clone(),
                     on_frame: Some(on_frame),
+                    poke: self.poke.as_ref().map(|(poke, _)| poke.clone()),
                     ..Default::default()
                 },
                 Arc::new(|_: &RocksClockStore, _: &GlobalFrame| false),
@@ -3308,6 +3371,11 @@ mod forward_fill_tests {
                 if let Some((_, endpoint)) = self.learned.filter(|(at, _)| *at == second) {
                     pool.add(endpoint.to_string()).await;
                 }
+                if let Some((poke, set)) = &self.poke {
+                    if set.contains(&second) {
+                        poke.set();
+                    }
+                }
                 if let Some(gossip) = gossip.as_ref().filter(|_| second % GOSSIP_EVERY == 0) {
                     let number = second / GOSSIP_EVERY + 1;
                     store.put_global_frame(&mk_frame(number), None).unwrap();
@@ -3317,6 +3385,74 @@ mod forward_fill_tests {
             cancel.cancel();
             poller.await.unwrap();
         }
+    }
+
+    /// A poke ends the poller's backoff, whether its endpoint had nothing new
+    /// or lacked a frame, and the next poll asks the next endpoint: the frame
+    /// a proposal or vote waits for comes from another archive than the one
+    /// last asked. The poke is answered once.
+    #[test]
+    fn a_poke_ends_the_backoff_and_asks_the_next_endpoint() {
+        for (what, at, lacks) in [
+            ("an endpoint with nothing new", 7, 6),
+            ("an endpoint lacking a frame", 2, 4),
+        ] {
+            let poke = Arc::new(PollerPoke::default());
+            let polled = Polling {
+                endpoints: &SIX_ARCHIVES[..2],
+                secs: 11,
+                genesis: true,
+                poke: Some((poke.clone(), at..=at)),
+                ..Default::default()
+            }
+            .run(move |_, number| {
+                let archive = FakeArchive::serving(1..=6);
+                if number == 1 {
+                    archive.frames.lock().unwrap().remove(&lacks);
+                }
+                Some(archive)
+            });
+            let dials = &polled.dials;
+            assert!(
+                dials
+                    .get(1)
+                    .is_some_and(|(dialed, _)| *dialed <= Duration::from_secs(at + 1)),
+                "POKE IGNORED: {what}: the backoff ran out first: {dials:?}"
+            );
+            assert_eq!(dials.len(), 2, "{what}: one poke, one dial: {dials:?}");
+            assert_ne!(dials[0].1, dials[1].1, "{what}: the next endpoint");
+            let handed_on: std::collections::BTreeSet<_> =
+                polled.waits.iter().map(|(number, _)| *number).collect();
+            assert_eq!(handed_on, (1..=6).collect(), "{what}");
+            assert!(!poke.is_set(), "{what}: the poll took the poke");
+        }
+    }
+
+    /// A wait that no poll ends sets the poke again at each recheck. The
+    /// polls it brings are still [`POKED_POLL_FLOOR`] apart.
+    #[test]
+    fn polls_made_for_a_standing_poke_keep_their_floor() {
+        let poke = Arc::new(PollerPoke::default());
+        let polled = Polling {
+            endpoints: &SIX_ARCHIVES,
+            secs: 70,
+            poke: Some((poke, 10..=70)),
+            ..Default::default()
+        }
+        .run(|_, _| Some(FakeArchive::serving(1..=5)));
+        let dials: Vec<_> = polled
+            .dials
+            .iter()
+            .filter(|(at, _)| *at >= Duration::from_secs(10))
+            .collect();
+        assert!(dials.len() >= 20, "setup: the poke brings polls: {dials:?}");
+        assert!(
+            dials
+                .windows(2)
+                .all(|pair| pair[1].0 - pair[0].0 >= POKED_POLL_FLOOR),
+            "NO FLOOR: {} dials in a minute: {dials:?}",
+            dials.len()
+        );
     }
 
     /// What the poller logs over `secs` of paused time on a pool of
@@ -3506,6 +3642,7 @@ mod forward_fill_tests {
             dial: Duration::from_secs(10),
             gossip: true,
             learned: Some((15, SIX_ARCHIVES[2])),
+            ..Default::default()
         }
         .run(|_, _| None);
         assert_eq!(
