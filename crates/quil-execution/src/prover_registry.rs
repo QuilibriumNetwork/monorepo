@@ -1851,10 +1851,11 @@ impl RefreshGate {
             scope = "this node",
             "prover registry refresh took over 30 s; readers kept the previous registry \
              meanwhile, except for lock_held_ms. serial_wait_ms is the wait behind another \
-             refresh, read_ms the store read (repeated, reads over 1, when the registry was \
-             edited meanwhile), list_ms its part spent listing the rows written since the last \
-             read, write_wait_ms the wait for another writer and for readers to release the \
-             registry; a slow read with few vertices points at this node's store"
+             refresh, read_ms the store read (repeated, reads over 1, when another write \
+             reached the registry meanwhile: an edit, a catch-up or another refresh), list_ms \
+             its part spent listing the rows written since the last read, write_wait_ms the \
+             wait for another writer and for readers to release the registry; a slow read with \
+             few vertices points at this node's store"
         );
     }
 }

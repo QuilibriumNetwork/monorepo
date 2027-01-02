@@ -4023,6 +4023,131 @@ fn a_frame_executed_from_its_canonical_record_logs_its_turn() {
     }
 }
 
+/// The turn lines of frames executed from their canonical record.
+fn record_lines(logs: &crate::outage::test_logs::CapturedLogs) -> Vec<String> {
+    logs.lines_with("GLOBAL frame executed from its canonical record")
+}
+
+/// `frame`'s body at height `number`, under a view of its own.
+fn at_height(frame: &GlobalFrame, number: u64) -> GlobalFrame {
+    let mut frame = frame.clone();
+    let header = frame.header.as_mut().unwrap();
+    header.frame_number = number;
+    header.rank = number;
+    frame
+}
+
+/// A finalization past the admission window is written canonically, never
+/// queued: it has its turn line once it executes. A record that sync wrote has
+/// none, nor has one this node finds at its start and finalizes again.
+#[test]
+fn a_frame_finalized_past_the_queues_reach_logs_its_turn_once() {
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rig = Rig::new();
+    let past = GlobalFinalizationLimits::default().max_ahead + 1;
+    let late = at_height(&certified_deploy(&rig), past);
+    let pipeline = default_pipeline(&rig);
+    let bytes = finalize_after(&finalizer_over(&rig, &pipeline), &late, Duration::ZERO);
+    assert_eq!(pipeline.queued(), 0, "past the queue's reach");
+    assert!(rig.clock.get_global_clock_frame(past).is_ok(), "canonical");
+    assert!(record_lines(&logs).is_empty(), "not executed yet");
+
+    assert!(!pipeline.finish_legacy(&late), "announced when written");
+    let lines = record_lines(&logs);
+    assert_eq!(lines.len(), 1, "LATE-TURN-UNLOGGED: {lines:?}");
+    assert_eq!(logged_field(&lines[0], "frame"), Some(past));
+    assert_eq!(logged_field(&lines[0], "bytes"), Some(bytes));
+    assert!(!pipeline.finish_legacy(&late));
+    assert_eq!(record_lines(&logs).len(), 1, "one line for the frame");
+
+    let synced = at_height(&late, past + 1);
+    save(rig.clock.as_ref(), &synced);
+    assert!(!pipeline.finish_legacy(&synced));
+    let restarted = default_pipeline(&rig);
+    finalize_after(&finalizer_over(&rig, &restarted), &late, Duration::ZERO);
+    assert!(!restarted.finish_legacy(&late));
+    assert_eq!(record_lines(&logs).len(), 1, "history has no line");
+}
+
+/// A pipeline with the limits a node runs with.
+fn default_pipeline(rig: &Rig) -> Arc<GlobalFinalizationPipeline> {
+    let announcer = FinalizedFrameAnnouncer::new(Arc::new(|_, _| {}), None, vec![]);
+    Arc::new(GlobalFinalizationPipeline::new(
+        rig.executor.clone(),
+        rig.verifier.clone(),
+        rig.clock.clone(),
+        announcer,
+        GlobalFinalizationLimits::default(),
+    ))
+}
+
+/// An ancestor its certified descendant finalizes is never queued: executed
+/// from the canonical record this node writes of it, it has its line too.
+#[test]
+fn an_ancestor_finalized_by_its_descendant_logs_its_turn_once() {
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rig = Rig::new();
+    let ancestor = rig.deploy();
+    rig.clock
+        .put_global_clock_frame_candidate(&ancestor, &crate::cw_global_seams::NoopTxn)
+        .unwrap();
+    let rank = ancestor.header.as_ref().unwrap().rank;
+    let mut descendant = state_frame(&rig.source, 2, rank + 5, id(&ancestor));
+    certify_parent(&mut descendant, &rig.signer, 0, rank);
+    let (pipeline, _) = pipeline(&rig, vec![], 8);
+    assert!(pipeline.offer(descendant));
+    assert!(matches!(
+        pipeline.step_within(1, 0),
+        FinalizationStep::Legacy
+    ));
+    assert!(!pipeline.finish_legacy(&ancestor), "it was not queued");
+    let lines = record_lines(&logs);
+    assert_eq!(lines.len(), 1, "IMPLIED-TURN-UNLOGGED: {lines:?}");
+    assert_eq!(logged_field(&lines[0], "frame"), Some(1));
+    assert!(!pipeline.finish_legacy(&ancestor));
+    assert_eq!(record_lines(&logs).len(), 1, "one line for the frame");
+}
+
+/// A node catching up executes many finalized frames from their canonical
+/// records: their lines stop at the bound and go on in the next interval.
+#[test]
+fn a_catch_up_logs_a_bounded_number_of_turns() {
+    use crate::global_turn::{MAX_RECORD_LINES, RECORD_INTERVAL};
+    use crate::outage::test_logs::CapturedLogs;
+    let logs = CapturedLogs::default();
+    let _logs = logs.install();
+    let rig = Rig::new();
+    let input = certified_deploy(&rig);
+    let (pipeline, _) = pipeline(&rig, vec![], 8);
+    let start = std::time::Instant::now();
+    let bound = u64::from(MAX_RECORD_LINES);
+    let execute = |number: u64, now| {
+        let frame = at_height(&input, number);
+        assert!(pipeline.offer(frame.clone()));
+        assert!(pipeline.finish_canonical_at(&frame, None, now), "announced");
+    };
+    for number in 1..=3 * bound {
+        execute(number, start);
+    }
+    let lines = record_lines(&logs).len() as u64;
+    assert_eq!(lines, bound, "UNBOUNDED-TURNS: {lines} lines");
+    execute(3 * bound + 1, start + RECORD_INTERVAL);
+    let lines = record_lines(&logs);
+    assert_eq!(
+        lines.len() as u64,
+        bound + 1,
+        "the next interval logs again"
+    );
+    assert_eq!(
+        logged_field(lines.last().unwrap(), "frame"),
+        Some(3 * bound + 1)
+    );
+}
+
 /// A node asked to vote on another member's proposal: its line says so and
 /// times the quorum, which it knows only from having been asked.
 #[test]

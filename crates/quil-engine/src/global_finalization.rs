@@ -28,7 +28,7 @@ use crate::frame_materializer::{
     GlobalFinalizationAttempt, GlobalParentExecutor, TentativeFrameResult,
 };
 use crate::frame_validator::GlobalFrameVerifier;
-use crate::global_turn::{GlobalTurns, Publication, TurnLine};
+use crate::global_turn::{GlobalTurns, Publication, RecordLines, TurnLine};
 use crate::legacy_publications::{LegacyFrame, LegacyPublications};
 
 /// Gossip is skipped for a finalized frame whose encoding exceeds this. The
@@ -198,7 +198,14 @@ struct State {
     rejected: BTreeSet<(u64, Vec<u8>)>,
     /// The run of frames published through the legacy materializer.
     legacy: LegacyPublications,
+    /// Finalized frames this process wrote canonically, until they execute:
+    /// height and view. Any other canonical record is history to this node.
+    recorded: BTreeMap<u64, u64>,
+    record_lines: RecordLines,
 }
+
+/// Heights [`State::recorded`] holds at most, the lowest ones.
+const MAX_RECORDED: usize = 1024;
 
 /// Which GLOBAL frame's application frames an archive is ingesting, for the
 /// proposals and votes that execute beside it
@@ -330,7 +337,7 @@ impl GlobalFinalizationPipeline {
         &self.turns
     }
 
-    /// The one line of a finalized frame, once it is executed here.
+    /// The line of a finalized frame, once it is executed here.
     fn log_turn(&self, frame: &GlobalFrame, publication: Publication, what: &'static str) {
         let view = frame.header.as_ref().map_or(0, |h| h.rank);
         let turn = self.turns.take(view);
@@ -531,6 +538,7 @@ impl GlobalFinalizationPipeline {
         state.legacy.passed(cursor, now);
         state.queued.retain(|number, _| *number > cursor);
         state.rejected.retain(|(number, _)| *number > cursor);
+        state.recorded.retain(|number, _| *number > cursor);
         let passed = state.episode.take_if(|episode| episode.frame <= cursor);
         drop(state);
         if let Some(episode) = passed {
@@ -566,15 +574,48 @@ impl GlobalFinalizationPipeline {
         frame: &GlobalFrame,
         result: Option<&TentativeFrameResult>,
     ) -> bool {
-        let finalized = self.end_canonical(frame);
-        if finalized {
+        self.finish_canonical_at(frame, result, Instant::now())
+    }
+
+    /// [`Self::finish_canonical`] at `now`. The turn line also covers a
+    /// finalized frame that was not queued, whose return value stays false.
+    pub(crate) fn finish_canonical_at(
+        &self,
+        frame: &GlobalFrame,
+        result: Option<&TentativeFrameResult>,
+        now: Instant,
+    ) -> bool {
+        let recorded = self.take_recorded(frame);
+        let queued = self.end_canonical(frame);
+        if (queued || recorded) && self.lock().record_lines.admit(now) {
             self.log_turn(
                 frame,
                 result.map(Publication::from).unwrap_or_default(),
                 "GLOBAL frame executed from its canonical record",
             );
         }
-        finalized
+        queued
+    }
+
+    /// This process is about to write the finalized `frame` canonically, ahead
+    /// of its execution. Called before the write, since the worker may execute
+    /// the record as soon as it is there.
+    pub(crate) fn note_recorded(&self, frame: &GlobalFrame) {
+        let Some(header) = frame.header.as_ref() else {
+            return;
+        };
+        let mut state = self.lock();
+        state.recorded.insert(header.frame_number, header.rank);
+        if state.recorded.len() > MAX_RECORDED {
+            state.recorded.pop_last();
+        }
+    }
+
+    /// Whether `frame` is the one [`Self::note_recorded`] was told of.
+    fn take_recorded(&self, frame: &GlobalFrame) -> bool {
+        frame.header.as_ref().is_some_and(|header| {
+            self.lock().recorded.remove(&header.frame_number) == Some(header.rank)
+        })
     }
 
     fn end_canonical(&self, frame: &GlobalFrame) -> bool {
@@ -839,6 +880,7 @@ impl GlobalFinalizationPipeline {
     }
 
     fn write_canonical(&self, next: u64, frame: &GlobalFrame) -> FinalizationStep {
+        self.note_recorded(frame);
         let write = || -> Result<()> {
             let txn = self.clock.new_transaction(false)?;
             self.clock.put_global_clock_frame(frame, txn.as_ref())?;
