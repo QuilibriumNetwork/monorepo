@@ -896,6 +896,10 @@ pub(crate) const NO_ARCHIVE: &str = "no_archive_known";
 /// [`failure_class`] reads it as "connect".
 pub const NO_CONNECTION_AT_ALL: &str = "no connection at all";
 
+/// What a read's error says when some archives it tried failed to connect and
+/// every other gave no answer: [`failure_class`] reads it as "connect" too.
+pub const NO_CONNECTION_OR_ANSWER: &str = "no connection or no answer at all";
+
 /// The class of an attempt that stopped waiting for this node's own GLOBAL
 /// state sync to finish installing: committed GLOBAL state is withheld
 /// until its last chunk is in
@@ -1434,7 +1438,10 @@ pub fn failure_class(error: &str) -> &'static str {
         || error.contains("archive discovery")
     {
         NO_ARCHIVE
-    } else if error.contains("archive connect") || error.contains(NO_CONNECTION_AT_ALL) {
+    } else if error.contains("archive connect")
+        || error.contains(NO_CONNECTION_AT_ALL)
+        || error.contains(NO_CONNECTION_OR_ANSWER)
+    {
         "connect"
     } else if error.contains("get app-shard frame")
         || error.contains("get_forest_head")
