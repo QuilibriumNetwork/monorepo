@@ -58,6 +58,9 @@ const MAX_SCANS: usize = 16;
 /// A scan not paged for this long no longer counts as running.
 const RUNNING: Duration = Duration::from_secs(60);
 
+/// Ended scans kept for their body fetches, of all callers.
+const MAX_ENDED: usize = MAX_CALLERS;
+
 /// Finished scans whose durations are kept between two reads.
 const MAX_DURATIONS: usize = 4096;
 
@@ -137,6 +140,22 @@ impl Scan {
         self.listed.is_some_and(|listed| entries < listed)
             && self.next != after
             && !self.forgotten(now)
+    }
+}
+
+/// A scan whose last page was a list, kept for the fetches of the bodies that
+/// list named. It is none of its caller's open scans, so it takes no room
+/// there and no wait follows it.
+struct Ended {
+    /// Coins asked for in that list.
+    listed: usize,
+    /// When it ended, or a body was last fetched for it.
+    used: Duration,
+}
+
+impl Ended {
+    fn forgotten(&self, now: Duration) -> bool {
+        now.saturating_sub(self.used) >= SCAN_IDLE
     }
 }
 
@@ -225,13 +244,32 @@ impl Counts {
 #[derive(Default)]
 struct State {
     accounts: HashMap<Caller, Account>,
+    /// By caller and snapshot.
+    ended: HashMap<(Caller, Id), Ended>,
     serial: u64,
     counts: Counts,
 }
 
 impl State {
+    /// Whether `turn`'s page is of coins that the last list of a scan that
+    /// ended named.
+    fn fetches_for_ended(&mut self, turn: &Turn, snapshot: &Id, now: Duration) -> bool {
+        if turn.lists {
+            return false;
+        }
+        let key = (turn.visitor.caller.clone(), *snapshot);
+        let Some(ended) = (self.ended.get_mut(&key))
+            .filter(|ended| turn.entries <= ended.listed && !ended.forgotten(now))
+        else {
+            return false;
+        };
+        ended.used = now;
+        true
+    }
+
     /// Forget scans nobody pages and callers with nothing left to remember.
     fn prune(&mut self, now: Duration) {
+        self.ended.retain(|_, ended| !ended.forgotten(now));
         let counts = &mut self.counts;
         self.accounts.retain(|_, account| {
             account.scans.retain(|scan| {
@@ -393,6 +431,10 @@ impl ScanPacer {
             });
         match pause {
             Some(pause) => turn.pause = pause,
+            // An open scan's page is that scan's, whatever ended before.
+            None if turn.scan.is_none() && state.fetches_for_ended(turn, snapshot, now) => {
+                turn.fetches = true;
+            }
             None => state.counts.unpaced_pages += 1,
         }
     }
@@ -557,7 +599,8 @@ pub(crate) struct Turn {
     entries: usize,
     /// The page leaves the bodies out.
     lists: bool,
-    /// The page is of bodies for a list: not a page of the scan.
+    /// The page is of bodies for a list, of an open scan or an ended one: not
+    /// a page of the scan.
     fetches: bool,
     asked: Duration,
     /// The [`Scan::serial`] it continues; `None` when it starts one or its
@@ -643,12 +686,15 @@ impl Turn {
         state.serial += 1;
         let serial = state.serial;
         if state.account(&self.visitor, now).is_none() {
-            // A later page was counted when it was asked for.
-            state.counts.unpaced_pages += u64::from(self.first);
+            // A scan's later page was counted when it was asked for.
+            state.counts.unpaced_pages += u64::from(self.first || self.fetches);
             return;
         }
         let State {
-            accounts, counts, ..
+            accounts,
+            ended,
+            counts,
+            ..
         } = state;
         let Some(account) = accounts.get_mut(&self.visitor.caller) else {
             return;
@@ -740,6 +786,10 @@ impl Turn {
                 if counts.durations.len() < MAX_DURATIONS {
                     counts.durations.push(took);
                 }
+                if let Some(listed) = scan.listed {
+                    let key = (self.visitor.caller.clone(), page.snapshot);
+                    keep_ended(ended, key, listed, now);
+                }
                 account.scans.swap_remove(index);
             }
         }
@@ -820,6 +870,24 @@ pub struct ScanReport {
     pub omitted_bytes: u64,
     /// The peer that started the most scans.
     pub busiest_starter: Option<PeerId>,
+}
+
+/// Keep a scan that ended with a list of `listed` coins for its body fetches.
+/// Without room they are counted as pages of a scan not known.
+fn keep_ended(
+    ended: &mut HashMap<(Caller, Id), Ended>,
+    key: (Caller, Id),
+    listed: usize,
+    now: Duration,
+) {
+    if ended.len() >= MAX_ENDED {
+        ended.retain(|_, ended| !ended.forgotten(now));
+    }
+    if ended.len() < MAX_ENDED || ended.contains_key(&key) {
+        let ended = ended.entry(key).or_insert(Ended { listed, used: now });
+        ended.listed = ended.listed.max(listed);
+        ended.used = now;
+    }
 }
 
 fn seconds(seconds: f64) -> Duration {

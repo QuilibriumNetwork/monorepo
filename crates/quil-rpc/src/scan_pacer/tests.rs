@@ -890,3 +890,150 @@ async fn body_pages_and_unfinished_scans_are_counted_apart() {
     );
     assert!(sent < 17 * COIN_BYTES + 12_000, "{sent}");
 }
+
+/// Answer `request` by `visitor` at once, with every coin it asks for.
+async fn answer(
+    pacer: &Arc<ScanPacer>,
+    visitor: Visitor,
+    snapshot: Id,
+    request: &global::ListShardCoinsRequest,
+    has_more: bool,
+) {
+    let after = <[u8; 8]>::try_from(request.after.get(24..).unwrap_or(&[0; 8])).unwrap();
+    let coins = u64::from(request.max_coins);
+    let turn = pacer.turn(visitor, request).await;
+    let page = Page {
+        snapshot,
+        cursor: Some(id(u64::from_be_bytes(after) + coins)),
+        coins,
+        total: None,
+        bytes: coins * COIN_BYTES,
+        omitted: 0,
+        has_more,
+    };
+    turn.served(page, |_| Some(SCAN_MAX_AGE));
+}
+
+/// The page of a scan that lists 64 coins after coin `after`.
+fn list_after(after: u64, snapshot: Id) -> global::ListShardCoinsRequest {
+    global::ListShardCoinsRequest {
+        omit_bodies: true,
+        ..page_after(after, snapshot, 64)
+    }
+}
+
+/// A page of bodies for a list: it names the snapshot also for the first coin.
+fn bodies_after(after: u64, entries: u64) -> global::ListShardCoinsRequest {
+    global::ListShardCoinsRequest {
+        snapshot_id: SNAPSHOT.to_vec(),
+        ..page_after(after, SNAPSHOT, entries)
+    }
+}
+
+/// The last list ends its scan before its bodies are fetched, one by one or
+/// as a whole page, also when the counts are read in between.
+#[tokio::test(start_paused = true)]
+async fn the_last_lists_bodies_are_body_pages() {
+    for lists in [1, 3] {
+        let pacer = no_burst(ScanPacing::Count, 0);
+        for list in 0..lists {
+            let request = list_after(list * 64, SNAPSHOT);
+            answer(&pacer, visitor(1), SNAPSHOT, &request, list + 1 < lists).await;
+        }
+        let ended = pacer.take(&Traffic::new()).unwrap();
+        assert_eq!((ended.scans_started, ended.scans_finished), (1, 1));
+        let last = (lists - 1) * 64;
+        for (after, entries) in [(last, 8), (last + 30, 8), (last, 64)] {
+            let request = bodies_after(after, entries);
+            answer(&pacer, visitor(1), SNAPSHOT, &request, true).await;
+        }
+        let report = pacer.take(&Traffic::new()).unwrap();
+        assert_eq!(
+            (report.unpaced_pages, report.body_pages),
+            (0, 3),
+            "unpaced and body pages after a scan of {lists} lists"
+        );
+    }
+}
+
+/// Each fetch keeps an ended scan known for as long as a page keeps an open
+/// one; then it goes away.
+#[tokio::test(start_paused = true)]
+async fn an_ended_scan_goes_away_once_idle() {
+    let pacer = no_burst(ScanPacing::Count, 0);
+    answer(
+        &pacer,
+        visitor(1),
+        SNAPSHOT,
+        &list_after(0, SNAPSHOT),
+        false,
+    )
+    .await;
+    let second = Duration::from_secs(1);
+    for idle in [SCAN_IDLE - second, SCAN_IDLE - second, SCAN_IDLE] {
+        tokio::time::advance(idle).await;
+        answer(&pacer, visitor(1), SNAPSHOT, &bodies_after(0, 8), true).await;
+    }
+    let report = pacer.take(&Traffic::new()).unwrap();
+    assert_eq!(
+        (report.unpaced_pages, report.body_pages),
+        (1, 2),
+        "an idle ended scan is still known"
+    );
+    assert!(pacer.state.lock().ended.is_empty(), "it was not dropped");
+}
+
+/// Scans that ended with a list leave their caller all its open scans.
+#[tokio::test(start_paused = true)]
+async fn ended_scans_are_not_open_ones() {
+    let pacer = no_burst(ScanPacing::Count, 0);
+    for index in 0..=MAX_SCANS as u8 {
+        let snapshot = [100 + index; 32];
+        let list = list_after(0, snapshot);
+        answer(&pacer, visitor(1), snapshot, &list, false).await;
+    }
+    let report = pacer.take(&Traffic::new()).unwrap();
+    assert_eq!(
+        (report.scans_at_once_max, report.unpaced_pages),
+        (1, 0),
+        "ended scans count as open"
+    );
+}
+
+/// A scan of whole pages waits the same whether the one before it, of the
+/// same snapshot, ended with a list or not.
+#[tokio::test(start_paused = true)]
+async fn an_ended_list_changes_no_open_scans_wait() {
+    let mut took = Vec::new();
+    for omit_bodies in [false, true] {
+        let pacer = no_burst(ScanPacing::On, 500_000_000);
+        let request = global::ListShardCoinsRequest {
+            omit_bodies,
+            ..page_after(0, SNAPSHOT, 64)
+        };
+        answer(&pacer, visitor(1), SNAPSHOT, &request, false).await;
+        let ended = scan(&pacer, visitor(1), SNAPSHOT, COINS, 8, |_| Duration::ZERO);
+        let time = ended.await.expect("premise: the scan ends");
+        let report = pacer.take(&Traffic::new()).unwrap();
+        took.push((time, report.scans_finished));
+    }
+    assert!(!took[0].0.is_zero(), "premise: the scan waits");
+    assert_eq!(took[0].1, 2, "premise: both scans end");
+    assert_eq!(took[0], took[1], "a list that ended changed the waits");
+}
+
+/// Nothing is fetched for a scan that ended with a page of whole coins: a
+/// later page of it is of a scan not known.
+#[tokio::test(start_paused = true)]
+async fn a_page_past_a_whole_last_page_is_no_body_page() {
+    let pacer = no_burst(ScanPacing::Count, 0);
+    let whole = page_after(0, SNAPSHOT, 64);
+    answer(&pacer, visitor(1), SNAPSHOT, &whole, false).await;
+    answer(&pacer, visitor(1), SNAPSHOT, &bodies_after(0, 8), true).await;
+    let report = pacer.take(&Traffic::new()).unwrap();
+    assert_eq!(
+        (report.unpaced_pages, report.body_pages),
+        (1, 0),
+        "a page of no list counts as its bodies"
+    );
+}
