@@ -1540,6 +1540,15 @@ where
         context.sleep(Duration::from_millis(100)).await;
     }
     drop((turn, vote));
+    reasons(&context, &liveness).await
+}
+
+/// The reasons the first lost turn and the first lost vote are counted under,
+/// once both are.
+async fn reasons(
+    context: &impl commonware_runtime::Clock,
+    liveness: &quil_cw_consensus::adapters::Liveness,
+) -> (&'static str, &'static str) {
     loop {
         let decisions = liveness.decisions();
         let mut declined = decisions.declined.into_keys();
@@ -1551,21 +1560,147 @@ where
     }
 }
 
+/// Defers each step's first ask when it has a reason `why`, which it notes.
+/// Any other ask says that it runs, then blocks until released.
+struct BlocksWhenAsked {
+    liveness: Arc<quil_cw_consensus::adapters::Liveness>,
+    why: Option<&'static str>,
+    deferred: std::sync::Mutex<Vec<quil_cw_consensus::adapters::Step>>,
+    runs: tokio::sync::mpsc::UnboundedSender<()>,
+    released: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl BlocksWhenAsked {
+    fn ask(
+        &self,
+        step: quil_cw_consensus::adapters::Step,
+        view: u64,
+    ) -> Result<(), quil_cw_consensus::adapters::Deferral> {
+        if let Some(why) = self.why {
+            let mut deferred = self.deferred.lock().unwrap();
+            if !deferred.contains(&step) {
+                deferred.push(step);
+                self.liveness.note(step, view, why, "");
+                return Err(Duration::from_millis(100).into());
+            }
+        }
+        let _ = self.runs.send(());
+        let _ = self.released.lock().unwrap().recv();
+        Ok(())
+    }
+}
+impl GlobalProposer for BlocksWhenAsked {
+    fn propose(&self, _: u64, _: Sha256Digest) -> Option<(Sha256Digest, Vec<u8>)> {
+        None
+    }
+    fn verify(&self, _: u64, _: Sha256Digest, _: Sha256Digest, _: Option<Vec<u8>>) -> bool {
+        false
+    }
+    fn propose_or_defer(
+        &self,
+        context: quil_cw_consensus::adapters::ProposalContext,
+    ) -> Result<Option<(Sha256Digest, Vec<u8>)>, quil_cw_consensus::adapters::Deferral> {
+        self.ask(quil_cw_consensus::adapters::Step::Propose, context.view)
+            .map(|()| None)
+    }
+    fn verify_or_defer(
+        &self,
+        context: quil_cw_consensus::adapters::ProposalContext,
+        _: Sha256Digest,
+        _: Option<Vec<u8>>,
+    ) -> Result<bool, quil_cw_consensus::adapters::Deferral> {
+        self.ask(quil_cw_consensus::adapters::Step::Verify, context.view)
+            .map(|()| false)
+    }
+}
+
+/// Why a turn and a vote were lost whose views end as soon as a call of theirs
+/// blocks: their second, where the first was deferred for `why`, else their
+/// first, the vote's after its block came late.
+async fn lost_in_a_call<E>(context: E, why: Option<&'static str>) -> (&'static str, &'static str)
+where
+    E: commonware_runtime::Spawner + commonware_runtime::Clock + Send + 'static,
+{
+    use commonware_consensus::{simplex::types::Context, Automaton as _};
+    let liveness = Arc::new(quil_cw_consensus::adapters::Liveness::default());
+    let store = BlockStore::new();
+    let digest = Sha256Digest([7; 32]);
+    let (runs, mut running) = tokio::sync::mpsc::unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let proposer = BlocksWhenAsked {
+        liveness: liveness.clone(),
+        why,
+        deferred: Default::default(),
+        runs,
+        released: std::sync::Mutex::new(released),
+    };
+    let mut automaton = quil_cw_consensus::adapters::FalconAutomaton::new(
+        context.child("automaton"),
+        Arc::new(proposer),
+        store.clone(),
+    )
+    .with_liveness(Some(liveness.clone()));
+    let leader = FalconPrivateKey::random(commonware_utils::test_rng()).public_key();
+    let at = |view: u64| Context {
+        round: Round::new(Epoch::new(1), View::new(view)),
+        leader: leader.clone(),
+        parent: (View::new(view - 1), Sha256Digest([1; 32])),
+    };
+    let turn = automaton.propose(at(5)).await;
+    running.recv().await.expect("the turn's call blocks");
+    drop(turn);
+    if why.is_some() {
+        store.put(digest, vec![7]);
+    }
+    let vote = automaton.verify(at(6), digest).await;
+    if why.is_none() {
+        context.sleep(Duration::from_millis(300)).await;
+        store.put(digest, vec![7]);
+    }
+    running.recv().await.expect("the vote's call blocks");
+    drop(vote);
+    let lost = reasons(&context, &liveness).await;
+    // A call's thread that outlived the runtime would panic dropping it: both
+    // calls return, which drops the last proposer, and their threads end.
+    drop((release, automaton));
+    while running.recv().await.is_some() {}
+    context.sleep(Duration::from_millis(100)).await;
+    lost
+}
+
 /// A turn or vote whose view was over when this node came to it says so; one
-/// whose view ended during an earlier wait names that wait, and keeps the
-/// reason an earlier try gave. Control: `QUIL_MUTATION_EVERY_END_IS_LATE`.
+/// whose view ended during an earlier wait, or just after it while a call
+/// still blocked, names that wait, and keeps the reason an earlier try gave.
+/// Controls: `QUIL_MUTATION_EVERY_END_IS_LATE`, `QUIL_MUTATION_BRIEF_CALL_HIDES_WAIT`,
+/// `QUIL_MUTATION_BRIEF_TURN_END_HIDES_TRY`.
 #[test]
 fn a_lost_view_names_what_it_waited_for() {
     use commonware_runtime::tokio as cw_tokio;
-    use quil_cw_consensus::adapters::{BLOCK_AFTER_VIEW, REACHED_TOO_LATE};
+    use quil_cw_consensus::adapters::{BLOCK_AFTER_VIEW, BRIEF_CALL, REACHED_TOO_LATE};
     // Nothing runs before the views end.
     let at_once = deterministic::Runner::timed(Duration::from_secs(60))
         .start(|context| lost(context, None, 0, true));
     assert_eq!(at_once, (REACHED_TOO_LATE, REACHED_TOO_LATE));
+    // The turn waited for nothing before its call; the vote did.
+    let called = cw_tokio::Runner::default().start(|context| lost_in_a_call(context, None));
+    assert_eq!(
+        called,
+        (BRIEF_CALL, BLOCK_AFTER_VIEW),
+        "brief_call_hides_body_wait"
+    );
+    let deferred = Some("parent executing here");
+    let called = cw_tokio::Runner::default().start(|context| lost_in_a_call(context, deferred));
+    assert_eq!(
+        called,
+        ("parent executing here", "parent executing here"),
+        "brief_call_hides_deferral"
+    );
     let waited = cw_tokio::Runner::default().start(|context| lost(context, None, 1, false));
     assert_eq!(
         waited,
-        ("view ended before the next try", BLOCK_AFTER_VIEW),
+        (
+            "view ended before the next try was answered",
+            BLOCK_AFTER_VIEW
+        ),
         "wait_named_as_late_arrival"
     );
     let noted = Some("parent unavailable");

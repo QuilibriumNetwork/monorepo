@@ -1528,13 +1528,21 @@ pub const BRIEF_CALL: &str = "view ended under 1 s after its call was asked for"
 /// came to it: it asked for no slot.
 pub const REACHED_TOO_LATE: &str = "view had ended before this node reached it";
 
+/// Whether `reason` says only that the view was over, or nearly, when this
+/// node asked for a call: what the turn or vote waited for before that, if
+/// anything, is what lost the view.
+fn ended_soon(reason: &str) -> bool {
+    matches!(reason, REACHED_TOO_LATE | BRIEF_SLOT_WAIT | BRIEF_CALL)
+}
+
 /// The ledger's reason for a vote whose view ended while it waited for the
-/// proposal's block.
-pub const BLOCK_AFTER_VIEW: &str = "view ended before its block arrived";
+/// proposal's block, or under [`LONG_CALL`] into the check after that wait.
+pub const BLOCK_AFTER_VIEW: &str = "view ended before its block arrived or was checked";
 
 /// The ledger's reason for a turn or vote whose view ended before it was tried
-/// again, where the earlier try noted none.
-const ENDED_BETWEEN_TRIES: &str = "view ended before the next try";
+/// again, or under [`LONG_CALL`] into that try, where the earlier try noted
+/// none.
+const ENDED_BETWEEN_TRIES: &str = "view ended before the next try was answered";
 
 /// The ledger's reason for a turn or vote whose call panicked or was refused
 /// by a stopping host.
@@ -2350,7 +2358,7 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
                     Err(reason) => {
                         busy.end(ctx.current(), tx.is_closed());
                         if let Some(liveness) = liveness.as_ref() {
-                            if reason == REACHED_TOO_LATE && split.attempts > 1 {
+                            if ended_soon(reason) && split.attempts > 1 {
                                 liveness.note_unless_noted(
                                     Step::Propose,
                                     view,
@@ -2486,7 +2494,7 @@ impl<E: Spawner + Clock + Send + 'static, Pr: GlobalProposer> Automaton for Falc
                         Err(reason) => {
                             busy.end(ctx.current(), tx.is_closed());
                             if let Some(liveness) = liveness.as_ref() {
-                                if reason != REACHED_TOO_LATE || (waited == 0 && !asked) {
+                                if !ended_soon(reason) || (waited == 0 && !asked) {
                                     liveness.note(Step::Verify, view, reason, "");
                                 } else {
                                     let reason = if asked {
@@ -5591,6 +5599,125 @@ mod liveness_tests {
                 assert!(
                     (ms..ms + 50).contains(&held.longest_wait_ms),
                     "{held:?} after {ms} ms"
+                );
+            });
+        }
+    }
+
+    /// Defers every ask by a second, noting `why` when it has a reason.
+    struct AlwaysDefers {
+        liveness: Arc<Liveness>,
+        why: Option<&'static str>,
+    }
+    impl AlwaysDefers {
+        fn defer(&self, step: Step, view: u64) -> Deferral {
+            if let Some(why) = self.why {
+                self.liveness.note(step, view, why, "");
+            }
+            std::time::Duration::from_secs(1).into()
+        }
+    }
+    impl GlobalProposer for AlwaysDefers {
+        fn propose(&self, _: u64, _: Digest) -> Option<(Digest, Vec<u8>)> {
+            None
+        }
+        fn verify(&self, _: u64, _: Digest, _: Digest, _: Option<Vec<u8>>) -> bool {
+            false
+        }
+        fn propose_or_defer(
+            &self,
+            context: ProposalContext,
+        ) -> Result<Option<(Digest, Vec<u8>)>, Deferral> {
+            Err(self.defer(Step::Propose, context.view))
+        }
+        fn verify_or_defer(
+            &self,
+            context: ProposalContext,
+            _: Digest,
+            _: Option<Vec<u8>>,
+        ) -> Result<bool, Deferral> {
+            Err(self.defer(Step::Verify, context.view))
+        }
+    }
+
+    /// A view that ends half a second into a wait for a call slot was lost to
+    /// what its turn or vote waited for before: 5 s for the block, or the
+    /// second an earlier try was deferred for. Control:
+    /// `QUIL_MUTATION_BRIEF_SLOT_WAIT_HIDES_WAIT`.
+    #[test]
+    fn a_brief_slot_wait_names_the_longer_wait_before_it() {
+        use commonware_consensus::types::{Epoch, Round, View};
+        use commonware_cryptography::Signer as _;
+        use commonware_math::algebra::Random as _;
+        use commonware_runtime::{deterministic, Runner as _, Supervisor as _};
+        let ms = std::time::Duration::from_millis;
+        let why = "parent executing here";
+        for (step, late_block, noted, reason) in [
+            (Step::Verify, true, None, BLOCK_AFTER_VIEW),
+            (Step::Verify, false, Some(why), why),
+            (Step::Verify, false, None, ENDED_BETWEEN_TRIES),
+            (Step::Propose, false, Some(why), why),
+            (Step::Propose, false, None, ENDED_BETWEEN_TRIES),
+        ] {
+            deterministic::Runner::default().start(|context| async move {
+                let liveness = Arc::new(Liveness::default());
+                let store = BlockStore::new();
+                let digest = digest_from_identity([7; 32]);
+                let proposer = AlwaysDefers {
+                    liveness: liveness.clone(),
+                    why: noted,
+                };
+                let mut automaton = FalconAutomaton::new(
+                    context.child("automaton"),
+                    Arc::new(proposer),
+                    store.clone(),
+                )
+                .with_liveness(Some(liveness.clone()));
+                let slots = automaton.slots.clone();
+                let take_slots = || slots.clone().acquire_many_owned(CALL_SLOTS as u32);
+                let mut taken = None;
+                if late_block {
+                    taken = Some(take_slots().await.unwrap());
+                } else {
+                    store.put(digest, vec![7]);
+                }
+                let at = Context {
+                    round: Round::new(Epoch::new(1), View::new(6)),
+                    leader: crate::falcon_base::FalconPrivateKey::random(
+                        commonware_utils::test_rng(),
+                    )
+                    .public_key(),
+                    parent: (View::new(5), digest_from_identity([1; 32])),
+                };
+                let (turn, vote) = match step {
+                    Step::Propose => (Some(automaton.propose(at).await), None),
+                    Step::Verify => (None, Some(automaton.verify(at, digest).await)),
+                };
+                if late_block {
+                    context.sleep(ms(5_000)).await;
+                    store.put(digest, vec![7]);
+                    context.sleep(ms(500)).await;
+                } else {
+                    // The first try was deferred; the next finds no slot.
+                    context.sleep(ms(500)).await;
+                    taken = Some(take_slots().await.unwrap());
+                    context.sleep(ms(1_000)).await;
+                }
+                drop((turn, vote));
+                context.sleep(ms(100)).await;
+                drop(taken);
+                let case = format!("{step:?}, late block {late_block}, noted {noted:?}");
+                let waited = liveness.take_held_calls(context.current()).longest_wait_ms;
+                assert!((300..1_000).contains(&waited), "{case}: {waited} ms");
+                let decisions = liveness.decisions();
+                let lost = match step {
+                    Step::Propose => decisions.declined,
+                    Step::Verify => decisions.refused,
+                };
+                assert_eq!(
+                    lost.into_keys().collect::<Vec<_>>(),
+                    [reason],
+                    "brief_slot_wait_hides_wait: {case}"
                 );
             });
         }
