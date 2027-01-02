@@ -2181,7 +2181,7 @@ fn age_ranks(
 }
 
 /// [`age_ranks`], keeping every message `retains` names too (the GLOBAL
-/// proof lane's pending and accepted ones), in the same carried rank.
+/// proof lane's pending, accepted and waiting ones), in the same carried rank.
 fn age_ranks_retaining(
     buffers: &mut HashMap<u64, RankBuffer>,
     cutoff: u64,
@@ -6176,8 +6176,9 @@ impl MessageCollector {
         }
     }
 
-    /// Keep the messages `lane` holds pending or accepted past the
-    /// retention window, until a frame carries them or `lane` lets them go
+    /// Keep the messages `lane` holds pending, accepted or waiting for their
+    /// margin past the retention window, until a frame carries them or
+    /// `lane` lets them go
     /// ([`crate::global_proof_lane::GlobalProofLane::retains`]). Set once.
     pub fn set_proof_lane(&self, lane: std::sync::Arc<crate::global_proof_lane::GlobalProofLane>) {
         let _ = self.proof_lane.set(lane);
@@ -7642,10 +7643,10 @@ impl MessageCollector {
             let mut pruned: HashMap<[u8; 32], CollectedMessage> = HashMap::new();
             let gone: Vec<RankBuffer> = gone.iter().filter_map(|r| buffers.remove(r)).collect();
             for m in gone.into_iter().flat_map(RankBuffer::into_messages) {
-                // Pending in the GLOBAL proof lane or accepted there: it
-                // keeps its turn, in the oldest rank kept, unless a rank
-                // left holds it already. It takes free room only; without
-                // any it is pruned like the rest.
+                // Pending in the GLOBAL proof lane, accepted there or waiting
+                // for its margin: it keeps its turn, in the oldest rank
+                // kept, unless a rank left holds it already. It takes free
+                // room only; without any it is pruned like the rest.
                 if self.lane_retains(&m.data) {
                     if buffers.values().any(|buffer| buffer.contains(&m.hash)) {
                         continue;

@@ -614,6 +614,136 @@ fn a_first_offer_pushed_out_by_a_flood_still_waits() {
     );
 }
 
+/// Such a bundle stays collected past the retention window until it may ride,
+/// and leaves once carried. Fails with "AGED OUT BEFORE IT RODE" when nothing
+/// keeps it.
+#[test]
+fn a_flooded_out_bundle_stays_collected_until_it_may_ride() {
+    let lane = GlobalProofLane::new(22, false);
+    let mc = MessageCollector::new();
+    mc.set_proof_lane(lane.clone());
+    let raw = b"flooded out GLOBAL bundle".to_vec();
+    let plain = b"plain GLOBAL bundle".to_vec();
+    for raw in [&raw, &plain] {
+        assert!(mc.add_message(1, raw.clone()), "WAIT SETUP: admitted");
+    }
+    let x = digest(&raw);
+    let never = Arc::new(AtomicUsize::new(0));
+    let job = counting(&never, LaneVerdict::Accepted);
+    lane.offer(x, raw.len(), 1, job, Sender::Other);
+    flood_out(&lane, &x);
+    flood(&lane, 20_000, SETTLE_ENTRIES + MAX_PENDING);
+    let at = Instant::now() + Duration::from_secs(10);
+    let held_back = lane.settlement(&x, at);
+    assert_eq!(held_back, Settlement::Unsettled, "WAIT SETUP: held back");
+    for rank in 2..=RETENTION_WINDOW + 3 {
+        mc.prune_after_finalization(rank);
+    }
+    for rank in RETENTION_WINDOW + 4..=RETENTION_WINDOW + 5 {
+        let collected = mc.collect_for_rank(rank);
+        assert!(
+            collected.contains(&raw),
+            "AGED OUT BEFORE IT RODE: gone at rank {rank}, inside its margin"
+        );
+        assert!(!collected.contains(&plain), "WAIT: others age out");
+    }
+    let rides = at + HELD_LIMIT;
+    assert_eq!(lane.settlement(&x, rides), Settlement::Settled);
+    mc.mark_finalized(std::slice::from_ref(&raw));
+    assert!(!lane.retains(&raw), "WAIT: carried, it is kept no longer");
+}
+
+/// A bundle kept for its margin ends [`HELD_LIMIT`] past it. Fails with
+/// "KEPT FOREVER" when the limit is ignored.
+#[test]
+fn a_bundle_kept_for_its_margin_ends_at_the_held_limit() {
+    let lane = GlobalProofLane::new(23, false);
+    let raw = b"GLOBAL bundle nobody carries".to_vec();
+    let d = digest(&raw);
+    let queued = Instant::now();
+    let t = Duration::from_secs(10);
+    lane.stamp_at(d, queued, Some(queued + t));
+    assert!(!lane.retains(&raw), "LIMIT SETUP: not held back yet");
+    assert_eq!(lane.settlement(&d, queued + t), Settlement::Unsettled);
+    let end = queued + t * SETTLE_MARGIN + HELD_LIMIT;
+    lane.expire(end - Duration::from_secs(1));
+    assert!(lane.retains(&raw), "LIMIT: kept before its end");
+    lane.expire(end);
+    assert!(
+        !lane.retains(&raw),
+        "KEPT FOREVER: kept past HELD_LIMIT after its margin"
+    );
+    assert_eq!(lane.settlement(&d, end), Settlement::Settled);
+    assert!(
+        !lane.retains(&raw),
+        "KEPT FOREVER: settled, it is kept again"
+    );
+}
+
+/// The bundles kept for their margin are bounded in number and bytes, and
+/// later ones push none out. Fails with "WAITING UNBOUNDED" without a bound.
+#[test]
+fn bundles_kept_for_their_margin_are_bounded() {
+    let hold_back = |lane: &Arc<GlobalProofLane>, raw: &[u8]| {
+        let queued = Instant::now();
+        let at = queued + Duration::from_secs(10);
+        lane.stamp_at(digest(raw), queued, Some(at));
+        assert_eq!(lane.settlement(&digest(raw), at), Settlement::Unsettled);
+    };
+    let lane = GlobalProofLane::new(24, false);
+    let raws: Vec<Vec<u8>> = (0..=MAX_HELD as u32)
+        .map(|n| n.to_be_bytes().to_vec())
+        .collect();
+    for raw in &raws {
+        hold_back(&lane, raw);
+    }
+    let kept: Vec<bool> = raws.iter().map(|raw| lane.retains(raw)).collect();
+    assert!(kept[..MAX_HELD].iter().all(|kept| *kept), "PUSHED OUT");
+    assert!(!kept[MAX_HELD], "WAITING UNBOUNDED: more than {MAX_HELD}");
+    // One that leaves the collector makes room.
+    lane.note_ended(&raws[0], false);
+    hold_back(&lane, &raws[MAX_HELD]);
+    assert!(lane.retains(&raws[MAX_HELD]), "NO ROOM after one left");
+
+    let lane = GlobalProofLane::new(25, false);
+    let large = [1u8, 2].map(|n| vec![n; MAX_HELD_BYTES / 2 + 1]);
+    for raw in &large {
+        hold_back(&lane, raw);
+    }
+    assert!(lane.retains(&large[0]) && lane.retains(&large[0]));
+    assert!(
+        !lane.retains(&large[1]),
+        "WAITING UNBOUNDED: more than {MAX_HELD_BYTES} bytes"
+    );
+    lane.note_ended(&large[0], true);
+    assert!(lane.retains(&large[1]), "NO ROOM after one was carried");
+}
+
+/// Verdicts of other digests, held back after a loss too, do not push out
+/// the stamp of one kept here. Fails with "WAIT RENEWED" when they do: its
+/// margin would start again with each such flood.
+#[test]
+fn a_flood_of_verdicts_renews_no_wait() {
+    let lane = GlobalProofLane::new(26, false);
+    flood(&lane, 0, SETTLE_ENTRIES + MAX_PENDING + 8);
+    let at = Instant::now() + Duration::from_secs(10);
+    let (waiting, held) = (key(60_000), key(60_001));
+    assert_eq!(lane.settlement(&waiting, at), Settlement::Unsettled);
+    lane.hold_at(held, Class::O, 10, at);
+    assert_eq!(lane.settlement(&held, at), Settlement::Unsettled);
+    let stamps = [waiting, held].map(|d| lane.stamp_of(&d));
+    assert!(stamps.iter().all(Option::is_some), "RENEW SETUP: stamped");
+    for n in 0..=SETTLE_ENTRIES as u16 {
+        let verdict = lane.settlement(&key(20_000 + n), at);
+        assert_eq!(verdict, Settlement::Unsettled, "RENEW SETUP: held back");
+    }
+    assert_eq!(
+        [waiting, held].map(|d| lane.stamp_of(&d)),
+        stamps,
+        "WAIT RENEWED: other verdicts pushed out the stamp of a kept digest"
+    );
+}
+
 /// A digest never offered here rides at once while the lane forgot no first
 /// offer, and again once the last one it forgot is older than
 /// [`HELD_LIMIT`]; a flood that goes on holds it no longer than that.

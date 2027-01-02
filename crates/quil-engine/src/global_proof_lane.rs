@@ -23,7 +23,9 @@
 //! An accepted digest waits in the Held set until a frame carries it, the
 //! collector drops it, the worker released it, or [`HELD_LIMIT`] past its
 //! margin; while held, the collector keeps it past its retention window
-//! ([`GlobalProofLane::retains`]), as it keeps pending digests.
+//! ([`GlobalProofLane::retains`]), as it keeps pending digests. So it keeps
+//! a digest another path verified that a leader here held back for its
+//! margin, until the same events; that set is bounded like the Held set.
 //!
 //! Bound for a P-class message at position p of its prover's queue, with
 //! N_P other provers queued and K_g lane threads ([`lane_threads`]):
@@ -238,6 +240,11 @@ struct State {
     held: HashMap<[u8; 32], HeldEntry>,
     held_order: VecDeque<[u8; 32]>,
     held_bytes: usize,
+    /// Digests [`GlobalProofLane::settlement`] held back → their size, once
+    /// the collector asked to keep them. Full, it takes no more: a later
+    /// flood pushes none out.
+    waiting: HashMap<[u8; 32], Option<usize>>,
+    waiting_bytes: usize,
     failures: HashMap<[u8; 32], u8>,
     failure_order: VecDeque<[u8; 32]>,
     threads: usize,
@@ -271,6 +278,42 @@ impl State {
         let bound = now.checked_sub(HELD_LIMIT).unwrap_or(first);
         Some(first.max(bound))
     }
+
+    /// Keep unsettled `digest` for its margin, while there is room.
+    fn wait_for_margin(&mut self, digest: [u8; 32]) {
+        if self.held.contains_key(&digest) || self.waiting.contains_key(&digest) {
+            return;
+        }
+        if self.waiting.len() >= MAX_HELD {
+            crate::bounded_warn::note_full(
+                "GLOBAL proof lane waiting digests",
+                MAX_HELD,
+                "more bundles verified elsewhere wait for their margin than it keeps: the others leave with their rank",
+            );
+            return;
+        }
+        self.waiting.insert(digest, None);
+    }
+
+    /// Whether `digest`, of `bytes`, is kept for its margin: counted against
+    /// the byte bound when first asked.
+    fn keeps_waiting(&mut self, digest: &[u8; 32], bytes: usize) -> bool {
+        match self.waiting.get_mut(digest) {
+            None => false,
+            Some(Some(_)) => true,
+            Some(_) if self.waiting_bytes.saturating_add(bytes) > MAX_HELD_BYTES => false,
+            Some(size) => {
+                *size = Some(bytes);
+                self.waiting_bytes += bytes;
+                true
+            }
+        }
+    }
+
+    fn end_waiting(&mut self, digest: &[u8; 32]) {
+        let size = self.waiting.remove(digest).flatten();
+        self.waiting_bytes -= size.unwrap_or(0);
+    }
 }
 
 /// The lane ([`global`] for this process's).
@@ -303,6 +346,8 @@ impl GlobalProofLane {
                 held: HashMap::new(),
                 held_order: VecDeque::new(),
                 held_bytes: 0,
+                waiting: HashMap::new(),
+                waiting_bytes: 0,
                 failures: HashMap::new(),
                 failure_order: VecDeque::new(),
                 threads: 0,
@@ -487,6 +532,12 @@ impl GlobalProofLane {
                 let Some(oldest) = state.stamp_order.pop_front() else {
                     break;
                 };
+                // Of a digest kept here, whose wait would start again; both
+                // sets together are far smaller than this one.
+                if state.held.contains_key(&oldest) || state.waiting.contains_key(&oldest) {
+                    state.stamp_order.push_back(oldest);
+                    continue;
+                }
                 let Some(stamp) = state.stamps.remove(&oldest) else {
                     continue;
                 };
@@ -695,6 +746,7 @@ impl GlobalProofLane {
                 if failures >= MAX_FAILURES {
                     state.window.released += 1;
                     Self::end_held(&mut state, &digest, "released", now);
+                    state.end_waiting(&digest);
                     warn!(
                         submission = %hex::encode(&digest[..8]),
                         operations,
@@ -802,7 +854,7 @@ impl GlobalProofLane {
         true
     }
 
-    /// End held entries [`HELD_LIMIT`] past their margin.
+    /// End held and waiting entries [`HELD_LIMIT`] past their margin.
     fn expire_in(&self, state: &mut State, now: Instant) {
         let expired: Vec<[u8; 32]> = state
             .held_order
@@ -818,20 +870,35 @@ impl GlobalProofLane {
         for digest in expired {
             Self::end_held(state, &digest, "held limit", now);
         }
+        let waited: Vec<[u8; 32]> = state
+            .waiting
+            .keys()
+            .copied()
+            .filter(|d| {
+                let margin = state.stamps.get(d).and_then(Stamp::margin_at);
+                margin.is_none_or(|from| now.saturating_duration_since(from) >= HELD_LIMIT)
+            })
+            .collect();
+        for digest in waited {
+            state.end_waiting(&digest);
+        }
     }
 
-    /// End held entries past [`HELD_LIMIT`] at `now`.
+    /// End held and waiting entries past [`HELD_LIMIT`] at `now`.
     pub fn expire(&self, now: Instant) {
         let mut state = self.lock();
         self.expire_in(&mut state, now);
     }
 
     /// Whether the collector keeps `raw` past its retention window: it is
-    /// pending here, or accepted and not yet carried.
+    /// pending here, or accepted or waiting for its margin and not yet
+    /// carried.
     pub fn retains(&self, raw: &[u8]) -> bool {
         let digest = digest(raw);
-        let state = self.lock();
-        state.entries.contains_key(&digest) || state.held.contains_key(&digest)
+        let mut state = self.lock();
+        state.entries.contains_key(&digest)
+            || state.held.contains_key(&digest)
+            || state.keeps_waiting(&digest, raw.len())
     }
 
     /// Whether `digest` is held (accepted, not carried).
@@ -859,6 +926,7 @@ impl GlobalProofLane {
             "gone from the collector"
         };
         Self::end_held(&mut state, &digest, reason, Instant::now());
+        state.end_waiting(&digest);
     }
 
     /// The settlement of `digest`, whose verdict this node's cache holds
@@ -867,7 +935,9 @@ impl GlobalProofLane {
     /// up here) is stamped settled now, from its first offer here. Without
     /// a stamp, an entry or a remembered first offer it rides, as it was
     /// cached before any offer here; unless the lane lately forgot a first
-    /// offer, which may have been its own ([`State::lost_offer`]).
+    /// offer, which may have been its own ([`State::lost_offer`]). An
+    /// unsettled one the collector keeps until it may ride
+    /// ([`Self::retains`]).
     pub fn settlement(&self, digest: &[u8; 32], now: Instant) -> Settlement {
         let mut state = self.lock();
         if !state.stamps.contains_key(digest) {
@@ -890,6 +960,7 @@ impl GlobalProofLane {
         if waited >= settled.saturating_duration_since(stamp.queued) * SETTLE_MARGIN {
             Settlement::Settled
         } else {
+            state.wait_for_margin(*digest);
             Settlement::Unsettled
         }
     }
@@ -968,7 +1039,11 @@ impl GlobalProofLane {
         }
         state.summarized = Some(now);
         let w = std::mem::take(&mut state.window);
-        if w == LaneStats::default() && state.entries.is_empty() && state.held.is_empty() {
+        if w == LaneStats::default()
+            && state.entries.is_empty()
+            && state.held.is_empty()
+            && state.waiting.is_empty()
+        {
             return;
         }
         info!(
@@ -997,11 +1072,13 @@ impl GlobalProofLane {
             held_expired = w.held_expired,
             pending = state.entries.len(),
             held = state.held.len(),
+            waiting = state.waiting.len(),
             threads = state.threads,
             interval_secs = SUMMARY_INTERVAL.as_secs(),
             "GLOBAL proof lane summary: confidential proofs of GLOBAL messages verified off the execution \
              lease before this node's leaders carry them; prover submissions (p) round-robin, others (o) \
-             at random, one turn per digest; accepted ones held until a frame carries them"
+             at random, one turn per digest; accepted ones held until a frame carries them, ones \
+             verified elsewhere (waiting) too"
         );
     }
 }
