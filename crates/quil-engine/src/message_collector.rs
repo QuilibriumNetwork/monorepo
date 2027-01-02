@@ -254,6 +254,15 @@ struct CollectedMessage {
     /// one's proof here ([`MessageCollector::carry_forward_proven`]); empty
     /// until then.
     proofs: Vec<[u8; 32]>,
+    /// The GLOBAL proof lane's digest of `data`, taken once
+    /// ([`Self::lane_digest`]).
+    lane_digest: std::sync::OnceLock<[u8; 32]>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many messages this thread hashed for the GLOBAL proof lane.
+    static LANE_DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The earlier of two times, or the one there is.
@@ -360,7 +369,22 @@ impl CollectedMessage {
             carried: false,
             admitted: 0,
             proofs: Vec::new(),
+            lane_digest: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The GLOBAL proof lane's digest of this message; `None` for one whose
+    /// requests are all GLOBAL operations, which the lane never holds: only
+    /// an application's operation carries a confidential proof.
+    fn lane_digest(&self) -> Option<&[u8; 32]> {
+        if matches!(self.kind, Kind::Global(_)) {
+            return None;
+        }
+        Some(self.lane_digest.get_or_init(|| {
+            #[cfg(test)]
+            LANE_DIGESTS.with(|taken| taken.set(taken.get() + 1));
+            crate::admission_verify::digest(&self.data)
+        }))
     }
 
     /// `data`, this message with signers added, charged to the same share.
@@ -2188,7 +2212,7 @@ fn age_ranks_retaining(
     frame: u64,
     drops: &mut SealDrops,
     dropped: &mut Vec<window_seats::Dropped>,
-    retains: &dyn Fn(&[u8]) -> bool,
+    retains: &dyn Fn(&CollectedMessage) -> bool,
 ) -> Fill {
     fn drop_aged(
         drops: &mut SealDrops,
@@ -2212,7 +2236,7 @@ fn age_ranks_retaining(
             continue;
         };
         for message in buffer.into_messages() {
-            if retains(&message.data) {
+            if retains(&message) {
                 let (_, kept) = carried.get_or_insert_with(|| (rank, RankBuffer::new()));
                 kept.add(message);
                 continue;
@@ -6179,14 +6203,19 @@ impl MessageCollector {
     /// Keep the messages `lane` holds pending, accepted or waiting for their
     /// margin past the retention window, until a frame carries them or
     /// `lane` lets them go
-    /// ([`crate::global_proof_lane::GlobalProofLane::retains`]). Set once.
+    /// ([`crate::global_proof_lane::GlobalProofLane::retains_digest`]). Set
+    /// once.
     pub fn set_proof_lane(&self, lane: std::sync::Arc<crate::global_proof_lane::GlobalProofLane>) {
         let _ = self.proof_lane.set(lane);
     }
 
-    /// Whether the proof lane keeps `raw` past the retention window.
-    fn lane_retains(&self, raw: &[u8]) -> bool {
-        self.proof_lane.get().is_some_and(|lane| lane.retains(raw))
+    /// Whether the proof lane keeps `message` past the retention window.
+    fn lane_retains(&self, message: &CollectedMessage) -> bool {
+        self.proof_lane.get().is_some_and(|lane| {
+            message
+                .lane_digest()
+                .is_some_and(|digest| lane.retains_digest(digest))
+        })
     }
 
     pub fn new() -> Self {
@@ -7053,6 +7082,12 @@ impl MessageCollector {
             return SubmitOutcome::Duplicate;
         }
 
+        // Hashed here: asked for first by a finalized frame, every kept bundle
+        // was hashed under the buffers' lock.
+        if self.proof_lane.get().is_some() {
+            let _ = message.lane_digest();
+        }
+
         // What the shields it carries claim ([`ShieldClaims`]).
         let claims = quil_execution::ExecutionEngineManager::shield_claims(&message.data);
         // Verify before holding when it can be now: an unverified header
@@ -7647,7 +7682,7 @@ impl MessageCollector {
                 // for its margin: it keeps its turn, in the oldest rank
                 // kept, unless a rank left holds it already. It takes free
                 // room only; without any it is pruned like the rest.
-                if self.lane_retains(&m.data) {
+                if self.lane_retains(&m) {
                     if buffers.values().any(|buffer| buffer.contains(&m.hash)) {
                         continue;
                     }
@@ -8602,7 +8637,7 @@ impl MessageCollector {
         let mut dropped = Vec::new();
         let others = {
             let mut buffers = self.buffers.write().unwrap();
-            let retains = |raw: &[u8]| self.lane_retains(raw);
+            let retains = |message: &CollectedMessage| self.lane_retains(message);
             let others = age_ranks_retaining(
                 &mut buffers,
                 cutoff,
@@ -10475,6 +10510,34 @@ mod tests {
             2,
             "LANE COPY COUNTED TWICE: two messages the lane keeps, counted over all ranks"
         );
+    }
+
+    /// A finalized frame looks a kept message up by the digest taken when it
+    /// was admitted: hashed in the prune, 64 MiB of kept bundles held the
+    /// buffers' lock at every frame.
+    #[test]
+    fn a_finalized_frame_hashes_no_kept_message() {
+        let raws: Vec<Vec<u8>> = (0..4u8).map(|n| vec![b'x', n]).collect();
+        let kept: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+        let mc = with_lane_keeping(&kept);
+        for raw in &raws {
+            assert!(mc.add_message(1, raw.clone()), "HASH SETUP: admitted");
+        }
+        let before = LANE_DIGESTS.with(std::cell::Cell::get);
+        for rank in 2..=RETENTION_WINDOW + 4 {
+            mc.prune_after_finalization(rank);
+        }
+        let (_, aged) = mc.collect_and_age(RETENTION_WINDOW + 20);
+        assert!(
+            aged.is_empty() && raws.iter().all(|raw| mc.holds(raw)),
+            "HASH SETUP: the lane keeps them"
+        );
+        let taken = LANE_DIGESTS.with(std::cell::Cell::get);
+        assert_eq!(
+            taken, before,
+            "HASHED UNDER THE LOCK: kept messages hashed as frames finalized"
+        );
+        assert!(taken >= raws.len(), "HASH SETUP: taken at admission");
     }
 
     /// What the proof lane keeps past its rank takes only free room of the

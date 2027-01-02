@@ -140,6 +140,10 @@ pub const CONSENSUS_OWED_SEALED_SHARDS: u8 = 0x0B;
 /// first frame of an ended session attested for the shard's base, which GLOBAL
 /// executed no frame past: this store synced, or is to sync, that state.
 pub const CONSENSUS_APP_ATTESTED_BASE: u8 = 0x0E;
+/// `[CONSENSUS, 0x0F]` → an archive's state jump that has not completed: the
+/// four 32-byte roots of the GLOBAL prover tree before it took any state, or
+/// nothing once it took some. Absent when no jump is unfinished.
+pub const CONSENSUS_STATE_JUMP_UNFINISHED: u8 = 0x0F;
 
 // Worker store sub-prefixes (second byte) — Go parity with
 // `node/store/constants.go:172-173`.
@@ -1218,6 +1222,11 @@ pub fn global_execution_checkpoint_key() -> Vec<u8> {
 
 pub fn global_execution_pending_key() -> Vec<u8> {
     vec![CONSENSUS, CONSENSUS_GLOBAL_EXECUTION_PENDING]
+}
+
+/// See [`CONSENSUS_STATE_JUMP_UNFINISHED`].
+pub fn state_jump_unfinished_key() -> Vec<u8> {
+    vec![CONSENSUS, CONSENSUS_STATE_JUMP_UNFINISHED]
 }
 
 pub fn global_boundary_pass_key() -> Vec<u8> {

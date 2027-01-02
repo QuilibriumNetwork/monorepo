@@ -1761,20 +1761,39 @@ impl RocksClockStore {
     /// replaced, and past it no recovery would match it to the cursor, so
     /// GLOBAL execution would stay refused. Monotonic, as
     /// [`Self::put_global_materialized_cursor`]; a jump that moves nothing
-    /// leaves the marker too.
+    /// leaves the marker too. The jump's own mark ([`Self::state_jump_mark`])
+    /// goes either way, as its state is whole.
     pub fn put_state_jump_cursor(&self, frame_number: u64) -> Result<()> {
-        if !self.cursor_moves_to(frame_number)? {
-            return Ok(());
-        }
         let mut batch = rocksdb::WriteBatch::default();
-        batch.put(
-            encoding::global_materialized_cursor_key(),
-            frame_number.to_be_bytes(),
-        );
-        batch.delete(encoding::global_execution_pending_key());
+        batch.delete(encoding::state_jump_unfinished_key());
+        if self.cursor_moves_to(frame_number)? {
+            batch.put(
+                encoding::global_materialized_cursor_key(),
+                frame_number.to_be_bytes(),
+            );
+            batch.delete(encoding::global_execution_pending_key());
+        }
         self.db
             .write(batch)
             .map_err(|e| QuilError::Store(e.to_string()))
+    }
+
+    /// The mark of a state jump that has not completed, `None` without one.
+    /// See [`encoding::CONSENSUS_STATE_JUMP_UNFINISHED`].
+    pub fn state_jump_mark(&self) -> Result<Option<Vec<u8>>> {
+        self.db
+            .get(encoding::state_jump_unfinished_key())
+            .map_err(|e| QuilError::Store(e.to_string()))
+    }
+
+    /// Put [`Self::state_jump_mark`], or delete it with `None`.
+    pub fn set_state_jump_mark(&self, mark: Option<&[u8]>) -> Result<()> {
+        let key = encoding::state_jump_unfinished_key();
+        match mark {
+            Some(mark) => self.db.put(&key, mark),
+            None => self.db.delete(&key),
+        }
+        .map_err(|e| QuilError::Store(e.to_string()))
     }
 
     /// The number `key` holds, `None` where it holds none. A failed read is

@@ -39,7 +39,7 @@ fn a_prover_message_is_verified_within_two_turns_of_a_garbage_flood() {
         let offered = lane.offer(
             key(n),
             100,
-            1,
+            vec![key(n)],
             job(&ran, key(n), LaneVerdict::Rejected),
             Sender::Other,
         );
@@ -49,7 +49,7 @@ fn a_prover_message_is_verified_within_two_turns_of_a_garbage_flood() {
     let offered = lane.offer(
         honest,
         100,
-        1,
+        vec![honest],
         job(&ran, honest, LaneVerdict::Accepted),
         Sender::Prover(b"prover".to_vec()),
     );
@@ -75,7 +75,7 @@ fn garbage_offered_again_after_its_turn_is_not_verified_again() {
             lane.offer(
                 key(n),
                 100,
-                1,
+                vec![key(n)],
                 counting(&count, LaneVerdict::Rejected),
                 Sender::Other,
             );
@@ -104,7 +104,7 @@ fn a_digest_offered_by_other_then_by_a_prover_is_served_as_the_prover_s() {
         lane.offer(
             key(n),
             100,
-            1,
+            vec![key(n)],
             job(&ran, key(n), LaneVerdict::Rejected),
             Sender::Other,
         );
@@ -114,7 +114,7 @@ fn a_digest_offered_by_other_then_by_a_prover_is_served_as_the_prover_s() {
         lane.offer(
             both,
             100,
-            1,
+            vec![both],
             job(&ran, both, LaneVerdict::Accepted),
             Sender::Other
         ),
@@ -124,7 +124,7 @@ fn a_digest_offered_by_other_then_by_a_prover_is_served_as_the_prover_s() {
         lane.offer(
             both,
             100,
-            1,
+            vec![both],
             job(&ran, both, LaneVerdict::Accepted),
             Sender::Prover(b"prover".to_vec())
         ),
@@ -153,7 +153,7 @@ fn a_full_held_set_of_prover_submissions_refuses_an_other_acceptance() {
     lane.offer(
         other,
         10,
-        1,
+        vec![other],
         counting(&count, LaneVerdict::Accepted),
         Sender::Other,
     );
@@ -179,7 +179,7 @@ fn three_worker_failures_release_a_digest() {
     lane.offer(
         d,
         raw.len(),
-        1,
+        vec![d],
         counting(&count, LaneVerdict::Failed),
         Sender::Other,
     );
@@ -195,7 +195,7 @@ fn three_worker_failures_release_a_digest() {
         lane.offer(
             d,
             raw.len(),
-            1,
+            vec![d],
             counting(&count, LaneVerdict::Failed),
             Sender::Other
         ),
@@ -222,7 +222,7 @@ fn a_turn_refused_by_state_can_be_offered_again() {
         lane.offer(
             d,
             raw.len(),
-            1,
+            vec![d],
             counting(&count, verdict),
             Sender::Prover(vec![7; 32]),
         )
@@ -319,7 +319,7 @@ fn a_held_message_survives_the_retention_window_until_carried() {
     lane.offer(
         digest(&queued),
         queued.len(),
-        1,
+        vec![digest(&queued)],
         counting(&count, LaneVerdict::Accepted),
         Sender::Other,
     );
@@ -356,7 +356,7 @@ fn flood(lane: &Arc<GlobalProofLane>, first: u16, count: usize) {
         lane.offer(
             key(first + n),
             10,
-            1,
+            vec![key(first + n)],
             counting(&never, LaneVerdict::Rejected),
             Sender::Other,
         );
@@ -386,7 +386,7 @@ fn a_verdict_keeps_its_margin_after_settle_entries_other_offers() {
     let offered = lane.offer(
         x,
         10,
-        1,
+        vec![x],
         job(&ran, x, LaneVerdict::Accepted),
         Sender::Prover(b"prover".to_vec()),
     );
@@ -431,7 +431,7 @@ fn a_verdict_keeps_its_margin_after_settle_entries_other_offers() {
         lane.offer(
             x,
             10,
-            1,
+            vec![x],
             job(&ran, x, LaneVerdict::Accepted),
             Sender::Prover(b"prover".to_vec())
         ),
@@ -451,7 +451,7 @@ fn a_pending_verdict_cached_elsewhere_keeps_its_margin() {
     lane.offer(
         x,
         10,
-        1,
+        vec![x],
         counting(&count, LaneVerdict::Accepted),
         Sender::Other,
     );
@@ -482,7 +482,7 @@ fn a_busy_turn_is_counted_and_its_wait_ends_at_a_verdict() {
             LaneVerdict::Accepted
         }
     });
-    lane.offer(x, 10, 1, busy_then_accepted, Sender::Other);
+    lane.offer(x, 10, vec![x], busy_then_accepted, Sender::Other);
     for turn in 1..=2 {
         assert!(lane.run_one(), "T15 SETUP: busy turn {turn} ran");
         assert!(lane.pending(&x), "T15: requeued after busy turn {turn}");
@@ -516,7 +516,7 @@ fn an_evicted_digest_offered_again_keeps_its_first_offer() {
         lane.offer(
             x,
             10,
-            1,
+            vec![x],
             counting(&count, LaneVerdict::Accepted),
             Sender::Other,
         )
@@ -551,7 +551,7 @@ fn an_evicted_digest_not_offered_again_keeps_its_margin() {
     let offered = lane.offer(
         x,
         10,
-        1,
+        vec![x],
         counting(&count, LaneVerdict::Accepted),
         Sender::Other,
     );
@@ -594,7 +594,7 @@ fn a_first_offer_pushed_out_by_a_flood_still_waits() {
     let offered = lane.offer(
         x,
         10,
-        1,
+        vec![x],
         counting(&count, LaneVerdict::Accepted),
         Sender::Other,
     );
@@ -630,7 +630,7 @@ fn a_flooded_out_bundle_stays_collected_until_it_may_ride() {
     let x = digest(&raw);
     let never = Arc::new(AtomicUsize::new(0));
     let job = counting(&never, LaneVerdict::Accepted);
-    lane.offer(x, raw.len(), 1, job, Sender::Other);
+    lane.offer(x, raw.len(), vec![x], job, Sender::Other);
     flood_out(&lane, &x);
     flood(&lane, 20_000, SETTLE_ENTRIES + MAX_PENDING);
     let at = Instant::now() + Duration::from_secs(10);
@@ -680,6 +680,160 @@ fn a_bundle_kept_for_its_margin_ends_at_the_held_limit() {
     );
 }
 
+/// Ask `lane` at `at` about bundle `raw`, whose `operations` are verified.
+fn ask(
+    lane: &Arc<GlobalProofLane>,
+    raw: &[u8],
+    operations: &[[u8; 32]],
+    at: Instant,
+) -> Settlement {
+    lane.settlement_of(&digest(raw), raw.len(), operations, at)
+}
+
+/// A lane that forgot first offers lately, as anyone can make it, and when.
+fn lane_after_a_loss(seed: u64) -> (Arc<GlobalProofLane>, Instant) {
+    let lane = GlobalProofLane::new(seed, false);
+    flood(&lane, 0, SETTLE_ENTRIES + MAX_PENDING + 8);
+    (lane, Instant::now() + Duration::from_secs(10))
+}
+
+/// Bundle `n` around an operation verified once.
+fn wrapper(n: usize) -> Vec<u8> {
+    format!("the same operation, bundle {n}").into_bytes()
+}
+
+/// Any number of bundles around one verified operation puts no bundle of
+/// another out of the set kept for a margin. Fails with "FLOODED OUT" when
+/// the set is counted by bundle: the other one waited without a place and
+/// aged out of the collector, where it once rode at once.
+#[test]
+fn bundles_around_one_operation_put_no_other_out() {
+    let (lane, at) = lane_after_a_loss(40);
+    let mc = MessageCollector::new();
+    mc.set_proof_lane(lane.clone());
+    let (one, other) = (key(50_000), key(50_001));
+    for n in 0..MAX_HELD {
+        let asked = ask(&lane, &wrapper(n), &[one], at);
+        assert_eq!(asked, Settlement::Unsettled, "FLOOD SETUP: bundle {n}");
+    }
+    let honest = b"another operation's bundle".to_vec();
+    assert!(mc.add_message(1, honest.clone()), "FLOOD SETUP: admitted");
+    let waits = ask(&lane, &honest, &[other], at) == Settlement::Unsettled;
+    for n in MAX_HELD..MAX_HELD + 8 {
+        ask(&lane, &wrapper(n), &[one], at);
+    }
+    for rank in 2..=RETENTION_WINDOW + 3 {
+        mc.prune_after_finalization(rank);
+    }
+    let held = mc.collect_for_rank(RETENTION_WINDOW + 4).contains(&honest);
+    assert!(
+        held || !waits,
+        "FLOODED OUT: {MAX_HELD} bundles around one operation, and another's leaves before it may \
+         ride"
+    );
+    assert!(
+        !waits || lane.waiting() <= MAX_HELD,
+        "WAITING UNBOUNDED: {}",
+        lane.waiting()
+    );
+}
+
+/// An operation waits once, whichever bundle carries it: sent again in
+/// another it waits for the margin of its first. Fails with "WRAPPED AGAIN"
+/// when the wait is the bundle's.
+#[test]
+fn an_operation_in_another_bundle_waits_as_in_its_first() {
+    let lane = GlobalProofLane::new(41, false);
+    let (operation, queued) = (key(50_000), Instant::now());
+    let (first, second) = (wrapper(1), wrapper(2));
+    let job = counting(&Arc::default(), LaneVerdict::Busy);
+    lane.offer(digest(&first), 30, vec![operation], job, Sender::Other);
+    let t = Duration::from_secs(10);
+    let settled = queued + t;
+    assert_eq!(
+        ask(&lane, &first, &[operation], settled),
+        Settlement::Unsettled,
+        "WRAP SETUP: its first bundle waits"
+    );
+    assert_eq!(
+        ask(&lane, &second, &[operation], settled + t / 2),
+        Settlement::Unsettled,
+        "WRAPPED AGAIN: a second bundle rode inside the margin of its operation"
+    );
+    let over = queued + (t + Duration::from_secs(1)) * SETTLE_MARGIN;
+    for bundle in [&first, &second] {
+        assert_eq!(
+            ask(&lane, bundle, &[operation], over),
+            Settlement::Settled,
+            "WRAPPED AGAIN: a second bundle renewed the wait"
+        );
+    }
+}
+
+/// As many different verified operations as the set keeps fill it, each at
+/// the cost of its own proof: another operation's bundle then rides at once,
+/// as before the set was. Fails with "WORSE THAN NO WAIT" when it waits
+/// without a place: it ages out before it may ride.
+#[test]
+fn a_bundle_others_leave_no_room_rides_at_once() {
+    let (lane, at) = lane_after_a_loss(42);
+    for n in 0..MAX_HELD {
+        let operation = key(50_000 + n as u16);
+        let asked = ask(&lane, &wrapper(n), &[operation], at);
+        assert_eq!(asked, Settlement::Unsettled, "FULL SETUP: bundle {n}");
+    }
+    let late = b"one more operation's bundle";
+    assert_eq!(
+        ask(&lane, late, &[key(60_000)], at),
+        Settlement::Settled,
+        "WORSE THAN NO WAIT: unkept, and not let ride"
+    );
+    let first = digest(&wrapper(0));
+    assert!(lane.retains_digest(&first), "PUSHED OUT: an older one");
+}
+
+/// Large bundles of one operation fill the kept bytes: they make room for
+/// another operation's. Fails with "BYTES FLOODED OUT" when only the count
+/// gives way.
+#[test]
+fn large_bundles_around_one_operation_give_way() {
+    let (lane, at) = lane_after_a_loss(43);
+    let size = MAX_HELD_BYTES / 4;
+    for n in 0..4u16 {
+        let asked = lane.settlement_of(&key(40_000 + n), size, &[key(50_000)], at);
+        assert_eq!(asked, Settlement::Unsettled, "BYTES SETUP: bundle {n}");
+    }
+    let other = key(40_100);
+    let asked = lane.settlement_of(&other, size, &[key(50_001)], at);
+    let kept = (0..4u16).map(|n| lane.retains_digest(&key(40_000 + n)));
+    assert_eq!(
+        (asked, lane.retains_digest(&other), kept.collect()),
+        (Settlement::Unsettled, true, vec![true, true, true, false]),
+        "BYTES FLOODED OUT: the newest of the operation with most gives way"
+    );
+}
+
+/// Bundles around one operation, more than the lane keeps stamps of, leave
+/// another's stamp: only a verified operation makes one. Fails with "STAMP
+/// PER BUNDLE" when each bundle does, as anyone could then renew a wait.
+#[test]
+fn bundles_around_one_operation_take_one_stamp() {
+    let (lane, at) = lane_after_a_loss(44);
+    let (one, other) = (key(50_000), key(50_001));
+    ask(&lane, b"another operation's bundle", &[other], at);
+    lane.note_ended(b"another operation's bundle", false);
+    let stamp = lane.stamp_of(&other);
+    assert!(stamp.is_some(), "STAMP SETUP");
+    for n in 0..=SETTLE_ENTRIES {
+        ask(&lane, &wrapper(n), &[one], at);
+    }
+    assert_eq!(
+        lane.stamp_of(&other),
+        stamp,
+        "STAMP PER BUNDLE: bundles of one operation pushed out another's stamp"
+    );
+}
+
 /// The bundles kept for their margin are bounded in number and bytes, and
 /// later ones push none out. Fails with "WAITING UNBOUNDED" without a bound.
 #[test]
@@ -688,7 +842,8 @@ fn bundles_kept_for_their_margin_are_bounded() {
         let queued = Instant::now();
         let at = queued + Duration::from_secs(10);
         lane.stamp_at(digest(raw), queued, Some(at));
-        assert_eq!(lane.settlement(&digest(raw), at), Settlement::Unsettled);
+        let asked = ask(lane, raw, &[digest(raw)], at);
+        assert_eq!(asked, Settlement::Unsettled);
     };
     let lane = GlobalProofLane::new(24, false);
     let raws: Vec<Vec<u8>> = (0..=MAX_HELD as u32)
@@ -716,6 +871,7 @@ fn bundles_kept_for_their_margin_are_bounded() {
         "WAITING UNBOUNDED: more than {MAX_HELD_BYTES} bytes"
     );
     lane.note_ended(&large[0], true);
+    hold_back(&lane, &large[1]);
     assert!(lane.retains(&large[1]), "NO ROOM after one was carried");
 }
 
@@ -734,9 +890,10 @@ fn a_flood_of_verdicts_renews_no_wait() {
     let stamps = [waiting, held].map(|d| lane.stamp_of(&d));
     assert!(stamps.iter().all(Option::is_some), "RENEW SETUP: stamped");
     for n in 0..=SETTLE_ENTRIES as u16 {
-        let verdict = lane.settlement(&key(20_000 + n), at);
-        assert_eq!(verdict, Settlement::Unsettled, "RENEW SETUP: held back");
+        lane.settlement(&key(20_000 + n), at);
     }
+    let last = key(20_000 + SETTLE_ENTRIES as u16);
+    assert!(lane.stamp_of(&last).is_some(), "RENEW SETUP: stamped");
     assert_eq!(
         [waiting, held].map(|d| lane.stamp_of(&d)),
         stamps,
@@ -815,7 +972,7 @@ fn ended_busy_waits_log_only_in_the_summary() {
                 LaneVerdict::Rejected
             }
         });
-        lane.offer(key(n), 10, 1, busy_then_rejected, Sender::Other);
+        lane.offer(key(n), 10, vec![key(n)], busy_then_rejected, Sender::Other);
     }
     let mut ran = 0;
     while ran < 100 && lane.run_one() {

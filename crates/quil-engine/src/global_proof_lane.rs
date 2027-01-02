@@ -23,9 +23,18 @@
 //! An accepted digest waits in the Held set until a frame carries it, the
 //! collector drops it, the worker released it, or [`HELD_LIMIT`] past its
 //! margin; while held, the collector keeps it past its retention window
-//! ([`GlobalProofLane::retains`]), as it keeps pending digests. So it keeps
+//! ([`GlobalProofLane::retains_digest`]), as it keeps pending digests. So it keeps
 //! a digest another path verified that a leader here held back for its
 //! margin, until the same events; that set is bounded like the Held set.
+//!
+//! Margins count per operation: one sent again in another bundle has the
+//! wait of its first. Full, the waiting set takes a bundle of another
+//! operation in place of one of the operation that fills most of it, so
+//! bundles around one verified operation, which cost their sender nothing,
+//! push no other out. Filled by that many different operations, each with a
+//! proof of its own, it keeps no more: a bundle it then has no room for
+//! rides at once unless it was itself offered here first
+//! ([`GlobalProofLane::settlement_of`]).
 //!
 //! Bound for a P-class message at position p of its prover's queue, with
 //! N_P other provers queued and K_g lane threads ([`lane_threads`]):
@@ -53,14 +62,18 @@ pub const MAX_PENDING_BYTES: usize = 64 << 20;
 /// Accepted digests not yet carried.
 pub const MAX_HELD: usize = 256;
 pub const MAX_HELD_BYTES: usize = 64 << 20;
+/// Operations of one unverified bundle whose first offer is remembered; a
+/// bundle of more costs its sender as many proofs to verify.
+const OFFERED_OPERATIONS: usize = 64;
 /// Entries one prover may queue.
 pub const Q_P: usize = 8;
 /// How long a prover whose offer was rejected waits behind the others.
 pub const BACK_TIER: Duration = Duration::from_secs(600);
 /// Digests remembered as turned (32 B each).
 pub const TURNED_ENTRIES: usize = 8192;
-/// Settlement stamps kept: one per verdict, made at the verdict, so no
-/// unverified offer evicts one.
+/// Settlement stamps kept: one per verified operation, made at its verdict,
+/// so neither an unverified offer nor another bundle of a stamped operation
+/// evicts one.
 pub const SETTLE_ENTRIES: usize = 4096;
 /// A verdict rides once `SETTLE_MARGIN` times its verification time passed
 /// since its first offer here: members that verified on arrival had as
@@ -149,7 +162,8 @@ pub enum Settlement {
 struct Entry {
     class: Class,
     bytes: usize,
-    operations: usize,
+    /// Its confidential operations, [`OFFERED_OPERATIONS`] at most.
+    operations: Vec<[u8; 32]>,
     job: LaneJob,
     /// Provers that submitted it, in order.
     provers: Vec<Vec<u8>>,
@@ -165,6 +179,9 @@ struct Entry {
 struct Stamp {
     queued: Instant,
     settled: Option<Instant>,
+    /// The bundle whose first offer `queued` is; `None` when the lane only
+    /// forgot one that may have been it ([`State::lost_offer`]).
+    bundle: Option<[u8; 32]>,
 }
 
 impl Stamp {
@@ -178,7 +195,33 @@ impl Stamp {
 struct HeldEntry {
     class: Class,
     bytes: usize,
+    operations: Vec<[u8; 32]>,
     since: Instant,
+}
+
+/// A bundle kept until its margin passed.
+struct Waiting {
+    bytes: usize,
+    operations: Vec<[u8; 32]>,
+    /// The operation it is counted under: of its own, the one fewest others
+    /// were counted under when it came.
+    counted: [u8; 32],
+}
+
+/// What the waiting set does with a bundle that must wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    Kept,
+    /// It is full, this bundle's operation filling no less of it than any.
+    BehindItsOwn,
+    /// Other operations alone fill it.
+    BehindOthers,
+}
+
+/// An evicted O digest's first offer here.
+struct FirstOffer {
+    offered: Instant,
+    operations: Vec<[u8; 32]>,
 }
 
 /// Counts since the last summary.
@@ -228,11 +271,12 @@ struct State {
     p_next: bool,
     turned: HashSet<[u8; 32]>,
     turned_order: VecDeque<[u8; 32]>,
+    /// By operation.
     stamps: HashMap<[u8; 32], Stamp>,
     stamp_order: VecDeque<[u8; 32]>,
     /// Evicted O digests → their first offer here: their margin's start,
     /// offered again or not ([`SETTLE_ENTRIES`] newest evictions).
-    first_offers: HashMap<[u8; 32], Instant>,
+    first_offers: HashMap<[u8; 32], FirstOffer>,
     first_offer_order: VecDeque<[u8; 32]>,
     /// The earliest and latest first offer, of a digest whose margin had
     /// not passed, forgotten to make room ([`Self::note_lost`]).
@@ -240,10 +284,10 @@ struct State {
     held: HashMap<[u8; 32], HeldEntry>,
     held_order: VecDeque<[u8; 32]>,
     held_bytes: usize,
-    /// Digests [`GlobalProofLane::settlement`] held back → their size, once
-    /// the collector asked to keep them. Full, it takes no more: a later
-    /// flood pushes none out.
-    waiting: HashMap<[u8; 32], Option<usize>>,
+    /// Digests [`GlobalProofLane::settlement_of`] held back, oldest last
+    /// in `waiting_order`.
+    waiting: HashMap<[u8; 32], Waiting>,
+    waiting_order: VecDeque<[u8; 32]>,
     waiting_bytes: usize,
     failures: HashMap<[u8; 32], u8>,
     failure_order: VecDeque<[u8; 32]>,
@@ -279,40 +323,125 @@ impl State {
         Some(first.max(bound))
     }
 
-    /// Keep unsettled `digest` for its margin, while there is room.
-    fn wait_for_margin(&mut self, digest: [u8; 32]) {
-        if self.held.contains_key(&digest) || self.waiting.contains_key(&digest) {
-            return;
+    /// The earliest first offer known here of each of `operations`, in any
+    /// bundle, and that bundle.
+    fn known_offers(
+        &self,
+        operations: &HashSet<[u8; 32]>,
+    ) -> HashMap<[u8; 32], (Instant, [u8; 32])> {
+        let pending = self
+            .entries
+            .iter()
+            .map(|(bundle, entry)| (bundle, entry.offered, &entry.operations));
+        let evicted = self
+            .first_offers
+            .iter()
+            .map(|(bundle, first)| (bundle, first.offered, &first.operations));
+        let mut known: HashMap<[u8; 32], (Instant, [u8; 32])> = HashMap::new();
+        for (bundle, offered, of) in pending.chain(evicted) {
+            for operation in of.iter().filter(|o| operations.contains(*o)) {
+                let first = known.entry(*operation).or_insert((offered, *bundle));
+                if offered < first.0 {
+                    *first = (offered, *bundle);
+                }
+            }
         }
-        if self.waiting.len() >= MAX_HELD {
+        known
+    }
+
+    /// When the last margin of `operations` passes; `None` when none is
+    /// stamped with a verdict.
+    fn margin_of(&self, operations: &[[u8; 32]]) -> Option<Instant> {
+        operations
+            .iter()
+            .filter_map(|operation| self.stamps.get(operation)?.margin_at())
+            .max()
+    }
+
+    /// Whether `digest` was itself offered here before the verdicts of
+    /// `operations`.
+    fn offered_itself(&self, digest: &[u8; 32], operations: &[[u8; 32]]) -> bool {
+        self.entries.contains_key(digest)
+            || self.first_offers.contains_key(digest)
+            || operations.iter().any(|operation| {
+                self.stamps
+                    .get(operation)
+                    .is_some_and(|stamp| stamp.bundle == Some(*digest))
+            })
+    }
+
+    /// Whether an unfinished margin of `operations` at `now` starts at a first
+    /// offer known here, of any bundle.
+    fn waits_for_known(&self, operations: &[[u8; 32]], now: Instant) -> bool {
+        operations.iter().any(|operation| {
+            self.stamps.get(operation).is_some_and(|stamp| {
+                stamp.bundle.is_some() && stamp.margin_at().is_some_and(|at| now < at)
+            })
+        })
+    }
+
+    /// Keep unsettled `digest` for its margin. Full, the set gives it the
+    /// place of the newest bundles counted under the operation that fills
+    /// most of it, while that is more than its own fills with it.
+    fn wait_for_margin(&mut self, digest: [u8; 32], bytes: usize, operations: &[[u8; 32]]) -> Room {
+        if self.held.contains_key(&digest) || self.waiting.contains_key(&digest) {
+            return Room::Kept;
+        }
+        loop {
+            let over_count = self.waiting.len() >= MAX_HELD;
+            let over_bytes = self.waiting_bytes.saturating_add(bytes) > MAX_HELD_BYTES;
+            let mut filled: HashMap<[u8; 32], (usize, usize)> = HashMap::new();
+            for waiting in self.waiting.values() {
+                let (count, size) = filled.entry(waiting.counted).or_default();
+                *count += 1;
+                *size += waiting.bytes;
+            }
+            let of = |operation: &[u8; 32]| filled.get(operation).copied().unwrap_or_default();
+            let counted = operations.iter().copied().min_by_key(|o| of(o));
+            let counted = counted.unwrap_or(digest);
+            let own = of(&counted);
+            if !over_count && !over_bytes {
+                self.waiting.insert(
+                    digest,
+                    Waiting {
+                        bytes,
+                        operations: operations.to_vec(),
+                        counted,
+                    },
+                );
+                self.waiting_order.push_back(digest);
+                self.waiting_bytes += bytes;
+                return Room::Kept;
+            }
             crate::bounded_warn::note_full(
                 "GLOBAL proof lane waiting digests",
                 MAX_HELD,
-                "more bundles verified elsewhere wait for their margin than it keeps: the others leave with their rank",
+                "more bundles verified elsewhere wait for their margin than it keeps: those of the operation with most go first, others ride without the wait",
             );
-            return;
-        }
-        self.waiting.insert(digest, None);
-    }
-
-    /// Whether `digest`, of `bytes`, is kept for its margin: counted against
-    /// the byte bound when first asked.
-    fn keeps_waiting(&mut self, digest: &[u8; 32], bytes: usize) -> bool {
-        match self.waiting.get_mut(digest) {
-            None => false,
-            Some(Some(_)) => true,
-            Some(_) if self.waiting_bytes.saturating_add(bytes) > MAX_HELD_BYTES => false,
-            Some(size) => {
-                *size = Some(bytes);
-                self.waiting_bytes += bytes;
-                true
+            // By count first: making room there frees bytes too.
+            let share = |&(count, size): &(usize, usize)| if over_count { count } else { size };
+            let with_it = share(&(own.0 + 1, own.1.saturating_add(bytes)));
+            let most = filled.iter().max_by_key(|(_, f)| share(f));
+            let most = most.filter(|(_, f)| share(f) > with_it).map(|(o, _)| *o);
+            let newest = most.and_then(|most| {
+                let mut newest = self.waiting_order.iter().rev();
+                newest
+                    .find(|d| self.waiting.get(*d).is_some_and(|w| w.counted == most))
+                    .copied()
+            });
+            match newest {
+                Some(newest) => self.end_waiting(&newest),
+                None if own.0 > 0 => return Room::BehindItsOwn,
+                None => return Room::BehindOthers,
             }
         }
     }
 
     fn end_waiting(&mut self, digest: &[u8; 32]) {
-        let size = self.waiting.remove(digest).flatten();
-        self.waiting_bytes -= size.unwrap_or(0);
+        if let Some(gone) = self.waiting.remove(digest) {
+            self.waiting_order.retain(|d| d != digest);
+            self.waiting_bytes -= gone.bytes;
+        }
     }
 }
 
@@ -347,6 +476,7 @@ impl GlobalProofLane {
                 held_order: VecDeque::new(),
                 held_bytes: 0,
                 waiting: HashMap::new(),
+                waiting_order: VecDeque::new(),
                 waiting_bytes: 0,
                 failures: HashMap::new(),
                 failure_order: VecDeque::new(),
@@ -372,16 +502,17 @@ impl GlobalProofLane {
         self.lock().target_threads = threads.clamp(1, 64);
     }
 
-    /// Queue `digest`'s verification (`job`, of `operations` confidential
-    /// operations in `bytes`) from `sender`.
+    /// Queue `digest`'s verification (`job`, of the confidential
+    /// `operations` in its `bytes`, by identity) from `sender`.
     pub fn offer(
         self: &Arc<Self>,
         digest: [u8; 32],
         bytes: usize,
-        operations: usize,
+        mut operations: Vec<[u8; 32]>,
         job: LaneJob,
         sender: Sender,
     ) -> Offered {
+        operations.truncate(OFFERED_OPERATIONS);
         let now = Instant::now();
         let mut state = self.lock();
         let class = match sender {
@@ -395,11 +526,11 @@ impl GlobalProofLane {
         if state.failures.get(&digest).copied().unwrap_or(0) >= MAX_FAILURES {
             return Offered::Released;
         }
-        if state
-            .stamps
-            .get(&digest)
-            .is_some_and(|s| s.settled.is_some())
-        {
+        let settled = |operation: &[u8; 32]| {
+            let stamp = state.stamps.get(operation);
+            stamp.is_some_and(|s| s.settled.is_some())
+        };
+        if !operations.is_empty() && operations.iter().all(settled) {
             // Accepted here, offered again: its cached verdict is gone. A
             // valid proof costs no flood a turn; it is verified again.
             state.turned.remove(&digest);
@@ -432,13 +563,17 @@ impl GlobalProofLane {
             let evicted = state.others.swap_remove(at);
             if let Some(entry) = state.entries.remove(&evicted) {
                 state.bytes -= entry.bytes;
-                Self::remember_offer(&mut state, evicted, entry.offered);
+                let first = FirstOffer {
+                    offered: entry.offered,
+                    operations: entry.operations,
+                };
+                Self::remember_offer(&mut state, evicted, first);
             }
             state.window.evicted_o += 1;
         }
         // An evicted digest offered again keeps its first offer: a verdict
         // another path caches meanwhile rides only after its full margin.
-        let offered = state.first_offers.get(&digest).copied().unwrap_or(now);
+        let offered = state.first_offers.get(&digest).map_or(now, |f| f.offered);
         let provers = match &sender {
             Sender::Prover(prover) => vec![prover.clone()],
             Sender::Other => Vec::new(),
@@ -525,19 +660,60 @@ impl GlobalProofLane {
         }
     }
 
-    fn stamp(state: &mut State, digest: [u8; 32], stamp: Stamp, now: Instant) {
-        if state.stamps.insert(digest, stamp).is_none() {
-            state.stamp_order.push_back(digest);
+    /// Stamp each of `operations` without a stamp: from its earliest first
+    /// offer in any bundle, `own` (this bundle's, `digest`) included, else
+    /// from `forgotten`; without either it stays unstamped.
+    fn stamp_all(
+        state: &mut State,
+        digest: &[u8; 32],
+        operations: &[[u8; 32]],
+        own: Option<Instant>,
+        forgotten: Option<Instant>,
+        now: Instant,
+    ) {
+        let unstamped: HashSet<[u8; 32]> = operations
+            .iter()
+            .filter(|o| !state.stamps.contains_key(*o))
+            .copied()
+            .collect();
+        if unstamped.is_empty() {
+            return;
+        }
+        let known = state.known_offers(&unstamped);
+        let own = own.map(|own| (own, *digest));
+        for operation in unstamped {
+            let first = known.get(&operation).copied().into_iter().chain(own).min();
+            let Some((queued, bundle)) = first
+                .map(|(queued, bundle)| (queued, Some(bundle)))
+                .or(forgotten.map(|queued| (queued, None)))
+            else {
+                continue;
+            };
+            let stamp = Stamp {
+                queued,
+                settled: None,
+                bundle,
+            };
+            Self::stamp(state, operation, stamp, now);
+        }
+    }
+
+    fn stamp(state: &mut State, operation: [u8; 32], stamp: Stamp, now: Instant) {
+        if state.stamps.insert(operation, stamp).is_none() {
+            state.stamp_order.push_back(operation);
             while state.stamp_order.len() > SETTLE_ENTRIES {
-                let Some(oldest) = state.stamp_order.pop_front() else {
+                // Not one of a bundle kept here, whose wait would start
+                // again, while another is left.
+                let kept: HashSet<&[u8; 32]> = state
+                    .held
+                    .values()
+                    .flat_map(|held| &held.operations)
+                    .chain(state.waiting.values().flat_map(|w| &w.operations))
+                    .collect();
+                let at = state.stamp_order.iter().position(|o| !kept.contains(o));
+                let Some(oldest) = state.stamp_order.remove(at.unwrap_or(0)) else {
                     break;
                 };
-                // Of a digest kept here, whose wait would start again; both
-                // sets together are far smaller than this one.
-                if state.held.contains_key(&oldest) || state.waiting.contains_key(&oldest) {
-                    state.stamp_order.push_back(oldest);
-                    continue;
-                }
                 let Some(stamp) = state.stamps.remove(&oldest) else {
                     continue;
                 };
@@ -546,7 +722,7 @@ impl GlobalProofLane {
                     crate::bounded_warn::note_full(
                         "GLOBAL proof lane settlement stamps",
                         SETTLE_ENTRIES,
-                        "more verdicts than it holds within one margin: a bundle it forgot waits again, 10 minutes at most",
+                        "more operations verified than it holds within one margin: one it forgot waits again, 10 minutes at most",
                     );
                 }
             }
@@ -554,16 +730,16 @@ impl GlobalProofLane {
     }
 
     /// Remember evicted `digest`'s first offer, the earliest seen.
-    fn remember_offer(state: &mut State, digest: [u8; 32], offered: Instant) {
+    fn remember_offer(state: &mut State, digest: [u8; 32], offer: FirstOffer) {
         use std::collections::hash_map::Entry as Slot;
         match state.first_offers.entry(digest) {
             Slot::Occupied(mut first) => {
-                if offered < *first.get() {
-                    first.insert(offered);
+                if offer.offered < first.get().offered {
+                    first.insert(offer);
                 }
             }
             Slot::Vacant(slot) => {
-                slot.insert(offered);
+                slot.insert(offer);
                 state.first_offer_order.push_back(digest);
                 while state.first_offer_order.len() > SETTLE_ENTRIES {
                     let Some(oldest) = state.first_offer_order.pop_front() else {
@@ -572,7 +748,7 @@ impl GlobalProofLane {
                     let Some(first) = state.first_offers.remove(&oldest) else {
                         continue;
                     };
-                    state.note_lost(first);
+                    state.note_lost(first.offered);
                     crate::bounded_warn::note_full(
                         "GLOBAL proof lane first offers",
                         SETTLE_ENTRIES,
@@ -656,7 +832,7 @@ impl GlobalProofLane {
             Self::turn(&mut state, digest);
             let entry = state.entries.get_mut(&digest)?;
             entry.verifying = true;
-            (digest, entry.job.clone(), entry.operations)
+            (digest, entry.job.clone(), entry.operations.len())
         };
         let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job()))
             .unwrap_or_else(|_| {
@@ -695,19 +871,21 @@ impl GlobalProofLane {
                 state.failures.remove(&digest);
                 // Stamped at its verdict, from its first offer here: an
                 // unverified offer stamps nothing, so evicts no margin.
-                match state.stamps.get_mut(&digest) {
-                    Some(stamp) => {
+                let operations = entry.operations;
+                let own = Some(entry.offered);
+                Self::stamp_all(&mut state, &digest, &operations, own, None, now);
+                for operation in &operations {
+                    if let Some(stamp) = state.stamps.get_mut(operation) {
                         stamp.settled.get_or_insert(now);
                     }
-                    None => {
-                        let stamp = Stamp {
-                            queued: entry.offered,
-                            settled: Some(now),
-                        };
-                        Self::stamp(&mut state, digest, stamp, now);
-                    }
                 }
-                Self::hold(&mut state, digest, entry.class, entry.bytes, now);
+                let held = HeldEntry {
+                    class: entry.class,
+                    bytes: entry.bytes,
+                    operations,
+                    since: now,
+                };
+                Self::hold(&mut state, digest, held, now);
             }
             LaneVerdict::Rejected => {
                 state.window.rejected += 1;
@@ -785,11 +963,11 @@ impl GlobalProofLane {
     /// Hold accepted `digest` until a frame carries it. When full, the
     /// oldest O entry goes first; with only P entries held, this one is
     /// refused.
-    fn hold(state: &mut State, digest: [u8; 32], class: Class, bytes: usize, now: Instant) {
+    fn hold(state: &mut State, digest: [u8; 32], entry: HeldEntry, now: Instant) {
         if state.held.contains_key(&digest) {
             return;
         }
-        while state.held.len() >= MAX_HELD || state.held_bytes + bytes > MAX_HELD_BYTES {
+        while state.held.len() >= MAX_HELD || state.held_bytes + entry.bytes > MAX_HELD_BYTES {
             let oldest_o = state
                 .held_order
                 .iter()
@@ -821,16 +999,9 @@ impl GlobalProofLane {
                 }
             }
         }
-        state.held.insert(
-            digest,
-            HeldEntry {
-                class,
-                bytes,
-                since: now,
-            },
-        );
+        state.held_bytes += entry.bytes;
+        state.held.insert(digest, entry);
         state.held_order.push_back(digest);
-        state.held_bytes += bytes;
     }
 
     fn end_held(state: &mut State, digest: &[u8; 32], reason: &'static str, now: Instant) -> bool {
@@ -861,10 +1032,10 @@ impl GlobalProofLane {
             .iter()
             .copied()
             .filter(|d| {
-                let margin = state.stamps.get(d).and_then(Stamp::margin_at);
-                let since = state.held.get(d).map(|h| h.since);
-                let from = margin.or(since);
-                from.is_some_and(|from| now.saturating_duration_since(from) >= HELD_LIMIT)
+                state.held.get(d).is_some_and(|held| {
+                    let from = state.margin_of(&held.operations).unwrap_or(held.since);
+                    now.saturating_duration_since(from) >= HELD_LIMIT
+                })
             })
             .collect();
         for digest in expired {
@@ -872,12 +1043,12 @@ impl GlobalProofLane {
         }
         let waited: Vec<[u8; 32]> = state
             .waiting
-            .keys()
-            .copied()
-            .filter(|d| {
-                let margin = state.stamps.get(d).and_then(Stamp::margin_at);
+            .iter()
+            .filter(|(_, waiting)| {
+                let margin = state.margin_of(&waiting.operations);
                 margin.is_none_or(|from| now.saturating_duration_since(from) >= HELD_LIMIT)
             })
+            .map(|(digest, _)| *digest)
             .collect();
         for digest in waited {
             state.end_waiting(&digest);
@@ -890,15 +1061,20 @@ impl GlobalProofLane {
         self.expire_in(&mut state, now);
     }
 
-    /// Whether the collector keeps `raw` past its retention window: it is
-    /// pending here, or accepted or waiting for its margin and not yet
-    /// carried.
-    pub fn retains(&self, raw: &[u8]) -> bool {
-        let digest = digest(raw);
-        let mut state = self.lock();
-        state.entries.contains_key(&digest)
-            || state.held.contains_key(&digest)
-            || state.keeps_waiting(&digest, raw.len())
+    /// Whether the collector keeps the message of `digest` past its
+    /// retention window: it is pending here, or accepted or waiting for its
+    /// margin and not yet carried.
+    pub fn retains_digest(&self, digest: &[u8; 32]) -> bool {
+        let state = self.lock();
+        state.entries.contains_key(digest)
+            || state.held.contains_key(digest)
+            || state.waiting.contains_key(digest)
+    }
+
+    /// [`Self::retains_digest`] of message `raw`.
+    #[cfg(test)]
+    pub(crate) fn retains(&self, raw: &[u8]) -> bool {
+        self.retains_digest(&digest(raw))
     }
 
     /// Whether `digest` is held (accepted, not carried).
@@ -929,49 +1105,68 @@ impl GlobalProofLane {
         state.end_waiting(&digest);
     }
 
-    /// The settlement of `digest`, whose verdict this node's cache holds
-    /// accepted, at `now`. A pending or evicted digest whose verdict
-    /// another path cached (a GLOBAL frame carrying it, executed or warmed
-    /// up here) is stamped settled now, from its first offer here. Without
-    /// a stamp, an entry or a remembered first offer it rides, as it was
-    /// cached before any offer here; unless the lane lately forgot a first
-    /// offer, which may have been its own ([`State::lost_offer`]). An
-    /// unsettled one the collector keeps until it may ride
-    /// ([`Self::retains`]).
-    pub fn settlement(&self, digest: &[u8; 32], now: Instant) -> Settlement {
+    /// The settlement of bundle `digest`, of `bytes`, whose `operations`
+    /// this node's cache holds verified, at `now`: when the margin of each
+    /// passed. An operation whose verdict another path cached (a GLOBAL
+    /// frame carrying it, executed or warmed up here) is stamped settled
+    /// now, from its earliest first offer here in any bundle. Without a
+    /// stamp or a known first offer it has none, as it was cached before any
+    /// offer here; unless the lane lately forgot a first offer, which may
+    /// have been its own ([`State::lost_offer`]).
+    ///
+    /// An unsettled bundle the collector keeps until it may ride
+    /// ([`Self::retains_digest`]). One the waiting set has no room for would
+    /// leave with its rank before that. It waits all the same when it was
+    /// itself offered here first, or an operation of it was and other
+    /// bundles of that one are kept; else it rides now.
+    pub fn settlement_of(
+        &self,
+        digest: &[u8; 32],
+        bytes: usize,
+        operations: &[[u8; 32]],
+        now: Instant,
+    ) -> Settlement {
         let mut state = self.lock();
-        if !state.stamps.contains_key(digest) {
-            let pending = state.entries.get(digest).map(|e| e.offered);
-            let first = pending.or_else(|| state.first_offers.get(digest).copied());
-            let Some(queued) = first.or_else(|| state.lost_offer(now)) else {
-                return Settlement::Settled;
-            };
-            let stamp = Stamp {
-                queued,
-                settled: None,
-            };
-            Self::stamp(&mut state, *digest, stamp, now);
+        let forgotten = state.lost_offer(now);
+        Self::stamp_all(&mut state, digest, operations, None, forgotten, now);
+        for operation in operations {
+            if let Some(stamp) = state.stamps.get_mut(operation) {
+                stamp.settled.get_or_insert(now);
+            }
         }
-        let Some(stamp) = state.stamps.get_mut(digest) else {
+        if state.margin_of(operations).is_none_or(|at| now >= at) {
             return Settlement::Settled;
+        }
+        let waits = match state.wait_for_margin(*digest, bytes, operations) {
+            Room::Kept => true,
+            Room::BehindItsOwn if state.waits_for_known(operations, now) => true,
+            Room::BehindItsOwn | Room::BehindOthers => state.offered_itself(digest, operations),
         };
-        let settled = *stamp.settled.get_or_insert(now);
-        let waited = now.saturating_duration_since(stamp.queued);
-        if waited >= settled.saturating_duration_since(stamp.queued) * SETTLE_MARGIN {
-            Settlement::Settled
-        } else {
-            state.wait_for_margin(*digest);
+        if waits {
             Settlement::Unsettled
+        } else {
+            Settlement::Settled
         }
     }
 
-    /// Stamp `digest` as first offered at `queued`, settled at `settled`
-    /// (tests of the margin).
+    /// [`Self::settlement_of`] a bundle of one operation, of the same
+    /// digest.
+    #[cfg(test)]
+    pub(crate) fn settlement(&self, digest: &[u8; 32], now: Instant) -> Settlement {
+        self.settlement_of(digest, 10, &[*digest], now)
+    }
+
+    /// Stamp operation `digest` as first offered at `queued` in the bundle
+    /// of that digest, settled at `settled` (tests of the margin).
     #[cfg(test)]
     pub(crate) fn stamp_at(&self, digest: [u8; 32], queued: Instant, settled: Option<Instant>) {
         let mut state = self.lock();
         state.stamps.remove(&digest);
-        let stamp = Stamp { queued, settled };
+        let stamp = Stamp {
+            queued,
+            settled,
+            bundle: Some(digest),
+        };
         Self::stamp(&mut state, digest, stamp, Instant::now());
     }
 
@@ -984,6 +1179,12 @@ impl GlobalProofLane {
             .map(|s| (s.queued, s.settled))
     }
 
+    /// How many bundles are kept for their margin.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.lock().waiting.len()
+    }
+
     /// When pending `digest` was first offered (tests of the margin).
     #[cfg(test)]
     pub(crate) fn offered_of(&self, digest: &[u8; 32]) -> Option<Instant> {
@@ -994,7 +1195,13 @@ impl GlobalProofLane {
     #[cfg(test)]
     pub(crate) fn hold_at(&self, digest: [u8; 32], class: Class, bytes: usize, since: Instant) {
         let mut state = self.lock();
-        Self::hold(&mut state, digest, class, bytes, since);
+        let entry = HeldEntry {
+            class,
+            bytes,
+            operations: vec![digest],
+            since,
+        };
+        Self::hold(&mut state, digest, entry, since);
     }
 
     /// Whether a prover is in the back tier.
@@ -1103,9 +1310,9 @@ pub fn verification_job(
     address: &[u8],
     canonical: &[u8],
     frame: u64,
-) -> Option<(usize, LaneJob)> {
-    let operations = ExecutionEngineManager::confidential_operation_count(address, canonical);
-    if operations == 0 {
+) -> Option<(Vec<[u8; 32]>, LaneJob)> {
+    let operations = ExecutionEngineManager::confidential_operation_digests(address, canonical);
+    if operations.is_empty() {
         return None;
     }
     let pair = vec![(address.to_vec(), canonical.to_vec())];
@@ -1149,7 +1356,7 @@ pub fn offer_held(
 ) -> Option<Offered> {
     let pair = [(address.to_vec(), canonical.to_vec())];
     let proofs = exec.resolve_proofs(ExecutingFrame::Global(frame), &pair)?;
-    let operations = ExecutionEngineManager::confidential_operation_count(address, canonical);
+    let operations = ExecutionEngineManager::confidential_operation_digests(address, canonical);
     let job: LaneJob = Arc::new(move || {
         let counts = proofs.verify(&PreverifyPacing {
             parallelism: Some(1),
@@ -1187,7 +1394,7 @@ pub fn offer_message(
 /// ride. Cheap otherwise: a decode, a route and a cache probe. A bundle the
 /// collector took apart is offered without its shard frame headers, as it is
 /// held: a verdict under the whole bundle's digest stamps none a leader asks
-/// about ([`GlobalProofLane::settlement`]), and what it holds rode at once.
+/// about ([`GlobalProofLane::settlement_of`]), and what it holds rode at once.
 pub fn offer_arrival(
     exec: &Arc<ExecutionEngineManager>,
     registry: &dyn quil_types::consensus::ProverRegistry,

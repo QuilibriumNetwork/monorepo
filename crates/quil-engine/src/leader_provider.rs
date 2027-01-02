@@ -1463,8 +1463,14 @@ impl GlobalLeaderProvider {
             }
             ConfidentialStanding::Cached => match lane {
                 Some(lane)
-                    if lane.settlement(&digest, std::time::Instant::now())
-                        == Settlement::Unsettled =>
+                    if lane.settlement_of(
+                        &digest,
+                        raw.len(),
+                        &quil_execution::ExecutionEngineManager::confidential_operation_digests(
+                            &address, raw,
+                        ),
+                        std::time::Instant::now(),
+                    ) == Settlement::Unsettled =>
                 {
                     ConfidentialGate::Hold(quil_execution::manager::NOT_VERIFIED_HERE_YET)
                 }

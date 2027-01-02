@@ -242,6 +242,27 @@ fn operation_digest((address, bytes, tp): &(Vec<u8>, Vec<u8>, u32)) -> [u8; 32] 
 }
 
 impl ExecutionEngineManager {
+    /// The identity, as [`MissedProof::digest`], of each confidential
+    /// operation of bundle `canonical` executed at `address`: each once, in
+    /// execution order. None without the native proof feature.
+    pub fn confidential_operation_digests(address: &[u8], canonical: &[u8]) -> Vec<[u8; 32]> {
+        #[cfg(feature = "native-proof")]
+        {
+            let pair = (address.to_vec(), canonical.to_vec());
+            let mut seen = std::collections::HashSet::new();
+            TokenExecutionEngine::confidential_operations(std::slice::from_ref(&pair))
+                .iter()
+                .map(operation_digest)
+                .filter(|digest| seen.insert(*digest))
+                .collect()
+        }
+        #[cfg(not(feature = "native-proof"))]
+        {
+            let _ = (address, canonical);
+            Vec::new()
+        }
+    }
+
     /// The confidential operations of `bundles`, executed by `frame`, that
     /// this state does not refuse before their proof: what
     /// [`Self::confidential_standing_for`] judged, now, for a verification
